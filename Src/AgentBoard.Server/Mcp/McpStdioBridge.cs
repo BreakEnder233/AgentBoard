@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -15,14 +16,28 @@ public static class McpStdioBridge
         CancellationToken cancellationToken)
     {
         string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
-        using HttpClient httpClient = new() { Timeout = TimeSpan.FromSeconds(120) };
+        using SocketsHttpHandler handler = new()
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            MaxConnectionsPerServer = 16
+        };
+        using HttpClient httpClient = new(handler) { Timeout = TimeSpan.FromSeconds(120) };
+
+        SemaphoreSlim stdoutLock = new(1, 1);
+        SemaphoreSlim startupLock = new(1, 1);
+        ConcurrentDictionary<int, Task> inFlightTasks = new();
+        int taskSeq = 0;
+        int handshakeState = 0; // 0=未握手, 1=已完成
 
         if (autoStartServer)
         {
-            await EnsureServerRunningAsync(httpClient, normalizedBaseUrl, autoStartRepoPath, cancellationToken).ConfigureAwait(false);
+            await EnsureServerRunningAsync(httpClient, startupLock, normalizedBaseUrl, autoStartRepoPath, cancellationToken).ConfigureAwait(false);
         }
 
-        bool handshakeDone = await TrySyncAntigravityHandshakeAsync(httpClient, normalizedBaseUrl, cancellationToken).ConfigureAwait(false);
+        if (await TrySyncAntigravityHandshakeAsync(httpClient, normalizedBaseUrl, cancellationToken).ConfigureAwait(false))
+        {
+            Volatile.Write(ref handshakeState, 1);
+        }
 
         using StreamReader stdin = new(Console.OpenStandardInput(), Encoding.UTF8);
         await using StreamWriter stdout = new(Console.OpenStandardOutput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
@@ -43,112 +58,245 @@ public static class McpStdioBridge
                 continue;
             }
 
-            if (autoStartServer && !await IsServerAliveAsync(httpClient, normalizedBaseUrl, cancellationToken).ConfigureAwait(false))
-            {
-                await EnsureServerRunningAsync(httpClient, normalizedBaseUrl, autoStartRepoPath, cancellationToken).ConfigureAwait(false);
-                handshakeDone = false;
-            }
+            int id = Interlocked.Increment(ref taskSeq);
+            Task worker = ProcessLineAsync(
+                line,
+                httpClient,
+                stdout,
+                stdoutLock,
+                startupLock,
+                normalizedBaseUrl,
+                autoStartServer,
+                autoStartRepoPath,
+                () => Volatile.Read(ref handshakeState) == 1,
+                () => Volatile.Write(ref handshakeState, 1),
+                () => Volatile.Write(ref handshakeState, 0),
+                cancellationToken);
 
-            if (!handshakeDone)
-            {
-                handshakeDone = await TrySyncAntigravityHandshakeAsync(httpClient, normalizedBaseUrl, cancellationToken).ConfigureAwait(false);
-            }
+            inFlightTasks[id] = worker;
+            _ = worker.ContinueWith(_ => inFlightTasks.TryRemove(id, out Task? _), TaskScheduler.Default);
+        }
 
-            string? responseLine = await ForwardJsonRpcAsync(httpClient, normalizedBaseUrl, line, cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(responseLine))
+        if (!inFlightTasks.IsEmpty)
+        {
+            try
             {
-                await stdout.WriteLineAsync(responseLine.AsMemory(), cancellationToken).ConfigureAwait(false);
+                await Task.WhenAll(inFlightTasks.Values).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 退出收尾时忽略已取消任务。
             }
         }
 
+        stdoutLock.Dispose();
+        startupLock.Dispose();
         return 0;
+    }
+
+    private static async Task ProcessLineAsync(
+        string requestJson,
+        HttpClient httpClient,
+        StreamWriter stdout,
+        SemaphoreSlim stdoutLock,
+        SemaphoreSlim startupLock,
+        string serverBaseUrl,
+        bool autoStartServer,
+        string? autoStartRepoPath,
+        Func<bool> isHandshakeDone,
+        Action markHandshakeDone,
+        Action resetHandshake,
+        CancellationToken cancellationToken)
+    {
+        if (!isHandshakeDone())
+        {
+            if (await TrySyncAntigravityHandshakeAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
+            {
+                markHandshakeDone();
+            }
+        }
+
+        string? responseLine = await ForwardWithAutoRecoverAsync(
+            httpClient,
+            startupLock,
+            serverBaseUrl,
+            requestJson,
+            autoStartServer,
+            autoStartRepoPath,
+            markHandshakeDone,
+            resetHandshake,
+            cancellationToken).ConfigureAwait(false);
+
+        if (string.IsNullOrWhiteSpace(responseLine))
+        {
+            return;
+        }
+
+        await stdoutLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await stdout.WriteLineAsync(responseLine.AsMemory(), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            stdoutLock.Release();
+        }
+    }
+
+    private static async Task<string?> ForwardWithAutoRecoverAsync(
+        HttpClient httpClient,
+        SemaphoreSlim startupLock,
+        string serverBaseUrl,
+        string requestJson,
+        bool autoStartServer,
+        string? autoStartRepoPath,
+        Action markHandshakeDone,
+        Action resetHandshake,
+        CancellationToken cancellationToken)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                using StringContent content = new(requestJson, Encoding.UTF8, "application/json");
+                using HttpResponseMessage response = await httpClient.PostAsync(
+                    $"{serverBaseUrl}{ServerConsts.ROUTE_MCP}",
+                    content,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (response.StatusCode == System.Net.HttpStatusCode.Accepted)
+                {
+                    return null;
+                }
+
+                return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (HttpRequestException) when (attempt == 0 && autoStartServer)
+            {
+                resetHandshake();
+                await EnsureServerRunningAsync(httpClient, startupLock, serverBaseUrl, autoStartRepoPath, cancellationToken).ConfigureAwait(false);
+                if (await TrySyncAntigravityHandshakeAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
+                {
+                    markHandshakeDone();
+                }
+            }
+            catch (Exception ex)
+            {
+                object? requestId = TryExtractRequestId(requestJson);
+                if (requestId is null)
+                {
+                    return null;
+                }
+
+                return JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = requestId,
+                    error = new
+                    {
+                        code = -32000,
+                        message = $"无法连接到 AgentBoard 主服务（{serverBaseUrl}）：{ex.Message}。请确认 AgentBoard.Server 已启动。"
+                    }
+                });
+            }
+        }
+
+        return null;
     }
 
     private static async Task EnsureServerRunningAsync(
         HttpClient httpClient,
+        SemaphoreSlim startupLock,
         string serverBaseUrl,
         string? repoPath,
         CancellationToken cancellationToken)
     {
-        if (await IsServerAliveAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
-        {
-            return;
-        }
-
-        Uri uri = new(serverBaseUrl);
-        string entryDll = typeof(McpStdioBridge).Assembly.Location;
-        if (string.IsNullOrWhiteSpace(entryDll) || !File.Exists(entryDll))
-        {
-            return;
-        }
-
-        List<string> args =
-        [
-            QuoteArg(entryDll),
-            "--daemon",
-            "--host",
-            uri.Host,
-            "--port",
-            uri.Port.ToString()
-        ];
-        if (!string.IsNullOrWhiteSpace(repoPath))
-        {
-            args.Add("--repo");
-            args.Add(QuoteArg(repoPath));
-        }
-
-        ProcessStartInfo startInfo;
-        if (OperatingSystem.IsWindows())
-        {
-            // UseShellExecute=true + Hidden 确保后台服务不继承 MCP 的 stdin/stdout 管道。
-            startInfo = new ProcessStartInfo
-            {
-                FileName = "dotnet",
-                Arguments = string.Join(' ', args),
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-        }
-        else
-        {
-            startInfo = new ProcessStartInfo
-            {
-                FileName = "dotnet",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            startInfo.ArgumentList.Add(entryDll);
-            startInfo.ArgumentList.Add("--daemon");
-            startInfo.ArgumentList.Add("--host");
-            startInfo.ArgumentList.Add(uri.Host);
-            startInfo.ArgumentList.Add("--port");
-            startInfo.ArgumentList.Add(uri.Port.ToString());
-            if (!string.IsNullOrWhiteSpace(repoPath))
-            {
-                startInfo.ArgumentList.Add("--repo");
-                startInfo.ArgumentList.Add(repoPath);
-            }
-        }
-
+        await startupLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            Process.Start(startInfo);
-        }
-        catch
-        {
-            return;
-        }
-
-        for (int attempt = 0; attempt < 32 && !cancellationToken.IsCancellationRequested; attempt++)
-        {
-            await Task.Delay(250, cancellationToken).ConfigureAwait(false);
             if (await IsServerAliveAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
             {
                 return;
             }
+
+            Uri uri = new(serverBaseUrl);
+            string entryDll = typeof(McpStdioBridge).Assembly.Location;
+            if (string.IsNullOrWhiteSpace(entryDll) || !File.Exists(entryDll))
+            {
+                return;
+            }
+
+            List<string> args =
+            [
+                QuoteArg(entryDll),
+                "--daemon",
+                "--host",
+                uri.Host,
+                "--port",
+                uri.Port.ToString()
+            ];
+            if (!string.IsNullOrWhiteSpace(repoPath))
+            {
+                args.Add("--repo");
+                args.Add(QuoteArg(repoPath));
+            }
+
+            ProcessStartInfo startInfo;
+            if (OperatingSystem.IsWindows())
+            {
+                startInfo = new ProcessStartInfo
+                {
+                    FileName = "dotnet",
+                    Arguments = string.Join(' ', args),
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+            }
+            else
+            {
+                startInfo = new ProcessStartInfo
+                {
+                    FileName = "dotnet",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                startInfo.ArgumentList.Add(entryDll);
+                startInfo.ArgumentList.Add("--daemon");
+                startInfo.ArgumentList.Add("--host");
+                startInfo.ArgumentList.Add(uri.Host);
+                startInfo.ArgumentList.Add("--port");
+                startInfo.ArgumentList.Add(uri.Port.ToString());
+                if (!string.IsNullOrWhiteSpace(repoPath))
+                {
+                    startInfo.ArgumentList.Add("--repo");
+                    startInfo.ArgumentList.Add(repoPath);
+                }
+            }
+
+            try
+            {
+                Process.Start(startInfo);
+            }
+            catch
+            {
+                return;
+            }
+
+            for (int attempt = 0; attempt < 32 && !cancellationToken.IsCancellationRequested; attempt++)
+            {
+                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+                if (await IsServerAliveAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            startupLock.Release();
         }
     }
 
@@ -208,48 +356,6 @@ public static class McpStdioBridge
         catch
         {
             return false;
-        }
-    }
-
-    private static async Task<string?> ForwardJsonRpcAsync(
-        HttpClient httpClient,
-        string serverBaseUrl,
-        string requestJson,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            using StringContent content = new(requestJson, Encoding.UTF8, "application/json");
-            using HttpResponseMessage response = await httpClient.PostAsync(
-                $"{serverBaseUrl}{ServerConsts.ROUTE_MCP}",
-                content,
-                cancellationToken).ConfigureAwait(false);
-
-            if (response.StatusCode == System.Net.HttpStatusCode.Accepted)
-            {
-                return null;
-            }
-
-            return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            object? requestId = TryExtractRequestId(requestJson);
-            if (requestId is null)
-            {
-                return null;
-            }
-
-            return JsonSerializer.Serialize(new
-            {
-                jsonrpc = "2.0",
-                id = requestId,
-                error = new
-                {
-                    code = -32000,
-                    message = $"无法连接到 AgentBoard 主服务（{serverBaseUrl}）：{ex.Message}。请确认 AgentBoard.Server 已启动。"
-                }
-            });
         }
     }
 

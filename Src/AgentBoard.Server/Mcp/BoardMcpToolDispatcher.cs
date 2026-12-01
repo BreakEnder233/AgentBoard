@@ -26,6 +26,10 @@ public sealed class BoardMcpToolDispatcher
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
+    private readonly Lock _htmlCacheLock = new();
+    private string? _cachedHtmlPath;
+    private DateTime _cachedHtmlWriteUtc;
+    private string? _cachedHtmlContent;
 
     public BoardMcpToolDispatcher(
         TaskBoardService boardService,
@@ -117,24 +121,49 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private static string LoadMcpAppHtml()
+    private string LoadMcpAppHtml()
+    {
+        string targetPath = ResolveMcpAppHtmlPath();
+        DateTime writeUtc = File.GetLastWriteTimeUtc(targetPath);
+
+        lock (_htmlCacheLock)
+        {
+            if (_cachedHtmlContent is not null &&
+                string.Equals(_cachedHtmlPath, targetPath, StringComparison.OrdinalIgnoreCase) &&
+                _cachedHtmlWriteUtc == writeUtc)
+            {
+                return _cachedHtmlContent;
+            }
+        }
+
+        string html = File.ReadAllText(targetPath);
+        lock (_htmlCacheLock)
+        {
+            _cachedHtmlPath = targetPath;
+            _cachedHtmlWriteUtc = writeUtc;
+            _cachedHtmlContent = html;
+        }
+        return html;
+    }
+
+    private static string ResolveMcpAppHtmlPath()
     {
         string? envOverride = Environment.GetEnvironmentVariable(ENV_APP_HTML_PATH);
         if (!string.IsNullOrWhiteSpace(envOverride) && File.Exists(envOverride))
         {
-            return File.ReadAllText(envOverride);
+            return envOverride;
         }
 
         string outputPath = Path.Combine(AppContext.BaseDirectory, DEFAULT_APP_HTML_RELATIVE);
         if (File.Exists(outputPath))
         {
-            return File.ReadAllText(outputPath);
+            return outputPath;
         }
 
         string cwdPath = Path.Combine(Directory.GetCurrentDirectory(), DEFAULT_APP_HTML_RELATIVE);
         if (File.Exists(cwdPath))
         {
-            return File.ReadAllText(cwdPath);
+            return cwdPath;
         }
 
         throw new FileNotFoundException($"未找到 MCP App 前端单文件：{outputPath}");

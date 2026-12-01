@@ -195,6 +195,27 @@ function renderCard(t: TaskItem): string {
   `;
 }
 
+function renderErrorState(title: string, detail: string): void {
+  if (boardState) {
+    showToast(`${title}：${detail}`);
+    return;
+  }
+
+  const gridEl = document.getElementById('boardColumns');
+  if (!gridEl) return;
+  gridEl.innerHTML = `
+    <div style="grid-column:1/-1;padding:28px 18px;text-align:center;color:var(--text-muted);">
+      <div style="font-size:14px;font-weight:600;color:var(--err);margin-bottom:8px;">${esc(title)}</div>
+      <div style="font-size:12px;margin-bottom:14px;white-space:pre-wrap;word-break:break-word;">${esc(detail)}</div>
+      <button id="retryBootBtn" class="btn btn-primary">立即重试</button>
+    </div>
+  `;
+  const btn = document.getElementById('retryBootBtn');
+  if (btn) {
+    btn.onclick = () => { void refreshBoard(false); };
+  }
+}
+
 async function refreshBoard(silent = false): Promise<void> {
   if (pollInFlight) return;
   pollInFlight = true;
@@ -205,7 +226,12 @@ async function refreshBoard(silent = false): Promise<void> {
       await openDetail(selectedTaskId, true);
     }
   } catch (err) {
-    if (!silent) showToast(`刷新失败：${(err as Error).message}`);
+    const msg = (err as Error).message || String(err);
+    if (!boardState) {
+      renderErrorState('暂时无法读取 AgentBoard 数据（将自动重试）', msg);
+    } else if (!silent) {
+      showToast(`刷新失败：${msg}`);
+    }
   } finally {
     pollInFlight = false;
   }
@@ -437,12 +463,31 @@ document.getElementById('createForm')!.addEventListener('submit', (ev) => {
   })();
 });
 
+// 全局异常兜底，避免任何未捕获脚本错误导致白屏。
+window.addEventListener('error', (ev) => {
+  renderErrorState('看板脚本运行异常', ev.message || '未知脚本错误');
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason ?? '未知异步错误');
+  renderErrorState('看板异步请求异常', reason);
+});
+
 // 必须在 app.connect() 之前注册回调。
+app.ontoolinput = () => {
+  const sub = document.getElementById('bootSubText');
+  if (sub && !boardState) {
+    sub.textContent = '已收到工具调用，正在同步看板工单数据...';
+  }
+};
+
 app.ontoolresult = (result) => {
   try {
     boardState = extractStructured<BoardPayload>(result as { structuredContent?: unknown; content?: Array<{ type: string; text?: string }>; isError?: boolean });
     renderAll();
-  } catch {
+  } catch (err) {
+    if (!boardState) {
+      renderErrorState('解析初始看板数据失败，正在重试', (err as Error).message);
+    }
     void refreshBoard(true);
   }
 };
@@ -453,12 +498,28 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init(): Promise<void> {
-  await app.connect();
+  let connected = false;
+  for (let attempt = 1; attempt <= 5 && !connected; attempt++) {
+    try {
+      await app.connect();
+      connected = true;
+    } catch (err) {
+      const msg = (err as Error).message || String(err);
+      renderErrorState(`连接宿主桥接失败（第 ${attempt} 次重试中）`, msg);
+      await new Promise(resolve => window.setTimeout(resolve, 1500));
+    }
+  }
+
+  if (!connected) {
+    renderErrorState('未能连接到 Antigravity 插件宿主', '请关闭并重新打开 AgentBoard 面板，或在扩展管理页刷新 MCP 服务。');
+    return;
+  }
+
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (!boardState) {
-    await refreshBoard(true);
+    await refreshBoard(false);
   }
   window.setInterval(() => { void refreshBoard(true); }, 4000);
 }

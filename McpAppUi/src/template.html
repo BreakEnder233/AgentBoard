@@ -310,7 +310,12 @@
   </header>
 
   <nav id="filterTabs" class="filter-tabs"></nav>
-  <main id="boardColumns" class="board-grid"></main>
+  <main id="boardColumns" class="board-grid">
+    <div id="bootState" style="grid-column:1/-1;padding:28px 18px;text-align:center;color:var(--text-muted);">
+      <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">正在连接 AgentBoard 看板...</div>
+      <div id="bootSubText" style="font-size:12px;">正在初始化与本地后台服务的连接，如稍慢将自动重试。</div>
+    </div>
+  </main>
 
   <div id="createModal" class="overlay hidden">
     <div class="modal-card">
