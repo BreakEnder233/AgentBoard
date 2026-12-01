@@ -1,0 +1,256 @@
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Adapters.Prompts;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Git.Models;
+using AgentBoard.Git.Services;
+
+namespace AgentBoard.Server.Services;
+
+public sealed class TaskExecutionCoordinator
+{
+    private readonly TaskBoardService _boardService;
+    private readonly IGitWorkspaceManager _gitManager;
+    private readonly HarnessAdapterRegistry _adapterRegistry;
+    private readonly ILogger<TaskExecutionCoordinator> _logger;
+
+    public TaskExecutionCoordinator(
+        TaskBoardService boardService,
+        IGitWorkspaceManager gitManager,
+        HarnessAdapterRegistry adapterRegistry,
+        ILogger<TaskExecutionCoordinator> logger)
+    {
+        _boardService = boardService;
+        _gitManager = gitManager;
+        _adapterRegistry = adapterRegistry;
+        _logger = logger;
+    }
+
+    public bool IsAdapterAvailable(string adapterName)
+    {
+        try
+        {
+            return _adapterRegistry.Resolve(adapterName).IsAvailable;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task DispatchClaimedTaskAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        string? branchName = task.BranchName;
+        string? worktreePath = task.WorktreePath;
+
+        try
+        {
+            if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
+            {
+                WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
+                branchName = lease.BranchName;
+                worktreePath = lease.WorktreePath;
+            }
+
+            TaskDetailSnapshot detail = _boardService.GetTaskDetail(task.Id)
+                ?? throw new KeyNotFoundException($"找不到工单 #{task.Id}。");
+
+            string sessionTitle = TaskPromptBuilder.BuildSessionTitle(task);
+            string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName);
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+
+            List<string> tags =
+            [
+                AdapterConsts.TAG_AGENT_BOARD,
+                $"task-{task.Id}",
+                task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? AdapterConsts.TAG_PLAN_ONLY : AdapterConsts.TAG_AUTO_IMPL
+            ];
+
+            AdapterLaunchResult launchResult = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            {
+                Task = task,
+                SessionTitle = sessionTitle,
+                Prompt = prompt,
+                ExecutionMode = task.ExecutionMode,
+                WorktreePath = worktreePath,
+                Tags = tags
+            }, cancellationToken).ConfigureAwait(false);
+
+            _boardService.BindExecutionContext(task.Id, launchResult.SessionId, launchResult.SessionTitle, branchName, worktreePath);
+            _logger.LogInformation("工单 #{TaskId} 已派发至 {Adapter}，会话 {SessionId}", task.Id, adapter.Name, launchResult.SessionId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "派发工单 #{TaskId} 失败", task.Id);
+            _boardService.MarkBlockedOrFailed(task.Id, $"派发任务失败：{ex.Message}", isBlockedReport: false);
+        }
+    }
+
+    public async Task<TaskItem> StartImplementationAsync(long taskId, bool launchNewSession, CancellationToken cancellationToken)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(taskId, cancellationToken).ConfigureAwait(false);
+        TaskItem updated = _boardService.MarkImplementationStarted(taskId, lease.BranchName, lease.WorktreePath);
+
+        if (launchNewSession)
+        {
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
+            if (!adapter.IsAvailable)
+            {
+                throw new InvalidOperationException($"运行环境 {adapter.Name} 当前不可用，无法自动拉起开发会话。");
+            }
+
+            TaskDetailSnapshot latestDetail = _boardService.GetTaskDetail(taskId) ?? detail;
+            TaskItem autoModeClone = CloneAsAutoImplement(latestDetail.Task);
+            TaskDetailSnapshot autoDetail = new()
+            {
+                Task = autoModeClone,
+                Prerequisites = latestDetail.Prerequisites,
+                Dependents = latestDetail.Dependents,
+                Events = latestDetail.Events
+            };
+
+            string basePrompt = TaskPromptBuilder.BuildInitialPrompt(autoDetail, _boardService.Config, lease.WorktreePath, lease.BranchName);
+            string fullPrompt = string.IsNullOrWhiteSpace(updated.PlanSummary)
+                ? basePrompt
+                : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
+
+            string sessionTitle = $"[#{updated.Id}][Dev] {updated.Title}";
+            AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            {
+                Task = updated,
+                SessionTitle = sessionTitle,
+                Prompt = fullPrompt,
+                ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                WorktreePath = lease.WorktreePath,
+                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
+            }, cancellationToken).ConfigureAwait(false);
+
+            updated = _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, lease.BranchName, lease.WorktreePath);
+        }
+
+        return updated;
+    }
+
+    public async Task<IReadOnlyList<TaskItem>> CancelTaskAsync(
+        long taskId,
+        Enum_CancelCascadePolicy cascadePolicy,
+        bool cleanupWorktree,
+        string? reason,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<TaskItem> cancelledTasks = _boardService.CancelTask(taskId, cascadePolicy, reason);
+
+        foreach (TaskItem item in cancelledTasks)
+        {
+            if (!string.IsNullOrWhiteSpace(item.SessionId))
+            {
+                try
+                {
+                    IHarnessAdapter adapter = _adapterRegistry.Resolve(item.AdapterName);
+                    await adapter.CancelSessionAsync(item.SessionId, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "中止工单 #{TaskId} 的会话 {SessionId} 时发生异常", item.Id, item.SessionId);
+                }
+            }
+
+            if (cleanupWorktree && !string.IsNullOrWhiteSpace(item.WorktreePath))
+            {
+                try
+                {
+                    await _gitManager.RemoveTaskWorktreeAsync(item.Id, item.BranchName, item.WorktreePath, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "清理工单 #{TaskId} 的 Worktree 时发生异常", item.Id);
+                }
+            }
+        }
+
+        return cancelledTasks;
+    }
+
+    public async Task ProcessMergeAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("开始处理工单 #{TaskId} 的串行合并与验证", task.Id);
+        MergeExecutionResult result = await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
+
+        if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
+        {
+            _boardService.MarkMergeSucceeded(task.Id, result.MergedCommitHash, result.OutputLog);
+            try
+            {
+                await _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch: true, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "工单 #{TaskId} 合入成功，但清理 Worktree 时出现警告", task.Id);
+                _boardService.AppendTaskNotice(task.Id, $"合入已完成，但清理 Worktree 失败，请稍后手动清理：{ex.Message}");
+            }
+
+            _logger.LogInformation("工单 #{TaskId} 已成功合入主分支，Commit={Commit}", task.Id, result.MergedCommitHash);
+            return;
+        }
+
+        string failureReason = result.FailureReason ?? "未知合并错误";
+        TaskItem updated = _boardService.MarkMergeRetryNeeded(task.Id, failureReason, result.OutputLog);
+
+        if (updated.Status == Enum_TaskStatus.Running)
+        {
+            try
+            {
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
+                if (adapter.IsAvailable)
+                {
+                    string retryTitle = $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}";
+                    string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
+                    AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+                    {
+                        Task = updated,
+                        SessionTitle = retryTitle,
+                        Prompt = retryPrompt,
+                        ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                        WorktreePath = updated.WorktreePath,
+                        Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
+                    }, cancellationToken).ConfigureAwait(false);
+
+                    _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, updated.BranchName, updated.WorktreePath);
+                }
+                else
+                {
+                    _boardService.MarkBlockedOrFailed(updated.Id, $"合并失败且适配器 {adapter.Name} 当前不可用，无法自动拉起修复会话：{failureReason}", isBlockedReport: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "为工单 #{TaskId} 拉起修复会话失败", updated.Id);
+                _boardService.MarkBlockedOrFailed(updated.Id, $"合并失败且拉起修复会话出错：{ex.Message}", isBlockedReport: false);
+            }
+        }
+    }
+
+    private static TaskItem CloneAsAutoImplement(TaskItem source)
+    {
+        return new TaskItem
+        {
+            Id = source.Id,
+            Title = source.Title,
+            Description = source.Description,
+            Priority = source.Priority,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            Status = source.Status,
+            AutoMerge = source.AutoMerge,
+            AdapterName = source.AdapterName,
+            Model = source.Model,
+            VerifyPreset = source.VerifyPreset,
+            DependencyIds = [.. source.DependencyIds]
+        };
+    }
+}

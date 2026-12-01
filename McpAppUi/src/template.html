@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentBoard</title>
+  <style>
+    :root {
+      --bg: var(--color-background-primary, #11151d);
+      --surface: var(--color-background-secondary, #191f2b);
+      --surface-2: var(--color-background-tertiary, #222a3a);
+      --border: var(--color-border-primary, #2e374b);
+      --text: var(--color-text-primary, #e8edf7);
+      --text-muted: var(--color-text-secondary, #93a0b8);
+      --accent: var(--color-ring-primary, #4f8cff);
+      --ok: var(--color-text-success, #3bd189);
+      --warn: var(--color-text-warning, #f5b642);
+      --err: var(--color-text-danger, #ff7b86);
+      --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      font-size: 13px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .topbar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .brand { font-weight: 700; font-size: 15px; }
+    .pill {
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-muted);
+    }
+    .pill-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+    .pill-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+
+    .btn {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--surface-2);
+      color: var(--text);
+    }
+    .btn:hover { filter: brightness(1.08); }
+    .btn-primary { background: var(--accent); border-color: transparent; color: #fff; }
+    .btn-success { background: #1e8f5a; border-color: transparent; color: #fff; }
+    .btn-danger { background: #b83838; border-color: transparent; color: #fff; }
+    .btn-sm { padding: 3px 8px; font-size: 11px; }
+
+    .filter-tabs {
+      display: none;
+      gap: 6px;
+      padding: 8px 12px;
+      overflow-x: auto;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .tab-btn {
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      border-color: transparent;
+      color: #fff;
+    }
+
+    .board-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(7, minmax(230px, 1fr));
+      gap: 12px;
+      padding: 12px 14px;
+      overflow: auto;
+      align-items: start;
+    }
+
+    @media (max-width: 760px) {
+      .filter-tabs { display: flex; }
+      .board-grid {
+        grid-template-columns: 1fr;
+        padding: 10px 12px;
+      }
+      .column.mobile-hidden { display: none; }
+    }
+
+    .column {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      display: flex;
+      flex-direction: column;
+      max-height: 100%;
+    }
+    .column-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .column-count {
+      background: var(--surface-2);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 1px 7px;
+      font-size: 11px;
+    }
+    .column-list {
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+    }
+
+    .card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      cursor: pointer;
+    }
+    .card:hover { border-color: var(--accent); }
+    .card-plan-ready { border-color: var(--warn); }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+    .task-id { font-family: Consolas, monospace; font-size: 11px; color: var(--text-muted); }
+    .card-title { font-size: 13px; font-weight: 600; line-height: 1.35; margin-bottom: 6px; word-break: break-word; }
+    .card-meta { display: flex; flex-wrap: wrap; gap: 5px; font-size: 11px; }
+
+    .tag {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: color-mix(in srgb, var(--text) 8%, transparent);
+      color: var(--text-muted);
+    }
+    .tag-plan { color: #c7a6ff; background: rgba(167, 123, 255, 0.16); }
+    .tag-hash { color: var(--ok); font-family: Consolas, monospace; }
+    .tag-prio { color: var(--accent); }
+    .tag-err { color: var(--err); }
+
+    .status-badge {
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-weight: 600;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .st-PlanReady { color: var(--warn); border-color: var(--warn); }
+    .st-Done { color: var(--ok); border-color: var(--ok); }
+    .st-Failed { color: var(--err); border-color: var(--err); }
+    .st-Running, .st-Planning, .st-MergeQueued { color: var(--accent); border-color: var(--accent); }
+
+    .hidden { display: none !important; }
+
+    .overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(0, 0, 0, 0.56);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .drawer-overlay { justify-content: flex-end; align-items: stretch; }
+    .modal-card {
+      width: min(560px, 94vw);
+      max-height: 90vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .drawer-panel {
+      width: min(520px, 96vw);
+      height: 100%;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .panel-header h2 { margin: 4px 0 0; font-size: 15px; }
+    .panel-body {
+      padding: 12px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .field { display: flex; flex-direction: column; gap: 5px; flex: 1; }
+    .field span { font-size: 12px; color: var(--text-muted); }
+    .field input, .field textarea, .field select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    .field-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .dep-picker {
+      max-height: 120px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .section {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .section h3 { margin: 0 0 6px; font-size: 12px; color: var(--text-muted); }
+    .kv { display: grid; grid-template-columns: 92px 1fr; gap: 5px 8px; font-size: 12px; }
+    .kv-k { color: var(--text-muted); }
+    .mono { font-family: Consolas, monospace; word-break: break-all; }
+    .action-bar { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+    .event-item { border-left: 2px solid var(--accent); padding-left: 8px; margin-bottom: 8px; font-size: 12px; }
+    .event-time { font-size: 11px; color: var(--text-muted); }
+    .event-detail {
+      margin: 4px 0 0;
+      padding: 6px;
+      background: var(--bg);
+      border-radius: 5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 140px;
+      overflow-y: auto;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 14px;
+      right: 14px;
+      z-index: 60;
+      background: var(--surface-2);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 7px;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-group">
+      <span class="brand">AgentBoard</span>
+      <span id="repoBadge" class="pill">连接中...</span>
+      <span id="slotBadge" class="pill">运行槽 0/0</span>
+      <div id="adapterBadges" class="topbar-group"></div>
+    </div>
+    <div class="topbar-group">
+      <button id="refreshBtn" class="btn">刷新</button>
+      <button id="createBtn" class="btn btn-primary">+ 新建工单</button>
+    </div>
+  </header>
+
+  <nav id="filterTabs" class="filter-tabs"></nav>
+  <main id="boardColumns" class="board-grid"></main>
+
+  <div id="createModal" class="overlay hidden">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h2>新建工单</h2>
+        <button id="closeCreateBtn" class="btn btn-sm">✕</button>
+      </div>
+      <form id="createForm" class="panel-body">
+        <label class="field">
+          <span>标题 *</span>
+          <input id="inTitle" type="text" required maxlength="200" placeholder="例如：实现存档迁移校验" />
+        </label>
+        <label class="field">
+          <span>需求说明与验收标准</span>
+          <textarea id="inDesc" rows="4"></textarea>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>优先级 (0-1000)</span>
+            <input id="inPriority" type="number" min="0" max="1000" value="50" />
+          </label>
+          <label class="field">
+            <span>执行模式</span>
+            <select id="inMode">
+              <option value="AutoImplement">自动开发并合入</option>
+              <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>运行环境</span>
+            <select id="inAdapter"></select>
+          </label>
+          <label class="field">
+            <span>模型</span>
+            <input id="inModel" type="text" value="pro" />
+          </label>
+          <label class="field">
+            <span>验证预设</span>
+            <select id="inPreset"></select>
+          </label>
+        </div>
+        <div class="field">
+          <span>前置任务（全部完成后自动触发）</span>
+          <div id="depPicker" class="dep-picker"></div>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="inPublish" type="checkbox" checked />
+          <span>立即发布进入调度</span>
+        </label>
+        <div class="action-bar" style="justify-content:flex-end;">
+          <button type="button" id="cancelCreateBtn" class="btn">取消</button>
+          <button type="submit" class="btn btn-primary">创建工单</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="detailDrawer" class="overlay drawer-overlay hidden">
+    <div class="drawer-panel">
+      <div class="panel-header">
+        <div>
+          <span id="detailId" class="task-id">#0</span>
+          <span id="detailStatus" class="status-badge"></span>
+          <h2 id="detailTitle"></h2>
+        </div>
+        <button id="closeDetailBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div id="detailBody" class="panel-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <!-- INLINE_SCRIPT -->
+</body>
+</html>

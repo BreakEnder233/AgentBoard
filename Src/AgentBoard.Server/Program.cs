@@ -1,0 +1,165 @@
+using System.Text.Json.Serialization;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Antigravity;
+using AgentBoard.Adapters.Cli;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
+using AgentBoard.Git.Services;
+using AgentBoard.Server.Endpoints;
+using AgentBoard.Server.Mcp;
+using AgentBoard.Server.Services;
+
+if (args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase))
+{
+    string serverUrl = ReadArgValue(args, "--server-url")
+        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    bool autoStart = args.Contains("--auto-start", StringComparer.OrdinalIgnoreCase);
+    string? autoStartRepo = ReadArgValue(args, "--repo");
+    using CancellationTokenSource cts = new();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+    int exitCode = await McpStdioBridge.RunAsync(serverUrl, autoStart, autoStartRepo, cts.Token).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
+string repoRoot = ResolveRepositoryRoot(ReadArgValue(args, "--repo"));
+string? explicitConfigPath = ReadArgValue(args, "--config");
+string host = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
+int port = int.TryParse(ReadArgValue(args, "--port"), out int parsedPort) ? parsedPort : BoardCoreConsts.DEFAULT_PORT;
+bool isDaemon = args.Contains("--daemon", StringComparer.OrdinalIgnoreCase);
+
+BoardProjectConfig projectConfig = BoardConfigLoader.Load(repoRoot, explicitConfigPath);
+
+string webRootPath = ResolveWebRootPath();
+WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    ContentRootPath = AppContext.BaseDirectory,
+    WebRootPath = webRootPath
+});
+if (isDaemon)
+{
+    builder.Logging.ClearProviders();
+}
+builder.WebHost.UseUrls($"http://{host}:{port}");
+builder.Services.ConfigureHttpJsonOptions(options =>
+{
+    options.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
+});
+
+builder.Services.AddSingleton(projectConfig);
+builder.Services.AddSingleton<BoardChangeNotifier>();
+builder.Services.AddSingleton<ITaskRepository>(_ =>
+{
+    SqliteTaskRepository repo = new(projectConfig.ResolveDatabasePath());
+    repo.Initialize();
+    return repo;
+});
+builder.Services.AddSingleton<TaskBoardService>();
+builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
+builder.Services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
+builder.Services.AddSingleton<AntigravityConnectionStore>();
+
+builder.Services.AddHttpClient(AdapterConsts.ADAPTER_ANTIGRAVITY, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(AdapterConsts.HTTP_TIMEOUT_SECONDS);
+});
+
+builder.Services.AddSingleton<IHarnessAdapter>(sp =>
+{
+    IHttpClientFactory factory = sp.GetRequiredService<IHttpClientFactory>();
+    HttpClient client = factory.CreateClient(AdapterConsts.ADAPTER_ANTIGRAVITY);
+    return new AntigravityHarnessAdapter(sp.GetRequiredService<AntigravityConnectionStore>(), client);
+});
+
+builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
+    new CliHarnessProfile
+    {
+        Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
+        Executable = "claude",
+        ArgumentTemplates = ["-p", "{prompt}"],
+        OpenHintTemplate = "claude --resume {sessionId}"
+    },
+    projectConfig.RepositoryRoot));
+
+builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
+    new CliHarnessProfile
+    {
+        Name = AdapterConsts.ADAPTER_CODEX,
+        Executable = "codex",
+        ArgumentTemplates = ["exec", "{prompt}"],
+        OpenHintTemplate = "codex resume {sessionId}"
+    },
+    projectConfig.RepositoryRoot));
+
+builder.Services.AddSingleton<HarnessAdapterRegistry>();
+builder.Services.AddSingleton<TaskExecutionCoordinator>();
+builder.Services.AddSingleton<BoardMcpToolDispatcher>();
+builder.Services.AddHostedService<TaskSchedulerBackgroundService>();
+builder.Services.AddHostedService<MergeQueueBackgroundService>();
+
+WebApplication app = builder.Build();
+app.UseDefaultFiles();
+app.UseStaticFiles();
+app.MapBoardApi();
+app.MapMcpEndpoints();
+
+app.Logger.LogInformation(
+    "AgentBoard 已启动：http://{Host}:{Port} | 仓库：{RepoRoot} | 主分支：{BaseBranch} | 并发上限：{MaxConcurrency}",
+    host,
+    port,
+    projectConfig.RepositoryRoot,
+    projectConfig.BaseBranch,
+    projectConfig.MaxConcurrency);
+
+app.Run();
+
+static string? ReadArgValue(string[] cliArgs, string flag)
+{
+    for (int i = 0; i < cliArgs.Length - 1; i++)
+    {
+        if (string.Equals(cliArgs[i], flag, StringComparison.OrdinalIgnoreCase))
+        {
+            return cliArgs[i + 1];
+        }
+    }
+    return null;
+}
+
+static string ResolveRepositoryRoot(string? explicitRepo)
+{
+    if (!string.IsNullOrWhiteSpace(explicitRepo))
+    {
+        return Path.GetFullPath(explicitRepo);
+    }
+
+    DirectoryInfo? current = new(Directory.GetCurrentDirectory());
+    while (current is not null)
+    {
+        if (Directory.Exists(Path.Combine(current.FullName, ".git")) || File.Exists(Path.Combine(current.FullName, ".git")))
+        {
+            return current.FullName;
+        }
+        current = current.Parent;
+    }
+
+    return Directory.GetCurrentDirectory();
+}
+
+static string ResolveWebRootPath()
+{
+    string outputWebRoot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
+    if (Directory.Exists(outputWebRoot))
+    {
+        return outputWebRoot;
+    }
+
+    return Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
+}

@@ -1,0 +1,410 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+
+interface TaskItem {
+  id: number;
+  title: string;
+  description: string;
+  priority: number;
+  executionMode: string;
+  status: string;
+  adapterName: string;
+  model: string;
+  verifyPreset: string;
+  sessionId?: string | null;
+  sessionTitle?: string | null;
+  branchName?: string | null;
+  worktreePath?: string | null;
+  planSummary?: string | null;
+  planDocPath?: string | null;
+  completionSummary?: string | null;
+  mergedCommitHash?: string | null;
+  lastError?: string | null;
+  dependencyIds: number[];
+}
+
+interface BoardPayload {
+  snapshot: {
+    repositoryName: string;
+    repositoryRoot: string;
+    baseBranch: string;
+    maxConcurrency: number;
+    activeSlotCount: number;
+    tasks: TaskItem[];
+  };
+  adapters: Array<{ name: string; isAvailable: boolean; statusSummary: string }>;
+  config: {
+    defaultAdapter: string;
+    defaultModel: string;
+    verifyPresets: string[];
+  };
+}
+
+interface TaskDetailPayload {
+  detail: {
+    task: TaskItem;
+    prerequisites: Array<{ taskId: number; title: string; status: string; mergedCommitHash?: string | null }>;
+    dependents: TaskItem[];
+    events: Array<{ kind: string; message: string; detail?: string | null; createdAtUtc: string }>;
+  };
+  sessionOpenHint: string;
+}
+
+const COLUMNS = [
+  { key: 'draft_blocked', title: '草稿 / 阻塞', statuses: ['Draft', 'Blocked'] },
+  { key: 'queued', title: '排队就绪', statuses: ['Queued'] },
+  { key: 'active', title: '规划 / 开发中', statuses: ['Planning', 'Running'] },
+  { key: 'plan_ready', title: '待批方案', statuses: ['PlanReady'] },
+  { key: 'merge', title: '合并队列', statuses: ['MergeQueued'] },
+  { key: 'done', title: '已完成', statuses: ['Done'] },
+  { key: 'closed', title: '需介入 / 撤销', statuses: ['Failed', 'Cancelled'] }
+];
+
+const STATUS_LABELS: Record<string, string> = {
+  Draft: '草稿',
+  Blocked: '等待前置',
+  Queued: '排队就绪',
+  Planning: '规划中',
+  PlanReady: '待批方案',
+  Running: '开发中',
+  MergeQueued: '等待合入',
+  Done: '已完成',
+  Failed: '需介入',
+  Cancelled: '已撤销'
+};
+
+const app = new App({ name: 'AgentBoard', version: '0.1.0' }, {});
+let boardState: BoardPayload | null = null;
+let selectedTaskId: number | null = null;
+let activeMobileTab = 'all';
+let pollInFlight = false;
+
+function esc(value: unknown): string {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function showToast(msg: string): void {
+  const el = document.getElementById('toast')!;
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  window.clearTimeout((el as unknown as { _t?: number })._t);
+  (el as unknown as { _t?: number })._t = window.setTimeout(() => el.classList.add('hidden'), 3000);
+}
+
+function extractStructured<T>(result: { structuredContent?: unknown; content?: Array<{ type: string; text?: string }>; isError?: boolean }): T {
+  if (result.isError) {
+    const errText = result.content?.map(c => c.text ?? '').join('\n') || '工具调用失败';
+    throw new Error(errText);
+  }
+  if (result.structuredContent) {
+    return result.structuredContent as T;
+  }
+  const text = result.content?.[0]?.text ?? '{}';
+  return JSON.parse(text) as T;
+}
+
+async function callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  const result = await app.callServerTool({ name, arguments: args });
+  return extractStructured<T>(result as { structuredContent?: unknown; content?: Array<{ type: string; text?: string }>; isError?: boolean });
+}
+
+function renderAll(): void {
+  if (!boardState) return;
+  const { snapshot, adapters } = boardState;
+
+  document.getElementById('repoBadge')!.textContent = `${snapshot.repositoryName} (${snapshot.baseBranch})`;
+  document.getElementById('slotBadge')!.textContent = `运行槽 ${snapshot.activeSlotCount}/${snapshot.maxConcurrency}`;
+  document.getElementById('adapterBadges')!.innerHTML = adapters
+    .map(a => `<span class="pill ${a.isAvailable ? 'pill-ok' : 'pill-warn'}" title="${esc(a.statusSummary)}">${esc(a.name)}: ${a.isAvailable ? '就绪' : '未连'}</span>`)
+    .join('');
+
+  const tabsEl = document.getElementById('filterTabs')!;
+  tabsEl.innerHTML = [
+    `<button class="tab-btn ${activeMobileTab === 'all' ? 'active' : ''}" data-tab="all">全部 (${snapshot.tasks.length})</button>`,
+    ...COLUMNS.map(c => {
+      const count = snapshot.tasks.filter(t => c.statuses.includes(t.status)).length;
+      return `<button class="tab-btn ${activeMobileTab === c.key ? 'active' : ''}" data-tab="${c.key}">${esc(c.title)} (${count})</button>`;
+    })
+  ].join('');
+
+  tabsEl.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach(btn => {
+    btn.onclick = () => {
+      activeMobileTab = btn.dataset.tab || 'all';
+      renderAll();
+    };
+  });
+
+  const gridEl = document.getElementById('boardColumns')!;
+  gridEl.innerHTML = COLUMNS.map(col => {
+    const items = snapshot.tasks.filter(t => col.statuses.includes(t.status));
+    const hiddenCls = activeMobileTab !== 'all' && activeMobileTab !== col.key ? 'mobile-hidden' : '';
+    const cards = items.map(renderCard).join('') || '<div class="task-id" style="padding:6px;">暂无工单</div>';
+    return `
+      <section class="column ${hiddenCls}">
+        <div class="column-header">
+          <span>${esc(col.title)}</span>
+          <span class="column-count">${items.length}</span>
+        </div>
+        <div class="column-list">${cards}</div>
+      </section>
+    `;
+  }).join('');
+
+  gridEl.querySelectorAll<HTMLElement>('.card').forEach(el => {
+    el.onclick = () => { void openDetail(Number(el.dataset.taskId), false); };
+  });
+}
+
+function renderCard(t: TaskItem): string {
+  const tags: string[] = [`<span class="tag tag-prio">P${t.priority}</span>`];
+  if (t.executionMode === 'PlanOnly') tags.push('<span class="tag tag-plan">仅Plan</span>');
+  if (t.dependencyIds?.length) tags.push(`<span class="tag">前置 ${t.dependencyIds.map(id => `#${id}`).join(',')}</span>`);
+  if (t.mergedCommitHash) tags.push(`<span class="tag tag-hash">${esc(t.mergedCommitHash.slice(0, 10))}</span>`);
+  if (t.status === 'Failed') tags.push('<span class="tag tag-err">需处理</span>');
+
+  return `
+    <article class="card ${t.status === 'PlanReady' ? 'card-plan-ready' : ''}" data-task-id="${t.id}">
+      <div class="card-top">
+        <span class="task-id">#${t.id} · ${esc(t.adapterName)}</span>
+        <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
+      </div>
+      <div class="card-title">${esc(t.title)}</div>
+      <div class="card-meta">${tags.join('')}</div>
+    </article>
+  `;
+}
+
+async function refreshBoard(silent = false): Promise<void> {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    boardState = await callTool<BoardPayload>('board_get_snapshot', {});
+    renderAll();
+    if (selectedTaskId !== null) {
+      await openDetail(selectedTaskId, true);
+    }
+  } catch (err) {
+    if (!silent) showToast(`刷新失败：${(err as Error).message}`);
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+async function openDetail(taskId: number, silent: boolean): Promise<void> {
+  try {
+    selectedTaskId = taskId;
+    const { detail, sessionOpenHint } = await callTool<TaskDetailPayload>('board_get_task', { taskId });
+    const t = detail.task;
+
+    document.getElementById('detailId')!.textContent = `#${t.id}`;
+    const st = document.getElementById('detailStatus')!;
+    st.textContent = STATUS_LABELS[t.status] || t.status;
+    st.className = `status-badge st-${t.status}`;
+    document.getElementById('detailTitle')!.textContent = t.title;
+
+    const actions: string[] = [];
+    if (t.status === 'Draft') actions.push('<button class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
+    if (t.status === 'PlanReady') actions.push('<button class="btn btn-success btn-sm" id="actApprove">批准方案并开干</button>');
+    if (t.status === 'Running' || t.status === 'Failed') actions.push('<button class="btn btn-sm" id="actMerge">手动送入合并队列</button>');
+    if (t.status === 'Failed' || t.status === 'Cancelled') actions.push('<button class="btn btn-primary btn-sm" id="actRetry">重新激活</button>');
+
+    const canCancel = t.status !== 'Done' && t.status !== 'Cancelled';
+    const cancelHtml = canCancel ? `
+      <div class="section">
+        <h3>撤销任务</h3>
+        <div class="action-bar">
+          <select id="cancelPolicy" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:4px 6px;font-size:11px;">
+            <option value="KeepDependentsBlocked">下游保持阻塞</option>
+            <option value="DetachDependents">解除下游依赖</option>
+            <option value="CancelDependents">连带取消下游</option>
+          </select>
+          <label style="font-size:11px;display:flex;align-items:center;gap:4px;">
+            <input type="checkbox" id="cancelCleanWt" /> 清理 Worktree
+          </label>
+          <button class="btn btn-danger btn-sm" id="actCancel">确认撤销</button>
+        </div>
+      </div>
+    ` : '';
+
+    const prereqHtml = detail.prerequisites.length
+      ? detail.prerequisites.map(p => `<div><span class="status-badge st-${esc(p.status)}">${esc(STATUS_LABELS[p.status] || p.status)}</span> <strong>#${p.taskId}</strong> ${esc(p.title)} ${p.mergedCommitHash ? `<span class="tag tag-hash">${esc(p.mergedCommitHash.slice(0, 10))}</span>` : ''}</div>`).join('')
+      : '<span class="task-id">无前置任务</span>';
+
+    const eventsHtml = detail.events.slice().reverse().map(ev => `
+      <div class="event-item">
+        <div class="event-time">${new Date(ev.createdAtUtc).toLocaleString('zh-CN', { hour12: false })} · ${esc(ev.kind)}</div>
+        <div>${esc(ev.message)}</div>
+        ${ev.detail ? `<pre class="event-detail">${esc(ev.detail)}</pre>` : ''}
+      </div>
+    `).join('');
+
+    document.getElementById('detailBody')!.innerHTML = `
+      ${actions.length ? `<div class="action-bar">${actions.join('')}</div>` : ''}
+      <div class="section">
+        <h3>需求描述</h3>
+        <div style="white-space:pre-wrap;line-height:1.45;">${esc(t.description || '（无详细描述）')}</div>
+      </div>
+      <div class="section">
+        <h3>执行信息</h3>
+        <div class="kv">
+          <div class="kv-k">模式 / 优先级</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : '自动开发并合入'} · P${t.priority}</div>
+          <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / ${esc(t.model)}</div>
+          <div class="kv-k">关联会话</div><div class="mono">${esc(t.sessionTitle || '-')}<br/>${esc(sessionOpenHint || '-')}</div>
+          <div class="kv-k">分支 / Worktree</div><div class="mono">${esc(t.branchName || '-')}<br/>${esc(t.worktreePath || '-')}</div>
+          <div class="kv-k">合入提交</div><div class="mono">${esc(t.mergedCommitHash || '-')}</div>
+          ${t.planSummary ? `<div class="kv-k">方案摘要</div><div style="white-space:pre-wrap;">${esc(t.planSummary)}${t.planDocPath ? `\n${esc(t.planDocPath)}` : ''}</div>` : ''}
+          ${t.completionSummary ? `<div class="kv-k">交付摘要</div><div style="white-space:pre-wrap;">${esc(t.completionSummary)}</div>` : ''}
+          ${t.lastError ? `<div class="kv-k">最近异常</div><div style="color:var(--err);white-space:pre-wrap;">${esc(t.lastError)}</div>` : ''}
+        </div>
+      </div>
+      <div class="section">
+        <h3>前置依赖</h3>
+        <div>${prereqHtml}</div>
+      </div>
+      ${cancelHtml}
+      <div class="section">
+        <h3>事件记录</h3>
+        <div>${eventsHtml}</div>
+      </div>
+    `;
+
+    bindDetailButtons(t.id);
+    document.getElementById('detailDrawer')!.classList.remove('hidden');
+  } catch (err) {
+    if (!silent) showToast(`读取详情失败：${(err as Error).message}`);
+  }
+}
+
+function bindDetailButtons(taskId: number): void {
+  const wire = (id: string, fn: () => Promise<void>) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.onclick = () => { void fn().catch(e => showToast((e as Error).message)); };
+  };
+
+  wire('actPublish', async () => {
+    await callTool('board_publish_task', { taskId });
+    showToast(`工单 #${taskId} 已发布`);
+    await refreshBoard();
+  });
+
+  wire('actApprove', async () => {
+    await callTool('board_approve_plan', { taskId, launchNewSession: true });
+    showToast(`工单 #${taskId} 已批准并开工`);
+    await refreshBoard();
+  });
+
+  wire('actMerge', async () => {
+    await callTool('board_submit_for_merge', { taskId, summary: '从侧边栏看板手动送入合并队列' });
+    showToast(`工单 #${taskId} 已进入合并队列`);
+    await refreshBoard();
+  });
+
+  wire('actRetry', async () => {
+    await callTool('board_retry_task', { taskId });
+    showToast(`工单 #${taskId} 已重新激活`);
+    await refreshBoard();
+  });
+
+  wire('actCancel', async () => {
+    const cascadePolicy = (document.getElementById('cancelPolicy') as HTMLSelectElement).value;
+    const cleanupWorktree = (document.getElementById('cancelCleanWt') as HTMLInputElement).checked;
+    await callTool('board_cancel_task', { taskId, cascadePolicy, cleanupWorktree });
+    showToast(`工单 #${taskId} 已撤销`);
+    await refreshBoard();
+  });
+}
+
+function openCreateModal(): void {
+  if (!boardState) return;
+  const { adapters, config, snapshot } = boardState;
+
+  document.getElementById('inAdapter')!.innerHTML = adapters
+    .map(a => `<option value="${esc(a.name)}" ${a.name === config.defaultAdapter ? 'selected' : ''}>${esc(a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
+    .join('');
+
+  const presets = [...new Set(['default', ...(config.verifyPresets || []), 'skip'])];
+  document.getElementById('inPreset')!.innerHTML = presets
+    .map(p => `<option value="${esc(p)}">${p === 'default' ? '默认验证' : p === 'skip' ? '跳过验证' : esc(p)}</option>`)
+    .join('');
+
+  (document.getElementById('inModel') as HTMLInputElement).value = config.defaultModel || 'pro';
+
+  const candidates = snapshot.tasks.filter(t => t.status !== 'Cancelled');
+  document.getElementById('depPicker')!.innerHTML = candidates.length
+    ? candidates.map(t => `<label style="display:flex;align-items:center;gap:6px;font-size:12px;"><input type="checkbox" value="${t.id}" /> #${t.id} [${esc(STATUS_LABELS[t.status] || t.status)}] ${esc(t.title)}</label>`).join('')
+    : '<span class="task-id">暂无可选前置</span>';
+
+  document.getElementById('createModal')!.classList.remove('hidden');
+}
+
+document.getElementById('refreshBtn')!.onclick = () => { void refreshBoard(false); };
+document.getElementById('createBtn')!.onclick = openCreateModal;
+document.getElementById('closeCreateBtn')!.onclick = () => document.getElementById('createModal')!.classList.add('hidden');
+document.getElementById('cancelCreateBtn')!.onclick = () => document.getElementById('createModal')!.classList.add('hidden');
+document.getElementById('closeDetailBtn')!.onclick = () => {
+  selectedTaskId = null;
+  document.getElementById('detailDrawer')!.classList.add('hidden');
+};
+
+document.getElementById('createForm')!.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  void (async () => {
+    try {
+      const dependencyIds = [...document.querySelectorAll<HTMLInputElement>('#depPicker input:checked')].map(el => Number(el.value));
+      const created = await callTool<{ id: number }>('board_create_task', {
+        title: (document.getElementById('inTitle') as HTMLInputElement).value.trim(),
+        description: (document.getElementById('inDesc') as HTMLTextAreaElement).value.trim(),
+        priority: Number((document.getElementById('inPriority') as HTMLInputElement).value),
+        executionMode: (document.getElementById('inMode') as HTMLSelectElement).value,
+        adapterName: (document.getElementById('inAdapter') as HTMLSelectElement).value,
+        model: (document.getElementById('inModel') as HTMLInputElement).value.trim(),
+        verifyPreset: (document.getElementById('inPreset') as HTMLSelectElement).value,
+        dependencyIds,
+        publishImmediately: (document.getElementById('inPublish') as HTMLInputElement).checked
+      });
+      (document.getElementById('createForm') as HTMLFormElement).reset();
+      (document.getElementById('inPriority') as HTMLInputElement).value = '50';
+      (document.getElementById('inPublish') as HTMLInputElement).checked = true;
+      document.getElementById('createModal')!.classList.add('hidden');
+      showToast(`已创建工单 #${created.id}`);
+      await refreshBoard();
+    } catch (err) {
+      showToast(`创建失败：${(err as Error).message}`);
+    }
+  })();
+});
+
+// 必须在 app.connect() 之前注册回调。
+app.ontoolresult = (result) => {
+  try {
+    boardState = extractStructured<BoardPayload>(result as { structuredContent?: unknown; content?: Array<{ type: string; text?: string }>; isError?: boolean });
+    renderAll();
+  } catch {
+    void refreshBoard(true);
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function init(): Promise<void> {
+  await app.connect();
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (!boardState) {
+    await refreshBoard(true);
+  }
+  window.setInterval(() => { void refreshBoard(true); }, 4000);
+}
+
+void init();

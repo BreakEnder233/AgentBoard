@@ -1,0 +1,16 @@
+using AgentBoard.Core.Enums;
+
+namespace AgentBoard.Core.Models;
+
+public sealed class UpdateTaskRequest
+{
+    public string? Title { get; set; }
+    public string? Description { get; set; }
+    public int? Priority { get; set; }
+    public Enum_ExecutionMode? ExecutionMode { get; set; }
+    public bool? AutoMerge { get; set; }
+    public string? AdapterName { get; set; }
+    public string? Model { get; set; }
+    public string? VerifyPreset { get; set; }
+    public List<long>? DependencyIds { get; set; }
+}

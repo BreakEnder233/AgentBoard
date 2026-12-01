@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentBoard — AI 任务编排看板</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">AgentBoard</div>
+      <span id="repoBadge" class="pill pill-muted">加载中...</span>
+      <span id="slotBadge" class="pill pill-info">运行槽 0 / 0</span>
+      <div id="adapterBadges" class="adapter-badges"></div>
+    </div>
+    <div class="topbar-right">
+      <button id="refreshBtn" class="btn btn-secondary">刷新</button>
+      <button id="createTaskBtn" class="btn btn-primary">+ 新建工单</button>
+    </div>
+  </header>
+
+  <main id="boardColumns" class="board-grid"></main>
+
+  <!-- 新建工单弹窗 -->
+  <div id="createModal" class="modal hidden">
+    <div class="modal-backdrop" data-close-modal="createModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>新建工单</h2>
+        <button class="icon-btn" data-close-modal="createModal">✕</button>
+      </div>
+      <form id="createTaskForm" class="modal-body">
+        <label class="field">
+          <span>标题 *</span>
+          <input id="inputTitle" type="text" required maxlength="200" placeholder="例如：补充断线重连状态同步" />
+        </label>
+        <label class="field">
+          <span>详细需求与验收标准</span>
+          <textarea id="inputDescription" rows="5" placeholder="写明目标、范围边界、需要关注的模块和验收标准"></textarea>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>优先级（0-1000）</span>
+            <input id="inputPriority" type="number" min="0" max="1000" value="50" />
+          </label>
+          <label class="field">
+            <span>执行模式</span>
+            <select id="inputMode">
+              <option value="AutoImplement">自动开发并合入主分支</option>
+              <option value="PlanOnly">仅制定方案（等待人工确认）</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>运行环境</span>
+            <select id="inputAdapter"></select>
+          </label>
+          <label class="field">
+            <span>模型档位</span>
+            <input id="inputModel" type="text" value="pro" placeholder="pro / flash" />
+          </label>
+          <label class="field">
+            <span>验证预设</span>
+            <select id="inputVerifyPreset"></select>
+          </label>
+        </div>
+        <div class="field">
+          <span>前置任务（可多选，前置全部完成后自动触发）</span>
+          <div id="dependencyPicker" class="dep-picker"></div>
+        </div>
+        <label class="checkbox-field">
+          <input id="inputPublish" type="checkbox" checked />
+          <span>创建后立即发布（取消勾选则先保存为草稿）</span>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="createModal">取消</button>
+          <button type="submit" class="btn btn-primary">创建工单</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 工单详情抽屉 -->
+  <aside id="detailDrawer" class="drawer hidden">
+    <div class="drawer-backdrop" id="closeDrawerBackdrop"></div>
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <div>
+          <span id="detailId" class="task-id">#0</span>
+          <span id="detailStatusBadge" class="status-badge"></span>
+          <h2 id="detailTitle"></h2>
+        </div>
+        <button id="closeDrawerBtn" class="icon-btn">✕</button>
+      </div>
+      <div id="detailContent" class="drawer-body"></div>
+    </div>
+  </aside>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

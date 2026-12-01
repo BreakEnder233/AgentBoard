@@ -1,0 +1,15 @@
+namespace AgentBoard.Server.Constants;
+
+public static class ServerConsts
+{
+    public const string MCP_PROTOCOL_VERSION = "2024-11-05";
+    public const string MCP_SERVER_NAME = "agent-board";
+    public const string MCP_SERVER_VERSION = "0.1.0";
+    public const string MCP_APP_RESOURCE_URI = "ui://agentboard/board.html";
+    public const string MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+    public const string ROUTE_MCP = "/mcp";
+    public const string ROUTE_SSE_EVENTS = "/api/events";
+    public const string ROUTE_ANTIGRAVITY_HANDSHAKE = "/api/adapters/antigravity/handshake";
+    public const int SCHEDULER_POLL_SECONDS = 3;
+    public const int MERGE_QUEUE_POLL_SECONDS = 2;
+}

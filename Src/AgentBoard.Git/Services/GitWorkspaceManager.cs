@@ -1,0 +1,427 @@
+using System.Text;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Models;
+using AgentBoard.Git.Constants;
+using AgentBoard.Git.Models;
+
+namespace AgentBoard.Git.Services;
+
+public sealed class GitWorkspaceManager : IGitWorkspaceManager
+{
+    private readonly BoardProjectConfig _config;
+    private readonly IProcessRunner _processRunner;
+    private readonly SemaphoreSlim _gitMutationLock = new(1, 1);
+
+    public GitWorkspaceManager(BoardProjectConfig config, IProcessRunner processRunner)
+    {
+        _config = config;
+        _processRunner = processRunner;
+    }
+
+    public async Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
+    {
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            string worktreeRoot = _config.ResolveWorktreeRootPath();
+            Directory.CreateDirectory(worktreeRoot);
+
+            string branchName = $"{BoardCoreConsts.TASK_BRANCH_PREFIX}{taskId}";
+            string worktreePath = Path.Combine(worktreeRoot, $"{BoardCoreConsts.WORKTREE_FOLDER_PREFIX}{taskId}");
+
+            (string baseRef, bool _) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            string baseCommitHash = await RequireGitOutputAsync(["rev-parse", baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+
+            if (Directory.Exists(worktreePath))
+            {
+                await RemoveWorktreePathUnsafeAsync(worktreePath, cancellationToken).ConfigureAwait(false);
+            }
+
+            await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+
+            CommandExecutionResult addResult = await RunGitAsync(
+                ["worktree", "add", "-B", branchName, worktreePath, baseRef],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!addResult.Succeeded)
+            {
+                throw new InvalidOperationException($"创建 Worktree 失败（分支 {branchName}）：{addResult.CombinedOutput}");
+            }
+
+            foreach (string setupCommand in _config.SetupCommands)
+            {
+                if (string.IsNullOrWhiteSpace(setupCommand))
+                {
+                    continue;
+                }
+
+                CommandExecutionResult setupResult = await _processRunner.RunShellCommandAsync(
+                    setupCommand,
+                    worktreePath,
+                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!setupResult.Succeeded)
+                {
+                    throw new InvalidOperationException($"Worktree 初始化命令失败（{setupCommand}）：{TrimSnippet(setupResult.CombinedOutput)}");
+                }
+            }
+
+            return new WorktreeLease
+            {
+                BranchName = branchName,
+                WorktreePath = worktreePath,
+                BaseCommitHash = baseCommitHash
+            };
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+    }
+
+    public async Task RemoveTaskWorktreeAsync(
+        long taskId,
+        string? branchName,
+        string? worktreePath,
+        bool deleteBranch,
+        CancellationToken cancellationToken)
+    {
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            string targetPath = string.IsNullOrWhiteSpace(worktreePath)
+                ? Path.Combine(_config.ResolveWorktreeRootPath(), $"{BoardCoreConsts.WORKTREE_FOLDER_PREFIX}{taskId}")
+                : worktreePath;
+
+            if (Directory.Exists(targetPath))
+            {
+                await RemoveWorktreePathUnsafeAsync(targetPath, cancellationToken).ConfigureAwait(false);
+            }
+
+            await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+
+            if (deleteBranch && !string.IsNullOrWhiteSpace(branchName))
+            {
+                await RunGitAsync(["branch", "-D", branchName], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+    }
+
+    public async Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        StringBuilder logBuilder = new();
+        string mergeWorktreePath = Path.Combine(_config.ResolveWorktreeRootPath(), GitConsts.MERGE_WORKTREE_FOLDER);
+
+        try
+        {
+            if (string.IsNullOrWhiteSpace(task.BranchName) || string.IsNullOrWhiteSpace(task.WorktreePath))
+            {
+                return Fail("工单尚未绑定有效分支或 Worktree，无法执行合并。", string.Empty);
+            }
+
+            if (Directory.Exists(task.WorktreePath))
+            {
+                CommandExecutionResult statusResult = await RunGitAsync(
+                    ["status", "--porcelain"],
+                    task.WorktreePath,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!statusResult.Succeeded)
+                {
+                    return Fail($"检查工作区状态失败：{statusResult.CombinedOutput}", logBuilder.ToString());
+                }
+
+                if (!string.IsNullOrWhiteSpace(statusResult.StandardOutput))
+                {
+                    return Fail(
+                        "任务 Worktree 中存在未提交的改动，请先完成 git commit 后再提交合并。",
+                        statusResult.StandardOutput);
+                }
+            }
+
+            (string baseRef, bool hasRemote) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            logBuilder.AppendLine($"[合并基线] {baseRef}（远端：{(hasRemote ? _config.RemoteName : "无")}）");
+
+            string taskHeadHash = await RequireGitOutputAsync(["rev-parse", task.BranchName], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            string baseHeadHash = await RequireGitOutputAsync(["rev-parse", baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            if (string.Equals(taskHeadHash, baseHeadHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return Fail("任务分支相对主分支没有任何新提交。", logBuilder.ToString());
+            }
+
+            Directory.CreateDirectory(_config.ResolveWorktreeRootPath());
+            if (Directory.Exists(mergeWorktreePath))
+            {
+                await RemoveWorktreePathUnsafeAsync(mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+            }
+
+            await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+
+            CommandExecutionResult checkoutResult = await RunGitAsync(
+                ["worktree", "add", "--detach", mergeWorktreePath, task.BranchName],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            if (!checkoutResult.Succeeded)
+            {
+                return Fail($"创建独立合并 Worktree 失败：{checkoutResult.CombinedOutput}", logBuilder.ToString());
+            }
+
+            CommandExecutionResult rebaseResult = await RunGitAsync(
+                ["rebase", baseRef],
+                mergeWorktreePath,
+                cancellationToken).ConfigureAwait(false);
+            logBuilder.AppendLine($"[Rebase] exit={rebaseResult.ExitCode}");
+            if (!string.IsNullOrWhiteSpace(rebaseResult.CombinedOutput))
+            {
+                logBuilder.AppendLine(rebaseResult.CombinedOutput);
+            }
+
+            if (!rebaseResult.Succeeded)
+            {
+                await RunGitAsync(["rebase", "--abort"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+                return Fail($"将分支 {task.BranchName} 变基到 {baseRef} 时发生冲突。", logBuilder.ToString());
+            }
+
+            IReadOnlyList<string> verifyCommands = _config.ResolveVerifyCommands(task.VerifyPreset);
+            foreach (string verifyCommand in verifyCommands)
+            {
+                if (string.IsNullOrWhiteSpace(verifyCommand))
+                {
+                    continue;
+                }
+
+                logBuilder.AppendLine($"[验证] {verifyCommand}");
+                CommandExecutionResult verifyResult = await _processRunner.RunShellCommandAsync(
+                    verifyCommand,
+                    mergeWorktreePath,
+                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!string.IsNullOrWhiteSpace(verifyResult.CombinedOutput))
+                {
+                    logBuilder.AppendLine(TrimSnippet(verifyResult.CombinedOutput));
+                }
+
+                if (!verifyResult.Succeeded)
+                {
+                    return Fail($"合并前验证失败：{verifyCommand}", logBuilder.ToString());
+                }
+            }
+
+            string mergedCommitHash = await RequireGitOutputAsync(["rev-parse", "HEAD"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+            bool pushedToRemote = false;
+
+            if (hasRemote && _config.AutoPush)
+            {
+                CommandExecutionResult pushResult = await RunGitAsync(
+                    ["push", _config.RemoteName, $"HEAD:refs/heads/{_config.BaseBranch}"],
+                    mergeWorktreePath,
+                    cancellationToken).ConfigureAwait(false);
+
+                logBuilder.AppendLine($"[Push] exit={pushResult.ExitCode}");
+                if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
+                {
+                    logBuilder.AppendLine(pushResult.CombinedOutput);
+                }
+
+                if (!pushResult.Succeeded)
+                {
+                    return Fail($"推送到远端 {_config.RemoteName}/{_config.BaseBranch} 失败。", logBuilder.ToString());
+                }
+
+                pushedToRemote = true;
+                await RunGitAsync(["fetch", _config.RemoteName, _config.BaseBranch], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+                await TryFastForwardLocalBaseBranchAsync(mergedCommitHash, logBuilder, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                bool localUpdated = await UpdateLocalBaseBranchWithoutRemoteAsync(mergedCommitHash, logBuilder, cancellationToken).ConfigureAwait(false);
+                if (!localUpdated)
+                {
+                    return Fail(
+                        $"当前为纯本地仓库模式，但主工作区正停留在 {_config.BaseBranch} 分支且存在未提交改动，无法快进更新主分支。",
+                        logBuilder.ToString());
+                }
+            }
+
+            return new MergeExecutionResult
+            {
+                Succeeded = true,
+                MergedCommitHash = mergedCommitHash,
+                OutputLog = TrimSnippet(logBuilder.ToString()),
+                PushedToRemote = pushedToRemote
+            };
+        }
+        finally
+        {
+            if (Directory.Exists(mergeWorktreePath))
+            {
+                await RemoveWorktreePathUnsafeAsync(mergeWorktreePath, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, CancellationToken.None).ConfigureAwait(false);
+            _gitMutationLock.Release();
+        }
+    }
+
+    private async Task<(string BaseRef, bool HasRemote)> ResolveBaseRefAsync(CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(_config.RemoteName))
+        {
+            CommandExecutionResult remoteCheck = await RunGitAsync(
+                ["remote", "get-url", _config.RemoteName],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+
+            if (remoteCheck.Succeeded)
+            {
+                CommandExecutionResult fetchResult = await RunGitAsync(
+                    ["fetch", _config.RemoteName, _config.BaseBranch],
+                    _config.RepositoryRoot,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (fetchResult.Succeeded)
+                {
+                    return ($"{_config.RemoteName}/{_config.BaseBranch}", true);
+                }
+            }
+        }
+
+        return (_config.BaseBranch, false);
+    }
+
+    private async Task TryFastForwardLocalBaseBranchAsync(
+        string mergedCommitHash,
+        StringBuilder logBuilder,
+        CancellationToken cancellationToken)
+    {
+        string currentMainRepoBranch = await GetCurrentBranchNameAsync(_config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(currentMainRepoBranch, _config.BaseBranch, StringComparison.Ordinal))
+        {
+            await RunGitAsync(["update-ref", $"refs/heads/{_config.BaseBranch}", mergedCommitHash], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            logBuilder.AppendLine($"[本地分支] 已快进更新 refs/heads/{_config.BaseBranch} -> {mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)]}");
+            return;
+        }
+
+        CommandExecutionResult dirtyCheck = await RunGitAsync(["status", "--porcelain"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        if (dirtyCheck.Succeeded && string.IsNullOrWhiteSpace(dirtyCheck.StandardOutput))
+        {
+            await RunGitAsync(["merge", "--ff-only", mergedCommitHash], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            logBuilder.AppendLine($"[本地分支] 主工作区干净，已快进合并到 {mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)]}");
+        }
+        else
+        {
+            logBuilder.AppendLine($"[本地分支] 主工作区正停留在 {_config.BaseBranch} 且有未提交改动，已保留主工作区不动，远端 {_config.RemoteName}/{_config.BaseBranch} 已更新。");
+        }
+    }
+
+    private async Task<bool> UpdateLocalBaseBranchWithoutRemoteAsync(
+        string mergedCommitHash,
+        StringBuilder logBuilder,
+        CancellationToken cancellationToken)
+    {
+        string currentMainRepoBranch = await GetCurrentBranchNameAsync(_config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        if (!string.Equals(currentMainRepoBranch, _config.BaseBranch, StringComparison.Ordinal))
+        {
+            CommandExecutionResult updateResult = await RunGitAsync(
+                ["update-ref", $"refs/heads/{_config.BaseBranch}", mergedCommitHash],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            logBuilder.AppendLine($"[本地合入] update-ref exit={updateResult.ExitCode}");
+            return updateResult.Succeeded;
+        }
+
+        CommandExecutionResult dirtyCheck = await RunGitAsync(["status", "--porcelain"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        if (!dirtyCheck.Succeeded || !string.IsNullOrWhiteSpace(dirtyCheck.StandardOutput))
+        {
+            return false;
+        }
+
+        CommandExecutionResult ffResult = await RunGitAsync(["merge", "--ff-only", mergedCommitHash], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        logBuilder.AppendLine($"[本地合入] merge --ff-only exit={ffResult.ExitCode}");
+        return ffResult.Succeeded;
+    }
+
+    private async Task<string> GetCurrentBranchNameAsync(string repoDir, CancellationToken cancellationToken)
+    {
+        CommandExecutionResult result = await RunGitAsync(
+            ["rev-parse", "--abbrev-ref", "HEAD"],
+            repoDir,
+            cancellationToken).ConfigureAwait(false);
+        return result.Succeeded ? result.StandardOutput.Trim() : string.Empty;
+    }
+
+    private async Task RemoveWorktreePathUnsafeAsync(string targetPath, CancellationToken cancellationToken)
+    {
+        CommandExecutionResult removeResult = await RunGitAsync(
+            ["worktree", "remove", "--force", targetPath],
+            _config.RepositoryRoot,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!removeResult.Succeeded && Directory.Exists(targetPath))
+        {
+            TryDeleteDirectory(targetPath);
+        }
+    }
+
+    private async Task<string> RequireGitOutputAsync(IReadOnlyList<string> arguments, string workingDir, CancellationToken cancellationToken)
+    {
+        CommandExecutionResult result = await RunGitAsync(arguments, workingDir, cancellationToken).ConfigureAwait(false);
+        if (!result.Succeeded)
+        {
+            throw new InvalidOperationException($"Git 命令执行失败（git {string.Join(' ', arguments)}）：{result.CombinedOutput}");
+        }
+
+        return result.StandardOutput.Trim();
+    }
+
+    private Task<CommandExecutionResult> RunGitAsync(IReadOnlyList<string> arguments, string workingDir, CancellationToken cancellationToken)
+    {
+        return _processRunner.RunAsync(
+            GitConsts.GIT_EXECUTABLE,
+            arguments,
+            workingDir,
+            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            cancellationToken);
+    }
+
+    private static MergeExecutionResult Fail(string reason, string outputLog)
+    {
+        return new MergeExecutionResult
+        {
+            Succeeded = false,
+            FailureReason = reason,
+            OutputLog = TrimSnippet(outputLog)
+        };
+    }
+
+    private static string TrimSnippet(string text)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= GitConsts.MAX_LOG_SNIPPET_LENGTH)
+        {
+            return text;
+        }
+
+        return text[^GitConsts.MAX_LOG_SNIPPET_LENGTH..];
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch
+        {
+            // Windows 文件句柄未释放时忽略，由后续 git worktree prune 清理引用。
+        }
+    }
+}

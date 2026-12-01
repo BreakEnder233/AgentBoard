@@ -1,0 +1,63 @@
+using AgentBoard.Core.Constants;
+
+namespace AgentBoard.Core.Configuration;
+
+public sealed class BoardProjectConfig
+{
+    public string RepositoryName { get; set; } = string.Empty;
+    public string RepositoryRoot { get; set; } = string.Empty;
+    public string BaseBranch { get; set; } = BoardCoreConsts.DEFAULT_BASE_BRANCH;
+    public string RemoteName { get; set; } = BoardCoreConsts.DEFAULT_REMOTE_NAME;
+    public bool AutoPush { get; set; } = true;
+    public bool AutoMergeByDefault { get; set; } = true;
+    public int MaxConcurrency { get; set; } = BoardCoreConsts.DEFAULT_MAX_CONCURRENCY;
+    public int MaxMergeRetries { get; set; } = BoardCoreConsts.DEFAULT_MAX_MERGE_RETRIES;
+    public string WorktreeRoot { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_ROOT_RELATIVE;
+    public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;
+    public string DefaultAdapter { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
+    public string DefaultModel { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;
+    public List<string> SetupCommands { get; set; } = [];
+    public List<string> VerifyCommands { get; set; } = [];
+    public Dictionary<string, List<string>> VerifyPresets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public string ResolveWorktreeRootPath()
+    {
+        if (Path.IsPathRooted(WorktreeRoot))
+        {
+            return Path.GetFullPath(WorktreeRoot);
+        }
+
+        string safeName = string.IsNullOrWhiteSpace(RepositoryName)
+            ? new DirectoryInfo(RepositoryRoot).Name
+            : RepositoryName;
+        string combined = Path.Combine(RepositoryRoot, WorktreeRoot, safeName);
+        return Path.GetFullPath(combined);
+    }
+
+    public string ResolveDatabasePath()
+    {
+        string baseDataDir = Path.IsPathRooted(DataDirectory)
+            ? DataDirectory
+            : Path.Combine(RepositoryRoot, DataDirectory);
+        string fullDir = Path.GetFullPath(baseDataDir);
+        Directory.CreateDirectory(fullDir);
+        return Path.Combine(fullDir, BoardCoreConsts.DEFAULT_DATABASE_FILE_NAME);
+    }
+
+    public IReadOnlyList<string> ResolveVerifyCommands(string? verifyPreset)
+    {
+        if (string.Equals(verifyPreset, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))
+        {
+            return [];
+        }
+
+        if (!string.IsNullOrWhiteSpace(verifyPreset) &&
+            !string.Equals(verifyPreset, BoardCoreConsts.VERIFY_PRESET_DEFAULT, StringComparison.OrdinalIgnoreCase) &&
+            VerifyPresets.TryGetValue(verifyPreset, out List<string>? presetCommands))
+        {
+            return presetCommands;
+        }
+
+        return VerifyCommands;
+    }
+}

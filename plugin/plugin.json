@@ -1,0 +1,12 @@
+{
+  "name": "agent-board",
+  "displayName": "AgentBoard 任务编排看板",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "连接本地 AgentBoard 任务编排看板：支持侧边栏可视化管理工单、讨论后由 AI 建单、Plan-only 人工审阅与 Worktree 自动验证合入。",
+  "suggestedPrompts": [
+    "打开 AgentBoard 任务看板",
+    "把我们刚讨论的需求拆分成带依赖关系的工单并发布到看板",
+    "创建一个仅制定方案（PlanOnly）的调研工单"
+  ]
+}

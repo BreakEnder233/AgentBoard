@@ -1,0 +1,127 @@
+using System.Diagnostics;
+using System.Text;
+using AgentBoard.Git.Models;
+
+namespace AgentBoard.Git.Services;
+
+public sealed class ProcessRunner : IProcessRunner
+{
+    public async Task<CommandExecutionResult> RunAsync(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        ProcessStartInfo startInfo = new()
+        {
+            FileName = fileName,
+            WorkingDirectory = workingDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        foreach (string argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        using Process process = new() { StartInfo = startInfo };
+        process.Start();
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+
+        bool timedOut = false;
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            timedOut = true;
+            TryKillProcessTree(process);
+        }
+
+        string stdout = await SafeAwaitOutputAsync(stdoutTask).ConfigureAwait(false);
+        string stderr = await SafeAwaitOutputAsync(stderrTask).ConfigureAwait(false);
+
+        return new CommandExecutionResult
+        {
+            ExitCode = timedOut ? -1 : process.ExitCode,
+            StandardOutput = stdout,
+            StandardError = timedOut ? $"{stderr}\n命令执行超时（超过 {timeout.TotalSeconds:F0} 秒）。".Trim() : stderr,
+            TimedOut = timedOut
+        };
+    }
+
+    public Task<CommandExecutionResult> RunShellCommandAsync(
+        string shellCommand,
+        string workingDirectory,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            string shellExe = ResolveWindowsShell();
+            string[] args = string.Equals(shellExe, "cmd.exe", StringComparison.OrdinalIgnoreCase)
+                ? ["/c", shellCommand]
+                : ["-NoProfile", "-Command", shellCommand];
+            return RunAsync(shellExe, args, workingDirectory, timeout, cancellationToken);
+        }
+
+        return RunAsync("/bin/bash", ["-lc", shellCommand], workingDirectory, timeout, cancellationToken);
+    }
+
+    private static string ResolveWindowsShell()
+    {
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string pwshCandidate = Path.Combine(dir.Trim(), "pwsh.exe");
+                if (File.Exists(pwshCandidate))
+                {
+                    return pwshCandidate;
+                }
+            }
+        }
+
+        return "powershell.exe";
+    }
+
+    private static void TryKillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch
+        {
+            // 进程可能在终止瞬间已自行退出。
+        }
+    }
+
+    private static async Task<string> SafeAwaitOutputAsync(Task<string> outputTask)
+    {
+        try
+        {
+            return await outputTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+}

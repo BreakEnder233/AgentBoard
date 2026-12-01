@@ -1,0 +1,205 @@
+using System.Text;
+using System.Text.Json;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
+
+namespace AgentBoard.Adapters.Antigravity;
+
+public sealed class AntigravityHarnessAdapter : IHarnessAdapter
+{
+    private readonly AntigravityConnectionStore _connectionStore;
+    private readonly HttpClient _httpClient;
+
+    public AntigravityHarnessAdapter(AntigravityConnectionStore connectionStore, HttpClient httpClient)
+    {
+        _connectionStore = connectionStore;
+        _httpClient = httpClient;
+    }
+
+    public string Name => AdapterConsts.ADAPTER_ANTIGRAVITY;
+
+    public bool IsAvailable => _connectionStore.GetSnapshot().IsConfigured;
+
+    public string StatusSummary
+    {
+        get
+        {
+            AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+            if (!info.IsConfigured)
+            {
+                return "未连接（请在 Antigravity 中启用插件或上报连接信息）";
+            }
+
+            string projectPart = string.IsNullOrWhiteSpace(info.ProjectId) ? "默认项目" : info.ProjectId;
+            return $"已连接 {info.LsAddress}（项目：{projectPart}）";
+        }
+    }
+
+    public async Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured)
+        {
+            throw new InvalidOperationException("Antigravity 适配器尚未连接到本地语言服务器。");
+        }
+
+        Dictionary<string, object?> payload = new()
+        {
+            ["title"] = request.SessionTitle,
+            ["model"] = string.IsNullOrWhiteSpace(request.Task.Model) ? "pro" : request.Task.Model,
+            ["tags"] = request.Tags,
+            ["prompt"] = new[]
+            {
+                new Dictionary<string, string> { ["text"] = request.Prompt }
+            }
+        };
+
+        if (!string.IsNullOrWhiteSpace(info.ProjectId))
+        {
+            payload["projectId"] = info.ProjectId;
+            if (!string.IsNullOrWhiteSpace(info.EnvironmentId))
+            {
+                payload["environmentId"] = info.EnvironmentId;
+            }
+        }
+
+        using JsonDocument responseDoc = await PostConnectAsync(info, AdapterConsts.PATH_CREATE_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
+        string? conversationId = null;
+        if (responseDoc.RootElement.TryGetProperty("conversation", out JsonElement convEl) &&
+            convEl.TryGetProperty("id", out JsonElement idEl))
+        {
+            conversationId = idEl.GetString();
+        }
+
+        if (string.IsNullOrWhiteSpace(conversationId))
+        {
+            throw new InvalidOperationException("Antigravity CreateConversation 未返回有效的 conversation.id。");
+        }
+
+        return new AdapterLaunchResult
+        {
+            SessionId = conversationId,
+            SessionTitle = request.SessionTitle,
+            OpenHint = BuildSessionOpenHint(conversationId)
+        };
+    }
+
+    public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.Unknown,
+                OpenHint = BuildSessionOpenHint(sessionId)
+            };
+        }
+
+        Dictionary<string, object?> payload = new()
+        {
+            ["conversationId"] = sessionId
+        };
+
+        using JsonDocument responseDoc = await PostConnectAsync(info, AdapterConsts.PATH_GET_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
+        JsonElement root = responseDoc.RootElement;
+        if (root.TryGetProperty("conversation", out JsonElement wrapped))
+        {
+            root = wrapped;
+        }
+
+        Enum_SessionRunState runState = Enum_SessionRunState.Unknown;
+        string? summary = null;
+        if (root.TryGetProperty("state", out JsonElement stateEl))
+        {
+            if (stateEl.TryGetProperty("runState", out JsonElement runStateEl))
+            {
+                runState = ParseRunState(runStateEl.GetString());
+            }
+
+            if (stateEl.TryGetProperty("summary", out JsonElement summaryEl))
+            {
+                summary = summaryEl.GetString();
+            }
+        }
+
+        return new AdapterSessionStatus
+        {
+            RunState = runState,
+            Summary = summary,
+            OpenHint = BuildSessionOpenHint(sessionId)
+        };
+    }
+
+    public async Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        Dictionary<string, object?> payload = new()
+        {
+            ["conversationId"] = sessionId,
+            ["annotations"] = new Dictionary<string, object?>
+            {
+                ["archived"] = true,
+                ["tags"] = new[] { AdapterConsts.TAG_AGENT_BOARD, "cancelled" }
+            }
+        };
+
+        try
+        {
+            using JsonDocument _ = await PostConnectAsync(info, AdapterConsts.PATH_UPDATE_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public string BuildSessionOpenHint(string sessionId)
+    {
+        return string.IsNullOrWhiteSpace(sessionId) ? string.Empty : $"conversation://{sessionId}";
+    }
+
+    private async Task<JsonDocument> PostConnectAsync(
+        AntigravityConnectionInfo info,
+        string path,
+        object payload,
+        CancellationToken cancellationToken)
+    {
+        string url = $"http://{info.LsAddress}{path}";
+        string json = JsonSerializer.Serialize(payload);
+
+        using HttpRequestMessage message = new(HttpMethod.Post, url)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+        message.Headers.Add(AdapterConsts.HEADER_CONNECT_PROTOCOL_VERSION, AdapterConsts.HEADER_CONNECT_PROTOCOL_VALUE);
+        message.Headers.Add(AdapterConsts.HEADER_ANTIGRAVITY_CSRF, info.CsrfToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
+        string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"调用 Antigravity 接口失败（HTTP {(int)response.StatusCode}）：{body}");
+        }
+
+        return JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+    }
+
+    private static Enum_SessionRunState ParseRunState(string? rawState)
+    {
+        return rawState switch
+        {
+            "RUN_STATE_IDLE" => Enum_SessionRunState.Idle,
+            "RUN_STATE_RUNNING" => Enum_SessionRunState.Running,
+            "RUN_STATE_CANCELLING" => Enum_SessionRunState.Cancelling,
+            _ => Enum_SessionRunState.Unknown
+        };
+    }
+}

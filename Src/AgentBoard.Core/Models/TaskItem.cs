@@ -1,0 +1,32 @@
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+
+namespace AgentBoard.Core.Models;
+
+public sealed class TaskItem
+{
+    public long Id { get; set; }
+    public string Title { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
+    public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public Enum_TaskStatus Status { get; set; } = Enum_TaskStatus.Draft;
+    public bool AutoMerge { get; set; } = true;
+    public string AdapterName { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
+    public string Model { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;
+    public string VerifyPreset { get; set; } = BoardCoreConsts.VERIFY_PRESET_DEFAULT;
+    public string? SessionId { get; set; }
+    public string? SessionTitle { get; set; }
+    public string? BranchName { get; set; }
+    public string? WorktreePath { get; set; }
+    public string? PlanSummary { get; set; }
+    public string? PlanDocPath { get; set; }
+    public string? CompletionSummary { get; set; }
+    public string? MergedCommitHash { get; set; }
+    public string? LastError { get; set; }
+    public int RetryCount { get; set; }
+    public List<long> DependencyIds { get; set; } = [];
+    public DateTimeOffset CreatedAtUtc { get; set; }
+    public DateTimeOffset UpdatedAtUtc { get; set; }
+    public DateTimeOffset? CompletedAtUtc { get; set; }
+}

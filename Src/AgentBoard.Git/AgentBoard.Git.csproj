@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>AgentBoard.Git</RootNamespace>
+    <AssemblyName>AgentBoard.Git</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AgentBoard.Core\AgentBoard.Core.csproj" />
+  </ItemGroup>
+
+</Project>

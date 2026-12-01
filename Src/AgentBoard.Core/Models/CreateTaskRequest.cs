@@ -1,0 +1,18 @@
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+
+namespace AgentBoard.Core.Models;
+
+public sealed class CreateTaskRequest
+{
+    public string Title { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
+    public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public bool? AutoMerge { get; set; }
+    public string? AdapterName { get; set; }
+    public string? Model { get; set; }
+    public string? VerifyPreset { get; set; }
+    public List<long> DependencyIds { get; set; } = [];
+    public bool PublishImmediately { get; set; } = true;
+}

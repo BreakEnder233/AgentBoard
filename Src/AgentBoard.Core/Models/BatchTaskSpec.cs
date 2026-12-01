@@ -1,0 +1,20 @@
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+
+namespace AgentBoard.Core.Models;
+
+public sealed class BatchTaskSpec
+{
+    public string TempKey { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
+    public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public bool? AutoMerge { get; set; }
+    public string? AdapterName { get; set; }
+    public string? Model { get; set; }
+    public string? VerifyPreset { get; set; }
+    public List<long> ExistingDependencyIds { get; set; } = [];
+    public List<string> DependsOnTempKeys { get; set; } = [];
+    public bool PublishImmediately { get; set; }
+}

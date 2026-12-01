@@ -1,0 +1,260 @@
+using System.Text.Json;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
+using AgentBoard.Git.Models;
+using AgentBoard.Git.Services;
+using AgentBoard.Server.Mcp;
+using AgentBoard.Server.Services;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AgentBoard.Tests;
+
+public sealed class McpAndCoordinatorIntegrationTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly TaskBoardService _boardService;
+    private readonly FakeGitWorkspaceManager _fakeGit;
+    private readonly FakeHarnessAdapter _fakeAdapter;
+    private readonly TaskExecutionCoordinator _coordinator;
+    private readonly BoardMcpToolDispatcher _mcp;
+
+    public McpAndCoordinatorIntegrationTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), "AgentBoardMcpTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "McpRepo",
+            RepositoryRoot = _tempDir,
+            DataDirectory = _tempDir,
+            DefaultAdapter = "fake",
+            MaxConcurrency = 2,
+            MaxMergeRetries = 1
+        };
+
+        SqliteTaskRepository repository = new(config.ResolveDatabasePath());
+        repository.Initialize();
+        _boardService = new TaskBoardService(repository, config, new BoardChangeNotifier());
+        _fakeGit = new FakeGitWorkspaceManager();
+        _fakeAdapter = new FakeHarnessAdapter("fake");
+        HarnessAdapterRegistry registry = new([_fakeAdapter]);
+        _coordinator = new TaskExecutionCoordinator(_boardService, _fakeGit, registry, NullLogger<TaskExecutionCoordinator>.Instance);
+        _mcp = new BoardMcpToolDispatcher(_boardService, _coordinator, registry);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // 忽略临时文件句柄延迟释放。
+        }
+    }
+
+    [Fact]
+    public async Task McpBatchCreateAndPlanToMergeLifecycle_WorksEndToEnd()
+    {
+        string batchRpc = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_create_task_batch",
+                arguments = new
+                {
+                    tasks = new object[]
+                    {
+                        new { tempKey = "design", title = "协议设计", executionMode = "PlanOnly", priority = 90, publishImmediately = true },
+                        new { tempKey = "impl", title = "客户端实现", dependsOnTempKeys = new[] { "design" }, priority = 80, publishImmediately = true }
+                    }
+                }
+            }
+        });
+
+        string? batchResp = await _mcp.HandleJsonRpcAsync(batchRpc, CancellationToken.None);
+        Assert.NotNull(batchResp);
+        using (JsonDocument doc = JsonDocument.Parse(batchResp))
+        {
+            Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+
+        TaskItem? claimed = _boardService.TryClaimNextQueuedTask(_coordinator.IsAdapterAvailable);
+        Assert.NotNull(claimed);
+        await _coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+        Assert.Single(_fakeAdapter.LaunchRequests);
+        Assert.Equal(Enum_TaskStatus.Planning, _boardService.GetTaskDetail(claimed.Id)!.Task.Status);
+
+        await CallMcpToolAsync("board_submit_plan", new { taskId = claimed.Id, summary = "已规划协议字段", planDocPath = "Temp/protocol.md" });
+        Assert.Equal(Enum_TaskStatus.PlanReady, _boardService.GetTaskDetail(claimed.Id)!.Task.Status);
+
+        await CallMcpToolAsync("board_start_implementation", new { taskId = claimed.Id });
+        TaskItem running = _boardService.GetTaskDetail(claimed.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Running, running.Status);
+        Assert.Equal("task/t-1", running.BranchName);
+
+        await CallMcpToolAsync("board_submit_for_merge", new { taskId = claimed.Id, summary = "已完成协议与测试" });
+        await _coordinator.ProcessMergeAsync(_boardService.PeekNextMergeTask()!, CancellationToken.None);
+
+        TaskItem doneDesign = _boardService.GetTaskDetail(1)!.Task;
+        TaskItem unlockedImpl = _boardService.GetTaskDetail(2)!.Task;
+        Assert.Equal(Enum_TaskStatus.Done, doneDesign.Status);
+        Assert.Equal("deadbeef001", doneDesign.MergedCommitHash);
+        Assert.Equal(Enum_TaskStatus.Queued, unlockedImpl.Status);
+    }
+
+    [Fact]
+    public async Task MergeFailure_AutoRetriesOnceAndThenMarksFailed()
+    {
+        _fakeGit.NextMergeResult = new MergeExecutionResult
+        {
+            Succeeded = false,
+            FailureReason = "构建失败",
+            OutputLog = "CS0103 error"
+        };
+
+        TaskItem task = _boardService.CreateTask(new CreateTaskRequest { Title = "易错任务", PublishImmediately = true });
+        TaskItem claimed = _boardService.TryClaimNextQueuedTask(_coordinator.IsAdapterAvailable)!;
+        await _coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        // 第一次提交合并失败 -> 在重试额度内（MaxMergeRetries=1），自动拉起修复会话并回到 Running。
+        _boardService.MarkSubmittedForMerge(task.Id, "第一次交卷");
+        await _coordinator.ProcessMergeAsync(_boardService.PeekNextMergeTask()!, CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Running, _boardService.GetTaskDetail(task.Id)!.Task.Status);
+        Assert.Equal(2, _fakeAdapter.LaunchRequests.Count);
+
+        // 第二次提交合并仍失败 -> 超过重试上限，标记为 Failed 不再自动重试。
+        _boardService.MarkSubmittedForMerge(task.Id, "第二次交卷");
+        await _coordinator.ProcessMergeAsync(_boardService.PeekNextMergeTask()!, CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Failed, _boardService.GetTaskDetail(task.Id)!.Task.Status);
+        Assert.Equal(2, _fakeAdapter.LaunchRequests.Count);
+    }
+
+    [Fact]
+    public async Task McpApp_ExposesResourcesEntrypointsAndSelfContainedHtml()
+    {
+        string initResp = (await _mcp.HandleJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""",
+            CancellationToken.None))!;
+        using (JsonDocument initDoc = JsonDocument.Parse(initResp))
+        {
+            Assert.True(initDoc.RootElement.GetProperty("result").GetProperty("capabilities").TryGetProperty("resources", out _));
+        }
+
+        string listToolsResp = (await _mcp.HandleJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""",
+            CancellationToken.None))!;
+        using (JsonDocument toolsDoc = JsonDocument.Parse(listToolsResp))
+        {
+            JsonElement openTool = toolsDoc.RootElement.GetProperty("result").GetProperty("tools")
+                .EnumerateArray()
+                .First(t => t.GetProperty("name").GetString() == "open_agent_board");
+            JsonElement meta = openTool.GetProperty("_meta");
+            Assert.Equal("ui://agentboard/board.html", meta.GetProperty("ui").GetProperty("resourceUri").GetString());
+            Assert.Equal(2, meta.GetProperty("com.google.antigravity/ui").GetProperty("entrypoints").GetArrayLength());
+        }
+
+        string readResp = (await _mcp.HandleJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agentboard/board.html"}}""",
+            CancellationToken.None))!;
+        using (JsonDocument resDoc = JsonDocument.Parse(readResp))
+        {
+            JsonElement item = resDoc.RootElement.GetProperty("result").GetProperty("contents")[0];
+            Assert.Equal("text/html;profile=mcp-app", item.GetProperty("mimeType").GetString());
+            string html = item.GetProperty("text").GetString()!;
+            Assert.Contains("AgentBoard", html);
+            Assert.Contains("<script>", html);
+        }
+    }
+
+    private async Task CallMcpToolAsync(string name, object arguments)
+    {
+        string rpc = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = Guid.NewGuid().ToString("N"),
+            method = "tools/call",
+            @params = new { name, arguments }
+        });
+
+        string? resp = await _mcp.HandleJsonRpcAsync(rpc, CancellationToken.None);
+        Assert.NotNull(resp);
+        using JsonDocument doc = JsonDocument.Parse(resp);
+        Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), resp);
+    }
+
+    private sealed class FakeGitWorkspaceManager : IGitWorkspaceManager
+    {
+        public MergeExecutionResult NextMergeResult { get; set; } = new()
+        {
+            Succeeded = true,
+            MergedCommitHash = "deadbeef001",
+            PushedToRemote = true
+        };
+
+        public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(new WorktreeLease
+            {
+                BranchName = $"task/t-{taskId}",
+                WorktreePath = $"D:/fake-wt/t-{taskId}",
+                BaseCommitHash = "0000000000"
+            });
+        }
+
+        public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken)
+        {
+            return Task.CompletedTask;
+        }
+
+        public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(NextMergeResult);
+        }
+    }
+
+    private sealed class FakeHarnessAdapter(string name) : IHarnessAdapter
+    {
+        public List<AdapterLaunchRequest> LaunchRequests { get; } = [];
+        public string Name { get; } = name;
+        public bool IsAvailable => true;
+        public string StatusSummary => "模拟可用";
+
+        public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+        {
+            LaunchRequests.Add(request);
+            string id = $"sess-{LaunchRequests.Count}";
+            return Task.FromResult(new AdapterLaunchResult
+            {
+                SessionId = id,
+                SessionTitle = request.SessionTitle,
+                OpenHint = $"fake://{id}"
+            });
+        }
+
+        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Running });
+        }
+
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(true);
+        }
+
+        public string BuildSessionOpenHint(string sessionId) => $"fake://{sessionId}";
+    }
+}

@@ -1,0 +1,102 @@
+using System.Text;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+
+namespace AgentBoard.Adapters.Prompts;
+
+public static class TaskPromptBuilder
+{
+    public static string BuildSessionTitle(TaskItem task)
+    {
+        string modePrefix = task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "Plan" : "Dev";
+        return $"[#{task.Id}][{modePrefix}] {task.Title}";
+    }
+
+    public static string BuildInitialPrompt(
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        string? worktreePath,
+        string? branchName)
+    {
+        TaskItem task = detail.Task;
+        StringBuilder sb = new();
+
+        sb.AppendLine($"你正在执行项目看板工单 **#{task.Id}：{task.Title}**。");
+        sb.AppendLine($"- 仓库：{config.RepositoryName}（主分支：`{config.BaseBranch}`）");
+        sb.AppendLine($"- 优先级：{task.Priority}");
+        sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发并提交合并（AutoImplement）")}");
+        sb.AppendLine();
+        sb.AppendLine("## 任务需求");
+        sb.AppendLine(string.IsNullOrWhiteSpace(task.Description) ? "（无额外描述，请按标题与代码上下文处理）" : task.Description);
+
+        if (detail.Prerequisites.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 前置已完成工单交付记录");
+            foreach (PrerequisiteHandoff pre in detail.Prerequisites)
+            {
+                string hashPart = string.IsNullOrWhiteSpace(pre.MergedCommitHash) ? "无" : pre.MergedCommitHash[..Math.Min(12, pre.MergedCommitHash.Length)];
+                sb.AppendLine($"- 工单 #{pre.TaskId}《{pre.Title}》（提交：`{hashPart}`）：{pre.CompletionSummary ?? "已完成合入"}");
+            }
+        }
+
+        sb.AppendLine();
+        if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
+        {
+            AppendPlanOnlyInstructions(sb, task, config);
+        }
+        else
+        {
+            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName);
+        }
+
+        return sb.ToString();
+    }
+
+    public static string BuildMergeRetryPrompt(TaskItem task, string failureReason, string outputLog)
+    {
+        StringBuilder sb = new();
+        sb.AppendLine($"工单 **#{task.Id}：{task.Title}** 在串行合并与验证阶段失败，需要修复后重新提交。");
+        sb.AppendLine($"- 专属 Worktree 目录：`{task.WorktreePath}`");
+        sb.AppendLine($"- 专属分支：`{task.BranchName}`");
+        sb.AppendLine($"- 失败原因：{failureReason}");
+        sb.AppendLine();
+        sb.AppendLine("## 失败日志摘录");
+        sb.AppendLine("```text");
+        sb.AppendLine(outputLog);
+        sb.AppendLine("```");
+        sb.AppendLine();
+        sb.AppendLine("## 修复步骤");
+        sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
+        sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
+        sb.AppendLine("3. 修复问题并重新运行构建与测试，确保零警告零错误，提交 `git commit`。");
+        sb.AppendLine($"4. 完成后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列。");
+        return sb.ToString();
+    }
+
+    private static void AppendPlanOnlyInstructions(StringBuilder sb, TaskItem task, BoardProjectConfig config)
+    {
+        sb.AppendLine("## 执行要求（仅制定方案模式）");
+        sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行 git 提交。**");
+        sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险与验证计划。");
+        sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
+        sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
+        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 由看板自动验证并合入 `{config.BaseBranch}`。");
+    }
+
+    private static void AppendAutoImplementInstructions(
+        StringBuilder sb,
+        TaskItem task,
+        BoardProjectConfig config,
+        string? worktreePath,
+        string? branchName)
+    {
+        sb.AppendLine("## 执行要求（自动开发模式）");
+        sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
+        sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`；合并与推送由看板串行合并队列统一完成。");
+        sb.AppendLine("3. 完成功能并跑通编译、测试与仓库质量检查后，请在 Worktree 内执行 `git add` 与 `git commit` 确保工作区干净。");
+        sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 交卷。");
+        sb.AppendLine($"5. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}, reason=\"...\")` 通知人工介入。");
+    }
+}

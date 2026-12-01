@@ -1,0 +1,7 @@
+namespace AgentBoard.Core.Enums;
+
+public enum Enum_ExecutionMode
+{
+    AutoImplement = 0,
+    PlanOnly = 1
+}
