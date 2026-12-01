@@ -12,7 +12,9 @@ public interface ITaskRepository
     long InsertTask(TaskItem item);
     void UpdateTask(TaskItem item);
     void ReplaceDependencies(long taskId, IReadOnlyList<long> dependencyIds);
+    void ReplaceTaskTags(long taskId, IReadOnlyList<long> tagIds);
     void RemoveDependencyEdge(long taskId, long dependsOnTaskId);
     void AppendEvent(long taskId, Enum_EventKind kind, string message, string? detail = null);
+    void RecordStageTransition(long taskId, Enum_TaskStatus? newStatus, DateTimeOffset atUtc, string? note = null);
     void ExecuteInTransaction(Action action);
 }

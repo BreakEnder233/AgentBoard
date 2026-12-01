@@ -125,6 +125,49 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         Assert.Contains("验证失败", verifyResult.FailureReason);
     }
 
+    [Fact]
+    public async Task InspectCommits_BranchDelivery_AndOrphanWorktreeCleanup_WorkEndToEnd()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        BoardProjectConfig config = BuildConfig();
+        GitWorkspaceManager manager = new(config, _runner);
+
+        WorktreeLease lease = await manager.CreateTaskWorktreeAsync(20, CancellationToken.None);
+        TaskItem task = BuildTask(20, lease);
+        task.AutoMerge = false;
+        task.Status = Enum_TaskStatus.Running;
+
+        // 未提交时，Inspect 应发现脏文件，且分支交付校验应拒绝。
+        await File.WriteAllTextAsync(Path.Combine(lease.WorktreePath, "sprite.txt"), "pixel-data\n");
+        TaskCommitInspection dirtyInspect = await manager.InspectTaskCommitsAsync(task, 10, includeDiffStat: true, CancellationToken.None);
+        Assert.True(dirtyInspect.WorktreeExists);
+        Assert.Single(dirtyInspect.DirtyFiles);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.VerifyBranchReadyForDeliveryAsync(task, CancellationToken.None));
+
+        // 提交后，Inspect 应返回提交与改动统计，分支交付返回 commit hash。
+        await CommitAllAsync(lease.WorktreePath, "generate sprite asset");
+        string deliveredHash = await manager.VerifyBranchReadyForDeliveryAsync(task, CancellationToken.None);
+        Assert.False(string.IsNullOrWhiteSpace(deliveredHash));
+
+        TaskCommitInspection cleanInspect = await manager.InspectTaskCommitsAsync(task, 10, includeDiffStat: true, CancellationToken.None);
+        Assert.Empty(cleanInspect.DirtyFiles);
+        Assert.Equal(1, cleanInspect.AheadCount);
+        Assert.Single(cleanInspect.Commits);
+        Assert.Contains("sprite.txt", cleanInspect.DiffStat);
+
+        // 标记终态后，残留 Worktree 检测应发现它，并可一键清理。
+        task.Status = Enum_TaskStatus.Done;
+        task.DeliveredBranchHash = deliveredHash;
+        Dictionary<long, TaskItem> map = new() { [task.Id] = task };
+        IReadOnlyList<OrphanWorktreeInfo> orphans = await manager.ListOrphanWorktreesAsync(map, CancellationToken.None);
+        Assert.Single(orphans);
+        Assert.Equal(20, orphans[0].ParsedTaskId);
+
+        int cleaned = await manager.CleanupOrphanWorktreesAsync(orphans, deleteBranches: true, CancellationToken.None);
+        Assert.Equal(1, cleaned);
+        Assert.False(Directory.Exists(lease.WorktreePath));
+    }
+
     private BoardProjectConfig BuildConfig()
     {
         return new BoardProjectConfig

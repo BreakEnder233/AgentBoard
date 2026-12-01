@@ -7,6 +7,7 @@ public sealed class CreateTaskRequest
 {
     public string Title { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
+    public long? ParentTaskId { get; set; }
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
     public bool? AutoMerge { get; set; }
@@ -14,5 +15,6 @@ public sealed class CreateTaskRequest
     public string? Model { get; set; }
     public string? VerifyPreset { get; set; }
     public List<long> DependencyIds { get; set; } = [];
+    public List<long> TagIds { get; set; } = [];
     public bool PublishImmediately { get; set; } = true;
 }

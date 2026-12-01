@@ -36,22 +36,26 @@ public static class McpToolCatalog
             {
                 name = "open_agent_board",
                 title = "AgentBoard",
-                description = "打开 AgentBoard 任务编排看板界面，查看工单进度、依赖关系、方案审批与合并队列。",
-                inputSchema = new
-                {
-                    type = "object",
-                    properties = new { }
-                },
+                description = "打开 AgentBoard 任务编排看板界面，查看工单进度、时间并行度、依赖树、标签管理、方案审批与工单信箱。",
+                inputSchema = new { type = "object", properties = new { } },
                 _meta = paneEntrypointMeta
             },
             new
             {
                 name = "board_get_snapshot",
-                description = "获取看板完整快照、适配器就绪状态与配置信息（供看板界面调用）。",
+                description = "获取看板完整快照、标签树、模型表、适配器状态与运行期配置（供看板界面调用）。",
                 inputSchema = new
                 {
                     type = "object",
-                    properties = new { }
+                    properties = new
+                    {
+                        fromUtc = new { type = "string", description = "起始时间（ISO-8601）" },
+                        toUtc = new { type = "string", description = "结束时间（ISO-8601）" },
+                        filterTerminalOnly = new { type = "boolean", description = "时间筛选是否仅过滤已终结工单（默认 true）" },
+                        search = new { type = "string", description = "按编号、标题、描述或提交哈希过滤" },
+                        tagIds = new { type = "array", items = new { type = "integer" }, description = "按标签筛选" },
+                        includeChildTags = new { type = "boolean", description = "是否包含子标签（默认 true）" }
+                    }
                 },
                 _meta = appOnlyMeta
             },
@@ -79,9 +83,37 @@ public static class McpToolCatalog
                 {
                     type = "object",
                     required = new[] { "taskId" },
+                    properties = new { taskId = new { type = "integer", description = "工单编号" } }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
+                name = "board_update_runtime",
+                description = "运行期调整自动派发开关或并发上限（供看板界面调用）。",
+                inputSchema = new
+                {
+                    type = "object",
                     properties = new
                     {
-                        taskId = new { type = "integer", description = "工单编号" }
+                        dispatchPaused = new { type = "boolean", description = "是否暂停自动派发新任务" },
+                        maxConcurrency = new { type = "integer", description = "运行期并发上限（1-32）" }
+                    }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
+                name = "board_manage_worktrees",
+                description = "扫描或清理已终结/无主工单残留的 Worktree（供看板界面调用）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "list", "cleanup" } },
+                        worktreePaths = new { type = "array", items = new { type = "string" } },
+                        deleteBranches = new { type = "boolean" }
                     }
                 },
                 _meta = appOnlyMeta
@@ -89,38 +121,38 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_tasks",
-                description = "列出当前项目看板上的工单列表（可按状态筛选），便于了解现有任务 ID、优先级、状态与合入提交哈希。",
+                description = "列出项目看板上的工单列表，支持按状态、时间范围、标签树、父工单与关键词筛选。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
-                        status = new
-                        {
-                            type = "string",
-                            description = "可选状态过滤：Draft/Blocked/Queued/Planning/PlanReady/Running/MergeQueued/Done/Failed/Cancelled"
-                        }
+                        status = new { type = "string", description = "状态过滤：Draft/Blocked/Queued/Planning/PlanReady/Running/Waiting/MergeQueued/Done/Failed/Cancelled" },
+                        fromUtc = new { type = "string", description = "起始时间（ISO-8601）" },
+                        toUtc = new { type = "string", description = "结束时间（ISO-8601）" },
+                        filterTerminalOnly = new { type = "boolean", description = "时间筛选是否仅过滤已终结工单（默认 true）" },
+                        search = new { type = "string", description = "关键词或工单编号" },
+                        tagIds = new { type = "array", items = new { type = "integer" }, description = "标签 ID 列表" },
+                        includeChildTags = new { type = "boolean", description = "按标签筛选时是否包含子标签（默认 true）" },
+                        parentTaskId = new { type = "integer", description = "仅列出指定父工单下的子工单" }
                     }
                 }
             },
             new
             {
                 name = "board_get_task",
-                description = "获取指定工单的完整详情，包括需求说明、前置工单交付摘要与提交哈希、后置依赖、Worktree 路径和事件历史。",
+                description = "获取指定工单的完整详情，包括父子工单、标签、各阶段耗时、前置交付、Worktree、事件历史与未读信箱消息。",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "taskId" },
-                    properties = new
-                    {
-                        taskId = new { type = "integer", description = "工单编号" }
-                    }
+                    properties = new { taskId = new { type = "integer", description = "工单编号" } }
                 }
             },
             new
             {
                 name = "board_create_task",
-                description = "在看板上新建一条工单。和用户讨论完需求后调用此工具发布任务或保存为草稿。",
+                description = "在看板上新建一条工单（支持指定父工单 parentTaskId 派发子单、打标签与选择合入或分支交付模式）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -129,12 +161,15 @@ public static class McpToolCatalog
                     {
                         title = new { type = "string", description = "简洁明确的工单标题" },
                         description = new { type = "string", description = "详细需求说明、验收标准与背景约束" },
+                        parentTaskId = new { type = "integer", description = "可选父工单编号（用于派发子单，与标签树独立）" },
                         priority = new { type = "integer", description = "优先级（0-1000，越大越优先，默认 50）" },
-                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" }, description = "AutoImplement=自动开发并合入；PlanOnly=仅出方案等用户确认" },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" }, description = "AutoImplement=自动开发；PlanOnly=仅出方案等确认" },
+                        autoMerge = new { type = "boolean", description = "true=验证并合入主分支；false=保留在任务分支待母单或人工验收" },
                         dependencyIds = new { type = "array", items = new { type = "integer" }, description = "前置工单编号列表" },
+                        tagIds = new { type = "array", items = new { type = "integer" }, description = "工单类型标签 ID 列表" },
                         publishImmediately = new { type = "boolean", description = "true=立即发布进入调度；false=先存为草稿（默认 false）" },
-                        adapterName = new { type = "string", description = "可选执行器名（如 antigravity/claude-code/codex）" },
-                        model = new { type = "string", description = "可选模型档位或名称（如 pro/flash）" },
+                        adapterName = new { type = "string", description = "可选运行环境名（默认 antigravity）" },
+                        model = new { type = "string", description = "可选模型档位或 ID（如 pro/flash/flash_lite）" },
                         verifyPreset = new { type = "string", description = "可选验证预设（default/skip 或项目自定义预设名）" }
                     }
                 }
@@ -142,7 +177,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task_batch",
-                description = "一次性原子创建一组带有前后依赖关系的工单。通过 tempKey 与 dependsOnTempKeys 在同一批内表达依赖图，自动校验无环。",
+                description = "一次性原子创建一组带有前后依赖或父子关系的工单，自动校验无环。",
                 inputSchema = new
                 {
                     type = "object",
@@ -152,21 +187,24 @@ public static class McpToolCatalog
                         tasks = new
                         {
                             type = "array",
-                            description = "要创建的工单数组",
                             items = new
                             {
                                 type = "object",
                                 required = new[] { "tempKey", "title" },
                                 properties = new
                                 {
-                                    tempKey = new { type = "string", description = "本批次内唯一临时键（如 step-1）" },
-                                    title = new { type = "string", description = "工单标题" },
-                                    description = new { type = "string", description = "工单详细说明与验收标准" },
-                                    priority = new { type = "integer", description = "优先级（0-1000，默认 50）" },
+                                    tempKey = new { type = "string" },
+                                    title = new { type = "string" },
+                                    description = new { type = "string" },
+                                    parentTaskId = new { type = "integer" },
+                                    parentTempKey = new { type = "string", description = "指向本批次中另一条父工单的 tempKey" },
+                                    priority = new { type = "integer" },
                                     executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
-                                    existingDependencyIds = new { type = "array", items = new { type = "integer" }, description = "依赖的已有工单 ID" },
-                                    dependsOnTempKeys = new { type = "array", items = new { type = "string" }, description = "依赖的本批次其他工单 tempKey" },
-                                    publishImmediately = new { type = "boolean", description = "是否立即发布（默认 false 存草稿）" },
+                                    autoMerge = new { type = "boolean" },
+                                    existingDependencyIds = new { type = "array", items = new { type = "integer" } },
+                                    dependsOnTempKeys = new { type = "array", items = new { type = "string" } },
+                                    tagIds = new { type = "array", items = new { type = "integer" } },
+                                    publishImmediately = new { type = "boolean" },
                                     adapterName = new { type = "string" },
                                     model = new { type = "string" },
                                     verifyPreset = new { type = "string" }
@@ -179,7 +217,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_attach_session",
-                description = "基于现有会话 ID 创建一张追踪工单（直接处于 Running 状态，不另开 Worktree 也不拉起新会话）。其他工单可将其设为前置依赖，并在其完成合并推送后自动或手动标记完成以解锁下游。",
+                description = "基于现有会话 ID 创建一张追踪工单（直接处于 Running 状态，不另开 Worktree 也不拉起新会话）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -187,18 +225,18 @@ public static class McpToolCatalog
                     properties = new
                     {
                         sessionId = new { type = "string", description = "现有会话 ID（例如 Antigravity conversationId）" },
-                        title = new { type = "string", description = "可选标题；留空时自动从目标会话读取标题" },
-                        description = new { type = "string", description = "可选说明" },
-                        priority = new { type = "integer", description = "优先级（0-1000，默认 50）" },
-                        adapterName = new { type = "string", description = "运行环境名（默认 antigravity）" },
-                        autoCompleteOnIdlePush = new { type = "boolean", description = "true=监听到会话空闲且主分支出现新提交时自动标记完成；false=等待人工或工具手动标为完成（默认 false）" }
+                        title = new { type = "string" },
+                        description = new { type = "string" },
+                        priority = new { type = "integer" },
+                        adapterName = new { type = "string" },
+                        autoCompleteOnIdlePush = new { type = "boolean" }
                     }
                 }
             },
             new
             {
                 name = "board_update_task",
-                description = "更新未终结工单的标题、说明、优先级、执行模式或前置依赖列表（自动校验无环并重算阻塞/就绪状态）。",
+                description = "更新未终结工单的标题、说明、优先级、模式、模型、标签、父工单、合入方式或前置依赖列表。",
                 inputSchema = new
                 {
                     type = "object",
@@ -208,76 +246,23 @@ public static class McpToolCatalog
                         taskId = new { type = "integer", description = "工单编号" },
                         title = new { type = "string" },
                         description = new { type = "string" },
+                        parentTaskId = new { type = "integer" },
+                        clearParentTaskId = new { type = "boolean" },
                         priority = new { type = "integer" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
-                        dependencyIds = new { type = "array", items = new { type = "integer" }, description = "完整替换前置工单 ID 列表" }
+                        autoMerge = new { type = "boolean" },
+                        adapterName = new { type = "string" },
+                        model = new { type = "string" },
+                        verifyPreset = new { type = "string" },
+                        dependencyIds = new { type = "array", items = new { type = "integer" } },
+                        tagIds = new { type = "array", items = new { type = "integer" } }
                     }
                 }
             },
             new
             {
                 name = "board_complete_task",
-                description = "将绑定现有会话或进行中的工单标记为已完成（可自动读取主分支最新提交哈希），并立即解锁所有依赖它的下游工单。",
-                inputSchema = new
-                {
-                    type = "object",
-                    required = new[] { "taskId" },
-                    properties = new
-                    {
-                        taskId = new { type = "integer", description = "工单编号" },
-                        commitHash = new { type = "string", description = "可选合入提交哈希；留空时自动读取当前主分支最新提交哈希" },
-                        summary = new { type = "string", description = "可选完成摘要（会传递给下游依赖工单）" }
-                    }
-                }
-            },
-            new
-            {
-                name = "board_bind_wait_session",
-                description = "将当前会话绑定到指定待执行工单上（WakeBoundSession 模式）。工单前置满足后将直接唤醒当前会话而不再新开会话；调用后会返回一条轻量后台等待命令，在当前会话后台运行该命令并结束本轮即可零消耗等待自动唤醒。",
-                inputSchema = new
-                {
-                    type = "object",
-                    required = new[] { "taskId", "sessionId" },
-                    properties = new
-                    {
-                        taskId = new { type = "integer", description = "目标工单编号（处于 Draft/Blocked/Queued/Failed）" },
-                        sessionId = new { type = "string", description = "当前会话 ID（可从环境变量 ANTIGRAVITY_CONVERSATION_ID 获取）" },
-                        sessionTitle = new { type = "string", description = "可选会话展示标题" }
-                    }
-                }
-            },
-            new
-            {
-                name = "board_switch_to_new_session",
-                description = "将绑定等待唤醒的工单改回“由调度器新开会话启动”模式（用于原会话离线或重启后的兜底）。",
-                inputSchema = new
-                {
-                    type = "object",
-                    required = new[] { "taskId" },
-                    properties = new
-                    {
-                        taskId = new { type = "integer", description = "工单编号" }
-                    }
-                }
-            },
-            new
-            {
-                name = "board_publish_task",
-                description = "将草稿状态的工单正式发布（无未完成前置时立即排队调度，否则进入阻塞等待前置完成）。",
-                inputSchema = new
-                {
-                    type = "object",
-                    required = new[] { "taskId" },
-                    properties = new
-                    {
-                        taskId = new { type = "integer", description = "工单编号" }
-                    }
-                }
-            },
-            new
-            {
-                name = "board_cancel_task",
-                description = "撤销未完成的工单，并可指定对下游依赖任务的处理策略。",
+                description = "将绑定现有会话或进行中的工单标记为已完成，并立即解锁下游工单。",
                 inputSchema = new
                 {
                     type = "object",
@@ -285,14 +270,63 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        cascadePolicy = new
-                        {
-                            type = "string",
-                            @enum = new[] { "KeepDependentsBlocked", "DetachDependents", "CancelDependents" },
-                            description = "对下游工单策略：保持阻塞 / 解除对此工单的依赖 / 连带取消全部下游"
-                        },
-                        cleanupWorktree = new { type = "boolean", description = "是否同时删除对应 Worktree 目录" },
-                        reason = new { type = "string", description = "撤销原因" }
+                        commitHash = new { type = "string" },
+                        summary = new { type = "string" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_bind_wait_session",
+                description = "将当前会话绑定到指定待执行工单上（WakeBoundSession 模式），前置满足后直接唤醒当前会话。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId", "sessionId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        sessionId = new { type = "string" },
+                        sessionTitle = new { type = "string" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_switch_to_new_session",
+                description = "将绑定等待唤醒的工单改回“由调度器新开会话启动”模式。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new { taskId = new { type = "integer" } }
+                }
+            },
+            new
+            {
+                name = "board_publish_task",
+                description = "将草稿状态的工单正式发布进入调度。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new { taskId = new { type = "integer" } }
+                }
+            },
+            new
+            {
+                name = "board_cancel_task",
+                description = "撤销未完成的工单，并指定下游依赖处理策略。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        cascadePolicy = new { type = "string", @enum = new[] { "KeepDependentsBlocked", "DetachDependents", "CancelDependents" } },
+                        cleanupWorktree = new { type = "boolean" },
+                        reason = new { type = "string" }
                     }
                 }
             },
@@ -307,29 +341,26 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        summary = new { type = "string", description = "方案核心摘要与关键改动点" },
-                        planDocPath = new { type = "string", description = "可选方案文档路径" }
+                        summary = new { type = "string" },
+                        planDocPath = new { type = "string" }
                     }
                 }
             },
             new
             {
                 name = "board_start_implementation",
-                description = "当用户在 Plan-only 会话中明确同意开工后调用：基于最新主分支创建专属 Worktree 并切为开发中状态，返回工作目录与分支名。",
+                description = "用户在 Plan-only 会话中同意开工后调用：创建专属 Worktree 并切为开发中状态。",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "taskId" },
-                    properties = new
-                    {
-                        taskId = new { type = "integer" }
-                    }
+                    properties = new { taskId = new { type = "integer" } }
                 }
             },
             new
             {
                 name = "board_submit_for_merge",
-                description = "在 Worktree 内完成编码、测试与 git commit 后调用，把工单送入串行合并与验证队列，自动 rebase、验证并推送主分支。",
+                description = "在 Worktree 内完成开发、测试与 git commit 后调用：AutoMerge=true 时进入串行合并队列；AutoMerge=false 时校验分支提交并标记为分支交付完成。如信箱存在未确认的紧急指令会先拦截提醒。",
                 inputSchema = new
                 {
                     type = "object",
@@ -337,7 +368,8 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        summary = new { type = "string", description = "改动说明与验证结果摘要（会传递给下游依赖工单）" }
+                        summary = new { type = "string" },
+                        acknowledgeMessages = new { type = "boolean", description = "若已查阅并处理未读指令，设为 true 放行提交" }
                     }
                 }
             },
@@ -352,7 +384,152 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        reason = new { type = "string", description = "阻塞原因与需要用户决断的问题" }
+                        reason = new { type = "string" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_manage_tags",
+                description = "管理树形工单类型标签（列出、创建、重命名/改父级/配默认模型与验证预设、删除）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "list", "create", "update", "delete" } },
+                        tagId = new { type = "integer" },
+                        name = new { type = "string" },
+                        parentId = new { type = "integer" },
+                        clearParentId = new { type = "boolean" },
+                        color = new { type = "string" },
+                        description = new { type = "string" },
+                        defaultModel = new { type = "string" },
+                        clearDefaultModel = new { type = "boolean" },
+                        defaultVerifyPreset = new { type = "string" },
+                        clearDefaultVerifyPreset = new { type = "boolean" },
+                        promptHint = new { type = "string" },
+                        clearPromptHint = new { type = "boolean" },
+                        sortOrder = new { type = "integer" },
+                        policy = new { type = "string", @enum = new[] { "PromoteChildren", "DeleteSubtree" } }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_list_models",
+                description = "查看各运行环境（如 antigravity）的可用模型表，或添加/移除自定义模型选项。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "list", "save", "delete" } },
+                        adapterName = new { type = "string" },
+                        modelId = new { type = "string" },
+                        displayName = new { type = "string" },
+                        description = new { type = "string" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_wait_tasks",
+                description = "当前工单进入限时等待状态（临时释放并发槽，默认 300 秒，最大 3600 秒），等待指定子单/协作工单完成或等待信箱消息；返回轻量后台等待命令，超时、目标完成、收到消息或用户强制唤醒时自动唤醒并吐出所有未读消息。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "callerTaskId" },
+                    properties = new
+                    {
+                        callerTaskId = new { type = "integer", description = "发起等待的当前工单编号" },
+                        targetTaskIds = new { type = "array", items = new { type = "integer" }, description = "等待的目标工单编号列表（可为空以仅等待信箱消息）" },
+                        mode = new { type = "string", @enum = new[] { "All", "Any" }, description = "All=全部目标完成后唤醒；Any=任一完成后唤醒" },
+                        timeoutSeconds = new { type = "integer", description = "最大等待秒数（默认 300，范围 10-3600）" },
+                        reason = new { type = "string", description = "等待原因说明" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_inspect_task_commits",
+                description = "只读检查指定工单的分支提交列表、领先/落后主干数、工作区未提交文件和变更文件统计。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        maxCommits = new { type = "integer", description = "最多返回提交条数（默认 20，最大 100）" },
+                        includeDiffStat = new { type = "boolean", description = "是否包含改动文件统计（默认 true）" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_send_message",
+                description = "通过工单持久化信箱向目标工单发送紧急协调消息（需求澄清、耦合预警、纠偏指令或回复）。目标若正在等待会实时唤醒，否则在调用工具/交卷前/超时唤醒时收到。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "targetTaskId", "content" },
+                    properties = new
+                    {
+                        targetTaskId = new { type = "integer", description = "接收消息的目标工单编号" },
+                        content = new { type = "string", description = "消息正文" },
+                        fromTaskId = new { type = "integer", description = "发送方工单编号（可选）" },
+                        fromSessionId = new { type = "string", description = "发送方会话 ID（可选）" },
+                        senderRole = new { type = "string", @enum = new[] { "User", "Agent", "System" } },
+                        kind = new { type = "string", @enum = new[] { "Instruction", "Question", "Reply", "Notice" } }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_list_messages",
+                description = "查看指定工单信箱中的消息记录，可选仅查看未读并标记已读或已确认。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        unreadOnly = new { type = "boolean" },
+                        markRead = new { type = "boolean", description = "读取后是否标为已读（默认 true）" },
+                        ackAll = new { type = "boolean", description = "是否同时将全部消息标为已确认（默认 false）" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_force_wake",
+                description = "强制唤醒处于等待状态的工单并立即吐出其未读信箱消息。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        reason = new { type = "string" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_get_timeline",
+                description = "获取指定时间窗口内的工单各阶段耗时段与时间-并行度统计曲线。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        fromUtc = new { type = "string" },
+                        toUtc = new { type = "string" },
+                        tagIds = new { type = "array", items = new { type = "integer" } },
+                        includeChildTags = new { type = "boolean" }
                     }
                 }
             }

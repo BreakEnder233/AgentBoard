@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -26,6 +27,10 @@ public sealed class BoardMcpToolDispatcher
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
+    private readonly TaskMessageService? _messageService;
+    private readonly ModelCatalogService? _modelCatalog;
+    private readonly CollaborationWaitHub? _collabWaitHub;
+    private readonly BoardMcpCollaborationHandler _collabHandler;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
     private DateTime _cachedHtmlWriteUtc;
@@ -35,12 +40,28 @@ public sealed class BoardMcpToolDispatcher
         TaskBoardService boardService,
         TaskExecutionCoordinator coordinator,
         HarnessAdapterRegistry adapterRegistry,
-        SessionWakeHub wakeHub)
+        SessionWakeHub wakeHub,
+        TagService? tagService = null,
+        TimelineAnalyticsService? timelineService = null,
+        TaskMessageService? messageService = null,
+        ModelCatalogService? modelCatalog = null,
+        CollaborationWaitHub? collabWaitHub = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
+        _messageService = messageService;
+        _modelCatalog = modelCatalog;
+        _collabWaitHub = collabWaitHub;
+        _collabHandler = new BoardMcpCollaborationHandler(
+            boardService,
+            coordinator,
+            tagService,
+            timelineService,
+            messageService,
+            modelCatalog,
+            collabWaitHub);
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -93,7 +114,7 @@ public sealed class BoardMcpToolDispatcher
 
     private object HandleResourceRead(JsonElement paramsEl)
     {
-        string uri = RequireString(paramsEl, "uri");
+        string uri = McpJsonArgReader.RequireString(paramsEl, "uri");
         if (!string.Equals(uri, ServerConsts.MCP_APP_RESOURCE_URI, StringComparison.Ordinal))
         {
             throw new KeyNotFoundException($"找不到 MCP 资源：{uri}");
@@ -171,16 +192,19 @@ public sealed class BoardMcpToolDispatcher
 
     private async Task<object> DispatchToolCallAsync(JsonElement paramsEl, CancellationToken cancellationToken)
     {
-        string toolName = GetString(paramsEl, "name") ?? throw new ArgumentException("缺少工具名 name。");
+        string toolName = McpJsonArgReader.GetString(paramsEl, "name") ?? throw new ArgumentException("缺少工具名 name。");
         JsonElement args = paramsEl.TryGetProperty("arguments", out JsonElement a) ? a : default;
 
         try
         {
             object payload = toolName switch
             {
-                "open_agent_board" or "board_get_snapshot" => BuildBoardSnapshotPayload(),
+                "open_agent_board" => BuildBoardSnapshotPayload(default),
+                "board_get_snapshot" => BuildBoardSnapshotPayload(args),
                 "board_approve_plan" => await HandleApprovePlanAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_retry_task" => HandleRetryTask(args),
+                "board_update_runtime" => _collabHandler.HandleUpdateRuntime(args),
+                "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
                 "board_get_task" => await HandleGetTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_create_task" => HandleCreateTask(args),
@@ -194,8 +218,16 @@ public sealed class BoardMcpToolDispatcher
                 "board_cancel_task" => await HandleCancelTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_submit_plan" => HandleSubmitPlan(args),
                 "board_start_implementation" => await HandleStartImplementationAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_submit_for_merge" => HandleSubmitForMerge(args),
+                "board_submit_for_merge" => await HandleSubmitForMergeAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_report_blocked" => HandleReportBlocked(args),
+                "board_manage_tags" => _collabHandler.HandleManageTags(args),
+                "board_list_models" => _collabHandler.HandleListModels(args),
+                "board_wait_tasks" => _collabHandler.HandleWaitTasks(args),
+                "board_inspect_task_commits" => await _collabHandler.HandleInspectTaskCommitsAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_send_message" => _collabHandler.HandleSendMessage(args),
+                "board_list_messages" => _collabHandler.HandleListMessages(args),
+                "board_force_wake" => _collabHandler.HandleForceWake(args),
+                "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
 
@@ -220,9 +252,10 @@ public sealed class BoardMcpToolDispatcher
         }
     }
 
-    private object BuildBoardSnapshotPayload()
+    private object BuildBoardSnapshotPayload(JsonElement args)
     {
-        BoardSnapshot snapshot = _boardService.GetBoardSnapshot();
+        TaskFilterQuery? filter = ParseFilterFromArgs(args);
+        BoardSnapshot snapshot = _boardService.GetBoardSnapshot(filter);
         var adapters = _adapterRegistry.GetAll().Select(adapter => new
         {
             name = adapter.Name,
@@ -234,13 +267,17 @@ public sealed class BoardMcpToolDispatcher
         {
             snapshot,
             adapters,
+            modelsByAdapter = _modelCatalog?.GetAllModelsByAdapter() ?? new Dictionary<string, IReadOnlyList<AdapterModelOption>>(),
             connectedWaiterTaskIds = _wakeHub.GetConnectedTaskIds().ToList(),
+            connectedCollabWaiterTaskIds = _collabWaitHub?.GetConnectedCallerTaskIds().ToList() ?? [],
             config = new
             {
                 _boardService.Config.DefaultAdapter,
                 _boardService.Config.DefaultModel,
                 _boardService.Config.AutoMergeByDefault,
                 _boardService.Config.AutoPush,
+                _boardService.Config.DefaultWaitTimeoutSeconds,
+                _boardService.Config.MaxWaitTimeoutSeconds,
                 verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList()
             }
         };
@@ -249,16 +286,17 @@ public sealed class BoardMcpToolDispatcher
     private string BuildBoardSummaryText()
     {
         BoardSnapshot snapshot = _boardService.GetBoardSnapshot();
-        int total = snapshot.Tasks.Count;
+        int total = snapshot.TotalTaskCount;
         int planReady = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.PlanReady);
+        int waiting = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.Waiting);
         int done = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.Done);
-        return $"已打开 {snapshot.RepositoryName}（{snapshot.BaseBranch}）任务看板：共 {total} 条工单，运行槽 {snapshot.ActiveSlotCount}/{snapshot.MaxConcurrency}，待批方案 {planReady} 条，已完成 {done} 条。";
+        return $"已打开 {snapshot.RepositoryName}（{snapshot.BaseBranch}）任务看板：共 {total} 条工单，运行槽 {snapshot.ActiveSlotCount}/{snapshot.MaxConcurrency}，等待协作 {waiting} 条，待批方案 {planReady} 条，已完成 {done} 条。";
     }
 
     private async Task<object> HandleApprovePlanAsync(JsonElement args, CancellationToken cancellationToken)
     {
-        long taskId = RequireLong(args, "taskId");
-        bool launchNewSession = GetBool(args, "launchNewSession") ?? true;
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        bool launchNewSession = McpJsonArgReader.GetBool(args, "launchNewSession") ?? true;
         TaskItem updated = await _coordinator.StartImplementationAsync(taskId, launchNewSession, cancellationToken).ConfigureAwait(false);
         return new
         {
@@ -272,20 +310,14 @@ public sealed class BoardMcpToolDispatcher
 
     private object HandleRetryTask(JsonElement args)
     {
-        long taskId = RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         TaskItem updated = _boardService.RetryTask(taskId);
         return new { updated.Id, status = updated.Status.ToString() };
     }
 
     private object HandleListTasks(JsonElement args)
     {
-        string? rawStatus = GetString(args, "status");
-        Enum_TaskStatus? filter = null;
-        if (!string.IsNullOrWhiteSpace(rawStatus) && Enum.TryParse(rawStatus, ignoreCase: true, out Enum_TaskStatus parsed))
-        {
-            filter = parsed;
-        }
-
+        TaskFilterQuery filter = ParseFilterFromArgs(args) ?? new TaskFilterQuery();
         IReadOnlyList<TaskItem> tasks = _boardService.ListTasks(filter);
         return new
         {
@@ -293,20 +325,25 @@ public sealed class BoardMcpToolDispatcher
             tasks = tasks.Select(item => new
             {
                 item.Id,
+                item.ParentTaskId,
                 item.Title,
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
+                item.AutoMerge,
                 item.Priority,
+                item.Model,
+                item.TagIds,
                 item.DependencyIds,
                 item.SessionId,
-                item.MergedCommitHash
+                item.MergedCommitHash,
+                item.DeliveredBranchHash
             }).ToList()
         };
     }
 
     private async Task<object> HandleGetTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
-        long taskId = RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
@@ -329,15 +366,17 @@ public sealed class BoardMcpToolDispatcher
             detail,
             sessionOpenHint = openHint,
             liveSessionState = liveStatus?.RunState.ToString(),
-            waiterConnected = _wakeHub.HasActiveWaiter(taskId)
+            waiterConnected = _wakeHub.HasActiveWaiter(taskId),
+            collabWaiterConnected = _collabWaitHub?.HasActiveWaiter(taskId) ?? false,
+            isStaleSession = _boardService.Runtime.IsStaleSession(taskId)
         };
     }
 
     private object HandleBindWaitSession(JsonElement args)
     {
-        long taskId = RequireLong(args, "taskId");
-        string sessionId = RequireString(args, "sessionId");
-        string? sessionTitle = GetString(args, "sessionTitle");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string sessionId = McpJsonArgReader.RequireString(args, "sessionId");
+        string? sessionTitle = McpJsonArgReader.GetString(args, "sessionTitle");
 
         TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle);
         string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
@@ -351,13 +390,13 @@ public sealed class BoardMcpToolDispatcher
             dispatchMode = updated.DispatchMode.ToString(),
             updated.SessionId,
             waitCommand,
-            instruction = "请在当前会话中以非守护后台命令运行 waitCommand（例如 run_command 且 WaitMsBeforeAsync=500、IsDaemon=false），然后结束本轮等待。前置任务完成后后台命令会自动退出并唤醒当前会话。"
+            instruction = "请在当前会话中以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500、IsDaemon=false），然后结束本轮等待。前置任务完成后后台命令会自动退出并唤醒当前会话。"
         };
     }
 
     private object HandleSwitchToNewSession(JsonElement args)
     {
-        long taskId = RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         TaskItem updated = _boardService.SwitchDispatchToNewSession(taskId);
         return new
         {
@@ -372,12 +411,12 @@ public sealed class BoardMcpToolDispatcher
     {
         AttachSessionTaskRequest request = new()
         {
-            SessionId = RequireString(args, "sessionId"),
-            Title = GetString(args, "title"),
-            Description = GetString(args, "description") ?? string.Empty,
-            Priority = GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
-            AdapterName = GetString(args, "adapterName"),
-            AutoCompleteOnIdlePush = GetBool(args, "autoCompleteOnIdlePush") ?? false
+            SessionId = McpJsonArgReader.RequireString(args, "sessionId"),
+            Title = McpJsonArgReader.GetString(args, "title"),
+            Description = McpJsonArgReader.GetString(args, "description") ?? string.Empty,
+            Priority = McpJsonArgReader.GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
+            AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+            AutoCompleteOnIdlePush = McpJsonArgReader.GetBool(args, "autoCompleteOnIdlePush") ?? false
         };
 
         TaskItem created = await _coordinator.AttachExistingSessionAsync(request, cancellationToken).ConfigureAwait(false);
@@ -395,38 +434,48 @@ public sealed class BoardMcpToolDispatcher
 
     private object HandleUpdateTask(JsonElement args)
     {
-        long taskId = RequireLong(args, "taskId");
-        string? rawMode = GetString(args, "executionMode");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string? rawMode = McpJsonArgReader.GetString(args, "executionMode");
         Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
             ? m
             : null;
 
-        bool hasDependencyIds = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("dependencyIds", out _);
         UpdateTaskRequest request = new()
         {
-            Title = GetString(args, "title"),
-            Description = GetString(args, "description"),
-            Priority = GetInt(args, "priority"),
+            Title = McpJsonArgReader.GetString(args, "title"),
+            Description = McpJsonArgReader.GetString(args, "description"),
+            ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
+            ClearParentTaskId = McpJsonArgReader.GetBool(args, "clearParentTaskId") ?? false,
+            Priority = McpJsonArgReader.GetInt(args, "priority"),
             ExecutionMode = parsedMode,
-            DependencyIds = hasDependencyIds ? GetLongList(args, "dependencyIds") : null
+            AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
+            AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+            Model = McpJsonArgReader.GetString(args, "model"),
+            VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
+            DependencyIds = McpJsonArgReader.HasProperty(args, "dependencyIds") ? McpJsonArgReader.GetLongList(args, "dependencyIds") : null,
+            TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null
         };
 
         TaskItem updated = _boardService.UpdateTask(taskId, request);
         return new
         {
             updated.Id,
+            updated.ParentTaskId,
             updated.Title,
             status = updated.Status.ToString(),
             updated.Priority,
+            updated.Model,
+            updated.AutoMerge,
+            updated.TagIds,
             updated.DependencyIds
         };
     }
 
     private async Task<object> HandleCompleteTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
-        long taskId = RequireLong(args, "taskId");
-        string? commitHash = GetString(args, "commitHash");
-        string? summary = GetString(args, "summary");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string? commitHash = McpJsonArgReader.GetString(args, "commitHash");
+        string? summary = McpJsonArgReader.GetString(args, "summary");
 
         TaskItem updated = await _coordinator.CompleteTaskManuallyAsync(
             taskId,
@@ -448,25 +497,33 @@ public sealed class BoardMcpToolDispatcher
     {
         CreateTaskRequest request = new()
         {
-            Title = RequireString(args, "title"),
-            Description = GetString(args, "description") ?? string.Empty,
-            Priority = GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
-            ExecutionMode = ParseEnum(GetString(args, "executionMode"), Enum_ExecutionMode.AutoImplement),
-            DependencyIds = GetLongList(args, "dependencyIds"),
-            PublishImmediately = GetBool(args, "publishImmediately") ?? false,
-            AdapterName = GetString(args, "adapterName"),
-            Model = GetString(args, "model"),
-            VerifyPreset = GetString(args, "verifyPreset")
+            Title = McpJsonArgReader.RequireString(args, "title"),
+            Description = McpJsonArgReader.GetString(args, "description") ?? string.Empty,
+            ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
+            Priority = McpJsonArgReader.GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
+            ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "executionMode"), Enum_ExecutionMode.AutoImplement),
+            AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
+            DependencyIds = McpJsonArgReader.GetLongList(args, "dependencyIds"),
+            TagIds = McpJsonArgReader.GetLongList(args, "tagIds"),
+            PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? false,
+            AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+            Model = McpJsonArgReader.GetString(args, "model"),
+            VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset")
         };
 
         TaskItem created = _boardService.CreateTask(request);
         return new
         {
             created.Id,
+            created.ParentTaskId,
             created.Title,
             status = created.Status.ToString(),
             executionMode = created.ExecutionMode.ToString(),
+            created.AutoMerge,
+            created.Model,
+            created.VerifyPreset,
             created.Priority,
+            created.TagIds,
             created.DependencyIds
         };
     }
@@ -483,17 +540,21 @@ public sealed class BoardMcpToolDispatcher
         {
             specs.Add(new BatchTaskSpec
             {
-                TempKey = RequireString(itemEl, "tempKey"),
-                Title = RequireString(itemEl, "title"),
-                Description = GetString(itemEl, "description") ?? string.Empty,
-                Priority = GetInt(itemEl, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
-                ExecutionMode = ParseEnum(GetString(itemEl, "executionMode"), Enum_ExecutionMode.AutoImplement),
-                ExistingDependencyIds = GetLongList(itemEl, "existingDependencyIds"),
-                DependsOnTempKeys = GetStringList(itemEl, "dependsOnTempKeys"),
-                PublishImmediately = GetBool(itemEl, "publishImmediately") ?? false,
-                AdapterName = GetString(itemEl, "adapterName"),
-                Model = GetString(itemEl, "model"),
-                VerifyPreset = GetString(itemEl, "verifyPreset")
+                TempKey = McpJsonArgReader.RequireString(itemEl, "tempKey"),
+                Title = McpJsonArgReader.RequireString(itemEl, "title"),
+                Description = McpJsonArgReader.GetString(itemEl, "description") ?? string.Empty,
+                ParentTaskId = McpJsonArgReader.GetLong(itemEl, "parentTaskId"),
+                ParentTempKey = McpJsonArgReader.GetString(itemEl, "parentTempKey"),
+                Priority = McpJsonArgReader.GetInt(itemEl, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
+                ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(itemEl, "executionMode"), Enum_ExecutionMode.AutoImplement),
+                AutoMerge = McpJsonArgReader.GetBool(itemEl, "autoMerge"),
+                ExistingDependencyIds = McpJsonArgReader.GetLongList(itemEl, "existingDependencyIds"),
+                DependsOnTempKeys = McpJsonArgReader.GetStringList(itemEl, "dependsOnTempKeys"),
+                TagIds = McpJsonArgReader.GetLongList(itemEl, "tagIds"),
+                PublishImmediately = McpJsonArgReader.GetBool(itemEl, "publishImmediately") ?? false,
+                AdapterName = McpJsonArgReader.GetString(itemEl, "adapterName"),
+                Model = McpJsonArgReader.GetString(itemEl, "model"),
+                VerifyPreset = McpJsonArgReader.GetString(itemEl, "verifyPreset")
             });
         }
 
@@ -504,10 +565,13 @@ public sealed class BoardMcpToolDispatcher
             tasks = created.Select(item => new
             {
                 item.Id,
+                item.ParentTaskId,
                 item.Title,
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
+                item.AutoMerge,
                 item.Priority,
+                item.TagIds,
                 item.DependencyIds
             }).ToList()
         };
@@ -515,89 +579,140 @@ public sealed class BoardMcpToolDispatcher
 
     private object HandlePublishTask(JsonElement args)
     {
-        long taskId = RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         TaskItem published = _boardService.PublishTask(taskId);
         return new { published.Id, status = published.Status.ToString() };
     }
 
     private async Task<object> HandleCancelTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
-        long taskId = RequireLong(args, "taskId");
-        Enum_CancelCascadePolicy policy = ParseEnum(GetString(args, "cascadePolicy"), Enum_CancelCascadePolicy.KeepDependentsBlocked);
-        bool cleanupWorktree = GetBool(args, "cleanupWorktree") ?? false;
-        string? reason = GetString(args, "reason");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        Enum_CancelCascadePolicy policy = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "cascadePolicy"), Enum_CancelCascadePolicy.KeepDependentsBlocked);
+        bool cleanupWorktree = McpJsonArgReader.GetBool(args, "cleanupWorktree") ?? false;
+        string? reason = McpJsonArgReader.GetString(args, "reason");
 
         IReadOnlyList<TaskItem> cancelled = await _coordinator.CancelTaskAsync(taskId, policy, cleanupWorktree, reason, cancellationToken).ConfigureAwait(false);
-        return new
-        {
-            cancelledIds = cancelled.Select(item => item.Id).ToList()
-        };
+        return new { cancelledIds = cancelled.Select(item => item.Id).ToList() };
     }
 
     private object HandleSubmitPlan(JsonElement args)
     {
-        long taskId = RequireLong(args, "taskId");
-        string summary = RequireString(args, "summary");
-        string? planDocPath = GetString(args, "planDocPath");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string summary = McpJsonArgReader.RequireString(args, "summary");
+        string? planDocPath = McpJsonArgReader.GetString(args, "planDocPath");
         TaskItem updated = _boardService.MarkPlanSubmitted(taskId, summary, planDocPath);
-        return new { updated.Id, status = updated.Status.ToString(), updated.PlanDocPath };
+        IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
+        return new { updated.Id, status = updated.Status.ToString(), updated.PlanDocPath, unreadMessages = unread };
     }
 
     private async Task<object> HandleStartImplementationAsync(JsonElement args, CancellationToken cancellationToken)
     {
-        long taskId = RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         TaskItem updated = await _coordinator.StartImplementationAsync(taskId, launchNewSession: false, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         return new
         {
             updated.Id,
             status = updated.Status.ToString(),
             updated.BranchName,
             updated.WorktreePath,
+            unreadMessages = unread,
             instruction = $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)。"
         };
     }
 
-    private object HandleSubmitForMerge(JsonElement args)
+    private async Task<object> HandleSubmitForMergeAsync(JsonElement args, CancellationToken cancellationToken)
     {
-        long taskId = RequireLong(args, "taskId");
-        string summary = GetString(args, "summary") ?? string.Empty;
-        TaskItem updated = _boardService.MarkSubmittedForMerge(taskId, summary);
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string summary = McpJsonArgReader.GetString(args, "summary") ?? string.Empty;
+        bool ackMessages = McpJsonArgReader.GetBool(args, "acknowledgeMessages") ?? false;
+
+        if (_messageService is not null)
+        {
+            IReadOnlyList<TaskMessage> unackedInstructions = _messageService.GetUnackedInstructions(taskId);
+            if (unackedInstructions.Count > 0 && !ackMessages)
+            {
+                _messageService.ConsumeUnreadMessages(taskId, markAcked: false);
+                return new
+                {
+                    id = taskId,
+                    blockedByUnreadMessages = true,
+                    unreadInstructions = unackedInstructions,
+                    message = "检测到发给本工单的未确认紧急指令，已暂缓提交。请先阅读上述指令并确认是否需要调整；确认无误后带 acknowledgeMessages=true 再次调用 board_submit_for_merge。"
+                };
+            }
+
+            if (ackMessages)
+            {
+                _messageService.AcknowledgeMessages(taskId);
+            }
+        }
+
+        TaskItem updated = await _coordinator.SubmitTaskDeliverableAsync(taskId, summary, cancellationToken).ConfigureAwait(false);
+        string msg = updated.AutoMerge
+            ? "已进入串行合并与验证队列，无需手动合并或推送。"
+            : $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），分支与 Worktree 已保留供母单或人工验收。";
         return new
         {
             updated.Id,
             status = updated.Status.ToString(),
-            message = "已进入串行合并与验证队列，无需手动合并或推送。"
+            updated.AutoMerge,
+            updated.BranchName,
+            updated.DeliveredBranchHash,
+            message = msg
         };
     }
 
     private object HandleReportBlocked(JsonElement args)
     {
-        long taskId = RequireLong(args, "taskId");
-        string reason = RequireString(args, "reason");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string reason = McpJsonArgReader.RequireString(args, "reason");
         TaskItem updated = _boardService.MarkBlockedOrFailed(taskId, reason, isBlockedReport: true);
         return new { updated.Id, status = updated.Status.ToString(), updated.LastError };
+    }
+
+    private static TaskFilterQuery? ParseFilterFromArgs(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        TaskFilterQuery filter = new()
+        {
+            FromUtc = McpJsonArgReader.GetDateTimeOffset(args, "fromUtc"),
+            ToUtc = McpJsonArgReader.GetDateTimeOffset(args, "toUtc"),
+            FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? true,
+            SearchText = McpJsonArgReader.GetString(args, "search"),
+            IncludeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true,
+            ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId")
+        };
+
+        string? rawStatus = McpJsonArgReader.GetString(args, "status");
+        if (!string.IsNullOrWhiteSpace(rawStatus) && Enum.TryParse(rawStatus, ignoreCase: true, out Enum_TaskStatus parsedStatus))
+        {
+            filter.Status = parsedStatus;
+        }
+
+        List<long> tagIds = McpJsonArgReader.GetLongList(args, "tagIds");
+        if (tagIds.Count > 0)
+        {
+            filter.TagIds = tagIds;
+        }
+
+        return filter;
     }
 
     private static string SerializeResult(JsonElement idElement, object? result)
     {
         object idValue = ExtractIdValue(idElement);
-        return JsonSerializer.Serialize(new
-        {
-            jsonrpc = "2.0",
-            id = idValue,
-            result
-        }, JsonOptions);
+        return JsonSerializer.Serialize(new { jsonrpc = "2.0", id = idValue, result }, JsonOptions);
     }
 
     private static string SerializeError(JsonElement? idElement, int code, string message)
     {
         object? idValue = idElement.HasValue ? ExtractIdValue(idElement.Value) : null;
-        return JsonSerializer.Serialize(new
-        {
-            jsonrpc = "2.0",
-            id = idValue,
-            error = new { code, message }
-        }, JsonOptions);
+        return JsonSerializer.Serialize(new { jsonrpc = "2.0", id = idValue, error = new { code, message } }, JsonOptions);
     }
 
     private static object ExtractIdValue(JsonElement idElement)
@@ -608,112 +723,5 @@ public sealed class BoardMcpToolDispatcher
             JsonValueKind.String => idElement.GetString() ?? string.Empty,
             _ => 0
         };
-    }
-
-    private static string? GetString(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(propertyName, out JsonElement prop))
-        {
-            return null;
-        }
-
-        return prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
-    }
-
-    private static string RequireString(JsonElement element, string propertyName)
-    {
-        string? value = GetString(element, propertyName);
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            throw new ArgumentException($"缺少必填字符串参数：{propertyName}");
-        }
-        return value;
-    }
-
-    private static long RequireLong(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind == JsonValueKind.Object &&
-            element.TryGetProperty(propertyName, out JsonElement prop) &&
-            prop.ValueKind == JsonValueKind.Number &&
-            prop.TryGetInt64(out long value))
-        {
-            return value;
-        }
-
-        throw new ArgumentException($"缺少必填整数参数：{propertyName}");
-    }
-
-    private static int? GetInt(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind == JsonValueKind.Object &&
-            element.TryGetProperty(propertyName, out JsonElement prop) &&
-            prop.ValueKind == JsonValueKind.Number &&
-            prop.TryGetInt32(out int value))
-        {
-            return value;
-        }
-
-        return null;
-    }
-
-    private static bool? GetBool(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind == JsonValueKind.Object &&
-            element.TryGetProperty(propertyName, out JsonElement prop) &&
-            prop.ValueKind is JsonValueKind.True or JsonValueKind.False)
-        {
-            return prop.GetBoolean();
-        }
-
-        return null;
-    }
-
-    private static List<long> GetLongList(JsonElement element, string propertyName)
-    {
-        List<long> list = [];
-        if (element.ValueKind == JsonValueKind.Object &&
-            element.TryGetProperty(propertyName, out JsonElement prop) &&
-            prop.ValueKind == JsonValueKind.Array)
-        {
-            foreach (JsonElement item in prop.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.Number && item.TryGetInt64(out long id))
-                {
-                    list.Add(id);
-                }
-            }
-        }
-        return list;
-    }
-
-    private static List<string> GetStringList(JsonElement element, string propertyName)
-    {
-        List<string> list = [];
-        if (element.ValueKind == JsonValueKind.Object &&
-            element.TryGetProperty(propertyName, out JsonElement prop) &&
-            prop.ValueKind == JsonValueKind.Array)
-        {
-            foreach (JsonElement item in prop.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.String)
-                {
-                    string? text = item.GetString();
-                    if (!string.IsNullOrWhiteSpace(text))
-                    {
-                        list.Add(text);
-                    }
-                }
-            }
-        }
-        return list;
-    }
-
-    private static TEnum ParseEnum<TEnum>(string? raw, TEnum fallback) where TEnum : struct, Enum
-    {
-        if (!string.IsNullOrWhiteSpace(raw) && Enum.TryParse(raw, ignoreCase: true, out TEnum parsed))
-        {
-            return parsed;
-        }
-        return fallback;
     }
 }

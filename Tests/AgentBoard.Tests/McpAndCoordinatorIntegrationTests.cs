@@ -319,6 +319,35 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         {
             return Task.FromResult(NextMergeResult);
         }
+
+        public Task<TaskCommitInspection> InspectTaskCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(new TaskCommitInspection
+            {
+                TaskId = task.Id,
+                BranchName = task.BranchName,
+                WorktreePath = task.WorktreePath,
+                BranchExists = !string.IsNullOrWhiteSpace(task.BranchName),
+                AheadCount = 1,
+                MergedCommitHash = task.MergedCommitHash,
+                DeliveredBranchHash = task.DeliveredBranchHash
+            });
+        }
+
+        public Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken)
+        {
+            return Task.FromResult("branchcommit123456");
+        }
+
+        public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken)
+        {
+            return Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
+        }
+
+        public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(targets.Count);
+        }
     }
 
     private sealed class FakeHarnessAdapter(string name) : IHarnessAdapter

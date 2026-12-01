@@ -1,0 +1,108 @@
+using AgentBoard.Core.Configuration;
+
+namespace AgentBoard.Core.Services;
+
+public sealed class BoardRuntimeController
+{
+    private readonly BoardProjectConfig _config;
+    private readonly BoardChangeNotifier _notifier;
+    private readonly Lock _lock = new();
+    private bool _dispatchPaused;
+    private int _effectiveMaxConcurrency;
+    private readonly HashSet<long> _staleSessionTaskIds = [];
+
+    public BoardRuntimeController(BoardProjectConfig config, BoardChangeNotifier notifier)
+    {
+        _config = config;
+        _notifier = notifier;
+        _effectiveMaxConcurrency = Math.Max(1, config.MaxConcurrency);
+    }
+
+    public bool DispatchPaused
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _dispatchPaused;
+            }
+        }
+    }
+
+    public int EffectiveMaxConcurrency
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _effectiveMaxConcurrency;
+            }
+        }
+    }
+
+    public IReadOnlyList<long> GetStaleSessionTaskIds()
+    {
+        lock (_lock)
+        {
+            return _staleSessionTaskIds.OrderBy(id => id).ToList();
+        }
+    }
+
+    public bool IsStaleSession(long taskId)
+    {
+        lock (_lock)
+        {
+            return _staleSessionTaskIds.Contains(taskId);
+        }
+    }
+
+    public void UpdateRuntimeSettings(bool? dispatchPaused, int? maxConcurrency)
+    {
+        bool changed = false;
+        lock (_lock)
+        {
+            if (dispatchPaused.HasValue && _dispatchPaused != dispatchPaused.Value)
+            {
+                _dispatchPaused = dispatchPaused.Value;
+                changed = true;
+            }
+
+            if (maxConcurrency.HasValue)
+            {
+                int clamped = Math.Clamp(maxConcurrency.Value, 1, 32);
+                if (_effectiveMaxConcurrency != clamped)
+                {
+                    _effectiveMaxConcurrency = clamped;
+                    changed = true;
+                }
+            }
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("runtime_settings_updated");
+        }
+    }
+
+    public void ReplaceStaleSessionTaskIds(IReadOnlyCollection<long> staleIds)
+    {
+        bool changed;
+        lock (_lock)
+        {
+            changed = !_staleSessionTaskIds.SetEquals(staleIds);
+            if (changed)
+            {
+                _staleSessionTaskIds.Clear();
+                foreach (long id in staleIds)
+                {
+                    _staleSessionTaskIds.Add(id);
+                }
+            }
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("stale_sessions_updated");
+        }
+    }
+}

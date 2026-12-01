@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
+using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
@@ -13,9 +14,16 @@ public static class BoardApiEndpoints
 {
     public static void MapBoardApi(this WebApplication app)
     {
-        app.MapGet("/api/board", (TaskBoardService boardService, HarnessAdapterRegistry adapterRegistry, SessionWakeHub wakeHub) =>
+        app.MapGet("/api/board", (
+            HttpContext httpContext,
+            TaskBoardService boardService,
+            HarnessAdapterRegistry adapterRegistry,
+            ModelCatalogService modelCatalog,
+            SessionWakeHub wakeHub,
+            CollaborationWaitHub collabWakeHub) =>
         {
-            BoardSnapshot snapshot = boardService.GetBoardSnapshot();
+            TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
+            BoardSnapshot snapshot = boardService.GetBoardSnapshot(filter);
             var adapters = adapterRegistry.GetAll().Select(adapter => new
             {
                 name = adapter.Name,
@@ -27,20 +35,35 @@ public static class BoardApiEndpoints
             {
                 snapshot,
                 adapters,
+                modelsByAdapter = modelCatalog.GetAllModelsByAdapter(),
                 connectedWaiterTaskIds = wakeHub.GetConnectedTaskIds().ToList(),
+                connectedCollabWaiterTaskIds = collabWakeHub.GetConnectedCallerTaskIds().ToList(),
                 config = new
                 {
                     boardService.Config.DefaultAdapter,
                     boardService.Config.DefaultModel,
                     boardService.Config.AutoMergeByDefault,
                     boardService.Config.AutoPush,
+                    boardService.Config.DefaultWaitTimeoutSeconds,
+                    boardService.Config.MaxWaitTimeoutSeconds,
                     verifyPresets = boardService.Config.VerifyPresets.Keys.ToList()
                 }
             });
         });
 
-        app.MapGet("/api/tasks", (TaskBoardService boardService) =>
-            Results.Ok(boardService.ListTasks()));
+        app.MapPut("/api/runtime", (RuntimeSettingsApiRequest request, TaskBoardService boardService) =>
+            ExecuteSafe(() =>
+            {
+                boardService.Runtime.UpdateRuntimeSettings(request.DispatchPaused, request.MaxConcurrency);
+                return Results.Ok(new
+                {
+                    dispatchPaused = boardService.Runtime.DispatchPaused,
+                    maxConcurrency = boardService.Runtime.EffectiveMaxConcurrency
+                });
+            }));
+
+        app.MapGet("/api/tasks", (HttpContext httpContext, TaskBoardService boardService) =>
+            Results.Ok(boardService.ListTasks(ParseFilterQuery(httpContext.Request.Query))));
 
         app.MapGet("/api/tasks/{taskId:long}", async (
             long taskId,
@@ -48,6 +71,7 @@ public static class BoardApiEndpoints
             HarnessAdapterRegistry adapterRegistry,
             TaskExecutionCoordinator coordinator,
             SessionWakeHub wakeHub,
+            CollaborationWaitHub collabWakeHub,
             CancellationToken cancellationToken) =>
         {
             TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
@@ -75,7 +99,9 @@ public static class BoardApiEndpoints
                 detail,
                 sessionOpenHint = openHint,
                 liveSessionState = liveStatus?.RunState.ToString(),
-                waiterConnected = wakeHub.HasActiveWaiter(taskId)
+                waiterConnected = wakeHub.HasActiveWaiter(taskId),
+                collabWaiterConnected = collabWakeHub.HasActiveWaiter(taskId),
+                isStaleSession = boardService.Runtime.IsStaleSession(taskId)
             });
         });
 
@@ -175,11 +201,13 @@ public static class BoardApiEndpoints
                 return Results.Ok(updated);
             }).ConfigureAwait(false));
 
-        app.MapPost("/api/tasks/{taskId:long}/submit-merge", (
+        app.MapPost("/api/tasks/{taskId:long}/submit-merge", async (
             long taskId,
             SubmitMergeApiRequest? request,
-            TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.MarkSubmittedForMerge(taskId, request?.CompletionSummary))));
+            TaskExecutionCoordinator coordinator,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+                Results.Ok(await coordinator.SubmitTaskDeliverableAsync(taskId, request?.CompletionSummary, cancellationToken).ConfigureAwait(false))).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/retry", (long taskId, TaskBoardService boardService) =>
             ExecuteSafe(() => Results.Ok(boardService.RetryTask(taskId))));
@@ -207,7 +235,7 @@ public static class BoardApiEndpoints
             BoardChangeNotifier notifier) =>
             ExecuteSafe(() =>
             {
-                connectionStore.Update(request.LsAddress, request.CsrfToken, request.ProjectId, request.EnvironmentId);
+                connectionStore.Update(request.LsAddress, request.CsrfToken, request.ProjectId, request.EnvironmentId, request.Models);
                 notifier.NotifyChanged("antigravity_handshake");
                 return Results.Ok(new { connected = true, lsAddress = request.LsAddress, projectId = request.ProjectId });
             }));
@@ -245,7 +273,59 @@ public static class BoardApiEndpoints
         });
     }
 
-    private static IResult ExecuteSafe(Func<IResult> action)
+    internal static TaskFilterQuery ParseFilterQuery(IQueryCollection query)
+    {
+        TaskFilterQuery filter = new();
+        if (DateTimeOffset.TryParse(query["fromUtc"].FirstOrDefault(), out DateTimeOffset fromUtc))
+        {
+            filter.FromUtc = fromUtc;
+        }
+        if (DateTimeOffset.TryParse(query["toUtc"].FirstOrDefault(), out DateTimeOffset toUtc))
+        {
+            filter.ToUtc = toUtc;
+        }
+        if (bool.TryParse(query["filterTerminalOnly"].FirstOrDefault(), out bool terminalOnly))
+        {
+            filter.FilterTerminalOnly = terminalOnly;
+        }
+        if (bool.TryParse(query["includeChildTags"].FirstOrDefault(), out bool includeChildren))
+        {
+            filter.IncludeChildTags = includeChildren;
+        }
+        string? search = query["search"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            filter.SearchText = search;
+        }
+        if (long.TryParse(query["parentTaskId"].FirstOrDefault(), out long parentId))
+        {
+            filter.ParentTaskId = parentId;
+        }
+        string? rawStatus = query["status"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(rawStatus) && Enum.TryParse(rawStatus, ignoreCase: true, out AgentBoard.Core.Enums.Enum_TaskStatus parsedStatus))
+        {
+            filter.Status = parsedStatus;
+        }
+        string? rawTagIds = query["tagIds"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(rawTagIds))
+        {
+            List<long> ids = [];
+            foreach (string part in rawTagIds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (long.TryParse(part, out long tid))
+                {
+                    ids.Add(tid);
+                }
+            }
+            if (ids.Count > 0)
+            {
+                filter.TagIds = ids;
+            }
+        }
+        return filter;
+    }
+
+    internal static IResult ExecuteSafe(Func<IResult> action)
     {
         try
         {
@@ -261,7 +341,7 @@ public static class BoardApiEndpoints
         }
     }
 
-    private static async Task<IResult> ExecuteSafeAsync(Func<Task<IResult>> action)
+    internal static async Task<IResult> ExecuteSafeAsync(Func<Task<IResult>> action)
     {
         try
         {

@@ -11,5 +11,6 @@ public enum Enum_TaskStatus
     MergeQueued = 6,
     Done = 7,
     Failed = 8,
-    Cancelled = 9
+    Cancelled = 9,
+    Waiting = 10
 }

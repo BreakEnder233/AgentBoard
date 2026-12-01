@@ -12,6 +12,11 @@ public sealed class BoardProjectConfig
     public bool AutoMergeByDefault { get; set; } = true;
     public int MaxConcurrency { get; set; } = BoardCoreConsts.DEFAULT_MAX_CONCURRENCY;
     public int MaxMergeRetries { get; set; } = BoardCoreConsts.DEFAULT_MAX_MERGE_RETRIES;
+    public int MaxSubtaskDepth { get; set; } = BoardCoreConsts.MAX_SUBTASK_DEPTH;
+    public int MaxSubtasksPerParent { get; set; } = BoardCoreConsts.MAX_SUBTASKS_PER_PARENT;
+    public int DefaultWaitTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_WAIT_TIMEOUT_SECONDS;
+    public int MaxWaitTimeoutSeconds { get; set; } = BoardCoreConsts.MAX_WAIT_TIMEOUT_SECONDS;
+    public int StaleSessionIdleSeconds { get; set; } = BoardCoreConsts.DEFAULT_STALE_SESSION_IDLE_SECONDS;
     public string WorktreeRoot { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_ROOT_RELATIVE;
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;
     public string DefaultAdapter { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
@@ -19,6 +24,7 @@ public sealed class BoardProjectConfig
     public List<string> SetupCommands { get; set; } = [];
     public List<string> VerifyCommands { get; set; } = [];
     public Dictionary<string, List<string>> VerifyPresets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<ConfiguredModelOption>> AdapterModels { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public string ResolveWorktreeRootPath()
     {

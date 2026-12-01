@@ -7,6 +7,7 @@ public static class TaskStateMachine
 {
     public static bool OccupiesExecutionSlot(TaskItem task)
     {
+        // Waiting 状态主动释放并发槽，避免父工单等待子工单时发生槽位死锁。
         return task.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
                task.Status is Enum_TaskStatus.Planning or Enum_TaskStatus.Running;
     }
@@ -16,6 +17,7 @@ public static class TaskStateMachine
         return status is Enum_TaskStatus.Running
             or Enum_TaskStatus.Planning
             or Enum_TaskStatus.PlanReady
+            or Enum_TaskStatus.Waiting
             or Enum_TaskStatus.MergeQueued
             or Enum_TaskStatus.Failed;
     }
@@ -28,6 +30,11 @@ public static class TaskStateMachine
     public static bool CanEditDependencies(Enum_TaskStatus status)
     {
         return status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued or Enum_TaskStatus.Failed;
+    }
+
+    public static bool CanEnterWaiting(Enum_TaskStatus status)
+    {
+        return status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning or Enum_TaskStatus.Waiting;
     }
 
     public static bool CanCancel(Enum_TaskStatus status)
@@ -47,7 +54,7 @@ public static class TaskStateMachine
 
     public static bool CanSubmitPlan(Enum_TaskStatus status)
     {
-        return status is Enum_TaskStatus.Planning or Enum_TaskStatus.PlanReady;
+        return status is Enum_TaskStatus.Planning or Enum_TaskStatus.PlanReady or Enum_TaskStatus.Waiting;
     }
 
     public static bool CanStartImplementation(Enum_TaskStatus status)
@@ -57,6 +64,6 @@ public static class TaskStateMachine
 
     public static bool CanSubmitForMerge(Enum_TaskStatus status)
     {
-        return status is Enum_TaskStatus.Running or Enum_TaskStatus.Failed;
+        return status is Enum_TaskStatus.Running or Enum_TaskStatus.Waiting or Enum_TaskStatus.Failed;
     }
 }

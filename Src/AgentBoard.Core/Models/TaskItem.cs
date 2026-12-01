@@ -6,6 +6,7 @@ namespace AgentBoard.Core.Models;
 public sealed class TaskItem
 {
     public long Id { get; set; }
+    public long? ParentTaskId { get; set; }
     public string Title { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
@@ -24,11 +25,19 @@ public sealed class TaskItem
     public string? PlanDocPath { get; set; }
     public string? CompletionSummary { get; set; }
     public string? MergedCommitHash { get; set; }
+    public string? DeliveredBranchHash { get; set; }
     public string? BaselineCommitHash { get; set; }
     public bool AutoCompleteOnIdlePush { get; set; }
     public string? LastError { get; set; }
     public int RetryCount { get; set; }
     public List<long> DependencyIds { get; set; } = [];
+    public List<long> TagIds { get; set; } = [];
+    public DateTimeOffset? WaitingSinceUtc { get; set; }
+    public DateTimeOffset? WaitTimeoutAtUtc { get; set; }
+    public List<long> WaitingForTaskIds { get; set; } = [];
+    public Enum_WaitMode WaitMode { get; set; } = Enum_WaitMode.All;
+    public Enum_TaskStatus? WaitResumeStatus { get; set; }
+    public string? WaitReason { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; }
     public DateTimeOffset? CompletedAtUtc { get; set; }

@@ -8,6 +8,8 @@ public sealed class BatchTaskSpec
     public string TempKey { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
+    public long? ParentTaskId { get; set; }
+    public string? ParentTempKey { get; set; }
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
     public bool? AutoMerge { get; set; }
@@ -16,5 +18,6 @@ public sealed class BatchTaskSpec
     public string? VerifyPreset { get; set; }
     public List<long> ExistingDependencyIds { get; set; } = [];
     public List<string> DependsOnTempKeys { get; set; } = [];
+    public List<long> TagIds { get; set; } = [];
     public bool PublishImmediately { get; set; }
 }

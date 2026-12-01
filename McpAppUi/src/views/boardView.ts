@@ -1,0 +1,137 @@
+import type { BoardPayload, TagItem, TaskItem } from '../types';
+import { COLUMNS, STATUS_LABELS, esc, formatCountdown, shortHash } from '../utils';
+
+export interface BoardViewCallbacks {
+  onSelectTask: (taskId: number) => void;
+  onForceWake: (taskId: number) => void;
+  onMobileTabChange: (tab: string) => void;
+}
+
+export function renderBoardView(
+  container: HTMLElement,
+  tabsEl: HTMLElement,
+  boardState: BoardPayload,
+  activeMobileTab: string,
+  callbacks: BoardViewCallbacks
+): void {
+  const { snapshot } = boardState;
+  const tagById = new Map<number, TagItem>(snapshot.tags.map(t => [t.id, t]));
+  const staleSet = new Set<number>(snapshot.staleSessionTaskIds || []);
+  const unreadCounts = snapshot.unreadMessageCounts || {};
+
+  tabsEl.innerHTML = [
+    `<button class="tab-btn ${activeMobileTab === 'all' ? 'active' : ''}" data-tab="all">全部 (${snapshot.tasks.length})</button>`,
+    ...COLUMNS.map(c => {
+      const count = snapshot.tasks.filter(t => c.statuses.includes(t.status)).length;
+      return `<button class="tab-btn ${activeMobileTab === c.key ? 'active' : ''}" data-tab="${c.key}">${esc(c.title)} (${count})</button>`;
+    })
+  ].join('');
+
+  tabsEl.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach(btn => {
+    btn.onclick = () => callbacks.onMobileTabChange(btn.dataset.tab || 'all');
+  });
+
+  container.className = 'board-grid';
+  container.innerHTML = COLUMNS.map(col => {
+    const items = snapshot.tasks.filter(t => col.statuses.includes(t.status));
+    const hiddenCls = activeMobileTab !== 'all' && activeMobileTab !== col.key ? 'mobile-hidden' : '';
+    const cards = items.map(t => renderCard(t, boardState, tagById, staleSet, unreadCounts)).join('')
+      || '<div class="empty-col">暂无工单</div>';
+    return `
+      <section class="column ${hiddenCls}">
+        <div class="column-header">
+          <span>${esc(col.title)}</span>
+          <span class="column-count">${items.length}</span>
+        </div>
+        <div class="column-list">${cards}</div>
+      </section>
+    `;
+  }).join('');
+
+  container.querySelectorAll<HTMLElement>('.card').forEach(cardEl => {
+    cardEl.onclick = () => callbacks.onSelectTask(Number(cardEl.dataset.taskId));
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.card-force-wake').forEach(btn => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      callbacks.onForceWake(Number(btn.dataset.taskId));
+    };
+  });
+}
+
+function renderCard(
+  t: TaskItem,
+  boardState: BoardPayload,
+  tagById: Map<number, TagItem>,
+  staleSet: Set<number>,
+  unreadCounts: Record<string, number>
+): string {
+  const badges: string[] = [`<span class="tag tag-prio">P${t.priority}</span>`];
+
+  if (t.parentTaskId) {
+    badges.push(`<span class="tag tag-parent">↑ #${t.parentTaskId}</span>`);
+  }
+
+  for (const tid of t.tagIds || []) {
+    const tag = tagById.get(tid);
+    if (tag) {
+      badges.push(`<span class="tag tag-custom" style="border-color:${esc(tag.color)};color:${esc(tag.color)};">${esc(tag.name)}</span>`);
+    }
+  }
+
+  if (t.executionMode === 'PlanOnly') badges.push('<span class="tag tag-plan">仅Plan</span>');
+  if (!t.autoMerge && t.executionMode !== 'ExternalSession') badges.push('<span class="tag tag-branch">分支交付</span>');
+  if (t.executionMode === 'ExternalSession') {
+    badges.push('<span class="tag tag-plan">外绑会话</span>');
+    if (t.autoCompleteOnIdlePush && t.status === 'Running') badges.push('<span class="tag">监听推送</span>');
+  }
+
+  if (t.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued'].includes(t.status)) {
+    const connected = (boardState.connectedWaiterTaskIds || []).includes(t.id);
+    badges.push(`<span class="tag ${connected ? 'tag-hash' : 'tag-err'}">唤醒原会话(${connected ? '在线' : '离线'})</span>`);
+  }
+
+  if (t.status === 'Waiting') {
+    const collabOnline = (boardState.connectedCollabWaiterTaskIds || []).includes(t.id);
+    const targetsText = t.waitingForTaskIds?.length ? t.waitingForTaskIds.map(id => `#${id}`).join(',') : '信箱';
+    badges.push(`<span class="tag tag-wait">等 ${targetsText} · ${esc(formatCountdown(t.waitTimeoutAtUtc))}</span>`);
+    badges.push(`<span class="tag ${collabOnline ? 'tag-hash' : 'tag-warn'}">${collabOnline ? '监听在线' : '监听离线'}</span>`);
+  }
+
+  if (t.dependencyIds?.length) {
+    badges.push(`<span class="tag">前置 ${t.dependencyIds.map(id => `#${id}`).join(',')}</span>`);
+  }
+  if (t.mergedCommitHash) {
+    badges.push(`<span class="tag tag-hash">${esc(shortHash(t.mergedCommitHash))}</span>`);
+  } else if (t.deliveredBranchHash) {
+    badges.push(`<span class="tag tag-branch">分支@${esc(shortHash(t.deliveredBranchHash))}</span>`);
+  }
+
+  const unread = unreadCounts[String(t.id)] || 0;
+  if (unread > 0) {
+    badges.push(`<span class="tag tag-msg">✉ ${unread} 未读</span>`);
+  }
+  if (staleSet.has(t.id)) {
+    badges.push('<span class="tag tag-err">⚠ 会话空闲疑卡住</span>');
+  }
+  if (t.status === 'Failed') {
+    badges.push('<span class="tag tag-err">需处理</span>');
+  }
+
+  const forceWakeBtn = t.status === 'Waiting'
+    ? `<div style="margin-top:6px;"><button class="btn btn-warn btn-sm card-force-wake" data-task-id="${t.id}">⚡ 强制唤醒会话</button></div>`
+    : '';
+
+  return `
+    <article class="card ${t.status === 'PlanReady' ? 'card-plan-ready' : ''} ${t.status === 'Waiting' ? 'card-waiting' : ''}" data-task-id="${t.id}">
+      <div class="card-top">
+        <span class="task-id">#${t.id} · ${esc(t.model)}</span>
+        <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
+      </div>
+      <div class="card-title">${esc(t.title)}</div>
+      <div class="card-meta">${badges.join('')}</div>
+      ${forceWakeBtn}
+    </article>
+  `;
+}

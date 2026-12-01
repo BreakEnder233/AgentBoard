@@ -1,50 +1,38 @@
 # AgentBoard — AI 多任务依赖编排看板
 
-基于 .NET 10 / C# 构建的本地 AI 开发任务调度与看板系统，底层独立于单一 AI 工具，原生深度集成 Antigravity，并预留 Claude Code / Codex 等 CLI 适配器接口。
+基于 .NET 10 / C# 构建的本地 AI 开发任务调度与看板系统，面向 Antigravity 深度集成，同时保留扩展其他 CLI 运行环境的能力。
 
 ## 核心能力
 
-- **优先级与前置依赖（DAG）**：支持单条或批量创建带前置依赖关系的工单（自动环检测）；前置工单合入主分支后自动解锁并调度下游任务。
-- **独立 Worktree 与串行合并队列**：开发任务在短路径独立 Worktree 中进行，完成后由全局串行合并队列在独立 `_merge` 目录执行 rebase、运行仓库验证命令并自动推送 `main`，记录合入 `commit hash`，绝不改动或破坏主工作区的未提交代码。
-- **仅制定方案（Plan-only）模式**：激活后不提前占 Worktree，仅拉起交互式会话输出方案并暂停于 `PlanReady`，直到你亲自进入对应会话确认开工（或看板点击批准），再领用最新主干 Worktree 开发并走完合并流程。
-- **支持讨论后由 AI 直接建单**：通过内置 MCP 工具 `board_create_task` 和 `board_create_task_batch`，和 AI 讨论完设计即可让它直接拆成带依赖关系的工单写入看板。
-- **可控的撤销策略**：撤销未完成工单时，可选择下游任务保持阻塞、解除依赖自动解锁，或连带取消全部下游，并可选清理 Worktree。
+- **组合筛选与时间视图**：支持按时间范围（今天 / 近 7 天 / 近 30 天 / 自定义，默认仅过滤已终结列以避免隐藏活跃老单）、树形类型标签（含子标签联动）与关键词即时筛选。
+- **阶段耗时记录与时间-并行度图**：每次状态切换与重试都记录精确的 `TaskStageSpans` 耗时段，内置**时间-并行度趋势图 + 工单阶段甘特条 + 阶段耗时统计**。
+- **树形工单类型标签 + 独立父子工单拆解**：
+  - `Tags` 树形表支持新建、重命名、调父级、配色与删除策略（子标签上移或级联删除），并可附带默认模型、默认验证预设与附加提示词指引。
+  - `ParentTaskId` 独立表达母单 -> 子单拆解关系，自带最大嵌套深度与子单数防套娃保护，并提供**父子依赖树视图**。
+- **模型表选择器与前置单搜索**：手动开单与编辑弹窗内置按环境联动的模型选择器（支持 Antigravity 官方档位、`.agentboard.json` 配置、握手同步与自定义持久化模型表）以及可搜索的前置任务选择器。
+- **限时协作等待与防死锁唤醒**：Agent 可调用 `board_wait_tasks` 进入 `Waiting` 状态（**临时释放并发执行槽**，默认超时 5 分钟、最大 1 小时），支持等待目标完成/失败、收到紧急消息、超时自动唤醒以及**从看板 UI 一键“强制唤醒会话”**。
+- **双成果交付方式 & Git 提交检查**：支持 `AutoMerge=true`（串行验证合入主干）与 `AutoMerge=false`（仅保留任务分支待母单或人工验收），并提供只读 `board_inspect_task_commits` 检查分支提交与改动统计。
+- **持久化工单信箱（紧急协调）**：支持人与 Agent 通过工单发送/查阅持久化消息；等待中实时唤醒、超时固定吐出未读消息、提交合入前自动拦截未确认的 `Instruction` 指令。
+- **统一前端 & 运维巡检**：Web 浏览器版与 Antigravity 侧边栏 MCP App 共用同一套 TypeScript 前端源码；支持运行期暂停派发、动态调并发上限、僵死会话空闲预警与残留 Worktree 一键扫描清理。
 
 ## 快速开始
 
-### 1. 构建并运行测试
+### 1. 构建统一前端、编译与测试
 
 ```powershell
-dotnet build Tools/AgentBoard/AgentBoard.sln
+Set-Location Tools/AgentBoard/McpAppUi
+npm ci
+npm run build
+Set-Location ../../..
+
+dotnet build Tools/AgentBoard/AgentBoard.sln -c Release
 dotnet test Tools/AgentBoard/AgentBoard.sln
 ```
 
-### 2. 启动本地看板服务（默认仅绑定 `127.0.0.1:18490`）
+### 2. 一键同步插件并重启本地后台服务
 
 ```powershell
-dotnet run --project Tools/AgentBoard/Src/AgentBoard.Server -- --repo d:\Workspace\GalaxyBox --host 127.0.0.1 --port 18490
+pwsh -File Tools/AgentBoard/DeployLocal.ps1
 ```
 
-启动后在浏览器打开 `http://127.0.0.1:18490` 即可使用看板。
-
-> 如果已安装 Antigravity 插件，点开左侧边栏的 **AgentBoard** 时会自动在后台拉起该服务并完成握手，无需每次手动启动。
-
-### 3. 安装 Antigravity 插件（支持侧边栏面板、所有会话建单与自动刷新连接）
-
-将 `Tools/AgentBoard/plugin/` 目录复制到 `~/.gemini/config/plugins/agent-board/`（需先执行 `dotnet build Tools/AgentBoard/AgentBoard.sln -c Release`）。
-
-启用后：
-- Antigravity 每次启动该 MCP 桥接时，会自动确保后台服务运行，并向 `http://127.0.0.1:18490/api/adapters/antigravity/handshake` 上报最新的语言服务器端口与令牌，彻底解决重启 Antigravity 后端口变化的问题。
-- 可在 Antigravity 左侧边栏或右侧辅助面板 `+` 菜单直接打开 **AgentBoard** 看板，也可以在任意对话中让 AI 帮你拆解并创建带依赖关系的工单。
-
-### 4. 接入其他 AI 工具（Claude Code / Codex 等）
-
-任意支持 HTTP MCP 的工具可直接配置 MCP 端点 `http://127.0.0.1:18490/mcp`；仅支持 stdio MCP 的工具可使用桥接命令：
-
-```powershell
-dotnet Tools/AgentBoard/Src/AgentBoard.Server/bin/Release/net10.0/AgentBoard.Server.dll --mcp-stdio --auto-start --repo d:\Workspace\GalaxyBox --server-url http://127.0.0.1:18490
-```
-
-## 仓库配置文件（`.agentboard.json`）
-
-在目标仓库根目录放置 `.agentboard.json` 即可配置主分支名、远端名、自动推送开关、并发上限、Worktree 根路径与合并前验证命令（支持按工单选择不同 `verifyPresets`）。
+浏览器访问 `http://127.0.0.1:18490`，或在 Antigravity 侧边栏打开 **AgentBoard** 即可使用。

@@ -17,7 +17,8 @@ public static class TaskPromptBuilder
         TaskDetailSnapshot detail,
         BoardProjectConfig config,
         string? worktreePath,
-        string? branchName)
+        string? branchName,
+        IReadOnlyList<string>? tagPromptHints = null)
     {
         TaskItem task = detail.Task;
         StringBuilder sb = new();
@@ -25,10 +26,32 @@ public static class TaskPromptBuilder
         sb.AppendLine($"你正在执行项目看板工单 **#{task.Id}：{task.Title}**。");
         sb.AppendLine($"- 仓库：{config.RepositoryName}（主分支：`{config.BaseBranch}`）");
         sb.AppendLine($"- 优先级：{task.Priority}");
-        sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发并提交合并（AutoImplement）")}");
+        sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发（AutoImplement）")}");
+        sb.AppendLine($"- 交付方式：{(task.AutoMerge ? "通过串行合并队列验证并合入主分支" : "保留在任务分支待母单或人工验收（不自动推送主分支）")}");
+
+        if (detail.ParentTask is not null)
+        {
+            sb.AppendLine($"- 所属父工单：**#{detail.ParentTask.Id}：{detail.ParentTask.Title}**（状态：{detail.ParentTask.Status}）");
+        }
+
+        if (detail.Tags.Count > 0)
+        {
+            sb.AppendLine($"- 标签：{string.Join(" / ", detail.Tags.Select(t => t.Name))}");
+        }
+
         sb.AppendLine();
         sb.AppendLine("## 任务需求");
         sb.AppendLine(string.IsNullOrWhiteSpace(task.Description) ? "（无额外描述，请按标题与代码上下文处理）" : task.Description);
+
+        if (tagPromptHints is not null && tagPromptHints.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单类型附加指引");
+            foreach (string hint in tagPromptHints)
+            {
+                sb.AppendLine($"- {hint}");
+            }
+        }
 
         if (detail.Prerequisites.Count > 0)
         {
@@ -51,6 +74,7 @@ public static class TaskPromptBuilder
             AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName);
         }
 
+        AppendCollaborationInstructions(sb, task);
         return sb.ToString();
     }
 
@@ -82,7 +106,7 @@ public static class TaskPromptBuilder
         sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险与验证计划。");
         sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
         sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
-        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 由看板自动验证并合入 `{config.BaseBranch}`。");
+        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 提交交付。");
     }
 
     private static void AppendAutoImplementInstructions(
@@ -94,9 +118,25 @@ public static class TaskPromptBuilder
     {
         sb.AppendLine("## 执行要求（自动开发模式）");
         sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
-        sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`；合并与推送由看板串行合并队列统一完成。");
-        sb.AppendLine("3. 完成功能并跑通编译、测试与仓库质量检查后，请在 Worktree 内执行 `git add` 与 `git commit` 确保工作区干净。");
-        sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 交卷。");
+        sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。");
+        sb.AppendLine("3. 完成功能并跑通构建、测试与仓库质量检查后，请在 Worktree 内执行 `git add` 与 `git commit` 确保工作区干净。");
+        if (task.AutoMerge)
+        {
+            sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列。");
+        }
+        else
+        {
+            sb.AppendLine($"4. 本工单采用**分支交付模式（AutoMerge=false）**：提交完成后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")`，看板会校验分支干净与提交存在并标记为已完成，保留分支与 Worktree 供母单或人工验收。");
+        }
         sb.AppendLine($"5. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}, reason=\"...\")` 通知人工介入。");
+    }
+
+    private static void AppendCollaborationInstructions(StringBuilder sb, TaskItem task)
+    {
+        sb.AppendLine();
+        sb.AppendLine("## 跨工单协同能力（按需使用）");
+        sb.AppendLine($"- 如需拆分独立子任务（例如美术资源生成、独立前置模块），可调用 `board_create_task(parentTaskId={task.Id}, publishImmediately=true, ...)` 派发子单，再调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[...], timeoutSeconds=300)` 进入限时等待（会临时释放执行槽，避免死锁）。");
+        sb.AppendLine("- 可调用 `board_inspect_task_commits(taskId=...)` 检查相关工单的提交列表与改动文件。");
+        sb.AppendLine($"- 如发现未预期的需求歧义或耦合需紧急通知相关工单，可调用 `board_send_message(targetTaskId=..., fromTaskId={task.Id}, content=...)` 写入对方工单信箱；也可用 `board_list_messages(taskId={task.Id})` 查阅发给本工单的消息。");
     }
 }

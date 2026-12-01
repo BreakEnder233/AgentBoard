@@ -1,0 +1,209 @@
+import type {
+  AdapterModelOption,
+  BoardPayload,
+  OrphanWorktreeInfo,
+  TagItem,
+  TaskCommitInspection,
+  TaskDetailPayload,
+  TimelineReport
+} from './types';
+
+export interface BoardTransport {
+  readonly mode: 'web' | 'mcp';
+  connect(onInitialPayload: (payload: BoardPayload) => void, onLiveChange: () => void, onStatusText: (text: string) => void): Promise<void>;
+  getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload>;
+  getTask(taskId: number): Promise<TaskDetailPayload>;
+  createTask(payload: Record<string, unknown>): Promise<{ id: number }>;
+  updateTask(taskId: number, payload: Record<string, unknown>): Promise<unknown>;
+  attachSession(payload: Record<string, unknown>): Promise<{ id: number }>;
+  publishTask(taskId: number): Promise<unknown>;
+  switchToNewSession(taskId: number): Promise<unknown>;
+  approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown>;
+  submitForMerge(taskId: number, summary: string, acknowledgeMessages?: boolean): Promise<Record<string, unknown>>;
+  completeTask(taskId: number, summary: string): Promise<unknown>;
+  retryTask(taskId: number): Promise<unknown>;
+  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown>;
+  forceWake(taskId: number, reason?: string): Promise<unknown>;
+  getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
+  inspectCommits(taskId: number): Promise<TaskCommitInspection>;
+  sendMessage(taskId: number, content: string, kind: string): Promise<unknown>;
+  ackMessages(taskId: number): Promise<unknown>;
+  createTag(payload: Record<string, unknown>): Promise<TagItem>;
+  updateTag(tagId: number, payload: Record<string, unknown>): Promise<TagItem>;
+  deleteTag(tagId: number, policy: string): Promise<unknown>;
+  saveModel(adapterName: string, modelId: string, displayName: string, description: string): Promise<AdapterModelOption>;
+  deleteModel(adapterName: string, modelId: string): Promise<unknown>;
+  updateRuntime(dispatchPaused?: boolean, maxConcurrency?: number): Promise<unknown>;
+  listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]>;
+  cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }>;
+}
+
+function toQueryString(params: Record<string, unknown>): string {
+  const usp = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue;
+    if (Array.isArray(value)) {
+      if (value.length > 0) usp.set(key, value.join(','));
+    } else {
+      usp.set(key, String(value));
+    }
+  }
+  const qs = usp.toString();
+  return qs ? `?${qs}` : '';
+}
+
+async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const response = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options
+  });
+  const text = await response.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!response.ok) {
+    throw new Error(data.error || `请求失败（HTTP ${response.status}）`);
+  }
+  return data as T;
+}
+
+export class WebBoardTransport implements BoardTransport {
+  readonly mode = 'web' as const;
+
+  async connect(_onInitialPayload: (payload: BoardPayload) => void, onLiveChange: () => void): Promise<void> {
+    const connectSse = () => {
+      const source = new EventSource('/api/events');
+      source.addEventListener('board_changed', () => onLiveChange());
+      source.onerror = () => {
+        source.close();
+        window.setTimeout(connectSse, 3000);
+      };
+    };
+    connectSse();
+  }
+
+  getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
+    return apiJson<BoardPayload>(`/api/board${toQueryString(filterParams)}`);
+  }
+
+  getTask(taskId: number): Promise<TaskDetailPayload> {
+    return apiJson<TaskDetailPayload>(`/api/tasks/${taskId}`);
+  }
+
+  createTask(payload: Record<string, unknown>): Promise<{ id: number }> {
+    return apiJson<{ id: number }>('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  updateTask(taskId: number, payload: Record<string, unknown>): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}`, { method: 'PUT', body: JSON.stringify(payload) });
+  }
+
+  attachSession(payload: Record<string, unknown>): Promise<{ id: number }> {
+    return apiJson<{ id: number }>('/api/tasks/attach-session', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  publishTask(taskId: number): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/publish`, { method: 'POST' });
+  }
+
+  switchToNewSession(taskId: number): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/switch-new-session`, { method: 'POST' });
+  }
+
+  approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/approve-plan`, {
+      method: 'POST',
+      body: JSON.stringify({ launchNewSession })
+    });
+  }
+
+  submitForMerge(taskId: number, summary: string): Promise<Record<string, unknown>> {
+    return apiJson<Record<string, unknown>>(`/api/tasks/${taskId}/submit-merge`, {
+      method: 'POST',
+      body: JSON.stringify({ completionSummary: summary })
+    });
+  }
+
+  completeTask(taskId: number, summary: string): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ completionSummary: summary })
+    });
+  }
+
+  retryTask(taskId: number): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/retry`, { method: 'POST' });
+  }
+
+  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ cascadePolicy, cleanupWorktree })
+    });
+  }
+
+  forceWake(taskId: number, reason?: string): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/force-wake`, {
+      method: 'POST',
+      body: JSON.stringify({ reason })
+    });
+  }
+
+  getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport> {
+    return apiJson<TimelineReport>(`/api/analytics/timeline${toQueryString(filterParams)}`);
+  }
+
+  inspectCommits(taskId: number): Promise<TaskCommitInspection> {
+    return apiJson<TaskCommitInspection>(`/api/tasks/${taskId}/commits`);
+  }
+
+  sendMessage(taskId: number, content: string, kind: string): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ senderRole: 'User', kind, content })
+    });
+  }
+
+  ackMessages(taskId: number): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/messages/ack`, { method: 'POST', body: '{}' });
+  }
+
+  createTag(payload: Record<string, unknown>): Promise<TagItem> {
+    return apiJson<TagItem>('/api/tags', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  updateTag(tagId: number, payload: Record<string, unknown>): Promise<TagItem> {
+    return apiJson<TagItem>(`/api/tags/${tagId}`, { method: 'PUT', body: JSON.stringify(payload) });
+  }
+
+  deleteTag(tagId: number, policy: string): Promise<unknown> {
+    return apiJson(`/api/tags/${tagId}?policy=${encodeURIComponent(policy)}`, { method: 'DELETE' });
+  }
+
+  saveModel(adapterName: string, modelId: string, displayName: string, description: string): Promise<AdapterModelOption> {
+    return apiJson<AdapterModelOption>('/api/models', {
+      method: 'POST',
+      body: JSON.stringify({ adapterName, modelId, displayName, description })
+    });
+  }
+
+  deleteModel(adapterName: string, modelId: string): Promise<unknown> {
+    return apiJson(`/api/models/${encodeURIComponent(adapterName)}/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
+  }
+
+  updateRuntime(dispatchPaused?: boolean, maxConcurrency?: number): Promise<unknown> {
+    return apiJson('/api/runtime', {
+      method: 'PUT',
+      body: JSON.stringify({ dispatchPaused, maxConcurrency })
+    });
+  }
+
+  listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]> {
+    return apiJson<OrphanWorktreeInfo[]>('/api/maintenance/worktrees');
+  }
+
+  cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }> {
+    return apiJson<{ cleaned: number }>('/api/maintenance/worktrees/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ worktreePaths: paths, deleteBranches })
+    });
+  }
+}

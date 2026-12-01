@@ -92,6 +92,15 @@ public static class DependencyGraphValidator
 
             visitState[key] = 1;
             BatchTaskSpec spec = specByKey[key];
+            if (!string.IsNullOrWhiteSpace(spec.ParentTempKey))
+            {
+                string parentKey = spec.ParentTempKey.Trim();
+                if (!specByKey.ContainsKey(parentKey))
+                {
+                    throw new InvalidOperationException($"批量建单中的父工单临时键不存在：{parentKey}");
+                }
+                Visit(parentKey);
+            }
             foreach (string rawDepKey in spec.DependsOnTempKeys)
             {
                 string depKey = rawDepKey.Trim();

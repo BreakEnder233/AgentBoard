@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using Microsoft.Data.Sqlite;
@@ -6,6 +7,15 @@ namespace AgentBoard.Core.Storage;
 
 public sealed class SqliteTaskRepository : ITaskRepository
 {
+    private const string TASK_SELECT_COLUMNS = """
+        Id, ParentTaskId, Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
+        AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
+        WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
+        MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
+        LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
+        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+        """;
+
     private readonly string _connectionString;
     private readonly Lock _syncRoot = new();
     private SqliteConnection? _activeTransactionConnection;
@@ -13,27 +23,23 @@ public sealed class SqliteTaskRepository : ITaskRepository
 
     public SqliteTaskRepository(string databasePath)
     {
-        SqliteConnectionStringBuilder builder = new()
-        {
-            DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared
-        };
-        _connectionString = builder.ToString();
+        _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
     }
 
     public void Initialize()
     {
         lock (_syncRoot)
         {
-            using SqliteConnection connection = OpenConnection();
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
                 PRAGMA journal_mode = WAL;
                 PRAGMA foreign_keys = ON;
+                PRAGMA busy_timeout = 5000;
 
                 CREATE TABLE IF NOT EXISTS Tasks (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ParentTaskId INTEGER NULL,
                     Title TEXT NOT NULL,
                     Description TEXT NOT NULL,
                     Priority INTEGER NOT NULL,
@@ -52,10 +58,17 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     PlanDocPath TEXT NULL,
                     CompletionSummary TEXT NULL,
                     MergedCommitHash TEXT NULL,
+                    DeliveredBranchHash TEXT NULL,
                     BaselineCommitHash TEXT NULL,
                     AutoCompleteOnIdlePush INTEGER NOT NULL DEFAULT 0,
                     LastError TEXT NULL,
                     RetryCount INTEGER NOT NULL DEFAULT 0,
+                    WaitingSinceUtc TEXT NULL,
+                    WaitTimeoutAtUtc TEXT NULL,
+                    WaitingForTaskIdsJson TEXT NULL,
+                    WaitMode INTEGER NOT NULL DEFAULT 0,
+                    WaitResumeStatus INTEGER NULL,
+                    WaitReason TEXT NULL,
                     CreatedAtUtc TEXT NOT NULL,
                     UpdatedAtUtc TEXT NOT NULL,
                     CompletedAtUtc TEXT NULL
@@ -79,13 +92,86 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS Tags (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL,
+                    ParentId INTEGER NULL,
+                    Color TEXT NOT NULL,
+                    Description TEXT NOT NULL DEFAULT '',
+                    DefaultModel TEXT NULL,
+                    DefaultVerifyPreset TEXT NULL,
+                    PromptHint TEXT NULL,
+                    SortOrder INTEGER NOT NULL DEFAULT 0,
+                    CreatedAtUtc TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (ParentId) REFERENCES Tags(Id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskTags (
+                    TaskId INTEGER NOT NULL,
+                    TagId INTEGER NOT NULL,
+                    PRIMARY KEY (TaskId, TagId),
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE,
+                    FOREIGN KEY (TagId) REFERENCES Tags(Id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskStageSpans (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    Status INTEGER NOT NULL,
+                    StartedAtUtc TEXT NOT NULL,
+                    EndedAtUtc TEXT NULL,
+                    Attempt INTEGER NOT NULL DEFAULT 1,
+                    Note TEXT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskMessages (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    FromTaskId INTEGER NULL,
+                    FromSessionId TEXT NULL,
+                    SenderRole INTEGER NOT NULL DEFAULT 1,
+                    Kind INTEGER NOT NULL DEFAULT 0,
+                    Content TEXT NOT NULL,
+                    CreatedAtUtc TEXT NOT NULL,
+                    ReadAtUtc TEXT NULL,
+                    AckedAtUtc TEXT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS AdapterModels (
+                    AdapterName TEXT NOT NULL,
+                    ModelId TEXT NOT NULL,
+                    DisplayName TEXT NOT NULL,
+                    Description TEXT NOT NULL DEFAULT '',
+                    SortOrder INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (AdapterName, ModelId)
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskEvents_TaskId_Id ON TaskEvents(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskDependencies_DependsOn ON TaskDependencies(DependsOnTaskId);
+                CREATE INDEX IF NOT EXISTS IX_TaskTags_TagId ON TaskTags(TagId);
+                CREATE INDEX IF NOT EXISTS IX_TaskStageSpans_TaskId_Start ON TaskStageSpans(TaskId, StartedAtUtc ASC);
+                CREATE INDEX IF NOT EXISTS IX_TaskStageSpans_Window ON TaskStageSpans(StartedAtUtc, EndedAtUtc);
+                CREATE INDEX IF NOT EXISTS IX_TaskMessages_TaskId_Id ON TaskMessages(TaskId, Id ASC);
+                CREATE INDEX IF NOT EXISTS IX_TaskMessages_Unread ON TaskMessages(TaskId, ReadAtUtc);
                 """;
             command.ExecuteNonQuery();
+
             EnsureColumnExists(connection, "Tasks", "BaselineCommitHash", "TEXT NULL");
             EnsureColumnExists(connection, "Tasks", "AutoCompleteOnIdlePush", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExists(connection, "Tasks", "DispatchMode", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(connection, "Tasks", "ParentTaskId", "INTEGER NULL");
+            EnsureColumnExists(connection, "Tasks", "DeliveredBranchHash", "TEXT NULL");
+            EnsureColumnExists(connection, "Tasks", "WaitingSinceUtc", "TEXT NULL");
+            EnsureColumnExists(connection, "Tasks", "WaitTimeoutAtUtc", "TEXT NULL");
+            EnsureColumnExists(connection, "Tasks", "WaitingForTaskIdsJson", "TEXT NULL");
+            EnsureColumnExists(connection, "Tasks", "WaitMode", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(connection, "Tasks", "WaitResumeStatus", "INTEGER NULL");
+            EnsureColumnExists(connection, "Tasks", "WaitReason", "TEXT NULL");
+
+            BackfillMissingStageSpans(connection);
         }
     }
 
@@ -99,7 +185,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 return;
             }
 
-            using SqliteConnection connection = OpenConnection();
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
             using SqliteTransaction transaction = connection.BeginTransaction();
             _activeTransactionConnection = connection;
             _activeTransaction = transaction;
@@ -128,13 +214,10 @@ public sealed class SqliteTaskRepository : ITaskRepository
             return WithConnection(connection =>
             {
                 Dictionary<long, List<long>> dependencyMap = LoadAllDependencies(connection);
+                Dictionary<long, List<long>> tagMap = LoadAllTaskTags(connection);
                 List<TaskItem> result = [];
-                using SqliteCommand command = CreateCommand(connection, """
-                    SELECT Id, Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
-                           AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
-                           WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
-                           MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
-                           LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                using SqliteCommand command = CreateCommand(connection, $"""
+                    SELECT {TASK_SELECT_COLUMNS}
                     FROM Tasks
                     ORDER BY Priority DESC, Id ASC;
                     """);
@@ -145,6 +228,10 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     if (dependencyMap.TryGetValue(item.Id, out List<long>? deps))
                     {
                         item.DependencyIds = deps;
+                    }
+                    if (tagMap.TryGetValue(item.Id, out List<long>? tags))
+                    {
+                        item.TagIds = tags;
                     }
                     result.Add(item);
                 }
@@ -160,12 +247,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
         {
             return WithConnection(connection =>
             {
-                using SqliteCommand command = CreateCommand(connection, """
-                    SELECT Id, Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
-                           AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
-                           WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
-                           MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
-                           LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                using SqliteCommand command = CreateCommand(connection, $"""
+                    SELECT {TASK_SELECT_COLUMNS}
                     FROM Tasks
                     WHERE Id = $id;
                     """);
@@ -178,6 +261,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
 
                 TaskItem item = ReadTaskItem(reader);
                 item.DependencyIds = LoadDependenciesForTask(connection, taskId);
+                item.TagIds = LoadTagIdsForTask(connection, taskId);
                 return item;
             });
         }
@@ -227,17 +311,19 @@ public sealed class SqliteTaskRepository : ITaskRepository
             {
                 using SqliteCommand command = CreateCommand(connection, """
                     INSERT INTO Tasks (
-                        Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
+                        ParentTaskId, Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
                         AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
                         WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
-                        MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
-                        LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                        MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
+                        LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
+                        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
                     ) VALUES (
-                        $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
+                        $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
                         $worktreePath, $planSummary, $planDocPath, $completionSummary,
-                        $mergedCommitHash, $baselineCommitHash, $autoCompleteOnIdlePush,
-                        $lastError, $retryCount, $createdAtUtc, $updatedAtUtc, $completedAtUtc
+                        $mergedCommitHash, $deliveredBranchHash, $baselineCommitHash, $autoCompleteOnIdlePush,
+                        $lastError, $retryCount, $waitingSinceUtc, $waitTimeoutAtUtc, $waitingForTaskIdsJson,
+                        $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -245,6 +331,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 long insertedId = (long)(command.ExecuteScalar() ?? throw new InvalidOperationException("插入工单失败。"));
                 item.Id = insertedId;
                 ReplaceDependenciesInternal(connection, insertedId, item.DependencyIds);
+                ReplaceTaskTagsInternal(connection, insertedId, item.TagIds);
+                RecordStageTransitionInternal(connection, insertedId, item.Status, item.CreatedAtUtc, "工单创建");
                 return insertedId;
             });
         }
@@ -258,6 +346,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
             {
                 using SqliteCommand command = CreateCommand(connection, """
                     UPDATE Tasks SET
+                        ParentTaskId = $parentTaskId,
                         Title = $title,
                         Description = $description,
                         Priority = $priority,
@@ -276,10 +365,17 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         PlanDocPath = $planDocPath,
                         CompletionSummary = $completionSummary,
                         MergedCommitHash = $mergedCommitHash,
+                        DeliveredBranchHash = $deliveredBranchHash,
                         BaselineCommitHash = $baselineCommitHash,
                         AutoCompleteOnIdlePush = $autoCompleteOnIdlePush,
                         LastError = $lastError,
                         RetryCount = $retryCount,
+                        WaitingSinceUtc = $waitingSinceUtc,
+                        WaitTimeoutAtUtc = $waitTimeoutAtUtc,
+                        WaitingForTaskIdsJson = $waitingForTaskIdsJson,
+                        WaitMode = $waitMode,
+                        WaitResumeStatus = $waitResumeStatus,
+                        WaitReason = $waitReason,
                         CreatedAtUtc = $createdAtUtc,
                         UpdatedAtUtc = $updatedAtUtc,
                         CompletedAtUtc = $completedAtUtc
@@ -300,6 +396,18 @@ public sealed class SqliteTaskRepository : ITaskRepository
             WithConnection(connection =>
             {
                 ReplaceDependenciesInternal(connection, taskId, dependencyIds);
+                return 0;
+            });
+        }
+    }
+
+    public void ReplaceTaskTags(long taskId, IReadOnlyList<long> tagIds)
+    {
+        lock (_syncRoot)
+        {
+            WithConnection(connection =>
+            {
+                ReplaceTaskTagsInternal(connection, taskId, tagIds);
                 return 0;
             });
         }
@@ -344,14 +452,16 @@ public sealed class SqliteTaskRepository : ITaskRepository
         }
     }
 
-    private SqliteConnection OpenConnection()
+    public void RecordStageTransition(long taskId, Enum_TaskStatus? newStatus, DateTimeOffset atUtc, string? note = null)
     {
-        SqliteConnection connection = new(_connectionString);
-        connection.Open();
-        using SqliteCommand pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA foreign_keys = ON;";
-        pragma.ExecuteNonQuery();
-        return connection;
+        lock (_syncRoot)
+        {
+            WithConnection(connection =>
+            {
+                RecordStageTransitionInternal(connection, taskId, newStatus, atUtc, note);
+                return 0;
+            });
+        }
     }
 
     private T WithConnection<T>(Func<SqliteConnection, T> callback)
@@ -361,7 +471,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
             return callback(_activeTransactionConnection);
         }
 
-        using SqliteConnection connection = OpenConnection();
+        using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
         return callback(connection);
     }
 
@@ -374,6 +484,99 @@ public sealed class SqliteTaskRepository : ITaskRepository
             command.Transaction = _activeTransaction;
         }
         return command;
+    }
+
+    private void RecordStageTransitionInternal(
+        SqliteConnection connection,
+        long taskId,
+        Enum_TaskStatus? newStatus,
+        DateTimeOffset atUtc,
+        string? note)
+    {
+        string timestamp = atUtc.ToString("O");
+        using (SqliteCommand closeCmd = CreateCommand(connection, """
+            UPDATE TaskStageSpans
+            SET EndedAtUtc = $endedAtUtc
+            WHERE TaskId = $taskId AND EndedAtUtc IS NULL;
+            """))
+        {
+            closeCmd.Parameters.AddWithValue("$endedAtUtc", timestamp);
+            closeCmd.Parameters.AddWithValue("$taskId", taskId);
+            closeCmd.ExecuteNonQuery();
+        }
+
+        if (!newStatus.HasValue || newStatus.Value is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
+        {
+            return;
+        }
+
+        int attempt = 1;
+        using (SqliteCommand countCmd = CreateCommand(connection, """
+            SELECT COUNT(1)
+            FROM TaskStageSpans
+            WHERE TaskId = $taskId AND Status = $status;
+            """))
+        {
+            countCmd.Parameters.AddWithValue("$taskId", taskId);
+            countCmd.Parameters.AddWithValue("$status", (int)newStatus.Value);
+            object? scalar = countCmd.ExecuteScalar();
+            if (scalar is long count)
+            {
+                attempt = (int)count + 1;
+            }
+        }
+
+        using SqliteCommand insertCmd = CreateCommand(connection, """
+            INSERT INTO TaskStageSpans (TaskId, Status, StartedAtUtc, EndedAtUtc, Attempt, Note)
+            VALUES ($taskId, $status, $startedAtUtc, NULL, $attempt, $note);
+            """);
+        insertCmd.Parameters.AddWithValue("$taskId", taskId);
+        insertCmd.Parameters.AddWithValue("$status", (int)newStatus.Value);
+        insertCmd.Parameters.AddWithValue("$startedAtUtc", timestamp);
+        insertCmd.Parameters.AddWithValue("$attempt", attempt);
+        insertCmd.Parameters.AddWithValue("$note", (object?)note ?? DBNull.Value);
+        insertCmd.ExecuteNonQuery();
+    }
+
+    private void BackfillMissingStageSpans(SqliteConnection connection)
+    {
+        List<(long Id, Enum_TaskStatus Status, string CreatedAt, string UpdatedAt, string? CompletedAt)> missingTasks = [];
+        using (SqliteCommand cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT t.Id, t.Status, t.CreatedAtUtc, t.UpdatedAtUtc, t.CompletedAtUtc
+                FROM Tasks t
+                WHERE NOT EXISTS (SELECT 1 FROM TaskStageSpans s WHERE s.TaskId = t.Id);
+                """;
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                missingTasks.Add((
+                    reader.GetInt64(0),
+                    (Enum_TaskStatus)reader.GetInt32(1),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetString(4)));
+            }
+        }
+
+        foreach (var item in missingTasks)
+        {
+            bool isTerminal = item.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled;
+            Enum_TaskStatus spanStatus = isTerminal ? Enum_TaskStatus.Running : item.Status;
+            string? endedAt = isTerminal ? (item.CompletedAt ?? item.UpdatedAt) : null;
+
+            using SqliteCommand insertCmd = connection.CreateCommand();
+            insertCmd.CommandText = """
+                INSERT INTO TaskStageSpans (TaskId, Status, StartedAtUtc, EndedAtUtc, Attempt, Note)
+                VALUES ($taskId, $status, $startedAtUtc, $endedAtUtc, 1, '历史工单自动回填');
+                """;
+            insertCmd.Parameters.AddWithValue("$taskId", item.Id);
+            insertCmd.Parameters.AddWithValue("$status", (int)spanStatus);
+            insertCmd.Parameters.AddWithValue("$startedAtUtc", item.CreatedAt);
+            insertCmd.Parameters.AddWithValue("$endedAtUtc", (object?)endedAt ?? DBNull.Value);
+            insertCmd.ExecuteNonQuery();
+        }
     }
 
     private void ReplaceDependenciesInternal(SqliteConnection connection, long taskId, IReadOnlyList<long> dependencyIds)
@@ -392,6 +595,26 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 """);
             insertCommand.Parameters.AddWithValue("$taskId", taskId);
             insertCommand.Parameters.AddWithValue("$dependsOnTaskId", dependencyId);
+            insertCommand.ExecuteNonQuery();
+        }
+    }
+
+    private void ReplaceTaskTagsInternal(SqliteConnection connection, long taskId, IReadOnlyList<long> tagIds)
+    {
+        using (SqliteCommand deleteCommand = CreateCommand(connection, "DELETE FROM TaskTags WHERE TaskId = $taskId;"))
+        {
+            deleteCommand.Parameters.AddWithValue("$taskId", taskId);
+            deleteCommand.ExecuteNonQuery();
+        }
+
+        foreach (long tagId in tagIds.Distinct())
+        {
+            using SqliteCommand insertCommand = CreateCommand(connection, """
+                INSERT INTO TaskTags (TaskId, TagId)
+                VALUES ($taskId, $tagId);
+                """);
+            insertCommand.Parameters.AddWithValue("$taskId", taskId);
+            insertCommand.Parameters.AddWithValue("$tagId", tagId);
             insertCommand.ExecuteNonQuery();
         }
     }
@@ -419,6 +642,29 @@ public sealed class SqliteTaskRepository : ITaskRepository
         return map;
     }
 
+    private Dictionary<long, List<long>> LoadAllTaskTags(SqliteConnection connection)
+    {
+        Dictionary<long, List<long>> map = [];
+        using SqliteCommand command = CreateCommand(connection, """
+            SELECT TaskId, TagId
+            FROM TaskTags
+            ORDER BY TaskId ASC, TagId ASC;
+            """);
+        using SqliteDataReader reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            long taskId = reader.GetInt64(0);
+            long tagId = reader.GetInt64(1);
+            if (!map.TryGetValue(taskId, out List<long>? list))
+            {
+                list = [];
+                map[taskId] = list;
+            }
+            list.Add(tagId);
+        }
+        return map;
+    }
+
     private List<long> LoadDependenciesForTask(SqliteConnection connection, long taskId)
     {
         List<long> list = [];
@@ -437,8 +683,27 @@ public sealed class SqliteTaskRepository : ITaskRepository
         return list;
     }
 
+    private List<long> LoadTagIdsForTask(SqliteConnection connection, long taskId)
+    {
+        List<long> list = [];
+        using SqliteCommand command = CreateCommand(connection, """
+            SELECT TagId
+            FROM TaskTags
+            WHERE TaskId = $taskId
+            ORDER BY TagId ASC;
+            """);
+        command.Parameters.AddWithValue("$taskId", taskId);
+        using SqliteDataReader reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(reader.GetInt64(0));
+        }
+        return list;
+    }
+
     private static void BindTaskParameters(SqliteCommand command, TaskItem item)
     {
+        command.Parameters.AddWithValue("$parentTaskId", (object?)item.ParentTaskId ?? DBNull.Value);
         command.Parameters.AddWithValue("$title", item.Title);
         command.Parameters.AddWithValue("$description", item.Description);
         command.Parameters.AddWithValue("$priority", item.Priority);
@@ -457,10 +722,18 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$planDocPath", (object?)item.PlanDocPath ?? DBNull.Value);
         command.Parameters.AddWithValue("$completionSummary", (object?)item.CompletionSummary ?? DBNull.Value);
         command.Parameters.AddWithValue("$mergedCommitHash", (object?)item.MergedCommitHash ?? DBNull.Value);
+        command.Parameters.AddWithValue("$deliveredBranchHash", (object?)item.DeliveredBranchHash ?? DBNull.Value);
         command.Parameters.AddWithValue("$baselineCommitHash", (object?)item.BaselineCommitHash ?? DBNull.Value);
         command.Parameters.AddWithValue("$autoCompleteOnIdlePush", item.AutoCompleteOnIdlePush ? 1 : 0);
         command.Parameters.AddWithValue("$lastError", (object?)item.LastError ?? DBNull.Value);
         command.Parameters.AddWithValue("$retryCount", item.RetryCount);
+        command.Parameters.AddWithValue("$waitingSinceUtc", item.WaitingSinceUtc.HasValue ? item.WaitingSinceUtc.Value.ToString("O") : DBNull.Value);
+        command.Parameters.AddWithValue("$waitTimeoutAtUtc", item.WaitTimeoutAtUtc.HasValue ? item.WaitTimeoutAtUtc.Value.ToString("O") : DBNull.Value);
+        string? waitTargetsJson = item.WaitingForTaskIds.Count > 0 ? JsonSerializer.Serialize(item.WaitingForTaskIds) : null;
+        command.Parameters.AddWithValue("$waitingForTaskIdsJson", (object?)waitTargetsJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("$waitMode", (int)item.WaitMode);
+        command.Parameters.AddWithValue("$waitResumeStatus", item.WaitResumeStatus.HasValue ? (int)item.WaitResumeStatus.Value : DBNull.Value);
+        command.Parameters.AddWithValue("$waitReason", (object?)item.WaitReason ?? DBNull.Value);
         command.Parameters.AddWithValue("$createdAtUtc", item.CreatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$updatedAtUtc", item.UpdatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$completedAtUtc", item.CompletedAtUtc.HasValue ? item.CompletedAtUtc.Value.ToString("O") : DBNull.Value);
@@ -468,34 +741,55 @@ public sealed class SqliteTaskRepository : ITaskRepository
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
     {
+        List<long> waitingForIds = [];
+        if (!reader.IsDBNull(27))
+        {
+            try
+            {
+                waitingForIds = JsonSerializer.Deserialize<List<long>>(reader.GetString(27)) ?? [];
+            }
+            catch
+            {
+                waitingForIds = [];
+            }
+        }
+
         return new TaskItem
         {
             Id = reader.GetInt64(0),
-            Title = reader.GetString(1),
-            Description = reader.GetString(2),
-            Priority = reader.GetInt32(3),
-            ExecutionMode = (Enum_ExecutionMode)reader.GetInt32(4),
-            DispatchMode = (Enum_SessionDispatchMode)reader.GetInt32(5),
-            Status = (Enum_TaskStatus)reader.GetInt32(6),
-            AutoMerge = reader.GetInt32(7) != 0,
-            AdapterName = reader.GetString(8),
-            Model = reader.GetString(9),
-            VerifyPreset = reader.GetString(10),
-            SessionId = reader.IsDBNull(11) ? null : reader.GetString(11),
-            SessionTitle = reader.IsDBNull(12) ? null : reader.GetString(12),
-            BranchName = reader.IsDBNull(13) ? null : reader.GetString(13),
-            WorktreePath = reader.IsDBNull(14) ? null : reader.GetString(14),
-            PlanSummary = reader.IsDBNull(15) ? null : reader.GetString(15),
-            PlanDocPath = reader.IsDBNull(16) ? null : reader.GetString(16),
-            CompletionSummary = reader.IsDBNull(17) ? null : reader.GetString(17),
-            MergedCommitHash = reader.IsDBNull(18) ? null : reader.GetString(18),
-            BaselineCommitHash = reader.IsDBNull(19) ? null : reader.GetString(19),
-            AutoCompleteOnIdlePush = reader.GetInt32(20) != 0,
-            LastError = reader.IsDBNull(21) ? null : reader.GetString(21),
-            RetryCount = reader.GetInt32(22),
-            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(23)),
-            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(24)),
-            CompletedAtUtc = reader.IsDBNull(25) ? null : DateTimeOffset.Parse(reader.GetString(25))
+            ParentTaskId = reader.IsDBNull(1) ? null : reader.GetInt64(1),
+            Title = reader.GetString(2),
+            Description = reader.GetString(3),
+            Priority = reader.GetInt32(4),
+            ExecutionMode = (Enum_ExecutionMode)reader.GetInt32(5),
+            DispatchMode = (Enum_SessionDispatchMode)reader.GetInt32(6),
+            Status = (Enum_TaskStatus)reader.GetInt32(7),
+            AutoMerge = reader.GetInt32(8) != 0,
+            AdapterName = reader.GetString(9),
+            Model = reader.GetString(10),
+            VerifyPreset = reader.GetString(11),
+            SessionId = reader.IsDBNull(12) ? null : reader.GetString(12),
+            SessionTitle = reader.IsDBNull(13) ? null : reader.GetString(13),
+            BranchName = reader.IsDBNull(14) ? null : reader.GetString(14),
+            WorktreePath = reader.IsDBNull(15) ? null : reader.GetString(15),
+            PlanSummary = reader.IsDBNull(16) ? null : reader.GetString(16),
+            PlanDocPath = reader.IsDBNull(17) ? null : reader.GetString(17),
+            CompletionSummary = reader.IsDBNull(18) ? null : reader.GetString(18),
+            MergedCommitHash = reader.IsDBNull(19) ? null : reader.GetString(19),
+            DeliveredBranchHash = reader.IsDBNull(20) ? null : reader.GetString(20),
+            BaselineCommitHash = reader.IsDBNull(21) ? null : reader.GetString(21),
+            AutoCompleteOnIdlePush = reader.GetInt32(22) != 0,
+            LastError = reader.IsDBNull(23) ? null : reader.GetString(23),
+            RetryCount = reader.GetInt32(24),
+            WaitingSinceUtc = reader.IsDBNull(25) ? null : DateTimeOffset.Parse(reader.GetString(25)),
+            WaitTimeoutAtUtc = reader.IsDBNull(26) ? null : DateTimeOffset.Parse(reader.GetString(26)),
+            WaitingForTaskIds = waitingForIds,
+            WaitMode = (Enum_WaitMode)reader.GetInt32(28),
+            WaitResumeStatus = reader.IsDBNull(29) ? null : (Enum_TaskStatus)reader.GetInt32(29),
+            WaitReason = reader.IsDBNull(30) ? null : reader.GetString(30),
+            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(31)),
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(32)),
+            CompletedAtUtc = reader.IsDBNull(33) ? null : DateTimeOffset.Parse(reader.GetString(33))
         };
     }
 

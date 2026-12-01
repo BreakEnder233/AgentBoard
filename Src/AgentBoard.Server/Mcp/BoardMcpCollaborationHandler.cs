@@ -1,0 +1,251 @@
+using System.Text.Json;
+using AgentBoard.Adapters.Services;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Git.Models;
+using AgentBoard.Server.Services;
+
+namespace AgentBoard.Server.Mcp;
+
+internal sealed class BoardMcpCollaborationHandler
+{
+    private readonly TaskBoardService _boardService;
+    private readonly TaskExecutionCoordinator _coordinator;
+    private readonly TagService? _tagService;
+    private readonly TimelineAnalyticsService? _timelineService;
+    private readonly TaskMessageService? _messageService;
+    private readonly ModelCatalogService? _modelCatalog;
+    private readonly CollaborationWaitHub? _collabWaitHub;
+
+    public BoardMcpCollaborationHandler(
+        TaskBoardService boardService,
+        TaskExecutionCoordinator coordinator,
+        TagService? tagService,
+        TimelineAnalyticsService? timelineService,
+        TaskMessageService? messageService,
+        ModelCatalogService? modelCatalog,
+        CollaborationWaitHub? collabWaitHub)
+    {
+        _boardService = boardService;
+        _coordinator = coordinator;
+        _tagService = tagService;
+        _timelineService = timelineService;
+        _messageService = messageService;
+        _modelCatalog = modelCatalog;
+        _collabWaitHub = collabWaitHub;
+    }
+
+    public object HandleManageTags(JsonElement args)
+    {
+        TagService tagService = _tagService ?? throw new InvalidOperationException("标签服务未启用。");
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        return action switch
+        {
+            "list" => new { tags = tagService.GetAllTags() },
+            "create" => tagService.CreateTag(new CreateTagRequest
+            {
+                Name = McpJsonArgReader.RequireString(args, "name"),
+                ParentId = McpJsonArgReader.GetLong(args, "parentId"),
+                Color = McpJsonArgReader.GetString(args, "color"),
+                Description = McpJsonArgReader.GetString(args, "description") ?? string.Empty,
+                DefaultModel = McpJsonArgReader.GetString(args, "defaultModel"),
+                DefaultVerifyPreset = McpJsonArgReader.GetString(args, "defaultVerifyPreset"),
+                PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
+                SortOrder = McpJsonArgReader.GetInt(args, "sortOrder") ?? 0
+            }),
+            "update" => tagService.UpdateTag(McpJsonArgReader.RequireLong(args, "tagId"), new UpdateTagRequest
+            {
+                Name = McpJsonArgReader.GetString(args, "name"),
+                ParentId = McpJsonArgReader.GetLong(args, "parentId"),
+                ClearParentId = McpJsonArgReader.GetBool(args, "clearParentId") ?? false,
+                Color = McpJsonArgReader.GetString(args, "color"),
+                Description = McpJsonArgReader.GetString(args, "description"),
+                DefaultModel = McpJsonArgReader.GetString(args, "defaultModel"),
+                ClearDefaultModel = McpJsonArgReader.GetBool(args, "clearDefaultModel") ?? false,
+                DefaultVerifyPreset = McpJsonArgReader.GetString(args, "defaultVerifyPreset"),
+                ClearDefaultVerifyPreset = McpJsonArgReader.GetBool(args, "clearDefaultVerifyPreset") ?? false,
+                PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
+                ClearPromptHint = McpJsonArgReader.GetBool(args, "clearPromptHint") ?? false,
+                SortOrder = McpJsonArgReader.GetInt(args, "sortOrder")
+            }),
+            "delete" => DeleteTag(tagService, args),
+            _ => throw new ArgumentException($"不支持的标签操作：{action}")
+        };
+    }
+
+    public object HandleListModels(JsonElement args)
+    {
+        ModelCatalogService catalog = _modelCatalog ?? throw new InvalidOperationException("模型表服务未启用。");
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        string? adapterName = McpJsonArgReader.GetString(args, "adapterName");
+
+        return action switch
+        {
+            "list" => string.IsNullOrWhiteSpace(adapterName)
+                ? new { modelsByAdapter = catalog.GetAllModelsByAdapter() }
+                : new { adapterName, models = catalog.GetModelsForAdapter(adapterName) },
+            "save" => catalog.SaveCustomModel(
+                adapterName ?? _boardService.Config.DefaultAdapter,
+                McpJsonArgReader.RequireString(args, "modelId"),
+                McpJsonArgReader.GetString(args, "displayName"),
+                McpJsonArgReader.GetString(args, "description")),
+            "delete" => new
+            {
+                removed = catalog.DeleteCustomModel(
+                    adapterName ?? _boardService.Config.DefaultAdapter,
+                    McpJsonArgReader.RequireString(args, "modelId"))
+            },
+            _ => throw new ArgumentException($"不支持的模型表操作：{action}")
+        };
+    }
+
+    public object HandleWaitTasks(JsonElement args)
+    {
+        long callerTaskId = McpJsonArgReader.RequireLong(args, "callerTaskId");
+        List<long> targetTaskIds = McpJsonArgReader.GetLongList(args, "targetTaskIds");
+        Enum_WaitMode mode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "mode"), Enum_WaitMode.All);
+        int? timeoutSeconds = McpJsonArgReader.GetInt(args, "timeoutSeconds");
+        string? reason = McpJsonArgReader.GetString(args, "reason");
+
+        TaskItem updated = _boardService.BeginWaitingForTasks(callerTaskId, targetTaskIds, mode, timeoutSeconds, reason);
+        string dllPath = typeof(BoardMcpCollaborationHandler).Assembly.Location.Replace('\\', '/');
+        string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+        string waitCommand = $"dotnet \"{dllPath}\" --wait-collab {updated.Id} --server-url {serverUrl}";
+
+        return new
+        {
+            updated.Id,
+            status = updated.Status.ToString(),
+            waitingForTaskIds = updated.WaitingForTaskIds,
+            waitMode = updated.WaitMode.ToString(),
+            updated.WaitTimeoutAtUtc,
+            waitCommand,
+            instruction = "请立即以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗休眠。目标工单完成/异常、收到信箱消息、用户强制唤醒或达到超时上限时将自动唤醒并吐出所有未读消息。"
+        };
+    }
+
+    public async Task<object> HandleInspectTaskCommitsAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        int maxCommits = McpJsonArgReader.GetInt(args, "maxCommits") ?? BoardCoreConsts.DEFAULT_COMMIT_INSPECT_LIMIT;
+        bool includeDiffStat = McpJsonArgReader.GetBool(args, "includeDiffStat") ?? true;
+        TaskCommitInspection inspection = await _coordinator.InspectTaskCommitsAsync(taskId, maxCommits, includeDiffStat, cancellationToken).ConfigureAwait(false);
+        return inspection;
+    }
+
+    public object HandleSendMessage(JsonElement args)
+    {
+        TaskMessageService messageService = _messageService ?? throw new InvalidOperationException("工单消息服务未启用。");
+        long targetTaskId = McpJsonArgReader.RequireLong(args, "targetTaskId");
+        SendTaskMessageRequest request = new()
+        {
+            FromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId"),
+            FromSessionId = McpJsonArgReader.GetString(args, "fromSessionId"),
+            SenderRole = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "senderRole"), Enum_MessageSenderRole.Agent),
+            Kind = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "kind"), Enum_MessageKind.Instruction),
+            Content = McpJsonArgReader.RequireString(args, "content")
+        };
+
+        TaskMessage created = messageService.SendMessage(targetTaskId, request);
+        bool waiterActive = _collabWaitHub?.HasActiveWaiter(targetTaskId) ?? false;
+        return new
+        {
+            message = created,
+            targetWaiterConnected = waiterActive,
+            deliveryNote = waiterActive
+                ? "消息已写入工单信箱，目标会话正处于等待监听中，将实时唤醒接收。"
+                : "消息已持久化到工单信箱，目标会话在调用看板工具、提交合并前或等待超时唤醒时会自动收到；看板界面也会高亮未读提醒。"
+        };
+    }
+
+    public object HandleListMessages(JsonElement args)
+    {
+        TaskMessageService messageService = _messageService ?? throw new InvalidOperationException("工单消息服务未启用。");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        bool unreadOnly = McpJsonArgReader.GetBool(args, "unreadOnly") ?? false;
+        bool markRead = McpJsonArgReader.GetBool(args, "markRead") ?? true;
+        bool ackAll = McpJsonArgReader.GetBool(args, "ackAll") ?? false;
+
+        IReadOnlyList<TaskMessage> messages = messageService.GetMessages(taskId, unreadOnly);
+        if (ackAll)
+        {
+            messageService.AcknowledgeMessages(taskId);
+        }
+        else if (markRead && messages.Any(m => m.ReadAtUtc is null))
+        {
+            messageService.ConsumeUnreadMessages(taskId, markAcked: false);
+        }
+
+        return new
+        {
+            taskId,
+            count = messages.Count,
+            messages
+        };
+    }
+
+    public object HandleForceWake(JsonElement args)
+    {
+        CollaborationWaitHub hub = _collabWaitHub ?? throw new InvalidOperationException("协作等待中心未启用。");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string? reason = McpJsonArgReader.GetString(args, "reason");
+        bool woken = hub.ForceWake(taskId, reason);
+        if (!woken)
+        {
+            throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        }
+        return new { taskId, woken = true };
+    }
+
+    public object HandleGetTimeline(JsonElement args)
+    {
+        TimelineAnalyticsService timeline = _timelineService ?? throw new InvalidOperationException("时间轴分析服务未启用。");
+        DateTimeOffset? fromUtc = McpJsonArgReader.GetDateTimeOffset(args, "fromUtc");
+        DateTimeOffset? toUtc = McpJsonArgReader.GetDateTimeOffset(args, "toUtc");
+        List<long> tagIds = McpJsonArgReader.GetLongList(args, "tagIds");
+        bool includeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true;
+        return timeline.BuildReport(fromUtc, toUtc, tagIds.Count > 0 ? tagIds : null, includeChildTags);
+    }
+
+    public object HandleUpdateRuntime(JsonElement args)
+    {
+        bool? dispatchPaused = McpJsonArgReader.GetBool(args, "dispatchPaused");
+        int? maxConcurrency = McpJsonArgReader.GetInt(args, "maxConcurrency");
+        _boardService.Runtime.UpdateRuntimeSettings(dispatchPaused, maxConcurrency);
+        return new
+        {
+            dispatchPaused = _boardService.Runtime.DispatchPaused,
+            maxConcurrency = _boardService.Runtime.EffectiveMaxConcurrency
+        };
+    }
+
+    public async Task<object> HandleManageWorktreesAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        if (action == "list")
+        {
+            IReadOnlyList<OrphanWorktreeInfo> orphans = await _coordinator.ListOrphanWorktreesAsync(cancellationToken).ConfigureAwait(false);
+            return new { count = orphans.Count, worktrees = orphans };
+        }
+
+        if (action == "cleanup")
+        {
+            List<string> paths = McpJsonArgReader.GetStringList(args, "worktreePaths");
+            bool deleteBranches = McpJsonArgReader.GetBool(args, "deleteBranches") ?? false;
+            int cleaned = await _coordinator.CleanupOrphanWorktreesAsync(paths.Count > 0 ? paths : null, deleteBranches, cancellationToken).ConfigureAwait(false);
+            return new { cleaned };
+        }
+
+        throw new ArgumentException($"不支持的工作树维护操作：{action}");
+    }
+
+    private static object DeleteTag(TagService tagService, JsonElement args)
+    {
+        long tagId = McpJsonArgReader.RequireLong(args, "tagId");
+        Enum_TagDeletePolicy policy = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "policy"), Enum_TagDeletePolicy.PromoteChildren);
+        tagService.DeleteTag(tagId, policy);
+        return new { deleted = true, tagId };
+    }
+}

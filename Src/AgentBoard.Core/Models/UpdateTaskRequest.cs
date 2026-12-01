@@ -6,6 +6,8 @@ public sealed class UpdateTaskRequest
 {
     public string? Title { get; set; }
     public string? Description { get; set; }
+    public long? ParentTaskId { get; set; }
+    public bool ClearParentTaskId { get; set; }
     public int? Priority { get; set; }
     public Enum_ExecutionMode? ExecutionMode { get; set; }
     public bool? AutoMerge { get; set; }
@@ -13,4 +15,5 @@ public sealed class UpdateTaskRequest
     public string? Model { get; set; }
     public string? VerifyPreset { get; set; }
     public List<long>? DependencyIds { get; set; }
+    public List<long>? TagIds { get; set; }
 }

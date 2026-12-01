@@ -3,6 +3,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Services;
@@ -45,6 +46,22 @@ if (!string.IsNullOrWhiteSpace(waitTaskRaw) && long.TryParse(waitTaskRaw, out lo
     return;
 }
 
+string? waitCollabRaw = ReadArgValue(args, "--wait-collab");
+if (!string.IsNullOrWhiteSpace(waitCollabRaw) && long.TryParse(waitCollabRaw, out long waitCollabTaskId))
+{
+    string serverUrl = ReadArgValue(args, "--server-url")
+        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    using CancellationTokenSource cts = new();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+    int exitCode = await TaskWaitClient.RunCollaborationWaitAsync(serverUrl, waitCollabTaskId, cts.Token).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
 string repoRoot = ResolveRepositoryRoot(ReadArgValue(args, "--repo"));
 string? explicitConfigPath = ReadArgValue(args, "--config");
 string host = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
@@ -52,6 +69,7 @@ int port = int.TryParse(ReadArgValue(args, "--port"), out int parsedPort) ? pars
 bool isDaemon = args.Contains("--daemon", StringComparer.OrdinalIgnoreCase);
 
 BoardProjectConfig projectConfig = BoardConfigLoader.Load(repoRoot, explicitConfigPath);
+string databasePath = projectConfig.ResolveDatabasePath();
 
 string webRootPath = ResolveWebRootPath();
 WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -72,12 +90,21 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 
 builder.Services.AddSingleton(projectConfig);
 builder.Services.AddSingleton<BoardChangeNotifier>();
+builder.Services.AddSingleton<BoardRuntimeController>();
 builder.Services.AddSingleton<ITaskRepository>(_ =>
 {
-    SqliteTaskRepository repo = new(projectConfig.ResolveDatabasePath());
+    SqliteTaskRepository repo = new(databasePath);
     repo.Initialize();
     return repo;
 });
+builder.Services.AddSingleton<ITagRepository>(_ => new SqliteTagRepository(databasePath));
+builder.Services.AddSingleton<ITaskTimelineRepository>(_ => new SqliteTaskTimelineRepository(databasePath));
+builder.Services.AddSingleton<ITaskMessageRepository>(_ => new SqliteTaskMessageRepository(databasePath));
+builder.Services.AddSingleton<IAdapterModelRepository>(_ => new SqliteAdapterModelRepository(databasePath));
+
+builder.Services.AddSingleton<TagService>();
+builder.Services.AddSingleton<TaskMessageService>();
+builder.Services.AddSingleton<TimelineAnalyticsService>();
 builder.Services.AddSingleton<TaskBoardService>();
 builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
 builder.Services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
@@ -116,7 +143,9 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     projectConfig.RepositoryRoot));
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
+builder.Services.AddSingleton<ModelCatalogService>();
 builder.Services.AddSingleton<SessionWakeHub>();
+builder.Services.AddSingleton<CollaborationWaitHub>();
 builder.Services.AddSingleton<TaskExecutionCoordinator>();
 builder.Services.AddSingleton<BoardMcpToolDispatcher>();
 builder.Services.AddHostedService<TaskSchedulerBackgroundService>();
@@ -127,6 +156,8 @@ WebApplication app = builder.Build();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapBoardApi();
+app.MapTagAndModelApi();
+app.MapCollaborationApi();
 app.MapMcpEndpoints();
 
 app.Logger.LogInformation(

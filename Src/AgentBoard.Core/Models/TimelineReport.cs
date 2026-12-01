@@ -1,0 +1,13 @@
+namespace AgentBoard.Core.Models;
+
+public sealed class TimelineReport
+{
+    public DateTimeOffset WindowStartUtc { get; set; }
+    public DateTimeOffset WindowEndUtc { get; set; }
+    public int MaxConcurrency { get; set; }
+    public int PeakActiveConcurrency { get; set; }
+    public double AverageActiveConcurrency { get; set; }
+    public IReadOnlyList<TimelineConcurrencyPoint> ConcurrencySeries { get; set; } = [];
+    public IReadOnlyList<TimelineStageSummary> StageSummaries { get; set; } = [];
+    public IReadOnlyList<TimelineTaskRow> Tasks { get; set; } = [];
+}

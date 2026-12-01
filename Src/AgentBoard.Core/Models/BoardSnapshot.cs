@@ -7,6 +7,11 @@ public sealed class BoardSnapshot
     public required string BaseBranch { get; init; }
     public required int MaxConcurrency { get; init; }
     public required int ActiveSlotCount { get; init; }
+    public bool DispatchPaused { get; init; }
+    public required int TotalTaskCount { get; init; }
     public required IReadOnlyList<TaskItem> Tasks { get; init; }
+    public IReadOnlyList<TagItem> Tags { get; init; } = [];
+    public IReadOnlyDictionary<long, int> UnreadMessageCounts { get; init; } = new Dictionary<long, int>();
+    public IReadOnlyList<long> StaleSessionTaskIds { get; init; } = [];
     public required DateTimeOffset GeneratedAtUtc { get; init; }
 }

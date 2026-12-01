@@ -4,9 +4,8 @@ import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const entryFile = path.join(__dirname, 'src', 'main.ts');
 const templateFile = path.join(__dirname, 'src', 'template.html');
-const outFile = path.resolve(__dirname, '..', 'Src', 'AgentBoard.Server', 'wwwroot', 'mcp-app.html');
+const wwwrootDir = path.resolve(__dirname, '..', 'Src', 'AgentBoard.Server', 'wwwroot');
 
 // 剔除 zod/v4 中除英文与索引外的多语言包，大幅缩减通过 MCP stdio 传输的单文件体积。
 const stripUnusedZodLocalesPlugin = {
@@ -25,8 +24,12 @@ const stripUnusedZodLocalesPlugin = {
   }
 };
 
-const bundle = await esbuild.build({
-  entryPoints: [entryFile],
+const template = fs.readFileSync(templateFile, 'utf8');
+fs.mkdirSync(wwwrootDir, { recursive: true });
+
+// 1. 构建 MCP App 侧边栏单文件（内联脚本）
+const mcpBundle = await esbuild.build({
+  entryPoints: [path.join(__dirname, 'src', 'entry-mcp.ts')],
   bundle: true,
   format: 'iife',
   target: ['es2022'],
@@ -36,10 +39,27 @@ const bundle = await esbuild.build({
   write: false
 });
 
-const jsCode = bundle.outputFiles[0].text.replaceAll('</script>', '<\\/script>');
-const template = fs.readFileSync(templateFile, 'utf8');
-const finalHtml = template.replace('<!-- INLINE_SCRIPT -->', () => `<script>${jsCode}</script>`);
+const mcpJs = mcpBundle.outputFiles[0].text.replaceAll('</script>', '<\\/script>');
+const mcpHtml = template.replace('<!-- INLINE_SCRIPT -->', () => `<script>${mcpJs}</script>`);
+const mcpOutFile = path.join(wwwrootDir, 'mcp-app.html');
+fs.writeFileSync(mcpOutFile, mcpHtml, 'utf8');
+console.log(`Built MCP App HTML: ${mcpOutFile} (${Buffer.byteLength(mcpHtml, 'utf8')} bytes)`);
 
-fs.mkdirSync(path.dirname(outFile), { recursive: true });
-fs.writeFileSync(outFile, finalHtml, 'utf8');
-console.log(`Built MCP App HTML: ${outFile} (${Buffer.byteLength(finalHtml, 'utf8')} bytes)`);
+// 2. 构建浏览器 Web 版（共用同一套源码与模板，输出 app.js + index.html）
+const webBundle = await esbuild.build({
+  entryPoints: [path.join(__dirname, 'src', 'entry-web.ts')],
+  bundle: true,
+  format: 'iife',
+  target: ['es2022'],
+  minify: true,
+  treeShaking: true,
+  write: false
+});
+
+const webJsOutFile = path.join(wwwrootDir, 'app.js');
+fs.writeFileSync(webJsOutFile, webBundle.outputFiles[0].text, 'utf8');
+
+const webHtml = template.replace('<!-- INLINE_SCRIPT -->', () => '<script src="/app.js"></script>');
+const webHtmlOutFile = path.join(wwwrootDir, 'index.html');
+fs.writeFileSync(webHtmlOutFile, webHtml, 'utf8');
+console.log(`Built Web UI: ${webHtmlOutFile} + ${webJsOutFile} (${Buffer.byteLength(webBundle.outputFiles[0].text, 'utf8')} bytes)`);

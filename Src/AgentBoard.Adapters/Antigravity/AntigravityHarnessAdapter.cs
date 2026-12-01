@@ -3,6 +3,7 @@ using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Antigravity;
 
@@ -20,6 +21,46 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
     public string Name => AdapterConsts.ADAPTER_ANTIGRAVITY;
 
     public bool IsAvailable => _connectionStore.GetSnapshot().IsConfigured;
+
+    public IReadOnlyList<AdapterModelOption> GetBuiltInModels()
+    {
+        List<AdapterModelOption> models =
+        [
+            new AdapterModelOption
+            {
+                AdapterName = Name,
+                ModelId = "pro",
+                DisplayName = "Pro（主力高阶档位）",
+                Description = "Antigravity 官方高阶推理与复杂编码档位",
+                Source = "builtin",
+                IsCustom = false,
+                SortOrder = 0
+            },
+            new AdapterModelOption
+            {
+                AdapterName = Name,
+                ModelId = "flash",
+                DisplayName = "Flash（均衡高速档位）",
+                Description = "Antigravity 官方快速响应与常规开发档位",
+                Source = "builtin",
+                IsCustom = false,
+                SortOrder = 1
+            },
+            new AdapterModelOption
+            {
+                AdapterName = Name,
+                ModelId = "flash_lite",
+                DisplayName = "Flash Lite（轻量极速档位）",
+                Description = "Antigravity 官方轻量检查与批量简单任务档位",
+                Source = "builtin",
+                IsCustom = false,
+                SortOrder = 2
+            }
+        ];
+
+        models.AddRange(_connectionStore.GetSyncedModels());
+        return models;
+    }
 
     public string StatusSummary
     {

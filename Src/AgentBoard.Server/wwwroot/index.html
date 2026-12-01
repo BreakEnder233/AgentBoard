@@ -4,136 +4,849 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AgentBoard — AI 任务编排看板</title>
-  <link rel="stylesheet" href="/app.css" />
+  <style>
+    :root {
+      --bg: var(--color-background-primary, #11151d);
+      --surface: var(--color-background-secondary, #191f2b);
+      --surface-2: var(--color-background-tertiary, #222a3a);
+      --border: var(--color-border-primary, #2e374b);
+      --text: var(--color-text-primary, #e8edf7);
+      --text-muted: var(--color-text-secondary, #93a0b8);
+      --accent: var(--color-ring-primary, #4f8cff);
+      --ok: var(--color-text-success, #3bd189);
+      --warn: var(--color-text-warning, #f5b642);
+      --err: var(--color-text-danger, #ff7b86);
+      --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      font-size: 13px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .topbar-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .brand { font-weight: 700; font-size: 15px; }
+    .pill {
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-muted);
+    }
+    .pill-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+    .pill-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+
+    .view-switch {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .view-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .view-btn.active { background: var(--accent); color: #fff; }
+
+    .filterbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      background: color-mix(in srgb, var(--surface) 75%, var(--bg));
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .filterbar input[type="text"],
+    .filterbar input[type="date"],
+    .filterbar select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    .filterbar input[type="text"] { min-width: 170px; flex: 1; max-width: 280px; }
+    .checkbox-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-muted); cursor: pointer; }
+    .stepper { display: inline-flex; align-items: center; gap: 3px; }
+
+    .btn {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--surface-2);
+      color: var(--text);
+    }
+    .btn:hover { filter: brightness(1.1); }
+    .btn-primary { background: var(--accent); border-color: transparent; color: #fff; }
+    .btn-success { background: #1e8f5a; border-color: transparent; color: #fff; }
+    .btn-warn { background: #c97214; border-color: transparent; color: #fff; }
+    .btn-danger { background: #b83838; border-color: transparent; color: #fff; }
+    .btn-sm { padding: 3px 8px; font-size: 11px; }
+
+    .filter-tabs {
+      display: none;
+      gap: 6px;
+      padding: 7px 12px;
+      overflow-x: auto;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .filter-tabs.force-hidden { display: none !important; }
+    .tab-btn {
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .tab-btn.active { background: var(--accent); border-color: transparent; color: #fff; }
+
+    .board-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(8, minmax(220px, 1fr));
+      gap: 11px;
+      padding: 12px 14px;
+      overflow: auto;
+      align-items: start;
+    }
+
+    @media (max-width: 780px) {
+      .filter-tabs { display: flex; }
+      .board-grid { grid-template-columns: 1fr; padding: 10px 12px; }
+      .column.mobile-hidden { display: none; }
+    }
+
+    .column {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      display: flex;
+      flex-direction: column;
+      max-height: 100%;
+    }
+    .column-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .column-count {
+      background: var(--surface-2);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 1px 7px;
+      font-size: 11px;
+    }
+    .column-list {
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+    }
+    .empty-col { font-size: 11px; color: var(--text-muted); padding: 6px; }
+
+    .card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      cursor: pointer;
+    }
+    .card:hover { border-color: var(--accent); }
+    .card-plan-ready { border-color: var(--warn); }
+    .card-waiting { border-color: #f97316; }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+    .task-id { font-family: Consolas, monospace; font-size: 11px; color: var(--text-muted); }
+    .card-title { font-size: 13px; font-weight: 600; line-height: 1.35; margin-bottom: 6px; word-break: break-word; }
+    .card-meta { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px; }
+
+    .tag {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: color-mix(in srgb, var(--text) 8%, transparent);
+      color: var(--text-muted);
+      border: 1px solid transparent;
+    }
+    .tag-custom { background: transparent; font-weight: 600; }
+    .tag-plan { color: #c7a6ff; background: rgba(167, 123, 255, 0.16); }
+    .tag-parent { color: #93c5fd; background: rgba(59, 130, 246, 0.16); }
+    .tag-branch { color: #67e8f9; background: rgba(34, 211, 238, 0.14); }
+    .tag-wait { color: #fdba74; background: rgba(249, 115, 22, 0.18); }
+    .tag-msg { color: #fde047; background: rgba(234, 179, 8, 0.18); }
+    .tag-hash { color: var(--ok); font-family: Consolas, monospace; }
+    .tag-prio { color: var(--accent); }
+    .tag-warn { color: var(--warn); }
+    .tag-err { color: var(--err); background: rgba(255, 107, 120, 0.14); }
+
+    .status-badge {
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-weight: 600;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .st-PlanReady { color: var(--warn); border-color: var(--warn); }
+    .st-Waiting { color: #fb923c; border-color: #f97316; }
+    .st-Done { color: var(--ok); border-color: var(--ok); }
+    .st-Failed { color: var(--err); border-color: var(--err); }
+    .st-Running, .st-Planning, .st-MergeQueued { color: var(--accent); border-color: var(--accent); }
+
+    /* Timeline & Tree Pages */
+    .timeline-page, .tree-page {
+      flex: 1;
+      overflow: auto;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 9px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+    .kpi-label { font-size: 11px; color: var(--text-muted); margin-bottom: 4px; }
+    .kpi-value { font-size: 17px; font-weight: 700; }
+
+    .timeline-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .timeline-card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .timeline-card-header h3 { margin: 0; font-size: 13px; }
+    .legend-bar { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--text-muted); }
+    .legend-item { display: inline-flex; align-items: center; gap: 4px; }
+    .legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; }
+    .legend-dash { display: inline-block; width: 14px; border-top: 2px dashed #ff7b86; }
+    .chart-wrap { width: 100%; overflow-x: auto; }
+    .concurrency-svg { width: 100%; min-width: 520px; height: 185px; display: block; }
+
+    .gantt-axis { display: flex; align-items: center; gap: 10px; font-size: 10px; color: var(--text-muted); }
+    .gantt-axis-spacer { width: 240px; flex-shrink: 0; }
+    .gantt-axis-ticks { flex: 1; display: flex; justify-content: space-between; }
+    .gantt-list { display: flex; flex-direction: column; gap: 6px; }
+    .gantt-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .gantt-row:hover { border-color: var(--accent); }
+    .gantt-label { width: 240px; flex-shrink: 0; display: flex; flex-direction: column; gap: 3px; overflow: hidden; }
+    .gantt-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .gantt-sub { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .gantt-track {
+      flex: 1;
+      height: 18px;
+      background: var(--bg);
+      border-radius: 5px;
+      position: relative;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .gantt-seg { position: absolute; top: 1px; bottom: 1px; border-radius: 3px; }
+
+    .tree-list { display: flex; flex-direction: column; gap: 6px; }
+    .tree-node { display: flex; flex-direction: column; gap: 6px; }
+    .tree-node-card {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .tree-node-card:hover { border-color: var(--accent); }
+    .tree-node-left, .tree-node-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .tree-node-title { font-size: 13px; }
+
+    .hidden { display: none !important; }
+
+    .overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(0, 0, 0, 0.58);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .drawer-overlay { justify-content: flex-end; align-items: stretch; }
+    .modal-card {
+      width: min(640px, 95vw);
+      max-height: 92vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .modal-card-wide { width: min(820px, 96vw); }
+    .drawer-panel {
+      width: min(580px, 96vw);
+      height: 100%;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .panel-header h2 { margin: 4px 0 0; font-size: 15px; }
+    .panel-body {
+      padding: 12px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .split-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 720px) { .split-grid { grid-template-columns: 1fr; } }
+
+    .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 140px; }
+    .field span { font-size: 12px; color: var(--text-muted); }
+    .field input, .field textarea, .field select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    .field-row { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    .dep-picker {
+      max-height: 145px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .picker-row { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; padding: 2px 4px; border-radius: 4px; }
+    .picker-row:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+    .picker-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .color-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+
+    .chip-list { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 5px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--accent) 18%, transparent);
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+      font-size: 11px;
+    }
+    .chip-x { border: 0; background: transparent; color: var(--text); cursor: pointer; font-weight: 700; padding: 0 2px; }
+    .link-chip {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .link-chip:hover { border-color: var(--accent); }
+
+    .section {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .section h3 { margin: 0 0 6px; font-size: 12px; color: var(--text-muted); }
+    .section-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .section-head h3 { margin: 0; }
+    .desc-box { white-space: pre-wrap; line-height: 1.48; font-size: 12px; }
+    .kv { display: grid; grid-template-columns: 88px 1fr; gap: 5px 8px; font-size: 12px; }
+    .kv-k { color: var(--text-muted); }
+    .mono { font-family: Consolas, monospace; word-break: break-all; }
+    .action-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .stack-sm { display: flex; flex-direction: column; gap: 5px; }
+    .inline-select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 6px;
+      font-size: 11px;
+    }
+
+    .banner { padding: 8px 10px; border-radius: 7px; font-size: 12px; border: 1px solid; }
+    .banner-err { background: rgba(255, 107, 120, 0.12); border-color: var(--err); color: var(--err); }
+    .banner-warn { background: rgba(245, 182, 66, 0.12); border-color: var(--warn); color: var(--warn); }
+
+    .subtask-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .subtask-row:hover { border-color: var(--accent); }
+
+    .mini-stage-bar {
+      display: flex;
+      height: 10px;
+      border-radius: 5px;
+      overflow: hidden;
+      background: var(--bg);
+      margin-bottom: 7px;
+    }
+    .span-list { display: flex; flex-direction: column; gap: 4px; font-size: 11px; }
+    .span-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .commit-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; padding: 3px 0; border-bottom: 1px dashed var(--border); }
+
+    .msg-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; margin-bottom: 8px; }
+    .msg-item { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 12px; }
+    .msg-unread { border-color: var(--warn); }
+    .msg-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 11px; }
+    .msg-body { white-space: pre-wrap; line-height: 1.4; }
+    .msg-form { display: flex; gap: 6px; flex-wrap: wrap; }
+    .msg-form input { flex: 1; min-width: 160px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+
+    .tag-tree-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      margin-bottom: 5px;
+    }
+    .tag-tree-info { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+
+    .event-item { border-left: 2px solid var(--accent); padding-left: 8px; margin-bottom: 8px; font-size: 12px; }
+    .event-time { font-size: 11px; color: var(--text-muted); }
+    .event-detail {
+      margin: 4px 0 0;
+      padding: 6px;
+      background: var(--bg);
+      border-radius: 5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 140px;
+      overflow-y: auto;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 14px;
+      right: 14px;
+      z-index: 80;
+      background: var(--surface-2);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 7px;
+      font-size: 12px;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+    }
+  </style>
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand">AgentBoard</div>
-      <span id="repoBadge" class="pill pill-muted">加载中...</span>
-      <span id="slotBadge" class="pill pill-info">运行槽 0 / 0</span>
-      <div id="adapterBadges" class="adapter-badges"></div>
+    <div class="topbar-group">
+      <span class="brand">AgentBoard</span>
+      <span id="repoBadge" class="pill">连接中...</span>
+      <span class="stepper">
+        <button id="decConcBtn" class="btn btn-sm" title="减少并发上限">-</button>
+        <span id="slotBadge" class="pill">运行槽 0 / 0</span>
+        <button id="incConcBtn" class="btn btn-sm" title="增加并发上限">+</button>
+      </span>
+      <div id="adapterBadges" class="topbar-group"></div>
     </div>
-    <div class="topbar-right">
-      <button id="refreshBtn" class="btn btn-secondary">刷新</button>
-      <button id="attachSessionBtn" class="btn btn-secondary">+ 绑定现有会话</button>
-      <button id="createTaskBtn" class="btn btn-primary">+ 新建工单</button>
+    <div class="topbar-group">
+      <div class="view-switch">
+        <button id="viewBoardBtn" class="view-btn active">看板</button>
+        <button id="viewTimelineBtn" class="view-btn">时间与并行度</button>
+        <button id="viewTreeBtn" class="view-btn">父子依赖树</button>
+      </div>
+      <button id="pauseDispatchBtn" class="btn btn-sm">⏸ 暂停派发</button>
+      <button id="tagManagerBtn" class="btn btn-sm">标签管理</button>
+      <button id="maintBtn" class="btn btn-sm">模型/维护</button>
+      <button id="attachBtn" class="btn btn-sm">+ 绑定会话</button>
+      <button id="createBtn" class="btn btn-primary btn-sm">+ 新建工单</button>
+      <button id="refreshBtn" class="btn btn-sm">刷新</button>
     </div>
   </header>
 
-  <main id="boardColumns" class="board-grid"></main>
+  <section class="filterbar">
+    <select id="filterTimePreset" title="按时间筛选">
+      <option value="all">全部时间</option>
+      <option value="today">今天</option>
+      <option value="7d">近 7 天</option>
+      <option value="30d">近 30 天</option>
+      <option value="custom">自定义时间段</option>
+    </select>
+    <span id="customTimeWrap" class="topbar-group hidden">
+      <input id="filterCustomFrom" type="date" />
+      <span class="task-id">至</span>
+      <input id="filterCustomTo" type="date" />
+    </span>
+    <label class="checkbox-inline" title="开启后时间筛选仅过滤已完成/已撤销列，避免隐藏进行中的老工单">
+      <input id="filterTerminalOnly" type="checkbox" checked />
+      <span>仅筛已终结</span>
+    </label>
+    <select id="filterTagSelect" title="按工单类型标签筛选">
+      <option value="">全部类型标签</option>
+    </select>
+    <label class="checkbox-inline">
+      <input id="filterIncludeChildTags" type="checkbox" checked />
+      <span>含子标签</span>
+    </label>
+    <input id="filterSearch" type="text" placeholder="搜索 #编号 / 标题 / 描述 / Commit..." />
+    <button id="clearFilterBtn" class="btn btn-sm">重置筛选</button>
+    <span id="filterCountBadge" class="task-id"></span>
+  </section>
 
-  <!-- 新建工单弹窗 -->
-  <div id="createModal" class="modal hidden">
-    <div class="modal-backdrop" data-close-modal="createModal"></div>
+  <nav id="filterTabs" class="filter-tabs"></nav>
+  <main id="mainContent" class="board-grid">
+    <div id="bootState" style="grid-column:1/-1;padding:28px 18px;text-align:center;color:var(--text-muted);">
+      <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">正在连接 AgentBoard 看板...</div>
+      <div id="bootSubText" style="font-size:12px;">正在初始化与本地后台服务的连接，如稍慢将自动重试。</div>
+    </div>
+  </main>
+
+  <!-- 新建 / 编辑工单弹窗 -->
+  <div id="taskModal" class="overlay hidden">
     <div class="modal-card">
-      <div class="modal-header">
-        <h2>新建工单</h2>
-        <button class="icon-btn" data-close-modal="createModal">✕</button>
+      <div class="panel-header">
+        <h2 id="taskModalTitle">新建工单</h2>
+        <button id="closeTaskModalBtn" class="btn btn-sm">✕</button>
       </div>
-      <form id="createTaskForm" class="modal-body">
+      <form id="taskForm" class="panel-body">
         <label class="field">
           <span>标题 *</span>
-          <input id="inputTitle" type="text" required maxlength="200" placeholder="例如：补充断线重连状态同步" />
+          <input id="inTitle" type="text" required maxlength="200" placeholder="例如：实现存档迁移校验" />
         </label>
         <label class="field">
-          <span>详细需求与验收标准</span>
-          <textarea id="inputDescription" rows="5" placeholder="写明目标、范围边界、需要关注的模块和验收标准"></textarea>
+          <span>需求说明与验收标准</span>
+          <textarea id="inDesc" rows="4" placeholder="写明目标、范围边界、涉及模块与验收标准"></textarea>
         </label>
         <div class="field-row">
           <label class="field">
-            <span>优先级（0-1000）</span>
-            <input id="inputPriority" type="number" min="0" max="1000" value="50" />
+            <span>优先级 (0-1000)</span>
+            <input id="inPriority" type="number" min="0" max="1000" value="50" />
           </label>
           <label class="field">
             <span>执行模式</span>
-            <select id="inputMode">
-              <option value="AutoImplement">自动开发并合入主分支</option>
-              <option value="PlanOnly">仅制定方案（等待人工确认）</option>
+            <select id="inMode">
+              <option value="AutoImplement">自动开发</option>
+              <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>成果交付方式</span>
+            <select id="inAutoMerge">
+              <option value="true">验证并合入主分支</option>
+              <option value="false">仅保留分支待母单验收</option>
             </select>
           </label>
         </div>
         <div class="field-row">
           <label class="field">
             <span>运行环境</span>
-            <select id="inputAdapter"></select>
+            <select id="inAdapter"></select>
           </label>
           <label class="field">
-            <span>模型档位</span>
-            <input id="inputModel" type="text" value="pro" placeholder="pro / flash" />
+            <span>模型选择</span>
+            <select id="inModelSelect"></select>
           </label>
           <label class="field">
             <span>验证预设</span>
-            <select id="inputVerifyPreset"></select>
+            <select id="inPreset"></select>
           </label>
         </div>
-        <div class="field">
-          <span>前置任务（可多选，前置全部完成后自动触发）</span>
-          <div id="dependencyPicker" class="dep-picker"></div>
+        <div id="customModelWrap" class="field-row hidden">
+          <label class="field">
+            <span>自定义模型 ID</span>
+            <input id="inCustomModel" type="text" placeholder="输入模型 ID（如 gemini-4-pro 等）" />
+          </label>
+          <label class="checkbox-inline" style="align-self:flex-end;padding-bottom:8px;">
+            <input id="inSaveCustomModel" type="checkbox" />
+            <span>同时保存到模型表</span>
+          </label>
         </div>
-        <label class="checkbox-field">
-          <input id="inputPublish" type="checkbox" checked />
-          <span>创建后立即发布（取消勾选则先保存为草稿）</span>
+        <label class="field">
+          <span>所属父工单（可选，表达父子拆解关系）</span>
+          <select id="inParentTask"></select>
         </label>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close-modal="createModal">取消</button>
-          <button type="submit" class="btn btn-primary">创建工单</button>
+        <div class="field">
+          <span>工单类型标签（树形结构，勾选后可自动套用标签默认模型与验证预设）</span>
+          <div id="tagPicker" class="dep-picker"></div>
+        </div>
+        <div class="field">
+          <span>前置任务（支持搜索 #编号 / 标题 / 状态 / 标签）</span>
+          <div class="field-row" style="align-items:center;">
+            <input id="depSearchInput" type="text" placeholder="搜索前置工单..." style="flex:1;" />
+            <label class="checkbox-inline"><input id="depShowDone" type="checkbox" /> 显示已完成</label>
+          </div>
+          <div id="depSelectedChips" class="chip-list"></div>
+          <div id="depPicker" class="dep-picker"></div>
+        </div>
+        <label id="publishFieldWrap" class="checkbox-inline" style="font-size:12px;color:var(--text);">
+          <input id="inPublish" type="checkbox" checked />
+          <span>立即发布进入调度（取消勾选则存为草稿）</span>
+        </label>
+        <div class="action-bar" style="justify-content:flex-end;">
+          <button type="button" id="cancelTaskModalBtn" class="btn">取消</button>
+          <button type="submit" id="submitTaskBtn" class="btn btn-primary">创建工单</button>
         </div>
       </form>
     </div>
   </div>
 
   <!-- 绑定现有会话弹窗 -->
-  <div id="attachModal" class="modal hidden">
-    <div class="modal-backdrop" data-close-modal="attachModal"></div>
+  <div id="attachModal" class="overlay hidden">
     <div class="modal-card">
-      <div class="modal-header">
+      <div class="panel-header">
         <h2>基于现有会话创建追踪工单</h2>
-        <button class="icon-btn" data-close-modal="attachModal">✕</button>
+        <button id="closeAttachBtn" class="btn btn-sm">✕</button>
       </div>
-      <form id="attachSessionForm" class="modal-body">
+      <form id="attachForm" class="panel-body">
         <label class="field">
           <span>现有会话 ID *</span>
-          <input id="attachSessionId" type="text" required placeholder="例如：8be8444c-1b9e-4676-a2fd-ddd98688370f" />
+          <input id="inAttachSessionId" type="text" required placeholder="例如：8be8444c-1b9e-4676-a2fd-ddd98688370f" />
         </label>
         <label class="field">
-          <span>工单标题（可选，留空自动读取会话标题）</span>
-          <input id="attachTitle" type="text" maxlength="200" placeholder="留空则自动拉取会话原标题" />
+          <span>工单标题（留空自动读取会话标题）</span>
+          <input id="inAttachTitle" type="text" maxlength="200" />
         </label>
         <label class="field">
-          <span>补充说明（可选）</span>
-          <textarea id="attachDescription" rows="3" placeholder="记录该会话的产出与合并背景"></textarea>
+          <span>说明（可选）</span>
+          <textarea id="inAttachDesc" rows="3"></textarea>
         </label>
-        <label class="checkbox-field">
-          <input id="attachAutoComplete" type="checkbox" checked />
-          <span>监听到该会话空闲且主分支出现新提交时自动标记为已完成（也可随时手动点完成）</span>
+        <label class="checkbox-inline" style="font-size:12px;color:var(--text);">
+          <input id="inAttachAutoComplete" type="checkbox" checked />
+          <span>监听到会话空闲且主分支有新推送时自动标记完成</span>
         </label>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close-modal="attachModal">取消</button>
+        <div class="action-bar" style="justify-content:flex-end;">
+          <button type="button" id="cancelAttachBtn" class="btn">取消</button>
           <button type="submit" class="btn btn-primary">绑定并追踪</button>
         </div>
       </form>
     </div>
   </div>
 
+  <!-- 树形标签管理弹窗 -->
+  <div id="tagModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="panel-header">
+        <h2>树形标签管理（工单类型分类表）</h2>
+        <button id="closeTagModalBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div class="panel-body split-grid">
+        <div class="section">
+          <div class="section-head">
+            <h3>标签树</h3>
+            <select id="tagDeletePolicy" class="inline-select" title="删除含子标签的节点时的策略">
+              <option value="PromoteChildren">删除时：子标签上移</option>
+              <option value="DeleteSubtree">删除时：连带删子树</option>
+            </select>
+          </div>
+          <div id="tagTreeList"></div>
+        </div>
+        <form id="tagForm" class="section stack-sm">
+          <h3 id="tagFormTitle">新建标签</h3>
+          <label class="field">
+            <span>标签名称 *</span>
+            <input id="tagName" type="text" required maxlength="60" placeholder="例如：总单 / 架构 / 策划 / 编码 / 资产" />
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>父级标签</span>
+              <select id="tagParent"></select>
+            </label>
+            <label class="field" style="max-width:90px;">
+              <span>颜色</span>
+              <input id="tagColor" type="color" value="#4f8cff" style="height:33px;padding:2px;" />
+            </label>
+            <label class="field" style="max-width:85px;">
+              <span>排序</span>
+              <input id="tagSortOrder" type="number" value="0" />
+            </label>
+          </div>
+          <label class="field">
+            <span>说明</span>
+            <input id="tagDesc" type="text" placeholder="该工单类型的职责边界" />
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>默认模型（可选）</span>
+              <select id="tagDefaultModel"></select>
+            </label>
+            <label class="field">
+              <span>默认验证预设（可选）</span>
+              <select id="tagDefaultPreset"></select>
+            </label>
+          </div>
+          <label class="field">
+            <span>附加提示词指引（可选，派发会话时自动附带）</span>
+            <textarea id="tagPromptHint" rows="3" placeholder="例如：请先阅读 galaxybox-assets 技能规范并按资产管线验收"></textarea>
+          </label>
+          <div class="action-bar" style="justify-content:flex-end;">
+            <button type="button" id="resetTagFormBtn" class="btn btn-sm">重置为新建</button>
+            <button type="submit" class="btn btn-primary btn-sm">保存标签</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模型表与 Worktree 维护弹窗 -->
+  <div id="maintModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="panel-header">
+        <h2>模型表与工作树维护</h2>
+        <button id="closeMaintModalBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div class="panel-body">
+        <div class="section">
+          <div class="section-head">
+            <h3>模型表配置（按运行环境）</h3>
+            <select id="maintModelAdapter" class="inline-select"></select>
+          </div>
+          <div id="maintModelList" style="margin-bottom:8px;"></div>
+          <form id="maintModelForm" class="field-row" style="align-items:flex-end;">
+            <label class="field">
+              <span>模型 ID *</span>
+              <input id="maintModelId" type="text" required placeholder="例如：pro / flash / 自定义 ID" />
+            </label>
+            <label class="field">
+              <span>展示名</span>
+              <input id="maintModelName" type="text" placeholder="人类可读名称" />
+            </label>
+            <label class="field">
+              <span>备注</span>
+              <input id="maintModelDesc" type="text" placeholder="适用场景说明" />
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm" style="height:32px;">+ 添加/更新</button>
+          </form>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <h3>残留工作树巡检与清理</h3>
+            <div class="action-bar">
+              <label class="checkbox-inline"><input id="cleanDeleteBranches" type="checkbox" /> 同时删除对应本地分支</label>
+              <button type="button" id="scanWorktreesBtn" class="btn btn-sm">重新扫描</button>
+              <button type="button" id="cleanAllWorktreesBtn" class="btn btn-danger btn-sm">一键清理全部残留</button>
+            </div>
+          </div>
+          <div id="maintWorktreeList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 工单详情抽屉 -->
-  <aside id="detailDrawer" class="drawer hidden">
-    <div class="drawer-backdrop" id="closeDrawerBackdrop"></div>
+  <div id="detailDrawer" class="overlay drawer-overlay hidden">
     <div class="drawer-panel">
-      <div class="drawer-header">
+      <div class="panel-header">
         <div>
           <span id="detailId" class="task-id">#0</span>
-          <span id="detailStatusBadge" class="status-badge"></span>
+          <span id="detailStatus" class="status-badge"></span>
           <h2 id="detailTitle"></h2>
         </div>
-        <button id="closeDrawerBtn" class="icon-btn">✕</button>
+        <button id="closeDetailBtn" class="btn btn-sm">✕</button>
       </div>
-      <div id="detailContent" class="drawer-body"></div>
+      <div id="detailBody" class="panel-body"></div>
     </div>
-  </aside>
+  </div>
 
   <div id="toast" class="toast hidden"></div>
-
   <script src="/app.js"></script>
 </body>
 </html>

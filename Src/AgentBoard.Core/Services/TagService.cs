@@ -1,0 +1,331 @@
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Storage;
+
+namespace AgentBoard.Core.Services;
+
+public sealed class TagService
+{
+    private readonly ITagRepository _tagRepository;
+    private readonly BoardChangeNotifier _notifier;
+    private readonly Lock _lock = new();
+
+    public TagService(ITagRepository tagRepository, BoardChangeNotifier notifier)
+    {
+        _tagRepository = tagRepository;
+        _notifier = notifier;
+    }
+
+    public IReadOnlyList<TagItem> GetAllTags() => _tagRepository.GetAllTags();
+
+    public TagItem? GetTag(long tagId) => _tagRepository.GetTag(tagId);
+
+    public TagItem CreateTag(CreateTagRequest request)
+    {
+        string name = ValidateName(request.Name);
+        TagItem created;
+        lock (_lock)
+        {
+            IReadOnlyList<TagItem> allTags = _tagRepository.GetAllTags();
+            if (request.ParentId.HasValue && allTags.All(t => t.Id != request.ParentId.Value))
+            {
+                throw new KeyNotFoundException($"找不到父标签 #{request.ParentId.Value}。");
+            }
+
+            EnsureUniqueSiblingName(allTags, request.ParentId, name, excludeTagId: null);
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            created = new TagItem
+            {
+                Name = name,
+                ParentId = request.ParentId,
+                Color = string.IsNullOrWhiteSpace(request.Color) ? BoardCoreConsts.DEFAULT_TAG_COLOR : request.Color.Trim(),
+                Description = request.Description?.Trim() ?? string.Empty,
+                DefaultModel = NormalizeOptional(request.DefaultModel),
+                DefaultVerifyPreset = NormalizeOptional(request.DefaultVerifyPreset),
+                PromptHint = NormalizeOptional(request.PromptHint),
+                SortOrder = request.SortOrder,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now
+            };
+
+            _tagRepository.InsertTag(created);
+        }
+
+        _notifier.NotifyChanged($"tag_created:{created.Id}");
+        return created;
+    }
+
+    public TagItem UpdateTag(long tagId, UpdateTagRequest request)
+    {
+        TagItem updated;
+        lock (_lock)
+        {
+            IReadOnlyList<TagItem> allTags = _tagRepository.GetAllTags();
+            TagItem existing = allTags.FirstOrDefault(t => t.Id == tagId)
+                ?? throw new KeyNotFoundException($"找不到标签 #{tagId}。");
+
+            string nextName = request.Name is not null ? ValidateName(request.Name) : existing.Name;
+            long? nextParentId = request.ClearParentId
+                ? null
+                : request.ParentId.HasValue ? request.ParentId.Value : existing.ParentId;
+
+            if (nextParentId.HasValue)
+            {
+                if (nextParentId.Value == tagId)
+                {
+                    throw new InvalidOperationException("标签不能将自己设为父标签。");
+                }
+
+                if (allTags.All(t => t.Id != nextParentId.Value))
+                {
+                    throw new KeyNotFoundException($"找不到父标签 #{nextParentId.Value}。");
+                }
+
+                EnsureNoTagCycle(allTags, tagId, nextParentId.Value);
+            }
+
+            EnsureUniqueSiblingName(allTags, nextParentId, nextName, excludeTagId: tagId);
+
+            existing.Name = nextName;
+            existing.ParentId = nextParentId;
+            if (!string.IsNullOrWhiteSpace(request.Color))
+            {
+                existing.Color = request.Color.Trim();
+            }
+            if (request.Description is not null)
+            {
+                existing.Description = request.Description.Trim();
+            }
+            if (request.ClearDefaultModel)
+            {
+                existing.DefaultModel = null;
+            }
+            else if (request.DefaultModel is not null)
+            {
+                existing.DefaultModel = NormalizeOptional(request.DefaultModel);
+            }
+
+            if (request.ClearDefaultVerifyPreset)
+            {
+                existing.DefaultVerifyPreset = null;
+            }
+            else if (request.DefaultVerifyPreset is not null)
+            {
+                existing.DefaultVerifyPreset = NormalizeOptional(request.DefaultVerifyPreset);
+            }
+
+            if (request.ClearPromptHint)
+            {
+                existing.PromptHint = null;
+            }
+            else if (request.PromptHint is not null)
+            {
+                existing.PromptHint = NormalizeOptional(request.PromptHint);
+            }
+
+            if (request.SortOrder.HasValue)
+            {
+                existing.SortOrder = request.SortOrder.Value;
+            }
+
+            existing.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            _tagRepository.UpdateTag(existing);
+            updated = existing;
+        }
+
+        _notifier.NotifyChanged($"tag_updated:{updated.Id}");
+        return updated;
+    }
+
+    public void DeleteTag(long tagId, Enum_TagDeletePolicy policy = Enum_TagDeletePolicy.PromoteChildren)
+    {
+        lock (_lock)
+        {
+            if (_tagRepository.GetTag(tagId) is null)
+            {
+                throw new KeyNotFoundException($"找不到标签 #{tagId}。");
+            }
+
+            _tagRepository.DeleteTag(tagId, policy);
+        }
+
+        _notifier.NotifyChanged($"tag_deleted:{tagId}");
+    }
+
+    public HashSet<long> ExpandTagIdsWithDescendants(IReadOnlyCollection<long> rootTagIds)
+    {
+        IReadOnlyList<TagItem> allTags = _tagRepository.GetAllTags();
+        Dictionary<long, List<long>> childrenByParent = [];
+        foreach (TagItem tag in allTags)
+        {
+            if (tag.ParentId.HasValue)
+            {
+                if (!childrenByParent.TryGetValue(tag.ParentId.Value, out List<long>? children))
+                {
+                    children = [];
+                    childrenByParent[tag.ParentId.Value] = children;
+                }
+                children.Add(tag.Id);
+            }
+        }
+
+        HashSet<long> expanded = [];
+        Queue<long> queue = new();
+        foreach (long id in rootTagIds)
+        {
+            if (expanded.Add(id))
+            {
+                queue.Enqueue(id);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            long current = queue.Dequeue();
+            if (!childrenByParent.TryGetValue(current, out List<long>? children))
+            {
+                continue;
+            }
+
+            foreach (long childId in children)
+            {
+                if (expanded.Add(childId))
+                {
+                    queue.Enqueue(childId);
+                }
+            }
+        }
+
+        return expanded;
+    }
+
+    public (string? DefaultModel, string? DefaultVerifyPreset) ResolveInheritedDefaults(IReadOnlyList<long> tagIds)
+    {
+        if (tagIds.Count == 0)
+        {
+            return (null, null);
+        }
+
+        Dictionary<long, TagItem> tagById = _tagRepository.GetAllTags().ToDictionary(t => t.Id);
+        string? resolvedModel = null;
+        string? resolvedPreset = null;
+
+        foreach (long tagId in tagIds)
+        {
+            long? cursor = tagId;
+            HashSet<long> visited = [];
+            while (cursor.HasValue && visited.Add(cursor.Value) && tagById.TryGetValue(cursor.Value, out TagItem? current))
+            {
+                resolvedModel ??= current.DefaultModel;
+                resolvedPreset ??= current.DefaultVerifyPreset;
+                if (resolvedModel is not null && resolvedPreset is not null)
+                {
+                    return (resolvedModel, resolvedPreset);
+                }
+                cursor = current.ParentId;
+            }
+        }
+
+        return (resolvedModel, resolvedPreset);
+    }
+
+    public IReadOnlyList<string> CollectPromptHints(IReadOnlyList<long> tagIds)
+    {
+        if (tagIds.Count == 0)
+        {
+            return [];
+        }
+
+        Dictionary<long, TagItem> tagById = _tagRepository.GetAllTags().ToDictionary(t => t.Id);
+        List<string> hints = [];
+        HashSet<long> visitedTags = [];
+
+        foreach (long tagId in tagIds)
+        {
+            Stack<TagItem> lineage = new();
+            long? cursor = tagId;
+            HashSet<long> localGuard = [];
+            while (cursor.HasValue && localGuard.Add(cursor.Value) && tagById.TryGetValue(cursor.Value, out TagItem? tag))
+            {
+                lineage.Push(tag);
+                cursor = tag.ParentId;
+            }
+
+            while (lineage.Count > 0)
+            {
+                TagItem tag = lineage.Pop();
+                if (visitedTags.Add(tag.Id) && !string.IsNullOrWhiteSpace(tag.PromptHint))
+                {
+                    hints.Add($"[{tag.Name}] {tag.PromptHint}");
+                }
+            }
+        }
+
+        return hints;
+    }
+
+    public void EnsureTagsExist(IReadOnlyCollection<long> tagIds)
+    {
+        if (tagIds.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<long> existingIds = _tagRepository.GetAllTags().Select(t => t.Id).ToHashSet();
+        foreach (long tagId in tagIds)
+        {
+            if (!existingIds.Contains(tagId))
+            {
+                throw new KeyNotFoundException($"找不到标签 #{tagId}。");
+            }
+        }
+    }
+
+    private static string ValidateName(string rawName)
+    {
+        string trimmed = rawName?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            throw new ArgumentException("标签名称不能为空。");
+        }
+        if (trimmed.Length > BoardCoreConsts.MAX_TAG_NAME_LENGTH)
+        {
+            throw new ArgumentException($"标签名称不能超过 {BoardCoreConsts.MAX_TAG_NAME_LENGTH} 个字符。");
+        }
+        return trimmed;
+    }
+
+    private static string? NormalizeOptional(string? value)
+    {
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    private static void EnsureUniqueSiblingName(IReadOnlyList<TagItem> allTags, long? parentId, string name, long? excludeTagId)
+    {
+        bool duplicate = allTags.Any(t =>
+            t.Id != excludeTagId &&
+            t.ParentId == parentId &&
+            string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (duplicate)
+        {
+            throw new InvalidOperationException($"同层级下已存在同名标签：{name}");
+        }
+    }
+
+    private static void EnsureNoTagCycle(IReadOnlyList<TagItem> allTags, long tagId, long candidateParentId)
+    {
+        Dictionary<long, long?> parentMap = allTags.ToDictionary(t => t.Id, t => t.ParentId);
+        long? cursor = candidateParentId;
+        HashSet<long> visited = [];
+        while (cursor.HasValue && visited.Add(cursor.Value))
+        {
+            if (cursor.Value == tagId)
+            {
+                throw new InvalidOperationException("标签父子关系形成循环引用，无法保存。");
+            }
+            parentMap.TryGetValue(cursor.Value, out cursor);
+        }
+    }
+}

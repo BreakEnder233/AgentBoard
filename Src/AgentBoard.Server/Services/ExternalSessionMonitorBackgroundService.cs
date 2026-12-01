@@ -11,18 +11,22 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     private readonly TaskBoardService _boardService;
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly IGitWorkspaceManager _gitManager;
+    private readonly CollaborationWaitHub _collaborationWaitHub;
     private readonly ILogger<ExternalSessionMonitorBackgroundService> _logger;
     private readonly HashSet<long> _idleNotifiedTaskIds = [];
+    private readonly Dictionary<long, DateTimeOffset> _managedIdleSinceUtc = [];
 
     public ExternalSessionMonitorBackgroundService(
         TaskBoardService boardService,
         TaskExecutionCoordinator coordinator,
         IGitWorkspaceManager gitManager,
+        CollaborationWaitHub collaborationWaitHub,
         ILogger<ExternalSessionMonitorBackgroundService> logger)
     {
         _boardService = boardService;
         _coordinator = coordinator;
         _gitManager = gitManager;
+        _collaborationWaitHub = collaborationWaitHub;
         _logger = logger;
     }
 
@@ -33,6 +37,8 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             try
             {
                 await PollExternalSessionsAsync(stoppingToken).ConfigureAwait(false);
+                await PollManagedSessionHealthAsync(stoppingToken).ConfigureAwait(false);
+                SweepExpiredWaitingTasks();
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -40,7 +46,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "巡检外部绑定会话状态时发生异常");
+                _logger.LogWarning(ex, "巡检会话健康与等待超时时发生异常");
             }
 
             try
@@ -120,6 +126,69 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                     ? "绑定会话已变为空闲，但主分支尚无新推送；等待推送或可随时手动点击“标记已完成”。"
                     : "绑定会话已变为空闲，如已完成合并推送请点击“标记已完成”解锁下游工单。";
                 _boardService.AppendTaskNotice(task.Id, hint);
+            }
+        }
+    }
+
+    private async Task PollManagedSessionHealthAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<TaskItem> activeTasks = _boardService.GetActiveManagedSessionTasks();
+        HashSet<long> activeIds = activeTasks.Select(t => t.Id).ToHashSet();
+
+        foreach (long trackedId in _managedIdleSinceUtc.Keys.Where(id => !activeIds.Contains(id)).ToList())
+        {
+            _managedIdleSinceUtc.Remove(trackedId);
+        }
+
+        List<long> staleIds = [];
+        int staleThresholdSeconds = Math.Max(30, _boardService.Config.StaleSessionIdleSeconds);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        foreach (TaskItem task in activeTasks)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            AdapterSessionStatus? liveStatus = await _coordinator.TryGetLiveSessionStatusAsync(task, cancellationToken).ConfigureAwait(false);
+            if (liveStatus is null)
+            {
+                continue;
+            }
+
+            if (liveStatus.RunState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited)
+            {
+                if (!_managedIdleSinceUtc.TryGetValue(task.Id, out DateTimeOffset idleSince))
+                {
+                    idleSince = now;
+                    _managedIdleSinceUtc[task.Id] = idleSince;
+                }
+
+                if ((now - idleSince).TotalSeconds >= staleThresholdSeconds)
+                {
+                    staleIds.Add(task.Id);
+                }
+            }
+            else
+            {
+                _managedIdleSinceUtc.Remove(task.Id);
+            }
+        }
+
+        _boardService.Runtime.ReplaceStaleSessionTaskIds(staleIds);
+    }
+
+    private void SweepExpiredWaitingTasks()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (TaskItem waitingTask in _boardService.GetWaitingTasks())
+        {
+            if (waitingTask.WaitTimeoutAtUtc.HasValue &&
+                now >= waitingTask.WaitTimeoutAtUtc.Value &&
+                !_collaborationWaitHub.HasActiveWaiter(waitingTask.Id))
+            {
+                _boardService.ResumeFromWaiting(waitingTask.Id, "等待已超时且无活跃等待连接，系统已自动恢复工单状态。");
             }
         }
     }

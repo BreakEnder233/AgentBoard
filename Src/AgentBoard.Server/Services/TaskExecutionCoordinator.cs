@@ -16,6 +16,8 @@ public sealed class TaskExecutionCoordinator
     private readonly IGitWorkspaceManager _gitManager;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
+    private readonly TagService? _tagService;
+    private readonly CollaborationWaitHub? _collaborationWaitHub;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
 
     public TaskExecutionCoordinator(
@@ -23,13 +25,17 @@ public sealed class TaskExecutionCoordinator
         IGitWorkspaceManager gitManager,
         HarnessAdapterRegistry adapterRegistry,
         SessionWakeHub wakeHub,
-        ILogger<TaskExecutionCoordinator> logger)
+        ILogger<TaskExecutionCoordinator> logger,
+        TagService? tagService = null,
+        CollaborationWaitHub? collaborationWaitHub = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
         _logger = logger;
+        _tagService = tagService;
+        _collaborationWaitHub = collaborationWaitHub;
     }
 
     public bool IsAdapterAvailable(string adapterName)
@@ -72,7 +78,8 @@ public sealed class TaskExecutionCoordinator
                 ?? throw new KeyNotFoundException($"找不到工单 #{task.Id}。");
 
             string sessionTitle = TaskPromptBuilder.BuildSessionTitle(task);
-            string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName);
+            IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
+            string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName, tagHints);
 
             if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
             {
@@ -228,7 +235,12 @@ public sealed class TaskExecutionCoordinator
                 Events = latestDetail.Events
             };
 
-            string basePrompt = TaskPromptBuilder.BuildInitialPrompt(autoDetail, _boardService.Config, lease.WorktreePath, lease.BranchName);
+            string basePrompt = TaskPromptBuilder.BuildInitialPrompt(
+                autoDetail,
+                _boardService.Config,
+                lease.WorktreePath,
+                lease.BranchName,
+                _tagService?.CollectPromptHints(updated.TagIds));
             string fullPrompt = string.IsNullOrWhiteSpace(updated.PlanSummary)
                 ? basePrompt
                 : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
@@ -262,6 +274,7 @@ public sealed class TaskExecutionCoordinator
         foreach (TaskItem item in cancelledTasks)
         {
             _wakeHub.NotifyCancelled(item.Id, reason ?? "工单已撤销");
+            _collaborationWaitHub?.ForceWake(item.Id, reason ?? "工单已撤销");
 
             if (!string.IsNullOrWhiteSpace(item.SessionId) && item.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
             {
@@ -351,11 +364,61 @@ public sealed class TaskExecutionCoordinator
         }
     }
 
+    public async Task<TaskItem> SubmitTaskDeliverableAsync(long taskId, string? completionSummary, CancellationToken cancellationToken)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        if (!detail.Task.AutoMerge)
+        {
+            string branchCommitHash = await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            return _boardService.MarkDeliveredOnBranch(taskId, branchCommitHash, completionSummary);
+        }
+
+        return _boardService.MarkSubmittedForMerge(taskId, completionSummary);
+    }
+
+    public Task<TaskCommitInspection> InspectTaskCommitsAsync(
+        long taskId,
+        int maxCommits,
+        bool includeDiffStat,
+        CancellationToken cancellationToken)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        return _gitManager.InspectTaskCommitsAsync(detail.Task, maxCommits, includeDiffStat, cancellationToken);
+    }
+
+    public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(CancellationToken cancellationToken)
+    {
+        Dictionary<long, TaskItem> taskById = _boardService.ListTasks().ToDictionary(t => t.Id);
+        return _gitManager.ListOrphanWorktreesAsync(taskById, cancellationToken);
+    }
+
+    public async Task<int> CleanupOrphanWorktreesAsync(
+        IReadOnlyList<string>? targetPaths,
+        bool deleteBranches,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<OrphanWorktreeInfo> orphans = await ListOrphanWorktreesAsync(cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<OrphanWorktreeInfo> selected = targetPaths is not null && targetPaths.Count > 0
+            ? orphans.Where(o => targetPaths.Any(p => string.Equals(Path.GetFullPath(p), Path.GetFullPath(o.WorktreePath), StringComparison.OrdinalIgnoreCase))).ToList()
+            : orphans;
+
+        if (selected.Count == 0)
+        {
+            return 0;
+        }
+
+        return await _gitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, cancellationToken).ConfigureAwait(false);
+    }
+
     private static TaskItem CloneAsAutoImplement(TaskItem source)
     {
         return new TaskItem
         {
             Id = source.Id,
+            ParentTaskId = source.ParentTaskId,
             Title = source.Title,
             Description = source.Description,
             Priority = source.Priority,
@@ -365,7 +428,8 @@ public sealed class TaskExecutionCoordinator
             AdapterName = source.AdapterName,
             Model = source.Model,
             VerifyPreset = source.VerifyPreset,
-            DependencyIds = [.. source.DependencyIds]
+            DependencyIds = [.. source.DependencyIds],
+            TagIds = [.. source.TagIds]
         };
     }
 }

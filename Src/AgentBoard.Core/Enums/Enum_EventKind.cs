@@ -15,5 +15,9 @@ public enum Enum_EventKind
     BlockedReported = 10,
     Cancelled = 11,
     Retried = 12,
-    SystemNotice = 13
+    SystemNotice = 13,
+    WaitingStarted = 14,
+    WaitingResumed = 15,
+    MessageSent = 16,
+    BranchDelivered = 17
 }

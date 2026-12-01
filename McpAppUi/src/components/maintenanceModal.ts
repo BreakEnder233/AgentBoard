@@ -1,0 +1,153 @@
+import type { BoardTransport } from '../transport';
+import type { BoardPayload, OrphanWorktreeInfo } from '../types';
+import { esc, showToast } from '../utils';
+
+export interface MaintenanceModalController {
+  open(boardState: BoardPayload): void;
+  refresh(boardState: BoardPayload): void;
+}
+
+export function createMaintenanceModal(
+  transport: BoardTransport,
+  onChanged: () => Promise<void>
+): MaintenanceModalController {
+  const modal = document.getElementById('maintModal')!;
+  const modelAdapterSelect = document.getElementById('maintModelAdapter') as HTMLSelectElement;
+  const modelListEl = document.getElementById('maintModelList')!;
+  const modelForm = document.getElementById('maintModelForm') as HTMLFormElement;
+  const modelIdInput = document.getElementById('maintModelId') as HTMLInputElement;
+  const modelNameInput = document.getElementById('maintModelName') as HTMLInputElement;
+  const modelDescInput = document.getElementById('maintModelDesc') as HTMLInputElement;
+  const wtListEl = document.getElementById('maintWorktreeList')!;
+  const wtScanBtn = document.getElementById('scanWorktreesBtn')!;
+  const wtCleanAllBtn = document.getElementById('cleanAllWorktreesBtn')!;
+  const wtDeleteBranchCb = document.getElementById('cleanDeleteBranches') as HTMLInputElement;
+
+  let currentBoard: BoardPayload | null = null;
+  let lastOrphans: OrphanWorktreeInfo[] = [];
+
+  const renderModels = () => {
+    if (!currentBoard) return;
+    const adapter = modelAdapterSelect.value || currentBoard.config.defaultAdapter || 'antigravity';
+    const models = currentBoard.modelsByAdapter?.[adapter] || [];
+    modelListEl.innerHTML = models.length > 0
+      ? models.map(m => `
+          <div class="tag-tree-row">
+            <div class="tag-tree-info">
+              <strong>${esc(m.displayName)}</strong>
+              <span class="tag mono">${esc(m.modelId)}</span>
+              <span class="tag">${esc(m.source)}</span>
+              ${m.description ? `<span class="task-id">${esc(m.description)}</span>` : ''}
+            </div>
+            ${m.isCustom ? `<button type="button" class="btn btn-danger btn-sm" data-del-model="${esc(m.modelId)}">删除</button>` : '<span class="task-id">内置/配置</span>'}
+          </div>
+        `).join('')
+      : '<div class="task-id">暂无模型项</div>';
+
+    modelListEl.querySelectorAll<HTMLButtonElement>('[data-del-model]').forEach(btn => {
+      btn.onclick = () => {
+        const modelId = btn.dataset.delModel!;
+        void (async () => {
+          try {
+            await transport.deleteModel(adapter, modelId);
+            showToast(`已移除自定义模型 ${modelId}`);
+            await onChanged();
+          } catch (err) {
+            showToast(`删除失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    });
+  };
+
+  const renderOrphans = () => {
+    if (lastOrphans.length === 0) {
+      wtListEl.innerHTML = '<div class="task-id" style="padding:6px;">未发现残留的已终结或无主 Worktree。</div>';
+      return;
+    }
+
+    wtListEl.innerHTML = lastOrphans.map((o, idx) => `
+      <div class="tag-tree-row">
+        <div>
+          <div class="mono" style="font-size:11px;">${esc(o.worktreePath)}</div>
+          <div class="task-id">${esc(o.branchName || '(无分支)')} · ${esc(o.reason)}</div>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm" data-clean-idx="${idx}">清理</button>
+      </div>
+    `).join('');
+
+    wtListEl.querySelectorAll<HTMLButtonElement>('[data-clean-idx]').forEach(btn => {
+      btn.onclick = () => {
+        const target = lastOrphans[Number(btn.dataset.cleanIdx)];
+        if (!target) return;
+        void (async () => {
+          try {
+            const res = await transport.cleanupOrphanWorktrees([target.worktreePath], wtDeleteBranchCb.checked);
+            showToast(`已清理 ${res.cleaned} 个工作树`);
+            await scanWorktrees();
+          } catch (err) {
+            showToast(`清理失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    });
+  };
+
+  const scanWorktrees = async () => {
+    wtListEl.innerHTML = '<div class="task-id" style="padding:6px;">正在扫描工作树目录...</div>';
+    try {
+      lastOrphans = await transport.listOrphanWorktrees();
+      renderOrphans();
+    } catch (err) {
+      wtListEl.innerHTML = `<div style="color:var(--err);padding:6px;">扫描失败：${esc((err as Error).message)}</div>`;
+    }
+  };
+
+  document.getElementById('closeMaintModalBtn')!.onclick = () => modal.classList.add('hidden');
+  modelAdapterSelect.onchange = renderModels;
+  wtScanBtn.onclick = () => { void scanWorktrees(); };
+  wtCleanAllBtn.onclick = () => {
+    void (async () => {
+      try {
+        const res = await transport.cleanupOrphanWorktrees([], wtDeleteBranchCb.checked);
+        showToast(`共清理 ${res.cleaned} 个残留工作树`);
+        await scanWorktrees();
+      } catch (err) {
+        showToast(`批量清理失败：${(err as Error).message}`);
+      }
+    })();
+  };
+
+  modelForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    void (async () => {
+      try {
+        const adapter = modelAdapterSelect.value || currentBoard?.config.defaultAdapter || 'antigravity';
+        await transport.saveModel(adapter, modelIdInput.value.trim(), modelNameInput.value.trim(), modelDescInput.value.trim());
+        modelForm.reset();
+        showToast('模型选项已保存');
+        await onChanged();
+      } catch (err) {
+        showToast(`保存失败：${(err as Error).message}`);
+      }
+    })();
+  });
+
+  return {
+    open(boardState: BoardPayload) {
+      currentBoard = boardState;
+      modelAdapterSelect.innerHTML = boardState.adapters
+        .map(a => `<option value="${esc(a.name)}" ${a.name === boardState.config.defaultAdapter ? 'selected' : ''}>${esc(a.name)}</option>`)
+        .join('');
+      renderModels();
+      modal.classList.remove('hidden');
+      void scanWorktrees();
+    },
+    refresh(boardState: BoardPayload) {
+      currentBoard = boardState;
+      if (!modal.classList.contains('hidden')) {
+        renderModels();
+      }
+    }
+  };
+}

@@ -1,0 +1,203 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables
+} from '@modelcontextprotocol/ext-apps';
+import type { BoardTransport } from './transport';
+import type {
+  AdapterModelOption,
+  BoardPayload,
+  OrphanWorktreeInfo,
+  TagItem,
+  TaskCommitInspection,
+  TaskDetailPayload,
+  TimelineReport
+} from './types';
+
+interface ToolResultLike {
+  structuredContent?: unknown;
+  content?: Array<{ type: string; text?: string }>;
+  isError?: boolean;
+}
+
+function extractStructured<T>(result: ToolResultLike): T {
+  if (result.isError) {
+    const errText = result.content?.map(c => c.text ?? '').join('\n') || '工具调用失败';
+    throw new Error(errText);
+  }
+  if (result.structuredContent !== undefined) {
+    return result.structuredContent as T;
+  }
+  const text = result.content?.[0]?.text ?? '{}';
+  return JSON.parse(text) as T;
+}
+
+export class McpBoardTransport implements BoardTransport {
+  readonly mode = 'mcp' as const;
+  private readonly app = new App({ name: 'AgentBoard', version: '0.2.0' }, {});
+
+  private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+    const result = await this.app.callServerTool({ name, arguments: args });
+    return extractStructured<T>(result as ToolResultLike);
+  }
+
+  async connect(
+    onInitialPayload: (payload: BoardPayload) => void,
+    onLiveChange: () => void,
+    onStatusText: (text: string) => void
+  ): Promise<void> {
+    this.app.ontoolinput = () => {
+      onStatusText('已收到工具调用，正在同步看板工单数据...');
+    };
+
+    this.app.ontoolresult = (result) => {
+      try {
+        const payload = extractStructured<BoardPayload>(result as ToolResultLike);
+        onInitialPayload(payload);
+      } catch {
+        onLiveChange();
+      }
+    };
+
+    this.app.onhostcontextchanged = (ctx) => {
+      if (ctx.theme) applyDocumentTheme(ctx.theme);
+      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    };
+
+    let connected = false;
+    for (let attempt = 1; attempt <= 5 && !connected; attempt++) {
+      try {
+        await this.app.connect();
+        connected = true;
+      } catch (err) {
+        onStatusText(`连接宿主桥接失败（第 ${attempt} 次重试中）：${(err as Error).message}`);
+        await new Promise(resolve => window.setTimeout(resolve, 1500));
+      }
+    }
+
+    if (!connected) {
+      throw new Error('未能连接到 Antigravity 插件宿主，请重新打开面板或刷新 MCP 服务。');
+    }
+
+    const ctx = this.app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+    window.setInterval(() => onLiveChange(), 4000);
+  }
+
+  getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
+    return this.callTool<BoardPayload>('board_get_snapshot', filterParams);
+  }
+
+  getTask(taskId: number): Promise<TaskDetailPayload> {
+    return this.callTool<TaskDetailPayload>('board_get_task', { taskId });
+  }
+
+  createTask(payload: Record<string, unknown>): Promise<{ id: number }> {
+    return this.callTool<{ id: number }>('board_create_task', payload);
+  }
+
+  updateTask(taskId: number, payload: Record<string, unknown>): Promise<unknown> {
+    return this.callTool('board_update_task', { taskId, ...payload });
+  }
+
+  attachSession(payload: Record<string, unknown>): Promise<{ id: number }> {
+    return this.callTool<{ id: number }>('board_attach_session', payload);
+  }
+
+  publishTask(taskId: number): Promise<unknown> {
+    return this.callTool('board_publish_task', { taskId });
+  }
+
+  switchToNewSession(taskId: number): Promise<unknown> {
+    return this.callTool('board_switch_to_new_session', { taskId });
+  }
+
+  approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown> {
+    return this.callTool('board_approve_plan', { taskId, launchNewSession });
+  }
+
+  submitForMerge(taskId: number, summary: string, acknowledgeMessages = false): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>('board_submit_for_merge', {
+      taskId,
+      summary,
+      acknowledgeMessages
+    });
+  }
+
+  completeTask(taskId: number, summary: string): Promise<unknown> {
+    return this.callTool('board_complete_task', { taskId, summary });
+  }
+
+  retryTask(taskId: number): Promise<unknown> {
+    return this.callTool('board_retry_task', { taskId });
+  }
+
+  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {
+    return this.callTool('board_cancel_task', { taskId, cascadePolicy, cleanupWorktree });
+  }
+
+  forceWake(taskId: number, reason?: string): Promise<unknown> {
+    return this.callTool('board_force_wake', { taskId, reason });
+  }
+
+  getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport> {
+    return this.callTool<TimelineReport>('board_get_timeline', filterParams);
+  }
+
+  inspectCommits(taskId: number): Promise<TaskCommitInspection> {
+    return this.callTool<TaskCommitInspection>('board_inspect_task_commits', { taskId, includeDiffStat: true });
+  }
+
+  sendMessage(taskId: number, content: string, kind: string): Promise<unknown> {
+    return this.callTool('board_send_message', { targetTaskId: taskId, senderRole: 'User', kind, content });
+  }
+
+  ackMessages(taskId: number): Promise<unknown> {
+    return this.callTool('board_list_messages', { taskId, markRead: true, ackAll: true });
+  }
+
+  createTag(payload: Record<string, unknown>): Promise<TagItem> {
+    return this.callTool<TagItem>('board_manage_tags', { action: 'create', ...payload });
+  }
+
+  updateTag(tagId: number, payload: Record<string, unknown>): Promise<TagItem> {
+    return this.callTool<TagItem>('board_manage_tags', { action: 'update', tagId, ...payload });
+  }
+
+  deleteTag(tagId: number, policy: string): Promise<unknown> {
+    return this.callTool('board_manage_tags', { action: 'delete', tagId, policy });
+  }
+
+  saveModel(adapterName: string, modelId: string, displayName: string, description: string): Promise<AdapterModelOption> {
+    return this.callTool<AdapterModelOption>('board_list_models', {
+      action: 'save',
+      adapterName,
+      modelId,
+      displayName,
+      description
+    });
+  }
+
+  deleteModel(adapterName: string, modelId: string): Promise<unknown> {
+    return this.callTool('board_list_models', { action: 'delete', adapterName, modelId });
+  }
+
+  updateRuntime(dispatchPaused?: boolean, maxConcurrency?: number): Promise<unknown> {
+    return this.callTool('board_update_runtime', { dispatchPaused, maxConcurrency });
+  }
+
+  async listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]> {
+    const res = await this.callTool<{ worktrees: OrphanWorktreeInfo[] }>('board_manage_worktrees', { action: 'list' });
+    return res.worktrees || [];
+  }
+
+  cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }> {
+    return this.callTool<{ cleaned: number }>('board_manage_worktrees', {
+      action: 'cleanup',
+      worktreePaths: paths,
+      deleteBranches
+    });
+  }
+}

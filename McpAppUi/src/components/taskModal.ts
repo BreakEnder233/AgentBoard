@@ -1,0 +1,374 @@
+import type { BoardTransport } from '../transport';
+import type { BoardPayload, TagItem, TaskItem } from '../types';
+import { STATUS_LABELS, buildFlatTagTree, esc, showToast } from '../utils';
+
+export interface TaskModalController {
+  openCreate(boardState: BoardPayload, presetParentId?: number | null): void;
+  openEdit(boardState: BoardPayload, task: TaskItem): void;
+  close(): void;
+}
+
+export function createTaskModal(
+  transport: BoardTransport,
+  onSaved: () => Promise<void>
+): TaskModalController {
+  const modal = document.getElementById('taskModal')!;
+  const titleEl = document.getElementById('taskModalTitle')!;
+  const form = document.getElementById('taskForm') as HTMLFormElement;
+  const inTitle = document.getElementById('inTitle') as HTMLInputElement;
+  const inDesc = document.getElementById('inDesc') as HTMLTextAreaElement;
+  const inPriority = document.getElementById('inPriority') as HTMLInputElement;
+  const inMode = document.getElementById('inMode') as HTMLSelectElement;
+  const inAutoMerge = document.getElementById('inAutoMerge') as HTMLSelectElement;
+  const inParent = document.getElementById('inParentTask') as HTMLSelectElement;
+  const inAdapter = document.getElementById('inAdapter') as HTMLSelectElement;
+  const inModelSelect = document.getElementById('inModelSelect') as HTMLSelectElement;
+  const inCustomModelWrap = document.getElementById('customModelWrap')!;
+  const inCustomModel = document.getElementById('inCustomModel') as HTMLInputElement;
+  const inSaveCustomModel = document.getElementById('inSaveCustomModel') as HTMLInputElement;
+  const inPreset = document.getElementById('inPreset') as HTMLSelectElement;
+  const inPublishWrap = document.getElementById('publishFieldWrap')!;
+  const inPublish = document.getElementById('inPublish') as HTMLInputElement;
+  const tagPicker = document.getElementById('tagPicker')!;
+  const depSearchInput = document.getElementById('depSearchInput') as HTMLInputElement;
+  const depShowDone = document.getElementById('depShowDone') as HTMLInputElement;
+  const depSelectedChips = document.getElementById('depSelectedChips')!;
+  const depPicker = document.getElementById('depPicker')!;
+  const submitBtn = document.getElementById('submitTaskBtn')!;
+
+  let currentBoard: BoardPayload | null = null;
+  let editingTask: TaskItem | null = null;
+  let selectedDepIds = new Set<number>();
+  let selectedTagIds = new Set<number>();
+  let userTouchedModel = false;
+  let userTouchedPreset = false;
+
+  const populateModelSelect = (adapterName: string, targetModel: string) => {
+    if (!currentBoard) return;
+    const options = currentBoard.modelsByAdapter?.[adapterName] || [];
+    const hasExact = options.some(o => o.modelId.toLowerCase() === targetModel.toLowerCase());
+
+    const optsHtml = options.map(o =>
+      `<option value="${esc(o.modelId)}">${esc(o.displayName)} (${esc(o.modelId)})</option>`
+    ).join('');
+
+    inModelSelect.innerHTML = `${optsHtml}<option value="__custom__">-- 自定义模型 ID --</option>`;
+
+    if (hasExact) {
+      const matched = options.find(o => o.modelId.toLowerCase() === targetModel.toLowerCase())!;
+      inModelSelect.value = matched.modelId;
+      inCustomModelWrap.classList.add('hidden');
+      inCustomModel.value = '';
+    } else if (targetModel) {
+      inModelSelect.value = '__custom__';
+      inCustomModelWrap.classList.remove('hidden');
+      inCustomModel.value = targetModel;
+    } else if (options.length > 0) {
+      inModelSelect.value = options[0].modelId;
+      inCustomModelWrap.classList.add('hidden');
+    }
+  };
+
+  const renderTagPicker = () => {
+    if (!currentBoard) return;
+    const flat = buildFlatTagTree(currentBoard.snapshot.tags || []);
+    if (flat.length === 0) {
+      tagPicker.innerHTML = '<span class="task-id">暂无标签（可在顶部“标签管理”创建类型标签）</span>';
+      return;
+    }
+
+    tagPicker.innerHTML = flat.map(({ tag, depth }) => {
+      const checked = selectedTagIds.has(tag.id) ? 'checked' : '';
+      const hint = [tag.defaultModel ? `模型:${tag.defaultModel}` : '', tag.defaultVerifyPreset ? `验证:${tag.defaultVerifyPreset}` : '']
+        .filter(Boolean).join(' · ');
+      return `
+        <label class="picker-row" style="padding-left:${depth * 14 + 4}px;">
+          <input type="checkbox" value="${tag.id}" ${checked} />
+          <span class="color-dot" style="background:${esc(tag.color)};"></span>
+          <span>${esc(tag.name)}</span>
+          ${hint ? `<span class="task-id">(${esc(hint)})</span>` : ''}
+        </label>
+      `;
+    }).join('');
+
+    tagPicker.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach(cb => {
+      cb.onchange = () => {
+        const tid = Number(cb.value);
+        if (cb.checked) selectedTagIds.add(tid);
+        else selectedTagIds.delete(tid);
+
+        if (!editingTask && currentBoard) {
+          applyInheritedTagDefaults(currentBoard.snapshot.tags);
+        }
+      };
+    });
+  };
+
+  const applyInheritedTagDefaults = (allTags: TagItem[]) => {
+    const byId = new Map(allTags.map(t => [t.id, t]));
+    let defaultModel: string | null = null;
+    let defaultPreset: string | null = null;
+    for (const tid of selectedTagIds) {
+      let cursor: number | null | undefined = tid;
+      const seen = new Set<number>();
+      while (cursor && !seen.has(cursor)) {
+        seen.add(cursor);
+        const tag = byId.get(cursor);
+        if (!tag) break;
+        if (!defaultModel && tag.defaultModel) defaultModel = tag.defaultModel;
+        if (!defaultPreset && tag.defaultVerifyPreset) defaultPreset = tag.defaultVerifyPreset;
+        cursor = tag.parentId;
+      }
+    }
+    if (!userTouchedModel && defaultModel) {
+      populateModelSelect(inAdapter.value, defaultModel);
+    }
+    if (!userTouchedPreset && defaultPreset) {
+      inPreset.value = defaultPreset;
+    }
+  };
+
+  const renderDependencyPicker = () => {
+    if (!currentBoard) return;
+    const allTasks = currentBoard.snapshot.tasks;
+    const tagById = new Map((currentBoard.snapshot.tags || []).map(t => [t.id, t]));
+    const taskById = new Map(allTasks.map(t => [t.id, t]));
+    const query = depSearchInput.value.trim().toLowerCase();
+    const showDone = depShowDone.checked;
+    const selfId = editingTask?.id ?? -1;
+
+    // 渲染已选芯片
+    if (selectedDepIds.size === 0) {
+      depSelectedChips.innerHTML = '<span class="task-id">未选择前置工单</span>';
+    } else {
+      depSelectedChips.innerHTML = [...selectedDepIds].map(id => {
+        const t = taskById.get(id);
+        const label = t ? `#${t.id} ${t.title}` : `#${id}`;
+        return `<span class="chip">#${id} ${esc(t ? t.title.slice(0, 22) : '')}<button type="button" class="chip-x" data-remove-dep="${id}" title="${esc(label)}">×</button></span>`;
+      }).join('');
+      depSelectedChips.querySelectorAll<HTMLButtonElement>('[data-remove-dep]').forEach(btn => {
+        btn.onclick = () => {
+          selectedDepIds.delete(Number(btn.dataset.removeDep));
+          renderDependencyPicker();
+        };
+      });
+    }
+
+    const candidates = allTasks
+      .filter(t => t.id !== selfId && t.status !== 'Cancelled')
+      .filter(t => showDone || t.status !== 'Done' || selectedDepIds.has(t.id))
+      .filter(t => {
+        if (!query) return true;
+        const normalized = query.startsWith('#') ? query.slice(1) : query;
+        const tagNames = (t.tagIds || []).map(id => tagById.get(id)?.name || '').join(' ').toLowerCase();
+        return String(t.id).includes(normalized)
+          || t.title.toLowerCase().includes(query)
+          || (STATUS_LABELS[t.status] || t.status).toLowerCase().includes(query)
+          || tagNames.includes(query);
+      })
+      .sort((a, b) => {
+        const aDone = a.status === 'Done' ? 1 : 0;
+        const bDone = b.status === 'Done' ? 1 : 0;
+        if (aDone !== bDone) return aDone - bDone;
+        return b.id - a.id;
+      });
+
+    depPicker.innerHTML = candidates.length > 0
+      ? candidates.slice(0, 80).map(t => {
+          const checked = selectedDepIds.has(t.id) ? 'checked' : '';
+          return `
+            <label class="picker-row">
+              <input type="checkbox" value="${t.id}" ${checked} />
+              <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
+              <span class="task-id">#${t.id}</span>
+              <span class="picker-text">${esc(t.title)}</span>
+            </label>
+          `;
+        }).join('')
+      : '<span class="task-id" style="padding:4px;">无匹配的前置工单</span>';
+
+    depPicker.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach(cb => {
+      cb.onchange = () => {
+        const id = Number(cb.value);
+        if (cb.checked) selectedDepIds.add(id);
+        else selectedDepIds.delete(id);
+        renderDependencyPicker();
+      };
+    });
+  };
+
+  inAdapter.onchange = () => {
+    const currentModel = inModelSelect.value === '__custom__' ? inCustomModel.value.trim() : inModelSelect.value;
+    populateModelSelect(inAdapter.value, currentModel);
+  };
+
+  inModelSelect.onchange = () => {
+    userTouchedModel = true;
+    if (inModelSelect.value === '__custom__') {
+      inCustomModelWrap.classList.remove('hidden');
+      inCustomModel.focus();
+    } else {
+      inCustomModelWrap.classList.add('hidden');
+    }
+  };
+
+  inPreset.onchange = () => {
+    userTouchedPreset = true;
+  };
+
+  depSearchInput.oninput = renderDependencyPicker;
+  depShowDone.onchange = renderDependencyPicker;
+
+  const populateCommon = (boardState: BoardPayload, selfId: number | null, selectedParentId: number | null, selectedAdapter: string, selectedModel: string, selectedPreset: string) => {
+    currentBoard = boardState;
+    inAdapter.innerHTML = boardState.adapters
+      .map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
+      .join('');
+    inAdapter.value = selectedAdapter;
+
+    const presets = [...new Set(['default', ...(boardState.config.verifyPresets || []), 'skip'])];
+    inPreset.innerHTML = presets
+      .map(p => `<option value="${esc(p)}">${p === 'default' ? '默认验证' : p === 'skip' ? '跳过验证' : esc(p)}</option>`)
+      .join('');
+    inPreset.value = presets.includes(selectedPreset) ? selectedPreset : 'default';
+
+    const parentCandidates = boardState.snapshot.tasks.filter(t => t.id !== selfId && t.status !== 'Cancelled');
+    inParent.innerHTML = [
+      '<option value="">（无父工单 / 顶层工单）</option>',
+      ...parentCandidates.map(t => `<option value="${t.id}">#${t.id} [${esc(STATUS_LABELS[t.status] || t.status)}] ${esc(t.title)}</option>`)
+    ].join('');
+    inParent.value = selectedParentId ? String(selectedParentId) : '';
+
+    populateModelSelect(selectedAdapter, selectedModel);
+    depSearchInput.value = '';
+    depShowDone.checked = false;
+    inSaveCustomModel.checked = false;
+    renderTagPicker();
+    renderDependencyPicker();
+  };
+
+  const openCreate = (boardState: BoardPayload, presetParentId: number | null = null) => {
+    editingTask = null;
+    userTouchedModel = false;
+    userTouchedPreset = false;
+    selectedDepIds = new Set();
+    selectedTagIds = new Set();
+
+    titleEl.textContent = presetParentId ? `派发子工单（父工单 #${presetParentId}）` : '新建工单';
+    submitBtn.textContent = '创建工单';
+    inPublishWrap.classList.remove('hidden');
+
+    form.reset();
+    inPriority.value = '50';
+    inMode.value = 'AutoImplement';
+    inAutoMerge.value = boardState.config.autoMergeByDefault ? 'true' : 'false';
+    inPublish.checked = true;
+
+    populateCommon(
+      boardState,
+      null,
+      presetParentId,
+      boardState.config.defaultAdapter || 'antigravity',
+      boardState.config.defaultModel || 'pro',
+      'default'
+    );
+    modal.classList.remove('hidden');
+    inTitle.focus();
+  };
+
+  const openEdit = (boardState: BoardPayload, task: TaskItem) => {
+    editingTask = task;
+    userTouchedModel = true;
+    userTouchedPreset = true;
+    selectedDepIds = new Set(task.dependencyIds || []);
+    selectedTagIds = new Set(task.tagIds || []);
+
+    titleEl.textContent = `编辑工单 #${task.id}`;
+    submitBtn.textContent = '保存修改';
+    inPublishWrap.classList.add('hidden');
+
+    inTitle.value = task.title;
+    inDesc.value = task.description;
+    inPriority.value = String(task.priority);
+    inMode.value = task.executionMode === 'PlanOnly' ? 'PlanOnly' : 'AutoImplement';
+    inAutoMerge.value = task.autoMerge ? 'true' : 'false';
+
+    populateCommon(
+      boardState,
+      task.id,
+      task.parentTaskId ?? null,
+      task.adapterName,
+      task.model,
+      task.verifyPreset
+    );
+    modal.classList.remove('hidden');
+  };
+
+  const close = () => {
+    modal.classList.add('hidden');
+    editingTask = null;
+  };
+
+  document.getElementById('closeTaskModalBtn')!.onclick = close;
+  document.getElementById('cancelTaskModalBtn')!.onclick = close;
+
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    void (async () => {
+      try {
+        const adapterName = inAdapter.value;
+        const isCustomModel = inModelSelect.value === '__custom__';
+        const resolvedModel = isCustomModel ? inCustomModel.value.trim() : inModelSelect.value;
+        if (!resolvedModel) {
+          showToast('请输入有效的模型 ID');
+          return;
+        }
+
+        if (isCustomModel && inSaveCustomModel.checked) {
+          await transport.saveModel(adapterName, resolvedModel, resolvedModel, '开单时保存的自定义模型');
+        }
+
+        const parentRaw = inParent.value;
+        const parentTaskId = parentRaw ? Number(parentRaw) : undefined;
+        const payload: Record<string, unknown> = {
+          title: inTitle.value.trim(),
+          description: inDesc.value.trim(),
+          priority: Number(inPriority.value),
+          executionMode: inMode.value,
+          autoMerge: inAutoMerge.value === 'true',
+          adapterName,
+          model: resolvedModel,
+          verifyPreset: inPreset.value,
+          dependencyIds: [...selectedDepIds],
+          tagIds: [...selectedTagIds]
+        };
+
+        if (editingTask) {
+          if (parentTaskId) {
+            payload.parentTaskId = parentTaskId;
+          } else {
+            payload.clearParentTaskId = true;
+          }
+          // 运行中工单不能编辑依赖，避免报错
+          if (!['Draft', 'Blocked', 'Queued', 'Failed'].includes(editingTask.status)) {
+            delete payload.dependencyIds;
+          }
+          await transport.updateTask(editingTask.id, payload);
+          showToast(`工单 #${editingTask.id} 已保存修改`);
+        } else {
+          if (parentTaskId) payload.parentTaskId = parentTaskId;
+          payload.publishImmediately = inPublish.checked;
+          const created = await transport.createTask(payload);
+          showToast(`已创建工单 #${created.id}`);
+        }
+
+        close();
+        await onSaved();
+      } catch (err) {
+        showToast(`操作失败：${(err as Error).message}`);
+      }
+    })();
+  });
+
+  return { openCreate, openEdit, close };
+}

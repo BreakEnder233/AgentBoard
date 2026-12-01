@@ -1,5 +1,6 @@
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Antigravity;
 
@@ -7,6 +8,7 @@ public sealed class AntigravityConnectionStore
 {
     private readonly Lock _syncRoot = new();
     private AntigravityConnectionInfo _current;
+    private List<AdapterModelOption> _syncedModels = [];
 
     public AntigravityConnectionStore()
     {
@@ -34,7 +36,20 @@ public sealed class AntigravityConnectionStore
         }
     }
 
-    public void Update(string lsAddress, string csrfToken, string? projectId, string? environmentId = null)
+    public IReadOnlyList<AdapterModelOption> GetSyncedModels()
+    {
+        lock (_syncRoot)
+        {
+            return _syncedModels.ToList();
+        }
+    }
+
+    public void Update(
+        string lsAddress,
+        string csrfToken,
+        string? projectId,
+        string? environmentId = null,
+        IReadOnlyList<AdapterModelOption>? syncedModels = null)
     {
         if (string.IsNullOrWhiteSpace(lsAddress))
         {
@@ -58,6 +73,23 @@ public sealed class AntigravityConnectionStore
                 EnvironmentId = string.IsNullOrWhiteSpace(environmentId) ? _current.EnvironmentId : environmentId.Trim(),
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             };
+
+            if (syncedModels is not null && syncedModels.Count > 0)
+            {
+                _syncedModels = syncedModels
+                    .Where(m => !string.IsNullOrWhiteSpace(m.ModelId))
+                    .Select((m, idx) => new AdapterModelOption
+                    {
+                        AdapterName = AdapterConsts.ADAPTER_ANTIGRAVITY,
+                        ModelId = m.ModelId.Trim(),
+                        DisplayName = string.IsNullOrWhiteSpace(m.DisplayName) ? m.ModelId.Trim() : m.DisplayName.Trim(),
+                        Description = m.Description?.Trim() ?? string.Empty,
+                        Source = "antigravity-sync",
+                        IsCustom = false,
+                        SortOrder = idx
+                    })
+                    .ToList();
+            }
         }
     }
 }
