@@ -124,6 +124,10 @@ function renderCard(task) {
       tags.push('<span class="tag">监听推送</span>');
     }
   }
+  if (task.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued'].includes(task.status)) {
+    const connected = (boardState.connectedWaiterTaskIds || []).includes(task.id);
+    tags.push(`<span class="tag ${connected ? 'tag-hash' : 'tag-err'}">唤醒原会话(${connected ? '在线' : '离线'})</span>`);
+  }
   if (task.dependencyIds && task.dependencyIds.length > 0) {
     tags.push(`<span class="tag">前置: ${task.dependencyIds.map(id => `#${id}`).join(', ')}</span>`);
   }
@@ -149,7 +153,7 @@ function renderCard(task) {
 async function openTaskDetail(taskId, silent) {
   try {
     selectedTaskId = taskId;
-    const { detail, sessionOpenHint, liveSessionState } = await apiJson(`/api/tasks/${taskId}`);
+    const { detail, sessionOpenHint, liveSessionState, waiterConnected } = await apiJson(`/api/tasks/${taskId}`);
     const task = detail.task;
 
     document.getElementById('detailId').textContent = `#${task.id}`;
@@ -161,6 +165,9 @@ async function openTaskDetail(taskId, silent) {
     const actions = [];
     if (task.status === 'Draft') {
       actions.push(`<button class="btn btn-primary btn-sm" id="actPublish">发布工单</button>`);
+    }
+    if (task.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued', 'Failed'].includes(task.status)) {
+      actions.push(`<button class="btn btn-secondary btn-sm" id="actSwitchNewSession">改由新会话启动</button>`);
     }
     if (task.status === 'PlanReady') {
       actions.push(`<button class="btn btn-success btn-sm" id="actApprovePlan">批准方案并自动开干</button>`);
@@ -226,6 +233,7 @@ async function openTaskDetail(taskId, silent) {
         <h3>执行与 Git 信息</h3>
         <div class="kv-grid">
           <div class="kv-label">执行模式</div><div>${task.executionMode === 'PlanOnly' ? '仅制定方案（PlanOnly）' : task.executionMode === 'ExternalSession' ? `绑定现有会话${task.autoCompleteOnIdlePush ? '（自动监听主分支推送）' : '（手动点击完成）'}` : '自动开发并合入'}</div>
+          <div class="kv-label">会话派发方式</div><div>${task.dispatchMode === 'WakeBoundSession' ? `唤醒已绑定原会话（等待连接：${waiterConnected ? '在线' : '离线'}）` : '由调度器新开会话'}</div>
           <div class="kv-label">优先级</div><div>${task.priority}</div>
           <div class="kv-label">运行环境 / 模型</div><div>${escapeHtml(task.adapterName)} / ${escapeHtml(task.model)}</div>
           <div class="kv-label">关联会话</div>
@@ -288,6 +296,15 @@ function bindDetailActions(task, sessionOpenHint) {
     actPublish.onclick = async () => {
       await apiJson(`/api/tasks/${task.id}/publish`, { method: 'POST' });
       showToast(`工单 #${task.id} 已发布`);
+      await loadBoard();
+    };
+  }
+
+  const actSwitchNewSession = document.getElementById('actSwitchNewSession');
+  if (actSwitchNewSession) {
+    actSwitchNewSession.onclick = async () => {
+      await apiJson(`/api/tasks/${task.id}/switch-new-session`, { method: 'POST' });
+      showToast(`工单 #${task.id} 已改由新会话启动`);
       await loadBoard();
     };
   }

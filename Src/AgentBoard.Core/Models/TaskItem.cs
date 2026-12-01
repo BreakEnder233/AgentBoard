@@ -10,6 +10,7 @@ public sealed class TaskItem
     public string Description { get; set; } = string.Empty;
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public Enum_SessionDispatchMode DispatchMode { get; set; } = Enum_SessionDispatchMode.CreateNewSession;
     public Enum_TaskStatus Status { get; set; } = Enum_TaskStatus.Draft;
     public bool AutoMerge { get; set; } = true;
     public string AdapterName { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;

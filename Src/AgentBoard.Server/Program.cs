@@ -29,6 +29,22 @@ if (args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+string? waitTaskRaw = ReadArgValue(args, "--wait-task");
+if (!string.IsNullOrWhiteSpace(waitTaskRaw) && long.TryParse(waitTaskRaw, out long waitTaskId))
+{
+    string serverUrl = ReadArgValue(args, "--server-url")
+        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    using CancellationTokenSource cts = new();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+    int exitCode = await TaskWaitClient.RunAsync(serverUrl, waitTaskId, cts.Token).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
 string repoRoot = ResolveRepositoryRoot(ReadArgValue(args, "--repo"));
 string? explicitConfigPath = ReadArgValue(args, "--config");
 string host = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
@@ -100,6 +116,7 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     projectConfig.RepositoryRoot));
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
+builder.Services.AddSingleton<SessionWakeHub>();
 builder.Services.AddSingleton<TaskExecutionCoordinator>();
 builder.Services.AddSingleton<BoardMcpToolDispatcher>();
 builder.Services.AddHostedService<TaskSchedulerBackgroundService>();

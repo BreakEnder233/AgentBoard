@@ -15,17 +15,20 @@ public sealed class TaskExecutionCoordinator
     private readonly TaskBoardService _boardService;
     private readonly IGitWorkspaceManager _gitManager;
     private readonly HarnessAdapterRegistry _adapterRegistry;
+    private readonly SessionWakeHub _wakeHub;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
 
     public TaskExecutionCoordinator(
         TaskBoardService boardService,
         IGitWorkspaceManager gitManager,
         HarnessAdapterRegistry adapterRegistry,
+        SessionWakeHub wakeHub,
         ILogger<TaskExecutionCoordinator> logger)
     {
         _boardService = boardService;
         _gitManager = gitManager;
         _adapterRegistry = adapterRegistry;
+        _wakeHub = wakeHub;
         _logger = logger;
     }
 
@@ -39,6 +42,16 @@ public sealed class TaskExecutionCoordinator
         {
             return false;
         }
+    }
+
+    public bool CanDispatchTask(TaskItem task)
+    {
+        if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+        {
+            return _wakeHub.HasActiveWaiter(task.Id);
+        }
+
+        return IsAdapterAvailable(task.AdapterName);
     }
 
     public async Task DispatchClaimedTaskAsync(TaskItem task, CancellationToken cancellationToken)
@@ -60,6 +73,36 @@ public sealed class TaskExecutionCoordinator
 
             string sessionTitle = TaskPromptBuilder.BuildSessionTitle(task);
             string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName);
+
+            if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+            {
+                SessionWakeSignal signal = new()
+                {
+                    Outcome = "DISPATCHED",
+                    TaskId = task.Id,
+                    Title = task.Title,
+                    ExecutionMode = task.ExecutionMode.ToString(),
+                    BranchName = branchName,
+                    WorktreePath = worktreePath,
+                    Prompt = prompt
+                };
+
+                bool delivered = _wakeHub.TryDeliverDispatch(task.Id, signal);
+                if (!delivered)
+                {
+                    _boardService.ReturnClaimedTaskToQueued(
+                        task.Id,
+                        "绑定的等待会话在派发瞬间已断开连接，已回退为排队等待重连（或可切换为新开会话启动）。");
+                    return;
+                }
+
+                string boundSessionId = string.IsNullOrWhiteSpace(task.SessionId) ? $"bound-{task.Id}" : task.SessionId;
+                string boundTitle = string.IsNullOrWhiteSpace(task.SessionTitle) ? sessionTitle : task.SessionTitle;
+                _boardService.BindExecutionContext(task.Id, boundSessionId, boundTitle, branchName, worktreePath);
+                _logger.LogInformation("工单 #{TaskId} 已唤醒绑定的原会话 {SessionId}", task.Id, boundSessionId);
+                return;
+            }
+
             IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
 
             List<string> tags =
@@ -218,7 +261,9 @@ public sealed class TaskExecutionCoordinator
 
         foreach (TaskItem item in cancelledTasks)
         {
-            if (!string.IsNullOrWhiteSpace(item.SessionId))
+            _wakeHub.NotifyCancelled(item.Id, reason ?? "工单已撤销");
+
+            if (!string.IsNullOrWhiteSpace(item.SessionId) && item.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
             {
                 try
                 {

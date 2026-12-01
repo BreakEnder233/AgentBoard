@@ -25,15 +25,18 @@ public sealed class BoardMcpToolDispatcher
     private readonly TaskBoardService _boardService;
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly HarnessAdapterRegistry _adapterRegistry;
+    private readonly SessionWakeHub _wakeHub;
 
     public BoardMcpToolDispatcher(
         TaskBoardService boardService,
         TaskExecutionCoordinator coordinator,
-        HarnessAdapterRegistry adapterRegistry)
+        HarnessAdapterRegistry adapterRegistry,
+        SessionWakeHub wakeHub)
     {
         _boardService = boardService;
         _coordinator = coordinator;
         _adapterRegistry = adapterRegistry;
+        _wakeHub = wakeHub;
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -156,6 +159,8 @@ public sealed class BoardMcpToolDispatcher
                 "board_attach_session" => await HandleAttachSessionAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_task" => HandleUpdateTask(args),
                 "board_complete_task" => await HandleCompleteTaskAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_bind_wait_session" => HandleBindWaitSession(args),
+                "board_switch_to_new_session" => HandleSwitchToNewSession(args),
                 "board_publish_task" => HandlePublishTask(args),
                 "board_cancel_task" => await HandleCancelTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_submit_plan" => HandleSubmitPlan(args),
@@ -200,6 +205,7 @@ public sealed class BoardMcpToolDispatcher
         {
             snapshot,
             adapters,
+            connectedWaiterTaskIds = _wakeHub.GetConnectedTaskIds().ToList(),
             config = new
             {
                 _boardService.Config.DefaultAdapter,
@@ -293,7 +299,43 @@ public sealed class BoardMcpToolDispatcher
         {
             detail,
             sessionOpenHint = openHint,
-            liveSessionState = liveStatus?.RunState.ToString()
+            liveSessionState = liveStatus?.RunState.ToString(),
+            waiterConnected = _wakeHub.HasActiveWaiter(taskId)
+        };
+    }
+
+    private object HandleBindWaitSession(JsonElement args)
+    {
+        long taskId = RequireLong(args, "taskId");
+        string sessionId = RequireString(args, "sessionId");
+        string? sessionTitle = GetString(args, "sessionTitle");
+
+        TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle);
+        string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
+        string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+        string waitCommand = $"dotnet \"{dllPath}\" --wait-task {updated.Id} --server-url {serverUrl}";
+
+        return new
+        {
+            updated.Id,
+            status = updated.Status.ToString(),
+            dispatchMode = updated.DispatchMode.ToString(),
+            updated.SessionId,
+            waitCommand,
+            instruction = "请在当前会话中以非守护后台命令运行 waitCommand（例如 run_command 且 WaitMsBeforeAsync=500、IsDaemon=false），然后结束本轮等待。前置任务完成后后台命令会自动退出并唤醒当前会话。"
+        };
+    }
+
+    private object HandleSwitchToNewSession(JsonElement args)
+    {
+        long taskId = RequireLong(args, "taskId");
+        TaskItem updated = _boardService.SwitchDispatchToNewSession(taskId);
+        return new
+        {
+            updated.Id,
+            status = updated.Status.ToString(),
+            dispatchMode = updated.DispatchMode.ToString(),
+            message = "已切换为由调度器新开会话执行。"
         };
     }
 

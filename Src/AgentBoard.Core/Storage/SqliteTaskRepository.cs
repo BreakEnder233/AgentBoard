@@ -38,6 +38,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     Description TEXT NOT NULL,
                     Priority INTEGER NOT NULL,
                     ExecutionMode INTEGER NOT NULL,
+                    DispatchMode INTEGER NOT NULL DEFAULT 0,
                     Status INTEGER NOT NULL,
                     AutoMerge INTEGER NOT NULL,
                     AdapterName TEXT NOT NULL,
@@ -84,6 +85,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
             command.ExecuteNonQuery();
             EnsureColumnExists(connection, "Tasks", "BaselineCommitHash", "TEXT NULL");
             EnsureColumnExists(connection, "Tasks", "AutoCompleteOnIdlePush", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(connection, "Tasks", "DispatchMode", "INTEGER NOT NULL DEFAULT 0");
         }
     }
 
@@ -128,7 +130,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 Dictionary<long, List<long>> dependencyMap = LoadAllDependencies(connection);
                 List<TaskItem> result = [];
                 using SqliteCommand command = CreateCommand(connection, """
-                    SELECT Id, Title, Description, Priority, ExecutionMode, Status, AutoMerge,
+                    SELECT Id, Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
                            AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
                            WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
                            MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
@@ -159,7 +161,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
             return WithConnection(connection =>
             {
                 using SqliteCommand command = CreateCommand(connection, """
-                    SELECT Id, Title, Description, Priority, ExecutionMode, Status, AutoMerge,
+                    SELECT Id, Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
                            AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
                            WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
                            MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
@@ -225,13 +227,13 @@ public sealed class SqliteTaskRepository : ITaskRepository
             {
                 using SqliteCommand command = CreateCommand(connection, """
                     INSERT INTO Tasks (
-                        Title, Description, Priority, ExecutionMode, Status, AutoMerge,
+                        Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
                         AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
                         WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
                         MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
                         LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
                     ) VALUES (
-                        $title, $description, $priority, $executionMode, $status, $autoMerge,
+                        $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
                         $worktreePath, $planSummary, $planDocPath, $completionSummary,
                         $mergedCommitHash, $baselineCommitHash, $autoCompleteOnIdlePush,
@@ -260,6 +262,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         Description = $description,
                         Priority = $priority,
                         ExecutionMode = $executionMode,
+                        DispatchMode = $dispatchMode,
                         Status = $status,
                         AutoMerge = $autoMerge,
                         AdapterName = $adapterName,
@@ -440,6 +443,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$description", item.Description);
         command.Parameters.AddWithValue("$priority", item.Priority);
         command.Parameters.AddWithValue("$executionMode", (int)item.ExecutionMode);
+        command.Parameters.AddWithValue("$dispatchMode", (int)item.DispatchMode);
         command.Parameters.AddWithValue("$status", (int)item.Status);
         command.Parameters.AddWithValue("$autoMerge", item.AutoMerge ? 1 : 0);
         command.Parameters.AddWithValue("$adapterName", item.AdapterName);
@@ -471,26 +475,27 @@ public sealed class SqliteTaskRepository : ITaskRepository
             Description = reader.GetString(2),
             Priority = reader.GetInt32(3),
             ExecutionMode = (Enum_ExecutionMode)reader.GetInt32(4),
-            Status = (Enum_TaskStatus)reader.GetInt32(5),
-            AutoMerge = reader.GetInt32(6) != 0,
-            AdapterName = reader.GetString(7),
-            Model = reader.GetString(8),
-            VerifyPreset = reader.GetString(9),
-            SessionId = reader.IsDBNull(10) ? null : reader.GetString(10),
-            SessionTitle = reader.IsDBNull(11) ? null : reader.GetString(11),
-            BranchName = reader.IsDBNull(12) ? null : reader.GetString(12),
-            WorktreePath = reader.IsDBNull(13) ? null : reader.GetString(13),
-            PlanSummary = reader.IsDBNull(14) ? null : reader.GetString(14),
-            PlanDocPath = reader.IsDBNull(15) ? null : reader.GetString(15),
-            CompletionSummary = reader.IsDBNull(16) ? null : reader.GetString(16),
-            MergedCommitHash = reader.IsDBNull(17) ? null : reader.GetString(17),
-            BaselineCommitHash = reader.IsDBNull(18) ? null : reader.GetString(18),
-            AutoCompleteOnIdlePush = reader.GetInt32(19) != 0,
-            LastError = reader.IsDBNull(20) ? null : reader.GetString(20),
-            RetryCount = reader.GetInt32(21),
-            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(22)),
-            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(23)),
-            CompletedAtUtc = reader.IsDBNull(24) ? null : DateTimeOffset.Parse(reader.GetString(24))
+            DispatchMode = (Enum_SessionDispatchMode)reader.GetInt32(5),
+            Status = (Enum_TaskStatus)reader.GetInt32(6),
+            AutoMerge = reader.GetInt32(7) != 0,
+            AdapterName = reader.GetString(8),
+            Model = reader.GetString(9),
+            VerifyPreset = reader.GetString(10),
+            SessionId = reader.IsDBNull(11) ? null : reader.GetString(11),
+            SessionTitle = reader.IsDBNull(12) ? null : reader.GetString(12),
+            BranchName = reader.IsDBNull(13) ? null : reader.GetString(13),
+            WorktreePath = reader.IsDBNull(14) ? null : reader.GetString(14),
+            PlanSummary = reader.IsDBNull(15) ? null : reader.GetString(15),
+            PlanDocPath = reader.IsDBNull(16) ? null : reader.GetString(16),
+            CompletionSummary = reader.IsDBNull(17) ? null : reader.GetString(17),
+            MergedCommitHash = reader.IsDBNull(18) ? null : reader.GetString(18),
+            BaselineCommitHash = reader.IsDBNull(19) ? null : reader.GetString(19),
+            AutoCompleteOnIdlePush = reader.GetInt32(20) != 0,
+            LastError = reader.IsDBNull(21) ? null : reader.GetString(21),
+            RetryCount = reader.GetInt32(22),
+            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(23)),
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(24)),
+            CompletedAtUtc = reader.IsDBNull(25) ? null : DateTimeOffset.Parse(reader.GetString(25))
         };
     }
 

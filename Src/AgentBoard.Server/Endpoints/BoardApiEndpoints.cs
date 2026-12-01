@@ -13,7 +13,7 @@ public static class BoardApiEndpoints
 {
     public static void MapBoardApi(this WebApplication app)
     {
-        app.MapGet("/api/board", (TaskBoardService boardService, HarnessAdapterRegistry adapterRegistry) =>
+        app.MapGet("/api/board", (TaskBoardService boardService, HarnessAdapterRegistry adapterRegistry, SessionWakeHub wakeHub) =>
         {
             BoardSnapshot snapshot = boardService.GetBoardSnapshot();
             var adapters = adapterRegistry.GetAll().Select(adapter => new
@@ -27,6 +27,7 @@ public static class BoardApiEndpoints
             {
                 snapshot,
                 adapters,
+                connectedWaiterTaskIds = wakeHub.GetConnectedTaskIds().ToList(),
                 config = new
                 {
                     boardService.Config.DefaultAdapter,
@@ -46,6 +47,7 @@ public static class BoardApiEndpoints
             TaskBoardService boardService,
             HarnessAdapterRegistry adapterRegistry,
             TaskExecutionCoordinator coordinator,
+            SessionWakeHub wakeHub,
             CancellationToken cancellationToken) =>
         {
             TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
@@ -72,9 +74,54 @@ public static class BoardApiEndpoints
             {
                 detail,
                 sessionOpenHint = openHint,
-                liveSessionState = liveStatus?.RunState.ToString()
+                liveSessionState = liveStatus?.RunState.ToString(),
+                waiterConnected = wakeHub.HasActiveWaiter(taskId)
             });
         });
+
+        app.MapGet("/api/tasks/{taskId:long}/wait-dispatch", async (
+            long taskId,
+            TaskBoardService boardService,
+            SessionWakeHub wakeHub,
+            HttpContext httpContext) =>
+        {
+            TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
+            if (detail is null)
+            {
+                return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
+            }
+
+            if (detail.Task.Status == AgentBoard.Core.Enums.Enum_TaskStatus.Cancelled)
+            {
+                return Results.Ok(new SessionWakeSignal
+                {
+                    Outcome = "CANCELLED",
+                    TaskId = taskId,
+                    Reason = detail.Task.LastError ?? "工单已撤销"
+                });
+            }
+
+            try
+            {
+                SessionWakeSignal signal = await wakeHub.WaitForDispatchAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
+                return Results.Ok(signal);
+            }
+            catch (OperationCanceledException)
+            {
+                return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+            }
+        });
+
+        app.MapPost("/api/tasks/{taskId:long}/bind-wait-session", (
+            long taskId,
+            BindWaitSessionApiRequest request,
+            TaskBoardService boardService) =>
+            ExecuteSafe(() => Results.Ok(boardService.BindWaitingSession(taskId, request.SessionId, request.SessionTitle))));
+
+        app.MapPost("/api/tasks/{taskId:long}/switch-new-session", (
+            long taskId,
+            TaskBoardService boardService) =>
+            ExecuteSafe(() => Results.Ok(boardService.SwitchDispatchToNewSession(taskId))));
 
         app.MapPost("/api/tasks", (CreateTaskRequest request, TaskBoardService boardService) =>
             ExecuteSafe(() => Results.Created($"/api/tasks/0", boardService.CreateTask(request))));

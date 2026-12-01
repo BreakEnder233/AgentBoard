@@ -20,6 +20,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
     private readonly TaskBoardService _boardService;
     private readonly FakeGitWorkspaceManager _fakeGit;
     private readonly FakeHarnessAdapter _fakeAdapter;
+    private readonly SessionWakeHub _wakeHub;
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly BoardMcpToolDispatcher _mcp;
 
@@ -40,12 +41,14 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
 
         SqliteTaskRepository repository = new(config.ResolveDatabasePath());
         repository.Initialize();
-        _boardService = new TaskBoardService(repository, config, new BoardChangeNotifier());
+        BoardChangeNotifier notifier = new();
+        _boardService = new TaskBoardService(repository, config, notifier);
         _fakeGit = new FakeGitWorkspaceManager();
         _fakeAdapter = new FakeHarnessAdapter("fake");
         HarnessAdapterRegistry registry = new([_fakeAdapter]);
-        _coordinator = new TaskExecutionCoordinator(_boardService, _fakeGit, registry, NullLogger<TaskExecutionCoordinator>.Instance);
-        _mcp = new BoardMcpToolDispatcher(_boardService, _coordinator, registry);
+        _wakeHub = new SessionWakeHub(notifier);
+        _coordinator = new TaskExecutionCoordinator(_boardService, _fakeGit, registry, _wakeHub, NullLogger<TaskExecutionCoordinator>.Instance);
+        _mcp = new BoardMcpToolDispatcher(_boardService, _coordinator, registry, _wakeHub);
     }
 
     public void Dispose()
@@ -92,7 +95,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
             Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
         }
 
-        TaskItem? claimed = _boardService.TryClaimNextQueuedTask(_coordinator.IsAdapterAvailable);
+        TaskItem? claimed = _boardService.TryClaimNextQueuedTask(_coordinator.CanDispatchTask);
         Assert.NotNull(claimed);
         await _coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
         Assert.Single(_fakeAdapter.LaunchRequests);
@@ -127,7 +130,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         };
 
         TaskItem task = _boardService.CreateTask(new CreateTaskRequest { Title = "易错任务", PublishImmediately = true });
-        TaskItem claimed = _boardService.TryClaimNextQueuedTask(_coordinator.IsAdapterAvailable)!;
+        TaskItem claimed = _boardService.TryClaimNextQueuedTask(_coordinator.CanDispatchTask)!;
         await _coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
 
         // 第一次提交合并失败 -> 在重试额度内（MaxMergeRetries=1），自动拉起修复会话并回到 Running。
@@ -219,6 +222,50 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         Assert.Equal(Enum_TaskStatus.Done, _boardService.GetTaskDetail(attached.Id)!.Task.Status);
         Assert.Equal("merged9999", _boardService.GetTaskDetail(attached.Id)!.Task.MergedCommitHash);
         Assert.Equal(Enum_TaskStatus.Queued, _boardService.GetTaskDetail(downstream.Id)!.Task.Status);
+    }
+
+    [Fact]
+    public async Task WakeBoundSession_WaitsForConnectionAndWakesExistingSessionWithoutLaunchingNewOne()
+    {
+        TaskItem task = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "唤醒原会话开发",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            PublishImmediately = true
+        });
+
+        await CallMcpToolAsync("board_bind_wait_session", new
+        {
+            taskId = task.Id,
+            sessionId = "current-session-42",
+            sessionTitle = "当前讨论会话"
+        });
+
+        // 等待连接未上线前，调度器不认领也不误判失败。
+        Assert.Null(_boardService.TryClaimNextQueuedTask(_coordinator.CanDispatchTask));
+
+        // 模拟原会话发起长连接等待。
+        Task<SessionWakeSignal> waitTask = _wakeHub.WaitForDispatchAsync(task.Id, CancellationToken.None);
+        Assert.True(_wakeHub.HasActiveWaiter(task.Id));
+
+        TaskItem? claimed = _boardService.TryClaimNextQueuedTask(_coordinator.CanDispatchTask);
+        Assert.NotNull(claimed);
+        await _coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        SessionWakeSignal signal = await waitTask;
+        Assert.Equal("DISPATCHED", signal.Outcome);
+        Assert.Equal($"task/t-{task.Id}", signal.BranchName);
+        Assert.Equal($"D:/fake-wt/t-{task.Id}", signal.WorktreePath);
+        // 绝没有通过适配器新开会话。
+        Assert.Empty(_fakeAdapter.LaunchRequests);
+
+        // 验证切换回新开会话模式与撤销唤醒退出。
+        TaskItem task2 = _boardService.CreateTask(new CreateTaskRequest { Title = "取消唤醒测试", PublishImmediately = true });
+        _boardService.BindWaitingSession(task2.Id, "sess-cancel", null);
+        Task<SessionWakeSignal> cancelWait = _wakeHub.WaitForDispatchAsync(task2.Id, CancellationToken.None);
+        await _coordinator.CancelTaskAsync(task2.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, false, "测试取消", CancellationToken.None);
+        SessionWakeSignal cancelSignal = await cancelWait;
+        Assert.Equal("CANCELLED", cancelSignal.Outcome);
     }
 
     private async Task CallMcpToolAsync(string name, object arguments)

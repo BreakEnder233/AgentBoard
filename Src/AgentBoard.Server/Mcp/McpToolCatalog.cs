@@ -232,6 +232,36 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_bind_wait_session",
+                description = "将当前会话绑定到指定待执行工单上（WakeBoundSession 模式）。工单前置满足后将直接唤醒当前会话而不再新开会话；调用后会返回一条轻量后台等待命令，在当前会话后台运行该命令并结束本轮即可零消耗等待自动唤醒。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId", "sessionId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer", description = "目标工单编号（处于 Draft/Blocked/Queued/Failed）" },
+                        sessionId = new { type = "string", description = "当前会话 ID（可从环境变量 ANTIGRAVITY_CONVERSATION_ID 获取）" },
+                        sessionTitle = new { type = "string", description = "可选会话展示标题" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_switch_to_new_session",
+                description = "将绑定等待唤醒的工单改回“由调度器新开会话启动”模式（用于原会话离线或重启后的兜底）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer", description = "工单编号" }
+                    }
+                }
+            },
+            new
+            {
                 name = "board_publish_task",
                 description = "将草稿状态的工单正式发布（无未完成前置时立即排队调度，否则进入阻塞等待前置完成）。",
                 inputSchema = new

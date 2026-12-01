@@ -58,7 +58,7 @@ public sealed class TaskSchedulerBackgroundService : BackgroundService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            TaskItem? claimed = _boardService.TryClaimNextQueuedTask(_coordinator.IsAdapterAvailable);
+            TaskItem? claimed = _boardService.TryClaimNextQueuedTask(_coordinator.CanDispatchTask);
             if (claimed is null)
             {
                 break;

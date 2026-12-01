@@ -20,6 +20,11 @@ pwsh -File Tools/AgentBoard/SyncAntigravity.ps1
 3. 除非用户明确要求“直接发布并立即开始”，否则默认把 `publishImmediately` 设为 `false`（保存为草稿），建完后向用户汇报工单编号、优先级和依赖关系，确认后再调用 `board_publish_task` 发布。
 4. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`，让 AI 先出方案等待用户审阅。
 5. 如果需要让新工单等待某个**已在运行中的外部会话**合并推送后再启动，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 将现有会话登记为追踪工单，再通过 `board_create_task` 或 `board_update_task` 把新工单的 `dependencyIds` 指向该追踪工单；会话完成后既可等待自动监听解锁，也可随时调用 `board_complete_task` 或在看板点“标记已完成”。
+6. 如果用户希望**工单解锁时唤醒当前会话（保留当前讨论上下文），而不是新开会话**：
+   - 先从当前环境变量 `$env:ANTIGRAVITY_CONVERSATION_ID` 获取当前会话 ID；
+   - 调用 `board_bind_wait_session(taskId, sessionId)` 将当前会话挂到目标工单上；
+   - 使用工具返回的 `waitCommand`（`dotnet ... --wait-task <taskId>`）以**非守护后台命令**启动（`WaitMsBeforeAsync=500`、`IsDaemon=false`），然后简短告知用户并结束当前回合进入零消耗休眠；
+   - 前置任务全部完成后，后台等待进程会自动输出最新 Worktree 路径与执行指引并退出，系统将自动唤醒当前会话继续干活。
 
 ## 二、执行由看板派发的工单
 

@@ -370,7 +370,7 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem? TryClaimNextQueuedTask(Func<string, bool>? isAdapterAvailable = null)
+    public TaskItem? TryClaimNextQueuedTask(Func<TaskItem, bool>? canDispatchTask = null)
     {
         TaskItem? claimed = null;
         lock (_mutationLock)
@@ -386,7 +386,7 @@ public sealed class TaskBoardService
             TaskItem? candidate = allTasks
                 .Where(task => task.Status == Enum_TaskStatus.Queued &&
                                AreAllDependenciesDone(task.DependencyIds, taskById) &&
-                               (isAdapterAvailable is null || isAdapterAvailable(task.AdapterName)))
+                               (canDispatchTask is null || canDispatchTask(task)))
                 .OrderByDescending(task => task.Priority)
                 .ThenBy(task => task.Id)
                 .FirstOrDefault();
@@ -787,6 +787,99 @@ public sealed class TaskBoardService
                            item.Status == Enum_TaskStatus.Running &&
                            !string.IsNullOrWhiteSpace(item.SessionId))
             .ToList();
+    }
+
+    public TaskItem BindWaitingSession(long taskId, string sessionId, string? sessionTitle)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new ArgumentException("会话 ID 不能为空。", nameof(sessionId));
+        }
+
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (!TaskStateMachine.CanEditDependencies(task.Status))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能绑定等待唤醒会话。");
+            }
+
+            if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不能切换为等待唤醒模式。");
+            }
+
+            task.DispatchMode = Enum_SessionDispatchMode.WakeBoundSession;
+            task.SessionId = sessionId.Trim();
+            task.SessionTitle = string.IsNullOrWhiteSpace(sessionTitle)
+                ? $"[#{task.Id}][等待唤醒] {task.Title}"
+                : sessionTitle.Trim();
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.SystemNotice,
+                    $"已绑定现有会话等待唤醒：{task.SessionId}（前置满足后将直接唤醒该会话，不再新开会话）。");
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_wait_bound:{updated.Id}");
+        return updated;
+    }
+
+    public TaskItem SwitchDispatchToNewSession(long taskId)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (TaskStateMachine.IsTerminal(task.Status))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 已终结（{task.Status}），不能切换派发模式。");
+            }
+
+            task.DispatchMode = Enum_SessionDispatchMode.CreateNewSession;
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, "已切换为“由调度器新开会话启动”模式。");
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_switch_new_session:{updated.Id}");
+        return updated;
+    }
+
+    public TaskItem ReturnClaimedTaskToQueued(long taskId, string reason)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            task.Status = Enum_TaskStatus.Queued;
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.AppendEvent(task.Id, Enum_EventKind.StatusChanged, reason);
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_requeued:{updated.Id}");
+        return updated;
     }
 
     private TaskItem CreateTaskUnderLock(CreateTaskRequest request)

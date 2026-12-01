@@ -10,6 +10,7 @@ interface TaskItem {
   description: string;
   priority: number;
   executionMode: string;
+  dispatchMode?: string;
   status: string;
   adapterName: string;
   model: string;
@@ -38,6 +39,7 @@ interface BoardPayload {
     tasks: TaskItem[];
   };
   adapters: Array<{ name: string; isAvailable: boolean; statusSummary: string }>;
+  connectedWaiterTaskIds?: number[];
   config: {
     defaultAdapter: string;
     defaultModel: string;
@@ -54,6 +56,7 @@ interface TaskDetailPayload {
   };
   sessionOpenHint: string;
   liveSessionState?: string | null;
+  waiterConnected?: boolean;
 }
 
 const COLUMNS = [
@@ -172,6 +175,10 @@ function renderCard(t: TaskItem): string {
     tags.push('<span class="tag tag-plan">外绑会话</span>');
     if (t.autoCompleteOnIdlePush && t.status === 'Running') tags.push('<span class="tag">监听推送</span>');
   }
+  if (t.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued'].includes(t.status)) {
+    const connected = (boardState?.connectedWaiterTaskIds || []).includes(t.id);
+    tags.push(`<span class="tag ${connected ? 'tag-hash' : 'tag-err'}">唤醒原会话(${connected ? '在线' : '离线'})</span>`);
+  }
   if (t.dependencyIds?.length) tags.push(`<span class="tag">前置 ${t.dependencyIds.map(id => `#${id}`).join(',')}</span>`);
   if (t.mergedCommitHash) tags.push(`<span class="tag tag-hash">${esc(t.mergedCommitHash.slice(0, 10))}</span>`);
   if (t.status === 'Failed') tags.push('<span class="tag tag-err">需处理</span>');
@@ -207,7 +214,7 @@ async function refreshBoard(silent = false): Promise<void> {
 async function openDetail(taskId: number, silent: boolean): Promise<void> {
   try {
     selectedTaskId = taskId;
-    const { detail, sessionOpenHint, liveSessionState } = await callTool<TaskDetailPayload>('board_get_task', { taskId });
+    const { detail, sessionOpenHint, liveSessionState, waiterConnected } = await callTool<TaskDetailPayload>('board_get_task', { taskId });
     const t = detail.task;
 
     document.getElementById('detailId')!.textContent = `#${t.id}`;
@@ -218,6 +225,9 @@ async function openDetail(taskId: number, silent: boolean): Promise<void> {
 
     const actions: string[] = [];
     if (t.status === 'Draft') actions.push('<button class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
+    if (t.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued', 'Failed'].includes(t.status)) {
+      actions.push('<button class="btn btn-sm" id="actSwitchNew">改由新会话启动</button>');
+    }
     if (t.status === 'PlanReady') actions.push('<button class="btn btn-success btn-sm" id="actApprove">批准方案并开干</button>');
     if (t.executionMode !== 'ExternalSession' && (t.status === 'Running' || t.status === 'Failed')) actions.push('<button class="btn btn-sm" id="actMerge">手动送入合并队列</button>');
     if (['Running', 'Planning', 'PlanReady', 'MergeQueued', 'Failed'].includes(t.status)) actions.push('<button class="btn btn-success btn-sm" id="actComplete">标记已完成</button>');
@@ -263,6 +273,7 @@ async function openDetail(taskId: number, silent: boolean): Promise<void> {
         <h3>执行信息</h3>
         <div class="kv">
           <div class="kv-k">模式 / 优先级</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? `绑定现有会话${t.autoCompleteOnIdlePush ? '（监听推送）' : ''}` : '自动开发并合入'} · P${t.priority}</div>
+          <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒已绑定原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
           <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / ${esc(t.model)}</div>
           <div class="kv-k">关联会话</div><div class="mono">${esc(t.sessionTitle || '-')}${liveSessionState ? ` [${esc(liveSessionState)}]` : ''}<br/>${esc(sessionOpenHint || '-')}</div>
           ${t.baselineCommitHash ? `<div class="kv-k">绑定基线</div><div class="mono">${esc(t.baselineCommitHash)}</div>` : ''}
@@ -300,6 +311,12 @@ function bindDetailButtons(taskId: number): void {
   wire('actPublish', async () => {
     await callTool('board_publish_task', { taskId });
     showToast(`工单 #${taskId} 已发布`);
+    await refreshBoard();
+  });
+
+  wire('actSwitchNew', async () => {
+    await callTool('board_switch_to_new_session', { taskId });
+    showToast(`工单 #${taskId} 已改由新会话启动`);
     await refreshBoard();
   });
 
