@@ -1,12 +1,23 @@
 using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
 
 namespace AgentBoard.Core.Services;
 
 public static class TaskStateMachine
 {
-    public static bool OccupiesExecutionSlot(Enum_TaskStatus status)
+    public static bool OccupiesExecutionSlot(TaskItem task)
     {
-        return status is Enum_TaskStatus.Planning or Enum_TaskStatus.Running;
+        return task.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+               task.Status is Enum_TaskStatus.Planning or Enum_TaskStatus.Running;
+    }
+
+    public static bool CanMarkCompletedManually(Enum_TaskStatus status)
+    {
+        return status is Enum_TaskStatus.Running
+            or Enum_TaskStatus.Planning
+            or Enum_TaskStatus.PlanReady
+            or Enum_TaskStatus.MergeQueued
+            or Enum_TaskStatus.Failed;
     }
 
     public static bool IsTerminal(Enum_TaskStatus status)

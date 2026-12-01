@@ -19,6 +19,7 @@ pwsh -File Tools/AgentBoard/SyncAntigravity.ps1
 2. 单个需求调用 `board_create_task`；多个存在先后依赖的子任务优先调用 `board_create_task_batch`，使用 `tempKey` 和 `dependsOnTempKeys` 一次性原子创建完整依赖图。
 3. 除非用户明确要求“直接发布并立即开始”，否则默认把 `publishImmediately` 设为 `false`（保存为草稿），建完后向用户汇报工单编号、优先级和依赖关系，确认后再调用 `board_publish_task` 发布。
 4. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`，让 AI 先出方案等待用户审阅。
+5. 如果需要让新工单等待某个**已在运行中的外部会话**合并推送后再启动，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 将现有会话登记为追踪工单，再通过 `board_create_task` 或 `board_update_task` 把新工单的 `dependencyIds` 指向该追踪工单；会话完成后既可等待自动监听解锁，也可随时调用 `board_complete_task` 或在看板点“标记已完成”。
 
 ## 二、执行由看板派发的工单
 

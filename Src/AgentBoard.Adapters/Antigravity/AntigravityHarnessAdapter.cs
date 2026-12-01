@@ -110,7 +110,14 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         }
 
         Enum_SessionRunState runState = Enum_SessionRunState.Unknown;
+        string? title = null;
         string? summary = null;
+        if (root.TryGetProperty("annotations", out JsonElement annotationsEl) &&
+            annotationsEl.TryGetProperty("title", out JsonElement titleEl))
+        {
+            title = titleEl.GetString();
+        }
+
         if (root.TryGetProperty("state", out JsonElement stateEl))
         {
             if (stateEl.TryGetProperty("runState", out JsonElement runStateEl))
@@ -127,6 +134,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         return new AdapterSessionStatus
         {
             RunState = runState,
+            Title = string.IsNullOrWhiteSpace(title) ? summary : title,
             Summary = summary,
             OpenHint = BuildSessionOpenHint(sessionId)
         };

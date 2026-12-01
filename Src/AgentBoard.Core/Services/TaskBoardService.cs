@@ -28,7 +28,7 @@ public sealed class TaskBoardService
     public BoardSnapshot GetBoardSnapshot()
     {
         IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
-        int activeSlots = tasks.Count(task => TaskStateMachine.OccupiesExecutionSlot(task.Status));
+        int activeSlots = tasks.Count(TaskStateMachine.OccupiesExecutionSlot);
         return new BoardSnapshot
         {
             RepositoryName = _config.RepositoryName,
@@ -376,7 +376,7 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-            int activeCount = allTasks.Count(task => TaskStateMachine.OccupiesExecutionSlot(task.Status));
+            int activeCount = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
             if (activeCount >= _config.MaxConcurrency)
             {
                 return null;
@@ -660,6 +660,133 @@ public sealed class TaskBoardService
         }
 
         _notifier.NotifyChanged($"task_notice:{taskId}");
+    }
+
+    public TaskItem AttachExistingSession(
+        AttachSessionTaskRequest request,
+        string resolvedTitle,
+        string? baselineCommitHash)
+    {
+        if (string.IsNullOrWhiteSpace(request.SessionId))
+        {
+            throw new ArgumentException("现有会话 ID 不能为空。", nameof(request));
+        }
+
+        string title = string.IsNullOrWhiteSpace(resolvedTitle)
+            ? $"外部会话 {request.SessionId[..Math.Min(8, request.SessionId.Length)]}"
+            : resolvedTitle.Trim();
+        ValidateTitleAndPriority(title, request.Priority);
+
+        TaskItem created;
+        lock (_mutationLock)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string adapterName = string.IsNullOrWhiteSpace(request.AdapterName)
+                ? _config.DefaultAdapter
+                : request.AdapterName.Trim();
+
+            created = new TaskItem
+            {
+                Title = title,
+                Description = request.Description.Trim(),
+                Priority = request.Priority,
+                ExecutionMode = Enum_ExecutionMode.ExternalSession,
+                Status = Enum_TaskStatus.Running,
+                AutoMerge = false,
+                AdapterName = adapterName,
+                Model = _config.DefaultModel,
+                VerifyPreset = BoardCoreConsts.VERIFY_PRESET_SKIP,
+                SessionId = request.SessionId.Trim(),
+                SessionTitle = title,
+                BaselineCommitHash = string.IsNullOrWhiteSpace(baselineCommitHash) ? null : baselineCommitHash.Trim(),
+                AutoCompleteOnIdlePush = request.AutoCompleteOnIdlePush,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now
+            };
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.InsertTask(created);
+                string autoPart = created.AutoCompleteOnIdlePush
+                    ? "已开启自动监听（会话空闲且主分支出现新提交时自动标记完成）。"
+                    : "等待人工点击“标记已完成”或由会话主动回报完成。";
+                string baselinePart = string.IsNullOrWhiteSpace(created.BaselineCommitHash)
+                    ? "无"
+                    : created.BaselineCommitHash[..Math.Min(12, created.BaselineCommitHash.Length)];
+                _repository.AppendEvent(
+                    created.Id,
+                    Enum_EventKind.SessionStarted,
+                    $"已基于现有会话创建追踪工单：{created.SessionId}",
+                    $"Adapter={created.AdapterName}; BaselineCommit={baselinePart}; {autoPart}");
+            });
+        }
+
+        _notifier.NotifyChanged($"task_attached:{created.Id}");
+        return created;
+    }
+
+    public TaskItem MarkCompletedManually(
+        long taskId,
+        string? commitHash,
+        string? completionSummary,
+        bool autoDetected = false)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            TaskItem task = RequireTask(taskById, taskId);
+
+            if (!TaskStateMachine.CanMarkCompletedManually(task.Status))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能直接标记为已完成。");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            task.Status = Enum_TaskStatus.Done;
+            if (!string.IsNullOrWhiteSpace(commitHash))
+            {
+                task.MergedCommitHash = commitHash.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(completionSummary))
+            {
+                task.CompletionSummary = completionSummary.Trim();
+            }
+
+            task.LastError = null;
+            task.UpdatedAtUtc = now;
+            task.CompletedAtUtc = now;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                string hashPart = string.IsNullOrWhiteSpace(task.MergedCommitHash)
+                    ? "无"
+                    : task.MergedCommitHash[..Math.Min(12, task.MergedCommitHash.Length)];
+                string msg = autoDetected
+                    ? $"已自动监听到外部会话完成并推送主分支（提交：{hashPart}），标记为已完成并解锁下游工单。"
+                    : $"已手动标记为已完成（提交：{hashPart}），并解锁所有下游依赖工单。";
+                _repository.AppendEvent(task.Id, Enum_EventKind.MergeSucceeded, msg, task.CompletionSummary);
+
+                UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_done:{updated.Id}");
+        return updated;
+    }
+
+    public IReadOnlyList<TaskItem> GetActiveExternalSessionTasks()
+    {
+        return _repository.GetAllTasks()
+            .Where(item => item.ExecutionMode == Enum_ExecutionMode.ExternalSession &&
+                           item.Status == Enum_TaskStatus.Running &&
+                           !string.IsNullOrWhiteSpace(item.SessionId))
+            .ToList();
     }
 
     private TaskItem CreateTaskUnderLock(CreateTaskRequest request)

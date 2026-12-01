@@ -19,6 +19,52 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         _processRunner = processRunner;
     }
 
+    public async Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken)
+    {
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            string baseRef = _config.BaseBranch;
+            if (!string.IsNullOrWhiteSpace(_config.RemoteName))
+            {
+                CommandExecutionResult remoteCheck = await RunGitAsync(
+                    ["remote", "get-url", _config.RemoteName],
+                    _config.RepositoryRoot,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (remoteCheck.Succeeded)
+                {
+                    if (fetchRemote)
+                    {
+                        await RunGitAsync(
+                            ["fetch", _config.RemoteName, _config.BaseBranch],
+                            _config.RepositoryRoot,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+
+                    CommandExecutionResult remoteHash = await RunGitAsync(
+                        ["rev-parse", $"{_config.RemoteName}/{_config.BaseBranch}"],
+                        _config.RepositoryRoot,
+                        cancellationToken).ConfigureAwait(false);
+                    if (remoteHash.Succeeded && !string.IsNullOrWhiteSpace(remoteHash.StandardOutput))
+                    {
+                        return remoteHash.StandardOutput.Trim();
+                    }
+                }
+            }
+
+            CommandExecutionResult localHash = await RunGitAsync(
+                ["rev-parse", baseRef],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            return localHash.Succeeded ? localHash.StandardOutput.Trim() : null;
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+    }
+
     public async Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
     {
         await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);

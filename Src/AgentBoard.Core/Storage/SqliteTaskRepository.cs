@@ -51,6 +51,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     PlanDocPath TEXT NULL,
                     CompletionSummary TEXT NULL,
                     MergedCommitHash TEXT NULL,
+                    BaselineCommitHash TEXT NULL,
+                    AutoCompleteOnIdlePush INTEGER NOT NULL DEFAULT 0,
                     LastError TEXT NULL,
                     RetryCount INTEGER NOT NULL DEFAULT 0,
                     CreatedAtUtc TEXT NOT NULL,
@@ -80,6 +82,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 CREATE INDEX IF NOT EXISTS IX_TaskDependencies_DependsOn ON TaskDependencies(DependsOnTaskId);
                 """;
             command.ExecuteNonQuery();
+            EnsureColumnExists(connection, "Tasks", "BaselineCommitHash", "TEXT NULL");
+            EnsureColumnExists(connection, "Tasks", "AutoCompleteOnIdlePush", "INTEGER NOT NULL DEFAULT 0");
         }
     }
 
@@ -127,7 +131,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     SELECT Id, Title, Description, Priority, ExecutionMode, Status, AutoMerge,
                            AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
                            WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
-                           MergedCommitHash, LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                           MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
+                           LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
                     FROM Tasks
                     ORDER BY Priority DESC, Id ASC;
                     """);
@@ -157,7 +162,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     SELECT Id, Title, Description, Priority, ExecutionMode, Status, AutoMerge,
                            AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
                            WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
-                           MergedCommitHash, LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                           MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
+                           LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
                     FROM Tasks
                     WHERE Id = $id;
                     """);
@@ -222,12 +228,14 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         Title, Description, Priority, ExecutionMode, Status, AutoMerge,
                         AdapterName, Model, VerifyPreset, SessionId, SessionTitle, BranchName,
                         WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
-                        MergedCommitHash, LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                        MergedCommitHash, BaselineCommitHash, AutoCompleteOnIdlePush,
+                        LastError, RetryCount, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
                     ) VALUES (
                         $title, $description, $priority, $executionMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
                         $worktreePath, $planSummary, $planDocPath, $completionSummary,
-                        $mergedCommitHash, $lastError, $retryCount, $createdAtUtc, $updatedAtUtc, $completedAtUtc
+                        $mergedCommitHash, $baselineCommitHash, $autoCompleteOnIdlePush,
+                        $lastError, $retryCount, $createdAtUtc, $updatedAtUtc, $completedAtUtc
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -265,6 +273,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         PlanDocPath = $planDocPath,
                         CompletionSummary = $completionSummary,
                         MergedCommitHash = $mergedCommitHash,
+                        BaselineCommitHash = $baselineCommitHash,
+                        AutoCompleteOnIdlePush = $autoCompleteOnIdlePush,
                         LastError = $lastError,
                         RetryCount = $retryCount,
                         CreatedAtUtc = $createdAtUtc,
@@ -443,6 +453,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$planDocPath", (object?)item.PlanDocPath ?? DBNull.Value);
         command.Parameters.AddWithValue("$completionSummary", (object?)item.CompletionSummary ?? DBNull.Value);
         command.Parameters.AddWithValue("$mergedCommitHash", (object?)item.MergedCommitHash ?? DBNull.Value);
+        command.Parameters.AddWithValue("$baselineCommitHash", (object?)item.BaselineCommitHash ?? DBNull.Value);
+        command.Parameters.AddWithValue("$autoCompleteOnIdlePush", item.AutoCompleteOnIdlePush ? 1 : 0);
         command.Parameters.AddWithValue("$lastError", (object?)item.LastError ?? DBNull.Value);
         command.Parameters.AddWithValue("$retryCount", item.RetryCount);
         command.Parameters.AddWithValue("$createdAtUtc", item.CreatedAtUtc.ToString("O"));
@@ -472,11 +484,31 @@ public sealed class SqliteTaskRepository : ITaskRepository
             PlanDocPath = reader.IsDBNull(15) ? null : reader.GetString(15),
             CompletionSummary = reader.IsDBNull(16) ? null : reader.GetString(16),
             MergedCommitHash = reader.IsDBNull(17) ? null : reader.GetString(17),
-            LastError = reader.IsDBNull(18) ? null : reader.GetString(18),
-            RetryCount = reader.GetInt32(19),
-            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(20)),
-            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(21)),
-            CompletedAtUtc = reader.IsDBNull(22) ? null : DateTimeOffset.Parse(reader.GetString(22))
+            BaselineCommitHash = reader.IsDBNull(18) ? null : reader.GetString(18),
+            AutoCompleteOnIdlePush = reader.GetInt32(19) != 0,
+            LastError = reader.IsDBNull(20) ? null : reader.GetString(20),
+            RetryCount = reader.GetInt32(21),
+            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(22)),
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(23)),
+            CompletedAtUtc = reader.IsDBNull(24) ? null : DateTimeOffset.Parse(reader.GetString(24))
         };
+    }
+
+    private static void EnsureColumnExists(SqliteConnection connection, string tableName, string columnName, string columnDefinition)
+    {
+        using SqliteCommand checkCommand = connection.CreateCommand();
+        checkCommand.CommandText = $"PRAGMA table_info({tableName});";
+        using SqliteDataReader reader = checkCommand.ExecuteReader();
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        using SqliteCommand alterCommand = connection.CreateCommand();
+        alterCommand.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDefinition};";
+        alterCommand.ExecuteNonQuery();
     }
 }

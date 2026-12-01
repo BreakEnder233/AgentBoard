@@ -16,6 +16,7 @@
     </div>
     <div class="topbar-right">
       <button id="refreshBtn" class="btn btn-secondary">刷新</button>
+      <button id="attachSessionBtn" class="btn btn-secondary">+ 绑定现有会话</button>
       <button id="createTaskBtn" class="btn btn-primary">+ 新建工单</button>
     </div>
   </header>
@@ -77,6 +78,39 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-close-modal="createModal">取消</button>
           <button type="submit" class="btn btn-primary">创建工单</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 绑定现有会话弹窗 -->
+  <div id="attachModal" class="modal hidden">
+    <div class="modal-backdrop" data-close-modal="attachModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>基于现有会话创建追踪工单</h2>
+        <button class="icon-btn" data-close-modal="attachModal">✕</button>
+      </div>
+      <form id="attachSessionForm" class="modal-body">
+        <label class="field">
+          <span>现有会话 ID *</span>
+          <input id="attachSessionId" type="text" required placeholder="例如：8be8444c-1b9e-4676-a2fd-ddd98688370f" />
+        </label>
+        <label class="field">
+          <span>工单标题（可选，留空自动读取会话标题）</span>
+          <input id="attachTitle" type="text" maxlength="200" placeholder="留空则自动拉取会话原标题" />
+        </label>
+        <label class="field">
+          <span>补充说明（可选）</span>
+          <textarea id="attachDescription" rows="3" placeholder="记录该会话的产出与合并背景"></textarea>
+        </label>
+        <label class="checkbox-field">
+          <input id="attachAutoComplete" type="checkbox" checked />
+          <span>监听到该会话空闲且主分支出现新提交时自动标记为已完成（也可随时手动点完成）</span>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="attachModal">取消</button>
+          <button type="submit" class="btn btn-primary">绑定并追踪</button>
         </div>
       </form>
     </div>

@@ -150,9 +150,12 @@ public sealed class BoardMcpToolDispatcher
                 "board_approve_plan" => await HandleApprovePlanAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_retry_task" => HandleRetryTask(args),
                 "board_list_tasks" => HandleListTasks(args),
-                "board_get_task" => HandleGetTask(args),
+                "board_get_task" => await HandleGetTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_create_task" => HandleCreateTask(args),
                 "board_create_task_batch" => HandleCreateTaskBatch(args),
+                "board_attach_session" => await HandleAttachSessionAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_update_task" => HandleUpdateTask(args),
+                "board_complete_task" => await HandleCompleteTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_publish_task" => HandlePublishTask(args),
                 "board_cancel_task" => await HandleCancelTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_submit_plan" => HandleSubmitPlan(args),
@@ -266,7 +269,7 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private object HandleGetTask(JsonElement args)
+    private async Task<object> HandleGetTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = RequireLong(args, "taskId");
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
@@ -285,7 +288,89 @@ public sealed class BoardMcpToolDispatcher
             }
         }
 
-        return new { detail, sessionOpenHint = openHint };
+        var liveStatus = await _coordinator.TryGetLiveSessionStatusAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+        return new
+        {
+            detail,
+            sessionOpenHint = openHint,
+            liveSessionState = liveStatus?.RunState.ToString()
+        };
+    }
+
+    private async Task<object> HandleAttachSessionAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        AttachSessionTaskRequest request = new()
+        {
+            SessionId = RequireString(args, "sessionId"),
+            Title = GetString(args, "title"),
+            Description = GetString(args, "description") ?? string.Empty,
+            Priority = GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
+            AdapterName = GetString(args, "adapterName"),
+            AutoCompleteOnIdlePush = GetBool(args, "autoCompleteOnIdlePush") ?? false
+        };
+
+        TaskItem created = await _coordinator.AttachExistingSessionAsync(request, cancellationToken).ConfigureAwait(false);
+        return new
+        {
+            created.Id,
+            created.Title,
+            status = created.Status.ToString(),
+            executionMode = created.ExecutionMode.ToString(),
+            created.SessionId,
+            created.BaselineCommitHash,
+            created.AutoCompleteOnIdlePush
+        };
+    }
+
+    private object HandleUpdateTask(JsonElement args)
+    {
+        long taskId = RequireLong(args, "taskId");
+        string? rawMode = GetString(args, "executionMode");
+        Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
+            ? m
+            : null;
+
+        bool hasDependencyIds = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("dependencyIds", out _);
+        UpdateTaskRequest request = new()
+        {
+            Title = GetString(args, "title"),
+            Description = GetString(args, "description"),
+            Priority = GetInt(args, "priority"),
+            ExecutionMode = parsedMode,
+            DependencyIds = hasDependencyIds ? GetLongList(args, "dependencyIds") : null
+        };
+
+        TaskItem updated = _boardService.UpdateTask(taskId, request);
+        return new
+        {
+            updated.Id,
+            updated.Title,
+            status = updated.Status.ToString(),
+            updated.Priority,
+            updated.DependencyIds
+        };
+    }
+
+    private async Task<object> HandleCompleteTaskAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        long taskId = RequireLong(args, "taskId");
+        string? commitHash = GetString(args, "commitHash");
+        string? summary = GetString(args, "summary");
+
+        TaskItem updated = await _coordinator.CompleteTaskManuallyAsync(
+            taskId,
+            commitHash,
+            summary,
+            autoDetected: false,
+            cancellationToken).ConfigureAwait(false);
+
+        return new
+        {
+            updated.Id,
+            status = updated.Status.ToString(),
+            updated.MergedCommitHash,
+            message = "工单已标记为已完成，所有符合条件的下游工单已自动解锁。"
+        };
     }
 
     private object HandleCreateTask(JsonElement args)

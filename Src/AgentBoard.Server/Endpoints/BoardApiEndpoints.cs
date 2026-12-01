@@ -41,7 +41,12 @@ public static class BoardApiEndpoints
         app.MapGet("/api/tasks", (TaskBoardService boardService) =>
             Results.Ok(boardService.ListTasks()));
 
-        app.MapGet("/api/tasks/{taskId:long}", (long taskId, TaskBoardService boardService, HarnessAdapterRegistry adapterRegistry) =>
+        app.MapGet("/api/tasks/{taskId:long}", async (
+            long taskId,
+            TaskBoardService boardService,
+            HarnessAdapterRegistry adapterRegistry,
+            TaskExecutionCoordinator coordinator,
+            CancellationToken cancellationToken) =>
         {
             TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
             if (detail is null)
@@ -62,11 +67,27 @@ public static class BoardApiEndpoints
                 }
             }
 
-            return Results.Ok(new { detail, sessionOpenHint = openHint });
+            var liveStatus = await coordinator.TryGetLiveSessionStatusAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(new
+            {
+                detail,
+                sessionOpenHint = openHint,
+                liveSessionState = liveStatus?.RunState.ToString()
+            });
         });
 
         app.MapPost("/api/tasks", (CreateTaskRequest request, TaskBoardService boardService) =>
             ExecuteSafe(() => Results.Created($"/api/tasks/0", boardService.CreateTask(request))));
+
+        app.MapPost("/api/tasks/attach-session", async (
+            AttachSessionTaskRequest request,
+            TaskExecutionCoordinator coordinator,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                TaskItem created = await coordinator.AttachExistingSessionAsync(request, cancellationToken).ConfigureAwait(false);
+                return Results.Created($"/api/tasks/{created.Id}", created);
+            }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/batch", (CreateTaskBatchApiRequest request, TaskBoardService boardService) =>
             ExecuteSafe(() => Results.Ok(boardService.CreateTaskBatch(request.Tasks))));
@@ -76,6 +97,22 @@ public static class BoardApiEndpoints
 
         app.MapPost("/api/tasks/{taskId:long}/publish", (long taskId, TaskBoardService boardService) =>
             ExecuteSafe(() => Results.Ok(boardService.PublishTask(taskId))));
+
+        app.MapPost("/api/tasks/{taskId:long}/complete", async (
+            long taskId,
+            CompleteTaskApiRequest? request,
+            TaskExecutionCoordinator coordinator,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                TaskItem updated = await coordinator.CompleteTaskManuallyAsync(
+                    taskId,
+                    request?.CommitHash,
+                    request?.CompletionSummary,
+                    autoDetected: false,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(updated);
+            }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/approve-plan", async (
             long taskId,

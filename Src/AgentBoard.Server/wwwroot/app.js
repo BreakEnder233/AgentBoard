@@ -118,6 +118,11 @@ function renderCard(task) {
   tags.push(`<span class="tag tag-prio">P${task.priority}</span>`);
   if (task.executionMode === 'PlanOnly') {
     tags.push('<span class="tag tag-plan">仅Plan</span>');
+  } else if (task.executionMode === 'ExternalSession') {
+    tags.push('<span class="tag tag-plan">外绑会话</span>');
+    if (task.autoCompleteOnIdlePush && task.status === 'Running') {
+      tags.push('<span class="tag">监听推送</span>');
+    }
   }
   if (task.dependencyIds && task.dependencyIds.length > 0) {
     tags.push(`<span class="tag">前置: ${task.dependencyIds.map(id => `#${id}`).join(', ')}</span>`);
@@ -144,7 +149,7 @@ function renderCard(task) {
 async function openTaskDetail(taskId, silent) {
   try {
     selectedTaskId = taskId;
-    const { detail, sessionOpenHint } = await apiJson(`/api/tasks/${taskId}`);
+    const { detail, sessionOpenHint, liveSessionState } = await apiJson(`/api/tasks/${taskId}`);
     const task = detail.task;
 
     document.getElementById('detailId').textContent = `#${task.id}`;
@@ -160,8 +165,11 @@ async function openTaskDetail(taskId, silent) {
     if (task.status === 'PlanReady') {
       actions.push(`<button class="btn btn-success btn-sm" id="actApprovePlan">批准方案并自动开干</button>`);
     }
-    if (task.status === 'Running' || task.status === 'Failed') {
+    if (task.executionMode !== 'ExternalSession' && (task.status === 'Running' || task.status === 'Failed')) {
       actions.push(`<button class="btn btn-secondary btn-sm" id="actSubmitMerge">手动送入合并队列</button>`);
+    }
+    if (['Running', 'Planning', 'PlanReady', 'MergeQueued', 'Failed'].includes(task.status)) {
+      actions.push(`<button class="btn btn-success btn-sm" id="actCompleteNow">标记已完成</button>`);
     }
     if (task.status === 'Failed' || task.status === 'Cancelled') {
       actions.push(`<button class="btn btn-primary btn-sm" id="actRetry">重新激活</button>`);
@@ -217,14 +225,16 @@ async function openTaskDetail(taskId, silent) {
       <div class="section">
         <h3>执行与 Git 信息</h3>
         <div class="kv-grid">
-          <div class="kv-label">执行模式</div><div>${task.executionMode === 'PlanOnly' ? '仅制定方案（PlanOnly）' : '自动开发并合入'}</div>
+          <div class="kv-label">执行模式</div><div>${task.executionMode === 'PlanOnly' ? '仅制定方案（PlanOnly）' : task.executionMode === 'ExternalSession' ? `绑定现有会话${task.autoCompleteOnIdlePush ? '（自动监听主分支推送）' : '（手动点击完成）'}` : '自动开发并合入'}</div>
           <div class="kv-label">优先级</div><div>${task.priority}</div>
           <div class="kv-label">运行环境 / 模型</div><div>${escapeHtml(task.adapterName)} / ${escapeHtml(task.model)}</div>
           <div class="kv-label">关联会话</div>
           <div class="mono">
             ${task.sessionTitle ? `${escapeHtml(task.sessionTitle)}<br/>` : ''}
+            ${liveSessionState ? `<span class="tag">实时状态：${escapeHtml(liveSessionState)}</span><br/>` : ''}
             ${sessionOpenHint ? `<span>${escapeHtml(sessionOpenHint)}</span> <button class="btn btn-secondary btn-sm" id="copySessionBtn">复制</button>` : '-'}
           </div>
+          ${task.baselineCommitHash ? `<div class="kv-label">绑定基线提交</div><div class="mono">${escapeHtml(task.baselineCommitHash)}</div>` : ''}
           <div class="kv-label">分支 / Worktree</div>
           <div class="mono">${escapeHtml(task.branchName || '-')}<br/>${escapeHtml(task.worktreePath || '-')}</div>
           <div class="kv-label">合入提交 Hash</div>
@@ -306,6 +316,18 @@ function bindDetailActions(task, sessionOpenHint) {
     };
   }
 
+  const actCompleteNow = document.getElementById('actCompleteNow');
+  if (actCompleteNow) {
+    actCompleteNow.onclick = async () => {
+      await apiJson(`/api/tasks/${task.id}/complete`, {
+        method: 'POST',
+        body: JSON.stringify({ completionSummary: '人工确认该会话已完成合并推送' })
+      });
+      showToast(`工单 #${task.id} 已标记为已完成，下游工单已自动解锁`);
+      await loadBoard();
+    };
+  }
+
   const actRetry = document.getElementById('actRetry');
   if (actRetry) {
     actRetry.onclick = async () => {
@@ -372,10 +394,36 @@ function closeDetailDrawer() {
 
 document.getElementById('refreshBtn').addEventListener('click', loadBoard);
 document.getElementById('createTaskBtn').addEventListener('click', openCreateModal);
+document.getElementById('attachSessionBtn').addEventListener('click', () => {
+  document.getElementById('attachModal').classList.remove('hidden');
+});
 document.getElementById('closeDrawerBtn').addEventListener('click', closeDetailDrawer);
 document.getElementById('closeDrawerBackdrop').addEventListener('click', closeDetailDrawer);
 document.querySelectorAll('[data-close-modal]').forEach(el => {
-  el.addEventListener('click', closeCreateModal);
+  el.addEventListener('click', () => {
+    const targetId = el.getAttribute('data-close-modal');
+    if (targetId) document.getElementById(targetId).classList.add('hidden');
+  });
+});
+
+document.getElementById('attachSessionForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const payload = {
+    sessionId: document.getElementById('attachSessionId').value.trim(),
+    title: document.getElementById('attachTitle').value.trim() || null,
+    description: document.getElementById('attachDescription').value.trim(),
+    autoCompleteOnIdlePush: document.getElementById('attachAutoComplete').checked
+  };
+  try {
+    const created = await apiJson('/api/tasks/attach-session', { method: 'POST', body: JSON.stringify(payload) });
+    document.getElementById('attachSessionForm').reset();
+    document.getElementById('attachAutoComplete').checked = true;
+    document.getElementById('attachModal').classList.add('hidden');
+    showToast(`已绑定现有会话为工单 #${created.id}`);
+    await loadBoard();
+  } catch (err) {
+    showToast(`绑定失败：${err.message}`);
+  }
 });
 
 document.getElementById('createTaskForm').addEventListener('submit', async (ev) => {

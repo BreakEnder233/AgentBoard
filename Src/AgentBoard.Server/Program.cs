@@ -104,6 +104,7 @@ builder.Services.AddSingleton<TaskExecutionCoordinator>();
 builder.Services.AddSingleton<BoardMcpToolDispatcher>();
 builder.Services.AddHostedService<TaskSchedulerBackgroundService>();
 builder.Services.AddHostedService<MergeQueueBackgroundService>();
+builder.Services.AddHostedService<ExternalSessionMonitorBackgroundService>();
 
 WebApplication app = builder.Build();
 app.UseDefaultFiles();

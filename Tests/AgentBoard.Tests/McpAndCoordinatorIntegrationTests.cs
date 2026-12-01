@@ -180,6 +180,47 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task AttachExistingSession_AndManualComplete_UnlocksDownstreamTaskWithoutOccupyingSlot()
+    {
+        _fakeGit.BaseHeadHash = "baseline0001";
+        _fakeAdapter.SessionTitle = "已有并发会话";
+        _fakeAdapter.SessionState = Enum_SessionRunState.Running;
+
+        await CallMcpToolAsync("board_attach_session", new
+        {
+            sessionId = "ext-session-1",
+            autoCompleteOnIdlePush = true
+        });
+
+        TaskItem attached = _boardService.GetTaskDetail(1)!.Task;
+        Assert.Equal("已有并发会话", attached.Title);
+        Assert.Equal(Enum_ExecutionMode.ExternalSession, attached.ExecutionMode);
+        Assert.Equal(Enum_TaskStatus.Running, attached.Status);
+        Assert.Equal("baseline0001", attached.BaselineCommitHash);
+        // 外部绑定会话不占用看板调度并发槽。
+        Assert.Equal(0, _boardService.GetBoardSnapshot().ActiveSlotCount);
+
+        TaskItem downstream = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "等待外部会话完成",
+            DependencyIds = [attached.Id],
+            PublishImmediately = true
+        });
+        Assert.Equal(Enum_TaskStatus.Blocked, downstream.Status);
+
+        _fakeGit.BaseHeadHash = "merged9999";
+        await CallMcpToolAsync("board_complete_task", new
+        {
+            taskId = attached.Id,
+            summary = "已合并推送"
+        });
+
+        Assert.Equal(Enum_TaskStatus.Done, _boardService.GetTaskDetail(attached.Id)!.Task.Status);
+        Assert.Equal("merged9999", _boardService.GetTaskDetail(attached.Id)!.Task.MergedCommitHash);
+        Assert.Equal(Enum_TaskStatus.Queued, _boardService.GetTaskDetail(downstream.Id)!.Task.Status);
+    }
+
     private async Task CallMcpToolAsync(string name, object arguments)
     {
         string rpc = JsonSerializer.Serialize(new
@@ -198,12 +239,19 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
 
     private sealed class FakeGitWorkspaceManager : IGitWorkspaceManager
     {
+        public string? BaseHeadHash { get; set; } = "base0000000";
+
         public MergeExecutionResult NextMergeResult { get; set; } = new()
         {
             Succeeded = true,
             MergedCommitHash = "deadbeef001",
             PushedToRemote = true
         };
+
+        public Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(BaseHeadHash);
+        }
 
         public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
         {
@@ -229,6 +277,8 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
     private sealed class FakeHarnessAdapter(string name) : IHarnessAdapter
     {
         public List<AdapterLaunchRequest> LaunchRequests { get; } = [];
+        public string? SessionTitle { get; set; }
+        public Enum_SessionRunState SessionState { get; set; } = Enum_SessionRunState.Running;
         public string Name { get; } = name;
         public bool IsAvailable => true;
         public string StatusSummary => "模拟可用";
@@ -247,7 +297,11 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
 
         public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
         {
-            return Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Running });
+            return Task.FromResult(new AdapterSessionStatus
+            {
+                RunState = SessionState,
+                Title = SessionTitle
+            });
         }
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)

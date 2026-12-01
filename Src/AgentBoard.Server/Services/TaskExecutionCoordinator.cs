@@ -89,6 +89,76 @@ public sealed class TaskExecutionCoordinator
         }
     }
 
+    public async Task<TaskItem> AttachExistingSessionAsync(
+        AttachSessionTaskRequest request,
+        CancellationToken cancellationToken)
+    {
+        string adapterName = string.IsNullOrWhiteSpace(request.AdapterName)
+            ? _boardService.Config.DefaultAdapter
+            : request.AdapterName.Trim();
+
+        string resolvedTitle = request.Title?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(resolvedTitle))
+        {
+            try
+            {
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(adapterName);
+                if (adapter.IsAvailable)
+                {
+                    AdapterSessionStatus status = await adapter.GetSessionStatusAsync(request.SessionId.Trim(), cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(status.Title))
+                    {
+                        resolvedTitle = status.Title.Trim();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "读取现有会话 {SessionId} 标题失败，将使用默认标题", request.SessionId);
+            }
+        }
+
+        string? baselineHash = await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false);
+        return _boardService.AttachExistingSession(request, resolvedTitle, baselineHash);
+    }
+
+    public async Task<TaskItem> CompleteTaskManuallyAsync(
+        long taskId,
+        string? commitHash,
+        string? completionSummary,
+        bool autoDetected,
+        CancellationToken cancellationToken)
+    {
+        string? resolvedHash = string.IsNullOrWhiteSpace(commitHash)
+            ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false)
+            : commitHash.Trim();
+
+        return _boardService.MarkCompletedManually(taskId, resolvedHash, completionSummary, autoDetected);
+    }
+
+    public async Task<AdapterSessionStatus?> TryGetLiveSessionStatusAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            return null;
+        }
+
+        try
+        {
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            if (!adapter.IsAvailable)
+            {
+                return null;
+            }
+
+            return await adapter.GetSessionStatusAsync(task.SessionId, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<TaskItem> StartImplementationAsync(long taskId, bool launchNewSession, CancellationToken cancellationToken)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)

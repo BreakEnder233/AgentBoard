@@ -178,6 +178,60 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_attach_session",
+                description = "基于现有会话 ID 创建一张追踪工单（直接处于 Running 状态，不另开 Worktree 也不拉起新会话）。其他工单可将其设为前置依赖，并在其完成合并推送后自动或手动标记完成以解锁下游。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "sessionId" },
+                    properties = new
+                    {
+                        sessionId = new { type = "string", description = "现有会话 ID（例如 Antigravity conversationId）" },
+                        title = new { type = "string", description = "可选标题；留空时自动从目标会话读取标题" },
+                        description = new { type = "string", description = "可选说明" },
+                        priority = new { type = "integer", description = "优先级（0-1000，默认 50）" },
+                        adapterName = new { type = "string", description = "运行环境名（默认 antigravity）" },
+                        autoCompleteOnIdlePush = new { type = "boolean", description = "true=监听到会话空闲且主分支出现新提交时自动标记完成；false=等待人工或工具手动标为完成（默认 false）" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_update_task",
+                description = "更新未终结工单的标题、说明、优先级、执行模式或前置依赖列表（自动校验无环并重算阻塞/就绪状态）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer", description = "工单编号" },
+                        title = new { type = "string" },
+                        description = new { type = "string" },
+                        priority = new { type = "integer" },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
+                        dependencyIds = new { type = "array", items = new { type = "integer" }, description = "完整替换前置工单 ID 列表" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_complete_task",
+                description = "将绑定现有会话或进行中的工单标记为已完成（可自动读取主分支最新提交哈希），并立即解锁所有依赖它的下游工单。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer", description = "工单编号" },
+                        commitHash = new { type = "string", description = "可选合入提交哈希；留空时自动读取当前主分支最新提交哈希" },
+                        summary = new { type = "string", description = "可选完成摘要（会传递给下游依赖工单）" }
+                    }
+                }
+            },
+            new
+            {
                 name = "board_publish_task",
                 description = "将草稿状态的工单正式发布（无未完成前置时立即排队调度，否则进入阻塞等待前置完成）。",
                 inputSchema = new

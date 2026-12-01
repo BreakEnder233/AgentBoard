@@ -23,6 +23,8 @@ public sealed class TaskItem
     public string? PlanDocPath { get; set; }
     public string? CompletionSummary { get; set; }
     public string? MergedCommitHash { get; set; }
+    public string? BaselineCommitHash { get; set; }
+    public bool AutoCompleteOnIdlePush { get; set; }
     public string? LastError { get; set; }
     public int RetryCount { get; set; }
     public List<long> DependencyIds { get; set; } = [];

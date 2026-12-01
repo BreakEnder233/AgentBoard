@@ -304,6 +304,7 @@
     </div>
     <div class="topbar-group">
       <button id="refreshBtn" class="btn">刷新</button>
+      <button id="attachBtn" class="btn">+ 绑定会话</button>
       <button id="createBtn" class="btn btn-primary">+ 新建工单</button>
     </div>
   </header>
@@ -364,6 +365,37 @@
         <div class="action-bar" style="justify-content:flex-end;">
           <button type="button" id="cancelCreateBtn" class="btn">取消</button>
           <button type="submit" class="btn btn-primary">创建工单</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="attachModal" class="overlay hidden">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h2>基于现有会话创建追踪工单</h2>
+        <button id="closeAttachBtn" class="btn btn-sm">✕</button>
+      </div>
+      <form id="attachForm" class="panel-body">
+        <label class="field">
+          <span>现有会话 ID *</span>
+          <input id="inAttachSessionId" type="text" required placeholder="例如：8be8444c-1b9e-4676-a2fd-ddd98688370f" />
+        </label>
+        <label class="field">
+          <span>工单标题（留空自动读取会话标题）</span>
+          <input id="inAttachTitle" type="text" maxlength="200" />
+        </label>
+        <label class="field">
+          <span>说明（可选）</span>
+          <textarea id="inAttachDesc" rows="3"></textarea>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="inAttachAutoComplete" type="checkbox" checked />
+          <span>监听到会话空闲且主分支有新推送时自动标记完成</span>
+        </label>
+        <div class="action-bar" style="justify-content:flex-end;">
+          <button type="button" id="cancelAttachBtn" class="btn">取消</button>
+          <button type="submit" class="btn btn-primary">绑定并追踪</button>
         </div>
       </form>
     </div>

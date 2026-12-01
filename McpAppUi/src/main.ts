@@ -22,6 +22,8 @@ interface TaskItem {
   planDocPath?: string | null;
   completionSummary?: string | null;
   mergedCommitHash?: string | null;
+  baselineCommitHash?: string | null;
+  autoCompleteOnIdlePush?: boolean;
   lastError?: string | null;
   dependencyIds: number[];
 }
@@ -51,6 +53,7 @@ interface TaskDetailPayload {
     events: Array<{ kind: string; message: string; detail?: string | null; createdAtUtc: string }>;
   };
   sessionOpenHint: string;
+  liveSessionState?: string | null;
 }
 
 const COLUMNS = [
@@ -165,6 +168,10 @@ function renderAll(): void {
 function renderCard(t: TaskItem): string {
   const tags: string[] = [`<span class="tag tag-prio">P${t.priority}</span>`];
   if (t.executionMode === 'PlanOnly') tags.push('<span class="tag tag-plan">仅Plan</span>');
+  if (t.executionMode === 'ExternalSession') {
+    tags.push('<span class="tag tag-plan">外绑会话</span>');
+    if (t.autoCompleteOnIdlePush && t.status === 'Running') tags.push('<span class="tag">监听推送</span>');
+  }
   if (t.dependencyIds?.length) tags.push(`<span class="tag">前置 ${t.dependencyIds.map(id => `#${id}`).join(',')}</span>`);
   if (t.mergedCommitHash) tags.push(`<span class="tag tag-hash">${esc(t.mergedCommitHash.slice(0, 10))}</span>`);
   if (t.status === 'Failed') tags.push('<span class="tag tag-err">需处理</span>');
@@ -200,7 +207,7 @@ async function refreshBoard(silent = false): Promise<void> {
 async function openDetail(taskId: number, silent: boolean): Promise<void> {
   try {
     selectedTaskId = taskId;
-    const { detail, sessionOpenHint } = await callTool<TaskDetailPayload>('board_get_task', { taskId });
+    const { detail, sessionOpenHint, liveSessionState } = await callTool<TaskDetailPayload>('board_get_task', { taskId });
     const t = detail.task;
 
     document.getElementById('detailId')!.textContent = `#${t.id}`;
@@ -212,7 +219,8 @@ async function openDetail(taskId: number, silent: boolean): Promise<void> {
     const actions: string[] = [];
     if (t.status === 'Draft') actions.push('<button class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
     if (t.status === 'PlanReady') actions.push('<button class="btn btn-success btn-sm" id="actApprove">批准方案并开干</button>');
-    if (t.status === 'Running' || t.status === 'Failed') actions.push('<button class="btn btn-sm" id="actMerge">手动送入合并队列</button>');
+    if (t.executionMode !== 'ExternalSession' && (t.status === 'Running' || t.status === 'Failed')) actions.push('<button class="btn btn-sm" id="actMerge">手动送入合并队列</button>');
+    if (['Running', 'Planning', 'PlanReady', 'MergeQueued', 'Failed'].includes(t.status)) actions.push('<button class="btn btn-success btn-sm" id="actComplete">标记已完成</button>');
     if (t.status === 'Failed' || t.status === 'Cancelled') actions.push('<button class="btn btn-primary btn-sm" id="actRetry">重新激活</button>');
 
     const canCancel = t.status !== 'Done' && t.status !== 'Cancelled';
@@ -254,9 +262,10 @@ async function openDetail(taskId: number, silent: boolean): Promise<void> {
       <div class="section">
         <h3>执行信息</h3>
         <div class="kv">
-          <div class="kv-k">模式 / 优先级</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : '自动开发并合入'} · P${t.priority}</div>
+          <div class="kv-k">模式 / 优先级</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? `绑定现有会话${t.autoCompleteOnIdlePush ? '（监听推送）' : ''}` : '自动开发并合入'} · P${t.priority}</div>
           <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / ${esc(t.model)}</div>
-          <div class="kv-k">关联会话</div><div class="mono">${esc(t.sessionTitle || '-')}<br/>${esc(sessionOpenHint || '-')}</div>
+          <div class="kv-k">关联会话</div><div class="mono">${esc(t.sessionTitle || '-')}${liveSessionState ? ` [${esc(liveSessionState)}]` : ''}<br/>${esc(sessionOpenHint || '-')}</div>
+          ${t.baselineCommitHash ? `<div class="kv-k">绑定基线</div><div class="mono">${esc(t.baselineCommitHash)}</div>` : ''}
           <div class="kv-k">分支 / Worktree</div><div class="mono">${esc(t.branchName || '-')}<br/>${esc(t.worktreePath || '-')}</div>
           <div class="kv-k">合入提交</div><div class="mono">${esc(t.mergedCommitHash || '-')}</div>
           ${t.planSummary ? `<div class="kv-k">方案摘要</div><div style="white-space:pre-wrap;">${esc(t.planSummary)}${t.planDocPath ? `\n${esc(t.planDocPath)}` : ''}</div>` : ''}
@@ -306,6 +315,12 @@ function bindDetailButtons(taskId: number): void {
     await refreshBoard();
   });
 
+  wire('actComplete', async () => {
+    await callTool('board_complete_task', { taskId, summary: '人工确认该会话已完成合并推送' });
+    showToast(`工单 #${taskId} 已标记完成，下游工单已自动解锁`);
+    await refreshBoard();
+  });
+
   wire('actRetry', async () => {
     await callTool('board_retry_task', { taskId });
     showToast(`工单 #${taskId} 已重新激活`);
@@ -345,7 +360,31 @@ function openCreateModal(): void {
 }
 
 document.getElementById('refreshBtn')!.onclick = () => { void refreshBoard(false); };
+document.getElementById('attachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.remove('hidden');
+document.getElementById('closeAttachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.add('hidden');
+document.getElementById('cancelAttachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.add('hidden');
 document.getElementById('createBtn')!.onclick = openCreateModal;
+
+document.getElementById('attachForm')!.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  void (async () => {
+    try {
+      const created = await callTool<{ id: number }>('board_attach_session', {
+        sessionId: (document.getElementById('inAttachSessionId') as HTMLInputElement).value.trim(),
+        title: (document.getElementById('inAttachTitle') as HTMLInputElement).value.trim() || undefined,
+        description: (document.getElementById('inAttachDesc') as HTMLTextAreaElement).value.trim(),
+        autoCompleteOnIdlePush: (document.getElementById('inAttachAutoComplete') as HTMLInputElement).checked
+      });
+      (document.getElementById('attachForm') as HTMLFormElement).reset();
+      (document.getElementById('inAttachAutoComplete') as HTMLInputElement).checked = true;
+      document.getElementById('attachModal')!.classList.add('hidden');
+      showToast(`已绑定现有会话为工单 #${created.id}`);
+      await refreshBoard();
+    } catch (err) {
+      showToast(`绑定失败：${(err as Error).message}`);
+    }
+  })();
+});
 document.getElementById('closeCreateBtn')!.onclick = () => document.getElementById('createModal')!.classList.add('hidden');
 document.getElementById('cancelCreateBtn')!.onclick = () => document.getElementById('createModal')!.classList.add('hidden');
 document.getElementById('closeDetailBtn')!.onclick = () => {
