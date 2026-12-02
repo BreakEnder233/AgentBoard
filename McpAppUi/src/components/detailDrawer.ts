@@ -1,5 +1,5 @@
 import type { BoardTransport } from '../transport';
-import type { TaskCommitInspection, TaskDetailPayload, TaskItem } from '../types';
+import type { ScheduledTaskItem, TaskCommitInspection, TaskDetailPayload, TaskItem } from '../types';
 import {
   MESSAGE_KIND_LABELS,
   STAGE_COLORS,
@@ -22,7 +22,8 @@ export interface DetailDrawerCallbacks {
 export function renderDetailDrawer(
   payload: TaskDetailPayload,
   transport: BoardTransport,
-  callbacks: DetailDrawerCallbacks
+  callbacks: DetailDrawerCallbacks,
+  schedules: ScheduledTaskItem[] = []
 ): void {
   const { detail, sessionOpenHint, liveSessionState, waiterConnected, collabWaiterConnected, isStaleSession } = payload;
   const t = detail.task;
@@ -61,6 +62,10 @@ export function renderDetailDrawer(
   actions.push('<button class="btn btn-sm" id="actCreateSub">+ 派发子单</button>');
 
   const warnings: string[] = [];
+  const blockingSchedules = schedules.filter(s => s.hasOverlapWarning && s.lastTaskId === t.id);
+  for (const sch of blockingSchedules) {
+    warnings.push(`<div class="banner banner-err">⚠ ${esc(sch.overlapWarningMessage || `该工单尚未完成，已阻塞定时任务「${sch.name}」创建新工单。`)}</div>`);
+  }
   if (isStaleSession) {
     warnings.push('<div class="banner banner-err">⚠ 检测到该工单关联会话已持续空闲，疑似等待人工确认或忘记提交交付，请打开会话查看。</div>');
   }
@@ -161,6 +166,11 @@ export function renderDetailDrawer(
     `
     : '';
 
+  const sourceSchedule = t.scheduledTaskId ? schedules.find(s => s.id === t.scheduledTaskId) : null;
+  const scheduleRowHtml = t.scheduledTaskId
+    ? `<div class="kv-k">来源定时</div><div><span class="tag tag-schedule">⏱ ${esc(sourceSchedule ? `${sourceSchedule.name} (#${sourceSchedule.id})` : `定时任务 #${t.scheduledTaskId}`)}</span></div>`
+    : '';
+
   document.getElementById('detailBody')!.innerHTML = `
     <div class="action-bar">${actions.join('')}</div>
     ${warnings.join('')}
@@ -175,6 +185,7 @@ export function renderDetailDrawer(
       <div class="kv">
         <div class="kv-k">类型标签</div><div>${tagsHtml}</div>
         <div class="kv-k">所属父单</div><div>${parentHtml}</div>
+        ${scheduleRowHtml}
         <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority}</div>
         <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / <strong>${esc(t.model)}</strong> · 验证：${esc(t.verifyPreset)}</div>
         <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>

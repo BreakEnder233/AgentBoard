@@ -1,0 +1,212 @@
+using System.Text.Json;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using Microsoft.Data.Sqlite;
+
+namespace AgentBoard.Core.Storage;
+
+public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
+{
+    private const string SELECT_COLUMNS = """
+        Id, Name, Enabled, ScheduleKind, IntervalMinutes, CronExpression,
+        TaskTitleTemplate, TaskDescription, Priority, ExecutionMode, AutoMerge,
+        AdapterName, Model, VerifyPreset, TagIdsJson, PublishImmediately,
+        LastTaskId, LastTriggeredAtUtc, NextRunAtUtc, TriggerCount,
+        HasOverlapWarning, OverlapWarningMessage, OverlapWarningAtUtc, SkippedCount,
+        CreatedAtUtc, UpdatedAtUtc
+        """;
+
+    private readonly string _connectionString;
+    private readonly Lock _syncRoot = new();
+
+    public SqliteScheduledTaskRepository(string databasePath)
+    {
+        _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
+    }
+
+    public IReadOnlyList<ScheduledTaskItem> GetAllSchedules()
+    {
+        lock (_syncRoot)
+        {
+            List<ScheduledTaskItem> result = [];
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = $"""
+                SELECT {SELECT_COLUMNS}
+                FROM ScheduledTasks
+                ORDER BY Enabled DESC, Id ASC;
+                """;
+            using SqliteDataReader reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                result.Add(ReadSchedule(reader));
+            }
+            return result;
+        }
+    }
+
+    public ScheduledTaskItem? GetSchedule(long scheduleId)
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = $"""
+                SELECT {SELECT_COLUMNS}
+                FROM ScheduledTasks
+                WHERE Id = $id;
+                """;
+            command.Parameters.AddWithValue("$id", scheduleId);
+            using SqliteDataReader reader = command.ExecuteReader();
+            return reader.Read() ? ReadSchedule(reader) : null;
+        }
+    }
+
+    public long InsertSchedule(ScheduledTaskItem schedule)
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT INTO ScheduledTasks (
+                    Name, Enabled, ScheduleKind, IntervalMinutes, CronExpression,
+                    TaskTitleTemplate, TaskDescription, Priority, ExecutionMode, AutoMerge,
+                    AdapterName, Model, VerifyPreset, TagIdsJson, PublishImmediately,
+                    LastTaskId, LastTriggeredAtUtc, NextRunAtUtc, TriggerCount,
+                    HasOverlapWarning, OverlapWarningMessage, OverlapWarningAtUtc, SkippedCount,
+                    CreatedAtUtc, UpdatedAtUtc
+                ) VALUES (
+                    $name, $enabled, $scheduleKind, $intervalMinutes, $cronExpression,
+                    $taskTitleTemplate, $taskDescription, $priority, $executionMode, $autoMerge,
+                    $adapterName, $model, $verifyPreset, $tagIdsJson, $publishImmediately,
+                    $lastTaskId, $lastTriggeredAtUtc, $nextRunAtUtc, $triggerCount,
+                    $hasOverlapWarning, $overlapWarningMessage, $overlapWarningAtUtc, $skippedCount,
+                    $createdAtUtc, $updatedAtUtc
+                );
+                SELECT last_insert_rowid();
+                """;
+            BindParameters(command, schedule);
+            long id = (long)(command.ExecuteScalar() ?? throw new InvalidOperationException("插入定时任务失败。"));
+            schedule.Id = id;
+            return id;
+        }
+    }
+
+    public void UpdateSchedule(ScheduledTaskItem schedule)
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE ScheduledTasks SET
+                    Name = $name,
+                    Enabled = $enabled,
+                    ScheduleKind = $scheduleKind,
+                    IntervalMinutes = $intervalMinutes,
+                    CronExpression = $cronExpression,
+                    TaskTitleTemplate = $taskTitleTemplate,
+                    TaskDescription = $taskDescription,
+                    Priority = $priority,
+                    ExecutionMode = $executionMode,
+                    AutoMerge = $autoMerge,
+                    AdapterName = $adapterName,
+                    Model = $model,
+                    VerifyPreset = $verifyPreset,
+                    TagIdsJson = $tagIdsJson,
+                    PublishImmediately = $publishImmediately,
+                    LastTaskId = $lastTaskId,
+                    LastTriggeredAtUtc = $lastTriggeredAtUtc,
+                    NextRunAtUtc = $nextRunAtUtc,
+                    TriggerCount = $triggerCount,
+                    HasOverlapWarning = $hasOverlapWarning,
+                    OverlapWarningMessage = $overlapWarningMessage,
+                    OverlapWarningAtUtc = $overlapWarningAtUtc,
+                    SkippedCount = $skippedCount,
+                    UpdatedAtUtc = $updatedAtUtc
+                WHERE Id = $id;
+                """;
+            command.Parameters.AddWithValue("$id", schedule.Id);
+            BindParameters(command, schedule);
+            command.ExecuteNonQuery();
+        }
+    }
+
+    public bool DeleteSchedule(long scheduleId)
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = "DELETE FROM ScheduledTasks WHERE Id = $id;";
+            command.Parameters.AddWithValue("$id", scheduleId);
+            return command.ExecuteNonQuery() > 0;
+        }
+    }
+
+    private static void BindParameters(SqliteCommand command, ScheduledTaskItem schedule)
+    {
+        command.Parameters.AddWithValue("$name", schedule.Name);
+        command.Parameters.AddWithValue("$enabled", schedule.Enabled ? 1 : 0);
+        command.Parameters.AddWithValue("$scheduleKind", (int)schedule.ScheduleKind);
+        command.Parameters.AddWithValue("$intervalMinutes", schedule.IntervalMinutes);
+        command.Parameters.AddWithValue("$cronExpression", (object?)schedule.CronExpression ?? DBNull.Value);
+        command.Parameters.AddWithValue("$taskTitleTemplate", schedule.TaskTitleTemplate);
+        command.Parameters.AddWithValue("$taskDescription", schedule.TaskDescription);
+        command.Parameters.AddWithValue("$priority", schedule.Priority);
+        command.Parameters.AddWithValue("$executionMode", (int)schedule.ExecutionMode);
+        command.Parameters.AddWithValue("$autoMerge", schedule.AutoMerge ? 1 : 0);
+        command.Parameters.AddWithValue("$adapterName", schedule.AdapterName);
+        command.Parameters.AddWithValue("$model", schedule.Model);
+        command.Parameters.AddWithValue("$verifyPreset", schedule.VerifyPreset);
+        command.Parameters.AddWithValue("$tagIdsJson", JsonSerializer.Serialize(schedule.TagIds));
+        command.Parameters.AddWithValue("$publishImmediately", schedule.PublishImmediately ? 1 : 0);
+        command.Parameters.AddWithValue("$lastTaskId", (object?)schedule.LastTaskId ?? DBNull.Value);
+        command.Parameters.AddWithValue("$lastTriggeredAtUtc", (object?)schedule.LastTriggeredAtUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("$nextRunAtUtc", (object?)schedule.NextRunAtUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("$triggerCount", schedule.TriggerCount);
+        command.Parameters.AddWithValue("$hasOverlapWarning", schedule.HasOverlapWarning ? 1 : 0);
+        command.Parameters.AddWithValue("$overlapWarningMessage", (object?)schedule.OverlapWarningMessage ?? DBNull.Value);
+        command.Parameters.AddWithValue("$overlapWarningAtUtc", (object?)schedule.OverlapWarningAtUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("$skippedCount", schedule.SkippedCount);
+        command.Parameters.AddWithValue("$createdAtUtc", schedule.CreatedAtUtc.ToString("O"));
+        command.Parameters.AddWithValue("$updatedAtUtc", schedule.UpdatedAtUtc.ToString("O"));
+    }
+
+    private static ScheduledTaskItem ReadSchedule(SqliteDataReader reader)
+    {
+        string rawTags = reader.IsDBNull(14) ? "[]" : reader.GetString(14);
+        List<long> tagIds = JsonSerializer.Deserialize<List<long>>(rawTags) ?? [];
+
+        return new ScheduledTaskItem
+        {
+            Id = reader.GetInt64(0),
+            Name = reader.GetString(1),
+            Enabled = reader.GetInt64(2) != 0,
+            ScheduleKind = (Enum_ScheduleKind)reader.GetInt32(3),
+            IntervalMinutes = reader.GetInt32(4),
+            CronExpression = reader.IsDBNull(5) ? null : reader.GetString(5),
+            TaskTitleTemplate = reader.GetString(6),
+            TaskDescription = reader.GetString(7),
+            Priority = reader.GetInt32(8),
+            ExecutionMode = (Enum_ExecutionMode)reader.GetInt32(9),
+            AutoMerge = reader.GetInt64(10) != 0,
+            AdapterName = reader.GetString(11),
+            Model = reader.GetString(12),
+            VerifyPreset = reader.GetString(13),
+            TagIds = tagIds,
+            PublishImmediately = reader.GetInt64(15) != 0,
+            LastTaskId = reader.IsDBNull(16) ? null : reader.GetInt64(16),
+            LastTriggeredAtUtc = reader.IsDBNull(17) ? null : DateTimeOffset.Parse(reader.GetString(17)),
+            NextRunAtUtc = reader.IsDBNull(18) ? null : DateTimeOffset.Parse(reader.GetString(18)),
+            TriggerCount = reader.GetInt32(19),
+            HasOverlapWarning = reader.GetInt64(20) != 0,
+            OverlapWarningMessage = reader.IsDBNull(21) ? null : reader.GetString(21),
+            OverlapWarningAtUtc = reader.IsDBNull(22) ? null : DateTimeOffset.Parse(reader.GetString(22)),
+            SkippedCount = reader.GetInt32(23),
+            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(24)),
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(25))
+        };
+    }
+}

@@ -14,6 +14,7 @@ public sealed class TaskBoardService
     private readonly TagService? _tagService;
     private readonly ITaskTimelineRepository? _timelineRepository;
     private readonly TaskMessageService? _messageService;
+    private readonly IScheduledTaskRepository? _scheduledTaskRepository;
     private readonly BoardRuntimeController _runtimeController;
     private readonly Lock _mutationLock = new();
 
@@ -24,7 +25,8 @@ public sealed class TaskBoardService
         TagService? tagService = null,
         ITaskTimelineRepository? timelineRepository = null,
         TaskMessageService? messageService = null,
-        BoardRuntimeController? runtimeController = null)
+        BoardRuntimeController? runtimeController = null,
+        IScheduledTaskRepository? scheduledTaskRepository = null)
     {
         _repository = repository;
         _config = config;
@@ -32,6 +34,7 @@ public sealed class TaskBoardService
         _tagService = tagService;
         _timelineRepository = timelineRepository;
         _messageService = messageService;
+        _scheduledTaskRepository = scheduledTaskRepository;
         _runtimeController = runtimeController ?? new BoardRuntimeController(config, notifier);
     }
 
@@ -44,6 +47,7 @@ public sealed class TaskBoardService
         IReadOnlyList<TaskItem> visibleTasks = TaskFilterMatcher.Apply(allTasks, filter, _tagService);
         int activeSlots = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
         IReadOnlyList<TagItem> tags = _tagService?.GetAllTags() ?? [];
+        IReadOnlyList<ScheduledTaskItem> schedules = LoadEnrichedSchedules(allTasks);
         IReadOnlyDictionary<long, int> unreadCounts = _messageService?.GetUnreadCountsByTask() ?? new Dictionary<long, int>();
 
         return new BoardSnapshot
@@ -57,10 +61,40 @@ public sealed class TaskBoardService
             TotalTaskCount = allTasks.Count,
             Tasks = visibleTasks,
             Tags = tags,
+            ScheduledTasks = schedules,
             UnreadMessageCounts = unreadCounts,
             StaleSessionTaskIds = _runtimeController.GetStaleSessionTaskIds(),
             GeneratedAtUtc = DateTimeOffset.UtcNow
         };
+    }
+
+    private IReadOnlyList<ScheduledTaskItem> LoadEnrichedSchedules(IReadOnlyList<TaskItem> allTasks)
+    {
+        if (_scheduledTaskRepository is null)
+        {
+            return [];
+        }
+
+        IReadOnlyList<ScheduledTaskItem> schedules = _scheduledTaskRepository.GetAllSchedules();
+        if (schedules.Count == 0)
+        {
+            return schedules;
+        }
+
+        Dictionary<long, Enum_TaskStatus> statusByTaskId = allTasks.ToDictionary(item => item.Id, item => item.Status);
+        foreach (ScheduledTaskItem schedule in schedules)
+        {
+            if (schedule.LastTaskId.HasValue && statusByTaskId.TryGetValue(schedule.LastTaskId.Value, out Enum_TaskStatus status))
+            {
+                schedule.LastTaskStatus = status;
+            }
+            else
+            {
+                schedule.LastTaskStatus = null;
+            }
+        }
+
+        return schedules;
     }
 
     public IReadOnlyList<TaskItem> ListTasks(Enum_TaskStatus? statusFilter = null)
@@ -1218,6 +1252,7 @@ public sealed class TaskBoardService
         TaskItem item = new()
         {
             ParentTaskId = request.ParentTaskId,
+            ScheduledTaskId = request.ScheduledTaskId,
             Title = request.Title.Trim(),
             Description = request.Description.Trim(),
             Priority = request.Priority,

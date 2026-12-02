@@ -193,6 +193,7 @@
     .card:hover { border-color: var(--accent); }
     .card-plan-ready { border-color: var(--warn); }
     .card-waiting { border-color: #f97316; }
+    .card-schedule-warn { border-color: var(--err); box-shadow: 0 0 0 1px color-mix(in srgb, var(--err) 40%, transparent); }
     .card-top {
       display: flex;
       justify-content: space-between;
@@ -216,6 +217,7 @@
     .tag-parent { color: #93c5fd; background: rgba(59, 130, 246, 0.16); }
     .tag-branch { color: #67e8f9; background: rgba(34, 211, 238, 0.14); }
     .tag-wait { color: #fdba74; background: rgba(249, 115, 22, 0.18); }
+    .tag-schedule { color: #a5b4fc; background: rgba(99, 102, 241, 0.18); }
     .tag-msg { color: #fde047; background: rgba(234, 179, 8, 0.18); }
     .tag-hash { color: var(--ok); font-family: Consolas, monospace; }
     .tag-prio { color: var(--accent); }
@@ -459,6 +461,34 @@
     .banner-err { background: rgba(255, 107, 120, 0.12); border-color: var(--err); color: var(--err); }
     .banner-warn { background: rgba(245, 182, 66, 0.12); border-color: var(--warn); color: var(--warn); }
 
+    .schedule-warning-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 14px;
+      background: rgba(255, 107, 120, 0.12);
+      border-bottom: 1px solid var(--err);
+    }
+    .schedule-warning-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--err);
+    }
+    .schedule-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      margin-bottom: 8px;
+    }
+    .schedule-card-warn {
+      border-color: var(--err);
+    }
+
     .subtask-row {
       display: flex;
       align-items: center;
@@ -554,6 +584,7 @@
         <button id="viewTreeBtn" class="view-btn">父子依赖树</button>
       </div>
       <button id="pauseDispatchBtn" class="btn btn-sm">⏸ 暂停派发</button>
+      <button id="scheduleManagerBtn" class="btn btn-sm">⏱ 定时任务</button>
       <button id="tagManagerBtn" class="btn btn-sm">标签管理</button>
       <button id="maintBtn" class="btn btn-sm">模型/维护</button>
       <button id="attachBtn" class="btn btn-sm">+ 绑定会话</button>
@@ -590,6 +621,8 @@
     <button id="clearFilterBtn" class="btn btn-sm">重置筛选</button>
     <span id="filterCountBadge" class="task-id"></span>
   </section>
+
+  <section id="scheduleWarningBar" class="schedule-warning-bar hidden"></section>
 
   <nav id="filterTabs" class="filter-tabs"></nav>
   <main id="mainContent" class="board-grid">
@@ -717,6 +750,124 @@
           <button type="submit" class="btn btn-primary">绑定并追踪</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 定时任务管理弹窗 -->
+  <div id="scheduleModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="panel-header">
+        <h2>定时任务管理（自动创建工单 · 未完成自动防重告警）</h2>
+        <button id="closeScheduleModalBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div class="panel-body split-grid">
+        <div class="section">
+          <div class="section-head">
+            <h3>定时任务列表</h3>
+            <span class="task-id">只要服务运行即按时触发；上单未完成自动拦截</span>
+          </div>
+          <div id="scheduleList"></div>
+        </div>
+        <form id="scheduleForm" class="section stack-sm">
+          <h3 id="scheduleFormTitle">新建定时任务</h3>
+          <label class="field">
+            <span>定时任务名称 *</span>
+            <input id="schName" type="text" required maxlength="100" placeholder="例如：每日代码健康巡检" />
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>定时规则类型</span>
+              <select id="schKind">
+                <option value="Interval">固定时间间隔</option>
+                <option value="Cron">Cron 表达式（按本机时间）</option>
+              </select>
+            </label>
+            <label id="schIntervalWrap" class="field">
+              <span>间隔分钟数（1-43200）</span>
+              <input id="schIntervalMinutes" type="number" min="1" max="43200" value="60" />
+            </label>
+          </div>
+          <div id="schCronWrap" class="stack-sm hidden">
+            <div class="field-row">
+              <label class="field">
+                <span>5 段 Cron 表达式（分 时 日 月 周）</span>
+                <input id="schCronExpr" type="text" value="0 9 * * *" placeholder="0 9 * * *" />
+              </label>
+              <label class="field">
+                <span>常用快捷模板</span>
+                <select id="schCronPreset">
+                  <option value="">选择模板...</option>
+                  <option value="0 9 * * *">每天 09:00</option>
+                  <option value="0 22 * * *">每天 22:00</option>
+                  <option value="0 9 * * 1-5">工作日 09:00</option>
+                  <option value="0 */4 * * *">每 4 小时整点</option>
+                  <option value="0 10 * * 1">每周一 10:00</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <label class="field">
+            <span>工单标题模板 *（支持 {date} / {time} / {datetime} / {run}）</span>
+            <input id="schTitleTemplate" type="text" required maxlength="200" placeholder="例如：[每日巡检] {date} 自动化测试与质量扫描" />
+          </label>
+          <label class="field">
+            <span>工单需求说明与验收标准</span>
+            <textarea id="schDesc" rows="3" placeholder="写明每次定时创建的工单要求与验收标准"></textarea>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>优先级 (0-1000)</span>
+              <input id="schPriority" type="number" min="0" max="1000" value="50" />
+            </label>
+            <label class="field">
+              <span>执行模式</span>
+              <select id="schMode">
+                <option value="AutoImplement">自动开发</option>
+                <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>成果交付</span>
+              <select id="schAutoMerge">
+                <option value="true">验证合入主干</option>
+                <option value="false">仅保留分支</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>运行环境</span>
+              <select id="schAdapter"></select>
+            </label>
+            <label class="field">
+              <span>模型</span>
+              <select id="schModel"></select>
+            </label>
+            <label class="field">
+              <span>验证预设</span>
+              <select id="schPreset"></select>
+            </label>
+          </div>
+          <div class="field">
+            <span>工单类型标签（可选）</span>
+            <div id="schTagPicker" class="dep-picker" style="max-height:95px;"></div>
+          </div>
+          <div class="field-row">
+            <label class="checkbox-inline" style="font-size:12px;color:var(--text);">
+              <input id="schEnabled" type="checkbox" checked />
+              <span>启用此定时任务</span>
+            </label>
+            <label class="checkbox-inline" style="font-size:12px;color:var(--text);">
+              <input id="schPublish" type="checkbox" checked />
+              <span>建单后立即发布调度</span>
+            </label>
+          </div>
+          <div class="action-bar" style="justify-content:flex-end;">
+            <button type="button" id="resetScheduleFormBtn" class="btn btn-sm">重置为新建</button>
+            <button type="submit" class="btn btn-primary btn-sm">保存定时任务</button>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
 

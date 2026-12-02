@@ -2,6 +2,8 @@ import type {
   AdapterModelOption,
   BoardPayload,
   OrphanWorktreeInfo,
+  ScheduledTaskItem,
+  ScheduleTriggerResult,
   TagItem,
   TaskCommitInspection,
   TaskDetailPayload,
@@ -36,6 +38,12 @@ export interface BoardTransport {
   updateRuntime(dispatchPaused?: boolean, maxConcurrency?: number): Promise<unknown>;
   listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]>;
   cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }>;
+  createSchedule(payload: Record<string, unknown>): Promise<ScheduledTaskItem>;
+  updateSchedule(scheduleId: number, payload: Record<string, unknown>): Promise<ScheduledTaskItem>;
+  deleteSchedule(scheduleId: number): Promise<unknown>;
+  toggleSchedule(scheduleId: number, enabled: boolean): Promise<ScheduledTaskItem>;
+  triggerScheduleNow(scheduleId: number): Promise<ScheduleTriggerResult>;
+  clearScheduleWarning(scheduleId: number): Promise<ScheduledTaskItem>;
 }
 
 function toQueryString(params: Record<string, unknown>): string {
@@ -205,5 +213,32 @@ export class WebBoardTransport implements BoardTransport {
       method: 'POST',
       body: JSON.stringify({ worktreePaths: paths, deleteBranches })
     });
+  }
+
+  createSchedule(payload: Record<string, unknown>): Promise<ScheduledTaskItem> {
+    return apiJson<ScheduledTaskItem>('/api/schedules', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  updateSchedule(scheduleId: number, payload: Record<string, unknown>): Promise<ScheduledTaskItem> {
+    return apiJson<ScheduledTaskItem>(`/api/schedules/${scheduleId}`, { method: 'PUT', body: JSON.stringify(payload) });
+  }
+
+  deleteSchedule(scheduleId: number): Promise<unknown> {
+    return apiJson(`/api/schedules/${scheduleId}`, { method: 'DELETE' });
+  }
+
+  toggleSchedule(scheduleId: number, enabled: boolean): Promise<ScheduledTaskItem> {
+    return apiJson<ScheduledTaskItem>(`/api/schedules/${scheduleId}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled })
+    });
+  }
+
+  triggerScheduleNow(scheduleId: number): Promise<ScheduleTriggerResult> {
+    return apiJson<ScheduleTriggerResult>(`/api/schedules/${scheduleId}/trigger`, { method: 'POST' });
+  }
+
+  clearScheduleWarning(scheduleId: number): Promise<ScheduledTaskItem> {
+    return apiJson<ScheduledTaskItem>(`/api/schedules/${scheduleId}/clear-warning`, { method: 'POST' });
   }
 }

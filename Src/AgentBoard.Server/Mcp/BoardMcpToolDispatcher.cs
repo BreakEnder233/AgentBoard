@@ -45,7 +45,8 @@ public sealed class BoardMcpToolDispatcher
         TimelineAnalyticsService? timelineService = null,
         TaskMessageService? messageService = null,
         ModelCatalogService? modelCatalog = null,
-        CollaborationWaitHub? collabWaitHub = null)
+        CollaborationWaitHub? collabWaitHub = null,
+        ScheduledTaskService? scheduledTaskService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -61,7 +62,8 @@ public sealed class BoardMcpToolDispatcher
             timelineService,
             messageService,
             modelCatalog,
-            collabWaitHub);
+            collabWaitHub,
+            scheduledTaskService);
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -228,6 +230,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_list_messages" => _collabHandler.HandleListMessages(args),
                 "board_force_wake" => _collabHandler.HandleForceWake(args),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
+                "board_manage_schedules" => _collabHandler.HandleManageSchedules(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
 
@@ -290,7 +293,9 @@ public sealed class BoardMcpToolDispatcher
         int planReady = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.PlanReady);
         int waiting = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.Waiting);
         int done = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.Done);
-        return $"已打开 {snapshot.RepositoryName}（{snapshot.BaseBranch}）任务看板：共 {total} 条工单，运行槽 {snapshot.ActiveSlotCount}/{snapshot.MaxConcurrency}，等待协作 {waiting} 条，待批方案 {planReady} 条，已完成 {done} 条。";
+        int scheduleWarnings = snapshot.ScheduledTasks.Count(s => s.HasOverlapWarning);
+        string warningNote = scheduleWarnings > 0 ? $"，⚠ 定时任务阻塞警告 {scheduleWarnings} 条" : string.Empty;
+        return $"已打开 {snapshot.RepositoryName}（{snapshot.BaseBranch}）任务看板：共 {total} 条工单，运行槽 {snapshot.ActiveSlotCount}/{snapshot.MaxConcurrency}，等待协作 {waiting} 条，待批方案 {planReady} 条，已完成 {done} 条{warningNote}。";
     }
 
     private async Task<object> HandleApprovePlanAsync(JsonElement args, CancellationToken cancellationToken)

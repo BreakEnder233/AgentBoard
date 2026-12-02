@@ -18,6 +18,7 @@ internal sealed class BoardMcpCollaborationHandler
     private readonly TaskMessageService? _messageService;
     private readonly ModelCatalogService? _modelCatalog;
     private readonly CollaborationWaitHub? _collabWaitHub;
+    private readonly ScheduledTaskService? _scheduledTaskService;
 
     public BoardMcpCollaborationHandler(
         TaskBoardService boardService,
@@ -26,7 +27,8 @@ internal sealed class BoardMcpCollaborationHandler
         TimelineAnalyticsService? timelineService,
         TaskMessageService? messageService,
         ModelCatalogService? modelCatalog,
-        CollaborationWaitHub? collabWaitHub)
+        CollaborationWaitHub? collabWaitHub,
+        ScheduledTaskService? scheduledTaskService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -35,6 +37,7 @@ internal sealed class BoardMcpCollaborationHandler
         _messageService = messageService;
         _modelCatalog = modelCatalog;
         _collabWaitHub = collabWaitHub;
+        _scheduledTaskService = scheduledTaskService;
     }
 
     public object HandleManageTags(JsonElement args)
@@ -247,5 +250,78 @@ internal sealed class BoardMcpCollaborationHandler
         Enum_TagDeletePolicy policy = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "policy"), Enum_TagDeletePolicy.PromoteChildren);
         tagService.DeleteTag(tagId, policy);
         return new { deleted = true, tagId };
+    }
+
+    public object HandleManageSchedules(JsonElement args)
+    {
+        ScheduledTaskService service = _scheduledTaskService ?? throw new InvalidOperationException("定时任务服务未启用。");
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        return action switch
+        {
+            "list" => new { schedules = service.GetAllSchedules() },
+            "create" => service.CreateSchedule(new CreateScheduledTaskRequest
+            {
+                Name = McpJsonArgReader.RequireString(args, "name"),
+                Enabled = McpJsonArgReader.GetBool(args, "enabled") ?? true,
+                ScheduleKind = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "scheduleKind"), Enum_ScheduleKind.Interval),
+                IntervalMinutes = McpJsonArgReader.GetInt(args, "intervalMinutes") ?? BoardCoreConsts.DEFAULT_SCHEDULE_INTERVAL_MINUTES,
+                CronExpression = McpJsonArgReader.GetString(args, "cronExpression"),
+                TaskTitleTemplate = McpJsonArgReader.RequireString(args, "taskTitleTemplate"),
+                TaskDescription = McpJsonArgReader.GetString(args, "taskDescription") ?? string.Empty,
+                Priority = McpJsonArgReader.GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
+                ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "executionMode"), Enum_ExecutionMode.AutoImplement),
+                AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
+                AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+                Model = McpJsonArgReader.GetString(args, "model"),
+                VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
+                TagIds = McpJsonArgReader.GetLongList(args, "tagIds"),
+                PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? true
+            }),
+            "update" => UpdateSchedule(service, args),
+            "delete" => new
+            {
+                deleted = service.DeleteSchedule(McpJsonArgReader.RequireLong(args, "scheduleId")),
+                scheduleId = McpJsonArgReader.RequireLong(args, "scheduleId")
+            },
+            "toggle" => service.SetEnabled(
+                McpJsonArgReader.RequireLong(args, "scheduleId"),
+                McpJsonArgReader.GetBool(args, "enabled") ?? true),
+            "trigger_now" => service.TriggerNow(McpJsonArgReader.RequireLong(args, "scheduleId")),
+            "clear_warning" => service.ClearOverlapWarning(McpJsonArgReader.RequireLong(args, "scheduleId")),
+            _ => throw new ArgumentException($"不支持的定时任务操作：{action}")
+        };
+    }
+
+    private static ScheduledTaskItem UpdateSchedule(ScheduledTaskService service, JsonElement args)
+    {
+        long scheduleId = McpJsonArgReader.RequireLong(args, "scheduleId");
+        string? rawKind = McpJsonArgReader.GetString(args, "scheduleKind");
+        Enum_ScheduleKind? parsedKind = !string.IsNullOrWhiteSpace(rawKind) && Enum.TryParse(rawKind, ignoreCase: true, out Enum_ScheduleKind k)
+            ? k
+            : null;
+
+        string? rawMode = McpJsonArgReader.GetString(args, "executionMode");
+        Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
+            ? m
+            : null;
+
+        return service.UpdateSchedule(scheduleId, new UpdateScheduledTaskRequest
+        {
+            Name = McpJsonArgReader.GetString(args, "name"),
+            Enabled = McpJsonArgReader.GetBool(args, "enabled"),
+            ScheduleKind = parsedKind,
+            IntervalMinutes = McpJsonArgReader.GetInt(args, "intervalMinutes"),
+            CronExpression = McpJsonArgReader.GetString(args, "cronExpression"),
+            TaskTitleTemplate = McpJsonArgReader.GetString(args, "taskTitleTemplate"),
+            TaskDescription = McpJsonArgReader.GetString(args, "taskDescription"),
+            Priority = McpJsonArgReader.GetInt(args, "priority"),
+            ExecutionMode = parsedMode,
+            AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
+            AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+            Model = McpJsonArgReader.GetString(args, "model"),
+            VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
+            TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
+            PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately")
+        });
     }
 }

@@ -1,0 +1,352 @@
+import type { BoardTransport } from '../transport';
+import type { BoardPayload, ScheduledTaskItem } from '../types';
+import { STATUS_LABELS, buildFlatTagTree, esc, formatTime, showToast } from '../utils';
+
+export interface ScheduleModalController {
+  open(boardState: BoardPayload): void;
+  refresh(boardState: BoardPayload): void;
+}
+
+export function createScheduleModal(
+  transport: BoardTransport,
+  onChanged: () => Promise<void>,
+  onJumpTask: (taskId: number) => void
+): ScheduleModalController {
+  const modal = document.getElementById('scheduleModal')!;
+  const listEl = document.getElementById('scheduleList')!;
+  const form = document.getElementById('scheduleForm') as HTMLFormElement;
+  const formTitle = document.getElementById('scheduleFormTitle')!;
+
+  const inName = document.getElementById('schName') as HTMLInputElement;
+  const inKind = document.getElementById('schKind') as HTMLSelectElement;
+  const intervalWrap = document.getElementById('schIntervalWrap')!;
+  const cronWrap = document.getElementById('schCronWrap')!;
+  const inInterval = document.getElementById('schIntervalMinutes') as HTMLInputElement;
+  const inCron = document.getElementById('schCronExpr') as HTMLInputElement;
+  const inCronPreset = document.getElementById('schCronPreset') as HTMLSelectElement;
+  const inTitleTpl = document.getElementById('schTitleTemplate') as HTMLInputElement;
+  const inDesc = document.getElementById('schDesc') as HTMLTextAreaElement;
+  const inPriority = document.getElementById('schPriority') as HTMLInputElement;
+  const inMode = document.getElementById('schMode') as HTMLSelectElement;
+  const inAutoMerge = document.getElementById('schAutoMerge') as HTMLSelectElement;
+  const inAdapter = document.getElementById('schAdapter') as HTMLSelectElement;
+  const inModel = document.getElementById('schModel') as HTMLSelectElement;
+  const inPreset = document.getElementById('schPreset') as HTMLSelectElement;
+  const tagPickerEl = document.getElementById('schTagPicker')!;
+  const inEnabled = document.getElementById('schEnabled') as HTMLInputElement;
+  const inPublish = document.getElementById('schPublish') as HTMLInputElement;
+
+  let currentBoard: BoardPayload | null = null;
+  let editingScheduleId: number | null = null;
+  let selectedTagIds = new Set<number>();
+
+  const syncKindVisibility = () => {
+    const isCron = inKind.value === 'Cron';
+    intervalWrap.classList.toggle('hidden', isCron);
+    cronWrap.classList.toggle('hidden', !isCron);
+  };
+
+  const populateModelsForAdapter = (adapterName: string, preferredModel?: string) => {
+    if (!currentBoard) return;
+    const models = currentBoard.modelsByAdapter?.[adapterName] || [];
+    const options = models.map(m => `<option value="${esc(m.modelId)}">${esc(m.displayName)} (${esc(m.modelId)})</option>`);
+    if (preferredModel && !models.some(m => m.modelId === preferredModel)) {
+      options.unshift(`<option value="${esc(preferredModel)}">${esc(preferredModel)}</option>`);
+    }
+    inModel.innerHTML = options.join('') || '<option value="pro">pro</option>';
+    if (preferredModel) {
+      inModel.value = preferredModel;
+    } else if (currentBoard.config.defaultModel && models.some(m => m.modelId === currentBoard!.config.defaultModel)) {
+      inModel.value = currentBoard.config.defaultModel;
+    }
+  };
+
+  const populateSelectors = (preferredAdapter?: string, preferredModel?: string, preferredPreset?: string) => {
+    if (!currentBoard) return;
+    const adapterNames = [...new Set([currentBoard.config.defaultAdapter, ...currentBoard.adapters.map(a => a.name)])];
+    inAdapter.innerHTML = adapterNames.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
+    const chosenAdapter = preferredAdapter || currentBoard.config.defaultAdapter || 'antigravity';
+    inAdapter.value = chosenAdapter;
+
+    populateModelsForAdapter(chosenAdapter, preferredModel);
+
+    const presets = [...new Set(['default', ...(currentBoard.config.verifyPresets || []), 'skip'])];
+    inPreset.innerHTML = presets
+      .map(p => `<option value="${esc(p)}">${p === 'default' ? '默认验证' : p === 'skip' ? '跳过验证' : esc(p)}</option>`)
+      .join('');
+    inPreset.value = preferredPreset || 'default';
+
+    const flatTags = buildFlatTagTree(currentBoard.snapshot.tags || []);
+    if (flatTags.length === 0) {
+      tagPickerEl.innerHTML = '<div class="empty-col">暂无标签</div>';
+      return;
+    }
+
+    tagPickerEl.innerHTML = flatTags.map(({ tag, depth }) => `
+      <label class="picker-row" style="padding-left:${depth * 14 + 4}px;">
+        <input type="checkbox" data-sch-tag="${tag.id}" ${selectedTagIds.has(tag.id) ? 'checked' : ''} />
+        <span class="color-dot" style="background:${esc(tag.color)};"></span>
+        <span class="picker-text">${esc(tag.name)}</span>
+      </label>
+    `).join('');
+
+    tagPickerEl.querySelectorAll<HTMLInputElement>('[data-sch-tag]').forEach(cb => {
+      cb.onchange = () => {
+        const id = Number(cb.dataset.schTag);
+        if (cb.checked) selectedTagIds.add(id);
+        else selectedTagIds.delete(id);
+      };
+    });
+  };
+
+  const resetForm = () => {
+    editingScheduleId = null;
+    selectedTagIds = new Set<number>();
+    formTitle.textContent = '新建定时任务';
+    form.reset();
+    inKind.value = 'Interval';
+    inInterval.value = '60';
+    inCron.value = '0 9 * * *';
+    inCronPreset.value = '';
+    inPriority.value = '50';
+    inMode.value = 'AutoImplement';
+    inAutoMerge.value = currentBoard?.config.autoMergeByDefault === false ? 'false' : 'true';
+    inEnabled.checked = true;
+    inPublish.checked = true;
+    syncKindVisibility();
+    populateSelectors();
+  };
+
+  const startEdit = (item: ScheduledTaskItem) => {
+    editingScheduleId = item.id;
+    selectedTagIds = new Set<number>(item.tagIds || []);
+    formTitle.textContent = `编辑定时任务 #${item.id}：${item.name}`;
+    inName.value = item.name;
+    inKind.value = item.scheduleKind;
+    inInterval.value = String(item.intervalMinutes || 60);
+    inCron.value = item.cronExpression || '0 9 * * *';
+    inCronPreset.value = '';
+    inTitleTpl.value = item.taskTitleTemplate;
+    inDesc.value = item.taskDescription || '';
+    inPriority.value = String(item.priority);
+    inMode.value = item.executionMode;
+    inAutoMerge.value = item.autoMerge ? 'true' : 'false';
+    inEnabled.checked = item.enabled;
+    inPublish.checked = item.publishImmediately;
+    syncKindVisibility();
+    populateSelectors(item.adapterName, item.model, item.verifyPreset);
+  };
+
+  const describeRule = (item: ScheduledTaskItem): string => {
+    if (item.scheduleKind === 'Cron') {
+      return `Cron: ${item.cronExpression || '-'}`;
+    }
+    const mins = item.intervalMinutes;
+    if (mins % 1440 === 0) return `每 ${mins / 1440} 天`;
+    if (mins % 60 === 0) return `每 ${mins / 60} 小时`;
+    return `每 ${mins} 分钟`;
+  };
+
+  const renderList = () => {
+    if (!currentBoard) return;
+    const schedules = currentBoard.snapshot.scheduledTasks || [];
+    if (schedules.length === 0) {
+      listEl.innerHTML = '<div class="empty-col" style="padding:14px;">暂无定时任务。可在右侧创建定时巡检、每日构建检查等自动建单规则。</div>';
+      return;
+    }
+
+    listEl.innerHTML = schedules.map(item => {
+      const lastStatusText = item.lastTaskStatus ? (STATUS_LABELS[item.lastTaskStatus] || item.lastTaskStatus) : '已移除';
+      const isBlocking = Boolean(item.lastTaskId && item.lastTaskStatus && !['Done', 'Cancelled'].includes(item.lastTaskStatus));
+      const lastTaskHtml = item.lastTaskId
+        ? `<button type="button" class="link-chip" data-jump-sch-task="${item.lastTaskId}">上次工单 #${item.lastTaskId} [${esc(lastStatusText)}]</button>`
+        : '<span class="task-id">尚未触发过</span>';
+
+      const warningBanner = item.hasOverlapWarning
+        ? `
+          <div class="banner banner-err" style="margin-top:6px;">
+            <div><strong>⚠ 上次工单未完成，已拦截创建</strong></div>
+            <div style="margin-top:3px;">${esc(item.overlapWarningMessage || '检测到上次工单未完成，已跳过本次触发。')}</div>
+            <div class="action-bar" style="margin-top:6px;">
+              ${item.lastTaskId ? `<button type="button" class="btn btn-sm" data-jump-sch-task="${item.lastTaskId}">查看阻塞工单 #${item.lastTaskId}</button>` : ''}
+              <button type="button" class="btn btn-sm" data-clear-sch-warn="${item.id}">消除警告</button>
+            </div>
+          </div>
+        `
+        : '';
+
+      return `
+        <div class="schedule-card ${item.hasOverlapWarning ? 'schedule-card-warn' : ''}">
+          <div class="card-top">
+            <div>
+              <strong>${esc(item.name)}</strong>
+              <span class="tag ${item.enabled ? 'tag-hash' : ''}">${item.enabled ? '运行中' : '已停用'}</span>
+              <span class="tag tag-schedule">${esc(describeRule(item))}</span>
+              ${isBlocking ? '<span class="tag tag-warn">上个工单进行中</span>' : ''}
+            </div>
+            <span class="task-id">#${item.id} · 累计 ${item.triggerCount} 次</span>
+          </div>
+          <div class="task-id" style="margin-bottom:5px;">
+            工单标题：${esc(item.taskTitleTemplate)} · ${esc(item.model)} · P${item.priority}
+          </div>
+          <div class="task-id" style="margin-bottom:6px;">
+            下次触发：<strong>${item.enabled ? esc(formatTime(item.nextRunAtUtc)) : '已停用'}</strong>
+            ${item.lastTriggeredAtUtc ? ` · 上次触发：${esc(formatTime(item.lastTriggeredAtUtc))}` : ''}
+          </div>
+          <div class="action-bar" style="justify-content:space-between;">
+            <div>${lastTaskHtml}</div>
+            <div class="action-bar">
+              <button type="button" class="btn btn-sm" data-toggle-sch="${item.id}" data-next-enabled="${item.enabled ? 'false' : 'true'}">${item.enabled ? '停用' : '启用'}</button>
+              <button type="button" class="btn btn-sm" data-trigger-sch="${item.id}">立即触发</button>
+              <button type="button" class="btn btn-sm" data-edit-sch="${item.id}">编辑</button>
+              <button type="button" class="btn btn-danger btn-sm" data-del-sch="${item.id}">删除</button>
+            </div>
+          </div>
+          ${warningBanner}
+        </div>
+      `;
+    }).join('');
+
+    const byId = new Map(schedules.map(s => [s.id, s]));
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-jump-sch-task]').forEach(btn => {
+      btn.onclick = () => {
+        modal.classList.add('hidden');
+        onJumpTask(Number(btn.dataset.jumpSchTask));
+      };
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-toggle-sch]').forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.dataset.toggleSch);
+        const nextEnabled = btn.dataset.nextEnabled === 'true';
+        void (async () => {
+          try {
+            await transport.toggleSchedule(id, nextEnabled);
+            showToast(nextEnabled ? '定时任务已启用' : '定时任务已停用');
+            await onChanged();
+          } catch (err) {
+            showToast(`切换失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-trigger-sch]').forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.dataset.triggerSch);
+        void (async () => {
+          try {
+            const res = await transport.triggerScheduleNow(id);
+            showToast(res.message || (res.created ? '已触发创建工单' : '上次工单未完成，已拦截创建'));
+            await onChanged();
+          } catch (err) {
+            showToast(`触发失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-clear-sch-warn]').forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.dataset.clearSchWarn);
+        void (async () => {
+          try {
+            await transport.clearScheduleWarning(id);
+            showToast('警告标识已消除');
+            await onChanged();
+          } catch (err) {
+            showToast(`消除失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-edit-sch]').forEach(btn => {
+      btn.onclick = () => {
+        const item = byId.get(Number(btn.dataset.editSch));
+        if (item) startEdit(item);
+      };
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-del-sch]').forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.dataset.delSch);
+        void (async () => {
+          try {
+            await transport.deleteSchedule(id);
+            showToast('定时任务已删除');
+            if (editingScheduleId === id) resetForm();
+            await onChanged();
+          } catch (err) {
+            showToast(`删除失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    });
+  };
+
+  inKind.onchange = syncKindVisibility;
+  inAdapter.onchange = () => populateModelsForAdapter(inAdapter.value);
+  inCronPreset.onchange = () => {
+    if (inCronPreset.value) {
+      inCron.value = inCronPreset.value;
+    }
+  };
+
+  document.getElementById('closeScheduleModalBtn')!.onclick = () => modal.classList.add('hidden');
+  document.getElementById('resetScheduleFormBtn')!.onclick = () => resetForm();
+
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    void (async () => {
+      try {
+        const payload: Record<string, unknown> = {
+          name: inName.value.trim(),
+          enabled: inEnabled.checked,
+          scheduleKind: inKind.value,
+          intervalMinutes: Number(inInterval.value) || 60,
+          cronExpression: inKind.value === 'Cron' ? inCron.value.trim() : null,
+          taskTitleTemplate: inTitleTpl.value.trim(),
+          taskDescription: inDesc.value.trim(),
+          priority: Number(inPriority.value) || 50,
+          executionMode: inMode.value,
+          autoMerge: inAutoMerge.value === 'true',
+          adapterName: inAdapter.value,
+          model: inModel.value,
+          verifyPreset: inPreset.value,
+          tagIds: [...selectedTagIds],
+          publishImmediately: inPublish.checked
+        };
+
+        if (editingScheduleId !== null) {
+          await transport.updateSchedule(editingScheduleId, payload);
+          showToast('定时任务已更新');
+        } else {
+          await transport.createSchedule(payload);
+          showToast('定时任务已创建');
+        }
+
+        resetForm();
+        await onChanged();
+      } catch (err) {
+        showToast(`保存定时任务失败：${(err as Error).message}`);
+      }
+    })();
+  });
+
+  return {
+    open(boardState: BoardPayload) {
+      currentBoard = boardState;
+      resetForm();
+      renderList();
+      modal.classList.remove('hidden');
+    },
+    refresh(boardState: BoardPayload) {
+      currentBoard = boardState;
+      if (!modal.classList.contains('hidden')) {
+        renderList();
+      }
+    }
+  };
+}

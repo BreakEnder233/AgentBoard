@@ -13,7 +13,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
         WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
-        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId
         """;
 
     private readonly string _connectionString;
@@ -71,7 +71,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     WaitReason TEXT NULL,
                     CreatedAtUtc TEXT NOT NULL,
                     UpdatedAtUtc TEXT NOT NULL,
-                    CompletedAtUtc TEXT NULL
+                    CompletedAtUtc TEXT NULL,
+                    ScheduledTaskId INTEGER NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS TaskDependencies (
@@ -149,6 +150,35 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     PRIMARY KEY (AdapterName, ModelId)
                 );
 
+                CREATE TABLE IF NOT EXISTS ScheduledTasks (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL,
+                    Enabled INTEGER NOT NULL DEFAULT 1,
+                    ScheduleKind INTEGER NOT NULL DEFAULT 0,
+                    IntervalMinutes INTEGER NOT NULL DEFAULT 60,
+                    CronExpression TEXT NULL,
+                    TaskTitleTemplate TEXT NOT NULL,
+                    TaskDescription TEXT NOT NULL DEFAULT '',
+                    Priority INTEGER NOT NULL DEFAULT 50,
+                    ExecutionMode INTEGER NOT NULL DEFAULT 0,
+                    AutoMerge INTEGER NOT NULL DEFAULT 1,
+                    AdapterName TEXT NOT NULL,
+                    Model TEXT NOT NULL,
+                    VerifyPreset TEXT NOT NULL,
+                    TagIdsJson TEXT NOT NULL DEFAULT '[]',
+                    PublishImmediately INTEGER NOT NULL DEFAULT 1,
+                    LastTaskId INTEGER NULL,
+                    LastTriggeredAtUtc TEXT NULL,
+                    NextRunAtUtc TEXT NULL,
+                    TriggerCount INTEGER NOT NULL DEFAULT 0,
+                    HasOverlapWarning INTEGER NOT NULL DEFAULT 0,
+                    OverlapWarningMessage TEXT NULL,
+                    OverlapWarningAtUtc TEXT NULL,
+                    SkippedCount INTEGER NOT NULL DEFAULT 0,
+                    CreatedAtUtc TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskEvents_TaskId_Id ON TaskEvents(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskDependencies_DependsOn ON TaskDependencies(DependsOnTaskId);
                 CREATE INDEX IF NOT EXISTS IX_TaskTags_TagId ON TaskTags(TagId);
@@ -170,6 +200,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
             EnsureColumnExists(connection, "Tasks", "WaitMode", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExists(connection, "Tasks", "WaitResumeStatus", "INTEGER NULL");
             EnsureColumnExists(connection, "Tasks", "WaitReason", "TEXT NULL");
+            EnsureColumnExists(connection, "Tasks", "ScheduledTaskId", "INTEGER NULL");
 
             BackfillMissingStageSpans(connection);
         }
@@ -316,14 +347,14 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
                         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
                         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
-                        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
                         $worktreePath, $planSummary, $planDocPath, $completionSummary,
                         $mergedCommitHash, $deliveredBranchHash, $baselineCommitHash, $autoCompleteOnIdlePush,
                         $lastError, $retryCount, $waitingSinceUtc, $waitTimeoutAtUtc, $waitingForTaskIdsJson,
-                        $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc
+                        $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc, $scheduledTaskId
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -378,7 +409,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         WaitReason = $waitReason,
                         CreatedAtUtc = $createdAtUtc,
                         UpdatedAtUtc = $updatedAtUtc,
-                        CompletedAtUtc = $completedAtUtc
+                        CompletedAtUtc = $completedAtUtc,
+                        ScheduledTaskId = $scheduledTaskId
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -737,6 +769,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$createdAtUtc", item.CreatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$updatedAtUtc", item.UpdatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$completedAtUtc", item.CompletedAtUtc.HasValue ? item.CompletedAtUtc.Value.ToString("O") : DBNull.Value);
+        command.Parameters.AddWithValue("$scheduledTaskId", (object?)item.ScheduledTaskId ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -789,7 +822,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
             WaitReason = reader.IsDBNull(30) ? null : reader.GetString(30),
             CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(31)),
             UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(32)),
-            CompletedAtUtc = reader.IsDBNull(33) ? null : DateTimeOffset.Parse(reader.GetString(33))
+            CompletedAtUtc = reader.IsDBNull(33) ? null : DateTimeOffset.Parse(reader.GetString(33)),
+            ScheduledTaskId = reader.IsDBNull(34) ? null : reader.GetInt64(34)
         };
     }
 

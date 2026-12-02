@@ -101,11 +101,13 @@ builder.Services.AddSingleton<ITagRepository>(_ => new SqliteTagRepository(datab
 builder.Services.AddSingleton<ITaskTimelineRepository>(_ => new SqliteTaskTimelineRepository(databasePath));
 builder.Services.AddSingleton<ITaskMessageRepository>(_ => new SqliteTaskMessageRepository(databasePath));
 builder.Services.AddSingleton<IAdapterModelRepository>(_ => new SqliteAdapterModelRepository(databasePath));
+builder.Services.AddSingleton<IScheduledTaskRepository>(_ => new SqliteScheduledTaskRepository(databasePath));
 
 builder.Services.AddSingleton<TagService>();
 builder.Services.AddSingleton<TaskMessageService>();
 builder.Services.AddSingleton<TimelineAnalyticsService>();
 builder.Services.AddSingleton<TaskBoardService>();
+builder.Services.AddSingleton<ScheduledTaskService>();
 builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
 builder.Services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
 builder.Services.AddSingleton<AntigravityConnectionStore>();
@@ -149,6 +151,7 @@ builder.Services.AddSingleton<CollaborationWaitHub>();
 builder.Services.AddSingleton<TaskExecutionCoordinator>();
 builder.Services.AddSingleton<BoardMcpToolDispatcher>();
 builder.Services.AddHostedService<TaskSchedulerBackgroundService>();
+builder.Services.AddHostedService<ScheduledTaskBackgroundService>();
 builder.Services.AddHostedService<MergeQueueBackgroundService>();
 builder.Services.AddHostedService<ExternalSessionMonitorBackgroundService>();
 
@@ -157,6 +160,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapBoardApi();
 app.MapTagAndModelApi();
+app.MapScheduledTaskApi();
 app.MapCollaborationApi();
 app.MapMcpEndpoints();
 

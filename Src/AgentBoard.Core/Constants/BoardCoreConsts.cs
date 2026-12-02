@@ -21,6 +21,10 @@ public static class BoardCoreConsts
     public const int DEFAULT_MESSAGE_LIMIT = 200;
     public const int MAX_TITLE_LENGTH = 200;
     public const int MAX_TAG_NAME_LENGTH = 60;
+    public const int MAX_SCHEDULE_NAME_LENGTH = 100;
+    public const int MIN_SCHEDULE_INTERVAL_MINUTES = 1;
+    public const int MAX_SCHEDULE_INTERVAL_MINUTES = 43200;
+    public const int DEFAULT_SCHEDULE_INTERVAL_MINUTES = 60;
     public const int MAX_SUBTASK_DEPTH = 3;
     public const int MAX_SUBTASKS_PER_PARENT = 20;
     public const int DEFAULT_WAIT_TIMEOUT_SECONDS = 300;

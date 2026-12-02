@@ -8,6 +8,8 @@ import type {
   AdapterModelOption,
   BoardPayload,
   OrphanWorktreeInfo,
+  ScheduledTaskItem,
+  ScheduleTriggerResult,
   TagItem,
   TaskCommitInspection,
   TaskDetailPayload,
@@ -199,5 +201,29 @@ export class McpBoardTransport implements BoardTransport {
       worktreePaths: paths,
       deleteBranches
     });
+  }
+
+  createSchedule(payload: Record<string, unknown>): Promise<ScheduledTaskItem> {
+    return this.callTool<ScheduledTaskItem>('board_manage_schedules', { action: 'create', ...payload });
+  }
+
+  updateSchedule(scheduleId: number, payload: Record<string, unknown>): Promise<ScheduledTaskItem> {
+    return this.callTool<ScheduledTaskItem>('board_manage_schedules', { action: 'update', scheduleId, ...payload });
+  }
+
+  deleteSchedule(scheduleId: number): Promise<unknown> {
+    return this.callTool('board_manage_schedules', { action: 'delete', scheduleId });
+  }
+
+  toggleSchedule(scheduleId: number, enabled: boolean): Promise<ScheduledTaskItem> {
+    return this.callTool<ScheduledTaskItem>('board_manage_schedules', { action: 'toggle', scheduleId, enabled });
+  }
+
+  triggerScheduleNow(scheduleId: number): Promise<ScheduleTriggerResult> {
+    return this.callTool<ScheduleTriggerResult>('board_manage_schedules', { action: 'trigger_now', scheduleId });
+  }
+
+  clearScheduleWarning(scheduleId: number): Promise<ScheduledTaskItem> {
+    return this.callTool<ScheduledTaskItem>('board_manage_schedules', { action: 'clear_warning', scheduleId });
   }
 }

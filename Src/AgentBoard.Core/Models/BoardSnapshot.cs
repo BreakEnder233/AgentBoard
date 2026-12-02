@@ -11,6 +11,7 @@ public sealed class BoardSnapshot
     public required int TotalTaskCount { get; init; }
     public required IReadOnlyList<TaskItem> Tasks { get; init; }
     public IReadOnlyList<TagItem> Tags { get; init; } = [];
+    public IReadOnlyList<ScheduledTaskItem> ScheduledTasks { get; init; } = [];
     public IReadOnlyDictionary<long, int> UnreadMessageCounts { get; init; } = new Dictionary<long, int>();
     public IReadOnlyList<long> StaleSessionTaskIds { get; init; } = [];
     public required DateTimeOffset GeneratedAtUtc { get; init; }

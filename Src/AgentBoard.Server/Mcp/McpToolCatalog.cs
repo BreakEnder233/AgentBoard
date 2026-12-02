@@ -533,6 +533,35 @@ public static class McpToolCatalog
                         includeChildTags = new { type = "boolean" }
                     }
                 }
+            },
+            new
+            {
+                name = "board_manage_schedules",
+                description = "管理定时任务（按固定间隔或 5 段 Cron 表达式定时创建工单；若上次工单未完成会自动拦截并在看板留下警告标识）。支持 list / create / update / delete / toggle / trigger_now / clear_warning。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "list", "create", "update", "delete", "toggle", "trigger_now", "clear_warning" } },
+                        scheduleId = new { type = "integer", description = "定时任务 ID" },
+                        name = new { type = "string", description = "定时任务名称" },
+                        enabled = new { type = "boolean", description = "是否启用" },
+                        scheduleKind = new { type = "string", @enum = new[] { "Interval", "Cron" }, description = "调度类型：Interval=固定分钟间隔；Cron=标准 5 段 Cron（按本机时区）" },
+                        intervalMinutes = new { type = "integer", description = "固定间隔分钟数（1-43200）" },
+                        cronExpression = new { type = "string", description = "5 段 Cron 表达式（分 时 日 月 周，如 0 9 * * *）" },
+                        taskTitleTemplate = new { type = "string", description = "工单标题模板（支持 {date}/{time}/{datetime}/{run} 占位符）" },
+                        taskDescription = new { type = "string", description = "工单详细说明与验收标准" },
+                        priority = new { type = "integer", description = "优先级（0-1000）" },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
+                        autoMerge = new { type = "boolean" },
+                        adapterName = new { type = "string" },
+                        model = new { type = "string" },
+                        verifyPreset = new { type = "string" },
+                        tagIds = new { type = "array", items = new { type = "integer" } },
+                        publishImmediately = new { type = "boolean", description = "创建工单后是否立即发布进入调度（默认 true）" }
+                    }
+                }
             }
         ];
     }

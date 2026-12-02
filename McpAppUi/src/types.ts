@@ -43,9 +43,49 @@ export interface TaskMessage {
   ackedAtUtc?: string | null;
 }
 
+export interface ScheduledTaskItem {
+  id: number;
+  name: string;
+  enabled: boolean;
+  scheduleKind: 'Interval' | 'Cron';
+  intervalMinutes: number;
+  cronExpression?: string | null;
+  taskTitleTemplate: string;
+  taskDescription: string;
+  priority: number;
+  executionMode: string;
+  autoMerge: boolean;
+  adapterName: string;
+  model: string;
+  verifyPreset: string;
+  tagIds: number[];
+  publishImmediately: boolean;
+  lastTaskId?: number | null;
+  lastTaskStatus?: string | null;
+  lastTriggeredAtUtc?: string | null;
+  nextRunAtUtc?: string | null;
+  triggerCount: number;
+  hasOverlapWarning: boolean;
+  overlapWarningMessage?: string | null;
+  overlapWarningAtUtc?: string | null;
+  skippedCount: number;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface ScheduleTriggerResult {
+  schedule: ScheduledTaskItem;
+  created: boolean;
+  blockedByUnfinishedTask: boolean;
+  createdTask?: TaskItem | null;
+  blockingTaskId?: number | null;
+  message: string;
+}
+
 export interface TaskItem {
   id: number;
   parentTaskId?: number | null;
+  scheduledTaskId?: number | null;
   title: string;
   description: string;
   priority: number;
@@ -92,6 +132,7 @@ export interface BoardPayload {
     totalTaskCount: number;
     tasks: TaskItem[];
     tags: TagItem[];
+    scheduledTasks: ScheduledTaskItem[];
     unreadMessageCounts: Record<string, number>;
     staleSessionTaskIds: number[];
     generatedAtUtc: string;

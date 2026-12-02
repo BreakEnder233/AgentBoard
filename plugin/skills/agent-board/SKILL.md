@@ -36,6 +36,7 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
 5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`。
 6. 若希望新工单等待某个**已在运行中的外部会话**，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 创建追踪工单。
 7. 若希望**工单解锁时唤醒当前会话**：获取 `$env:ANTIGRAVITY_CONVERSATION_ID`，调用 `board_bind_wait_session(taskId, sessionId)`，在后台运行返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）并结束本轮即可零消耗等待。
+8. **定时自动建单**：调用 `board_manage_schedules`（支持 `list`/`create`/`update`/`delete`/`toggle`/`trigger_now`/`clear_warning`）配置按固定间隔或 5 段 Cron 表达式定时创建工单；如果同个定时任务的上个工单尚未终结（非 `Done`/`Cancelled`），系统会自动拦截创建新工单并在看板顶部与对应阻塞工单卡片上保留警告标识。
 
 ## 二、执行由看板派发的工单
 

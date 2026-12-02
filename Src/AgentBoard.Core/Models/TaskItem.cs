@@ -7,6 +7,7 @@ public sealed class TaskItem
 {
     public long Id { get; set; }
     public long? ParentTaskId { get; set; }
+    public long? ScheduledTaskId { get; set; }
     public string Title { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;

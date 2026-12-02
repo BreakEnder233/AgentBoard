@@ -1,5 +1,6 @@
 import { renderDetailDrawer } from './components/detailDrawer';
 import { createMaintenanceModal } from './components/maintenanceModal';
+import { createScheduleModal } from './components/scheduleModal';
 import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
 import type { BoardTransport } from './transport';
@@ -32,6 +33,8 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   const mainEl = document.getElementById('mainContent')!;
   const filterTabsEl = document.getElementById('filterTabs')!;
+  const scheduleWarningBarEl = document.getElementById('scheduleWarningBar')!;
+  const scheduleManagerBtn = document.getElementById('scheduleManagerBtn')!;
   const filterTimePreset = document.getElementById('filterTimePreset') as HTMLSelectElement;
   const customTimeWrap = document.getElementById('customTimeWrap')!;
   const filterCustomFrom = document.getElementById('filterCustomFrom') as HTMLInputElement;
@@ -53,6 +56,16 @@ export function mountBoardApp(transport: BoardTransport): void {
   const maintenanceModal = createMaintenanceModal(transport, async () => {
     await refreshAll(false);
   });
+
+  const scheduleModal = createScheduleModal(
+    transport,
+    async () => {
+      await refreshAll(false);
+    },
+    (taskId) => {
+      void openDetail(taskId, false);
+    }
+  );
 
   function renderErrorState(title: string, detail: string): void {
     if (boardState) {
@@ -84,6 +97,18 @@ export function mountBoardApp(transport: BoardTransport): void {
     const pauseBtn = document.getElementById('pauseDispatchBtn')!;
     pauseBtn.textContent = snapshot.dispatchPaused ? '▶ 恢复派发' : '⏸ 暂停派发';
     pauseBtn.className = snapshot.dispatchPaused ? 'btn btn-warn btn-sm' : 'btn btn-sm';
+
+    const schedules = snapshot.scheduledTasks || [];
+    const warningSchedules = schedules.filter(s => s.hasOverlapWarning);
+    if (warningSchedules.length > 0) {
+      scheduleManagerBtn.textContent = `⏱ 定时任务 ⚠ ${warningSchedules.length}`;
+      scheduleManagerBtn.className = 'btn btn-danger btn-sm';
+    } else {
+      const enabledCount = schedules.filter(s => s.enabled).length;
+      scheduleManagerBtn.textContent = enabledCount > 0 ? `⏱ 定时任务 (${enabledCount})` : '⏱ 定时任务';
+      scheduleManagerBtn.className = 'btn btn-sm';
+    }
+    renderScheduleWarningBar(warningSchedules);
 
     // 更新筛选条中的标签下拉选项（保留当前选中值）
     const flatTags = buildFlatTagTree(snapshot.tags || []);
@@ -146,6 +171,48 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     tagManager.refresh(boardState);
     maintenanceModal.refresh(boardState);
+    scheduleModal.refresh(boardState);
+  }
+
+  function renderScheduleWarningBar(warningSchedules: NonNullable<BoardPayload['snapshot']['scheduledTasks']>): void {
+    if (warningSchedules.length === 0) {
+      scheduleWarningBarEl.classList.add('hidden');
+      scheduleWarningBarEl.innerHTML = '';
+      return;
+    }
+
+    scheduleWarningBarEl.classList.remove('hidden');
+    scheduleWarningBarEl.innerHTML = warningSchedules.map(sch => `
+      <div class="schedule-warning-item">
+        <span><strong>⚠ 定时任务警告：</strong>${esc(sch.overlapWarningMessage || `定时任务「${sch.name}」的上次工单尚未完成，已阻止创建新工单。`)}</span>
+        <div class="action-bar">
+          ${sch.lastTaskId ? `<button type="button" class="btn btn-sm" data-warn-jump-task="${sch.lastTaskId}">查看工单 #${sch.lastTaskId}</button>` : ''}
+          <button type="button" class="btn btn-sm" data-warn-open-sch="1">管理定时任务</button>
+          <button type="button" class="btn btn-sm" data-warn-clear-sch="${sch.id}">消除警告</button>
+        </div>
+      </div>
+    `).join('');
+
+    scheduleWarningBarEl.querySelectorAll<HTMLButtonElement>('[data-warn-jump-task]').forEach(btn => {
+      btn.onclick = () => { void openDetail(Number(btn.dataset.warnJumpTask), false); };
+    });
+    scheduleWarningBarEl.querySelectorAll<HTMLButtonElement>('[data-warn-open-sch]').forEach(btn => {
+      btn.onclick = () => { if (boardState) scheduleModal.open(boardState); };
+    });
+    scheduleWarningBarEl.querySelectorAll<HTMLButtonElement>('[data-warn-clear-sch]').forEach(btn => {
+      btn.onclick = () => {
+        const id = Number(btn.dataset.warnClearSch);
+        void (async () => {
+          try {
+            await transport.clearScheduleWarning(id);
+            showToast('定时任务警告已消除');
+            await refreshAll(false);
+          } catch (err) {
+            showToast(`消除警告失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    });
   }
 
   async function openDetail(taskId: number, silent: boolean): Promise<void> {
@@ -157,7 +224,7 @@ export function mountBoardApp(transport: BoardTransport): void {
         onSelectTask: (nextId) => { void openDetail(nextId, false); },
         onEditTask: (task) => { if (boardState) taskModal.openEdit(boardState, task); },
         onCreateSubtask: (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); }
-      });
+      }, boardState?.snapshot.scheduledTasks || []);
     } catch (err) {
       if (!silent) showToast(`读取详情失败：${(err as Error).message}`);
     }
@@ -191,6 +258,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   // 顶栏交互绑定
   document.getElementById('refreshBtn')!.onclick = () => { void refreshAll(false); };
   document.getElementById('createBtn')!.onclick = () => { if (boardState) taskModal.openCreate(boardState, null); };
+  scheduleManagerBtn.onclick = () => { if (boardState) scheduleModal.open(boardState); };
   document.getElementById('tagManagerBtn')!.onclick = () => { if (boardState) tagManager.open(boardState); };
   document.getElementById('maintBtn')!.onclick = () => { if (boardState) maintenanceModal.open(boardState); };
   document.getElementById('attachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.remove('hidden');

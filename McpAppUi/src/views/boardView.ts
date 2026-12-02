@@ -1,4 +1,4 @@
-import type { BoardPayload, TagItem, TaskItem } from '../types';
+import type { BoardPayload, ScheduledTaskItem, TagItem, TaskItem } from '../types';
 import { COLUMNS, STATUS_LABELS, esc, formatCountdown, shortHash } from '../utils';
 
 export interface BoardViewCallbacks {
@@ -16,6 +16,15 @@ export function renderBoardView(
 ): void {
   const { snapshot } = boardState;
   const tagById = new Map<number, TagItem>(snapshot.tags.map(t => [t.id, t]));
+  const scheduleById = new Map<number, ScheduledTaskItem>((snapshot.scheduledTasks || []).map(s => [s.id, s]));
+  const blockingSchedulesByTaskId = new Map<number, ScheduledTaskItem[]>();
+  for (const sch of snapshot.scheduledTasks || []) {
+    if (sch.hasOverlapWarning && sch.lastTaskId) {
+      const list = blockingSchedulesByTaskId.get(sch.lastTaskId) || [];
+      list.push(sch);
+      blockingSchedulesByTaskId.set(sch.lastTaskId, list);
+    }
+  }
   const staleSet = new Set<number>(snapshot.staleSessionTaskIds || []);
   const unreadCounts = snapshot.unreadMessageCounts || {};
 
@@ -35,7 +44,7 @@ export function renderBoardView(
   container.innerHTML = COLUMNS.map(col => {
     const items = snapshot.tasks.filter(t => col.statuses.includes(t.status));
     const hiddenCls = activeMobileTab !== 'all' && activeMobileTab !== col.key ? 'mobile-hidden' : '';
-    const cards = items.map(t => renderCard(t, boardState, tagById, staleSet, unreadCounts)).join('')
+    const cards = items.map(t => renderCard(t, boardState, tagById, scheduleById, blockingSchedulesByTaskId, staleSet, unreadCounts)).join('')
       || '<div class="empty-col">暂无工单</div>';
     return `
       <section class="column ${hiddenCls}">
@@ -64,6 +73,8 @@ function renderCard(
   t: TaskItem,
   boardState: BoardPayload,
   tagById: Map<number, TagItem>,
+  scheduleById: Map<number, ScheduledTaskItem>,
+  blockingSchedulesByTaskId: Map<number, ScheduledTaskItem[]>,
   staleSet: Set<number>,
   unreadCounts: Record<string, number>
 ): string {
@@ -71,6 +82,12 @@ function renderCard(
 
   if (t.parentTaskId) {
     badges.push(`<span class="tag tag-parent">↑ #${t.parentTaskId}</span>`);
+  }
+
+  if (t.scheduledTaskId) {
+    const srcSchedule = scheduleById.get(t.scheduledTaskId);
+    const label = srcSchedule ? `⏱ ${srcSchedule.name}` : `⏱ 定时#${t.scheduledTaskId}`;
+    badges.push(`<span class="tag tag-schedule">${esc(label)}</span>`);
   }
 
   for (const tid of t.tagIds || []) {
@@ -112,6 +129,10 @@ function renderCard(
   if (unread > 0) {
     badges.push(`<span class="tag tag-msg">✉ ${unread} 未读</span>`);
   }
+  const blockingSchedules = blockingSchedulesByTaskId.get(t.id) || [];
+  for (const sch of blockingSchedules) {
+    badges.push(`<span class="tag tag-err" title="${esc(sch.overlapWarningMessage || '')}">⚠ 阻塞定时：${esc(sch.name)} (跳${sch.skippedCount}次)</span>`);
+  }
   if (staleSet.has(t.id)) {
     badges.push('<span class="tag tag-err">⚠ 会话空闲疑卡住</span>');
   }
@@ -123,8 +144,10 @@ function renderCard(
     ? `<div style="margin-top:6px;"><button class="btn btn-warn btn-sm card-force-wake" data-task-id="${t.id}">⚡ 强制唤醒会话</button></div>`
     : '';
 
+  const scheduleWarnCls = blockingSchedules.length > 0 ? 'card-schedule-warn' : '';
+
   return `
-    <article class="card ${t.status === 'PlanReady' ? 'card-plan-ready' : ''} ${t.status === 'Waiting' ? 'card-waiting' : ''}" data-task-id="${t.id}">
+    <article class="card ${t.status === 'PlanReady' ? 'card-plan-ready' : ''} ${t.status === 'Waiting' ? 'card-waiting' : ''} ${scheduleWarnCls}" data-task-id="${t.id}">
       <div class="card-top">
         <span class="task-id">#${t.id} · ${esc(t.model)}</span>
         <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
