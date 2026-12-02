@@ -14,6 +14,10 @@ public sealed class TestRunRecord
     public required int Priority { get; init; }
     public required Enum_TestRunStatus Status { get; init; }
     public int QueuePosition { get; init; }
+    public int TotalStepCount { get; init; }
+    public int CompletedStepCount { get; init; }
+    public int CurrentStepIndex { get; init; }
+    public string? CurrentStepCommand { get; init; }
     public string? CommitHash { get; init; }
     public string? TreeHash { get; init; }
     public bool ReusableForMerge { get; init; }

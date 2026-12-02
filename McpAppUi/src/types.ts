@@ -149,6 +149,14 @@ export interface SubtaskProgressSummary {
   completionPercent: number;
 }
 
+export interface TestRunStepResult {
+  command: string;
+  exitCode: number;
+  succeeded: boolean;
+  durationMs: number;
+  outputSnippet?: string;
+}
+
 export interface TestRunRecord {
   runId: string;
   taskId: number;
@@ -158,10 +166,18 @@ export interface TestRunRecord {
   filter?: string | null;
   status: string;
   queuePosition: number;
+  totalStepCount?: number;
+  completedStepCount?: number;
+  currentStepIndex?: number;
+  currentStepCommand?: string | null;
+  enqueuedAtUtc?: string;
+  startedAtUtc?: string | null;
+  completedAtUtc?: string | null;
   reusableForMerge?: boolean;
   summary?: string | null;
   errorMessage?: string | null;
   logFilePath?: string | null;
+  steps?: TestRunStepResult[];
 }
 
 export interface TestQueueSnapshot {
@@ -230,20 +246,25 @@ export interface TaskDetailPayload {
   mergeWaiterConnected?: boolean;
   pendingMergeRetry?: boolean;
   isStaleSession?: boolean;
+  latestTestRun?: TestRunRecord | null;
 }
 
 export interface TimelineReport {
   windowStartUtc: string;
   windowEndUtc: string;
   maxConcurrency: number;
+  maxConcurrentTestRuns?: number;
   peakActiveConcurrency: number;
   averageActiveConcurrency: number;
+  peakTestConcurrency?: number;
+  averageTestConcurrency?: number;
   concurrencySeries: Array<{
     atUtc: string;
     activeExecutionCount: number;
     waitingCount: number;
     mergeQueuedCount: number;
     planReadyCount: number;
+    activeTestCount?: number;
   }>;
   stageSummaries: Array<{
     status: string;

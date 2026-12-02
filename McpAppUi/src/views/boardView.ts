@@ -1,6 +1,7 @@
-import type { BoardPayload, ScheduledTaskItem, SubtaskProgressSummary, TagItem, TaskItem } from '../types';
+import type { BoardPayload, ScheduledTaskItem, SubtaskProgressSummary, TagItem, TaskItem, TestRunRecord } from '../types';
 import { COLUMNS, STATUS_LABELS, esc, formatCountdown, shortHash } from '../utils';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from '../components/subtaskProgressBar';
+import { buildTestRunByTaskMap, renderCardTestProgress } from '../components/testProgressBar';
 
 export interface BoardViewCallbacks {
   onSelectTask: (taskId: number) => void;
@@ -30,6 +31,7 @@ export function renderBoardView(
   const staleSet = new Set<number>(snapshot.staleSessionTaskIds || []);
   const unreadCounts = snapshot.unreadMessageCounts || {};
   const subtaskProgressMap = buildSubtaskProgressMap(snapshot.tasks, snapshot.subtaskProgressByTaskId);
+  const testRunByTaskMap = buildTestRunByTaskMap(boardState.testQueue);
 
   tabsEl.innerHTML = [
     `<button class="tab-btn ${activeMobileTab === 'all' ? 'active' : ''}" data-tab="all">全部 (${snapshot.tasks.length})</button>`,
@@ -47,7 +49,7 @@ export function renderBoardView(
   container.innerHTML = COLUMNS.map(col => {
     const items = snapshot.tasks.filter(t => col.statuses.includes(t.status));
     const hiddenCls = activeMobileTab !== 'all' && activeMobileTab !== col.key ? 'mobile-hidden' : '';
-    const cards = items.map(t => renderCard(t, boardState, tagById, scheduleById, blockingSchedulesByTaskId, staleSet, unreadCounts, subtaskProgressMap)).join('')
+    const cards = items.map(t => renderCard(t, boardState, tagById, scheduleById, blockingSchedulesByTaskId, staleSet, unreadCounts, subtaskProgressMap, testRunByTaskMap)).join('')
       || '<div class="empty-col">暂无工单</div>';
     return `
       <section class="column ${hiddenCls}">
@@ -116,7 +118,8 @@ function renderCard(
   blockingSchedulesByTaskId: Map<number, ScheduledTaskItem[]>,
   staleSet: Set<number>,
   unreadCounts: Record<string, number>,
-  subtaskProgressMap: Map<number, SubtaskProgressSummary>
+  subtaskProgressMap: Map<number, SubtaskProgressSummary>,
+  testRunByTaskMap: Map<number, TestRunRecord>
 ): string {
   const badges: string[] = [`<span class="tag tag-prio">P${t.priority}</span>`];
 
@@ -206,6 +209,7 @@ function renderCard(
   const scheduleWarnCls = blockingSchedules.length > 0 ? 'card-schedule-warn' : '';
   const archivedCls = t.isArchived ? 'card-archived' : '';
   const subtaskProgressHtml = renderSubtaskProgressBar(subtaskProgressMap.get(t.id), 'card');
+  const testProgressHtml = renderCardTestProgress(testRunByTaskMap.get(t.id), t.status);
 
   return `
     <article class="card ${t.status === 'PlanReady' ? 'card-plan-ready' : ''} ${t.status === 'Waiting' ? 'card-waiting' : ''} ${scheduleWarnCls} ${archivedCls}" data-task-id="${t.id}">
@@ -215,6 +219,7 @@ function renderCard(
       </div>
       <div class="card-title">${esc(t.title)}</div>
       ${subtaskProgressHtml}
+      ${testProgressHtml}
       <div class="card-meta">${badges.join('')}</div>
       ${cardActionBar}
     </article>

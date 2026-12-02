@@ -7,4 +7,5 @@ public sealed class TimelineConcurrencyPoint
     public int WaitingCount { get; set; }
     public int MergeQueuedCount { get; set; }
     public int PlanReadyCount { get; set; }
+    public int ActiveTestCount { get; set; }
 }

@@ -185,15 +185,41 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     UpdatedAtUtc TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS TestRunSpans (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    RunId TEXT NOT NULL UNIQUE,
+                    TaskId INTEGER NOT NULL,
+                    Kind INTEGER NOT NULL DEFAULT 0,
+                    VerifyPreset TEXT NOT NULL DEFAULT '',
+                    StartedAtUtc TEXT NOT NULL,
+                    EndedAtUtc TEXT NULL,
+                    Status INTEGER NOT NULL DEFAULT 1
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskEvents_TaskId_Id ON TaskEvents(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskDependencies_DependsOn ON TaskDependencies(DependsOnTaskId);
                 CREATE INDEX IF NOT EXISTS IX_TaskTags_TagId ON TaskTags(TagId);
                 CREATE INDEX IF NOT EXISTS IX_TaskStageSpans_TaskId_Start ON TaskStageSpans(TaskId, StartedAtUtc ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskStageSpans_Window ON TaskStageSpans(StartedAtUtc, EndedAtUtc);
+                CREATE INDEX IF NOT EXISTS IX_TestRunSpans_Window ON TestRunSpans(StartedAtUtc, EndedAtUtc);
+                CREATE INDEX IF NOT EXISTS IX_TestRunSpans_TaskId ON TestRunSpans(TaskId, StartedAtUtc ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskMessages_TaskId_Id ON TaskMessages(TaskId, Id ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskMessages_Unread ON TaskMessages(TaskId, ReadAtUtc);
                 """;
             command.ExecuteNonQuery();
+
+            using (SqliteCommand closeOrphanTestSpans = connection.CreateCommand())
+            {
+                closeOrphanTestSpans.CommandText = """
+                    UPDATE TestRunSpans
+                    SET EndedAtUtc = $endedAtUtc,
+                        Status = $cancelledStatus
+                    WHERE EndedAtUtc IS NULL;
+                    """;
+                closeOrphanTestSpans.Parameters.AddWithValue("$endedAtUtc", DateTimeOffset.UtcNow.ToString("O"));
+                closeOrphanTestSpans.Parameters.AddWithValue("$cancelledStatus", (int)Enum_TestRunStatus.Cancelled);
+                closeOrphanTestSpans.ExecuteNonQuery();
+            }
 
             EnsureColumnExists(connection, "Tasks", "BaselineCommitHash", "TEXT NULL");
             EnsureColumnExists(connection, "Tasks", "AutoCompleteOnIdlePush", "INTEGER NOT NULL DEFAULT 0");

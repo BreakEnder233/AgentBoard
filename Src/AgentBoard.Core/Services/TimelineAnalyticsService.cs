@@ -45,6 +45,10 @@ public sealed class TimelineAnalyticsService
             ? _timelineRepository.GetSpansOverlappingWindow(fromUtc.Value, toUtc.Value)
             : _timelineRepository.GetAllSpans();
 
+        IReadOnlyList<TestRunSpan> rawTestSpans = (fromUtc.HasValue && toUtc.HasValue)
+            ? _timelineRepository.GetTestRunSpansOverlappingWindow(fromUtc.Value, toUtc.Value)
+            : _timelineRepository.GetAllTestRunSpans();
+
         List<TaskStageSpan> filteredSpans = [];
         foreach (TaskStageSpan span in rawSpans)
         {
@@ -71,9 +75,35 @@ public sealed class TimelineAnalyticsService
             filteredSpans.Add(span);
         }
 
+        List<TestRunSpan> filteredTestSpans = [];
+        foreach (TestRunSpan testSpan in rawTestSpans)
+        {
+            if (expandedTagIds is not null)
+            {
+                if (!taskById.TryGetValue(testSpan.TaskId, out TaskItem? task) || !task.TagIds.Any(expandedTagIds.Contains))
+                {
+                    continue;
+                }
+            }
+
+            if (fromUtc.HasValue && (testSpan.EndedAtUtc ?? now) < fromUtc.Value)
+            {
+                continue;
+            }
+
+            if (toUtc.HasValue && testSpan.StartedAtUtc > toUtc.Value)
+            {
+                continue;
+            }
+
+            filteredTestSpans.Add(testSpan);
+        }
+
         DateTimeOffset windowStart = fromUtc ?? (filteredSpans.Count > 0
             ? filteredSpans.Min(s => s.StartedAtUtc)
-            : now.AddHours(-1));
+            : filteredTestSpans.Count > 0
+                ? filteredTestSpans.Min(s => s.StartedAtUtc)
+                : now.AddHours(-1));
         DateTimeOffset windowEnd = toUtc ?? now;
         if (windowEnd <= windowStart)
         {
@@ -81,8 +111,8 @@ public sealed class TimelineAnalyticsService
         }
 
         List<TimelineStageSummary> stageSummaries = BuildStageSummaries(filteredSpans, windowStart, windowEnd, now);
-        (List<TimelineConcurrencyPoint> series, int peakActive, double avgActive) =
-            BuildConcurrencySeries(filteredSpans, taskById, windowStart, windowEnd, now);
+        (List<TimelineConcurrencyPoint> series, int peakActive, double avgActive, int peakTest, double avgTest) =
+            BuildConcurrencySeries(filteredSpans, filteredTestSpans, taskById, windowStart, windowEnd, now);
 
         List<TimelineTaskRow> rows = filteredSpans
             .GroupBy(s => s.TaskId)
@@ -111,8 +141,11 @@ public sealed class TimelineAnalyticsService
             WindowStartUtc = windowStart,
             WindowEndUtc = windowEnd,
             MaxConcurrency = _runtimeController.EffectiveMaxConcurrency,
+            MaxConcurrentTestRuns = _runtimeController.EffectiveMaxConcurrentTestRuns,
             PeakActiveConcurrency = peakActive,
             AverageActiveConcurrency = Math.Round(avgActive, 2),
+            PeakTestConcurrency = peakTest,
+            AverageTestConcurrency = Math.Round(avgTest, 2),
             ConcurrencySeries = series,
             StageSummaries = stageSummaries,
             Tasks = rows
@@ -154,17 +187,18 @@ public sealed class TimelineAnalyticsService
             .ToList();
     }
 
-    private static (List<TimelineConcurrencyPoint> Series, int PeakActive, double AvgActive) BuildConcurrencySeries(
+    private static (List<TimelineConcurrencyPoint> Series, int PeakActive, double AvgActive, int PeakTest, double AvgTest) BuildConcurrencySeries(
         IReadOnlyList<TaskStageSpan> spans,
+        IReadOnlyList<TestRunSpan> testSpans,
         Dictionary<long, TaskItem> taskById,
         DateTimeOffset windowStart,
         DateTimeOffset windowEnd,
         DateTimeOffset now)
     {
-        // 扫描线事件：按起止时间统计活跃执行槽、等待中、待合入与待批方案并发数。
-        SortedDictionary<DateTimeOffset, (int ActiveDelta, int WaitingDelta, int MergeDelta, int PlanReadyDelta)> deltas = [];
+        // 扫描线事件：按起止时间统计活跃执行槽、等待中、待合入、待批方案与测试并发槽位。
+        SortedDictionary<DateTimeOffset, (int ActiveDelta, int WaitingDelta, int MergeDelta, int PlanReadyDelta, int TestDelta)> deltas = [];
 
-        void AddDelta(DateTimeOffset at, int active, int waiting, int merge, int planReady)
+        void AddDelta(DateTimeOffset at, int active, int waiting, int merge, int planReady, int test)
         {
             if (deltas.TryGetValue(at, out var current))
             {
@@ -172,16 +206,17 @@ public sealed class TimelineAnalyticsService
                     current.ActiveDelta + active,
                     current.WaitingDelta + waiting,
                     current.MergeDelta + merge,
-                    current.PlanReadyDelta + planReady);
+                    current.PlanReadyDelta + planReady,
+                    current.TestDelta + test);
             }
             else
             {
-                deltas[at] = (active, waiting, merge, planReady);
+                deltas[at] = (active, waiting, merge, planReady, test);
             }
         }
 
-        AddDelta(windowStart, 0, 0, 0, 0);
-        AddDelta(windowEnd, 0, 0, 0, 0);
+        AddDelta(windowStart, 0, 0, 0, 0, 0);
+        AddDelta(windowEnd, 0, 0, 0, 0, 0);
 
         foreach (TaskStageSpan span in spans)
         {
@@ -209,8 +244,22 @@ public sealed class TimelineAnalyticsService
                 continue;
             }
 
-            AddDelta(start, isActive ? 1 : 0, isWaiting ? 1 : 0, isMerge ? 1 : 0, isPlanReady ? 1 : 0);
-            AddDelta(end, isActive ? -1 : 0, isWaiting ? -1 : 0, isMerge ? -1 : 0, isPlanReady ? -1 : 0);
+            AddDelta(start, isActive ? 1 : 0, isWaiting ? 1 : 0, isMerge ? 1 : 0, isPlanReady ? 1 : 0, 0);
+            AddDelta(end, isActive ? -1 : 0, isWaiting ? -1 : 0, isMerge ? -1 : 0, isPlanReady ? -1 : 0, 0);
+        }
+
+        foreach (TestRunSpan testSpan in testSpans)
+        {
+            DateTimeOffset start = testSpan.StartedAtUtc < windowStart ? windowStart : testSpan.StartedAtUtc;
+            DateTimeOffset endRaw = testSpan.EndedAtUtc ?? now;
+            DateTimeOffset end = endRaw > windowEnd ? windowEnd : endRaw;
+            if (end <= start)
+            {
+                continue;
+            }
+
+            AddDelta(start, 0, 0, 0, 0, 1);
+            AddDelta(end, 0, 0, 0, 0, -1);
         }
 
         List<TimelineConcurrencyPoint> series = [];
@@ -218,25 +267,34 @@ public sealed class TimelineAnalyticsService
         int waiting = 0;
         int merge = 0;
         int planReady = 0;
+        int activeTest = 0;
         int peakActive = 0;
+        int peakTest = 0;
         double weightedActiveSeconds = 0;
+        double weightedTestSeconds = 0;
         DateTimeOffset? prevTime = null;
 
-        foreach (KeyValuePair<DateTimeOffset, (int ActiveDelta, int WaitingDelta, int MergeDelta, int PlanReadyDelta)> entry in deltas)
+        foreach (var entry in deltas)
         {
             if (prevTime.HasValue)
             {
                 double dt = Math.Max(0, (entry.Key - prevTime.Value).TotalSeconds);
                 weightedActiveSeconds += active * dt;
+                weightedTestSeconds += activeTest * dt;
             }
 
             active = Math.Max(0, active + entry.Value.ActiveDelta);
             waiting = Math.Max(0, waiting + entry.Value.WaitingDelta);
             merge = Math.Max(0, merge + entry.Value.MergeDelta);
             planReady = Math.Max(0, planReady + entry.Value.PlanReadyDelta);
+            activeTest = Math.Max(0, activeTest + entry.Value.TestDelta);
             if (active > peakActive)
             {
                 peakActive = active;
+            }
+            if (activeTest > peakTest)
+            {
+                peakTest = activeTest;
             }
 
             series.Add(new TimelineConcurrencyPoint
@@ -245,12 +303,13 @@ public sealed class TimelineAnalyticsService
                 ActiveExecutionCount = active,
                 WaitingCount = waiting,
                 MergeQueuedCount = merge,
-                PlanReadyCount = planReady
+                PlanReadyCount = planReady,
+                ActiveTestCount = activeTest
             });
             prevTime = entry.Key;
         }
 
         double totalWindowSeconds = Math.Max(1, (windowEnd - windowStart).TotalSeconds);
-        return (series, peakActive, weightedActiveSeconds / totalWindowSeconds);
+        return (series, peakActive, weightedActiveSeconds / totalWindowSeconds, peakTest, weightedTestSeconds / totalWindowSeconds);
     }
 }

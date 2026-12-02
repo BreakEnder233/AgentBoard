@@ -101,9 +101,19 @@ export function mountBoardApp(transport: BoardTransport): void {
       ? `测试槽 ${testActive} / ${testMax} · 排队 ${testQueued}`
       : `测试槽 ${testActive} / ${testMax}`;
     if (testQueue) {
-      const runningText = testQueue.running.map(r => `#${r.taskId}(${r.kind})`).join(', ') || '无';
-      const queuedText = testQueue.queued.map(q => `#${q.taskId}(${q.kind})`).join(', ') || '无';
-      testBadgeEl.title = `运行中：${runningText}\n排队中：${queuedText}`;
+      const runningText = testQueue.running
+        .map(r => {
+          const stepPart = (r.totalStepCount || 0) > 0
+            ? ` ${r.currentStepIndex || (r.completedStepCount || 0) + 1}/${r.totalStepCount}`
+            : '';
+          const cmdPart = r.currentStepCommand ? `: ${r.currentStepCommand}` : '';
+          return `#${r.taskId}(${r.kind}${stepPart}${cmdPart})`;
+        })
+        .join('\n  ') || '无';
+      const queuedText = testQueue.queued
+        .map(q => `#${q.taskId}(${q.kind}, 第${q.queuePosition}位)`)
+        .join(', ') || '无';
+      testBadgeEl.title = `运行中：\n  ${runningText}\n排队中：${queuedText}`;
     }
     document.getElementById('adapterBadges')!.innerHTML = adapters
       .map(a => `<span class="pill ${a.isAvailable ? 'pill-ok' : 'pill-warn'}" title="${esc(a.statusSummary)}">${esc(a.name)}: ${a.isAvailable ? '就绪' : '未连'}</span>`)

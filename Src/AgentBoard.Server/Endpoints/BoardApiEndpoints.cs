@@ -90,6 +90,7 @@ public static class BoardApiEndpoints
             SessionWakeHub wakeHub,
             CollaborationWaitHub collabWakeHub,
             MergeWaitHub mergeWaitHub,
+            TestExecutionQueueService testQueueService,
             CancellationToken cancellationToken) =>
         {
             TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
@@ -121,7 +122,8 @@ public static class BoardApiEndpoints
                 collabWaiterConnected = collabWakeHub.HasActiveWaiter(taskId),
                 mergeWaiterConnected = mergeWaitHub.HasActiveWaiter(taskId),
                 pendingMergeRetry = mergeWaitHub.HasPendingRetry(taskId),
-                isStaleSession = boardService.Runtime.IsStaleSession(taskId)
+                isStaleSession = boardService.Runtime.IsStaleSession(taskId),
+                latestTestRun = testQueueService.GetLatestRunForTask(taskId)
             });
         });
 

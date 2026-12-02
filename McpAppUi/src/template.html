@@ -249,6 +249,71 @@
     }
     .subtask-progress-fill.is-done { background: var(--ok); }
     .subtask-progress-fill.is-warn { background: var(--warn); }
+    .test-progress-box {
+      margin-top: 6px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg) 72%, transparent);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .test-progress-box.is-running { border-color: color-mix(in srgb, #a855f7 55%, var(--border)); }
+    .test-progress-box.is-queued { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+    .test-progress-box.is-pass { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+    .test-progress-box.is-fail { border-color: color-mix(in srgb, var(--err) 55%, var(--border)); }
+    .test-progress-detail { margin-top: 0; padding: 8px 10px; }
+    .test-progress-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text);
+    }
+    .test-progress-meta {
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .test-progress-cmd {
+      font-family: Consolas, monospace;
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .test-progress-fill {
+      display: block;
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .test-progress-fill.is-running { background: linear-gradient(90deg, #a855f7, #6366f1); }
+    .test-progress-fill.is-merge { background: linear-gradient(90deg, #22d3ee, #3b82f6); }
+    .test-progress-fill.is-done { background: var(--ok); }
+    .test-progress-fill.is-fail { background: var(--err); }
+    .test-step-list {
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .test-step-item {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-family: Consolas, monospace;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--surface) 75%, transparent);
+    }
+    .test-step-item.is-pass { color: var(--ok); }
+    .test-step-item.is-fail { color: var(--err); }
     .subtask-progress-inline {
       display: inline-flex;
       align-items: center;

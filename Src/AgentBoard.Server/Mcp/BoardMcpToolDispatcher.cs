@@ -390,7 +390,8 @@ public sealed class BoardMcpToolDispatcher
             collabWaiterConnected = _collabWaitHub?.HasActiveWaiter(taskId) ?? false,
             mergeWaiterConnected = _mergeWaitHub?.HasActiveWaiter(taskId) ?? false,
             pendingMergeRetry = _mergeWaitHub?.HasPendingRetry(taskId) ?? false,
-            isStaleSession = _boardService.Runtime.IsStaleSession(taskId)
+            isStaleSession = _boardService.Runtime.IsStaleSession(taskId),
+            latestTestRun = _testQueueService?.GetLatestRunForTask(taskId)
         };
     }
 

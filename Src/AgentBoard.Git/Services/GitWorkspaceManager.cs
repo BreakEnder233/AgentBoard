@@ -265,10 +265,14 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 }
                 else
                 {
-                    async Task<MergeExecutionResult?> RunVerifyCommandsAsync(CancellationToken ct)
+                    async Task<MergeExecutionResult?> RunVerifyCommandsAsync(
+                        CancellationToken ct,
+                        Action<int, int, string>? reportProgress)
                     {
-                        foreach (string verifyCommand in verifyCommands)
+                        for (int i = 0; i < verifyCommands.Count; i++)
                         {
+                            string verifyCommand = verifyCommands[i];
+                            reportProgress?.Invoke(i, verifyCommands.Count, verifyCommand);
                             logBuilder.AppendLine($"[验证] {verifyCommand}");
                             CommandExecutionResult verifyResult = await _processRunner.RunShellCommandAsync(
                                 verifyCommand,
@@ -285,6 +289,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                             {
                                 return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{verifyCommand}", logBuilder.ToString(), baseHeadHash);
                             }
+
+                            reportProgress?.Invoke(i + 1, verifyCommands.Count, verifyCommand);
                         }
 
                         return null;
@@ -295,9 +301,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                             task.Id,
                             task.Title,
                             task.VerifyPreset,
-                            RunVerifyCommandsAsync,
+                            (ct, reportProgress) => RunVerifyCommandsAsync(ct, reportProgress),
                             cancellationToken).ConfigureAwait(false)
-                        : await RunVerifyCommandsAsync(cancellationToken).ConfigureAwait(false);
+                        : await RunVerifyCommandsAsync(cancellationToken, null).ConfigureAwait(false);
 
                     if (verifyFailure is not null)
                     {

@@ -1,7 +1,7 @@
 import type { TagItem, TimelineReport } from '../types';
 import { STAGE_COLORS, STATUS_LABELS, esc, formatDuration, formatShortTime, formatTime } from '../utils';
 
-type SeriesKey = 'active' | 'waiting' | 'merge' | 'planReady';
+type SeriesKey = 'active' | 'test' | 'waiting' | 'merge' | 'planReady';
 type ConcurrencyPoint = TimelineReport['concurrencySeries'][number];
 
 interface SeriesConfig {
@@ -24,6 +24,15 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
     fillArea: 'rgba(79,140,255,0.16)',
     swatchClass: 'legend-swatch',
     pick: (p) => p.activeExecutionCount
+  },
+  {
+    key: 'test',
+    label: '测试并发槽',
+    color: '#a855f7',
+    strokeWidth: 2.2,
+    fillArea: 'rgba(168,85,247,0.14)',
+    swatchClass: 'legend-swatch',
+    pick: (p) => p.activeTestCount ?? 0
   },
   {
     key: 'waiting',
@@ -77,6 +86,8 @@ export function renderTimelineView(
   const kpiCards = [
     { label: '峰值活跃并发', value: `${report.peakActiveConcurrency} / ${report.maxConcurrency}`, accent: 'var(--accent)' },
     { label: '平均活跃并发', value: String(report.averageActiveConcurrency), accent: 'var(--ok)' },
+    { label: '峰值测试并发', value: `${report.peakTestConcurrency ?? 0} / ${report.maxConcurrentTestRuns ?? 2}`, accent: '#a855f7' },
+    { label: '平均测试并发', value: String(report.averageTestConcurrency ?? 0), accent: '#c084fc' },
     { label: '窗口内工单数', value: String(report.tasks.length), accent: 'var(--text)' },
     ...report.stageSummaries
       .filter(s => ['Queued', 'Planning', 'PlanReady', 'Running', 'Waiting', 'MergeQueued'].includes(s.status))
@@ -247,10 +258,10 @@ function mountConcurrencyChart(
   const visibleConfigs = SERIES_CONFIGS.filter(cfg => !hiddenSeries.has(cfg.key));
 
   const maxSeriesVal = series.reduce(
-    (m, p) => Math.max(m, p.activeExecutionCount, p.waitingCount, p.mergeQueuedCount, p.planReadyCount),
+    (m, p) => Math.max(m, p.activeExecutionCount, p.activeTestCount ?? 0, p.waitingCount, p.mergeQueuedCount, p.planReadyCount),
     0
   );
-  const maxY = Math.max(report.maxConcurrency + 1, maxSeriesVal + 1, 2);
+  const maxY = Math.max(report.maxConcurrency + 1, (report.maxConcurrentTestRuns ?? 0) + 1, maxSeriesVal + 1, 2);
 
   const xOfMs = (ms: number) => padL + ((ms - startMs) / spanMs) * plotW;
   const yOfVal = (v: number) => padT + plotH - (v / maxY) * plotH;

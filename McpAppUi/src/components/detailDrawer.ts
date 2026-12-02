@@ -12,6 +12,7 @@ import {
   showToast
 } from '../utils';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
+import { renderDetailTestProgressSection } from './testProgressBar';
 
 export interface DetailDrawerCallbacks {
   onRefresh: () => Promise<void>;
@@ -203,9 +204,12 @@ export function renderDetailDrawer(
     ? `<div class="task-id" style="margin-top:4px;">共关联 ${allSessionIds.length} 个会话（归档时将一并处理）：${allSessionIds.map(s => `<code>${esc(s)}</code>`).join('、')}</div>`
     : '';
 
+  const testProgressHtml = renderDetailTestProgressSection(payload.latestTestRun);
+
   document.getElementById('detailBody')!.innerHTML = `
     <div class="action-bar">${actions.join('')}</div>
     ${warnings.join('')}
+    ${testProgressHtml}
 
     <div class="section">
       <h3>需求描述</h3>

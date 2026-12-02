@@ -10,7 +10,7 @@ public interface ITestSlotCoordinator
         long taskId,
         string taskTitle,
         string verifyPreset,
-        Func<CancellationToken, Task<T>> action,
+        Func<CancellationToken, Action<int, int, string>, Task<T>> action,
         CancellationToken cancellationToken);
 
     bool TryFindReusableVerifiedTree(

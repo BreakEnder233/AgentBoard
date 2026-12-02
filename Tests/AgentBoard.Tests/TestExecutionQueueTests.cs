@@ -89,10 +89,12 @@ public sealed class TestExecutionQueueTests : IDisposable
             999,
             "合并插队单",
             "default",
-            async _ =>
+            async (_, reportProgress) =>
             {
+                reportProgress(0, 2, "dotnet build");
                 mergeSlotEntered.TrySetResult(true);
                 await releaseMergeSlot.Task;
+                reportProgress(2, 2, "dotnet test");
                 return "merged-ok";
             },
             CancellationToken.None);
@@ -192,6 +194,49 @@ public sealed class TestExecutionQueueTests : IDisposable
 
         using JsonDocument queueResp = await CallToolAsync(mcp, "board_get_test_queue", new { });
         Assert.Equal(4, queueResp.RootElement.GetProperty("maxConcurrentTestRuns").GetInt32());
+    }
+
+    // 行为: AgentBoard/托管测试与合并验证实时上报步骤进度并持久化测试并发时段供并行度曲线统计
+    [Fact]
+    public async Task TestProgressAndTimeline_TracksLiveStepProgressAndTestConcurrencyCurve()
+    {
+        SqliteTaskTimelineRepository timelineRepo = new(Path.Combine(_tempDir, "board.db"));
+        SqliteTagRepository tagRepo = new(Path.Combine(_tempDir, "board.db"));
+        TagService tagService = new(tagRepo, _notifier);
+        TimelineAnalyticsService timelineService = new(_repo, timelineRepo, tagService, _boardService.Runtime);
+
+        TestExecutionQueueService trackedQueue = new(
+            _boardService,
+            _runner,
+            _notifier,
+            NullLogger<TestExecutionQueueService>.Instance,
+            timelineRepo);
+
+        TaskItem t1 = CreateRunningTask("进度与曲线单1", priority: 50);
+        TaskItem t2 = CreateRunningTask("进度与曲线单2", priority: 50);
+
+        DateTimeOffset windowStart = DateTimeOffset.UtcNow.AddSeconds(-1);
+        TestRunRecord r1 = trackedQueue.EnqueueTaskTestRun(t1.Id);
+        TestRunRecord r2 = trackedQueue.EnqueueTaskTestRun(t2.Id);
+        await _runner.WaitUntilStartedCountAsync(2);
+
+        TestRunRecord? live1 = trackedQueue.GetLatestRunForTask(t1.Id);
+        Assert.NotNull(live1);
+        Assert.Equal(Enum_TestRunStatus.Running, live1!.Status);
+        Assert.Equal(1, live1.TotalStepCount);
+        Assert.Equal(1, live1.CurrentStepIndex);
+        Assert.Equal("echo verify-step", live1.CurrentStepCommand);
+
+        await Task.Delay(50);
+        _runner.ReleaseAll();
+        await trackedQueue.WaitForCompletionAsync(r1.RunId, CancellationToken.None);
+        await trackedQueue.WaitForCompletionAsync(r2.RunId, CancellationToken.None);
+
+        TimelineReport report = timelineService.BuildReport(windowStart, DateTimeOffset.UtcNow.AddSeconds(1));
+        Assert.Equal(2, report.MaxConcurrentTestRuns);
+        Assert.Equal(2, report.PeakTestConcurrency);
+        Assert.True(report.AverageTestConcurrency > 0);
+        Assert.Contains(report.ConcurrencySeries, p => p.ActiveTestCount == 2);
     }
 
     private TaskItem CreateRunningTask(string title, int priority)
