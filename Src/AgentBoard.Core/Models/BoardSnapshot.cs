@@ -6,6 +6,7 @@ public sealed class BoardSnapshot
     public required string RepositoryRoot { get; init; }
     public required string BaseBranch { get; init; }
     public required int MaxConcurrency { get; init; }
+    public int MaxConcurrentTestRuns { get; init; }
     public required int ActiveSlotCount { get; init; }
     public bool DispatchPaused { get; init; }
     public required int TotalTaskCount { get; init; }

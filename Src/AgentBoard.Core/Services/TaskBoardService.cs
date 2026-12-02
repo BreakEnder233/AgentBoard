@@ -57,6 +57,7 @@ public sealed class TaskBoardService
             RepositoryRoot = _config.RepositoryRoot,
             BaseBranch = _config.BaseBranch,
             MaxConcurrency = _runtimeController.EffectiveMaxConcurrency,
+            MaxConcurrentTestRuns = _runtimeController.EffectiveMaxConcurrentTestRuns,
             ActiveSlotCount = activeSlots,
             DispatchPaused = _runtimeController.DispatchPaused,
             TotalTaskCount = allTasks.Count,
@@ -778,7 +779,9 @@ public sealed class TaskBoardService
         IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
         return tasks
             .Where(task => task.Status == Enum_TaskStatus.MergeQueued)
-            .OrderByDescending(task => task.Priority)
+            .OrderByDescending(task => task.RetryCount > 0 || task.UpstreamConflictRetryCount > 0 ? 1 : 0)
+            .ThenByDescending(task => task.UpstreamConflictRetryCount + task.RetryCount)
+            .ThenByDescending(task => task.Priority)
             .ThenBy(task => task.UpdatedAtUtc)
             .FirstOrDefault();
     }

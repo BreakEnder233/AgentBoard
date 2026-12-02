@@ -31,7 +31,9 @@ public sealed class BoardMcpToolDispatcher
     private readonly ModelCatalogService? _modelCatalog;
     private readonly CollaborationWaitHub? _collabWaitHub;
     private readonly MergeWaitHub? _mergeWaitHub;
+    private readonly TestExecutionQueueService? _testQueueService;
     private readonly BoardMcpCollaborationHandler _collabHandler;
+    private readonly BoardMcpTestHandler _testHandler;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
     private DateTime _cachedHtmlWriteUtc;
@@ -48,7 +50,8 @@ public sealed class BoardMcpToolDispatcher
         ModelCatalogService? modelCatalog = null,
         CollaborationWaitHub? collabWaitHub = null,
         ScheduledTaskService? scheduledTaskService = null,
-        MergeWaitHub? mergeWaitHub = null)
+        MergeWaitHub? mergeWaitHub = null,
+        TestExecutionQueueService? testQueueService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -58,6 +61,7 @@ public sealed class BoardMcpToolDispatcher
         _modelCatalog = modelCatalog;
         _collabWaitHub = collabWaitHub;
         _mergeWaitHub = mergeWaitHub;
+        _testQueueService = testQueueService;
         _collabHandler = new BoardMcpCollaborationHandler(
             boardService,
             coordinator,
@@ -66,7 +70,9 @@ public sealed class BoardMcpToolDispatcher
             messageService,
             modelCatalog,
             collabWaitHub,
-            scheduledTaskService);
+            scheduledTaskService,
+            testQueueService);
+        _testHandler = new BoardMcpTestHandler(testQueueService);
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -235,6 +241,8 @@ public sealed class BoardMcpToolDispatcher
                 "board_force_wake" => _collabHandler.HandleForceWake(args),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 "board_manage_schedules" => _collabHandler.HandleManageSchedules(args),
+                "board_run_tests" => _testHandler.HandleRunTests(args),
+                "board_get_test_queue" => _testHandler.HandleGetTestQueue(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
 
@@ -279,6 +287,7 @@ public sealed class BoardMcpToolDispatcher
             connectedCollabWaiterTaskIds = _collabWaitHub?.GetConnectedCallerTaskIds().ToList() ?? [],
             connectedMergeWaiterTaskIds = _mergeWaitHub?.GetConnectedTaskIds().ToList() ?? [],
             pendingMergeRetryTaskIds = _mergeWaitHub?.GetPendingRetryTaskIds().ToList() ?? [],
+            testQueue = _testQueueService?.GetSnapshot(),
             config = new
             {
                 _boardService.Config.DefaultAdapter,

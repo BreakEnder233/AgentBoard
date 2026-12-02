@@ -19,6 +19,7 @@ internal sealed class BoardMcpCollaborationHandler
     private readonly ModelCatalogService? _modelCatalog;
     private readonly CollaborationWaitHub? _collabWaitHub;
     private readonly ScheduledTaskService? _scheduledTaskService;
+    private readonly TestExecutionQueueService? _testQueueService;
 
     public BoardMcpCollaborationHandler(
         TaskBoardService boardService,
@@ -28,7 +29,8 @@ internal sealed class BoardMcpCollaborationHandler
         TaskMessageService? messageService,
         ModelCatalogService? modelCatalog,
         CollaborationWaitHub? collabWaitHub,
-        ScheduledTaskService? scheduledTaskService = null)
+        ScheduledTaskService? scheduledTaskService = null,
+        TestExecutionQueueService? testQueueService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -38,6 +40,7 @@ internal sealed class BoardMcpCollaborationHandler
         _modelCatalog = modelCatalog;
         _collabWaitHub = collabWaitHub;
         _scheduledTaskService = scheduledTaskService;
+        _testQueueService = testQueueService;
     }
 
     public object HandleManageTags(JsonElement args)
@@ -216,11 +219,18 @@ internal sealed class BoardMcpCollaborationHandler
     {
         bool? dispatchPaused = McpJsonArgReader.GetBool(args, "dispatchPaused");
         int? maxConcurrency = McpJsonArgReader.GetInt(args, "maxConcurrency");
-        _boardService.Runtime.UpdateRuntimeSettings(dispatchPaused, maxConcurrency);
+        int? maxConcurrentTestRuns = McpJsonArgReader.GetInt(args, "maxConcurrentTestRuns");
+        _boardService.Runtime.UpdateRuntimeSettings(dispatchPaused, maxConcurrency, maxConcurrentTestRuns);
+        if (maxConcurrentTestRuns.HasValue)
+        {
+            _testQueueService?.NotifyConcurrencyLimitChanged();
+        }
+
         return new
         {
             dispatchPaused = _boardService.Runtime.DispatchPaused,
-            maxConcurrency = _boardService.Runtime.EffectiveMaxConcurrency
+            maxConcurrency = _boardService.Runtime.EffectiveMaxConcurrency,
+            maxConcurrentTestRuns = _boardService.Runtime.EffectiveMaxConcurrentTestRuns
         };
     }
 

@@ -1,0 +1,353 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
+using AgentBoard.Git.Models;
+using AgentBoard.Git.Services;
+using AgentBoard.Server.Mcp;
+using AgentBoard.Server.Services;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AgentBoard.Tests;
+
+public sealed class TestExecutionQueueTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly BoardProjectConfig _config;
+    private readonly BoardChangeNotifier _notifier = new();
+    private readonly SqliteTaskRepository _repo;
+    private readonly TaskBoardService _boardService;
+    private readonly ControlledProcessRunner _runner = new();
+    private readonly TestExecutionQueueService _testQueue;
+
+    public TestExecutionQueueTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), "AgentBoardTestQueueTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+
+        _config = new BoardProjectConfig
+        {
+            RepositoryName = "TestQueueRepo",
+            RepositoryRoot = _tempDir,
+            DataDirectory = _tempDir,
+            MaxConcurrency = 8,
+            MaxConcurrentTestRuns = 2,
+            VerifyCommands = ["echo verify-step"]
+        };
+
+        _repo = new SqliteTaskRepository(Path.Combine(_tempDir, "board.db"));
+        _repo.Initialize();
+        _boardService = new TaskBoardService(_repo, _config, _notifier);
+        _testQueue = new TestExecutionQueueService(
+            _boardService,
+            _runner,
+            _notifier,
+            NullLogger<TestExecutionQueueService>.Instance);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // 忽略临时目录释放延迟。
+        }
+    }
+
+    // 行为: AgentBoard/托管测试队列严格限制并发槽位，允许合并验证与重试工单插队但不顶替运行中任务
+    [Fact]
+    public async Task TestQueue_LimitsConcurrency_PrioritizesMergeAndRetry_WithoutPreemptingRunning()
+    {
+        TaskItem t1 = CreateRunningTask("开发单1", priority: 50);
+        TaskItem t2 = CreateRunningTask("开发单2", priority: 50);
+        TaskItem t3 = CreateRunningTask("普通排队单3", priority: 80);
+        TaskItem tRetry = CreateRunningTask("合并失败重试单", priority: 40);
+        _boardService.MarkSubmittedForMerge(tRetry.Id, "提交");
+        _boardService.MarkMergeRetryNeededWithOutcome(tRetry.Id, "rebase 冲突", "conflict", Enum_MergeFailureKind.RebaseConflict, "base-1");
+
+        TestRunRecord r1 = _testQueue.EnqueueTaskTestRun(t1.Id);
+        TestRunRecord r2 = _testQueue.EnqueueTaskTestRun(t2.Id);
+        await _runner.WaitUntilStartedCountAsync(2);
+
+        TestRunRecord r3 = _testQueue.EnqueueTaskTestRun(t3.Id);
+        TestRunRecord rRetry = _testQueue.EnqueueTaskTestRun(tRetry.Id);
+
+        TaskCompletionSource<bool> mergeSlotEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> releaseMergeSlot = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string> mergeTask = _testQueue.RunWithMergeVerifySlotAsync(
+            999,
+            "合并插队单",
+            "default",
+            async _ =>
+            {
+                mergeSlotEntered.TrySetResult(true);
+                await releaseMergeSlot.Task;
+                return "merged-ok";
+            },
+            CancellationToken.None);
+
+        TestQueueSnapshot snap = _testQueue.GetSnapshot();
+        Assert.Equal(2, snap.ActiveCount);
+        Assert.Equal(3, snap.QueuedCount);
+        Assert.Equal(Enum_TestRunKind.MergeVerify, snap.Queued[0].Kind);
+        Assert.Equal(tRetry.Id, snap.Queued[1].TaskId);
+        Assert.Equal(t3.Id, snap.Queued[2].TaskId);
+        Assert.False(mergeSlotEntered.Task.IsCompleted);
+
+        // 放行 t1：MergeVerify 插队拿到槽位，t2 未被顶替仍在运行
+        _runner.ReleaseWorkdir(t1.WorktreePath!);
+        await mergeSlotEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(Enum_TestRunStatus.Succeeded, (await _testQueue.WaitForCompletionAsync(r1.RunId, CancellationToken.None))!.Status);
+        Assert.Equal(Enum_TestRunStatus.Running, _testQueue.GetRun(r2.RunId)!.Status);
+
+        // 释放合并槽：重试工单 tRetry 优先于普通工单 t3 拿到槽位
+        releaseMergeSlot.TrySetResult(true);
+        Assert.Equal("merged-ok", await mergeTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await _runner.WaitUntilWorkdirStartedAsync(tRetry.WorktreePath!);
+        Assert.Equal(Enum_TestRunStatus.Queued, _testQueue.GetRun(r3.RunId)!.Status);
+
+        // 动态调大并发到 3：t3 立刻拉起执行
+        _boardService.Runtime.UpdateRuntimeSettings(null, null, maxConcurrentTestRuns: 3);
+        _testQueue.NotifyConcurrencyLimitChanged();
+        await _runner.WaitUntilWorkdirStartedAsync(t3.WorktreePath!);
+
+        _runner.ReleaseAll();
+        Assert.Equal(Enum_TestRunStatus.Succeeded, (await _testQueue.WaitForCompletionAsync(r2.RunId, CancellationToken.None))!.Status);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, (await _testQueue.WaitForCompletionAsync(rRetry.RunId, CancellationToken.None))!.Status);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, (await _testQueue.WaitForCompletionAsync(r3.RunId, CancellationToken.None))!.Status);
+    }
+
+    // 行为: AgentBoard/合并队列中曾失败或上游冲突退回的工单优先于新提交工单出队
+    [Fact]
+    public void PeekNextMergeTask_PrioritizesPreviouslyFailedOrConflictedTasks()
+    {
+        TaskItem freshHigh = CreateRunningTask("首次高优单", priority: 100);
+        TaskItem retriedOnce = CreateRunningTask("重试一次单", priority: 50);
+        TaskItem retriedTwice = CreateRunningTask("上游冲突两次单", priority: 30);
+
+        _boardService.MarkSubmittedForMerge(retriedOnce.Id, "首次提交");
+        _boardService.MarkMergeRetryNeededWithOutcome(retriedOnce.Id, "测试失败", "log", Enum_MergeFailureKind.VerifyFailed, "h1");
+
+        _boardService.MarkSubmittedForMerge(retriedTwice.Id, "首次提交");
+        _boardService.MarkMergeRetryNeededWithOutcome(retriedTwice.Id, "冲突1", "log", Enum_MergeFailureKind.RebaseConflict, "h1");
+        _boardService.MarkSubmittedForMerge(retriedTwice.Id, "二次提交");
+        _boardService.MarkMergeRetryNeededWithOutcome(retriedTwice.Id, "冲突2", "log", Enum_MergeFailureKind.RebaseConflict, "h2");
+
+        _boardService.MarkSubmittedForMerge(freshHigh.Id, "首次提交");
+        _boardService.MarkSubmittedForMerge(retriedOnce.Id, "修复重提");
+        _boardService.MarkSubmittedForMerge(retriedTwice.Id, "修复重提");
+
+        Assert.Equal(retriedTwice.Id, _boardService.PeekNextMergeTask()!.Id);
+        _boardService.MarkMergeSucceeded(retriedTwice.Id, "commit-a");
+
+        Assert.Equal(retriedOnce.Id, _boardService.PeekNextMergeTask()!.Id);
+        _boardService.MarkMergeSucceeded(retriedOnce.Id, "commit-b");
+
+        Assert.Equal(freshHigh.Id, _boardService.PeekNextMergeTask()!.Id);
+    }
+
+    // 行为: AgentBoard/MCP托管测试工具可提交队列、查询队列快照并热更新测试并发上限
+    [Fact]
+    public async Task McpTestTools_EnqueueQueryAndUpdateTestConcurrencyLimit()
+    {
+        TaskItem task = CreateRunningTask("MCP测试工具单", priority: 50);
+        _runner.AutoComplete = true;
+
+        HarnessAdapterRegistry registry = new([new NoopAdapter()]);
+        SessionWakeHub wakeHub = new(_notifier);
+        TaskExecutionCoordinator coordinator = new(
+            _boardService,
+            new NoopGitManager(),
+            registry,
+            wakeHub,
+            NullLogger<TaskExecutionCoordinator>.Instance);
+        BoardMcpToolDispatcher mcp = new(
+            _boardService,
+            coordinator,
+            registry,
+            wakeHub,
+            testQueueService: _testQueue);
+
+        using JsonDocument runResp = await CallToolAsync(mcp, "board_run_tests", new { taskId = task.Id, verifyPreset = "default" });
+        string runId = runResp.RootElement.GetProperty("runId").GetString()!;
+        Assert.Contains($"--wait-test {runId}", runResp.RootElement.GetProperty("waitTestCommand").GetString());
+
+        TestRunRecord? completed = await _testQueue.WaitForCompletionAsync(runId, CancellationToken.None);
+        Assert.NotNull(completed);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, completed!.Status);
+
+        using JsonDocument runtimeResp = await CallToolAsync(mcp, "board_update_runtime", new { maxConcurrentTestRuns = 4 });
+        Assert.Equal(4, runtimeResp.RootElement.GetProperty("maxConcurrentTestRuns").GetInt32());
+
+        using JsonDocument queueResp = await CallToolAsync(mcp, "board_get_test_queue", new { });
+        Assert.Equal(4, queueResp.RootElement.GetProperty("maxConcurrentTestRuns").GetInt32());
+    }
+
+    private TaskItem CreateRunningTask(string title, int priority)
+    {
+        TaskItem created = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = title,
+            Priority = priority,
+            PublishImmediately = true
+        });
+        TaskItem claimed = _boardService.TryClaimNextQueuedTask(_ => true)!;
+        string wtDir = Path.Combine(_tempDir, $"wt-{claimed.Id}");
+        Directory.CreateDirectory(wtDir);
+        return _boardService.BindExecutionContext(claimed.Id, $"sess-{claimed.Id}", title, $"task/t-{claimed.Id}", wtDir);
+    }
+
+    private static async Task<JsonDocument> CallToolAsync(BoardMcpToolDispatcher mcp, string name, object arguments)
+    {
+        string body = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "tools/call",
+            @params = new { name, arguments }
+        });
+        string? raw = await mcp.HandleJsonRpcAsync(body, CancellationToken.None);
+        using JsonDocument envelope = JsonDocument.Parse(raw!);
+        JsonElement result = envelope.RootElement.GetProperty("result");
+        Assert.False(result.GetProperty("isError").GetBoolean(), result.GetRawText());
+        return JsonDocument.Parse(result.GetProperty("structuredContent").GetRawText());
+    }
+
+    private sealed class ControlledProcessRunner : IProcessRunner
+    {
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _startedByWorkdir = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _releaseByWorkdir = new(StringComparer.OrdinalIgnoreCase);
+        private int _startedCount;
+        private readonly List<(int Target, TaskCompletionSource<bool> Tcs)> _countWaiters = [];
+        private readonly Lock _lock = new();
+
+        public bool AutoComplete { get; set; }
+
+        public Task WaitUntilStartedCountAsync(int target)
+        {
+            lock (_lock)
+            {
+                if (_startedCount >= target)
+                {
+                    return Task.CompletedTask;
+                }
+
+                TaskCompletionSource<bool> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _countWaiters.Add((target, tcs));
+                return tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        public Task WaitUntilWorkdirStartedAsync(string workdir)
+        {
+            return _startedByWorkdir
+                .GetOrAdd(workdir, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        public void ReleaseWorkdir(string workdir)
+        {
+            _releaseByWorkdir
+                .GetOrAdd(workdir, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .TrySetResult(true);
+        }
+
+        public void ReleaseAll()
+        {
+            AutoComplete = true;
+            foreach (TaskCompletionSource<bool> tcs in _releaseByWorkdir.Values)
+            {
+                tcs.TrySetResult(true);
+            }
+        }
+
+        public Task<CommandExecutionResult> RunAsync(
+            string executable,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            // 供 git status / rev-parse 快速返回
+            string output = arguments.Count > 0 && arguments[0] == "status" ? string.Empty : "mock-hash";
+            return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = output });
+        }
+
+        public async Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            _startedByWorkdir
+                .GetOrAdd(workingDirectory, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .TrySetResult(true);
+
+            lock (_lock)
+            {
+                _startedCount++;
+                foreach ((int target, TaskCompletionSource<bool> tcs) in _countWaiters)
+                {
+                    if (_startedCount >= target)
+                    {
+                        tcs.TrySetResult(true);
+                    }
+                }
+            }
+
+            if (!AutoComplete)
+            {
+                TaskCompletionSource<bool> gate = _releaseByWorkdir
+                    .GetOrAdd(workingDirectory, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
+                await gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" };
+        }
+    }
+
+    private sealed class NoopAdapter : IHarnessAdapter
+    {
+        public string Name => "antigravity";
+        public bool IsAvailable => true;
+        public string StatusSummary => "ok";
+        public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken) =>
+            Task.FromResult(new AdapterLaunchResult { SessionId = "s", SessionTitle = request.SessionTitle, OpenHint = "s" });
+        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken) =>
+            Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Idle, OpenHint = sessionId });
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<bool> MarkSessionMergedAsync(string sessionId, long taskId, string? currentTitle, string mergedCommitHash, CancellationToken cancellationToken) =>
+            Task.FromResult(true);
+        public string BuildSessionOpenHint(string sessionId) => sessionId;
+    }
+
+    private sealed class NoopGitManager : IGitWorkspaceManager
+    {
+        public Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken) => Task.FromResult<string?>("h");
+        public Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken) =>
+            Task.FromResult(new WorktreeLease { BranchName = $"task/t-{taskId}", WorktreePath = Path.GetTempPath(), BaseCommitHash = "h" });
+        public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(new MergeExecutionResult { Succeeded = true, MergedCommitHash = "h" });
+        public Task<TaskCommitInspection> InspectTaskCommitsAsync(TaskItem task, int maxCommits, bool includeDiffStat, CancellationToken cancellationToken) =>
+            Task.FromResult(new TaskCommitInspection { TaskId = task.Id });
+        public Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult("h");
+        public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
+        public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken) => Task.FromResult(0);
+    }
+}

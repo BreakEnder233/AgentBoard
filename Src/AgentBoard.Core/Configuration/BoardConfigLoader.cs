@@ -41,6 +41,11 @@ public static class BoardConfigLoader
             config.MaxConcurrency = 1;
         }
 
+        config.MaxConcurrentTestRuns = Math.Clamp(
+            config.MaxConcurrentTestRuns,
+            BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS,
+            BoardCoreConsts.MAX_CONCURRENT_TEST_RUNS);
+
         if (config.MaxMergeRetries < 0)
         {
             config.MaxMergeRetries = 0;

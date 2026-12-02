@@ -149,12 +149,37 @@ export interface SubtaskProgressSummary {
   completionPercent: number;
 }
 
+export interface TestRunRecord {
+  runId: string;
+  taskId: number;
+  taskTitle: string;
+  kind: string;
+  verifyPreset: string;
+  filter?: string | null;
+  status: string;
+  queuePosition: number;
+  reusableForMerge?: boolean;
+  summary?: string | null;
+  errorMessage?: string | null;
+  logFilePath?: string | null;
+}
+
+export interface TestQueueSnapshot {
+  maxConcurrentTestRuns: number;
+  activeCount: number;
+  queuedCount: number;
+  running: TestRunRecord[];
+  queued: TestRunRecord[];
+  recentCompleted: TestRunRecord[];
+}
+
 export interface BoardPayload {
   snapshot: {
     repositoryName: string;
     repositoryRoot: string;
     baseBranch: string;
     maxConcurrency: number;
+    maxConcurrentTestRuns?: number;
     activeSlotCount: number;
     dispatchPaused: boolean;
     totalTaskCount: number;
@@ -172,6 +197,7 @@ export interface BoardPayload {
   connectedCollabWaiterTaskIds?: number[];
   connectedMergeWaiterTaskIds?: number[];
   pendingMergeRetryTaskIds?: number[];
+  testQueue?: TestQueueSnapshot | null;
   config: {
     defaultAdapter: string;
     defaultModel: string;

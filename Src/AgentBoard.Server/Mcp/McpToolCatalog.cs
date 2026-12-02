@@ -91,14 +91,15 @@ public static class McpToolCatalog
             new
             {
                 name = "board_update_runtime",
-                description = "运行期调整自动派发开关或并发上限（供看板界面调用）。",
+                description = "运行期调整自动派发开关、执行槽并发上限或托管测试并发上限（供看板界面调用）。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
                         dispatchPaused = new { type = "boolean", description = "是否暂停自动派发新任务" },
-                        maxConcurrency = new { type = "integer", description = "运行期并发上限（1-32）" }
+                        maxConcurrency = new { type = "integer", description = "运行期并发上限（1-32）" },
+                        maxConcurrentTestRuns = new { type = "integer", description = "运行期托管测试并发槽位上限（1-16，全量与合并验证共用）" }
                     }
                 },
                 _meta = appOnlyMeta
@@ -578,6 +579,36 @@ public static class McpToolCatalog
                         verifyPreset = new { type = "string" },
                         tagIds = new { type = "array", items = new { type = "integer" } },
                         publishImmediately = new { type = "boolean", description = "创建工单后是否立即发布进入调度（默认 true）" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_run_tests",
+                description = "将工单的构建/测试/质量检查任务托管给 AgentBoard 全局测试队列统一执行（受全局并发槽位限制，避免多 Agent 同时跑测打满 CPU）。返回 waitTestCommand，请立即以非守护后台命令运行并结束本轮零消耗等待。若在干净提交上通过完整预设，后续提交合并且主干未变时合并队列将直接复用结果跳过重复验证。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer", description = "工单编号" },
+                        verifyPreset = new { type = "string", description = "可选验证预设名（默认使用工单配置的 verifyPreset，如 default / fast / docs-only）" },
+                        filter = new { type = "string", description = "可选定向测试过滤表达式（传入后执行 dotnet build + dotnet test --filter，仅用于开发期快速回归）" },
+                        testTarget = new { type = "string", description = "可选测试解决方案或项目路径（仅配合 filter 使用，默认 Engine/GalaxyBox.sln）" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_get_test_queue",
+                description = "查询 AgentBoard 全局托管测试队列状态（运行中、排队中、最近完成记录与并发上限），或按 runId 查询单次运行详情。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        runId = new { type = "string", description = "可选单次托管测试运行编号，省略则返回完整队列快照" }
                     }
                 }
             }

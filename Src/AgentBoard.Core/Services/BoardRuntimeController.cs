@@ -1,4 +1,5 @@
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
 
 namespace AgentBoard.Core.Services;
 
@@ -9,6 +10,7 @@ public sealed class BoardRuntimeController
     private readonly Lock _lock = new();
     private bool _dispatchPaused;
     private int _effectiveMaxConcurrency;
+    private int _effectiveMaxConcurrentTestRuns;
     private readonly HashSet<long> _staleSessionTaskIds = [];
 
     public BoardRuntimeController(BoardProjectConfig config, BoardChangeNotifier notifier)
@@ -16,6 +18,10 @@ public sealed class BoardRuntimeController
         _config = config;
         _notifier = notifier;
         _effectiveMaxConcurrency = Math.Max(1, config.MaxConcurrency);
+        _effectiveMaxConcurrentTestRuns = Math.Clamp(
+            config.MaxConcurrentTestRuns,
+            BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS,
+            BoardCoreConsts.MAX_CONCURRENT_TEST_RUNS);
     }
 
     public bool DispatchPaused
@@ -40,6 +46,17 @@ public sealed class BoardRuntimeController
         }
     }
 
+    public int EffectiveMaxConcurrentTestRuns
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _effectiveMaxConcurrentTestRuns;
+            }
+        }
+    }
+
     public IReadOnlyList<long> GetStaleSessionTaskIds()
     {
         lock (_lock)
@@ -56,7 +73,7 @@ public sealed class BoardRuntimeController
         }
     }
 
-    public void UpdateRuntimeSettings(bool? dispatchPaused, int? maxConcurrency)
+    public void UpdateRuntimeSettings(bool? dispatchPaused, int? maxConcurrency, int? maxConcurrentTestRuns = null)
     {
         bool changed = false;
         lock (_lock)
@@ -73,6 +90,19 @@ public sealed class BoardRuntimeController
                 if (_effectiveMaxConcurrency != clamped)
                 {
                     _effectiveMaxConcurrency = clamped;
+                    changed = true;
+                }
+            }
+
+            if (maxConcurrentTestRuns.HasValue)
+            {
+                int clampedTests = Math.Clamp(
+                    maxConcurrentTestRuns.Value,
+                    BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS,
+                    BoardCoreConsts.MAX_CONCURRENT_TEST_RUNS);
+                if (_effectiveMaxConcurrentTestRuns != clampedTests)
+                {
+                    _effectiveMaxConcurrentTestRuns = clampedTests;
                     changed = true;
                 }
             }

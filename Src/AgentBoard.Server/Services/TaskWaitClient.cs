@@ -262,4 +262,104 @@ public static class TaskWaitClient
 
         return 0;
     }
+
+    public static async Task<int> RunTestWaitAsync(string serverBaseUrl, string runId, CancellationToken cancellationToken)
+    {
+        string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
+        string endpoint = $"{normalizedBaseUrl}/api/tests/{Uri.EscapeDataString(runId)}/wait";
+        using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                using HttpResponseMessage response = await httpClient.GetAsync(endpoint, cancellationToken).ConfigureAwait(false);
+                string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    Console.Error.WriteLine($"找不到托管测试运行记录 {runId}：{body}");
+                    return 2;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                using JsonDocument doc = JsonDocument.Parse(body);
+                JsonElement root = doc.RootElement;
+                long taskId = root.TryGetProperty("taskId", out JsonElement tidEl) ? tidEl.GetInt64() : 0;
+                string status = root.TryGetProperty("status", out JsonElement stEl) ? (stEl.GetString() ?? string.Empty) : string.Empty;
+                string preset = root.TryGetProperty("verifyPreset", out JsonElement prEl) ? (prEl.GetString() ?? string.Empty) : string.Empty;
+                string? filter = root.TryGetProperty("filter", out JsonElement flEl) && flEl.ValueKind == JsonValueKind.String ? flEl.GetString() : null;
+                string? summary = root.TryGetProperty("summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String ? sumEl.GetString() : null;
+                string? errorMessage = root.TryGetProperty("errorMessage", out JsonElement errEl) && errEl.ValueKind == JsonValueKind.String ? errEl.GetString() : null;
+                string? logFilePath = root.TryGetProperty("logFilePath", out JsonElement logEl) && logEl.ValueKind == JsonValueKind.String ? logEl.GetString() : null;
+                bool reusable = root.TryGetProperty("reusableForMerge", out JsonElement rEl) && rEl.ValueKind == JsonValueKind.True;
+
+                Console.WriteLine($"[AgentBoard] 工单 #{taskId} 托管测试结束（RunId={runId}, Status={status}, Preset={preset}{(string.IsNullOrWhiteSpace(filter) ? string.Empty : $", Filter={filter}")}）");
+                if (!string.IsNullOrWhiteSpace(summary))
+                {
+                    Console.WriteLine($"[AgentBoard] 摘要：{summary}");
+                }
+                if (reusable)
+                {
+                    Console.WriteLine("[AgentBoard] 该次验证在干净代码树上全部通过，若直接提交合并且主干无冲突推进，合并队列将直接复用本次结果跳过重复验证。");
+                }
+                if (!string.IsNullOrWhiteSpace(errorMessage) && !string.Equals(errorMessage, summary, StringComparison.Ordinal))
+                {
+                    Console.WriteLine($"[AgentBoard] 错误：{errorMessage}");
+                }
+                if (!string.IsNullOrWhiteSpace(logFilePath))
+                {
+                    Console.WriteLine($"[AgentBoard] 完整日志：{logFilePath}");
+                }
+
+                if (root.TryGetProperty("steps", out JsonElement stepsEl) && stepsEl.ValueKind == JsonValueKind.Array && stepsEl.GetArrayLength() > 0)
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("## 执行步骤明细");
+                    foreach (JsonElement step in stepsEl.EnumerateArray())
+                    {
+                        string cmd = step.TryGetProperty("command", out JsonElement cEl) ? (cEl.GetString() ?? string.Empty) : string.Empty;
+                        int exitCode = step.TryGetProperty("exitCode", out JsonElement ecEl) ? ecEl.GetInt32() : -1;
+                        long durationMs = step.TryGetProperty("durationMs", out JsonElement durEl) ? durEl.GetInt64() : 0;
+                        bool ok = step.TryGetProperty("succeeded", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.True;
+                        Console.WriteLine($"- [{(ok ? "PASS" : "FAIL")}] {cmd}（exit={exitCode}, {durationMs / 1000.0:F1}s）");
+                        if (!ok && step.TryGetProperty("outputSnippet", out JsonElement outEl) && outEl.ValueKind == JsonValueKind.String)
+                        {
+                            string snippet = outEl.GetString() ?? string.Empty;
+                            if (!string.IsNullOrWhiteSpace(snippet))
+                            {
+                                Console.WriteLine("```text");
+                                Console.WriteLine(snippet);
+                                Console.WriteLine("```");
+                            }
+                        }
+                    }
+                }
+
+                return 0;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return 0;
+            }
+            catch
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return 0;
+                }
+            }
+        }
+
+        return 0;
+    }
 }

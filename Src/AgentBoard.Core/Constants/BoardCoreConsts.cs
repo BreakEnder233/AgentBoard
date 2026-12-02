@@ -13,6 +13,14 @@ public static class BoardCoreConsts
     public const string DEFAULT_HOST = "127.0.0.1";
     public const int DEFAULT_PORT = 18490;
     public const int DEFAULT_MAX_CONCURRENCY = 8;
+    public const int DEFAULT_MAX_CONCURRENT_TEST_RUNS = 2;
+    public const int MIN_CONCURRENT_TEST_RUNS = 1;
+    public const int MAX_CONCURRENT_TEST_RUNS = 16;
+    public const int DEFAULT_TEST_QUEUE_RECENT_HISTORY_LIMIT = 30;
+    public const int TEST_PRIORITY_MERGE_RETRY_BOOST = 2000;
+    public const int TEST_PRIORITY_MERGE_RETRY_STEP = 10;
+    public const int TEST_PRIORITY_MERGE_VERIFY = 10000;
+    public const string DEFAULT_TEST_LOG_SUBDIR = "test-logs";
     public const int DEFAULT_MAX_MERGE_RETRIES = 2;
     public const int DEFAULT_MAX_UPSTREAM_CONFLICT_RETRIES = 10;
     public const int DEFAULT_PRIORITY = 50;

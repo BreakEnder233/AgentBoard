@@ -11,6 +11,7 @@ public sealed class BoardProjectConfig
     public bool AutoPush { get; set; } = true;
     public bool AutoMergeByDefault { get; set; } = true;
     public int MaxConcurrency { get; set; } = BoardCoreConsts.DEFAULT_MAX_CONCURRENCY;
+    public int MaxConcurrentTestRuns { get; set; } = BoardCoreConsts.DEFAULT_MAX_CONCURRENT_TEST_RUNS;
     public int MaxMergeRetries { get; set; } = BoardCoreConsts.DEFAULT_MAX_MERGE_RETRIES;
     public int MaxUpstreamConflictRetries { get; set; } = BoardCoreConsts.DEFAULT_MAX_UPSTREAM_CONFLICT_RETRIES;
     public int MaxSubtaskDepth { get; set; } = BoardCoreConsts.MAX_SUBTASK_DEPTH;

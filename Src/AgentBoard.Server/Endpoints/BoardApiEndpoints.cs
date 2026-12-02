@@ -21,7 +21,8 @@ public static class BoardApiEndpoints
             ModelCatalogService modelCatalog,
             SessionWakeHub wakeHub,
             CollaborationWaitHub collabWakeHub,
-            MergeWaitHub mergeWaitHub) =>
+            MergeWaitHub mergeWaitHub,
+            TestExecutionQueueService testQueueService) =>
         {
             TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
             BoardSnapshot snapshot = boardService.GetBoardSnapshot(filter);
@@ -41,6 +42,7 @@ public static class BoardApiEndpoints
                 connectedCollabWaiterTaskIds = collabWakeHub.GetConnectedCallerTaskIds().ToList(),
                 connectedMergeWaiterTaskIds = mergeWaitHub.GetConnectedTaskIds().ToList(),
                 pendingMergeRetryTaskIds = mergeWaitHub.GetPendingRetryTaskIds().ToList(),
+                testQueue = testQueueService.GetSnapshot(),
                 config = new
                 {
                     boardService.Config.DefaultAdapter,
@@ -54,14 +56,26 @@ public static class BoardApiEndpoints
             });
         });
 
-        app.MapPut("/api/runtime", (RuntimeSettingsApiRequest request, TaskBoardService boardService) =>
+        app.MapPut("/api/runtime", (
+            RuntimeSettingsApiRequest request,
+            TaskBoardService boardService,
+            TestExecutionQueueService testQueueService) =>
             ExecuteSafe(() =>
             {
-                boardService.Runtime.UpdateRuntimeSettings(request.DispatchPaused, request.MaxConcurrency);
+                boardService.Runtime.UpdateRuntimeSettings(
+                    request.DispatchPaused,
+                    request.MaxConcurrency,
+                    request.MaxConcurrentTestRuns);
+                if (request.MaxConcurrentTestRuns.HasValue)
+                {
+                    testQueueService.NotifyConcurrencyLimitChanged();
+                }
+
                 return Results.Ok(new
                 {
                     dispatchPaused = boardService.Runtime.DispatchPaused,
-                    maxConcurrency = boardService.Runtime.EffectiveMaxConcurrency
+                    maxConcurrency = boardService.Runtime.EffectiveMaxConcurrency,
+                    maxConcurrentTestRuns = boardService.Runtime.EffectiveMaxConcurrentTestRuns
                 });
             }));
 

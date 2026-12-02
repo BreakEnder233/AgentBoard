@@ -13,12 +13,17 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
     private readonly GitCommitInspector _commitInspector;
+    private readonly ITestSlotCoordinator? _testSlotCoordinator;
     private readonly SemaphoreSlim _gitMutationLock = new(1, 1);
 
-    public GitWorkspaceManager(BoardProjectConfig config, IProcessRunner processRunner)
+    public GitWorkspaceManager(
+        BoardProjectConfig config,
+        IProcessRunner processRunner,
+        ITestSlotCoordinator? testSlotCoordinator = null)
     {
         _config = config;
         _processRunner = processRunner;
+        _testSlotCoordinator = testSlotCoordinator;
         _commitInspector = new GitCommitInspector(config, processRunner);
     }
 
@@ -240,29 +245,59 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 return Fail(Enum_MergeFailureKind.RebaseConflict, $"将分支 {task.BranchName} 变基到 {baseRef} 时发生冲突。", logBuilder.ToString(), baseHeadHash);
             }
 
-            IReadOnlyList<string> verifyCommands = _config.ResolveVerifyCommands(task.VerifyPreset);
-            foreach (string verifyCommand in verifyCommands)
+            List<string> verifyCommands = _config
+                .ResolveVerifyCommands(task.VerifyPreset)
+                .Where(cmd => !string.IsNullOrWhiteSpace(cmd))
+                .ToList();
+            if (verifyCommands.Count > 0)
             {
-                if (string.IsNullOrWhiteSpace(verifyCommand))
+                string mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+                if (_testSlotCoordinator is not null &&
+                    _testSlotCoordinator.TryFindReusableVerifiedTree(task.Id, task.VerifyPreset, mergedTreeHash, out string? reusedRunId))
                 {
-                    continue;
+                    string shortTree = mergedTreeHash[..Math.Min(12, mergedTreeHash.Length)];
+                    logBuilder.AppendLine($"[验证复用] 代码树 {shortTree} 与工单已通过的托管测试 #{reusedRunId}（预设：{task.VerifyPreset}）完全一致，跳过重复验证。");
                 }
-
-                logBuilder.AppendLine($"[验证] {verifyCommand}");
-                CommandExecutionResult verifyResult = await _processRunner.RunShellCommandAsync(
-                    verifyCommand,
-                    mergeWorktreePath,
-                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
-                    cancellationToken).ConfigureAwait(false);
-
-                if (!string.IsNullOrWhiteSpace(verifyResult.CombinedOutput))
+                else
                 {
-                    logBuilder.AppendLine(TrimSnippet(verifyResult.CombinedOutput));
-                }
+                    async Task<MergeExecutionResult?> RunVerifyCommandsAsync(CancellationToken ct)
+                    {
+                        foreach (string verifyCommand in verifyCommands)
+                        {
+                            logBuilder.AppendLine($"[验证] {verifyCommand}");
+                            CommandExecutionResult verifyResult = await _processRunner.RunShellCommandAsync(
+                                verifyCommand,
+                                mergeWorktreePath,
+                                TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                                ct).ConfigureAwait(false);
 
-                if (!verifyResult.Succeeded)
-                {
-                    return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{verifyCommand}", logBuilder.ToString(), baseHeadHash);
+                            if (!string.IsNullOrWhiteSpace(verifyResult.CombinedOutput))
+                            {
+                                logBuilder.AppendLine(TrimSnippet(verifyResult.CombinedOutput));
+                            }
+
+                            if (!verifyResult.Succeeded)
+                            {
+                                return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{verifyCommand}", logBuilder.ToString(), baseHeadHash);
+                            }
+                        }
+
+                        return null;
+                    }
+
+                    MergeExecutionResult? verifyFailure = _testSlotCoordinator is not null
+                        ? await _testSlotCoordinator.RunWithMergeVerifySlotAsync(
+                            task.Id,
+                            task.Title,
+                            task.VerifyPreset,
+                            RunVerifyCommandsAsync,
+                            cancellationToken).ConfigureAwait(false)
+                        : await RunVerifyCommandsAsync(cancellationToken).ConfigureAwait(false);
+
+                    if (verifyFailure is not null)
+                    {
+                        return verifyFailure;
+                    }
                 }
             }
 

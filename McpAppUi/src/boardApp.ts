@@ -92,6 +92,19 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     document.getElementById('repoBadge')!.textContent = `${snapshot.repositoryName} (${snapshot.baseBranch})`;
     document.getElementById('slotBadge')!.textContent = `运行槽 ${snapshot.activeSlotCount} / ${snapshot.maxConcurrency}`;
+    const testQueue = boardState.testQueue;
+    const testMax = testQueue?.maxConcurrentTestRuns ?? snapshot.maxConcurrentTestRuns ?? 2;
+    const testActive = testQueue?.activeCount ?? 0;
+    const testQueued = testQueue?.queuedCount ?? 0;
+    const testBadgeEl = document.getElementById('testSlotBadge')!;
+    testBadgeEl.textContent = testQueued > 0
+      ? `测试槽 ${testActive} / ${testMax} · 排队 ${testQueued}`
+      : `测试槽 ${testActive} / ${testMax}`;
+    if (testQueue) {
+      const runningText = testQueue.running.map(r => `#${r.taskId}(${r.kind})`).join(', ') || '无';
+      const queuedText = testQueue.queued.map(q => `#${q.taskId}(${q.kind})`).join(', ') || '无';
+      testBadgeEl.title = `运行中：${runningText}\n排队中：${queuedText}`;
+    }
     document.getElementById('adapterBadges')!.innerHTML = adapters
       .map(a => `<span class="pill ${a.isAvailable ? 'pill-ok' : 'pill-warn'}" title="${esc(a.statusSummary)}">${esc(a.name)}: ${a.isAvailable ? '就绪' : '未连'}</span>`)
       .join('');
@@ -328,6 +341,20 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (!boardState) return;
     const next = Math.min(32, boardState.snapshot.maxConcurrency + 1);
     void transport.updateRuntime(undefined, next).then(() => refreshAll(false)).catch(e => showToast((e as Error).message));
+  };
+
+  document.getElementById('decTestConcBtn')!.onclick = () => {
+    if (!boardState) return;
+    const current = boardState.testQueue?.maxConcurrentTestRuns ?? boardState.snapshot.maxConcurrentTestRuns ?? 2;
+    const next = Math.max(1, current - 1);
+    void transport.updateRuntime(undefined, undefined, next).then(() => refreshAll(false)).catch(e => showToast((e as Error).message));
+  };
+
+  document.getElementById('incTestConcBtn')!.onclick = () => {
+    if (!boardState) return;
+    const current = boardState.testQueue?.maxConcurrentTestRuns ?? boardState.snapshot.maxConcurrentTestRuns ?? 2;
+    const next = Math.min(16, current + 1);
+    void transport.updateRuntime(undefined, undefined, next).then(() => refreshAll(false)).catch(e => showToast((e as Error).message));
   };
 
   // 筛选栏绑定

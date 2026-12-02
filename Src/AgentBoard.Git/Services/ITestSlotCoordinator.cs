@@ -1,0 +1,21 @@
+namespace AgentBoard.Git.Services;
+
+/// <summary>
+/// 测试槽位与验证复用协调器：让合并队列验证与开发期托管测试共享全局并发槽位，
+/// 并在代码树完全一致时复用刚通过的完整预设验证记录。
+/// </summary>
+public interface ITestSlotCoordinator
+{
+    Task<T> RunWithMergeVerifySlotAsync<T>(
+        long taskId,
+        string taskTitle,
+        string verifyPreset,
+        Func<CancellationToken, Task<T>> action,
+        CancellationToken cancellationToken);
+
+    bool TryFindReusableVerifiedTree(
+        long taskId,
+        string verifyPreset,
+        string treeHash,
+        out string? verifiedRunId);
+}

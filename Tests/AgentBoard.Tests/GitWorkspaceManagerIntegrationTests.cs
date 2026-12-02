@@ -1,8 +1,12 @@
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Server.Services;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Tests;
 
@@ -247,6 +251,79 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         int cleaned = await manager.CleanupOrphanWorktreesAsync(orphans, deleteBranches: true, CancellationToken.None);
         Assert.Equal(1, cleaned);
         Assert.False(Directory.Exists(lease.WorktreePath));
+    }
+
+    // 行为: AgentBoard/托管测试通过的干净代码树在合并队列无上游变化时免重复验证，上游推进改变代码树时强制重跑验证
+    [Fact]
+    public async Task ManagedTestQueue_ReusesVerifiedTreeWhenUnchanged_AndReRunsVerifyWhenUpstreamAdvances()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        BoardProjectConfig config = BuildConfig();
+        config.VerifyCommands = ["echo verify-ran"];
+
+        CountingProcessRunner countingRunner = new(_runner);
+        BoardChangeNotifier notifier = new();
+        SqliteTaskRepository repo = new(Path.Combine(_rootDir, "reuse-board.db"));
+        repo.Initialize();
+        TaskBoardService boardService = new(repo, config, notifier);
+        TestExecutionQueueService testQueue = new(boardService, countingRunner, notifier, NullLogger<TestExecutionQueueService>.Instance);
+        GitWorkspaceManager manager = new(config, countingRunner, testQueue);
+
+        TaskItem taskA = boardService.CreateTask(new CreateTaskRequest { Title = "复用单A", PublishImmediately = true });
+        TaskItem taskB = boardService.CreateTask(new CreateTaskRequest { Title = "上游变化单B", PublishImmediately = true });
+        WorktreeLease leaseA = await manager.CreateTaskWorktreeAsync(taskA.Id, CancellationToken.None);
+        WorktreeLease leaseB = await manager.CreateTaskWorktreeAsync(taskB.Id, CancellationToken.None);
+        boardService.BindExecutionContext(taskA.Id, "sA", "A", leaseA.BranchName, leaseA.WorktreePath);
+        boardService.BindExecutionContext(taskB.Id, "sB", "B", leaseB.BranchName, leaseB.WorktreePath);
+
+        await File.WriteAllTextAsync(Path.Combine(leaseA.WorktreePath, "a.txt"), "A\n");
+        await CommitAllAsync(leaseA.WorktreePath, "add a");
+        await File.WriteAllTextAsync(Path.Combine(leaseB.WorktreePath, "b.txt"), "B\n");
+        await CommitAllAsync(leaseB.WorktreePath, "add b");
+
+        // 两个工单都先跑托管测试并在干净代码树上通过
+        TestRunRecord recA = (await testQueue.WaitForCompletionAsync(testQueue.EnqueueTaskTestRun(taskA.Id).RunId, CancellationToken.None))!;
+        TestRunRecord recB = (await testQueue.WaitForCompletionAsync(testQueue.EnqueueTaskTestRun(taskB.Id).RunId, CancellationToken.None))!;
+        Assert.True(recA.ReusableForMerge);
+        Assert.True(recB.ReusableForMerge);
+        Assert.Equal(2, countingRunner.ShellCommandCount);
+
+        // A 直接合入：上游无变化，树哈希一致，直接复用跳过重复验证（ShellCommandCount 仍为 2）
+        MergeExecutionResult mergeA = await manager.RebaseVerifyAndMergeAsync(boardService.GetTaskDetail(taskA.Id)!.Task, CancellationToken.None);
+        Assert.True(mergeA.Succeeded, mergeA.OutputLog);
+        Assert.Contains("[验证复用]", mergeA.OutputLog);
+        Assert.Equal(2, countingRunner.ShellCommandCount);
+
+        // B 合入：因 A 已合入主干，B rebase 后树哈希变化，必须重新执行验证命令（ShellCommandCount 变为 3）
+        MergeExecutionResult mergeB = await manager.RebaseVerifyAndMergeAsync(boardService.GetTaskDetail(taskB.Id)!.Task, CancellationToken.None);
+        Assert.True(mergeB.Succeeded, mergeB.OutputLog);
+        Assert.DoesNotContain("[验证复用]", mergeB.OutputLog);
+        Assert.Equal(3, countingRunner.ShellCommandCount);
+    }
+
+    private sealed class CountingProcessRunner(IProcessRunner inner) : IProcessRunner
+    {
+        public int ShellCommandCount { get; private set; }
+
+        public Task<CommandExecutionResult> RunAsync(
+            string executable,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            return inner.RunAsync(executable, arguments, workingDirectory, timeout, cancellationToken);
+        }
+
+        public Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            ShellCommandCount++;
+            return inner.RunShellCommandAsync(shellCommand, workingDirectory, timeout, cancellationToken);
+        }
     }
 
     private BoardProjectConfig BuildConfig()

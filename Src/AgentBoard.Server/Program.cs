@@ -78,6 +78,22 @@ if (!string.IsNullOrWhiteSpace(waitMergeRaw) && long.TryParse(waitMergeRaw, out 
     return;
 }
 
+string? waitTestRunId = ReadArgValue(args, "--wait-test");
+if (!string.IsNullOrWhiteSpace(waitTestRunId))
+{
+    string serverUrl = ReadArgValue(args, "--server-url")
+        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    using CancellationTokenSource cts = new();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+    int exitCode = await TaskWaitClient.RunTestWaitAsync(serverUrl, waitTestRunId.Trim(), cts.Token).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
 string repoRoot = ResolveRepositoryRoot(ReadArgValue(args, "--repo"));
 string? explicitConfigPath = ReadArgValue(args, "--config");
 string host = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
@@ -125,6 +141,8 @@ builder.Services.AddSingleton<TimelineAnalyticsService>();
 builder.Services.AddSingleton<TaskBoardService>();
 builder.Services.AddSingleton<ScheduledTaskService>();
 builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
+builder.Services.AddSingleton<TestExecutionQueueService>();
+builder.Services.AddSingleton<ITestSlotCoordinator>(sp => sp.GetRequiredService<TestExecutionQueueService>());
 builder.Services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
 builder.Services.AddSingleton<AntigravityConnectionStore>();
 
@@ -179,15 +197,17 @@ app.MapBoardApi();
 app.MapTagAndModelApi();
 app.MapScheduledTaskApi();
 app.MapCollaborationApi();
+app.MapTestQueueApi();
 app.MapMcpEndpoints();
 
 app.Logger.LogInformation(
-    "AgentBoard 已启动：http://{Host}:{Port} | 仓库：{RepoRoot} | 主分支：{BaseBranch} | 并发上限：{MaxConcurrency}",
+    "AgentBoard 已启动：http://{Host}:{Port} | 仓库：{RepoRoot} | 主分支：{BaseBranch} | 并发上限：{MaxConcurrency} | 测试并发上限：{MaxConcurrentTestRuns}",
     host,
     port,
     projectConfig.RepositoryRoot,
     projectConfig.BaseBranch,
-    projectConfig.MaxConcurrency);
+    projectConfig.MaxConcurrency,
+    projectConfig.MaxConcurrentTestRuns);
 
 app.Run();
 

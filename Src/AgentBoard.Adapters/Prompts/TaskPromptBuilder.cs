@@ -94,8 +94,8 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 修复步骤");
         sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
         sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
-        sb.AppendLine("3. 修复问题并重新运行构建与测试，确保零警告零错误，提交 `git commit`。");
-        sb.AppendLine($"4. 完成后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列，并立即以非守护后台命令运行其返回的 `waitMergeCommand` 等待合入结果通知后再向用户汇报完成。");
+        sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行（立即以非守护后台命令运行返回的 `waitTestCommand` 并结束本轮零消耗等待，**禁止在终端直接运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
+        sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（代码树一致时合并队列将直接复用测试结果秒级合入，且重试工单优先出队），并立即以非守护后台命令运行其返回的 `waitMergeCommand` 等待合入结果通知后再向用户汇报完成。");
         return sb.ToString();
     }
 
@@ -130,7 +130,7 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 执行要求（自动开发模式）");
         sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
         sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。");
-        sb.AppendLine("3. 完成功能并跑通构建、测试与仓库质量检查后，请在 Worktree 内执行 `git add` 与 `git commit` 确保工作区干净。");
+        sb.AppendLine($"3. 完成功能并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})` 将构建、全量测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`）结束本轮零消耗等待（**禁止在终端直接并发跑全量 `dotnet test` 抢占多核 CPU**；开发期间如需快速定位单测也可传 `filter` 参数给 `board_run_tests`）。");
         if (task.AutoMerge)
         {
             sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请立即以非守护后台命令运行它（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮进入零消耗等待，待合入 `{config.BaseBranch}` 完成唤醒后再向用户汇报最终合入结果（避免会话停留在等待合入状态）。");
