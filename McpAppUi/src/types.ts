@@ -131,6 +131,16 @@ export interface TaskArchiveResult {
   message: string;
 }
 
+export interface SubtaskProgressSummary {
+  totalCount: number;
+  effectiveTotalCount: number;
+  completedCount: number;
+  cancelledCount: number;
+  activeCount: number;
+  failedCount: number;
+  completionPercent: number;
+}
+
 export interface BoardPayload {
   snapshot: {
     repositoryName: string;
@@ -144,6 +154,7 @@ export interface BoardPayload {
     tags: TagItem[];
     scheduledTasks: ScheduledTaskItem[];
     unreadMessageCounts: Record<string, number>;
+    subtaskProgressByTaskId?: Record<string, SubtaskProgressSummary>;
     staleSessionTaskIds: number[];
     generatedAtUtc: string;
   };
@@ -168,6 +179,7 @@ export interface TaskDetailPayload {
     task: TaskItem;
     parentTask?: TaskItem | null;
     subtasks: TaskItem[];
+    subtaskProgress?: SubtaskProgressSummary | null;
     tags: TagItem[];
     prerequisites: Array<{ taskId: number; title: string; status: string; mergedCommitHash?: string | null }>;
     dependents: TaskItem[];

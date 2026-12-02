@@ -28,11 +28,19 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
      - **存在明确前置依赖**（新单依赖旧单的接口、数据结构、重构或基础能力）：必须把旧单编号填入 `dependencyIds`（批量建单填 `existingDependencyIds`），避免提前并发开跑。
      - **存在代码或内容冲突风险**（两者会改同一核心模块、公共注册表、同一内容包或同一批文件）：优先将新单挂为旧单的后置依赖串行执行；若拿不准是否需要串行，先向用户说明可能冲突的旧单编号和原因，由用户拍板后再发布。
      - **需求高度重复**：不要重复建单，先向用户确认是否直接复用或用 `board_update_task` 更新原工单。
-2. 单个需求调用 `board_create_task`；多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`existingDependencyIds`、`parentTempKey`）。
-3. **标签 vs 父子关系**：
+2. **先开绑定当前会话的父单，再在其下拆子单（禁止直接平铺）**：
+   - 当讨论完需求需要拆解出多个子任务，或由当前设计/规划会话统筹派单时，**必须先为当前会话创建一张绑定的父单**：
+     - 读取当前会话 ID（`$env:ANTIGRAVITY_CONVERSATION_ID` 或系统上下文提供的 `Conversation ID`）；
+     - 若当前会话尚未关联工单，先调用 `board_attach_session(sessionId=<当前会话ID>, title="<总需求/统筹父单标题>", description="<总体目标与拆单说明>", autoCompleteOnIdlePush=false)` 创建绑定当前会话的父单（如需打标签，随后调用 `board_update_task(taskId=<父单ID>, tagIds=[...])`）；
+     - 再将拆解出的所有执行工单通过 `board_create_task_batch`（每条填入 `parentTaskId=<父单ID>`）或 `board_create_task(parentTaskId=<父单ID>, ...)` **统一创建在该父单下**，禁止平铺成无父单归属的孤立顶层工单。
+   - 仅当用户只提出一个独立的单一小任务、不需要拆解也不需要当前会话统筹跟进时，才可直接创建单条顶层工单。
+3. **默认开单与自动派发流程（草稿编排 → 设好依赖 → 全部派发）**：
+   - 多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`existingDependencyIds`、`parentTaskId`、`parentTempKey`）。
+   - **默认规则**：先以草稿形式（`publishImmediately: false`）开出各个子单，把父子归属与前后置依赖关系全部设置并核对无误后，**立即逐一调用 `board_publish_task(taskId)` 将所有子单正式派发出去**，不要停留在草稿状态等待用户手动确认。
+   - 仅当用户明确要求“先存草稿 / 先别发布”，或排查到无法自行决断的潜在冲突需要用户拍板时，才保留为草稿。
+4. **标签 vs 父子关系**：
    - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型或验证预设，建单未显式覆盖时会自动继承。
-   - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立。
-4. 除非用户明确要求“直接发布并立即开始”，否则默认把 `publishImmediately` 设为 `false`（保存为草稿），确认后再调用 `board_publish_task`。
+   - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立，看板父单会自动展示其下子单的完成进度条。
 5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`。
 6. 若希望新工单等待某个**已在运行中的外部会话**，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 创建追踪工单。
 7. 若希望**工单解锁时唤醒当前会话**：获取 `$env:ANTIGRAVITY_CONVERSATION_ID`，调用 `board_bind_wait_session(taskId, sessionId)`，在后台运行返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）并结束本轮即可零消耗等待。

@@ -1,5 +1,6 @@
 import type { BoardPayload, TagItem, TaskItem } from '../types';
 import { STATUS_LABELS, esc, shortHash } from '../utils';
+import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from '../components/subtaskProgressBar';
 
 export function renderTreeView(
   container: HTMLElement,
@@ -26,14 +27,14 @@ export function renderTreeView(
 
   const visited = new Set<number>();
 
+  const serverProgress = boardState.snapshot.subtaskProgressByTaskId || {};
+
   const renderNode = (task: TaskItem, depth: number): string => {
     if (visited.has(task.id)) return '';
     visited.add(task.id);
     const children = childrenByParent.get(task.id) || [];
-    const doneChildren = children.filter(c => c.status === 'Done').length;
-    const progressBadge = children.length > 0
-      ? `<span class="tag tag-hash">子单 ${doneChildren}/${children.length}</span>`
-      : '';
+    const progress = serverProgress[String(task.id)] || computeFallbackSubtaskProgress(children);
+    const progressBadge = renderSubtaskProgressBar(progress, 'tree');
     const tagPills = (task.tagIds || []).map(id => {
       const tg = tagById.get(id);
       return tg ? `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>` : '';

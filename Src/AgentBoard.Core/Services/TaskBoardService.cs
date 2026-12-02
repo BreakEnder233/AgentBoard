@@ -49,6 +49,7 @@ public sealed class TaskBoardService
         IReadOnlyList<TagItem> tags = _tagService?.GetAllTags() ?? [];
         IReadOnlyList<ScheduledTaskItem> schedules = LoadEnrichedSchedules(allTasks);
         IReadOnlyDictionary<long, int> unreadCounts = _messageService?.GetUnreadCountsByTask() ?? new Dictionary<long, int>();
+        IReadOnlyDictionary<long, SubtaskProgressSummary> subtaskProgressByTaskId = SubtaskProgressCalculator.BuildByParentTaskId(allTasks);
 
         return new BoardSnapshot
         {
@@ -63,6 +64,7 @@ public sealed class TaskBoardService
             Tags = tags,
             ScheduledTasks = schedules,
             UnreadMessageCounts = unreadCounts,
+            SubtaskProgressByTaskId = subtaskProgressByTaskId,
             StaleSessionTaskIds = _runtimeController.GetStaleSessionTaskIds(),
             GeneratedAtUtc = DateTimeOffset.UtcNow
         };
@@ -173,6 +175,7 @@ public sealed class TaskBoardService
             Task = target,
             ParentTask = parentTask,
             Subtasks = subtasks,
+            SubtaskProgress = SubtaskProgressCalculator.CalculateOrNull(subtasks),
             Tags = taskTags,
             Prerequisites = prerequisites,
             Dependents = dependents,

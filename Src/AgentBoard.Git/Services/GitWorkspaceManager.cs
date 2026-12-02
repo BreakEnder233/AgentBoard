@@ -266,6 +266,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
             string mergedCommitHash = await RequireGitOutputAsync(["rev-parse", "HEAD"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
             bool pushedToRemote = false;
+            bool localBaseBranchUpdated;
+            string localSyncMessage;
 
             if (hasRemote && _config.AutoPush)
             {
@@ -287,15 +289,21 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
                 pushedToRemote = true;
                 await RunGitAsync(["fetch", _config.RemoteName, _config.BaseBranch], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-                await TryFastForwardLocalBaseBranchAsync(mergedCommitHash, logBuilder, cancellationToken).ConfigureAwait(false);
+                (localBaseBranchUpdated, localSyncMessage) = await TryFastForwardLocalBaseBranchAsync(
+                    mergedCommitHash,
+                    logBuilder,
+                    cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                bool localUpdated = await UpdateLocalBaseBranchWithoutRemoteAsync(mergedCommitHash, logBuilder, cancellationToken).ConfigureAwait(false);
-                if (!localUpdated)
+                (localBaseBranchUpdated, localSyncMessage) = await TryFastForwardLocalBaseBranchAsync(
+                    mergedCommitHash,
+                    logBuilder,
+                    cancellationToken).ConfigureAwait(false);
+                if (!localBaseBranchUpdated)
                 {
                     return Fail(
-                        $"当前为纯本地仓库模式，但主工作区正停留在 {_config.BaseBranch} 分支且存在未提交改动，无法快进更新主分支。",
+                        $"当前为本地合入模式，未能将本地 {_config.BaseBranch} 快进更新：{localSyncMessage}",
                         logBuilder.ToString());
                 }
             }
@@ -305,7 +313,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 Succeeded = true,
                 MergedCommitHash = mergedCommitHash,
                 OutputLog = TrimSnippet(logBuilder.ToString()),
-                PushedToRemote = pushedToRemote
+                PushedToRemote = pushedToRemote,
+                LocalBaseBranchUpdated = localBaseBranchUpdated,
+                LocalBaseBranchSyncMessage = localSyncMessage
             };
         }
         finally
@@ -492,7 +502,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
     private async Task<(string BaseRef, bool HasRemote)> ResolveBaseRefAsync(CancellationToken cancellationToken)
     {
-        if (!string.IsNullOrWhiteSpace(_config.RemoteName))
+        if (_config.AutoPush && !string.IsNullOrWhiteSpace(_config.RemoteName))
         {
             CommandExecutionResult remoteCheck = await RunGitAsync(
                 ["remote", "get-url", _config.RemoteName],
@@ -516,56 +526,107 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         return (_config.BaseBranch, false);
     }
 
-    private async Task TryFastForwardLocalBaseBranchAsync(
+    private async Task<(bool Updated, string Message)> TryFastForwardLocalBaseBranchAsync(
         string mergedCommitHash,
         StringBuilder logBuilder,
         CancellationToken cancellationToken)
     {
-        string currentMainRepoBranch = await GetCurrentBranchNameAsync(_config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-        if (!string.Equals(currentMainRepoBranch, _config.BaseBranch, StringComparison.Ordinal))
+        string shortHash = mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)];
+        string localRef = $"refs/heads/{_config.BaseBranch}";
+
+        CommandExecutionResult localHeadResult = await RunGitAsync(
+            ["rev-parse", localRef],
+            _config.RepositoryRoot,
+            cancellationToken).ConfigureAwait(false);
+        if (localHeadResult.Succeeded &&
+            string.Equals(localHeadResult.StandardOutput.Trim(), mergedCommitHash, StringComparison.OrdinalIgnoreCase))
         {
-            await RunGitAsync(["update-ref", $"refs/heads/{_config.BaseBranch}", mergedCommitHash], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-            logBuilder.AppendLine($"[本地分支] 已快进更新 refs/heads/{_config.BaseBranch} -> {mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)]}");
-            return;
+            string alreadyMsg = $"本地 {_config.BaseBranch} 已处于最新提交 {shortHash}";
+            logBuilder.AppendLine($"[本地分支] {alreadyMsg}");
+            return (true, alreadyMsg);
         }
 
-        CommandExecutionResult dirtyCheck = await RunGitAsync(["status", "--porcelain"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-        if (dirtyCheck.Succeeded && string.IsNullOrWhiteSpace(dirtyCheck.StandardOutput))
+        if (localHeadResult.Succeeded)
         {
-            await RunGitAsync(["merge", "--ff-only", mergedCommitHash], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-            logBuilder.AppendLine($"[本地分支] 主工作区干净，已快进合并到 {mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)]}");
+            CommandExecutionResult ancestorCheck = await RunGitAsync(
+                ["merge-base", "--is-ancestor", localRef, mergedCommitHash],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            if (!ancestorCheck.Succeeded)
+            {
+                string divergedMsg = $"本地 {_config.BaseBranch} 存在未同步的分叉提交，无法执行快进合并，已保留主工作区不动。";
+                logBuilder.AppendLine($"[本地分支] {divergedMsg}");
+                return (false, divergedMsg);
+            }
         }
-        else
-        {
-            logBuilder.AppendLine($"[本地分支] 主工作区正停留在 {_config.BaseBranch} 且有未提交改动，已保留主工作区不动，远端 {_config.RemoteName}/{_config.BaseBranch} 已更新。");
-        }
-    }
 
-    private async Task<bool> UpdateLocalBaseBranchWithoutRemoteAsync(
-        string mergedCommitHash,
-        StringBuilder logBuilder,
-        CancellationToken cancellationToken)
-    {
         string currentMainRepoBranch = await GetCurrentBranchNameAsync(_config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
         if (!string.Equals(currentMainRepoBranch, _config.BaseBranch, StringComparison.Ordinal))
         {
             CommandExecutionResult updateResult = await RunGitAsync(
-                ["update-ref", $"refs/heads/{_config.BaseBranch}", mergedCommitHash],
+                ["update-ref", localRef, mergedCommitHash],
                 _config.RepositoryRoot,
                 cancellationToken).ConfigureAwait(false);
-            logBuilder.AppendLine($"[本地合入] update-ref exit={updateResult.ExitCode}");
-            return updateResult.Succeeded;
+            if (updateResult.Succeeded)
+            {
+                string updatedMsg = $"已自动快进更新本地 {localRef} -> {shortHash}";
+                logBuilder.AppendLine($"[本地分支] {updatedMsg}");
+                return (true, updatedMsg);
+            }
+
+            string updateFailMsg = $"快进更新 {localRef} 失败：{TrimSnippet(updateResult.CombinedOutput)}";
+            logBuilder.AppendLine($"[本地分支] {updateFailMsg}");
+            return (false, updateFailMsg);
         }
 
-        CommandExecutionResult dirtyCheck = await RunGitAsync(["status", "--porcelain"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-        if (!dirtyCheck.Succeeded || !string.IsNullOrWhiteSpace(dirtyCheck.StandardOutput))
+        (bool hasTrackedChanges, string? trackedCheckError) = await HasTrackedUncommittedChangesAsync(
+            _config.RepositoryRoot,
+            cancellationToken).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(trackedCheckError))
         {
-            return false;
+            string checkFailMsg = $"检查主工作区状态失败，已保留主工作区不动：{trackedCheckError}";
+            logBuilder.AppendLine($"[本地分支] {checkFailMsg}");
+            return (false, checkFailMsg);
         }
 
-        CommandExecutionResult ffResult = await RunGitAsync(["merge", "--ff-only", mergedCommitHash], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-        logBuilder.AppendLine($"[本地合入] merge --ff-only exit={ffResult.ExitCode}");
-        return ffResult.Succeeded;
+        if (hasTrackedChanges)
+        {
+            string dirtyMsg = $"主工作区正停留在 {_config.BaseBranch} 且存在已跟踪文件的未提交改动，已保留主工作区不动。";
+            logBuilder.AppendLine($"[本地分支] {dirtyMsg}");
+            return (false, dirtyMsg);
+        }
+
+        // 仅忽略无关的未跟踪文件；若未跟踪文件与新提交重名冲突，git merge --ff-only 会安全拒绝而不会覆盖。
+        CommandExecutionResult ffResult = await RunGitAsync(
+            ["merge", "--ff-only", mergedCommitHash],
+            _config.RepositoryRoot,
+            cancellationToken).ConfigureAwait(false);
+        if (ffResult.Succeeded)
+        {
+            string ffMsg = $"已自动快进合并本地 {_config.BaseBranch} -> {shortHash}";
+            logBuilder.AppendLine($"[本地分支] {ffMsg}");
+            return (true, ffMsg);
+        }
+
+        string ffFailMsg = $"自动快进本地 {_config.BaseBranch} 失败（已保留主工作区不动）：{TrimSnippet(ffResult.CombinedOutput)}";
+        logBuilder.AppendLine($"[本地分支] {ffFailMsg}");
+        return (false, ffFailMsg);
+    }
+
+    private async Task<(bool HasChanges, string? ErrorMessage)> HasTrackedUncommittedChangesAsync(
+        string repoDir,
+        CancellationToken cancellationToken)
+    {
+        CommandExecutionResult statusResult = await RunGitAsync(
+            ["status", "--porcelain", "--untracked-files=no"],
+            repoDir,
+            cancellationToken).ConfigureAwait(false);
+        if (!statusResult.Succeeded)
+        {
+            return (true, TrimSnippet(statusResult.CombinedOutput));
+        }
+
+        return (!string.IsNullOrWhiteSpace(statusResult.StandardOutput), null);
     }
 
     private async Task<string> GetCurrentBranchNameAsync(string repoDir, CancellationToken cancellationToken)

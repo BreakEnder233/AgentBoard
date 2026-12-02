@@ -369,6 +369,11 @@ public sealed class TaskExecutionCoordinator
         if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
         {
             _boardService.MarkMergeSucceeded(task.Id, result.MergedCommitHash, result.OutputLog);
+            if (result.PushedToRemote && !result.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(result.LocalBaseBranchSyncMessage))
+            {
+                _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{result.LocalBaseBranchSyncMessage}");
+            }
+
             bool worktreeCleaned = true;
             try
             {

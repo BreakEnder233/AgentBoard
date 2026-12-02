@@ -361,6 +361,56 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
         Assert.True(_modelCatalog.DeleteCustomModel("antigravity", "my-custom-model"));
     }
 
+    [Fact]
+    public void SubtaskProgress_CalculatesCompletionPercentExcludingCancelled_AndPreservesArchivedSubtasks()
+    {
+        TaskItem parent = _boardService.CreateTask(new CreateTaskRequest { Title = "总控父单", PublishImmediately = false });
+        TaskItem subDone1 = _boardService.CreateTask(new CreateTaskRequest { Title = "子单1", ParentTaskId = parent.Id, Priority = 90, PublishImmediately = true });
+        TaskItem subDone2 = _boardService.CreateTask(new CreateTaskRequest { Title = "子单2", ParentTaskId = parent.Id, Priority = 80, PublishImmediately = true });
+        TaskItem subActive = _boardService.CreateTask(new CreateTaskRequest { Title = "子单3", ParentTaskId = parent.Id, Priority = 70, PublishImmediately = true });
+        TaskItem subFailed = _boardService.CreateTask(new CreateTaskRequest { Title = "子单4", ParentTaskId = parent.Id, Priority = 60, PublishImmediately = true });
+        TaskItem subCancelled = _boardService.CreateTask(new CreateTaskRequest { Title = "子单5", ParentTaskId = parent.Id, Priority = 50, PublishImmediately = true });
+
+        TaskItem? claimed1 = _boardService.TryClaimNextQueuedTask();
+        Assert.Equal(subDone1.Id, claimed1?.Id);
+        _boardService.MarkCompletedManually(subDone1.Id, "hash1", "done1", autoDetected: false);
+
+        TaskItem? claimed2 = _boardService.TryClaimNextQueuedTask();
+        Assert.Equal(subDone2.Id, claimed2?.Id);
+        _boardService.MarkCompletedManually(subDone2.Id, "hash2", "done2", autoDetected: false);
+
+        _boardService.MarkBlockedOrFailed(subFailed.Id, "测试失败", isBlockedReport: false);
+        _boardService.CancelTask(subCancelled.Id, Enum_CancelCascadePolicy.DetachDependents, "作废");
+        _boardService.ArchiveTask(subDone1.Id, archived: true, "归档已完成子单");
+
+        // 默认看板快照隐藏已归档子单，但父单进度统计仍应包含全部历史子单，且分母排除 Cancelled。
+        BoardSnapshot snapshot = _boardService.GetBoardSnapshot();
+        Assert.True(snapshot.SubtaskProgressByTaskId.TryGetValue(parent.Id, out SubtaskProgressSummary? progress));
+        Assert.NotNull(progress);
+        Assert.Equal(5, progress.TotalCount);
+        Assert.Equal(4, progress.EffectiveTotalCount);
+        Assert.Equal(2, progress.CompletedCount);
+        Assert.Equal(1, progress.ActiveCount);
+        Assert.Equal(1, progress.FailedCount);
+        Assert.Equal(1, progress.CancelledCount);
+        Assert.Equal(50.0, progress.CompletionPercent);
+
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(parent.Id);
+        Assert.NotNull(detail?.SubtaskProgress);
+        Assert.Equal(50.0, detail.SubtaskProgress.CompletionPercent);
+
+        // 全部子单都已撤销时不应除零，百分比为 0。
+        TaskItem cancelledParent = _boardService.CreateTask(new CreateTaskRequest { Title = "全撤销父单" });
+        TaskItem onlySub = _boardService.CreateTask(new CreateTaskRequest { Title = "唯一子单", ParentTaskId = cancelledParent.Id });
+        _boardService.CancelTask(onlySub.Id, Enum_CancelCascadePolicy.DetachDependents, "作废");
+
+        BoardSnapshot snapshot2 = _boardService.GetBoardSnapshot();
+        Assert.True(snapshot2.SubtaskProgressByTaskId.TryGetValue(cancelledParent.Id, out SubtaskProgressSummary? zeroProgress));
+        Assert.NotNull(zeroProgress);
+        Assert.Equal(0, zeroProgress.EffectiveTotalCount);
+        Assert.Equal(0.0, zeroProgress.CompletionPercent);
+    }
+
     private async Task<JsonDocument> CallMcpToolAsync(string name, object arguments)
     {
         string rpc = JsonSerializer.Serialize(new

@@ -11,6 +11,7 @@ import {
   shortHash,
   showToast
 } from '../utils';
+import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
 
 export interface DetailDrawerCallbacks {
   onRefresh: () => Promise<void>;
@@ -89,6 +90,9 @@ export function renderDetailDrawer(
   const parentHtml = detail.parentTask
     ? `<button class="link-chip" data-jump-task="${detail.parentTask.id}">↑ #${detail.parentTask.id} [${esc(STATUS_LABELS[detail.parentTask.status] || detail.parentTask.status)}] ${esc(detail.parentTask.title)}</button>`
     : '<span class="task-id">顶层工单</span>';
+
+  const subtaskProgress = detail.subtaskProgress || computeFallbackSubtaskProgress(detail.subtasks || []);
+  const subtaskProgressHtml = renderSubtaskProgressBar(subtaskProgress, 'detail');
 
   const subtasksHtml = detail.subtasks?.length
     ? detail.subtasks.map(sub => `
@@ -250,6 +254,7 @@ export function renderDetailDrawer(
 
     <div class="section">
       <h3>子工单（${detail.subtasks?.length || 0}）</h3>
+      ${subtaskProgressHtml}
       <div class="stack-sm">${subtasksHtml}</div>
       <h3 style="margin-top:10px;">前置依赖</h3>
       <div class="stack-sm">${prereqHtml}</div>

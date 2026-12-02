@@ -170,7 +170,7 @@ public static class McpToolCatalog
                         autoMerge = new { type = "boolean", description = "true=验证并合入主分支；false=保留在任务分支待母单或人工验收" },
                         dependencyIds = new { type = "array", items = new { type = "integer" }, description = "前置工单编号列表（建单前先核对现有未完成工单，将存在强依赖或同一模块冲突风险的工单加入此处）" },
                         tagIds = new { type = "array", items = new { type = "integer" }, description = "工单类型标签 ID 列表" },
-                        publishImmediately = new { type = "boolean", description = "true=立即发布进入调度；false=先存为草稿（默认 false）" },
+                        publishImmediately = new { type = "boolean", description = "true=立即发布进入调度；false=先存草稿用于设置依赖，依赖配置完毕后默认应调用 board_publish_task 正式派发（除非用户明确要求保留草稿）" },
                         adapterName = new { type = "string", description = "可选运行环境名（默认 antigravity）" },
                         model = new { type = "string", description = "可选模型档位或 ID（如 pro/flash/flash_lite）" },
                         verifyPreset = new { type = "string", description = "可选验证预设（default/skip 或项目自定义预设名）" }
@@ -180,7 +180,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task_batch",
-                description = "一次性原子创建一组带有前后依赖或父子关系的工单，自动校验无环（建单前同样应先调用 board_list_tasks(activeOnly=true) 排查现有未完成工单，将存在前置依赖或潜在冲突的旧单填进对应任务的 existingDependencyIds）。",
+                description = "一次性原子创建一组带有前后依赖或父子关系的工单，自动校验无环（拆单时应先通过 board_attach_session 为当前设计会话建父单并把子单挂在 parentTaskId 下；先以草稿建单设好前后置依赖，核对无误后默认调用 board_publish_task 将全部子单派发出去）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -207,7 +207,7 @@ public static class McpToolCatalog
                                     existingDependencyIds = new { type = "array", items = new { type = "integer" }, description = "依赖的现有未完成工单编号列表（避免与既有进行中/排队中工单直接并行冲突）" },
                                     dependsOnTempKeys = new { type = "array", items = new { type = "string" } },
                                     tagIds = new { type = "array", items = new { type = "integer" } },
-                                    publishImmediately = new { type = "boolean" },
+                                    publishImmediately = new { type = "boolean", description = "false=先存草稿设好依赖后统一调用 board_publish_task 派发（推荐）；true=创建时直接发布" },
                                     adapterName = new { type = "string" },
                                     model = new { type = "string" },
                                     verifyPreset = new { type = "string" }

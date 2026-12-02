@@ -67,19 +67,96 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
 
         Assert.True(merge1.Succeeded, merge1.FailureReason + "\n" + merge1.OutputLog);
         Assert.True(merge1.PushedToRemote);
+        Assert.True(merge1.LocalBaseBranchUpdated, merge1.OutputLog);
         Assert.False(string.IsNullOrWhiteSpace(merge1.MergedCommitHash));
 
         Assert.True(merge2.Succeeded, merge2.FailureReason + "\n" + merge2.OutputLog);
         Assert.True(merge2.PushedToRemote);
+        Assert.True(merge2.LocalBaseBranchUpdated, merge2.OutputLog);
         Assert.NotEqual(merge1.MergedCommitHash, merge2.MergedCommitHash);
 
-        // 验证远端 main 已经包含两个并发任务的新文件。
+        // 验证远端 main 与本地 main 都已自动快进并包含两个并发任务的新文件。
         CommandExecutionResult lsTree = await RunGitAsync(["ls-tree", "--name-only", "HEAD"], _remoteBareDir);
         Assert.Contains("feature-a.txt", lsTree.StandardOutput);
         Assert.Contains("feature-b.txt", lsTree.StandardOutput);
 
-        // 验证主工作区的未提交文件完好无损。
+        CommandExecutionResult localHead = await RunGitAsync(["rev-parse", "HEAD"], _mainRepoDir);
+        Assert.Equal(merge2.MergedCommitHash, localHead.StandardOutput.Trim());
+        Assert.True(File.Exists(Path.Combine(_mainRepoDir, "feature-a.txt")));
+        Assert.True(File.Exists(Path.Combine(_mainRepoDir, "feature-b.txt")));
+
+        // 验证主工作区的未跟踪文件完好无损。
         Assert.Equal("user-uncommitted-work", await File.ReadAllTextAsync(dirtyFilePath));
+    }
+
+    [Fact]
+    public async Task LocalMainFastForward_SkipsWhenTrackedFileDirty_AndCatchesUpOnNextMerge()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        BoardProjectConfig config = BuildConfig();
+        GitWorkspaceManager manager = new(config, _runner);
+
+        string readmePath = Path.Combine(_mainRepoDir, "README.md");
+        await File.WriteAllTextAsync(readmePath, "local-tracked-wip\n");
+
+        WorktreeLease lease1 = await manager.CreateTaskWorktreeAsync(31, CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(lease1.WorktreePath, "step1.txt"), "1\n");
+        await CommitAllAsync(lease1.WorktreePath, "add step 1");
+
+        MergeExecutionResult merge1 = await manager.RebaseVerifyAndMergeAsync(BuildTask(31, lease1), CancellationToken.None);
+        Assert.True(merge1.Succeeded, merge1.FailureReason + "\n" + merge1.OutputLog);
+        Assert.True(merge1.PushedToRemote);
+        Assert.False(merge1.LocalBaseBranchUpdated);
+        Assert.Equal("local-tracked-wip\n", await File.ReadAllTextAsync(readmePath));
+
+        // 还原主工作区已跟踪文件的修改，并保留一个无关未跟踪文件，下一次合并应将本地 main 一次性快进追平。
+        await RequireGitAsync(["checkout", "--", "README.md"], _mainRepoDir);
+        string untrackedUid = Path.Combine(_mainRepoDir, "sample.cs.uid");
+        await File.WriteAllTextAsync(untrackedUid, "uid://sample");
+
+        WorktreeLease lease2 = await manager.CreateTaskWorktreeAsync(32, CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(lease2.WorktreePath, "step2.txt"), "2\n");
+        await CommitAllAsync(lease2.WorktreePath, "add step 2");
+
+        MergeExecutionResult merge2 = await manager.RebaseVerifyAndMergeAsync(BuildTask(32, lease2), CancellationToken.None);
+        Assert.True(merge2.Succeeded, merge2.FailureReason + "\n" + merge2.OutputLog);
+        Assert.True(merge2.LocalBaseBranchUpdated, merge2.OutputLog);
+
+        CommandExecutionResult localHead = await RunGitAsync(["rev-parse", "HEAD"], _mainRepoDir);
+        Assert.Equal(merge2.MergedCommitHash, localHead.StandardOutput.Trim());
+        Assert.True(File.Exists(Path.Combine(_mainRepoDir, "step1.txt")));
+        Assert.True(File.Exists(Path.Combine(_mainRepoDir, "step2.txt")));
+        Assert.Equal("uid://sample", await File.ReadAllTextAsync(untrackedUid));
+    }
+
+    [Fact]
+    public async Task LocalOnlyAutoPushDisabled_MergesSequentiallyIntoLocalMain()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        BoardProjectConfig config = BuildConfig();
+        config.AutoPush = false;
+        GitWorkspaceManager manager = new(config, _runner);
+
+        WorktreeLease lease1 = await manager.CreateTaskWorktreeAsync(41, CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(lease1.WorktreePath, "local-a.txt"), "A\n");
+        await CommitAllAsync(lease1.WorktreePath, "local A");
+        MergeExecutionResult merge1 = await manager.RebaseVerifyAndMergeAsync(BuildTask(41, lease1), CancellationToken.None);
+        Assert.True(merge1.Succeeded, merge1.FailureReason + "\n" + merge1.OutputLog);
+        Assert.False(merge1.PushedToRemote);
+        Assert.True(merge1.LocalBaseBranchUpdated);
+
+        WorktreeLease lease2 = await manager.CreateTaskWorktreeAsync(42, CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(lease2.WorktreePath, "local-b.txt"), "B\n");
+        await CommitAllAsync(lease2.WorktreePath, "local B");
+        MergeExecutionResult merge2 = await manager.RebaseVerifyAndMergeAsync(BuildTask(42, lease2), CancellationToken.None);
+        Assert.True(merge2.Succeeded, merge2.FailureReason + "\n" + merge2.OutputLog);
+        Assert.False(merge2.PushedToRemote);
+        Assert.True(merge2.LocalBaseBranchUpdated);
+
+        CommandExecutionResult localHead = await RunGitAsync(["rev-parse", "HEAD"], _mainRepoDir);
+        Assert.Equal(merge2.MergedCommitHash, localHead.StandardOutput.Trim());
+        Assert.True(File.Exists(Path.Combine(_mainRepoDir, "local-a.txt")));
+        Assert.True(File.Exists(Path.Combine(_mainRepoDir, "local-b.txt")));
     }
 
     [Fact]
