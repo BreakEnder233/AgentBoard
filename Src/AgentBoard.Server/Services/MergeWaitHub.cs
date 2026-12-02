@@ -64,12 +64,12 @@ public sealed class MergeWaitHub
         }
     }
 
-    public void MarkPendingRetryIdleObservation(long taskId, int expectedRetryCount, DateTimeOffset? observedIdleAtUtc)
+    public void MarkPendingRetryIdleObservation(long taskId, Guid retryToken, DateTimeOffset? observedIdleAtUtc)
     {
         lock (_syncRoot)
         {
             if (!_pendingRetries.TryGetValue(taskId, out PendingMergeRetryEntry? entry) ||
-                entry.RetryCount != expectedRetryCount)
+                entry.RetryToken != retryToken)
             {
                 return;
             }
@@ -85,14 +85,14 @@ public sealed class MergeWaitHub
         }
     }
 
-    public bool TryConsumePendingRetry(long taskId, int expectedRetryCount, out PendingMergeRetrySnapshot? snapshot)
+    public bool TryConsumePendingRetry(long taskId, Guid retryToken, out PendingMergeRetrySnapshot? snapshot)
     {
         bool removed = false;
         snapshot = null;
         lock (_syncRoot)
         {
             if (_pendingRetries.TryGetValue(taskId, out PendingMergeRetryEntry? entry) &&
-                entry.RetryCount == expectedRetryCount)
+                entry.RetryToken == retryToken)
             {
                 _pendingRetries.Remove(taskId);
                 snapshot = entry.ToSnapshot();
@@ -245,7 +245,9 @@ public sealed class MergeWaitHub
         string? originalSessionId,
         int retryCount,
         bool queueIfNoWaiter,
-        DateTimeOffset? createdAtUtc = null)
+        DateTimeOffset? createdAtUtc = null,
+        int upstreamConflictRetryCount = 0,
+        bool countedAsFailure = true)
     {
         MergeOutcomeSignal signal = new()
         {
@@ -253,12 +255,15 @@ public sealed class MergeWaitHub
             TaskId = taskId,
             Status = Enum_TaskStatus.Running.ToString(),
             BaseBranch = baseBranch,
-            Message = $"合并验证失败，请直接在当前会话中修复后重新提交：{failureReason}",
+            Message = countedAsFailure
+                ? $"合并验证失败，请直接在当前会话中修复后重新提交：{failureReason}"
+                : $"上游主干推进导致合并冲突（不计入失败次数），请在当前会话中变基解决后重新提交：{failureReason}",
             RetryPrompt = retryPrompt
         };
 
         WaiterRegistration? registration = null;
         bool queued = false;
+        Guid retryToken = Guid.NewGuid();
         lock (_syncRoot)
         {
             if (_waiters.Remove(taskId, out registration))
@@ -268,9 +273,12 @@ public sealed class MergeWaitHub
             else if (queueIfNoWaiter && !string.IsNullOrWhiteSpace(originalSessionId))
             {
                 _pendingRetries[taskId] = new PendingMergeRetryEntry(
+                    retryToken,
                     taskId,
                     originalSessionId.Trim(),
                     retryCount,
+                    upstreamConflictRetryCount,
+                    countedAsFailure,
                     baseBranch,
                     failureReason,
                     retryPrompt,
@@ -293,9 +301,12 @@ public sealed class MergeWaitHub
                 lock (_syncRoot)
                 {
                     _pendingRetries[taskId] = new PendingMergeRetryEntry(
+                        retryToken,
                         taskId,
                         originalSessionId.Trim(),
                         retryCount,
+                        upstreamConflictRetryCount,
+                        countedAsFailure,
                         baseBranch,
                         failureReason,
                         retryPrompt,
@@ -377,7 +388,8 @@ public sealed class MergeWaitHub
         TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
         if (detail is null ||
             detail.Task.Status != Enum_TaskStatus.Running ||
-            detail.Task.RetryCount != entry.RetryCount)
+            detail.Task.RetryCount != entry.RetryCount ||
+            detail.Task.UpstreamConflictRetryCount != entry.UpstreamConflictRetryCount)
         {
             _pendingRetries.Remove(taskId);
             return false;
@@ -462,18 +474,24 @@ public sealed class MergeWaitHub
     private sealed record WaiterRegistration(Guid WaiterId, TaskCompletionSource<MergeOutcomeSignal> CompletionSource);
 
     private sealed class PendingMergeRetryEntry(
+        Guid retryToken,
         long taskId,
         string originalSessionId,
         int retryCount,
+        int upstreamConflictRetryCount,
+        bool countedAsFailure,
         string baseBranch,
         string failureReason,
         string retryPrompt,
         DateTimeOffset createdAtUtc,
         MergeOutcomeSignal signal)
     {
+        public Guid RetryToken { get; } = retryToken;
         public long TaskId { get; } = taskId;
         public string OriginalSessionId { get; } = originalSessionId;
         public int RetryCount { get; } = retryCount;
+        public int UpstreamConflictRetryCount { get; } = upstreamConflictRetryCount;
+        public bool CountedAsFailure { get; } = countedAsFailure;
         public string BaseBranch { get; } = baseBranch;
         public string FailureReason { get; } = failureReason;
         public string RetryPrompt { get; } = retryPrompt;
@@ -483,9 +501,12 @@ public sealed class MergeWaitHub
 
         public PendingMergeRetrySnapshot ToSnapshot() => new()
         {
+            RetryToken = RetryToken,
             TaskId = TaskId,
             OriginalSessionId = OriginalSessionId,
             RetryCount = RetryCount,
+            UpstreamConflictRetryCount = UpstreamConflictRetryCount,
+            CountedAsFailure = CountedAsFailure,
             BaseBranch = BaseBranch,
             FailureReason = FailureReason,
             RetryPrompt = RetryPrompt,

@@ -46,6 +46,11 @@ public static class BoardConfigLoader
             config.MaxMergeRetries = 0;
         }
 
+        if (config.MaxUpstreamConflictRetries < 0)
+        {
+            config.MaxUpstreamConflictRetries = 0;
+        }
+
         if (string.IsNullOrWhiteSpace(config.BaseBranch))
         {
             config.BaseBranch = BoardCoreConsts.DEFAULT_BASE_BRANCH;

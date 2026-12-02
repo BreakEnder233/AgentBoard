@@ -32,6 +32,8 @@ public sealed class TaskItem
     public bool AutoCompleteOnIdlePush { get; set; }
     public string? LastError { get; set; }
     public int RetryCount { get; set; }
+    public string? LastMergeConflictBaseHash { get; set; }
+    public int UpstreamConflictRetryCount { get; set; }
     public List<long> DependencyIds { get; set; } = [];
     public List<long> TagIds { get; set; } = [];
     public DateTimeOffset? WaitingSinceUtc { get; set; }

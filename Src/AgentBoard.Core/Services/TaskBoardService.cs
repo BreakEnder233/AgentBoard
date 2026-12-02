@@ -499,6 +499,8 @@ public sealed class TaskBoardService
             task.Status = DeterminePublishedStatus(task.DependencyIds, taskById);
             task.LastError = null;
             task.RetryCount = 0;
+            task.LastMergeConflictBaseHash = null;
+            task.UpstreamConflictRetryCount = 0;
             ClearWaitingFields(task);
             task.UpdatedAtUtc = now;
 
@@ -746,6 +748,8 @@ public sealed class TaskBoardService
             }
 
             task.LastError = null;
+            task.LastMergeConflictBaseHash = null;
+            task.UpstreamConflictRetryCount = 0;
             ClearWaitingFields(task);
             task.UpdatedAtUtc = now;
             task.CompletedAtUtc = now;
@@ -792,6 +796,8 @@ public sealed class TaskBoardService
             task.Status = Enum_TaskStatus.Done;
             task.MergedCommitHash = mergedCommitHash;
             task.LastError = null;
+            task.LastMergeConflictBaseHash = null;
+            task.UpstreamConflictRetryCount = 0;
             ClearWaitingFields(task);
             task.UpdatedAtUtc = now;
             task.CompletedAtUtc = now;
@@ -817,33 +823,101 @@ public sealed class TaskBoardService
 
     public TaskItem MarkMergeRetryNeeded(long taskId, string failureReason, string? outputLog)
     {
-        TaskItem updated;
+        return MarkMergeRetryNeededWithOutcome(taskId, failureReason, outputLog, Enum_MergeFailureKind.InternalError, baseHeadHash: null).Task;
+    }
+
+    public MergeRetryOutcome MarkMergeRetryNeededWithOutcome(
+        long taskId,
+        string failureReason,
+        string? outputLog,
+        Enum_MergeFailureKind failureKind,
+        string? baseHeadHash)
+    {
+        MergeRetryOutcome outcome;
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.RetryCount++;
+            string? normalizedBaseHash = string.IsNullOrWhiteSpace(baseHeadHash) ? null : baseHeadHash.Trim();
+
+            bool isUpstreamConflict = false;
+            if (failureKind == Enum_MergeFailureKind.RebaseConflict)
+            {
+                if (normalizedBaseHash is not null &&
+                    !string.Equals(task.LastMergeConflictBaseHash, normalizedBaseHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    isUpstreamConflict = true;
+                    task.LastMergeConflictBaseHash = normalizedBaseHash;
+                }
+            }
+            else if (failureKind == Enum_MergeFailureKind.PushRejected)
+            {
+                isUpstreamConflict = true;
+                task.LastMergeConflictBaseHash = null;
+            }
+            else if (failureKind == Enum_MergeFailureKind.VerifyFailed)
+            {
+                task.LastMergeConflictBaseHash = null;
+            }
+
+            bool canAutoRetry;
+            bool countedAsFailure;
+            string stageNote;
+            string eventMessage;
+
+            if (isUpstreamConflict)
+            {
+                task.UpstreamConflictRetryCount++;
+                countedAsFailure = false;
+                bool withinLimit = _config.MaxUpstreamConflictRetries == 0 ||
+                                   task.UpstreamConflictRetryCount <= _config.MaxUpstreamConflictRetries;
+                canAutoRetry = withinLimit;
+                stageNote = canAutoRetry ? "上游主干推进冲突退回修复（不计入失败次数）" : "上游主干推进冲突超上限需人工介入";
+
+                string conflictLabel = failureKind == Enum_MergeFailureKind.PushRejected
+                    ? "上游主干已推进导致推送被拒"
+                    : "上游主干推进导致变基冲突";
+                string limitSuffix = _config.MaxUpstreamConflictRetries > 0
+                    ? $"/{_config.MaxUpstreamConflictRetries}"
+                    : string.Empty;
+                eventMessage = canAutoRetry
+                    ? $"{conflictLabel}（不计入失败次数，上游冲突第 {task.UpstreamConflictRetryCount}{limitSuffix} 次，当前失败计数 {task.RetryCount}/{_config.MaxMergeRetries}），已退回修复：{failureReason}"
+                    : $"{conflictLabel}且超过保护上限（{_config.MaxUpstreamConflictRetries} 次），需人工介入：{failureReason}";
+            }
+            else
+            {
+                task.RetryCount++;
+                countedAsFailure = true;
+                canAutoRetry = task.RetryCount <= _config.MaxMergeRetries;
+                stageNote = canAutoRetry ? "合入失败退回修复" : "合入失败超上限需人工介入";
+                eventMessage = canAutoRetry
+                    ? $"合入或验证失败（第 {task.RetryCount}/{_config.MaxMergeRetries} 次重试），已退回修复：{failureReason}"
+                    : $"合入或验证失败且超过重试上限（{_config.MaxMergeRetries} 次），需人工介入：{failureReason}";
+            }
+
             task.LastError = failureReason;
             task.UpdatedAtUtc = now;
-
-            bool canAutoRetry = task.RetryCount <= _config.MaxMergeRetries;
             task.Status = canAutoRetry ? Enum_TaskStatus.Running : Enum_TaskStatus.Failed;
 
             _repository.ExecuteInTransaction(() =>
             {
                 _repository.UpdateTask(task);
-                _repository.RecordStageTransition(task.Id, task.Status, now, canAutoRetry ? "合入失败退回修复" : "合入失败超上限需人工介入");
+                _repository.RecordStageTransition(task.Id, task.Status, now, stageNote);
                 Enum_EventKind kind = canAutoRetry ? Enum_EventKind.MergeRetried : Enum_EventKind.MergeFailed;
-                string message = canAutoRetry
-                    ? $"合入或验证失败（第 {task.RetryCount}/{_config.MaxMergeRetries} 次重试），已退回修复：{failureReason}"
-                    : $"合入或验证失败且超过重试上限（{_config.MaxMergeRetries} 次），需人工介入：{failureReason}";
-                _repository.AppendEvent(task.Id, kind, message, outputLog);
+                _repository.AppendEvent(task.Id, kind, eventMessage, outputLog);
             });
-            updated = task;
+
+            outcome = new MergeRetryOutcome
+            {
+                Task = task,
+                FailureKind = failureKind,
+                CountedAsFailure = countedAsFailure,
+                IsUpstreamConflict = isUpstreamConflict
+            };
         }
 
-        _notifier.NotifyChanged($"task_merge_failed:{updated.Id}");
-        return updated;
+        _notifier.NotifyChanged($"task_merge_failed:{outcome.Task.Id}");
+        return outcome;
     }
 
     public TaskItem MarkBlockedOrFailed(long taskId, string reason, bool isBlockedReport)

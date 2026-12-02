@@ -305,6 +305,107 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         Assert.Contains("子单B完成", signal.Prompt);
     }
 
+    // 行为: AgentBoard/上游主干持续推进导致的连续变基冲突不累计失败次数且正常回投原会话
+    [Fact]
+    public async Task ProcessMergeRetry_UpstreamAdvanceRebaseConflicts_DoNotAccumulateRetryCount()
+    {
+        TaskItem task = CreateRunningTask("上游推进冲突不计数", "conv-upstream-rebase");
+        string[] baseHashes = ["base-commit-001", "base-commit-002", "base-commit-003"];
+
+        for (int i = 0; i < baseHashes.Length; i++)
+        {
+            _boardService.MarkSubmittedForMerge(task.Id, $"第 {i + 1} 次提交合并");
+            _gitManager.NextMergeResult = new MergeExecutionResult
+            {
+                Succeeded = false,
+                FailureKind = Enum_MergeFailureKind.RebaseConflict,
+                BaseHeadHash = baseHashes[i],
+                FailureReason = $"将分支 task/t-{task.Id} 变基到 origin/main 时发生冲突。",
+                OutputLog = $"CONFLICT in Docs/ARCHITECTURE.md at {baseHashes[i]}"
+            };
+
+            await _coordinator.ProcessMergeAsync(_boardService.PeekNextMergeTask()!, CancellationToken.None);
+
+            TaskItem latest = _boardService.GetTaskDetail(task.Id)!.Task;
+            Assert.Equal(Enum_TaskStatus.Running, latest.Status);
+            Assert.Equal(0, latest.RetryCount);
+            Assert.Equal(i + 1, latest.UpstreamConflictRetryCount);
+            Assert.Equal(baseHashes[i], latest.LastMergeConflictBaseHash);
+            Assert.True(_mergeWaitHub.HasPendingRetry(task.Id));
+
+            MergeOutcomeSignal signal = await _mergeWaitHub.WaitForMergeOutcomeAsync(task.Id, CancellationToken.None);
+            Assert.Equal("MERGE_RETRY", signal.Outcome);
+            Assert.Contains("不计入失败次数", signal.Message);
+            Assert.False(_mergeWaitHub.HasPendingRetry(task.Id));
+        }
+
+        Assert.Equal(0, _adapter.LaunchCount);
+    }
+
+    // 行为: AgentBoard/主干未推进时重复变基冲突照常累计失败次数并在超上限后转需介入
+    [Fact]
+    public async Task ProcessMergeRetry_SameBaseHashRebaseConflict_AccumulatesRetryCountAndFailsOverLimit()
+    {
+        TaskItem task = CreateRunningTask("同基线重复冲突计数", "conv-same-base");
+        const string sameBaseHash = "base-commit-fixed";
+
+        for (int attempt = 1; attempt <= 4; attempt++)
+        {
+            _boardService.MarkSubmittedForMerge(task.Id, $"提交 #{attempt}");
+            _gitManager.NextMergeResult = new MergeExecutionResult
+            {
+                Succeeded = false,
+                FailureKind = Enum_MergeFailureKind.RebaseConflict,
+                BaseHeadHash = sameBaseHash,
+                FailureReason = "变基冲突未解决",
+                OutputLog = "CONFLICT in Foo.cs"
+            };
+
+            await _coordinator.ProcessMergeAsync(_boardService.PeekNextMergeTask()!, CancellationToken.None);
+            if (attempt < 4)
+            {
+                _ = await _mergeWaitHub.WaitForMergeOutcomeAsync(task.Id, CancellationToken.None);
+            }
+        }
+
+        TaskItem finalTask = _boardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Failed, finalTask.Status);
+        Assert.Equal(3, finalTask.RetryCount);
+        Assert.Equal(1, finalTask.UpstreamConflictRetryCount);
+    }
+
+    // 行为: AgentBoard/远端非快进推送拒绝不计入失败次数但受上游冲突保护上限约束
+    [Fact]
+    public async Task ProcessMergeRetry_PushRejectedAndUpstreamLimit_ProtectsAgainstInfiniteLoop()
+    {
+        _config.MaxUpstreamConflictRetries = 2;
+        TaskItem task = CreateRunningTask("推送被拒与上限保护", "conv-push-rejected");
+
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            _boardService.MarkSubmittedForMerge(task.Id, $"提交 #{attempt}");
+            _gitManager.NextMergeResult = new MergeExecutionResult
+            {
+                Succeeded = false,
+                FailureKind = Enum_MergeFailureKind.PushRejected,
+                BaseHeadHash = $"base-push-{attempt}",
+                FailureReason = "推送到远端 origin/main 失败。",
+                OutputLog = "! [rejected] HEAD -> main (non-fast-forward)"
+            };
+
+            await _coordinator.ProcessMergeAsync(_boardService.PeekNextMergeTask()!, CancellationToken.None);
+            if (attempt <= 2)
+            {
+                _ = await _mergeWaitHub.WaitForMergeOutcomeAsync(task.Id, CancellationToken.None);
+            }
+        }
+
+        TaskItem finalTask = _boardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Failed, finalTask.Status);
+        Assert.Equal(0, finalTask.RetryCount);
+        Assert.Equal(3, finalTask.UpstreamConflictRetryCount);
+    }
+
     private TaskItem CreateRunningTask(string title, string sessionId)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

@@ -110,6 +110,8 @@ export interface TaskItem {
   autoCompleteOnIdlePush?: boolean;
   lastError?: string | null;
   retryCount: number;
+  lastMergeConflictBaseHash?: string | null;
+  upstreamConflictRetryCount?: number;
   dependencyIds: number[];
   tagIds: number[];
   waitingSinceUtc?: string | null;

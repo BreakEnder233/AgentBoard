@@ -1,6 +1,7 @@
 using System.Text;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
@@ -172,7 +173,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         {
             if (string.IsNullOrWhiteSpace(task.BranchName) || string.IsNullOrWhiteSpace(task.WorktreePath))
             {
-                return Fail("工单尚未绑定有效分支或 Worktree，无法执行合并。", string.Empty);
+                return Fail(Enum_MergeFailureKind.WorkspaceInvalid, "工单尚未绑定有效分支或 Worktree，无法执行合并。", string.Empty);
             }
 
             if (Directory.Exists(task.WorktreePath))
@@ -184,12 +185,13 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
                 if (!statusResult.Succeeded)
                 {
-                    return Fail($"检查工作区状态失败：{statusResult.CombinedOutput}", logBuilder.ToString());
+                    return Fail(Enum_MergeFailureKind.InternalError, $"检查工作区状态失败：{statusResult.CombinedOutput}", logBuilder.ToString());
                 }
 
                 if (!string.IsNullOrWhiteSpace(statusResult.StandardOutput))
                 {
                     return Fail(
+                        Enum_MergeFailureKind.WorkspaceInvalid,
                         "任务 Worktree 中存在未提交的改动，请先完成 git commit 后再提交合并。",
                         statusResult.StandardOutput);
                 }
@@ -202,7 +204,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             string baseHeadHash = await RequireGitOutputAsync(["rev-parse", baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
             if (string.Equals(taskHeadHash, baseHeadHash, StringComparison.OrdinalIgnoreCase))
             {
-                return Fail("任务分支相对主分支没有任何新提交。", logBuilder.ToString());
+                return Fail(Enum_MergeFailureKind.WorkspaceInvalid, "任务分支相对主分支没有任何新提交。", logBuilder.ToString(), baseHeadHash);
             }
 
             Directory.CreateDirectory(_config.ResolveWorktreeRootPath());
@@ -219,7 +221,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 cancellationToken).ConfigureAwait(false);
             if (!checkoutResult.Succeeded)
             {
-                return Fail($"创建独立合并 Worktree 失败：{checkoutResult.CombinedOutput}", logBuilder.ToString());
+                return Fail(Enum_MergeFailureKind.InternalError, $"创建独立合并 Worktree 失败：{checkoutResult.CombinedOutput}", logBuilder.ToString(), baseHeadHash);
             }
 
             CommandExecutionResult rebaseResult = await RunGitAsync(
@@ -235,7 +237,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             if (!rebaseResult.Succeeded)
             {
                 await RunGitAsync(["rebase", "--abort"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                return Fail($"将分支 {task.BranchName} 变基到 {baseRef} 时发生冲突。", logBuilder.ToString());
+                return Fail(Enum_MergeFailureKind.RebaseConflict, $"将分支 {task.BranchName} 变基到 {baseRef} 时发生冲突。", logBuilder.ToString(), baseHeadHash);
             }
 
             IReadOnlyList<string> verifyCommands = _config.ResolveVerifyCommands(task.VerifyPreset);
@@ -260,7 +262,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
                 if (!verifyResult.Succeeded)
                 {
-                    return Fail($"合并前验证失败：{verifyCommand}", logBuilder.ToString());
+                    return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{verifyCommand}", logBuilder.ToString(), baseHeadHash);
                 }
             }
 
@@ -284,7 +286,10 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
                 if (!pushResult.Succeeded)
                 {
-                    return Fail($"推送到远端 {_config.RemoteName}/{_config.BaseBranch} 失败。", logBuilder.ToString());
+                    Enum_MergeFailureKind pushFailureKind = IsNonFastForwardPushFailure(pushResult.CombinedOutput)
+                        ? Enum_MergeFailureKind.PushRejected
+                        : Enum_MergeFailureKind.InternalError;
+                    return Fail(pushFailureKind, $"推送到远端 {_config.RemoteName}/{_config.BaseBranch} 失败。", logBuilder.ToString(), baseHeadHash);
                 }
 
                 pushedToRemote = true;
@@ -303,8 +308,10 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 if (!localBaseBranchUpdated)
                 {
                     return Fail(
+                        Enum_MergeFailureKind.InternalError,
                         $"当前为本地合入模式，未能将本地 {_config.BaseBranch} 快进更新：{localSyncMessage}",
-                        logBuilder.ToString());
+                        logBuilder.ToString(),
+                        baseHeadHash);
                 }
             }
 
@@ -312,6 +319,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             {
                 Succeeded = true,
                 MergedCommitHash = mergedCommitHash,
+                BaseHeadHash = baseHeadHash,
                 OutputLog = TrimSnippet(logBuilder.ToString()),
                 PushedToRemote = pushedToRemote,
                 LocalBaseBranchUpdated = localBaseBranchUpdated,
@@ -672,11 +680,35 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             cancellationToken);
     }
 
-    private static MergeExecutionResult Fail(string reason, string outputLog)
+    private static bool IsNonFastForwardPushFailure(string output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return false;
+        }
+
+        foreach (string marker in GitConsts.NON_FAST_FORWARD_PUSH_MARKERS)
+        {
+            if (output.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static MergeExecutionResult Fail(
+        Enum_MergeFailureKind failureKind,
+        string reason,
+        string outputLog,
+        string? baseHeadHash = null)
     {
         return new MergeExecutionResult
         {
             Succeeded = false,
+            FailureKind = failureKind,
+            BaseHeadHash = baseHeadHash,
             FailureReason = reason,
             OutputLog = TrimSnippet(outputLog)
         };

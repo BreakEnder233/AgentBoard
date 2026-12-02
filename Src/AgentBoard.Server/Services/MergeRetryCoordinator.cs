@@ -34,11 +34,12 @@ public sealed class MergeRetryCoordinator
     }
 
     public async Task HandleRetryableFailureAsync(
-        TaskItem updatedTask,
+        MergeRetryOutcome retryOutcome,
         string failureReason,
         string retryPrompt,
         CancellationToken cancellationToken)
     {
+        TaskItem updatedTask = retryOutcome.Task;
         string baseBranch = _boardService.Config.BaseBranch;
         bool hasOriginalSession = !string.IsNullOrWhiteSpace(updatedTask.SessionId);
 
@@ -51,30 +52,42 @@ public sealed class MergeRetryCoordinator
                 retryPrompt,
                 updatedTask.SessionId,
                 updatedTask.RetryCount,
-                queueIfNoWaiter: hasOriginalSession);
+                queueIfNoWaiter: hasOriginalSession,
+                upstreamConflictRetryCount: updatedTask.UpstreamConflictRetryCount,
+                countedAsFailure: retryOutcome.CountedAsFailure);
 
             if (deliveryStatus == Enum_MergeRetryDeliveryStatus.DeliveredImmediately)
             {
-                _boardService.AppendTaskNotice(updatedTask.Id, "合并验证失败，已直接唤醒正在等待合入结果的原会话进行修复。");
-                _logger.LogInformation("工单 #{TaskId} 合并失败，已唤醒原会话直接修复", updatedTask.Id);
+                string immediateNotice = retryOutcome.IsUpstreamConflict
+                    ? "上游主干推进导致合并冲突（不计入失败次数），已直接唤醒正在等待合入结果的原会话继续变基重提。"
+                    : "合并验证失败，已直接唤醒正在等待合入结果的原会话进行修复。";
+                _boardService.AppendTaskNotice(updatedTask.Id, immediateNotice);
+                _logger.LogInformation("工单 #{TaskId} 合并退回，已唤醒原会话直接处理", updatedTask.Id);
                 return;
             }
 
             if (deliveryStatus == Enum_MergeRetryDeliveryStatus.QueuedForOriginalSession)
             {
-                WriteMailboxNotice(updatedTask, failureReason);
-                _boardService.AppendTaskNotice(
-                    updatedTask.Id,
-                    "合并验证失败，已将修复指令投递至原会话待接取队列（等待原会话运行 waitMergeCommand 接取，不再立即新开 Fix 会话）。");
+                WriteMailboxNotice(retryOutcome, failureReason);
+                string queuedNotice = retryOutcome.IsUpstreamConflict
+                    ? "上游主干推进导致合并冲突（不计入失败次数），已将修复指令投递至原会话待接取队列（等待原会话运行 waitMergeCommand 接取，不再立即新开 Fix 会话）。"
+                    : "合并验证失败，已将修复指令投递至原会话待接取队列（等待原会话运行 waitMergeCommand 接取，不再立即新开 Fix 会话）。";
+                _boardService.AppendTaskNotice(updatedTask.Id, queuedNotice);
                 _logger.LogInformation(
-                    "工单 #{TaskId} 合并失败，已缓存修复指令等待原会话 {SessionId} 接取",
+                    "工单 #{TaskId} 合并退回，已缓存修复指令等待原会话 {SessionId} 接取",
                     updatedTask.Id,
                     updatedTask.SessionId);
                 return;
             }
         }
 
-        await LaunchFixSessionAsync(updatedTask, failureReason, retryPrompt, isFallbackAfterGrace: false, cancellationToken).ConfigureAwait(false);
+        await LaunchFixSessionAsync(
+            updatedTask,
+            failureReason,
+            retryPrompt,
+            retryOutcome.CountedAsFailure,
+            isFallbackAfterGrace: false,
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task ProcessPendingFallbacksAsync(
@@ -108,6 +121,7 @@ public sealed class MergeRetryCoordinator
             if (detail is null ||
                 detail.Task.Status != Enum_TaskStatus.Running ||
                 detail.Task.RetryCount != pending.RetryCount ||
+                detail.Task.UpstreamConflictRetryCount != pending.UpstreamConflictRetryCount ||
                 !string.Equals(detail.Task.SessionId, pending.OriginalSessionId, StringComparison.OrdinalIgnoreCase))
             {
                 _mergeWaitHub.ClearPendingRetry(pending.TaskId);
@@ -119,7 +133,7 @@ public sealed class MergeRetryCoordinator
 
             if (liveStatus?.RunState == Enum_SessionRunState.Running)
             {
-                _mergeWaitHub.MarkPendingRetryIdleObservation(pending.TaskId, pending.RetryCount, null);
+                _mergeWaitHub.MarkPendingRetryIdleObservation(pending.TaskId, pending.RetryToken, null);
                 if (elapsedSeconds < maxWaitSeconds)
                 {
                     continue;
@@ -130,7 +144,7 @@ public sealed class MergeRetryCoordinator
                 DateTimeOffset firstIdleAt = pending.FirstObservedIdleAtUtc ?? now;
                 if (!pending.FirstObservedIdleAtUtc.HasValue)
                 {
-                    _mergeWaitHub.MarkPendingRetryIdleObservation(pending.TaskId, pending.RetryCount, now);
+                    _mergeWaitHub.MarkPendingRetryIdleObservation(pending.TaskId, pending.RetryToken, now);
                 }
 
                 double idleSeconds = Math.Max(0, (now - firstIdleAt).TotalSeconds);
@@ -140,7 +154,7 @@ public sealed class MergeRetryCoordinator
                 }
             }
 
-            if (!_mergeWaitHub.TryConsumePendingRetry(pending.TaskId, pending.RetryCount, out PendingMergeRetrySnapshot? consumed) ||
+            if (!_mergeWaitHub.TryConsumePendingRetry(pending.TaskId, pending.RetryToken, out PendingMergeRetrySnapshot? consumed) ||
                 consumed is null)
             {
                 continue;
@@ -152,6 +166,7 @@ public sealed class MergeRetryCoordinator
                     detail.Task,
                     consumed.FailureReason,
                     consumed.RetryPrompt,
+                    consumed.CountedAsFailure,
                     isFallbackAfterGrace: true,
                     cancellationToken).ConfigureAwait(false);
             }
@@ -169,6 +184,7 @@ public sealed class MergeRetryCoordinator
         TaskItem updated,
         string failureReason,
         string retryPrompt,
+        bool countedAsFailure,
         bool isFallbackAfterGrace,
         CancellationToken cancellationToken)
     {
@@ -184,7 +200,9 @@ public sealed class MergeRetryCoordinator
                 return;
             }
 
-            string retryTitle = $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}";
+            string retryTitle = countedAsFailure
+                ? $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}"
+                : $"[#{updated.Id}][Rebase-{updated.UpstreamConflictRetryCount}] {updated.Title}";
             AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
             {
                 Task = updated,
@@ -210,15 +228,19 @@ public sealed class MergeRetryCoordinator
         }
     }
 
-    private void WriteMailboxNotice(TaskItem updatedTask, string failureReason)
+    private void WriteMailboxNotice(MergeRetryOutcome retryOutcome, string failureReason)
     {
+        TaskItem updatedTask = retryOutcome.Task;
         try
         {
+            string content = retryOutcome.IsUpstreamConflict
+                ? $"上游主干推进导致合并/变基冲突（不计入失败次数，上游冲突第 {updatedTask.UpstreamConflictRetryCount} 次，当前失败计数 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries}）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到完整日志并继续处理。"
+                : $"合并/变基验证失败（第 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries} 次）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到完整日志并继续修复。";
             _messageService?.SendMessage(updatedTask.Id, new SendTaskMessageRequest
             {
                 SenderRole = Enum_MessageSenderRole.System,
                 Kind = Enum_MessageKind.Notice,
-                Content = $"合并/变基验证失败（第 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries} 次）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到完整日志并继续修复。"
+                Content = content
             });
         }
         catch (Exception ex)

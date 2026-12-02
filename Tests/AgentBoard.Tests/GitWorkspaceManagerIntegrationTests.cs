@@ -172,6 +172,7 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(dirtyLease.WorktreePath, "dirty.txt"), "uncommitted");
         MergeExecutionResult dirtyMerge = await manager.RebaseVerifyAndMergeAsync(BuildTask(10, dirtyLease), CancellationToken.None);
         Assert.False(dirtyMerge.Succeeded);
+        Assert.Equal(Enum_MergeFailureKind.WorkspaceInvalid, dirtyMerge.FailureKind);
         Assert.Contains("未提交", dirtyMerge.FailureReason);
 
         // 场景2：两分支修改同一行，第二个分支 rebase 冲突失败。
@@ -187,6 +188,8 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         await CommitAllAsync(conflictB.WorktreePath, "edit by B");
         MergeExecutionResult conflictResult = await manager.RebaseVerifyAndMergeAsync(BuildTask(12, conflictB), CancellationToken.None);
         Assert.False(conflictResult.Succeeded);
+        Assert.Equal(Enum_MergeFailureKind.RebaseConflict, conflictResult.FailureKind);
+        Assert.Equal(okA.MergedCommitHash, conflictResult.BaseHeadHash);
         Assert.Contains("冲突", conflictResult.FailureReason);
 
         // 场景3：验证命令失败时阻止合并推送。
@@ -199,6 +202,7 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         await CommitAllAsync(verifyLease.WorktreePath, "add check");
         MergeExecutionResult verifyResult = await verifyManager.RebaseVerifyAndMergeAsync(BuildTask(13, verifyLease), CancellationToken.None);
         Assert.False(verifyResult.Succeeded);
+        Assert.Equal(Enum_MergeFailureKind.VerifyFailed, verifyResult.FailureKind);
         Assert.Contains("验证失败", verifyResult.FailureReason);
     }
 

@@ -14,6 +14,7 @@ public static class BoardCoreConsts
     public const int DEFAULT_PORT = 18490;
     public const int DEFAULT_MAX_CONCURRENCY = 8;
     public const int DEFAULT_MAX_MERGE_RETRIES = 2;
+    public const int DEFAULT_MAX_UPSTREAM_CONFLICT_RETRIES = 10;
     public const int DEFAULT_PRIORITY = 50;
     public const int MIN_PRIORITY = 0;
     public const int MAX_PRIORITY = 1000;

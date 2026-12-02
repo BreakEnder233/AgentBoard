@@ -378,12 +378,18 @@ public sealed class TaskExecutionCoordinator
         }
 
         string failureReason = result.FailureReason ?? "未知合并错误";
-        TaskItem updated = _boardService.MarkMergeRetryNeeded(task.Id, failureReason, result.OutputLog);
+        MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
+            task.Id,
+            failureReason,
+            result.OutputLog,
+            result.FailureKind,
+            result.BaseHeadHash);
+        TaskItem updated = retryOutcome.Task;
 
         if (updated.Status == Enum_TaskStatus.Running)
         {
             string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
-            await _mergeRetryCoordinator.HandleRetryableFailureAsync(updated, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
+            await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
         }
         else if (updated.Status == Enum_TaskStatus.Failed)
         {
