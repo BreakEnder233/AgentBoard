@@ -134,6 +134,12 @@ builder.Services.AddSingleton<ITaskTimelineRepository>(_ => new SqliteTaskTimeli
 builder.Services.AddSingleton<ITaskMessageRepository>(_ => new SqliteTaskMessageRepository(databasePath));
 builder.Services.AddSingleton<IAdapterModelRepository>(_ => new SqliteAdapterModelRepository(databasePath));
 builder.Services.AddSingleton<IScheduledTaskRepository>(_ => new SqliteScheduledTaskRepository(databasePath));
+builder.Services.AddSingleton<ITestQueueStateRepository>(_ =>
+{
+    SqliteTestQueueStateRepository repo = new(databasePath);
+    repo.Initialize();
+    return repo;
+});
 
 builder.Services.AddSingleton<TagService>();
 builder.Services.AddSingleton<TaskMessageService>();
@@ -199,6 +205,9 @@ app.MapScheduledTaskApi();
 app.MapCollaborationApi();
 app.MapTestQueueApi();
 app.MapMcpEndpoints();
+
+// 尽早激活托管测试队列服务，使热更新前持久化的排队测试与代码树复用缓存立即恢复执行。
+_ = app.Services.GetRequiredService<TestExecutionQueueService>();
 
 app.Logger.LogInformation(
     "AgentBoard 已启动：http://{Host}:{Port} | 仓库：{RepoRoot} | 主分支：{BaseBranch} | 并发上限：{MaxConcurrency} | 测试并发上限：{MaxConcurrentTestRuns}",

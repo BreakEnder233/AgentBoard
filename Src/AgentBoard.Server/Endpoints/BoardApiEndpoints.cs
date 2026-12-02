@@ -65,8 +65,9 @@ public static class BoardApiEndpoints
                 boardService.Runtime.UpdateRuntimeSettings(
                     request.DispatchPaused,
                     request.MaxConcurrency,
-                    request.MaxConcurrentTestRuns);
-                if (request.MaxConcurrentTestRuns.HasValue)
+                    request.MaxConcurrentTestRuns,
+                    request.QueuesPaused);
+                if (request.MaxConcurrentTestRuns.HasValue || request.QueuesPaused == false)
                 {
                     testQueueService.NotifyConcurrencyLimitChanged();
                 }
@@ -74,6 +75,8 @@ public static class BoardApiEndpoints
                 return Results.Ok(new
                 {
                     dispatchPaused = boardService.Runtime.DispatchPaused,
+                    queuesPaused = boardService.Runtime.QueuesPaused,
+                    activeMergeTaskId = boardService.Runtime.ActiveMergeTaskId,
                     maxConcurrency = boardService.Runtime.EffectiveMaxConcurrency,
                     maxConcurrentTestRuns = boardService.Runtime.EffectiveMaxConcurrentTestRuns
                 });

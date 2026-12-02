@@ -316,6 +316,50 @@ public sealed class TestExecutionQueueTests : IDisposable
         }
     }
 
+    // 行为: AgentBoard/热更新队列暂停仅排空运行中任务并保留排队测试与已验证树缓存供重启恢复
+    [Fact]
+    public async Task QueuesPausedAndPersistence_DrainsActiveOnlyAndRestoresQueuedRunsAndVerifiedTrees()
+    {
+        SqliteTestQueueStateRepository stateRepo = new(Path.Combine(_tempDir, "board.db"));
+        stateRepo.Initialize();
+        _boardService.Runtime.UpdateRuntimeSettings(null, null, maxConcurrentTestRuns: 1);
+
+        TestExecutionQueueService queue1 = new(
+            _boardService, _runner, _notifier, NullLogger<TestExecutionQueueService>.Instance, stateRepository: stateRepo);
+
+        TaskItem t1 = CreateRunningTask("排空当前单", priority: 50);
+        TaskItem t2 = CreateRunningTask("保留排队单", priority: 60);
+        TestRunRecord r1 = queue1.EnqueueTaskTestRun(t1.Id);
+        await _runner.WaitUntilStartedCountAsync(1);
+
+        _boardService.Runtime.UpdateRuntimeSettings(null, null, queuesPaused: true);
+        TestRunRecord r2 = queue1.EnqueueTaskTestRun(t2.Id);
+        Assert.Equal(Enum_TestRunStatus.Queued, r2.Status);
+
+        _runner.ReleaseWorkdir(t1.WorktreePath!);
+        TestRunRecord? done1 = await queue1.WaitForCompletionAsync(r1.RunId, CancellationToken.None);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, done1!.Status);
+        Assert.True(done1.ReusableForMerge);
+
+        // 队列暂停状态下，t1 完成后 t2 仍保持 Queued 且不会自动开跑。
+        Assert.Equal(0, queue1.GetSnapshot().ActiveCount);
+        Assert.Equal(1, queue1.GetSnapshot().QueuedCount);
+
+        // 模拟热更新重启：解除暂停并构建新实例，原 RunId 排队测试与 t1 的代码树缓存均完整恢复。
+        _boardService.Runtime.UpdateRuntimeSettings(null, null, queuesPaused: false);
+        ControlledProcessRunner runner2 = new() { AutoComplete = true };
+        TestExecutionQueueService queue2 = new(
+            _boardService, runner2, _notifier, NullLogger<TestExecutionQueueService>.Instance, stateRepository: stateRepo);
+
+        Assert.True(queue2.TryFindReusableVerifiedTree(t1.Id, "default", "mock-hash", out string? restoredRunId));
+        Assert.Equal(r1.RunId, restoredRunId);
+
+        TestRunRecord? done2 = await queue2.WaitForCompletionAsync(r2.RunId, CancellationToken.None);
+        Assert.NotNull(done2);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, done2!.Status);
+        Assert.Empty(stateRepo.LoadQueuedRuns());
+    }
+
     private TaskItem CreateRunningTask(string title, int priority)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

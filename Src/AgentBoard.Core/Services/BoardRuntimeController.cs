@@ -9,6 +9,8 @@ public sealed class BoardRuntimeController
     private readonly BoardChangeNotifier _notifier;
     private readonly Lock _lock = new();
     private bool _dispatchPaused;
+    private bool _queuesPaused;
+    private long? _activeMergeTaskId;
     private int _effectiveMaxConcurrency;
     private int _effectiveMaxConcurrentTestRuns;
     private readonly HashSet<long> _staleSessionTaskIds = [];
@@ -32,6 +34,43 @@ public sealed class BoardRuntimeController
             {
                 return _dispatchPaused;
             }
+        }
+    }
+
+    public bool QueuesPaused
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _queuesPaused;
+            }
+        }
+    }
+
+    public long? ActiveMergeTaskId
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _activeMergeTaskId;
+            }
+        }
+    }
+
+    public void SetActiveMergeTaskId(long? taskId)
+    {
+        bool changed;
+        lock (_lock)
+        {
+            changed = _activeMergeTaskId != taskId;
+            _activeMergeTaskId = taskId;
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("active_merge_task_changed");
         }
     }
 
@@ -73,7 +112,11 @@ public sealed class BoardRuntimeController
         }
     }
 
-    public void UpdateRuntimeSettings(bool? dispatchPaused, int? maxConcurrency, int? maxConcurrentTestRuns = null)
+    public void UpdateRuntimeSettings(
+        bool? dispatchPaused,
+        int? maxConcurrency,
+        int? maxConcurrentTestRuns = null,
+        bool? queuesPaused = null)
     {
         bool changed = false;
         lock (_lock)
@@ -81,6 +124,12 @@ public sealed class BoardRuntimeController
             if (dispatchPaused.HasValue && _dispatchPaused != dispatchPaused.Value)
             {
                 _dispatchPaused = dispatchPaused.Value;
+                changed = true;
+            }
+
+            if (queuesPaused.HasValue && _queuesPaused != queuesPaused.Value)
+            {
+                _queuesPaused = queuesPaused.Value;
                 changed = true;
             }
 

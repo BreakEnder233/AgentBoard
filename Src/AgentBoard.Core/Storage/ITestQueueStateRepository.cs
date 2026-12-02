@@ -1,0 +1,16 @@
+using AgentBoard.Core.Models;
+
+namespace AgentBoard.Core.Storage;
+
+/// <summary>
+/// 托管测试队列排队状态与已验证代码树缓存的持久化仓储，用于热更新期间仅排空当前运行中任务并保留其余排队项。
+/// </summary>
+public interface ITestQueueStateRepository
+{
+    void Initialize();
+    void UpsertQueuedRun(PersistedQueuedTestRun entry);
+    void DeleteQueuedRun(string runId);
+    IReadOnlyList<PersistedQueuedTestRun> LoadQueuedRuns();
+    void UpsertVerifiedTree(PersistedVerifiedTree record);
+    IReadOnlyList<PersistedVerifiedTree> LoadVerifiedTrees();
+}

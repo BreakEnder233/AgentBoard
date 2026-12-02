@@ -9,6 +9,8 @@ public sealed class BoardSnapshot
     public int MaxConcurrentTestRuns { get; init; }
     public required int ActiveSlotCount { get; init; }
     public bool DispatchPaused { get; init; }
+    public bool QueuesPaused { get; init; }
+    public long? ActiveMergeTaskId { get; init; }
     public required int TotalTaskCount { get; init; }
     public required IReadOnlyList<TaskItem> Tasks { get; init; }
     public IReadOnlyList<TagItem> Tags { get; init; } = [];

@@ -60,6 +60,8 @@ public sealed class TaskBoardService
             MaxConcurrentTestRuns = _runtimeController.EffectiveMaxConcurrentTestRuns,
             ActiveSlotCount = activeSlots,
             DispatchPaused = _runtimeController.DispatchPaused,
+            QueuesPaused = _runtimeController.QueuesPaused,
+            ActiveMergeTaskId = _runtimeController.ActiveMergeTaskId,
             TotalTaskCount = allTasks.Count,
             Tasks = visibleTasks,
             Tags = tags,

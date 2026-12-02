@@ -27,6 +27,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private readonly BoardChangeNotifier _notifier;
     private readonly ILogger<TestExecutionQueueService> _logger;
     private readonly ITaskTimelineRepository? _timelineRepository;
+    private readonly ITestQueueStateRepository? _stateRepository;
     private readonly Lock _syncRoot = new();
     private readonly List<TestQueueEntry> _queued = [];
     private readonly Dictionary<string, TestQueueEntry> _running = new(StringComparer.OrdinalIgnoreCase);
@@ -39,13 +40,16 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         IProcessRunner processRunner,
         BoardChangeNotifier notifier,
         ILogger<TestExecutionQueueService> logger,
-        ITaskTimelineRepository? timelineRepository = null)
+        ITaskTimelineRepository? timelineRepository = null,
+        ITestQueueStateRepository? stateRepository = null)
     {
         _boardService = boardService;
         _processRunner = processRunner;
         _notifier = notifier;
         _logger = logger;
         _timelineRepository = timelineRepository;
+        _stateRepository = stateRepository;
+        RestorePersistedState();
     }
 
     public TestRunRecord EnqueueTaskTestRun(
@@ -65,47 +69,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
         string resolvedPreset = string.IsNullOrWhiteSpace(verifyPreset) ? task.VerifyPreset : verifyPreset.Trim();
         string? normalizedFilter = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
-        Enum_TestRunKind kind;
-        List<TestRunStepSpec> steps;
-
-        if (normalizedFilter is not null)
-        {
-            kind = Enum_TestRunKind.Filtered;
-            string target = string.IsNullOrWhiteSpace(testTarget) ? DEFAULT_FILTER_TEST_TARGET : testTarget.Trim();
-            steps =
-            [
-                new TestRunStepSpec
-                {
-                    DisplayCommand = $"dotnet build {target}",
-                    Executable = DOTNET_EXECUTABLE,
-                    Arguments = ["build", target]
-                },
-                new TestRunStepSpec
-                {
-                    DisplayCommand = $"dotnet test {target} --no-build --filter \"{normalizedFilter}\"",
-                    Executable = DOTNET_EXECUTABLE,
-                    Arguments = ["test", target, "--no-build", "--filter", normalizedFilter]
-                }
-            ];
-        }
-        else
-        {
-            kind = Enum_TestRunKind.Preset;
-            steps = _boardService.Config
-                .ResolveVerifyCommands(resolvedPreset)
-                .Where(cmd => !string.IsNullOrWhiteSpace(cmd))
-                .Select(cmd => new TestRunStepSpec
-                {
-                    DisplayCommand = cmd.Trim(),
-                    ShellCommand = cmd.Trim()
-                })
-                .ToList();
-
-            if (steps.Count == 0)
-            {
-                throw new InvalidOperationException($"验证预设 '{resolvedPreset}' 未配置任何可执行命令。");
-            }
-        }
+        string? normalizedTarget = string.IsNullOrWhiteSpace(testTarget) ? null : testTarget.Trim();
+        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget);
 
         string runId = BuildRunId(task.Id);
         int retryTotal = task.RetryCount + task.UpstreamConflictRetryCount;
@@ -114,6 +79,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
               + (retryTotal * BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_STEP)
               + task.Priority
             : task.Priority;
+        DateTimeOffset enqueuedAtUtc = DateTimeOffset.UtcNow;
         TestQueueEntry entry = new(
             runId,
             task.Id,
@@ -124,7 +90,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             task.WorktreePath,
             effectivePriority,
             steps,
-            DateTimeOffset.UtcNow);
+            enqueuedAtUtc);
 
         TestRunRecord snapshot;
         List<TestQueueEntry> cancelledOld = [];
@@ -137,6 +103,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 if (existing.TaskId == task.Id && existing.Kind != Enum_TestRunKind.MergeVerify)
                 {
                     _queued.RemoveAt(i);
+                    TryDeletePersistedQueuedRun(existing.RunId);
                     existing.MarkCancelled($"已被工单 #{task.Id} 的新测试请求 {runId} 替代。");
                     RecordCompletedUnderLock(existing);
                     cancelledOld.Add(existing);
@@ -145,6 +112,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
             _allRuns[runId] = entry;
             InsertQueuedSortedUnderLock(entry);
+            TryPersistQueuedRun(entry, normalizedTarget);
             PumpQueueUnderLock();
             snapshot = entry.ToRecord(GetQueuePositionUnderLock(entry.RunId));
         }
@@ -374,6 +342,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 return false;
             }
 
+            TryDeletePersistedQueuedRun(entry.RunId);
             entry.MarkCancelled(string.IsNullOrWhiteSpace(reason) ? "排队中的测试任务已被取消。" : reason.Trim());
             RecordCompletedUnderLock(entry);
             cancelled = entry;
@@ -439,15 +408,30 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private bool PumpQueueUnderLock()
     {
         int limit = Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
+        bool queuesPaused = _boardService.Runtime.QueuesPaused;
+        long? activeMergeTaskId = _boardService.Runtime.ActiveMergeTaskId;
         bool startedAny = false;
 
         while (_running.Count < limit && _queued.Count > 0)
         {
-            TestQueueEntry next = _queued[0];
-            _queued.RemoveAt(0);
+            int nextIndex = queuesPaused
+                ? _queued.FindIndex(item => item.IsExternalSlotLease && activeMergeTaskId.HasValue && item.TaskId == activeMergeTaskId.Value)
+                : 0;
+            if (nextIndex < 0)
+            {
+                break;
+            }
+
+            TestQueueEntry next = _queued[nextIndex];
+            _queued.RemoveAt(nextIndex);
             next.MarkRunning();
             _running[next.RunId] = next;
             startedAny = true;
+
+            if (!next.IsExternalSlotLease)
+            {
+                TryDeletePersistedQueuedRun(next.RunId);
+            }
 
             TryRecordSpanStarted(next);
 
@@ -586,8 +570,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
             if (reusableForMerge && !string.IsNullOrWhiteSpace(preTreeHash))
             {
-                _verifiedTrees[(entry.TaskId, NormalizePresetKey(entry.VerifyPreset))] =
-                    new VerifiedTreeRecord(preTreeHash, entry.RunId, DateTimeOffset.UtcNow);
+                string presetKey = NormalizePresetKey(entry.VerifyPreset);
+                DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
+                _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(preTreeHash, entry.RunId, verifiedAtUtc);
+                TryPersistVerifiedTree(entry.TaskId, presetKey, preTreeHash, entry.RunId, verifiedAtUtc);
             }
 
             RecordCompletedUnderLock(entry);
@@ -756,6 +742,196 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         return text[^maxLength..];
+    }
+
+    private (Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) BuildSteps(
+        string resolvedPreset,
+        string? normalizedFilter,
+        string? normalizedTarget)
+    {
+        if (normalizedFilter is not null)
+        {
+            string target = string.IsNullOrWhiteSpace(normalizedTarget) ? DEFAULT_FILTER_TEST_TARGET : normalizedTarget;
+            return (Enum_TestRunKind.Filtered,
+            [
+                new TestRunStepSpec
+                {
+                    DisplayCommand = $"dotnet build {target}",
+                    Executable = DOTNET_EXECUTABLE,
+                    Arguments = ["build", target]
+                },
+                new TestRunStepSpec
+                {
+                    DisplayCommand = $"dotnet test {target} --no-build --filter \"{normalizedFilter}\"",
+                    Executable = DOTNET_EXECUTABLE,
+                    Arguments = ["test", target, "--no-build", "--filter", normalizedFilter]
+                }
+            ]);
+        }
+
+        List<TestRunStepSpec> steps = _boardService.Config
+            .ResolveVerifyCommands(resolvedPreset)
+            .Where(cmd => !string.IsNullOrWhiteSpace(cmd))
+            .Select(cmd => new TestRunStepSpec
+            {
+                DisplayCommand = cmd.Trim(),
+                ShellCommand = cmd.Trim()
+            })
+            .ToList();
+
+        if (steps.Count == 0)
+        {
+            throw new InvalidOperationException($"验证预设 '{resolvedPreset}' 未配置任何可执行命令。");
+        }
+
+        return (Enum_TestRunKind.Preset, steps);
+    }
+
+    private void RestorePersistedState()
+    {
+        if (_stateRepository is null)
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyList<PersistedVerifiedTree> trees = _stateRepository.LoadVerifiedTrees();
+            IReadOnlyList<PersistedQueuedTestRun> queuedRuns = _stateRepository.LoadQueuedRuns();
+            int restoredQueuedCount = 0;
+
+            lock (_syncRoot)
+            {
+                foreach (PersistedVerifiedTree tree in trees)
+                {
+                    _verifiedTrees[(tree.TaskId, NormalizePresetKey(tree.PresetKey))] =
+                        new VerifiedTreeRecord(tree.TreeHash, tree.RunId, tree.VerifiedAtUtc);
+                }
+
+                foreach (PersistedQueuedTestRun persisted in queuedRuns)
+                {
+                    if (string.IsNullOrWhiteSpace(persisted.WorkingDirectory) || !Directory.Exists(persisted.WorkingDirectory))
+                    {
+                        TryDeletePersistedQueuedRun(persisted.RunId);
+                        continue;
+                    }
+
+                    try
+                    {
+                        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(
+                            persisted.VerifyPreset,
+                            persisted.Filter,
+                            persisted.TestTarget);
+                        TestQueueEntry entry = new(
+                            persisted.RunId,
+                            persisted.TaskId,
+                            persisted.TaskTitle,
+                            kind,
+                            persisted.VerifyPreset,
+                            persisted.Filter,
+                            persisted.WorkingDirectory,
+                            persisted.Priority,
+                            steps,
+                            persisted.EnqueuedAtUtc);
+                        _allRuns[entry.RunId] = entry;
+                        InsertQueuedSortedUnderLock(entry);
+                        restoredQueuedCount++;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "跳过无法恢复的排队测试 {RunId}（工单 #{TaskId}）", persisted.RunId, persisted.TaskId);
+                        TryDeletePersistedQueuedRun(persisted.RunId);
+                    }
+                }
+
+                if (restoredQueuedCount > 0)
+                {
+                    PumpQueueUnderLock();
+                }
+            }
+
+            if (trees.Count > 0 || restoredQueuedCount > 0)
+            {
+                _logger.LogInformation(
+                    "已从数据库恢复托管测试队列状态：排队测试 {QueuedCount} 条，已验证代码树缓存 {TreeCount} 条。",
+                    restoredQueuedCount,
+                    trees.Count);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "启动恢复托管测试队列持久化状态时发生异常");
+        }
+    }
+
+    private void TryPersistQueuedRun(TestQueueEntry entry, string? testTarget)
+    {
+        if (_stateRepository is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _stateRepository.UpsertQueuedRun(new PersistedQueuedTestRun
+            {
+                RunId = entry.RunId,
+                TaskId = entry.TaskId,
+                TaskTitle = entry.TaskTitle,
+                Kind = entry.Kind,
+                VerifyPreset = entry.VerifyPreset,
+                Filter = entry.Filter,
+                TestTarget = testTarget,
+                WorkingDirectory = entry.WorkingDirectory,
+                Priority = entry.Priority,
+                EnqueuedAtUtc = entry.EnqueuedAtUtc
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "持久化排队测试 {RunId} 失败", entry.RunId);
+        }
+    }
+
+    private void TryDeletePersistedQueuedRun(string runId)
+    {
+        if (_stateRepository is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _stateRepository.DeleteQueuedRun(runId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "清理已出队测试记录 {RunId} 失败", runId);
+        }
+    }
+
+    private void TryPersistVerifiedTree(long taskId, string presetKey, string treeHash, string runId, DateTimeOffset verifiedAtUtc)
+    {
+        if (_stateRepository is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _stateRepository.UpsertVerifiedTree(new PersistedVerifiedTree
+            {
+                TaskId = taskId,
+                PresetKey = presetKey,
+                TreeHash = treeHash,
+                RunId = runId,
+                VerifiedAtUtc = verifiedAtUtc
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "持久化已验证代码树缓存失败（工单 #{TaskId}）", taskId);
+        }
     }
 
     private sealed record VerifiedTreeRecord(string TreeHash, string RunId, DateTimeOffset VerifiedAtUtc);

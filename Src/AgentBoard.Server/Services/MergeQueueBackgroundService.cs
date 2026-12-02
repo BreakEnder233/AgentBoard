@@ -58,12 +58,18 @@ public sealed class MergeQueueBackgroundService : BackgroundService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            if (_boardService.Runtime.QueuesPaused)
+            {
+                break;
+            }
+
             TaskItem? nextMergeTask = _boardService.PeekNextMergeTask();
             if (nextMergeTask is null)
             {
                 break;
             }
 
+            _boardService.Runtime.SetActiveMergeTaskId(nextMergeTask.Id);
             try
             {
                 await _coordinator.ProcessMergeAsync(nextMergeTask, cancellationToken).ConfigureAwait(false);
@@ -72,6 +78,10 @@ public sealed class MergeQueueBackgroundService : BackgroundService
             {
                 _logger.LogError(ex, "串行合并队列处理工单 #{TaskId} 时出现未捕获异常", nextMergeTask.Id);
                 _boardService.MarkBlockedOrFailed(nextMergeTask.Id, $"合并队列内部异常：{ex.Message}", isBlockedReport: false);
+            }
+            finally
+            {
+                _boardService.Runtime.SetActiveMergeTaskId(null);
             }
         }
     }

@@ -84,11 +84,15 @@ if (-not $SkipUiBuild)
 
 $prevBoard = $null
 $prevWaiterIds = @()
+$prevMergeWaiterIds = @()
 $prevRuntime = $null
+$queuesPausedByScript = $false
 
+try
+{
 if (-not $SkipRestart)
 {
-    Write-Host "[2/6] 采集运行期状态并检查合并/测试队列是否空闲..." -ForegroundColor Cyan
+    Write-Host "[2/6] 采集运行期状态并准备排空当前正在处理的合并/测试..." -ForegroundColor Cyan
     $prevBoard = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
     if ($null -ne $prevBoard)
     {
@@ -96,10 +100,15 @@ if (-not $SkipRestart)
         {
             $prevWaiterIds = @($prevBoard.connectedWaiterTaskIds | ForEach-Object { [long]$_ })
         }
+        if ($prevBoard.PSObject.Properties['connectedMergeWaiterTaskIds'] -and $null -ne $prevBoard.connectedMergeWaiterTaskIds)
+        {
+            $prevMergeWaiterIds = @($prevBoard.connectedMergeWaiterTaskIds | ForEach-Object { [long]$_ })
+        }
 
         $prevRuntime = @{
             dispatchPaused = [bool]$prevBoard.snapshot.dispatchPaused
             maxConcurrency = [int]$prevBoard.snapshot.maxConcurrency
+            queuesPaused = $false
         }
         if ($prevBoard.snapshot.PSObject.Properties['maxConcurrentTestRuns'] -and $null -ne $prevBoard.snapshot.maxConcurrentTestRuns)
         {
@@ -108,30 +117,64 @@ if (-not $SkipRestart)
 
         if (-not $ForceDuringMerge)
         {
+            $supportsPartialDrain =
+                $null -ne $prevBoard.snapshot.PSObject.Properties['queuesPaused'] -and
+                $null -ne $prevBoard.snapshot.PSObject.Properties['activeMergeTaskId']
+
+            if ($supportsPartialDrain)
+            {
+                Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":true}' -TimeoutSec 5 | Out-Null
+                $queuesPausedByScript = $true
+                Write-Host "  已启用热更新局部排空模式：暂停接取新合并与新测试，仅等待当前正在运行的任务完成，其余排队项将保留并在热更后自动恢复。" -ForegroundColor Cyan
+            }
+
             $deadline = (Get-Date).AddSeconds([Math]::Max(0, $MergeDrainTimeoutSeconds))
             while ($true)
             {
                 $cur = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
                 if ($null -eq $cur) { break }
 
-                $mergingIds = @($cur.snapshot.tasks | Where-Object { $_.status -eq 'MergeQueued' } | ForEach-Object { "#$($_.id)" })
                 $activeTests = 0
+                $queuedTests = 0
                 if ($cur.PSObject.Properties['testQueue'] -and $null -ne $cur.testQueue)
                 {
                     $activeTests = [int]$cur.testQueue.activeCount
+                    $queuedTests = [int]$cur.testQueue.queuedCount
                 }
 
-                if ($mergingIds.Count -eq 0 -and $activeTests -eq 0)
+                if ($supportsPartialDrain)
                 {
-                    break
-                }
+                    $activeMergeId = $cur.snapshot.activeMergeTaskId
+                    $queuedMerges = @($cur.snapshot.tasks | Where-Object { $_.status -eq 'MergeQueued' }).Count
+                    if ($null -eq $activeMergeId -and $activeTests -eq 0)
+                    {
+                        Write-Host "  当前运行中任务已排空（保留排队中合并：$queuedMerges，排队中测试：$queuedTests），立即开始热切换。" -ForegroundColor Green
+                        break
+                    }
 
-                if ((Get-Date) -ge $deadline)
+                    if ((Get-Date) -ge $deadline)
+                    {
+                        throw "等待当前运行中合并/测试排空超时（当前合并：$(if ($null -ne $activeMergeId) { "#$activeMergeId" } else { '无' })；运行中测试：$activeTests）。如确认强制切换请加 -ForceDuringMerge。"
+                    }
+
+                    Write-Host "  等待当前运行中任务完成（当前合并：$(if ($null -ne $activeMergeId) { "#$activeMergeId" } else { '无' })；运行中测试：$activeTests；保留排队合并：$queuedMerges、排队测试：$queuedTests）..." -ForegroundColor Yellow
+                }
+                else
                 {
-                    throw "等待合并/测试队列排空超时（合并中：$($mergingIds -join ', ')；运行中托管测试：$activeTests）。如确认强制切换请加 -ForceDuringMerge。"
+                    $mergingIds = @($cur.snapshot.tasks | Where-Object { $_.status -eq 'MergeQueued' } | ForEach-Object { "#$($_.id)" })
+                    if ($mergingIds.Count -eq 0 -and $activeTests -eq 0)
+                    {
+                        break
+                    }
+
+                    if ((Get-Date) -ge $deadline)
+                    {
+                        throw "等待合并/测试队列排空超时（合并中：$($mergingIds -join ', ')；运行中托管测试：$activeTests）。如确认强制切换请加 -ForceDuringMerge。"
+                    }
+
+                    Write-Host "  旧版服务不支持局部排空，等待全部队列排空后再热切换（合并中：$(if ($mergingIds.Count -gt 0) { $mergingIds -join ', ' } else { '无' })；运行中测试：$activeTests）..." -ForegroundColor Yellow
                 }
 
-                Write-Host "  等待当前工作排空后再热切换（合并中：$(if ($mergingIds.Count -gt 0) { $mergingIds -join ', ' } else { '无' })；运行中测试：$activeTests）..." -ForegroundColor Yellow
                 Start-Sleep -Seconds 5
             }
         }
@@ -236,7 +279,8 @@ if (-not $SkipRestart)
     {
         $runtimeJson = $prevRuntime | ConvertTo-Json -Compress
         Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body $runtimeJson -TimeoutSec 5 | Out-Null
-        Write-Host "  已还原运行期配置：dispatchPaused=$($prevRuntime.dispatchPaused), maxConcurrency=$($prevRuntime.maxConcurrency)$(if ($prevRuntime.ContainsKey('maxConcurrentTestRuns')) { ", maxConcurrentTestRuns=$($prevRuntime.maxConcurrentTestRuns)" } else { '' })" -ForegroundColor DarkGray
+        $queuesPausedByScript = $false
+        Write-Host "  已还原运行期配置：dispatchPaused=$($prevRuntime.dispatchPaused), queuesPaused=False, maxConcurrency=$($prevRuntime.maxConcurrency)$(if ($prevRuntime.ContainsKey('maxConcurrentTestRuns')) { ", maxConcurrentTestRuns=$($prevRuntime.maxConcurrentTestRuns)" } else { '' })" -ForegroundColor DarkGray
     }
 
     if ($prevWaiterIds.Count -gt 0 -and -not $ForceRestartAll)
@@ -264,9 +308,34 @@ if (-not $SkipRestart)
         }
     }
 
+    if ($prevMergeWaiterIds.Count -gt 0 -and -not $ForceRestartAll)
+    {
+        $cur = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
+        $connectedMergeNow = if ($null -ne $cur -and $cur.PSObject.Properties['connectedMergeWaiterTaskIds'] -and $null -ne $cur.connectedMergeWaiterTaskIds) {
+            @($cur.connectedMergeWaiterTaskIds | ForEach-Object { [long]$_ })
+        } else { @() }
+        Write-Host "  合并等待连接恢复状态：$($connectedMergeNow.Count)/$($prevMergeWaiterIds.Count) 在线（$($connectedMergeNow -join ', ')）" -ForegroundColor DarkGray
+    }
+
     $models = Invoke-RestMethod -Uri "$normalizedUrl/api/models" -TimeoutSec 5
     $testQueue = Invoke-RestMethod -Uri "$normalizedUrl/api/tests/queue" -TimeoutSec 5
-    Write-Host "健康检查通过：新版服务已响应（antigravity 模型数=$($models.antigravity.Count)，测试并发槽位=$($testQueue.activeCount)/$($testQueue.maxConcurrentTestRuns)）" -ForegroundColor Green
+    Write-Host "健康检查通过：新版服务已响应（antigravity 模型数=$($models.antigravity.Count)，测试队列运行=$($testQueue.activeCount)/$($testQueue.maxConcurrentTestRuns)，已恢复排队=$($testQueue.queuedCount)）" -ForegroundColor Green
+}
+}
+finally
+{
+    if ($queuesPausedByScript)
+    {
+        try
+        {
+            Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":false}' -TimeoutSec 5 | Out-Null
+            Write-Host "  已自动解除热更新队列暂停状态（queuesPaused=False）。" -ForegroundColor Yellow
+        }
+        catch
+        {
+            # 新旧服务切换中或已停机时忽略。
+        }
+    }
 }
 
 Write-Host "AgentBoard 本地发布完成！浏览器地址：$normalizedUrl" -ForegroundColor Green
