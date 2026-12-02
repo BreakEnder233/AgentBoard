@@ -126,6 +126,15 @@ export function mountBoardApp(transport: BoardTransport): void {
       cpuBadgeEl.textContent = `测试核数 不限(${totalCores})`;
       cpuBadgeEl.title = `当前未限制后台测试与合并验证的逻辑核数（共 ${totalCores} 逻辑核；点 - 可限核降温降噪）`;
     }
+
+    const mergeLockEl = document.getElementById('mergeLockBadge')!;
+    if (snapshot.mergeLockTaskId) {
+      mergeLockEl.classList.remove('hidden');
+      mergeLockEl.textContent = `🔒 合并独占 #${snapshot.mergeLockTaskId}`;
+      mergeLockEl.title = `工单 #${snapshot.mergeLockTaskId} 遇到合并冲突正在修复，已暂停拉取其他工单合入，直至其合入成功或转为需介入；点击可手动解锁`;
+    } else {
+      mergeLockEl.classList.add('hidden');
+    }
     document.getElementById('adapterBadges')!.innerHTML = adapters
       .map(a => `<span class="pill ${a.isAvailable ? 'pill-ok' : 'pill-warn'}" title="${esc(a.statusSummary)}">${esc(a.name)}: ${a.isAvailable ? '就绪' : '未连'}</span>`)
       .join('');
@@ -405,6 +414,15 @@ export function mountBoardApp(transport: BoardTransport): void {
     const label = next === 0 ? `不限（全部 ${total} 核）` : `${next}/${total} 核`;
     void transport.updateRuntime(undefined, undefined, undefined, next)
       .then(() => { showToast(`后台测试核数已调整为 ${label}（下一步骤生效）`); return refreshAll(false); })
+      .catch(e => showToast((e as Error).message));
+  };
+
+  document.getElementById('mergeLockBadge')!.onclick = () => {
+    if (!boardState?.snapshot.mergeLockTaskId) return;
+    const lockedId = boardState.snapshot.mergeLockTaskId;
+    if (!window.confirm(`确定手动解除工单 #${lockedId} 的合并独占锁，放行其他排队工单合入吗？`)) return;
+    void transport.updateRuntime(undefined, undefined, undefined, undefined, true)
+      .then(() => { showToast(`已手动解除 #${lockedId} 的合并独占锁`); return refreshAll(false); })
       .catch(e => showToast((e as Error).message));
   };
 

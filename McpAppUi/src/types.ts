@@ -198,6 +198,7 @@ export interface BoardPayload {
     maxConcurrentTestRuns?: number;
     testMaxCpuCores?: number;
     totalLogicalProcessors?: number;
+    mergeLockTaskId?: number | null;
     activeSlotCount: number;
     dispatchPaused: boolean;
     totalTaskCount: number;

@@ -100,7 +100,8 @@ public static class McpToolCatalog
                         dispatchPaused = new { type = "boolean", description = "是否暂停自动派发新任务" },
                         maxConcurrency = new { type = "integer", description = "运行期并发上限（1-32）" },
                         maxConcurrentTestRuns = new { type = "integer", description = "运行期托管测试与合并验证并发槽位上限（1-16，全量与合并验证共用）" },
-                        testMaxCpuCores = new { type = "integer", description = "后台测试与合并验证可用的逻辑核上限（0 表示不限，1..逻辑核总数-1 表示限核）" }
+                        testMaxCpuCores = new { type = "integer", description = "后台测试与合并验证可用的逻辑核上限（0 表示不限，1..逻辑核总数-1 表示限核）" },
+                        clearMergeLock = new { type = "boolean", description = "是否手动解除当前的合并冲突独占锁" }
                     }
                 },
                 _meta = appOnlyMeta

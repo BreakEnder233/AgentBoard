@@ -41,7 +41,8 @@ export interface BoardTransport {
     dispatchPaused?: boolean,
     maxConcurrency?: number,
     maxConcurrentTestRuns?: number,
-    testMaxCpuCores?: number
+    testMaxCpuCores?: number,
+    clearMergeLock?: boolean
   ): Promise<unknown>;
   listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]>;
   cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }>;
@@ -215,11 +216,12 @@ export class WebBoardTransport implements BoardTransport {
     dispatchPaused?: boolean,
     maxConcurrency?: number,
     maxConcurrentTestRuns?: number,
-    testMaxCpuCores?: number
+    testMaxCpuCores?: number,
+    clearMergeLock?: boolean
   ): Promise<unknown> {
     return apiJson('/api/runtime', {
       method: 'PUT',
-      body: JSON.stringify({ dispatchPaused, maxConcurrency, maxConcurrentTestRuns, testMaxCpuCores })
+      body: JSON.stringify({ dispatchPaused, maxConcurrency, maxConcurrentTestRuns, testMaxCpuCores, clearMergeLock })
     });
   }
 

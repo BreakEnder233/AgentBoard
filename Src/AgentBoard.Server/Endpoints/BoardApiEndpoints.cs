@@ -67,7 +67,9 @@ public static class BoardApiEndpoints
                     request.MaxConcurrency,
                     request.MaxConcurrentTestRuns,
                     request.QueuesPaused,
-                    request.TestMaxCpuCores);
+                    request.TestMaxCpuCores,
+                    request.ClearMergeLock,
+                    request.MergeLockTaskId);
                 if (request.MaxConcurrentTestRuns.HasValue || request.QueuesPaused == false)
                 {
                     testQueueService.NotifyConcurrencyLimitChanged();
@@ -78,6 +80,7 @@ public static class BoardApiEndpoints
                     dispatchPaused = boardService.Runtime.DispatchPaused,
                     queuesPaused = boardService.Runtime.QueuesPaused,
                     activeMergeTaskId = boardService.Runtime.ActiveMergeTaskId,
+                    mergeLockTaskId = boardService.Runtime.MergeLockTaskId,
                     maxConcurrency = boardService.Runtime.EffectiveMaxConcurrency,
                     maxConcurrentTestRuns = boardService.Runtime.EffectiveMaxConcurrentTestRuns,
                     testMaxCpuCores = boardService.Runtime.EffectiveTestMaxCpuCores,

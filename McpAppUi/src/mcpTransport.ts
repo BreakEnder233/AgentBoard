@@ -195,13 +195,15 @@ export class McpBoardTransport implements BoardTransport {
     dispatchPaused?: boolean,
     maxConcurrency?: number,
     maxConcurrentTestRuns?: number,
-    testMaxCpuCores?: number
+    testMaxCpuCores?: number,
+    clearMergeLock?: boolean
   ): Promise<unknown> {
     return this.callTool('board_update_runtime', {
       dispatchPaused,
       maxConcurrency,
       maxConcurrentTestRuns,
-      testMaxCpuCores
+      testMaxCpuCores,
+      clearMergeLock
     });
   }
 

@@ -118,6 +118,10 @@ if (-not $SkipRestart)
         {
             $prevRuntime.testMaxCpuCores = [int]$prevBoard.snapshot.testMaxCpuCores
         }
+        if ($prevBoard.snapshot.PSObject.Properties['mergeLockTaskId'] -and $null -ne $prevBoard.snapshot.mergeLockTaskId)
+        {
+            $prevRuntime.mergeLockTaskId = [long]$prevBoard.snapshot.mergeLockTaskId
+        }
 
         if (-not $ForceDuringMerge)
         {

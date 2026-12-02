@@ -64,6 +64,7 @@ public sealed class TaskBoardService
             DispatchPaused = _runtimeController.DispatchPaused,
             QueuesPaused = _runtimeController.QueuesPaused,
             ActiveMergeTaskId = _runtimeController.ActiveMergeTaskId,
+            MergeLockTaskId = _runtimeController.MergeLockTaskId,
             TotalTaskCount = allTasks.Count,
             Tasks = visibleTasks,
             Tags = tags,
@@ -482,6 +483,11 @@ public sealed class TaskBoardService
             });
         }
 
+        foreach (TaskItem cancelled in cancelledTasks)
+        {
+            _runtimeController.ClearMergeLockIfHeldBy(cancelled.Id);
+        }
+
         _notifier.NotifyChanged($"task_cancelled:{taskId}");
         return cancelledTasks;
     }
@@ -781,6 +787,26 @@ public sealed class TaskBoardService
     public TaskItem? PeekNextMergeTask()
     {
         IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
+        long? lockTaskId = _runtimeController.MergeLockTaskId;
+        if (lockTaskId.HasValue)
+        {
+            TaskItem? owner = tasks.FirstOrDefault(task => task.Id == lockTaskId.Value);
+            bool ownerCanStillMerge = owner is not null &&
+                                      !owner.IsArchived &&
+                                      owner.Status is Enum_TaskStatus.Running
+                                          or Enum_TaskStatus.MergeQueued
+                                          or Enum_TaskStatus.Queued
+                                          or Enum_TaskStatus.Waiting;
+            if (!ownerCanStillMerge)
+            {
+                _runtimeController.ClearMergeLockIfHeldBy(lockTaskId.Value);
+            }
+            else
+            {
+                return owner!.Status == Enum_TaskStatus.MergeQueued ? owner : null;
+            }
+        }
+
         return tasks
             .Where(task => task.Status == Enum_TaskStatus.MergeQueued)
             .OrderByDescending(task => task.RetryCount > 0 || task.UpstreamConflictRetryCount > 0 ? 1 : 0)
@@ -824,6 +850,7 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }
@@ -906,6 +933,17 @@ public sealed class TaskBoardService
             task.UpdatedAtUtc = now;
             task.Status = canAutoRetry ? Enum_TaskStatus.Running : Enum_TaskStatus.Failed;
 
+            bool isConflictFailure = failureKind is Enum_MergeFailureKind.RebaseConflict or Enum_MergeFailureKind.PushRejected;
+            if (canAutoRetry && isConflictFailure)
+            {
+                _runtimeController.SetMergeLockTaskId(task.Id);
+                eventMessage = $"{eventMessage}（已独占合并队列，暂停其他工单合入，直至本单合入成功或转为需介入）";
+            }
+            else if (!canAutoRetry)
+            {
+                _runtimeController.ClearMergeLockIfHeldBy(task.Id);
+            }
+
             _repository.ExecuteInTransaction(() =>
             {
                 _repository.UpdateTask(task);
@@ -949,6 +987,7 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _notifier.NotifyChanged($"task_failed:{updated.Id}");
         return updated;
     }
@@ -1080,6 +1119,7 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }

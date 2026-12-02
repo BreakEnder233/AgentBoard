@@ -7,4 +7,6 @@ public sealed class RuntimeSettingsApiRequest
     public int? MaxConcurrency { get; set; }
     public int? MaxConcurrentTestRuns { get; set; }
     public int? TestMaxCpuCores { get; set; }
+    public bool? ClearMergeLock { get; set; }
+    public long? MergeLockTaskId { get; set; }
 }

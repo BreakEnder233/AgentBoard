@@ -371,6 +371,48 @@ public sealed class TestExecutionQueueTests : IDisposable
         Assert.Empty(stateRepo.LoadQueuedRuns());
     }
 
+    // 行为: AgentBoard/合并冲突独占锁定合并队列阻止其他工单插队，直至合入成功或失败超限转需介入后自动解锁
+    [Fact]
+    public void MergeConflictExclusiveLock_BlocksOtherMergesUntilSucceededOrFailed()
+    {
+        TaskItem conflicted = CreateRunningTask("冲突单", priority: 50);
+        TaskItem bystander = CreateRunningTask("旁观高优单", priority: 90);
+        _boardService.MarkSubmittedForMerge(conflicted.Id, "提交1");
+        _boardService.MarkSubmittedForMerge(bystander.Id, "提交2");
+
+        // 冲突单遇到变基冲突 -> 立即独占合并锁，期间即使旁观高优单在 MergeQueued 也不会被拉入合入。
+        _boardService.MarkMergeRetryNeededWithOutcome(
+            conflicted.Id, "rebase 冲突", "conflict", Enum_MergeFailureKind.RebaseConflict, "base-1");
+        Assert.Equal(conflicted.Id, _boardService.Runtime.MergeLockTaskId);
+        Assert.Null(_boardService.PeekNextMergeTask());
+
+        // 冲突单重提后优先被拉入；若随后因别的原因失败但未超限仍保持独占，超限转 Failed 后自动解锁放行旁观单。
+        _boardService.MarkSubmittedForMerge(conflicted.Id, "冲突已解重提");
+        Assert.Equal(conflicted.Id, _boardService.PeekNextMergeTask()!.Id);
+        _boardService.MarkMergeRetryNeededWithOutcome(
+            conflicted.Id, "验证失败1", "err", Enum_MergeFailureKind.VerifyFailed, "base-1");
+        Assert.Equal(conflicted.Id, _boardService.Runtime.MergeLockTaskId);
+        Assert.Null(_boardService.PeekNextMergeTask());
+
+        _boardService.MarkSubmittedForMerge(conflicted.Id, "修复重提2");
+        _boardService.MarkMergeRetryNeededWithOutcome(
+            conflicted.Id, "验证失败2", "err", Enum_MergeFailureKind.VerifyFailed, "base-1");
+        _boardService.MarkSubmittedForMerge(conflicted.Id, "修复重提3");
+        _boardService.MarkMergeRetryNeededWithOutcome(
+            conflicted.Id, "验证失败3超限", "err", Enum_MergeFailureKind.VerifyFailed, "base-1");
+        Assert.Equal(Enum_TaskStatus.Failed, _boardService.GetTaskDetail(conflicted.Id)!.Task.Status);
+        Assert.Null(_boardService.Runtime.MergeLockTaskId);
+        Assert.Equal(bystander.Id, _boardService.PeekNextMergeTask()!.Id);
+
+        // 验证合入成功同样立即解锁。
+        _boardService.MarkMergeRetryNeededWithOutcome(
+            bystander.Id, "push 被拒", "non-ff", Enum_MergeFailureKind.PushRejected, "base-2");
+        Assert.Equal(bystander.Id, _boardService.Runtime.MergeLockTaskId);
+        _boardService.MarkSubmittedForMerge(bystander.Id, "重提");
+        _boardService.MarkMergeSucceeded(bystander.Id, "commit-ok");
+        Assert.Null(_boardService.Runtime.MergeLockTaskId);
+    }
+
     private TaskItem CreateRunningTask(string title, int priority)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

@@ -11,6 +11,7 @@ public sealed class BoardRuntimeController
     private bool _dispatchPaused;
     private bool _queuesPaused;
     private long? _activeMergeTaskId;
+    private long? _mergeLockTaskId;
     private int _effectiveMaxConcurrency;
     private int _effectiveMaxConcurrentTestRuns;
     private int _effectiveTestMaxCpuCores;
@@ -76,6 +77,51 @@ public sealed class BoardRuntimeController
         }
     }
 
+    public long? MergeLockTaskId
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _mergeLockTaskId;
+            }
+        }
+    }
+
+    public void SetMergeLockTaskId(long? taskId)
+    {
+        long? normalized = taskId is > 0 ? taskId : null;
+        bool changed;
+        lock (_lock)
+        {
+            changed = _mergeLockTaskId != normalized;
+            _mergeLockTaskId = normalized;
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("merge_lock_changed");
+        }
+    }
+
+    public void ClearMergeLockIfHeldBy(long taskId)
+    {
+        bool changed = false;
+        lock (_lock)
+        {
+            if (_mergeLockTaskId == taskId)
+            {
+                _mergeLockTaskId = null;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("merge_lock_changed");
+        }
+    }
+
     public int EffectiveMaxConcurrency
     {
         get
@@ -132,7 +178,9 @@ public sealed class BoardRuntimeController
         int? maxConcurrency,
         int? maxConcurrentTestRuns = null,
         bool? queuesPaused = null,
-        int? testMaxCpuCores = null)
+        int? testMaxCpuCores = null,
+        bool? clearMergeLock = null,
+        long? mergeLockTaskId = null)
     {
         bool changed = false;
         lock (_lock)
@@ -147,6 +195,21 @@ public sealed class BoardRuntimeController
             {
                 _queuesPaused = queuesPaused.Value;
                 changed = true;
+            }
+
+            if (clearMergeLock == true && _mergeLockTaskId.HasValue)
+            {
+                _mergeLockTaskId = null;
+                changed = true;
+            }
+            else if (mergeLockTaskId.HasValue)
+            {
+                long? normalizedLock = mergeLockTaskId.Value > 0 ? mergeLockTaskId.Value : null;
+                if (_mergeLockTaskId != normalizedLock)
+                {
+                    _mergeLockTaskId = normalizedLock;
+                    changed = true;
+                }
             }
 
             if (maxConcurrency.HasValue)
