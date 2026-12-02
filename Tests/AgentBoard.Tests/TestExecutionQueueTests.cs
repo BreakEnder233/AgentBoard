@@ -281,6 +281,41 @@ public sealed class TestExecutionQueueTests : IDisposable
         Assert.Contains(runningTestTask.Id, _boardService.Runtime.GetStaleSessionTaskIds());
     }
 
+    // 行为: AgentBoard/进程限流策略正确计算CPU亲和掩码并清理工作区testhost.exe副本保留testhost.dll
+    [Fact]
+    public void ProcessExecutionPolicy_ComputesAffinityMaskAndRemovesPerWorktreeTestHostExe()
+    {
+        Assert.Equal((nint)0, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(0, 16));
+        Assert.Equal((nint)0, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(16, 16));
+        Assert.Equal((nint)0xFF, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(8, 16));
+        Assert.Equal((nint)0x0F, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(4, 16));
+
+        System.Diagnostics.ProcessStartInfo startInfo = new("dotnet");
+        ProcessExecutionPolicyHelper.ApplyStartInfoOptions(startInfo, new ProcessExecutionOptions { MaxCpuCores = 1, UseBelowNormalPriority = true });
+        if (Environment.ProcessorCount > 1)
+        {
+            Assert.Equal("1", startInfo.Environment["DOTNET_PROCESSOR_COUNT"]);
+            Assert.Equal("1", startInfo.Environment["MSBUILDDISABLENODEREUSE"]);
+            Assert.Equal("1", startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"]);
+            Assert.Equal("false", startInfo.Environment["UseSharedCompilation"]);
+        }
+
+        string testBin = Path.Combine(_tempDir, "Engine", "tests", "GalaxyBox.Core.Tests", "bin", "Debug", "net10.0");
+        Directory.CreateDirectory(testBin);
+        string exePath = Path.Combine(testBin, "testhost.exe");
+        string dllPath = Path.Combine(testBin, "testhost.dll");
+        File.WriteAllText(exePath, "stub");
+        File.WriteAllText(dllPath, "stub");
+
+        int removed = ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(_tempDir);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Equal(1, removed);
+            Assert.False(File.Exists(exePath));
+            Assert.True(File.Exists(dllPath));
+        }
+    }
+
     private TaskItem CreateRunningTask(string title, int priority)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

@@ -6,11 +6,20 @@ namespace AgentBoard.Git.Services;
 
 public sealed class ProcessRunner : IProcessRunner
 {
+    public Task<CommandExecutionResult> RunAsync(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        TimeSpan timeout,
+        CancellationToken cancellationToken) =>
+        RunAsync(fileName, arguments, workingDirectory, timeout, options: null, cancellationToken);
+
     public async Task<CommandExecutionResult> RunAsync(
         string fileName,
         IReadOnlyList<string> arguments,
         string workingDirectory,
         TimeSpan timeout,
+        ProcessExecutionOptions? options,
         CancellationToken cancellationToken)
     {
         ProcessStartInfo startInfo = new()
@@ -30,8 +39,11 @@ public sealed class ProcessRunner : IProcessRunner
             startInfo.ArgumentList.Add(argument);
         }
 
+        ProcessExecutionPolicyHelper.ApplyStartInfoOptions(startInfo, options);
+
         using Process process = new() { StartInfo = startInfo };
         process.Start();
+        ProcessExecutionPolicyHelper.ApplyRunningProcessOptions(process, options);
 
         Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
         Task<string> stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
@@ -66,6 +78,14 @@ public sealed class ProcessRunner : IProcessRunner
         string shellCommand,
         string workingDirectory,
         TimeSpan timeout,
+        CancellationToken cancellationToken) =>
+        RunShellCommandAsync(shellCommand, workingDirectory, timeout, options: null, cancellationToken);
+
+    public Task<CommandExecutionResult> RunShellCommandAsync(
+        string shellCommand,
+        string workingDirectory,
+        TimeSpan timeout,
+        ProcessExecutionOptions? options,
         CancellationToken cancellationToken)
     {
         if (OperatingSystem.IsWindows())
@@ -74,10 +94,10 @@ public sealed class ProcessRunner : IProcessRunner
             string[] args = string.Equals(shellExe, "cmd.exe", StringComparison.OrdinalIgnoreCase)
                 ? ["/c", shellCommand]
                 : ["-NoProfile", "-Command", shellCommand];
-            return RunAsync(shellExe, args, workingDirectory, timeout, cancellationToken);
+            return RunAsync(shellExe, args, workingDirectory, timeout, options, cancellationToken);
         }
 
-        return RunAsync("/bin/bash", ["-lc", shellCommand], workingDirectory, timeout, cancellationToken);
+        return RunAsync("/bin/bash", ["-lc", shellCommand], workingDirectory, timeout, options, cancellationToken);
     }
 
     private static string ResolveWindowsShell()

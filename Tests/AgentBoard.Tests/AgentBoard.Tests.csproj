@@ -24,4 +24,9 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <!-- Windows 下移除每工作区生成的 testhost.exe 副本，使 VSTest 原生改用固定路径的 dotnet.exe 运行 testhost.dll，避免每个新 worktree 重复触发防火墙弹窗。 -->
+  <Target Name="RemoveLocalTestHostExeOnWindows" AfterTargets="Build" Condition="'$(OS)' == 'Windows_NT'">
+    <Delete Files="$(OutDir)testhost.exe;$(OutDir)testhost.x86.exe" />
+  </Target>
+
 </Project>

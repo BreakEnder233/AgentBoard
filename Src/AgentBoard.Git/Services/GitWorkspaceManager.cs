@@ -269,15 +269,18 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                         CancellationToken ct,
                         Action<int, int, string>? reportProgress)
                     {
+                        ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(_config);
                         for (int i = 0; i < verifyCommands.Count; i++)
                         {
                             string verifyCommand = verifyCommands[i];
                             reportProgress?.Invoke(i, verifyCommands.Count, verifyCommand);
+                            ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(mergeWorktreePath);
                             logBuilder.AppendLine($"[验证] {verifyCommand}");
                             CommandExecutionResult verifyResult = await _processRunner.RunShellCommandAsync(
                                 verifyCommand,
                                 mergeWorktreePath,
                                 TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                                executionOptions,
                                 ct).ConfigureAwait(false);
 
                             if (!string.IsNullOrWhiteSpace(verifyResult.CombinedOutput))

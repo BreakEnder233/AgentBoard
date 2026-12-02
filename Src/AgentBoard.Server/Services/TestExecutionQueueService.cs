@@ -487,6 +487,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? failureMessage = null;
         int totalSteps = entry.Steps.Count;
 
+        ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(_boardService.Config);
+
         try
         {
             for (int i = 0; i < totalSteps; i++)
@@ -498,6 +500,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 }
                 _notifier.NotifyChanged($"test_queue_progress:{entry.TaskId}");
 
+                ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(entry.WorkingDirectory);
+
                 fullLog.AppendLine();
                 fullLog.AppendLine($"=== [STEP {i + 1}/{totalSteps}] {step.DisplayCommand} ===");
                 Stopwatch sw = Stopwatch.StartNew();
@@ -507,12 +511,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                         step.ShellCommand,
                         entry.WorkingDirectory,
                         TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                        executionOptions,
                         CancellationToken.None).ConfigureAwait(false)
                     : await _processRunner.RunAsync(
                         step.Executable!,
                         step.Arguments!,
                         entry.WorkingDirectory,
                         TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                        executionOptions,
                         CancellationToken.None).ConfigureAwait(false);
 
                 sw.Stop();
