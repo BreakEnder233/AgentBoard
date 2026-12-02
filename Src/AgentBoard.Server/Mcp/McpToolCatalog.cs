@@ -128,6 +128,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         status = new { type = "string", description = "状态过滤：Draft/Blocked/Queued/Planning/PlanReady/Running/Waiting/MergeQueued/Done/Failed/Cancelled" },
+                        activeOnly = new { type = "boolean", description = "是否仅返回未终结工单（排除 Done/Cancelled；建单前排查未完成前置单或潜在冲突时优先设为 true）" },
                         fromUtc = new { type = "string", description = "起始时间（ISO-8601）" },
                         toUtc = new { type = "string", description = "结束时间（ISO-8601）" },
                         filterTerminalOnly = new { type = "boolean", description = "时间筛选是否仅过滤已终结工单（默认 true）" },
@@ -152,7 +153,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task",
-                description = "在看板上新建一条工单（支持指定父工单 parentTaskId 派发子单、打标签与选择合入或分支交付模式）。",
+                description = "在看板上新建一条工单（建单前应先调用 board_list_tasks(activeOnly=true) 排查可能存在前置依赖或修改同一模块/文件的未完成工单并按需填入 dependencyIds，避免直接并行导致冲突；支持指定父工单 parentTaskId 派发子单、打标签与选择合入或分支交付模式）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -165,7 +166,7 @@ public static class McpToolCatalog
                         priority = new { type = "integer", description = "优先级（0-1000，越大越优先，默认 50）" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" }, description = "AutoImplement=自动开发；PlanOnly=仅出方案等确认" },
                         autoMerge = new { type = "boolean", description = "true=验证并合入主分支；false=保留在任务分支待母单或人工验收" },
-                        dependencyIds = new { type = "array", items = new { type = "integer" }, description = "前置工单编号列表" },
+                        dependencyIds = new { type = "array", items = new { type = "integer" }, description = "前置工单编号列表（建单前先核对现有未完成工单，将存在强依赖或同一模块冲突风险的工单加入此处）" },
                         tagIds = new { type = "array", items = new { type = "integer" }, description = "工单类型标签 ID 列表" },
                         publishImmediately = new { type = "boolean", description = "true=立即发布进入调度；false=先存为草稿（默认 false）" },
                         adapterName = new { type = "string", description = "可选运行环境名（默认 antigravity）" },
@@ -177,7 +178,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task_batch",
-                description = "一次性原子创建一组带有前后依赖或父子关系的工单，自动校验无环。",
+                description = "一次性原子创建一组带有前后依赖或父子关系的工单，自动校验无环（建单前同样应先调用 board_list_tasks(activeOnly=true) 排查现有未完成工单，将存在前置依赖或潜在冲突的旧单填进对应任务的 existingDependencyIds）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -201,7 +202,7 @@ public static class McpToolCatalog
                                     priority = new { type = "integer" },
                                     executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
                                     autoMerge = new { type = "boolean" },
-                                    existingDependencyIds = new { type = "array", items = new { type = "integer" } },
+                                    existingDependencyIds = new { type = "array", items = new { type = "integer" }, description = "依赖的现有未完成工单编号列表（避免与既有进行中/排队中工单直接并行冲突）" },
                                     dependsOnTempKeys = new { type = "array", items = new { type = "string" } },
                                     tagIds = new { type = "array", items = new { type = "integer" } },
                                     publishImmediately = new { type = "boolean" },

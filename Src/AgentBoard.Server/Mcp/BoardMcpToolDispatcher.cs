@@ -680,6 +680,7 @@ public sealed class BoardMcpToolDispatcher
 
         TaskFilterQuery filter = new()
         {
+            ActiveOnly = McpJsonArgReader.GetBool(args, "activeOnly") ?? false,
             FromUtc = McpJsonArgReader.GetDateTimeOffset(args, "fromUtc"),
             ToUtc = McpJsonArgReader.GetDateTimeOffset(args, "toUtc"),
             FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? true,

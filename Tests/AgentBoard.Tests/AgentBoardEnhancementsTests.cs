@@ -307,7 +307,7 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
     }
 
     [Fact]
-    public void TimelineSpans_TimeFilter_ModelCatalog_AndRuntimePause_WorkTogether()
+    public async Task TimelineSpans_TimeFilter_ModelCatalog_AndRuntimePause_WorkTogether()
     {
         // 运行期暂停派发
         _runtime.UpdateRuntimeSettings(dispatchPaused: true, maxConcurrency: 3);
@@ -337,6 +337,18 @@ public sealed class AgentBoardEnhancementsTests : IDisposable
         });
         Assert.Single(filtered);
         Assert.Equal(active.Id, filtered[0].Id);
+
+        // ActiveOnly 过滤：排除 Done/Cancelled 等已终结工单，仅保留未完成工单（含 Failed）
+        TaskItem cancelled = _boardService.CreateTask(new CreateTaskRequest { Title = "已取消工单", PublishImmediately = false });
+        _boardService.CancelTask(cancelled.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, "无需执行");
+        IReadOnlyList<TaskItem> activeOnly = _boardService.ListTasks(new TaskFilterQuery { ActiveOnly = true });
+        Assert.Single(activeOnly);
+        Assert.Equal(active.Id, activeOnly[0].Id);
+
+        using JsonDocument mcpActiveResp = await CallMcpToolAsync("board_list_tasks", new { activeOnly = true });
+        JsonElement mcpActiveTasks = mcpActiveResp.RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("tasks");
+        Assert.Equal(1, mcpActiveTasks.GetArrayLength());
+        Assert.Equal(active.Id, mcpActiveTasks[0].GetProperty("id").GetInt64());
 
         // 模型表融合：内置 + 配置 + 自定义持久化 + 握手同步
         _agStore.Update("127.0.0.1:12345", "tok", "proj", null, [new AdapterModelOption { ModelId = "antigravity-live-1", DisplayName = "Live Model" }]);

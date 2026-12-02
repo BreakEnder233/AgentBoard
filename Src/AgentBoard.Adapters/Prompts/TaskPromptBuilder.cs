@@ -135,7 +135,7 @@ public static class TaskPromptBuilder
     {
         sb.AppendLine();
         sb.AppendLine("## 跨工单协同能力（按需使用）");
-        sb.AppendLine($"- 如需拆分独立子任务（例如美术资源生成、独立前置模块），可调用 `board_create_task(parentTaskId={task.Id}, publishImmediately=true, ...)` 派发子单，再调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[...], timeoutSeconds=300)` 进入限时等待（会临时释放执行槽，避免死锁）。");
+        sb.AppendLine($"- 如需拆分独立子任务（例如美术资源生成、独立前置模块），派发前先调用 `board_list_tasks(activeOnly=true)` 排查是否有改动同一模块的未完成工单（必要时填入 `dependencyIds` 避免并行冲突），再调用 `board_create_task(parentTaskId={task.Id}, publishImmediately=true, ...)` 派发子单，并调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[...], timeoutSeconds=300)` 进入限时等待（会临时释放执行槽，避免死锁）。");
         sb.AppendLine("- 可调用 `board_inspect_task_commits(taskId=...)` 检查相关工单的提交列表与改动文件。");
         sb.AppendLine($"- 如发现未预期的需求歧义或耦合需紧急通知相关工单，可调用 `board_send_message(targetTaskId=..., fromTaskId={task.Id}, content=...)` 写入对方工单信箱；也可用 `board_list_messages(taskId={task.Id})` 查阅发给本工单的消息。");
     }

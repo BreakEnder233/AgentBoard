@@ -12,7 +12,7 @@ public static class BoardCoreConsts
     public const string DEFAULT_MODEL_NAME = "pro";
     public const string DEFAULT_HOST = "127.0.0.1";
     public const int DEFAULT_PORT = 18490;
-    public const int DEFAULT_MAX_CONCURRENCY = 2;
+    public const int DEFAULT_MAX_CONCURRENCY = 8;
     public const int DEFAULT_MAX_MERGE_RETRIES = 2;
     public const int DEFAULT_PRIORITY = 50;
     public const int MIN_PRIORITY = 0;

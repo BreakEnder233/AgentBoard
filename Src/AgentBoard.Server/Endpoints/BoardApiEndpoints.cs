@@ -284,6 +284,10 @@ public static class BoardApiEndpoints
         {
             filter.ToUtc = toUtc;
         }
+        if (bool.TryParse(query["activeOnly"].FirstOrDefault(), out bool activeOnly))
+        {
+            filter.ActiveOnly = activeOnly;
+        }
         if (bool.TryParse(query["filterTerminalOnly"].FirstOrDefault(), out bool terminalOnly))
         {
             filter.FilterTerminalOnly = terminalOnly;

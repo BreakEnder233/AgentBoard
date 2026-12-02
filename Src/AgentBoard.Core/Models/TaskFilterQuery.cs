@@ -5,6 +5,7 @@ namespace AgentBoard.Core.Models;
 public sealed class TaskFilterQuery
 {
     public Enum_TaskStatus? Status { get; set; }
+    public bool ActiveOnly { get; set; }
     public DateTimeOffset? FromUtc { get; set; }
     public DateTimeOffset? ToUtc { get; set; }
     public bool FilterTerminalOnly { get; set; } = true;

@@ -33,6 +33,11 @@ public static class TaskFilterMatcher
                 continue;
             }
 
+            if (query.ActiveOnly && TaskStateMachine.IsTerminal(task.Status))
+            {
+                continue;
+            }
+
             if (query.ParentTaskId.HasValue && task.ParentTaskId != query.ParentTaskId.Value)
             {
                 continue;

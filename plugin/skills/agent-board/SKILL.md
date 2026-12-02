@@ -21,8 +21,14 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
 
 ## 一、讨论完需求后替用户新建工单
 
-1. 新建工单前，先调用 `board_list_tasks` 查看现有工单编号和状态（支持按时间、标签树、父工单与关键词筛选），并可调用 `board_manage_tags(action="list")`、`board_list_models(action="list")` 查看现有类型标签与模型表。
-2. 单个需求调用 `board_create_task`；多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`parentTempKey`）。
+1. **建单前必须排查未完成的前置/潜在冲突工单**：
+   - 先调用 `board_list_tasks(activeOnly=true)` 查看当前所有未终结工单（包含 `Draft`/`Blocked`/`Queued`/`Planning`/`PlanReady`/`Running`/`Waiting`/`MergeQueued`/`Failed`），并可按需调用 `board_manage_tags(action="list")`、`board_list_models(action="list")` 查看现有类型标签与模型表。
+   - 凡是标题、标签或所属模块可能与新需求有交集的未完成工单，调用 `board_get_task(taskId)`（已运行中的工单必要时可再查 `board_inspect_task_commits(taskId)`）核对它实际要改动的模块、接口、公共配置或文件范围。
+   - 逐项判断并处理：
+     - **存在明确前置依赖**（新单依赖旧单的接口、数据结构、重构或基础能力）：必须把旧单编号填入 `dependencyIds`（批量建单填 `existingDependencyIds`），避免提前并发开跑。
+     - **存在代码或内容冲突风险**（两者会改同一核心模块、公共注册表、同一内容包或同一批文件）：优先将新单挂为旧单的后置依赖串行执行；若拿不准是否需要串行，先向用户说明可能冲突的旧单编号和原因，由用户拍板后再发布。
+     - **需求高度重复**：不要重复建单，先向用户确认是否直接复用或用 `board_update_task` 更新原工单。
+2. 单个需求调用 `board_create_task`；多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`existingDependencyIds`、`parentTempKey`）。
 3. **标签 vs 父子关系**：
    - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型或验证预设，建单未显式覆盖时会自动继承。
    - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立。
@@ -48,7 +54,7 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
 
 ## 三、跨工单拆分子单、限时等待与紧急协调
 
-1. **派发子单**：执行中可将独立子任务（例如美术资产生成）通过 `board_create_task(parentTaskId=<当前工单ID>, publishImmediately=true, autoMerge=true|false, ...)` 派发给新会话执行。
+1. **派发子单**：执行中可将独立子任务（例如美术资产生成）通过 `board_create_task(parentTaskId=<当前工单ID>, publishImmediately=true, autoMerge=true|false, ...)` 派发给新会话执行。派发前同样应先调用 `board_list_tasks(activeOnly=true)` 检查是否有改动同一模块的未完成工单，如有冲突风险则将对应工单编号填入 `dependencyIds`。
 2. **限时等待（防死锁）**：调用 `board_wait_tasks(callerTaskId=<当前工单ID>, targetTaskIds=[...], mode="All"|"Any", timeoutSeconds=300)`（默认 5 分钟，最大 1 小时）。
    - 进入 `Waiting` 后会**自动临时释放并发执行槽**，避免父等子占满槽位死锁。
    - 在后台运行返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）并结束本轮进入零消耗休眠。
