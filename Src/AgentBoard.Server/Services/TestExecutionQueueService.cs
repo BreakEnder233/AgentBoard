@@ -471,8 +471,6 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? failureMessage = null;
         int totalSteps = entry.Steps.Count;
 
-        ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(_boardService.Config);
-
         try
         {
             for (int i = 0; i < totalSteps; i++)
@@ -485,6 +483,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 _notifier.NotifyChanged($"test_queue_progress:{entry.TaskId}");
 
                 ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(entry.WorkingDirectory);
+                ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(
+                    _boardService.Config,
+                    _boardService.Runtime.EffectiveTestMaxCpuCores);
 
                 fullLog.AppendLine();
                 fullLog.AppendLine($"=== [STEP {i + 1}/{totalSteps}] {step.DisplayCommand} ===");

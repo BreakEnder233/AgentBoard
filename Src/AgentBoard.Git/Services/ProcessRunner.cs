@@ -34,7 +34,11 @@ public sealed class ProcessRunner : IProcessRunner
             StandardErrorEncoding = Encoding.UTF8
         };
 
-        foreach (string argument in arguments)
+        IReadOnlyList<string> effectiveArguments = ProcessExecutionPolicyHelper.ApplyXunitParallelLimitToArguments(
+            fileName,
+            arguments,
+            options);
+        foreach (string argument in effectiveArguments)
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -88,16 +92,17 @@ public sealed class ProcessRunner : IProcessRunner
         ProcessExecutionOptions? options,
         CancellationToken cancellationToken)
     {
+        string effectiveCommand = ProcessExecutionPolicyHelper.ApplyXunitParallelLimitToShellCommand(shellCommand, options);
         if (OperatingSystem.IsWindows())
         {
             string shellExe = ResolveWindowsShell();
             string[] args = string.Equals(shellExe, "cmd.exe", StringComparison.OrdinalIgnoreCase)
-                ? ["/c", shellCommand]
-                : ["-NoProfile", "-Command", shellCommand];
+                ? ["/c", effectiveCommand]
+                : ["-NoProfile", "-Command", effectiveCommand];
             return RunAsync(shellExe, args, workingDirectory, timeout, options, cancellationToken);
         }
 
-        return RunAsync("/bin/bash", ["-lc", shellCommand], workingDirectory, timeout, options, cancellationToken);
+        return RunAsync("/bin/bash", ["-lc", effectiveCommand], workingDirectory, timeout, options, cancellationToken);
     }
 
     private static string ResolveWindowsShell()

@@ -3,6 +3,7 @@ using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 
@@ -14,16 +15,19 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     private readonly IProcessRunner _processRunner;
     private readonly GitCommitInspector _commitInspector;
     private readonly ITestSlotCoordinator? _testSlotCoordinator;
+    private readonly BoardRuntimeController? _runtimeController;
     private readonly SemaphoreSlim _gitMutationLock = new(1, 1);
 
     public GitWorkspaceManager(
         BoardProjectConfig config,
         IProcessRunner processRunner,
-        ITestSlotCoordinator? testSlotCoordinator = null)
+        ITestSlotCoordinator? testSlotCoordinator = null,
+        BoardRuntimeController? runtimeController = null)
     {
         _config = config;
         _processRunner = processRunner;
         _testSlotCoordinator = testSlotCoordinator;
+        _runtimeController = runtimeController;
         _commitInspector = new GitCommitInspector(config, processRunner);
     }
 
@@ -269,12 +273,14 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                         CancellationToken ct,
                         Action<int, int, string>? reportProgress)
                     {
-                        ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(_config);
                         for (int i = 0; i < verifyCommands.Count; i++)
                         {
                             string verifyCommand = verifyCommands[i];
                             reportProgress?.Invoke(i, verifyCommands.Count, verifyCommand);
                             ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(mergeWorktreePath);
+                            ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(
+                                _config,
+                                _runtimeController?.EffectiveTestMaxCpuCores);
                             logBuilder.AppendLine($"[验证] {verifyCommand}");
                             CommandExecutionResult verifyResult = await _processRunner.RunShellCommandAsync(
                                 verifyCommand,

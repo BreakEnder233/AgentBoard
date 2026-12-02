@@ -6,4 +6,5 @@ public sealed class RuntimeSettingsApiRequest
     public bool? QueuesPaused { get; set; }
     public int? MaxConcurrency { get; set; }
     public int? MaxConcurrentTestRuns { get; set; }
+    public int? TestMaxCpuCores { get; set; }
 }

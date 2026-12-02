@@ -744,9 +744,14 @@
         <button id="incConcBtn" class="btn btn-sm" title="增加并发上限">+</button>
       </span>
       <span class="stepper">
-        <button id="decTestConcBtn" class="btn btn-sm" title="减少托管测试并发槽位">-</button>
-        <span id="testSlotBadge" class="pill">测试槽 0 / 2</span>
-        <button id="incTestConcBtn" class="btn btn-sm" title="增加托管测试并发槽位">+</button>
+        <button id="decTestConcBtn" class="btn btn-sm" title="减少并发测试/合并验证上限">-</button>
+        <span id="testSlotBadge" class="pill" title="并发测试与合并验证共享槽位上限">测试/合并 0 / 1</span>
+        <button id="incTestConcBtn" class="btn btn-sm" title="增加并发测试/合并验证上限">+</button>
+      </span>
+      <span class="stepper">
+        <button id="decCpuCoresBtn" class="btn btn-sm" title="减少后台测试/合并验证可用的逻辑核上限">-</button>
+        <span id="cpuCoresBadge" class="pill" title="后台测试与合并验证进程树的逻辑核上限（调至满核即不限，下一验证步骤立即生效）">测试核数 8/16</span>
+        <button id="incCpuCoresBtn" class="btn btn-sm" title="增加后台测试/合并验证可用的逻辑核上限（满核即不限）">+</button>
       </span>
       <div id="adapterBadges" class="topbar-group"></div>
     </div>

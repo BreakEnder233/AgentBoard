@@ -58,6 +58,8 @@ public sealed class TaskBoardService
             BaseBranch = _config.BaseBranch,
             MaxConcurrency = _runtimeController.EffectiveMaxConcurrency,
             MaxConcurrentTestRuns = _runtimeController.EffectiveMaxConcurrentTestRuns,
+            TestMaxCpuCores = _runtimeController.EffectiveTestMaxCpuCores,
+            TotalLogicalProcessors = _runtimeController.TotalLogicalProcessors,
             ActiveSlotCount = activeSlots,
             DispatchPaused = _runtimeController.DispatchPaused,
             QueuesPaused = _runtimeController.QueuesPaused,

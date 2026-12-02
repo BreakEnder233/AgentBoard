@@ -7,6 +7,8 @@ public sealed class BoardSnapshot
     public required string BaseBranch { get; init; }
     public required int MaxConcurrency { get; init; }
     public int MaxConcurrentTestRuns { get; init; }
+    public int TestMaxCpuCores { get; init; }
+    public int TotalLogicalProcessors { get; init; }
     public required int ActiveSlotCount { get; init; }
     public bool DispatchPaused { get; init; }
     public bool QueuesPaused { get; init; }

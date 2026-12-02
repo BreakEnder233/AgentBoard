@@ -13,12 +13,12 @@ public static class ProcessExecutionPolicyHelper
     private const int MAX_AFFINITY_MASK_BITS = 63;
     private static readonly string[] TEST_HOST_EXE_NAMES = ["testhost.exe", "testhost.x86.exe"];
 
-    public static ProcessExecutionOptions BuildTestExecutionOptions(BoardProjectConfig config)
+    public static ProcessExecutionOptions BuildTestExecutionOptions(BoardProjectConfig config, int? maxCpuCoresOverride = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         return new ProcessExecutionOptions
         {
-            MaxCpuCores = config.TestMaxCpuCores,
+            MaxCpuCores = maxCpuCoresOverride ?? config.TestMaxCpuCores,
             UseBelowNormalPriority = config.TestUseBelowNormalPriority
         };
     }
@@ -31,6 +31,71 @@ public static class ProcessExecutionPolicyHelper
         }
 
         return Math.Clamp(requestedMaxCpuCores, 1, Math.Min(MAX_AFFINITY_MASK_BITS, totalLogicalProcessors - 1));
+    }
+
+    /// <summary>
+    /// 限制逻辑核数时同步缩放 xUnit 集合并行线程数（取可用逻辑核的一半，至少 1），
+    /// 为 ServerHost 异步区块生成线程池预留算力，防止 8 并发测试挤占少数物理核引发 5000ms 启动超时。
+    /// </summary>
+    public static int ResolveXunitMaxParallelThreads(int requestedMaxCpuCores, int totalLogicalProcessors)
+    {
+        int effectiveCores = ResolveEffectiveCpuCores(requestedMaxCpuCores, totalLogicalProcessors);
+        return effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
+    }
+
+    public static string ApplyXunitParallelLimitToShellCommand(
+        string shellCommand,
+        ProcessExecutionOptions? options,
+        int? totalLogicalProcessorsOverride = null)
+    {
+        if (options is null || string.IsNullOrWhiteSpace(shellCommand))
+        {
+            return shellCommand;
+        }
+
+        int maxParallel = ResolveXunitMaxParallelThreads(options.MaxCpuCores, totalLogicalProcessorsOverride ?? Environment.ProcessorCount);
+        if (maxParallel <= 0 ||
+            shellCommand.IndexOf("dotnet test", StringComparison.OrdinalIgnoreCase) < 0 ||
+            shellCommand.IndexOf("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            return shellCommand;
+        }
+
+        bool hasRunSettingsSeparator = shellCommand.Contains(" -- ", StringComparison.Ordinal) ||
+                                       shellCommand.TrimEnd().EndsWith(" --", StringComparison.Ordinal);
+        return hasRunSettingsSeparator
+            ? $"{shellCommand} xUnit.MaxParallelThreads={maxParallel}"
+            : $"{shellCommand} -- xUnit.MaxParallelThreads={maxParallel}";
+    }
+
+    public static IReadOnlyList<string> ApplyXunitParallelLimitToArguments(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        ProcessExecutionOptions? options,
+        int? totalLogicalProcessorsOverride = null)
+    {
+        if (options is null ||
+            arguments.Count == 0 ||
+            !string.Equals(Path.GetFileNameWithoutExtension(fileName), "dotnet", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(arguments[0], "test", StringComparison.OrdinalIgnoreCase))
+        {
+            return arguments;
+        }
+
+        int maxParallel = ResolveXunitMaxParallelThreads(options.MaxCpuCores, totalLogicalProcessorsOverride ?? Environment.ProcessorCount);
+        if (maxParallel <= 0 ||
+            arguments.Any(a => a.IndexOf("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase) >= 0))
+        {
+            return arguments;
+        }
+
+        List<string> updated = [.. arguments];
+        if (!updated.Contains("--", StringComparer.Ordinal))
+        {
+            updated.Add("--");
+        }
+        updated.Add($"xUnit.MaxParallelThreads={maxParallel}");
+        return updated;
     }
 
     public static nint BuildProcessorAffinityMask(int requestedMaxCpuCores, int totalLogicalProcessors)

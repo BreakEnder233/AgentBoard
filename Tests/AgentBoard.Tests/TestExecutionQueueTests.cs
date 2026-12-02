@@ -189,8 +189,12 @@ public sealed class TestExecutionQueueTests : IDisposable
         Assert.NotNull(completed);
         Assert.Equal(Enum_TestRunStatus.Succeeded, completed!.Status);
 
-        using JsonDocument runtimeResp = await CallToolAsync(mcp, "board_update_runtime", new { maxConcurrentTestRuns = 4 });
+        using JsonDocument runtimeResp = await CallToolAsync(mcp, "board_update_runtime", new { maxConcurrentTestRuns = 4, testMaxCpuCores = 1 });
         Assert.Equal(4, runtimeResp.RootElement.GetProperty("maxConcurrentTestRuns").GetInt32());
+        int expectedCores = Environment.ProcessorCount > 1 ? 1 : 0;
+        Assert.Equal(expectedCores, runtimeResp.RootElement.GetProperty("testMaxCpuCores").GetInt32());
+        Assert.Equal(expectedCores, _boardService.GetBoardSnapshot().TestMaxCpuCores);
+        Assert.True(_boardService.GetBoardSnapshot().TotalLogicalProcessors >= 1);
 
         using JsonDocument queueResp = await CallToolAsync(mcp, "board_get_test_queue", new { });
         Assert.Equal(4, queueResp.RootElement.GetProperty("maxConcurrentTestRuns").GetInt32());
@@ -289,6 +293,13 @@ public sealed class TestExecutionQueueTests : IDisposable
         Assert.Equal((nint)0, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(16, 16));
         Assert.Equal((nint)0xFF, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(8, 16));
         Assert.Equal((nint)0x0F, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(4, 16));
+        Assert.Equal(4, ProcessExecutionPolicyHelper.ResolveXunitMaxParallelThreads(8, 16));
+        Assert.Equal(
+            "dotnet test Engine/GalaxyBox.sln --no-build -- xUnit.MaxParallelThreads=4",
+            ProcessExecutionPolicyHelper.ApplyXunitParallelLimitToShellCommand(
+                "dotnet test Engine/GalaxyBox.sln --no-build",
+                new ProcessExecutionOptions { MaxCpuCores = 8 },
+                totalLogicalProcessorsOverride: 16));
 
         System.Diagnostics.ProcessStartInfo startInfo = new("dotnet");
         ProcessExecutionPolicyHelper.ApplyStartInfoOptions(startInfo, new ProcessExecutionOptions { MaxCpuCores = 1, UseBelowNormalPriority = true });

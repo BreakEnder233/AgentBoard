@@ -93,13 +93,13 @@ export function mountBoardApp(transport: BoardTransport): void {
     document.getElementById('repoBadge')!.textContent = `${snapshot.repositoryName} (${snapshot.baseBranch})`;
     document.getElementById('slotBadge')!.textContent = `运行槽 ${snapshot.activeSlotCount} / ${snapshot.maxConcurrency}`;
     const testQueue = boardState.testQueue;
-    const testMax = testQueue?.maxConcurrentTestRuns ?? snapshot.maxConcurrentTestRuns ?? 2;
+    const testMax = testQueue?.maxConcurrentTestRuns ?? snapshot.maxConcurrentTestRuns ?? 1;
     const testActive = testQueue?.activeCount ?? 0;
     const testQueued = testQueue?.queuedCount ?? 0;
     const testBadgeEl = document.getElementById('testSlotBadge')!;
     testBadgeEl.textContent = testQueued > 0
-      ? `测试槽 ${testActive} / ${testMax} · 排队 ${testQueued}`
-      : `测试槽 ${testActive} / ${testMax}`;
+      ? `测试/合并 ${testActive}/${testMax} · 排队 ${testQueued}`
+      : `测试/合并 ${testActive}/${testMax}`;
     if (testQueue) {
       const runningText = testQueue.running
         .map(r => {
@@ -113,7 +113,18 @@ export function mountBoardApp(transport: BoardTransport): void {
       const queuedText = testQueue.queued
         .map(q => `#${q.taskId}(${q.kind}, 第${q.queuePosition}位)`)
         .join(', ') || '无';
-      testBadgeEl.title = `运行中：\n  ${runningText}\n排队中：${queuedText}`;
+      testBadgeEl.title = `托管测试与合并验证共享并发上限：${testMax}\n运行中：\n  ${runningText}\n排队中：${queuedText}`;
+    }
+
+    const totalCores = Math.max(1, snapshot.totalLogicalProcessors ?? 16);
+    const configuredCores = snapshot.testMaxCpuCores ?? 0;
+    const cpuBadgeEl = document.getElementById('cpuCoresBadge')!;
+    if (configuredCores > 0 && configuredCores < totalCores) {
+      cpuBadgeEl.textContent = `测试核数 ${configuredCores}/${totalCores}`;
+      cpuBadgeEl.title = `后台测试与合并验证限制最多使用 ${configuredCores}/${totalCores} 个逻辑核（下一构建/测试步骤立即生效；点 + 调至满核即不限）`;
+    } else {
+      cpuBadgeEl.textContent = `测试核数 不限(${totalCores})`;
+      cpuBadgeEl.title = `当前未限制后台测试与合并验证的逻辑核数（共 ${totalCores} 逻辑核；点 - 可限核降温降噪）`;
     }
     document.getElementById('adapterBadges')!.innerHTML = adapters
       .map(a => `<span class="pill ${a.isAvailable ? 'pill-ok' : 'pill-warn'}" title="${esc(a.statusSummary)}">${esc(a.name)}: ${a.isAvailable ? '就绪' : '未连'}</span>`)
@@ -355,16 +366,46 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   document.getElementById('decTestConcBtn')!.onclick = () => {
     if (!boardState) return;
-    const current = boardState.testQueue?.maxConcurrentTestRuns ?? boardState.snapshot.maxConcurrentTestRuns ?? 2;
+    const current = boardState.testQueue?.maxConcurrentTestRuns ?? boardState.snapshot.maxConcurrentTestRuns ?? 1;
     const next = Math.max(1, current - 1);
-    void transport.updateRuntime(undefined, undefined, next).then(() => refreshAll(false)).catch(e => showToast((e as Error).message));
+    void transport.updateRuntime(undefined, undefined, next)
+      .then(() => { showToast(`测试/合并并发上限已调整为 ${next}`); return refreshAll(false); })
+      .catch(e => showToast((e as Error).message));
   };
 
   document.getElementById('incTestConcBtn')!.onclick = () => {
     if (!boardState) return;
-    const current = boardState.testQueue?.maxConcurrentTestRuns ?? boardState.snapshot.maxConcurrentTestRuns ?? 2;
+    const current = boardState.testQueue?.maxConcurrentTestRuns ?? boardState.snapshot.maxConcurrentTestRuns ?? 1;
     const next = Math.min(16, current + 1);
-    void transport.updateRuntime(undefined, undefined, next).then(() => refreshAll(false)).catch(e => showToast((e as Error).message));
+    void transport.updateRuntime(undefined, undefined, next)
+      .then(() => { showToast(`测试/合并并发上限已调整为 ${next}`); return refreshAll(false); })
+      .catch(e => showToast((e as Error).message));
+  };
+
+  document.getElementById('decCpuCoresBtn')!.onclick = () => {
+    if (!boardState) return;
+    const total = Math.max(1, boardState.snapshot.totalLogicalProcessors ?? 16);
+    if (total <= 1) return;
+    const current = boardState.snapshot.testMaxCpuCores ?? 0;
+    const next = current <= 0 || current >= total ? total - 1 : Math.max(1, current - 1);
+    void transport.updateRuntime(undefined, undefined, undefined, next)
+      .then(() => { showToast(`后台测试核数已限制为 ${next}/${total} 核（下一步骤生效）`); return refreshAll(false); })
+      .catch(e => showToast((e as Error).message));
+  };
+
+  document.getElementById('incCpuCoresBtn')!.onclick = () => {
+    if (!boardState) return;
+    const total = Math.max(1, boardState.snapshot.totalLogicalProcessors ?? 16);
+    const current = boardState.snapshot.testMaxCpuCores ?? 0;
+    if (current <= 0 || current >= total) {
+      showToast(`当前已为不限（全部 ${total} 个逻辑核）`);
+      return;
+    }
+    const next = current + 1 >= total ? 0 : current + 1;
+    const label = next === 0 ? `不限（全部 ${total} 核）` : `${next}/${total} 核`;
+    void transport.updateRuntime(undefined, undefined, undefined, next)
+      .then(() => { showToast(`后台测试核数已调整为 ${label}（下一步骤生效）`); return refreshAll(false); })
+      .catch(e => showToast((e as Error).message));
   };
 
   // 筛选栏绑定

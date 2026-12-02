@@ -37,7 +37,12 @@ export interface BoardTransport {
   deleteTag(tagId: number, policy: string): Promise<unknown>;
   saveModel(adapterName: string, modelId: string, displayName: string, description: string): Promise<AdapterModelOption>;
   deleteModel(adapterName: string, modelId: string): Promise<unknown>;
-  updateRuntime(dispatchPaused?: boolean, maxConcurrency?: number, maxConcurrentTestRuns?: number): Promise<unknown>;
+  updateRuntime(
+    dispatchPaused?: boolean,
+    maxConcurrency?: number,
+    maxConcurrentTestRuns?: number,
+    testMaxCpuCores?: number
+  ): Promise<unknown>;
   listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]>;
   cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }>;
   createSchedule(payload: Record<string, unknown>): Promise<ScheduledTaskItem>;
@@ -206,10 +211,15 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/models/${encodeURIComponent(adapterName)}/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
   }
 
-  updateRuntime(dispatchPaused?: boolean, maxConcurrency?: number, maxConcurrentTestRuns?: number): Promise<unknown> {
+  updateRuntime(
+    dispatchPaused?: boolean,
+    maxConcurrency?: number,
+    maxConcurrentTestRuns?: number,
+    testMaxCpuCores?: number
+  ): Promise<unknown> {
     return apiJson('/api/runtime', {
       method: 'PUT',
-      body: JSON.stringify({ dispatchPaused, maxConcurrency, maxConcurrentTestRuns })
+      body: JSON.stringify({ dispatchPaused, maxConcurrency, maxConcurrentTestRuns, testMaxCpuCores })
     });
   }
 

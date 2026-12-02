@@ -66,7 +66,8 @@ public static class BoardApiEndpoints
                     request.DispatchPaused,
                     request.MaxConcurrency,
                     request.MaxConcurrentTestRuns,
-                    request.QueuesPaused);
+                    request.QueuesPaused,
+                    request.TestMaxCpuCores);
                 if (request.MaxConcurrentTestRuns.HasValue || request.QueuesPaused == false)
                 {
                     testQueueService.NotifyConcurrencyLimitChanged();
@@ -78,7 +79,9 @@ public static class BoardApiEndpoints
                     queuesPaused = boardService.Runtime.QueuesPaused,
                     activeMergeTaskId = boardService.Runtime.ActiveMergeTaskId,
                     maxConcurrency = boardService.Runtime.EffectiveMaxConcurrency,
-                    maxConcurrentTestRuns = boardService.Runtime.EffectiveMaxConcurrentTestRuns
+                    maxConcurrentTestRuns = boardService.Runtime.EffectiveMaxConcurrentTestRuns,
+                    testMaxCpuCores = boardService.Runtime.EffectiveTestMaxCpuCores,
+                    totalLogicalProcessors = boardService.Runtime.TotalLogicalProcessors
                 });
             }));
 

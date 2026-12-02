@@ -114,6 +114,10 @@ if (-not $SkipRestart)
         {
             $prevRuntime.maxConcurrentTestRuns = [int]$prevBoard.snapshot.maxConcurrentTestRuns
         }
+        if ($prevBoard.snapshot.PSObject.Properties['testMaxCpuCores'] -and $null -ne $prevBoard.snapshot.testMaxCpuCores)
+        {
+            $prevRuntime.testMaxCpuCores = [int]$prevBoard.snapshot.testMaxCpuCores
+        }
 
         if (-not $ForceDuringMerge)
         {

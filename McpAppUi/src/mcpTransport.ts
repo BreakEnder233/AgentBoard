@@ -191,8 +191,18 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_list_models', { action: 'delete', adapterName, modelId });
   }
 
-  updateRuntime(dispatchPaused?: boolean, maxConcurrency?: number, maxConcurrentTestRuns?: number): Promise<unknown> {
-    return this.callTool('board_update_runtime', { dispatchPaused, maxConcurrency, maxConcurrentTestRuns });
+  updateRuntime(
+    dispatchPaused?: boolean,
+    maxConcurrency?: number,
+    maxConcurrentTestRuns?: number,
+    testMaxCpuCores?: number
+  ): Promise<unknown> {
+    return this.callTool('board_update_runtime', {
+      dispatchPaused,
+      maxConcurrency,
+      maxConcurrentTestRuns,
+      testMaxCpuCores
+    });
   }
 
   async listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]> {

@@ -220,7 +220,8 @@ internal sealed class BoardMcpCollaborationHandler
         bool? dispatchPaused = McpJsonArgReader.GetBool(args, "dispatchPaused");
         int? maxConcurrency = McpJsonArgReader.GetInt(args, "maxConcurrency");
         int? maxConcurrentTestRuns = McpJsonArgReader.GetInt(args, "maxConcurrentTestRuns");
-        _boardService.Runtime.UpdateRuntimeSettings(dispatchPaused, maxConcurrency, maxConcurrentTestRuns);
+        int? testMaxCpuCores = McpJsonArgReader.GetInt(args, "testMaxCpuCores");
+        _boardService.Runtime.UpdateRuntimeSettings(dispatchPaused, maxConcurrency, maxConcurrentTestRuns, testMaxCpuCores: testMaxCpuCores);
         if (maxConcurrentTestRuns.HasValue)
         {
             _testQueueService?.NotifyConcurrencyLimitChanged();
@@ -230,7 +231,9 @@ internal sealed class BoardMcpCollaborationHandler
         {
             dispatchPaused = _boardService.Runtime.DispatchPaused,
             maxConcurrency = _boardService.Runtime.EffectiveMaxConcurrency,
-            maxConcurrentTestRuns = _boardService.Runtime.EffectiveMaxConcurrentTestRuns
+            maxConcurrentTestRuns = _boardService.Runtime.EffectiveMaxConcurrentTestRuns,
+            testMaxCpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores,
+            totalLogicalProcessors = _boardService.Runtime.TotalLogicalProcessors
         };
     }
 

@@ -13,6 +13,7 @@ public sealed class BoardRuntimeController
     private long? _activeMergeTaskId;
     private int _effectiveMaxConcurrency;
     private int _effectiveMaxConcurrentTestRuns;
+    private int _effectiveTestMaxCpuCores;
     private readonly HashSet<long> _staleSessionTaskIds = [];
 
     public BoardRuntimeController(BoardProjectConfig config, BoardChangeNotifier notifier)
@@ -24,6 +25,7 @@ public sealed class BoardRuntimeController
             config.MaxConcurrentTestRuns,
             BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS,
             BoardCoreConsts.MAX_CONCURRENT_TEST_RUNS);
+        _effectiveTestMaxCpuCores = NormalizeTestMaxCpuCores(config.TestMaxCpuCores);
     }
 
     public bool DispatchPaused
@@ -96,6 +98,19 @@ public sealed class BoardRuntimeController
         }
     }
 
+    public int EffectiveTestMaxCpuCores
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _effectiveTestMaxCpuCores;
+            }
+        }
+    }
+
+    public int TotalLogicalProcessors => Math.Max(1, Environment.ProcessorCount);
+
     public IReadOnlyList<long> GetStaleSessionTaskIds()
     {
         lock (_lock)
@@ -116,7 +131,8 @@ public sealed class BoardRuntimeController
         bool? dispatchPaused,
         int? maxConcurrency,
         int? maxConcurrentTestRuns = null,
-        bool? queuesPaused = null)
+        bool? queuesPaused = null,
+        int? testMaxCpuCores = null)
     {
         bool changed = false;
         lock (_lock)
@@ -155,12 +171,33 @@ public sealed class BoardRuntimeController
                     changed = true;
                 }
             }
+
+            if (testMaxCpuCores.HasValue)
+            {
+                int normalizedCores = NormalizeTestMaxCpuCores(testMaxCpuCores.Value);
+                if (_effectiveTestMaxCpuCores != normalizedCores)
+                {
+                    _effectiveTestMaxCpuCores = normalizedCores;
+                    changed = true;
+                }
+            }
         }
 
         if (changed)
         {
             _notifier.NotifyChanged("runtime_settings_updated");
         }
+    }
+
+    private static int NormalizeTestMaxCpuCores(int requested)
+    {
+        int total = Math.Max(1, Environment.ProcessorCount);
+        if (requested <= 0 || requested >= total)
+        {
+            return 0;
+        }
+
+        return Math.Clamp(requested, 1, Math.Min(63, total - 1));
     }
 
     public void ReplaceStaleSessionTaskIds(IReadOnlyCollection<long> staleIds)
