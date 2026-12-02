@@ -4,6 +4,7 @@ import { COLUMNS, STATUS_LABELS, esc, formatCountdown, shortHash } from '../util
 export interface BoardViewCallbacks {
   onSelectTask: (taskId: number) => void;
   onForceWake: (taskId: number) => void;
+  onArchiveTask: (taskId: number, archived: boolean) => void;
   onMobileTabChange: (tab: string) => void;
 }
 
@@ -67,6 +68,13 @@ export function renderBoardView(
       callbacks.onForceWake(Number(btn.dataset.taskId));
     };
   });
+
+  container.querySelectorAll<HTMLButtonElement>('.card-archive-btn').forEach(btn => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      callbacks.onArchiveTask(Number(btn.dataset.taskId), btn.dataset.nextArchived === 'true');
+    };
+  });
 }
 
 function renderCard(
@@ -116,6 +124,15 @@ function renderCard(
     badges.push(`<span class="tag ${collabOnline ? 'tag-hash' : 'tag-warn'}">${collabOnline ? '监听在线' : '监听离线'}</span>`);
   }
 
+  if (t.status === 'MergeQueued') {
+    const mergeWaitOnline = (boardState.connectedMergeWaiterTaskIds || []).includes(t.id);
+    badges.push(`<span class="tag ${mergeWaitOnline ? 'tag-hash' : ''}">${mergeWaitOnline ? '原会话等合入(在线)' : '待合入主分支'}</span>`);
+  }
+
+  if (t.isArchived) {
+    badges.push('<span class="tag">📦 已归档</span>');
+  }
+
   if (t.dependencyIds?.length) {
     badges.push(`<span class="tag">前置 ${t.dependencyIds.map(id => `#${id}`).join(',')}</span>`);
   }
@@ -140,21 +157,32 @@ function renderCard(
     badges.push('<span class="tag tag-err">需处理</span>');
   }
 
-  const forceWakeBtn = t.status === 'Waiting'
-    ? `<div style="margin-top:6px;"><button class="btn btn-warn btn-sm card-force-wake" data-task-id="${t.id}">⚡ 强制唤醒会话</button></div>`
+  const cardActions: string[] = [];
+  if (t.status === 'Waiting') {
+    cardActions.push(`<button class="btn btn-warn btn-sm card-force-wake" data-task-id="${t.id}">⚡ 强制唤醒会话</button>`);
+  }
+  if (t.isArchived) {
+    cardActions.push(`<button class="btn btn-sm card-archive-btn" data-task-id="${t.id}" data-next-archived="false" title="取消归档并同步恢复 Antigravity 会话">📤 取消归档</button>`);
+  } else if (t.status === 'Done' || t.status === 'Cancelled') {
+    cardActions.push(`<button class="btn btn-sm card-archive-btn" data-task-id="${t.id}" data-next-archived="true" title="归档此工单并同步归档 Antigravity 会话">📦 归档</button>`);
+  }
+
+  const cardActionBar = cardActions.length > 0
+    ? `<div class="action-bar" style="margin-top:6px;">${cardActions.join('')}</div>`
     : '';
 
   const scheduleWarnCls = blockingSchedules.length > 0 ? 'card-schedule-warn' : '';
+  const archivedCls = t.isArchived ? 'card-archived' : '';
 
   return `
-    <article class="card ${t.status === 'PlanReady' ? 'card-plan-ready' : ''} ${t.status === 'Waiting' ? 'card-waiting' : ''} ${scheduleWarnCls}" data-task-id="${t.id}">
+    <article class="card ${t.status === 'PlanReady' ? 'card-plan-ready' : ''} ${t.status === 'Waiting' ? 'card-waiting' : ''} ${scheduleWarnCls} ${archivedCls}" data-task-id="${t.id}">
       <div class="card-top">
         <span class="task-id">#${t.id} · ${esc(t.model)}</span>
         <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
       </div>
       <div class="card-title">${esc(t.title)}</div>
       <div class="card-meta">${badges.join('')}</div>
-      ${forceWakeBtn}
+      ${cardActionBar}
     </article>
   `;
 }

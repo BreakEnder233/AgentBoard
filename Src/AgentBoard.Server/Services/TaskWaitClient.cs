@@ -186,4 +186,80 @@ public static class TaskWaitClient
 
         return 0;
     }
+
+    public static async Task<int> RunMergeWaitAsync(string serverBaseUrl, long taskId, CancellationToken cancellationToken)
+    {
+        string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
+        string endpoint = $"{normalizedBaseUrl}/api/tasks/{taskId}/wait-merge";
+        using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                using HttpResponseMessage response = await httpClient.GetAsync(endpoint, cancellationToken).ConfigureAwait(false);
+                string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    Console.Error.WriteLine($"找不到工单 #{taskId}：{body}");
+                    return 2;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                using JsonDocument doc = JsonDocument.Parse(body);
+                JsonElement root = doc.RootElement;
+                string outcome = root.TryGetProperty("outcome", out JsonElement outEl) ? (outEl.GetString() ?? string.Empty) : string.Empty;
+                string message = root.TryGetProperty("message", out JsonElement msgEl) ? (msgEl.GetString() ?? string.Empty) : string.Empty;
+                string? mergedHash = root.TryGetProperty("mergedCommitHash", out JsonElement hashEl) && hashEl.ValueKind == JsonValueKind.String
+                    ? hashEl.GetString()
+                    : null;
+                string? retryPrompt = root.TryGetProperty("retryPrompt", out JsonElement retryEl) && retryEl.ValueKind == JsonValueKind.String
+                    ? retryEl.GetString()
+                    : null;
+
+                Console.WriteLine($"[AgentBoard] 工单 #{taskId} 合并结果通知（Outcome={outcome}）：{message}");
+                if (!string.IsNullOrWhiteSpace(mergedHash))
+                {
+                    Console.WriteLine($"[AgentBoard] 主分支合入提交：{mergedHash}");
+                }
+
+                if (string.Equals(outcome, "MERGED", StringComparison.OrdinalIgnoreCase))
+                {
+                    Console.WriteLine("[AgentBoard] 该工单已正式合入主分支并标记完成，请向用户简明汇报合入结果并结束任务。");
+                    return 0;
+                }
+
+                if (!string.IsNullOrWhiteSpace(retryPrompt))
+                {
+                    Console.WriteLine();
+                    Console.WriteLine(retryPrompt);
+                }
+
+                return 0;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return 0;
+            }
+            catch
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return 0;
+                }
+            }
+        }
+
+        return 0;
+    }
 }

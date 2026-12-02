@@ -119,6 +119,16 @@ export interface TaskItem {
   createdAtUtc: string;
   updatedAtUtc: string;
   completedAtUtc?: string | null;
+  isArchived?: boolean;
+  archivedAtUtc?: string | null;
+}
+
+export interface TaskArchiveResult {
+  id?: number;
+  task?: TaskItem;
+  isArchived?: boolean;
+  sessionArchived: boolean;
+  message: string;
 }
 
 export interface BoardPayload {
@@ -141,6 +151,7 @@ export interface BoardPayload {
   modelsByAdapter: Record<string, AdapterModelOption[]>;
   connectedWaiterTaskIds?: number[];
   connectedCollabWaiterTaskIds?: number[];
+  connectedMergeWaiterTaskIds?: number[];
   config: {
     defaultAdapter: string;
     defaultModel: string;
@@ -169,6 +180,7 @@ export interface TaskDetailPayload {
   liveSessionState?: string | null;
   waiterConnected?: boolean;
   collabWaiterConnected?: boolean;
+  mergeWaiterConnected?: boolean;
   isStaleSession?: boolean;
 }
 
@@ -243,4 +255,5 @@ export interface FilterState {
   search: string;
   selectedTagId: number | null;
   includeChildTags: boolean;
+  includeArchived: boolean;
 }

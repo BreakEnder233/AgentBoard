@@ -11,6 +11,7 @@ import type {
   ScheduledTaskItem,
   ScheduleTriggerResult,
   TagItem,
+  TaskArchiveResult,
   TaskCommitInspection,
   TaskDetailPayload,
   TimelineReport
@@ -134,6 +135,10 @@ export class McpBoardTransport implements BoardTransport {
 
   retryTask(taskId: number): Promise<unknown> {
     return this.callTool('board_retry_task', { taskId });
+  }
+
+  archiveTask(taskId: number, archived: boolean): Promise<TaskArchiveResult> {
+    return this.callTool<TaskArchiveResult>('board_archive_task', { taskId, archived });
   }
 
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {

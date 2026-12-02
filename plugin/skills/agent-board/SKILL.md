@@ -49,7 +49,7 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
 1. 仅在提示词指定的 Worktree 目录中读写代码、构建、测试和提交 `git commit`，**严禁修改主仓库目录**。
 2. 严禁自行 `git merge main` 或 `git push`。
 3. 交付方式由 `autoMerge` 决定：
-   - `autoMerge=true`（默认）：调用 `board_submit_for_merge(taskId, summary)` 送入串行合并队列验证并推送主分支。
+   - `autoMerge=true`（默认）：调用 `board_submit_for_merge(taskId, summary)` 送入串行合并队列，并立即以非守护后台命令运行其返回的 `waitMergeCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）结束本轮零消耗等待；合入 `main` 完成（或合并失败需修复）时系统会自动唤醒本会话通知最终结果，收到后再向用户汇报完成，避免会话状态停留在“等待合入”。
    - `autoMerge=false`（分支交付模式）：同样调用 `board_submit_for_merge(taskId, summary)`，看板会校验工作区干净且有新提交，直接标记为已完成并保留分支与 Worktree 供母单或人工验收。
 4. 遇到无法自行决断的问题，调用 `board_report_blocked(taskId, reason)` 请求人工介入。
 

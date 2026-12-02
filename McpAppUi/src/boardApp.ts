@@ -28,7 +28,8 @@ export function mountBoardApp(transport: BoardTransport): void {
     filterTerminalOnly: true,
     search: '',
     selectedTagId: null,
-    includeChildTags: true
+    includeChildTags: true,
+    includeArchived: false
   };
 
   const mainEl = document.getElementById('mainContent')!;
@@ -42,6 +43,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   const filterTerminalOnly = document.getElementById('filterTerminalOnly') as HTMLInputElement;
   const filterTagSelect = document.getElementById('filterTagSelect') as HTMLSelectElement;
   const filterIncludeChildTags = document.getElementById('filterIncludeChildTags') as HTMLInputElement;
+  const filterIncludeArchived = document.getElementById('filterIncludeArchived') as HTMLInputElement;
   const filterSearch = document.getElementById('filterSearch') as HTMLInputElement;
   const filterCountBadge = document.getElementById('filterCountBadge')!;
 
@@ -146,6 +148,21 @@ export function mountBoardApp(transport: BoardTransport): void {
             }
           })();
         },
+        onArchiveTask: (id, archived) => {
+          void (async () => {
+            try {
+              const res = await transport.archiveTask(id, archived);
+              showToast(res.message || (archived ? `工单 #${id} 已归档` : `工单 #${id} 已取消归档`));
+              if (archived && selectedTaskId === id) {
+                selectedTaskId = null;
+                document.getElementById('detailDrawer')!.classList.add('hidden');
+              }
+              await refreshAll(false);
+            } catch (err) {
+              showToast(`归档操作失败：${(err as Error).message}`);
+            }
+          })();
+        },
         onMobileTabChange: (tab) => {
           activeMobileTab = tab;
           renderMainView();
@@ -223,7 +240,11 @@ export function mountBoardApp(transport: BoardTransport): void {
         onRefresh: () => refreshAll(true),
         onSelectTask: (nextId) => { void openDetail(nextId, false); },
         onEditTask: (task) => { if (boardState) taskModal.openEdit(boardState, task); },
-        onCreateSubtask: (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); }
+        onCreateSubtask: (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); },
+        onCloseDrawer: () => {
+          selectedTaskId = null;
+          document.getElementById('detailDrawer')!.classList.add('hidden');
+        }
       }, boardState?.snapshot.scheduledTasks || []);
     } catch (err) {
       if (!silent) showToast(`读取详情失败：${(err as Error).message}`);
@@ -335,6 +356,10 @@ export function mountBoardApp(transport: BoardTransport): void {
     filterState.includeChildTags = filterIncludeChildTags.checked;
     void refreshAll(false);
   };
+  filterIncludeArchived.onchange = () => {
+    filterState.includeArchived = filterIncludeArchived.checked;
+    void refreshAll(false);
+  };
   filterSearch.oninput = () => {
     filterState.search = filterSearch.value;
     window.clearTimeout(searchDebounceTimer);
@@ -348,6 +373,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     filterState.search = '';
     filterState.selectedTagId = null;
     filterState.includeChildTags = true;
+    filterState.includeArchived = false;
     filterTimePreset.value = 'all';
     customTimeWrap.classList.add('hidden');
     filterCustomFrom.value = '';
@@ -355,6 +381,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     filterTerminalOnly.checked = true;
     filterTagSelect.value = '';
     filterIncludeChildTags.checked = true;
+    filterIncludeArchived.checked = false;
     filterSearch.value = '';
     void refreshAll(false);
   };

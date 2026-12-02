@@ -13,5 +13,7 @@ public interface IHarnessAdapter
     Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken);
     Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken);
     Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken);
+    Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(false);
+    Task<bool> MarkSessionMergedAsync(string sessionId, long taskId, string? currentTitle, string mergedCommitHash, CancellationToken cancellationToken) => Task.FromResult(false);
     string BuildSessionOpenHint(string sessionId);
 }

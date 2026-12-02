@@ -138,7 +138,8 @@ export function buildFlatTagTree(tags: TagItem[]): FlatTagNode[] {
 export function buildFilterParams(filter: FilterState): Record<string, unknown> {
   const params: Record<string, unknown> = {
     filterTerminalOnly: filter.filterTerminalOnly,
-    includeChildTags: filter.includeChildTags
+    includeChildTags: filter.includeChildTags,
+    includeArchived: filter.includeArchived
   };
 
   const now = new Date();

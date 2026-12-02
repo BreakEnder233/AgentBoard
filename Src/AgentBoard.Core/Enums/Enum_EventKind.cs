@@ -20,5 +20,7 @@ public enum Enum_EventKind
     WaitingResumed = 15,
     MessageSent = 16,
     BranchDelivered = 17,
-    ScheduleOverlapWarning = 18
+    ScheduleOverlapWarning = 18,
+    Archived = 19,
+    Unarchived = 20
 }

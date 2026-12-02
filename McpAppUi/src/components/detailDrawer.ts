@@ -17,6 +17,7 @@ export interface DetailDrawerCallbacks {
   onSelectTask: (taskId: number) => void;
   onEditTask: (task: TaskItem) => void;
   onCreateSubtask: (parentTaskId: number) => void;
+  onCloseDrawer: () => void;
 }
 
 export function renderDetailDrawer(
@@ -25,7 +26,7 @@ export function renderDetailDrawer(
   callbacks: DetailDrawerCallbacks,
   schedules: ScheduledTaskItem[] = []
 ): void {
-  const { detail, sessionOpenHint, liveSessionState, waiterConnected, collabWaiterConnected, isStaleSession } = payload;
+  const { detail, sessionOpenHint, liveSessionState, waiterConnected, collabWaiterConnected, mergeWaiterConnected, isStaleSession } = payload;
   const t = detail.task;
 
   document.getElementById('detailId')!.textContent = `#${t.id}`;
@@ -60,8 +61,16 @@ export function renderDetailDrawer(
     actions.push('<button class="btn btn-primary btn-sm" id="actRetry">重新激活</button>');
   }
   actions.push('<button class="btn btn-sm" id="actCreateSub">+ 派发子单</button>');
+  if (t.isArchived) {
+    actions.push('<button class="btn btn-sm" id="actUnarchive" title="取消归档并同步恢复 Antigravity 会话">📤 取消归档</button>');
+  } else {
+    actions.push('<button class="btn btn-sm" id="actArchive" title="归档此工单并同步归档 Antigravity 内的关联会话">📦 归档工单与会话</button>');
+  }
 
   const warnings: string[] = [];
+  if (t.isArchived) {
+    warnings.push(`<div class="banner banner-warn">📦 该工单已于 ${formatTime(t.archivedAtUtc)} 归档（默认不在看板展示，可随时点击上方“取消归档”恢复）。</div>`);
+  }
   const blockingSchedules = schedules.filter(s => s.hasOverlapWarning && s.lastTaskId === t.id);
   for (const sch of blockingSchedules) {
     warnings.push(`<div class="banner banner-err">⚠ ${esc(sch.overlapWarningMessage || `该工单尚未完成，已阻塞定时任务「${sch.name}」创建新工单。`)}</div>`);
@@ -171,6 +180,10 @@ export function renderDetailDrawer(
     ? `<div class="kv-k">来源定时</div><div><span class="tag tag-schedule">⏱ ${esc(sourceSchedule ? `${sourceSchedule.name} (#${sourceSchedule.id})` : `定时任务 #${t.scheduledTaskId}`)}</span></div>`
     : '';
 
+  const mergeWaitRow = t.status === 'MergeQueued'
+    ? `<div class="kv-k">合入回告</div><div>${mergeWaiterConnected ? '<span class="tag tag-hash">原会话在线等待合入结果</span>' : '<span class="task-id">合并完成后将自动同步原会话状态</span>'}</div>`
+    : '';
+
   document.getElementById('detailBody')!.innerHTML = `
     <div class="action-bar">${actions.join('')}</div>
     ${warnings.join('')}
@@ -189,6 +202,7 @@ export function renderDetailDrawer(
         <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority}</div>
         <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / <strong>${esc(t.model)}</strong> · 验证：${esc(t.verifyPreset)}</div>
         <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
+        ${mergeWaitRow}
         ${waitingInfoRow}
         <div class="kv-k">关联会话</div>
         <div class="mono">
@@ -384,6 +398,19 @@ function bindDetailEvents(
   wire('actRetry', async () => {
     await transport.retryTask(task.id);
     showToast(`工单 #${task.id} 已重新激活`);
+    await callbacks.onRefresh();
+  });
+
+  wire('actArchive', async () => {
+    const res = await transport.archiveTask(task.id, true);
+    showToast(res.message || `工单 #${task.id} 已归档`);
+    callbacks.onCloseDrawer();
+    await callbacks.onRefresh();
+  });
+
+  wire('actUnarchive', async () => {
+    const res = await transport.archiveTask(task.id, false);
+    showToast(res.message || `工单 #${task.id} 已取消归档`);
     await callbacks.onRefresh();
   });
 

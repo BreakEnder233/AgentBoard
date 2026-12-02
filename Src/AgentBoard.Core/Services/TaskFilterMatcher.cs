@@ -28,6 +28,11 @@ public static class TaskFilterMatcher
         List<TaskItem> filtered = [];
         foreach (TaskItem task in tasks)
         {
+            if (!query.IncludeArchived && task.IsArchived)
+            {
+                continue;
+            }
+
             if (query.Status.HasValue && task.Status != query.Status.Value)
             {
                 continue;

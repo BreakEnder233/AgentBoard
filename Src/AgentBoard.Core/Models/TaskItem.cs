@@ -42,4 +42,6 @@ public sealed class TaskItem
     public DateTimeOffset CreatedAtUtc { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; }
     public DateTimeOffset? CompletedAtUtc { get; set; }
+    public bool IsArchived { get; set; }
+    public DateTimeOffset? ArchivedAtUtc { get; set; }
 }

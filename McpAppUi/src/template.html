@@ -194,6 +194,7 @@
     .card-plan-ready { border-color: var(--warn); }
     .card-waiting { border-color: #f97316; }
     .card-schedule-warn { border-color: var(--err); box-shadow: 0 0 0 1px color-mix(in srgb, var(--err) 40%, transparent); }
+    .card-archived { opacity: 0.72; border-style: dashed; }
     .card-top {
       display: flex;
       justify-content: space-between;
@@ -616,6 +617,10 @@
     <label class="checkbox-inline">
       <input id="filterIncludeChildTags" type="checkbox" checked />
       <span>含子标签</span>
+    </label>
+    <label class="checkbox-inline" title="勾选后在看板中显示已归档的历史工单">
+      <input id="filterIncludeArchived" type="checkbox" />
+      <span>显示已归档</span>
     </label>
     <input id="filterSearch" type="text" placeholder="搜索 #编号 / 标题 / 描述 / Commit..." />
     <button id="clearFilterBtn" class="btn btn-sm">重置筛选</button>

@@ -62,6 +62,22 @@ if (!string.IsNullOrWhiteSpace(waitCollabRaw) && long.TryParse(waitCollabRaw, ou
     return;
 }
 
+string? waitMergeRaw = ReadArgValue(args, "--wait-merge");
+if (!string.IsNullOrWhiteSpace(waitMergeRaw) && long.TryParse(waitMergeRaw, out long waitMergeTaskId))
+{
+    string serverUrl = ReadArgValue(args, "--server-url")
+        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    using CancellationTokenSource cts = new();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+    int exitCode = await TaskWaitClient.RunMergeWaitAsync(serverUrl, waitMergeTaskId, cts.Token).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
 string repoRoot = ResolveRepositoryRoot(ReadArgValue(args, "--repo"));
 string? explicitConfigPath = ReadArgValue(args, "--config");
 string host = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
@@ -148,6 +164,7 @@ builder.Services.AddSingleton<HarnessAdapterRegistry>();
 builder.Services.AddSingleton<ModelCatalogService>();
 builder.Services.AddSingleton<SessionWakeHub>();
 builder.Services.AddSingleton<CollaborationWaitHub>();
+builder.Services.AddSingleton<MergeWaitHub>();
 builder.Services.AddSingleton<TaskExecutionCoordinator>();
 builder.Services.AddSingleton<BoardMcpToolDispatcher>();
 builder.Services.AddHostedService<TaskSchedulerBackgroundService>();

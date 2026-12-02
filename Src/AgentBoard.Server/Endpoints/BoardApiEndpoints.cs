@@ -20,7 +20,8 @@ public static class BoardApiEndpoints
             HarnessAdapterRegistry adapterRegistry,
             ModelCatalogService modelCatalog,
             SessionWakeHub wakeHub,
-            CollaborationWaitHub collabWakeHub) =>
+            CollaborationWaitHub collabWakeHub,
+            MergeWaitHub mergeWaitHub) =>
         {
             TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
             BoardSnapshot snapshot = boardService.GetBoardSnapshot(filter);
@@ -38,6 +39,7 @@ public static class BoardApiEndpoints
                 modelsByAdapter = modelCatalog.GetAllModelsByAdapter(),
                 connectedWaiterTaskIds = wakeHub.GetConnectedTaskIds().ToList(),
                 connectedCollabWaiterTaskIds = collabWakeHub.GetConnectedCallerTaskIds().ToList(),
+                connectedMergeWaiterTaskIds = mergeWaitHub.GetConnectedTaskIds().ToList(),
                 config = new
                 {
                     boardService.Config.DefaultAdapter,
@@ -72,6 +74,7 @@ public static class BoardApiEndpoints
             TaskExecutionCoordinator coordinator,
             SessionWakeHub wakeHub,
             CollaborationWaitHub collabWakeHub,
+            MergeWaitHub mergeWaitHub,
             CancellationToken cancellationToken) =>
         {
             TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
@@ -101,9 +104,38 @@ public static class BoardApiEndpoints
                 liveSessionState = liveStatus?.RunState.ToString(),
                 waiterConnected = wakeHub.HasActiveWaiter(taskId),
                 collabWaiterConnected = collabWakeHub.HasActiveWaiter(taskId),
+                mergeWaiterConnected = mergeWaitHub.HasActiveWaiter(taskId),
                 isStaleSession = boardService.Runtime.IsStaleSession(taskId)
             });
         });
+
+        app.MapGet("/api/tasks/{taskId:long}/wait-merge", async (
+            long taskId,
+            MergeWaitHub mergeWaitHub,
+            HttpContext httpContext) =>
+        {
+            try
+            {
+                MergeOutcomeSignal signal = await mergeWaitHub.WaitForMergeOutcomeAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
+                return Results.Ok(signal);
+            }
+            catch (OperationCanceledException)
+            {
+                return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+            }
+        });
+
+        app.MapPost("/api/tasks/{taskId:long}/archive", async (
+            long taskId,
+            ArchiveTaskApiRequest? request,
+            TaskExecutionCoordinator coordinator,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                bool archived = request?.Archived ?? true;
+                TaskArchiveResult result = await coordinator.ArchiveTaskAsync(taskId, archived, cancellationToken).ConfigureAwait(false);
+                return Results.Ok(result);
+            }).ConfigureAwait(false));
 
         app.MapGet("/api/tasks/{taskId:long}/wait-dispatch", async (
             long taskId,
@@ -295,6 +327,10 @@ public static class BoardApiEndpoints
         if (bool.TryParse(query["includeChildTags"].FirstOrDefault(), out bool includeChildren))
         {
             filter.IncludeChildTags = includeChildren;
+        }
+        if (bool.TryParse(query["includeArchived"].FirstOrDefault(), out bool includeArchived))
+        {
+            filter.IncludeArchived = includeArchived;
         }
         string? search = query["search"].FirstOrDefault();
         if (!string.IsNullOrWhiteSpace(search))

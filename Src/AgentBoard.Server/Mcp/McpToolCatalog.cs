@@ -54,7 +54,8 @@ public static class McpToolCatalog
                         filterTerminalOnly = new { type = "boolean", description = "时间筛选是否仅过滤已终结工单（默认 true）" },
                         search = new { type = "string", description = "按编号、标题、描述或提交哈希过滤" },
                         tagIds = new { type = "array", items = new { type = "integer" }, description = "按标签筛选" },
-                        includeChildTags = new { type = "boolean", description = "是否包含子标签（默认 true）" }
+                        includeChildTags = new { type = "boolean", description = "是否包含子标签（默认 true）" },
+                        includeArchived = new { type = "boolean", description = "是否包含已归档工单（默认 false）" }
                     }
                 },
                 _meta = appOnlyMeta
@@ -135,7 +136,8 @@ public static class McpToolCatalog
                         search = new { type = "string", description = "关键词或工单编号" },
                         tagIds = new { type = "array", items = new { type = "integer" }, description = "标签 ID 列表" },
                         includeChildTags = new { type = "boolean", description = "按标签筛选时是否包含子标签（默认 true）" },
-                        parentTaskId = new { type = "integer", description = "仅列出指定父工单下的子工单" }
+                        parentTaskId = new { type = "integer", description = "仅列出指定父工单下的子工单" },
+                        includeArchived = new { type = "boolean", description = "是否包含已归档工单（默认 false）" }
                     }
                 }
             },
@@ -361,7 +363,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_for_merge",
-                description = "在 Worktree 内完成开发、测试与 git commit 后调用：AutoMerge=true 时进入串行合并队列；AutoMerge=false 时校验分支提交并标记为分支交付完成。如信箱存在未确认的紧急指令会先拦截提醒。",
+                description = "在 Worktree 内完成开发、测试与 git commit 后调用：AutoMerge=true 时进入串行合并队列并返回零消耗等待命令 waitMergeCommand（执行后合入 main 完成会自动唤醒原会话）；AutoMerge=false 时校验分支提交并标记为分支交付完成。如信箱存在未确认的紧急指令会先拦截提醒。",
                 inputSchema = new
                 {
                     type = "object",
@@ -371,6 +373,21 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
                         acknowledgeMessages = new { type = "boolean", description = "若已查阅并处理未读指令，设为 true 放行提交" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_archive_task",
+                description = "归档（或取消归档）看板工单，并同步将关联的 Antigravity 会话归档（或取消归档）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer", description = "工单编号" },
+                        archived = new { type = "boolean", description = "true=归档（默认）；false=取消归档" }
                     }
                 }
             },

@@ -44,7 +44,7 @@ public sealed class TaskBoardService
     public BoardSnapshot GetBoardSnapshot(TaskFilterQuery? filter = null)
     {
         IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-        IReadOnlyList<TaskItem> visibleTasks = TaskFilterMatcher.Apply(allTasks, filter, _tagService);
+        IReadOnlyList<TaskItem> visibleTasks = TaskFilterMatcher.Apply(allTasks, filter ?? new TaskFilterQuery(), _tagService);
         int activeSlots = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
         IReadOnlyList<TagItem> tags = _tagService?.GetAllTags() ?? [];
         IReadOnlyList<ScheduledTaskItem> schedules = LoadEnrichedSchedules(allTasks);
@@ -1211,6 +1211,36 @@ public sealed class TaskBoardService
         }
 
         _notifier.NotifyChanged($"task_requeued:{updated.Id}");
+        return updated;
+    }
+
+    public TaskItem ArchiveTask(long taskId, bool archived, string? note = null)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            task.IsArchived = archived;
+            task.ArchivedAtUtc = archived ? now : null;
+            task.UpdatedAtUtc = now;
+
+            string defaultMsg = archived ? "工单已归档。" : "工单已取消归档并重新显示在看板中。";
+            string eventMsg = string.IsNullOrWhiteSpace(note) ? defaultMsg : note.Trim();
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.AppendEvent(
+                    task.Id,
+                    archived ? Enum_EventKind.Archived : Enum_EventKind.Unarchived,
+                    eventMsg);
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged(archived ? $"task_archived:{updated.Id}" : $"task_unarchived:{updated.Id}");
         return updated;
     }
 

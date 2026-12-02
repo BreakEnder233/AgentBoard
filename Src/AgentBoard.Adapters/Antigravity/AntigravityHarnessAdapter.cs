@@ -210,6 +210,77 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         }
     }
 
+    public async Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        Dictionary<string, object?> payload = new()
+        {
+            ["conversationId"] = sessionId,
+            ["annotations"] = new Dictionary<string, object?>
+            {
+                ["archived"] = archived
+            }
+        };
+
+        try
+        {
+            using JsonDocument _ = await PostConnectAsync(info, AdapterConsts.PATH_UPDATE_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> MarkSessionMergedAsync(
+        string sessionId,
+        long taskId,
+        string? currentTitle,
+        string mergedCommitHash,
+        CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        Dictionary<string, object?> annotations = new()
+        {
+            ["tags"] = new[] { AdapterConsts.TAG_AGENT_BOARD, $"task-{taskId}", AdapterConsts.TAG_MERGED }
+        };
+
+        if (!string.IsNullOrWhiteSpace(currentTitle))
+        {
+            string trimmed = currentTitle.Trim();
+            annotations["title"] = trimmed.StartsWith(AdapterConsts.MERGED_TITLE_PREFIX, StringComparison.Ordinal)
+                ? trimmed
+                : $"{AdapterConsts.MERGED_TITLE_PREFIX}{trimmed}";
+        }
+
+        Dictionary<string, object?> payload = new()
+        {
+            ["conversationId"] = sessionId,
+            ["annotations"] = annotations
+        };
+
+        try
+        {
+            using JsonDocument _ = await PostConnectAsync(info, AdapterConsts.PATH_UPDATE_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public string BuildSessionOpenHint(string sessionId)
     {
         return string.IsNullOrWhiteSpace(sessionId) ? string.Empty : $"conversation://{sessionId}";

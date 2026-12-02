@@ -5,6 +5,7 @@ import type {
   ScheduledTaskItem,
   ScheduleTriggerResult,
   TagItem,
+  TaskArchiveResult,
   TaskCommitInspection,
   TaskDetailPayload,
   TimelineReport
@@ -24,6 +25,7 @@ export interface BoardTransport {
   submitForMerge(taskId: number, summary: string, acknowledgeMessages?: boolean): Promise<Record<string, unknown>>;
   completeTask(taskId: number, summary: string): Promise<unknown>;
   retryTask(taskId: number): Promise<unknown>;
+  archiveTask(taskId: number, archived: boolean): Promise<TaskArchiveResult>;
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown>;
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
@@ -139,6 +141,13 @@ export class WebBoardTransport implements BoardTransport {
 
   retryTask(taskId: number): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/retry`, { method: 'POST' });
+  }
+
+  archiveTask(taskId: number, archived: boolean): Promise<TaskArchiveResult> {
+    return apiJson<TaskArchiveResult>(`/api/tasks/${taskId}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ archived })
+    });
   }
 
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {

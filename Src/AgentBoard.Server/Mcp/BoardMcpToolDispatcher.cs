@@ -30,6 +30,7 @@ public sealed class BoardMcpToolDispatcher
     private readonly TaskMessageService? _messageService;
     private readonly ModelCatalogService? _modelCatalog;
     private readonly CollaborationWaitHub? _collabWaitHub;
+    private readonly MergeWaitHub? _mergeWaitHub;
     private readonly BoardMcpCollaborationHandler _collabHandler;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
@@ -46,7 +47,8 @@ public sealed class BoardMcpToolDispatcher
         TaskMessageService? messageService = null,
         ModelCatalogService? modelCatalog = null,
         CollaborationWaitHub? collabWaitHub = null,
-        ScheduledTaskService? scheduledTaskService = null)
+        ScheduledTaskService? scheduledTaskService = null,
+        MergeWaitHub? mergeWaitHub = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -55,6 +57,7 @@ public sealed class BoardMcpToolDispatcher
         _messageService = messageService;
         _modelCatalog = modelCatalog;
         _collabWaitHub = collabWaitHub;
+        _mergeWaitHub = mergeWaitHub;
         _collabHandler = new BoardMcpCollaborationHandler(
             boardService,
             coordinator,
@@ -221,6 +224,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_submit_plan" => HandleSubmitPlan(args),
                 "board_start_implementation" => await HandleStartImplementationAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_submit_for_merge" => await HandleSubmitForMergeAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_archive_task" => await HandleArchiveTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_report_blocked" => HandleReportBlocked(args),
                 "board_manage_tags" => _collabHandler.HandleManageTags(args),
                 "board_list_models" => _collabHandler.HandleListModels(args),
@@ -273,6 +277,7 @@ public sealed class BoardMcpToolDispatcher
             modelsByAdapter = _modelCatalog?.GetAllModelsByAdapter() ?? new Dictionary<string, IReadOnlyList<AdapterModelOption>>(),
             connectedWaiterTaskIds = _wakeHub.GetConnectedTaskIds().ToList(),
             connectedCollabWaiterTaskIds = _collabWaitHub?.GetConnectedCallerTaskIds().ToList() ?? [],
+            connectedMergeWaiterTaskIds = _mergeWaitHub?.GetConnectedTaskIds().ToList() ?? [],
             config = new
             {
                 _boardService.Config.DefaultAdapter,
@@ -373,6 +378,7 @@ public sealed class BoardMcpToolDispatcher
             liveSessionState = liveStatus?.RunState.ToString(),
             waiterConnected = _wakeHub.HasActiveWaiter(taskId),
             collabWaiterConnected = _collabWaitHub?.HasActiveWaiter(taskId) ?? false,
+            mergeWaiterConnected = _mergeWaitHub?.HasActiveWaiter(taskId) ?? false,
             isStaleSession = _boardService.Runtime.IsStaleSession(taskId)
         };
     }
@@ -654,8 +660,18 @@ public sealed class BoardMcpToolDispatcher
         }
 
         TaskItem updated = await _coordinator.SubmitTaskDeliverableAsync(taskId, summary, cancellationToken).ConfigureAwait(false);
+        string? waitMergeCommand = null;
+        string? instruction = null;
+        if (updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)
+        {
+            string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
+            string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+            waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}";
+            instruction = "请立即以非守护后台命令运行 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗等待；合入主分支完成（或需要修复）时系统会自动唤醒本会话通知最终结果，收到后再向用户汇报完成（避免会话停留在等待合入状态）。";
+        }
+
         string msg = updated.AutoMerge
-            ? "已进入串行合并与验证队列，无需手动合并或推送。"
+            ? "已进入串行合并与验证队列，请执行 waitMergeCommand 零消耗等待合入通知后再结束任务。"
             : $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），分支与 Worktree 已保留供母单或人工验收。";
         return new
         {
@@ -664,7 +680,24 @@ public sealed class BoardMcpToolDispatcher
             updated.AutoMerge,
             updated.BranchName,
             updated.DeliveredBranchHash,
+            waitMergeCommand,
+            instruction,
             message = msg
+        };
+    }
+
+    private async Task<object> HandleArchiveTaskAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        bool archived = McpJsonArgReader.GetBool(args, "archived") ?? true;
+        TaskArchiveResult result = await _coordinator.ArchiveTaskAsync(taskId, archived, cancellationToken).ConfigureAwait(false);
+        return new
+        {
+            result.Task.Id,
+            result.Task.IsArchived,
+            result.Task.ArchivedAtUtc,
+            result.SessionArchived,
+            result.Message
         };
     }
 
@@ -691,7 +724,8 @@ public sealed class BoardMcpToolDispatcher
             FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? true,
             SearchText = McpJsonArgReader.GetString(args, "search"),
             IncludeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true,
-            ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId")
+            ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
+            IncludeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false
         };
 
         string? rawStatus = McpJsonArgReader.GetString(args, "status");

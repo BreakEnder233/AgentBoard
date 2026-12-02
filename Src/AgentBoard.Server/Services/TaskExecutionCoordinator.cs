@@ -18,6 +18,8 @@ public sealed class TaskExecutionCoordinator
     private readonly SessionWakeHub _wakeHub;
     private readonly TagService? _tagService;
     private readonly CollaborationWaitHub? _collaborationWaitHub;
+    private readonly MergeWaitHub? _mergeWaitHub;
+    private readonly TaskMessageService? _messageService;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
 
     public TaskExecutionCoordinator(
@@ -27,7 +29,9 @@ public sealed class TaskExecutionCoordinator
         SessionWakeHub wakeHub,
         ILogger<TaskExecutionCoordinator> logger,
         TagService? tagService = null,
-        CollaborationWaitHub? collaborationWaitHub = null)
+        CollaborationWaitHub? collaborationWaitHub = null,
+        MergeWaitHub? mergeWaitHub = null,
+        TaskMessageService? messageService = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -36,6 +40,8 @@ public sealed class TaskExecutionCoordinator
         _logger = logger;
         _tagService = tagService;
         _collaborationWaitHub = collaborationWaitHub;
+        _mergeWaitHub = mergeWaitHub;
+        _messageService = messageService;
     }
 
     public bool IsAdapterAvailable(string adapterName)
@@ -183,7 +189,56 @@ public sealed class TaskExecutionCoordinator
             ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false)
             : commitHash.Trim();
 
-        return _boardService.MarkCompletedManually(taskId, resolvedHash, completionSummary, autoDetected);
+        TaskItem updated = _boardService.MarkCompletedManually(taskId, resolvedHash, completionSummary, autoDetected);
+        string hashText = string.IsNullOrWhiteSpace(resolvedHash) ? "-" : resolvedHash[..Math.Min(12, resolvedHash.Length)];
+        _mergeWaitHub?.NotifyMerged(
+            taskId,
+            resolvedHash,
+            _boardService.Config.BaseBranch,
+            $"工单 #{taskId} 已标记完成（提交：{hashText}）。");
+        return updated;
+    }
+
+    public async Task<TaskArchiveResult> ArchiveTaskAsync(
+        long taskId,
+        bool archived,
+        CancellationToken cancellationToken)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        bool sessionArchived = false;
+        string? sessionId = detail.Task.SessionId;
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            try
+            {
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(detail.Task.AdapterName);
+                if (adapter.IsAvailable)
+                {
+                    sessionArchived = await adapter.ArchiveSessionAsync(sessionId, archived, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "同步{Action}工单 #{TaskId} 关联会话 {SessionId} 时发生异常", archived ? "归档" : "取消归档", taskId, sessionId);
+            }
+        }
+
+        string actionText = archived ? "归档" : "取消归档";
+        string note = sessionArchived
+            ? $"工单已{actionText}，并已同步{actionText} {detail.Task.AdapterName} 会话（{sessionId}）。"
+            : string.IsNullOrWhiteSpace(sessionId)
+                ? $"工单已{actionText}（未关联外部会话）。"
+                : $"工单已{actionText}（未能同步{actionText} {detail.Task.AdapterName} 会话，可能未连接或适配器不支持）。";
+
+        TaskItem updated = _boardService.ArchiveTask(taskId, archived, note);
+        return new TaskArchiveResult
+        {
+            Task = updated,
+            SessionArchived = sessionArchived,
+            Message = note
+        };
     }
 
     public async Task<AdapterSessionStatus?> TryGetLiveSessionStatusAsync(TaskItem task, CancellationToken cancellationToken)
@@ -275,6 +330,7 @@ public sealed class TaskExecutionCoordinator
         {
             _wakeHub.NotifyCancelled(item.Id, reason ?? "工单已撤销");
             _collaborationWaitHub?.ForceWake(item.Id, reason ?? "工单已撤销");
+            _mergeWaitHub?.NotifyCancelled(item.Id, reason ?? "工单已撤销");
 
             if (!string.IsNullOrWhiteSpace(item.SessionId) && item.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
             {
@@ -313,16 +369,19 @@ public sealed class TaskExecutionCoordinator
         if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
         {
             _boardService.MarkMergeSucceeded(task.Id, result.MergedCommitHash, result.OutputLog);
+            bool worktreeCleaned = true;
             try
             {
                 await _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch: true, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
+                worktreeCleaned = false;
                 _logger.LogWarning(ex, "工单 #{TaskId} 合入成功，但清理 Worktree 时出现警告", task.Id);
                 _boardService.AppendTaskNotice(task.Id, $"合入已完成，但清理 Worktree 失败，请稍后手动清理：{ex.Message}");
             }
 
+            await NotifyOriginalSessionMergedAsync(task, result.MergedCommitHash, worktreeCleaned, cancellationToken).ConfigureAwait(false);
             _logger.LogInformation("工单 #{TaskId} 已成功合入主分支，Commit={Commit}", task.Id, result.MergedCommitHash);
             return;
         }
@@ -332,13 +391,20 @@ public sealed class TaskExecutionCoordinator
 
         if (updated.Status == Enum_TaskStatus.Running)
         {
+            string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
+            if (_mergeWaitHub?.NotifyMergeRetry(updated.Id, _boardService.Config.BaseBranch, failureReason, retryPrompt) == true)
+            {
+                _boardService.AppendTaskNotice(updated.Id, "合并验证失败，已直接唤醒正在等待合入结果的原会话进行修复。");
+                _logger.LogInformation("工单 #{TaskId} 合并失败，已唤醒原会话直接修复", updated.Id);
+                return;
+            }
+
             try
             {
                 IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
                 if (adapter.IsAvailable)
                 {
                     string retryTitle = $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}";
-                    string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
                     AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
                     {
                         Task = updated,
@@ -361,6 +427,70 @@ public sealed class TaskExecutionCoordinator
                 _logger.LogError(ex, "为工单 #{TaskId} 拉起修复会话失败", updated.Id);
                 _boardService.MarkBlockedOrFailed(updated.Id, $"合并失败且拉起修复会话出错：{ex.Message}", isBlockedReport: false);
             }
+        }
+        else if (updated.Status == Enum_TaskStatus.Failed)
+        {
+            _mergeWaitHub?.NotifyMergeFailed(updated.Id, _boardService.Config.BaseBranch, failureReason);
+        }
+    }
+
+    private async Task NotifyOriginalSessionMergedAsync(
+        TaskItem task,
+        string mergedCommitHash,
+        bool worktreeCleaned,
+        CancellationToken cancellationToken)
+    {
+        string baseBranch = _boardService.Config.BaseBranch;
+        string shortCommit = mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)];
+        string cleanupSuffix = worktreeCleaned ? "分支与 Worktree 已自动清理" : "Worktree 清理出现警告，请留意事件日志";
+        string mergedMessage = $"工单 #{task.Id} 已正式合入 {baseBranch}（提交：{shortCommit}），{cleanupSuffix}，任务已完成。";
+
+        bool wokeWaiter = _mergeWaitHub?.NotifyMerged(task.Id, mergedCommitHash, baseBranch, mergedMessage) == true;
+        bool updatedMetadata = false;
+
+        if (!string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            try
+            {
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+                if (adapter.IsAvailable)
+                {
+                    updatedMetadata = await adapter.MarkSessionMergedAsync(
+                        task.SessionId,
+                        task.Id,
+                        task.SessionTitle,
+                        mergedCommitHash,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "同步更新工单 #{TaskId} 原会话 {SessionId} 合入状态失败", task.Id, task.SessionId);
+            }
+        }
+
+        try
+        {
+            _messageService?.SendMessage(task.Id, new SendTaskMessageRequest
+            {
+                SenderRole = Enum_MessageSenderRole.System,
+                Kind = Enum_MessageKind.Notice,
+                Content = mergedMessage
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "写入工单 #{TaskId} 合入系统通知消息失败", task.Id);
+        }
+
+        if (wokeWaiter || updatedMetadata)
+        {
+            string notifyDetail = wokeWaiter && updatedMetadata
+                ? "已唤醒等待中的原会话并同步更新会话合入标识。"
+                : wokeWaiter
+                    ? "已唤醒等待中的原会话告知合入完成。"
+                    : "已同步更新原会话标题与 merged 标签标识合入完成。";
+            _boardService.AppendTaskNotice(task.Id, notifyDetail);
         }
     }
 

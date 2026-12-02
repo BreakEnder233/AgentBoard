@@ -95,7 +95,7 @@ public static class TaskPromptBuilder
         sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
         sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
         sb.AppendLine("3. 修复问题并重新运行构建与测试，确保零警告零错误，提交 `git commit`。");
-        sb.AppendLine($"4. 完成后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列。");
+        sb.AppendLine($"4. 完成后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列，并立即以非守护后台命令运行其返回的 `waitMergeCommand` 等待合入结果通知后再向用户汇报完成。");
         return sb.ToString();
     }
 
@@ -122,7 +122,7 @@ public static class TaskPromptBuilder
         sb.AppendLine("3. 完成功能并跑通构建、测试与仓库质量检查后，请在 Worktree 内执行 `git add` 与 `git commit` 确保工作区干净。");
         if (task.AutoMerge)
         {
-            sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列。");
+            sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请立即以非守护后台命令运行它（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮进入零消耗等待，待合入 `{config.BaseBranch}` 完成唤醒后再向用户汇报最终合入结果（避免会话停留在等待合入状态）。");
         }
         else
         {

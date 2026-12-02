@@ -13,4 +13,5 @@ public sealed class TaskFilterQuery
     public List<long>? TagIds { get; set; }
     public bool IncludeChildTags { get; set; } = true;
     public long? ParentTaskId { get; set; }
+    public bool IncludeArchived { get; set; }
 }
