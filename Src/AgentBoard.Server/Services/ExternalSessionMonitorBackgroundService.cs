@@ -12,6 +12,8 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly IGitWorkspaceManager _gitManager;
     private readonly CollaborationWaitHub _collaborationWaitHub;
+    private readonly MergeWaitHub _mergeWaitHub;
+    private readonly TestExecutionQueueService _testQueueService;
     private readonly ILogger<ExternalSessionMonitorBackgroundService> _logger;
     private readonly HashSet<long> _idleNotifiedTaskIds = [];
     private readonly Dictionary<long, DateTimeOffset> _managedIdleSinceUtc = [];
@@ -21,12 +23,16 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         TaskExecutionCoordinator coordinator,
         IGitWorkspaceManager gitManager,
         CollaborationWaitHub collaborationWaitHub,
+        MergeWaitHub mergeWaitHub,
+        TestExecutionQueueService testQueueService,
         ILogger<ExternalSessionMonitorBackgroundService> logger)
     {
         _boardService = boardService;
         _coordinator = coordinator;
         _gitManager = gitManager;
         _collaborationWaitHub = collaborationWaitHub;
+        _mergeWaitHub = mergeWaitHub;
+        _testQueueService = testQueueService;
         _logger = logger;
     }
 
@@ -37,7 +43,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             try
             {
                 await PollExternalSessionsAsync(stoppingToken).ConfigureAwait(false);
-                await PollManagedSessionHealthAsync(stoppingToken).ConfigureAwait(false);
+                await PollManagedSessionHealthAsync(DateTimeOffset.UtcNow, stoppingToken).ConfigureAwait(false);
                 await _coordinator.ProcessPendingMergeRetryFallbacksAsync(stoppingToken).ConfigureAwait(false);
                 SweepExpiredWaitingTasks();
             }
@@ -131,7 +137,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         }
     }
 
-    private async Task PollManagedSessionHealthAsync(CancellationToken cancellationToken)
+    public async Task PollManagedSessionHealthAsync(DateTimeOffset nowUtc, CancellationToken cancellationToken = default)
     {
         IReadOnlyList<TaskItem> activeTasks = _boardService.GetActiveManagedSessionTasks();
         HashSet<long> activeIds = activeTasks.Select(t => t.Id).ToHashSet();
@@ -143,13 +149,21 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
         List<long> staleIds = [];
         int staleThresholdSeconds = Math.Max(30, _boardService.Config.StaleSessionIdleSeconds);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset now = nowUtc;
 
         foreach (TaskItem task in activeTasks)
         {
             if (cancellationToken.IsCancellationRequested)
             {
                 break;
+            }
+
+            if (_testQueueService.HasActiveOrQueuedRunForTask(task.Id) ||
+                _mergeWaitHub.HasActiveWaiter(task.Id) ||
+                _collaborationWaitHub.HasActiveWaiter(task.Id))
+            {
+                _managedIdleSinceUtc.Remove(task.Id);
+                continue;
             }
 
             AdapterSessionStatus? liveStatus = await _coordinator.TryGetLiveSessionStatusAsync(task, cancellationToken).ConfigureAwait(false);

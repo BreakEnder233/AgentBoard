@@ -239,6 +239,48 @@ public sealed class TestExecutionQueueTests : IDisposable
         Assert.Contains(report.ConcurrencySeries, p => p.ActiveTestCount == 2);
     }
 
+    // 行为: AgentBoard/托管测试运行或排队中的工单不会在零消耗等待期间被误判为停滞会话
+    [Fact]
+    public async Task ManagedSessionHealth_ExemptsTasksWithActiveOrQueuedManagedTests()
+    {
+        TaskItem runningTestTask = CreateRunningTask("测试运行中单", priority: 50);
+        TaskItem queuedTestTask = CreateRunningTask("测试排队中单", priority: 50);
+        TaskItem idleTask = CreateRunningTask("无等待闲置单", priority: 50);
+        _boardService.Runtime.UpdateRuntimeSettings(null, null, maxConcurrentTestRuns: 1);
+
+        TestRunRecord run1 = _testQueue.EnqueueTaskTestRun(runningTestTask.Id);
+        await _runner.WaitUntilStartedCountAsync(1);
+        TestRunRecord run2 = _testQueue.EnqueueTaskTestRun(queuedTestTask.Id);
+
+        TaskExecutionCoordinator coordinator = new(
+            _boardService, new NoopGitManager(), new HarnessAdapterRegistry([new NoopAdapter()]),
+            new SessionWakeHub(_notifier), NullLogger<TaskExecutionCoordinator>.Instance);
+        TaskMessageService messageService = new(_repo, new SqliteTaskMessageRepository(Path.Combine(_tempDir, "board.db")), _notifier);
+        ExternalSessionMonitorBackgroundService monitor = new(
+            _boardService, coordinator, new NoopGitManager(),
+            new CollaborationWaitHub(_boardService, messageService, _notifier), new MergeWaitHub(_boardService, _notifier),
+            _testQueue, NullLogger<ExternalSessionMonitorBackgroundService>.Instance);
+
+        DateTimeOffset t0 = DateTimeOffset.UtcNow;
+        await monitor.PollManagedSessionHealthAsync(t0);
+        await monitor.PollManagedSessionHealthAsync(t0.AddSeconds(_config.StaleSessionIdleSeconds + 5));
+
+        IReadOnlyList<long> staleDuringTest = _boardService.Runtime.GetStaleSessionTaskIds();
+        Assert.DoesNotContain(runningTestTask.Id, staleDuringTest);
+        Assert.DoesNotContain(queuedTestTask.Id, staleDuringTest);
+        Assert.Contains(idleTask.Id, staleDuringTest);
+
+        _runner.ReleaseAll();
+        await _testQueue.WaitForCompletionAsync(run1.RunId, CancellationToken.None);
+        await _testQueue.WaitForCompletionAsync(run2.RunId, CancellationToken.None);
+
+        DateTimeOffset tAfter = t0.AddSeconds(_config.StaleSessionIdleSeconds + 10);
+        await monitor.PollManagedSessionHealthAsync(tAfter);
+        Assert.DoesNotContain(runningTestTask.Id, _boardService.Runtime.GetStaleSessionTaskIds());
+        await monitor.PollManagedSessionHealthAsync(tAfter.AddSeconds(_config.StaleSessionIdleSeconds + 5));
+        Assert.Contains(runningTestTask.Id, _boardService.Runtime.GetStaleSessionTaskIds());
+    }
+
     private TaskItem CreateRunningTask(string title, int priority)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

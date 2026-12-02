@@ -298,6 +298,15 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
     }
 
+    public bool HasActiveOrQueuedRunForTask(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return _running.Values.Any(item => item.TaskId == taskId) ||
+                   _queued.Any(item => item.TaskId == taskId);
+        }
+    }
+
     public TestRunRecord? GetLatestRunForTask(long taskId)
     {
         lock (_syncRoot)
