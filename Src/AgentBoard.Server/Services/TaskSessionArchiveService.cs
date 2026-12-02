@@ -12,6 +12,7 @@ namespace AgentBoard.Server.Services;
 public sealed partial class TaskSessionArchiveService
 {
     private const string SYNTHETIC_BOUND_PREFIX = "bound-";
+    private const int MAX_PARALLEL_ADAPTER_CALLS = 4;
 
     private readonly TaskBoardService _boardService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
@@ -31,7 +32,8 @@ public sealed partial class TaskSessionArchiveService
         long taskId,
         bool archived,
         bool includeSubtasks,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool syncSessionsInBackground = false)
     {
         TaskDetailSnapshot rootDetail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -39,77 +41,54 @@ public sealed partial class TaskSessionArchiveService
         List<long> targetTaskIds = CollectTargetTaskIds(taskId, includeSubtasks);
         string actionText = archived ? "归档" : "取消归档";
 
-        HashSet<string> processedSessionKeys = new(StringComparer.OrdinalIgnoreCase);
-        List<string> allArchivedSessionIds = [];
-        int totalUniqueSessions = 0;
-        TaskItem? updatedRoot = null;
-
+        List<TaskDetailSnapshot> targetDetails = [];
         foreach (long currentTaskId in targetTaskIds)
         {
             TaskDetailSnapshot? detail = currentTaskId == taskId
                 ? rootDetail
                 : _boardService.GetTaskDetail(currentTaskId);
-            if (detail is null)
+            if (detail is not null)
             {
-                continue;
+                targetDetails.Add(detail);
             }
+        }
 
-            IHarnessAdapter? adapter = TryResolveAdapter(detail.Task.AdapterName);
-            List<string> taskSessionIds = await CollectTaskSessionIdsAsync(detail, adapter, cancellationToken).ConfigureAwait(false);
+        if (syncSessionsInBackground)
+        {
+            return ArchiveTasksImmediatelyWithBackgroundSessionSync(taskId, rootDetail, targetDetails, targetTaskIds, archived, actionText);
+        }
 
+        // 并行拉取各工单外部会话列表与归档同步，避免树形归档时 N+1 串行阻塞。
+        Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)> sessionsByTask =
+            await CollectAllTaskSessionsParallelAsync(targetDetails, cancellationToken).ConfigureAwait(false);
+        HashSet<string> succeededKeys =
+            await SyncUniqueSessionsParallelAsync(targetDetails, sessionsByTask, archived, actionText, cancellationToken).ConfigureAwait(false);
+
+        HashSet<string> uniqueKeys = new(StringComparer.OrdinalIgnoreCase);
+        List<string> allArchivedSessionIds = [];
+        TaskItem? updatedRoot = null;
+
+        foreach (TaskDetailSnapshot detail in targetDetails)
+        {
+            (_, List<string> taskSessionIds) = sessionsByTask[detail.Task.Id];
             int taskArchivedCount = 0;
             int taskFailedCount = 0;
 
             foreach (string sessionId in taskSessionIds)
             {
                 string dedupKey = $"{detail.Task.AdapterName}:{sessionId}";
-                bool firstTime = processedSessionKeys.Add(dedupKey);
-                if (firstTime)
+                bool isFirst = uniqueKeys.Add(dedupKey);
+                if (succeededKeys.Contains(dedupKey))
                 {
-                    totalUniqueSessions++;
-                }
-
-                if (adapter is null || !adapter.IsAvailable)
-                {
-                    taskFailedCount++;
-                    continue;
-                }
-
-                if (!firstTime)
-                {
-                    if (allArchivedSessionIds.Contains(sessionId, StringComparer.OrdinalIgnoreCase))
+                    taskArchivedCount++;
+                    if (isFirst)
                     {
-                        taskArchivedCount++;
-                    }
-                    else
-                    {
-                        taskFailedCount++;
-                    }
-                    continue;
-                }
-
-                try
-                {
-                    bool ok = await adapter.ArchiveSessionAsync(sessionId, archived, cancellationToken).ConfigureAwait(false);
-                    if (ok)
-                    {
-                        taskArchivedCount++;
                         allArchivedSessionIds.Add(sessionId);
                     }
-                    else
-                    {
-                        taskFailedCount++;
-                    }
                 }
-                catch (Exception ex)
+                else
                 {
                     taskFailedCount++;
-                    _logger.LogWarning(
-                        ex,
-                        "同步{Action}工单 #{TaskId} 关联会话 {SessionId} 时发生异常",
-                        actionText,
-                        currentTaskId,
-                        sessionId);
                 }
             }
 
@@ -119,8 +98,8 @@ public sealed partial class TaskSessionArchiveService
                 taskSessionIds,
                 taskArchivedCount,
                 taskFailedCount);
-            TaskItem updated = _boardService.ArchiveTask(currentTaskId, archived, taskNote);
-            if (currentTaskId == taskId)
+            TaskItem updated = _boardService.ArchiveTask(detail.Task.Id, archived, taskNote);
+            if (detail.Task.Id == taskId)
             {
                 updatedRoot = updated;
             }
@@ -131,20 +110,184 @@ public sealed partial class TaskSessionArchiveService
             rootDetail.Task.AdapterName,
             actionText,
             targetTaskIds.Count,
-            totalUniqueSessions,
+            uniqueKeys.Count,
             allArchivedSessionIds);
 
         return new TaskArchiveResult
         {
             Task = updatedRoot,
             SessionArchived = allArchivedSessionIds.Count > 0,
+            SessionSyncPending = false,
             ArchivedSessionCount = allArchivedSessionIds.Count,
-            TotalSessionCount = totalUniqueSessions,
+            TotalSessionCount = uniqueKeys.Count,
             ArchivedSessionIds = allArchivedSessionIds,
             ArchivedTaskCount = targetTaskIds.Count,
             ArchivedTaskIds = targetTaskIds,
             Message = summaryMessage
         };
+    }
+
+    private TaskArchiveResult ArchiveTasksImmediatelyWithBackgroundSessionSync(
+        long rootTaskId,
+        TaskDetailSnapshot rootDetail,
+        List<TaskDetailSnapshot> targetDetails,
+        List<long> targetTaskIds,
+        bool archived,
+        string actionText)
+    {
+        TaskItem? updatedRoot = null;
+        string pendingNote = $"工单已{actionText}（关联会话正在后台同步{actionText}）。";
+        foreach (TaskDetailSnapshot detail in targetDetails)
+        {
+            TaskItem updated = _boardService.ArchiveTask(detail.Task.Id, archived, pendingNote);
+            if (detail.Task.Id == rootTaskId)
+            {
+                updatedRoot = updated;
+            }
+        }
+
+        _ = Task.Run(() => SyncSessionsInBackgroundAsync(rootTaskId, targetDetails, archived, actionText));
+
+        updatedRoot ??= _boardService.GetTaskDetail(rootTaskId)?.Task ?? rootDetail.Task;
+        string summary = targetTaskIds.Count <= 1
+            ? $"工单已{actionText}，正在后台同步{actionText}关联会话。"
+            : $"已立即{actionText} {targetTaskIds.Count} 个工单（含子单），正在后台同步{actionText}关联会话。";
+
+        return new TaskArchiveResult
+        {
+            Task = updatedRoot,
+            SessionArchived = false,
+            SessionSyncPending = true,
+            ArchivedSessionCount = 0,
+            TotalSessionCount = 0,
+            ArchivedSessionIds = [],
+            ArchivedTaskCount = targetTaskIds.Count,
+            ArchivedTaskIds = targetTaskIds,
+            Message = summary
+        };
+    }
+
+    private async Task SyncSessionsInBackgroundAsync(
+        long rootTaskId,
+        List<TaskDetailSnapshot> targetDetails,
+        bool archived,
+        string actionText)
+    {
+        try
+        {
+            Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)> sessionsByTask =
+                await CollectAllTaskSessionsParallelAsync(targetDetails, CancellationToken.None).ConfigureAwait(false);
+            HashSet<string> succeededKeys =
+                await SyncUniqueSessionsParallelAsync(targetDetails, sessionsByTask, archived, actionText, CancellationToken.None).ConfigureAwait(false);
+
+            HashSet<string> uniqueKeys = new(StringComparer.OrdinalIgnoreCase);
+            foreach (TaskDetailSnapshot detail in targetDetails)
+            {
+                foreach (string sid in sessionsByTask[detail.Task.Id].SessionIds)
+                {
+                    uniqueKeys.Add($"{detail.Task.AdapterName}:{sid}");
+                }
+            }
+
+            if (uniqueKeys.Count == 0)
+            {
+                return;
+            }
+
+            string notice = succeededKeys.Count == uniqueKeys.Count
+                ? $"后台会话同步完成：已同步{actionText}全部 {succeededKeys.Count} 个关联会话。"
+                : $"后台会话同步完成：已同步{actionText} {succeededKeys.Count}/{uniqueKeys.Count} 个关联会话。";
+            _boardService.AppendTaskNotice(rootTaskId, notice);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "后台同步{Action}工单 #{TaskId} 关联会话时发生异常", actionText, rootTaskId);
+        }
+    }
+
+    private async Task<Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)>> CollectAllTaskSessionsParallelAsync(
+        List<TaskDetailSnapshot> targetDetails,
+        CancellationToken cancellationToken)
+    {
+        using SemaphoreSlim gate = new(MAX_PARALLEL_ADAPTER_CALLS);
+        Task<(long TaskId, IHarnessAdapter? Adapter, List<string> SessionIds)>[] tasks = targetDetails.Select(async detail =>
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                IHarnessAdapter? adapter = TryResolveAdapter(detail.Task.AdapterName);
+                List<string> ids = await CollectTaskSessionIdsAsync(detail, adapter, cancellationToken).ConfigureAwait(false);
+                return (detail.Task.Id, adapter, ids);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        return results.ToDictionary(item => item.TaskId, item => (item.Adapter, item.SessionIds));
+    }
+
+    private async Task<HashSet<string>> SyncUniqueSessionsParallelAsync(
+        List<TaskDetailSnapshot> targetDetails,
+        Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)> sessionsByTask,
+        bool archived,
+        string actionText,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, (long TaskId, IHarnessAdapter? Adapter, string SessionId)> uniqueTargets = new(StringComparer.OrdinalIgnoreCase);
+        foreach (TaskDetailSnapshot detail in targetDetails)
+        {
+            (IHarnessAdapter? adapter, List<string> sessionIds) = sessionsByTask[detail.Task.Id];
+            foreach (string sessionId in sessionIds)
+            {
+                string dedupKey = $"{detail.Task.AdapterName}:{sessionId}";
+                uniqueTargets.TryAdd(dedupKey, (detail.Task.Id, adapter, sessionId));
+            }
+        }
+
+        HashSet<string> succeededKeys = new(StringComparer.OrdinalIgnoreCase);
+        Lock succeededLock = new();
+        using SemaphoreSlim gate = new(MAX_PARALLEL_ADAPTER_CALLS);
+
+        Task[] syncTasks = uniqueTargets.Select(async kvp =>
+        {
+            (long currentTaskId, IHarnessAdapter? adapter, string sessionId) = kvp.Value;
+            if (adapter is null || !adapter.IsAvailable)
+            {
+                return;
+            }
+
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                bool ok = await adapter.ArchiveSessionAsync(sessionId, archived, cancellationToken).ConfigureAwait(false);
+                if (ok)
+                {
+                    lock (succeededLock)
+                    {
+                        succeededKeys.Add(kvp.Key);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "同步{Action}工单 #{TaskId} 关联会话 {SessionId} 时发生异常",
+                    actionText,
+                    currentTaskId,
+                    sessionId);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        await Task.WhenAll(syncTasks).ConfigureAwait(false);
+        return succeededKeys;
     }
 
     public static List<string> ExtractSessionIdsFromEvents(IReadOnlyList<TaskEvent> events)

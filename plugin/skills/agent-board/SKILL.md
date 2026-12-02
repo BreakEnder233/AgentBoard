@@ -35,7 +35,7 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
      3. **将父单的前置依赖设为全部子单**：核对子单编号列表 `[#C1, #C2, ...]`，调用 `board_update_task(taskId=#P, dependencyIds=[#C1, #C2, ...])`（若父单本身还依赖外部前置工单也一并并入）；
      4. **将当前设计师会话绑定到父单**：读取当前会话 ID（`$env:ANTIGRAVITY_CONVERSATION_ID` 或系统上下文提供的 `Conversation ID`），调用 `board_bind_wait_session(taskId=#P, sessionId=<当前会话ID>)`，拿到返回的 `waitCommand`；
      5. **发布全部子单与父单**：先逐一调用 `board_publish_task` 发布全部子单 `#C1, #C2, ...`，再调用 `board_publish_task(taskId=#P)`（父单会因前置子单尚未完成自动进入 `Blocked`，不占并发槽）；
-     6. **进入零消耗等待，等待全部子单完成后自动唤醒收尾**：以非守护后台命令运行 `board_bind_wait_session` 返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`），向用户简明汇报已派发的父单/子单清单后结束本轮。当全部子单完成后，系统会自动唤醒当前设计师会话并附上所有子单的提交哈希与交付摘要，由当前会话完成收尾工作（例如产出示意图、验收文档、整合检查，或简明汇报完成情况，取决于任务类型），最后调用 `board_complete_task(taskId=#P, summary="...")`（如需改代码合入主干则先 `board_start_implementation` 再 `board_submit_for_merge`）结束父单。
+     6. **进入零消耗等待，等待全部子单完成后自动唤醒收尾**：以非守护后台命令运行 `board_bind_wait_session` 返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`），向用户简明汇报已派发的父单/子单清单后结束本轮。等待期间若收到系统每 30 分钟自动发出的 `[Notice] The conversation has been idle for 30m with background tasks...` 提醒且 `waitCommand` 尚未退出，**禁止调用任何工具去查单或巡检**，直接简短回复“仍在等待自动唤醒”并结束本轮即可。当全部子单完成后，系统会自动唤醒当前设计师会话并附上所有子单的提交哈希与交付摘要，由当前会话完成收尾工作（例如产出示意图、验收文档、整合检查，或简明汇报完成情况，取决于任务类型），最后调用 `board_complete_task(taskId=#P, summary="...")`（如需改代码合入主干则先 `board_start_implementation` 再 `board_submit_for_merge`）结束父单。
    - 仅当用户只提出一个独立的单一小任务、不需要拆解也不需要当前会话统筹跟进时，才可直接创建单条顶层工单。
 3. **默认开单与自动派发流程（草稿编排 → 设好依赖 → 全部派发）**：
    - 多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`existingDependencyIds`、`parentTaskId`、`parentTempKey`）。

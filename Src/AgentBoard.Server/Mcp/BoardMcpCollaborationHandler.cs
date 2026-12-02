@@ -128,7 +128,7 @@ internal sealed class BoardMcpCollaborationHandler
             waitMode = updated.WaitMode.ToString(),
             updated.WaitTimeoutAtUtc,
             waitCommand,
-            instruction = "请立即以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗休眠。目标工单完成/异常、收到信箱消息、用户强制唤醒或达到超时上限时将自动唤醒并吐出所有未读消息。"
+            instruction = "请立即以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗休眠。目标工单完成/异常、收到信箱消息、用户强制唤醒或达到超时上限时将自动唤醒并吐出所有未读消息。等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮。"
         };
     }
 

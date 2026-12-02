@@ -267,6 +267,43 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         Assert.Contains(("conv-sub-2", true), _adapter.ArchiveCalls);
     }
 
+    // 行为: AgentBoard/看板点击归档启用后台会话同步时立即返回且不阻塞于外部适配器耗时
+    [Fact]
+    public async Task ArchiveTask_BackgroundSessionSync_ReturnsImmediatelyAndSyncsAdapterInBackground()
+    {
+        TaskItem parent = CreateRunningTask("快速归档父单", "conv-fast-parent");
+        TaskItem child = _boardService.CreateTask(new CreateTaskRequest { Title = "快速归档子单", ParentTaskId = parent.Id, PublishImmediately = true });
+        _boardService.BindExecutionContext(child.Id, "conv-fast-child", "子单会话", "task/t-fast-child", _tempDir);
+
+        TaskCompletionSource<bool> releaseAdapter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> allSynced = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _adapter.ArchiveGate = releaseAdapter.Task;
+        _adapter.OnArchiveCall = count =>
+        {
+            if (count >= 2)
+            {
+                allSynced.TrySetResult(true);
+            }
+        };
+
+        TaskArchiveResult result = await _coordinator.ArchiveTaskAsync(
+            parent.Id,
+            archived: true,
+            includeSubtasks: true,
+            CancellationToken.None,
+            syncSessionsInBackground: true);
+
+        Assert.True(result.Task.IsArchived);
+        Assert.True(result.SessionSyncPending);
+        Assert.Equal(2, result.ArchivedTaskCount);
+        Assert.Empty(_boardService.GetBoardSnapshot().Tasks);
+
+        releaseAdapter.TrySetResult(true);
+        await allSynced.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(("conv-fast-parent", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-fast-child", true), _adapter.ArchiveCalls);
+    }
+
     // 行为: AgentBoard/父单将全部子单设为前置并绑定当前会话等待，子单全部完成后自动唤醒父会话收尾
     [Fact]
     public async Task DesignerParentTask_DependsOnAllSubtasksAndBindsWaitSession_WakesWhenAllSubtasksDone()
@@ -443,10 +480,13 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         public string StatusSummary => "ready";
         public int LaunchCount { get; private set; }
         public Enum_SessionRunState NextRunState { get; set; } = Enum_SessionRunState.Idle;
+        private readonly Lock _recordLock = new();
         public List<string> MergedSessionIds { get; } = [];
         public (string SessionId, bool Archived)? LastArchiveCall { get; private set; }
         public List<(string SessionId, bool Archived)> ArchiveCalls { get; } = [];
         public Dictionary<long, List<string>> DiscoveredSessionsByTask { get; } = [];
+        public Task? ArchiveGate { get; set; }
+        public Action<int>? OnArchiveCall { get; set; }
 
         public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
         {
@@ -465,11 +505,22 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) =>
             Task.FromResult(true);
 
-        public Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken)
+        public async Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken)
         {
-            LastArchiveCall = (sessionId, archived);
-            ArchiveCalls.Add((sessionId, archived));
-            return Task.FromResult(true);
+            if (ArchiveGate is not null)
+            {
+                await ArchiveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            int totalCount;
+            lock (_recordLock)
+            {
+                LastArchiveCall = (sessionId, archived);
+                ArchiveCalls.Add((sessionId, archived));
+                totalCount = ArchiveCalls.Count;
+            }
+            OnArchiveCall?.Invoke(totalCount);
+            return true;
         }
 
         public Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)

@@ -155,7 +155,10 @@ public static class BoardApiEndpoints
             {
                 bool archived = request?.Archived ?? true;
                 bool includeSubtasks = request?.IncludeSubtasks ?? false;
-                TaskArchiveResult result = await coordinator.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken).ConfigureAwait(false);
+                bool syncInBackground = !(request?.WaitForSessionSync ?? false);
+                TaskArchiveResult result = await coordinator
+                    .ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken, syncInBackground)
+                    .ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
 

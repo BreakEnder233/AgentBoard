@@ -215,9 +215,10 @@ public sealed class TaskExecutionCoordinator
         long taskId,
         bool archived,
         bool includeSubtasks,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool syncSessionsInBackground = false)
     {
-        return _archiveService.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken);
+        return _archiveService.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken, syncSessionsInBackground);
     }
 
     public Task ProcessPendingMergeRetryFallbacksAsync(

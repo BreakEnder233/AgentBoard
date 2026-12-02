@@ -413,7 +413,7 @@ public sealed class BoardMcpToolDispatcher
             dispatchMode = updated.DispatchMode.ToString(),
             updated.SessionId,
             waitCommand,
-            instruction = "请在当前会话中以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500、IsDaemon=false），然后结束本轮等待。前置任务完成后后台命令会自动退出并唤醒当前会话。"
+            instruction = "请在当前会话中以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500、IsDaemon=false），然后结束本轮等待。前置任务完成后后台命令会自动退出并唤醒当前会话。等待期间若收到系统 30 分钟自动闲置提醒（[Notice] ... idle for 30m）且 waitCommand 尚未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮即可。"
         };
     }
 
@@ -679,7 +679,7 @@ public sealed class BoardMcpToolDispatcher
             string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
             string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
             waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}";
-            instruction = "请立即以非守护后台命令运行 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗等待；合入主分支完成（或需要修复）时系统会自动唤醒本会话通知最终结果，收到后再向用户汇报完成（避免会话停留在等待合入状态）。";
+            instruction = "请立即以非守护后台命令运行 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗等待；合入主分支完成（或需要修复）时系统会自动唤醒本会话通知最终结果，收到后再向用户汇报完成（避免会话停留在等待合入状态）。等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮。";
         }
 
         string msg = updated.AutoMerge

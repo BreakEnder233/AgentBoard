@@ -39,7 +39,7 @@ internal sealed class BoardMcpTestHandler
             queuedTestRuns = snapshot.QueuedCount,
             maxConcurrentTestRuns = snapshot.MaxConcurrentTestRuns,
             waitTestCommand,
-            instruction = "请立即以非守护后台命令运行 waitTestCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗等待；测试排队并执行完毕后会自动唤醒并吐出完整结果与日志路径，切勿轮询或自行重复运行全量测试。"
+            instruction = "请立即以非守护后台命令运行 waitTestCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗等待；测试排队并执行完毕后会自动唤醒并吐出完整结果与日志路径，切勿轮询或自行重复运行全量测试（等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具，直接结束本轮继续等待）。"
         };
     }
 
