@@ -95,7 +95,7 @@ public static class TaskPromptBuilder
         sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
         sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
         sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行（立即以非守护后台命令运行返回的 `waitTestCommand` 并结束本轮零消耗等待，**禁止在终端直接运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
-        sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（代码树一致时合并队列将直接复用测试结果秒级合入，且重试工单优先出队），并立即以非守护后台命令运行其返回的 `waitMergeCommand` 等待合入结果通知后再向用户汇报完成。");
+        sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（变基到主干无代码文件冲突时合并队列将直接复用测试结果秒级合入，且重试工单优先出队），并立即以非守护后台命令运行其返回的 `waitMergeCommand` 等待合入结果通知后再向用户汇报完成。");
         return sb.ToString();
     }
 

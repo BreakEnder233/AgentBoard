@@ -253,9 +253,9 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         Assert.False(Directory.Exists(lease.WorktreePath));
     }
 
-    // 行为: AgentBoard/托管测试通过的干净代码树在合并队列无上游变化时免重复验证，上游推进改变代码树时强制重跑验证
+    // 行为: AgentBoard/托管测试通过后无代码文件冲突变基直接复用免重复验证，未验证新提交则强制执行验证
     [Fact]
-    public async Task ManagedTestQueue_ReusesVerifiedTreeWhenUnchanged_AndReRunsVerifyWhenUpstreamAdvances()
+    public async Task ManagedTestQueue_SkipsRetestOnConflictFreeRebase_AndRunsVerifyWhenBranchModifiedAfterTest()
     {
         await InitializeRemoteAndLocalRepoAsync();
         BoardProjectConfig config = BuildConfig();
@@ -270,35 +270,50 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         GitWorkspaceManager manager = new(config, countingRunner, testQueue);
 
         TaskItem taskA = boardService.CreateTask(new CreateTaskRequest { Title = "复用单A", PublishImmediately = true });
-        TaskItem taskB = boardService.CreateTask(new CreateTaskRequest { Title = "上游变化单B", PublishImmediately = true });
+        TaskItem taskB = boardService.CreateTask(new CreateTaskRequest { Title = "无冲突变基单B", PublishImmediately = true });
+        TaskItem taskC = boardService.CreateTask(new CreateTaskRequest { Title = "测后改代码单C", PublishImmediately = true });
         WorktreeLease leaseA = await manager.CreateTaskWorktreeAsync(taskA.Id, CancellationToken.None);
         WorktreeLease leaseB = await manager.CreateTaskWorktreeAsync(taskB.Id, CancellationToken.None);
+        WorktreeLease leaseC = await manager.CreateTaskWorktreeAsync(taskC.Id, CancellationToken.None);
         boardService.BindExecutionContext(taskA.Id, "sA", "A", leaseA.BranchName, leaseA.WorktreePath);
         boardService.BindExecutionContext(taskB.Id, "sB", "B", leaseB.BranchName, leaseB.WorktreePath);
+        boardService.BindExecutionContext(taskC.Id, "sC", "C", leaseC.BranchName, leaseC.WorktreePath);
 
         await File.WriteAllTextAsync(Path.Combine(leaseA.WorktreePath, "a.txt"), "A\n");
         await CommitAllAsync(leaseA.WorktreePath, "add a");
         await File.WriteAllTextAsync(Path.Combine(leaseB.WorktreePath, "b.txt"), "B\n");
         await CommitAllAsync(leaseB.WorktreePath, "add b");
+        await File.WriteAllTextAsync(Path.Combine(leaseC.WorktreePath, "c.txt"), "C1\n");
+        await CommitAllAsync(leaseC.WorktreePath, "add c1");
 
-        // 两个工单都先跑托管测试并在干净代码树上通过
+        // 三个工单都先跑托管测试并在干净代码树上通过
         TestRunRecord recA = (await testQueue.WaitForCompletionAsync(testQueue.EnqueueTaskTestRun(taskA.Id).RunId, CancellationToken.None))!;
         TestRunRecord recB = (await testQueue.WaitForCompletionAsync(testQueue.EnqueueTaskTestRun(taskB.Id).RunId, CancellationToken.None))!;
+        TestRunRecord recC = (await testQueue.WaitForCompletionAsync(testQueue.EnqueueTaskTestRun(taskC.Id).RunId, CancellationToken.None))!;
         Assert.True(recA.ReusableForMerge);
         Assert.True(recB.ReusableForMerge);
-        Assert.Equal(2, countingRunner.ShellCommandCount);
+        Assert.True(recC.ReusableForMerge);
+        Assert.Equal(3, countingRunner.ShellCommandCount);
 
-        // A 直接合入：上游无变化，树哈希一致，直接复用跳过重复验证（ShellCommandCount 仍为 2）
+        // A 直接合入：跳过重复验证（ShellCommandCount 仍为 3）
         MergeExecutionResult mergeA = await manager.RebaseVerifyAndMergeAsync(boardService.GetTaskDetail(taskA.Id)!.Task, CancellationToken.None);
         Assert.True(mergeA.Succeeded, mergeA.OutputLog);
         Assert.Contains("[验证复用]", mergeA.OutputLog);
-        Assert.Equal(2, countingRunner.ShellCommandCount);
+        Assert.Equal(3, countingRunner.ShellCommandCount);
 
-        // B 合入：因 A 已合入主干，B rebase 后树哈希变化，必须重新执行验证命令（ShellCommandCount 变为 3）
+        // B 合入：虽然后于 A 合入（主干已推进），但无代码文件冲突变基成功，同样复用跳过重复测试（仍为 3）
         MergeExecutionResult mergeB = await manager.RebaseVerifyAndMergeAsync(boardService.GetTaskDetail(taskB.Id)!.Task, CancellationToken.None);
         Assert.True(mergeB.Succeeded, mergeB.OutputLog);
-        Assert.DoesNotContain("[验证复用]", mergeB.OutputLog);
+        Assert.Contains("[验证复用]", mergeB.OutputLog);
         Assert.Equal(3, countingRunner.ShellCommandCount);
+
+        // C 在托管测试通过后又改了代码并提交新 commit，未重新跑托管测试，合并时必须强制执行验证（变为 4）
+        await File.WriteAllTextAsync(Path.Combine(leaseC.WorktreePath, "c.txt"), "C2\n");
+        await CommitAllAsync(leaseC.WorktreePath, "modify c after test");
+        MergeExecutionResult mergeC = await manager.RebaseVerifyAndMergeAsync(boardService.GetTaskDetail(taskC.Id)!.Task, CancellationToken.None);
+        Assert.True(mergeC.Succeeded, mergeC.OutputLog);
+        Assert.DoesNotContain("[验证复用]", mergeC.OutputLog);
+        Assert.Equal(4, countingRunner.ShellCommandCount);
     }
 
     private sealed class CountingProcessRunner(IProcessRunner inner) : IProcessRunner

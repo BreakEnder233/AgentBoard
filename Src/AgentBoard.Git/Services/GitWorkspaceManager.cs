@@ -206,6 +206,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             logBuilder.AppendLine($"[合并基线] {baseRef}（远端：{(hasRemote ? _config.RemoteName : "无")}）");
 
             string taskHeadHash = await RequireGitOutputAsync(["rev-parse", task.BranchName], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            string taskTreeHash = await RequireGitOutputAsync(["rev-parse", $"{task.BranchName}^{{tree}}"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
             string baseHeadHash = await RequireGitOutputAsync(["rev-parse", baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
             if (string.Equals(taskHeadHash, baseHeadHash, StringComparison.OrdinalIgnoreCase))
             {
@@ -252,11 +253,15 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             if (verifyCommands.Count > 0)
             {
                 string mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                if (_testSlotCoordinator is not null &&
-                    _testSlotCoordinator.TryFindReusableVerifiedTree(task.Id, task.VerifyPreset, mergedTreeHash, out string? reusedRunId))
+                string? reusedRunId = null;
+                bool canReuseVerifiedResult = _testSlotCoordinator is not null &&
+                    (_testSlotCoordinator.TryFindReusableVerifiedTree(task.Id, task.VerifyPreset, taskTreeHash, out reusedRunId) ||
+                     _testSlotCoordinator.TryFindReusableVerifiedTree(task.Id, task.VerifyPreset, mergedTreeHash, out reusedRunId));
+
+                if (canReuseVerifiedResult)
                 {
-                    string shortTree = mergedTreeHash[..Math.Min(12, mergedTreeHash.Length)];
-                    logBuilder.AppendLine($"[验证复用] 代码树 {shortTree} 与工单已通过的托管测试 #{reusedRunId}（预设：{task.VerifyPreset}）完全一致，跳过重复验证。");
+                    string shortTree = taskTreeHash[..Math.Min(12, taskTreeHash.Length)];
+                    logBuilder.AppendLine($"[验证复用] 任务分支代码树 {shortTree} 已通过托管测试 #{reusedRunId}（预设：{task.VerifyPreset}），且变基到 {baseRef} 无代码文件冲突，跳过重复验证。");
                 }
                 else
                 {

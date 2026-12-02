@@ -585,7 +585,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_run_tests",
-                description = "将工单的构建/测试/质量检查任务托管给 AgentBoard 全局测试队列统一执行（受全局并发槽位限制，避免多 Agent 同时跑测打满 CPU）。返回 waitTestCommand，请立即以非守护后台命令运行并结束本轮零消耗等待。若在干净提交上通过完整预设，后续提交合并且主干未变时合并队列将直接复用结果跳过重复验证。",
+                description = "将工单的构建/测试/质量检查任务托管给 AgentBoard 全局测试队列统一执行（受全局并发槽位限制，避免多 Agent 同时跑测打满 CPU）。返回 waitTestCommand，请立即以非守护后台命令运行并结束本轮零消耗等待。若在干净提交上通过完整预设，后续提交合并且变基到主干无代码文件冲突时，合并队列将直接复用结果跳过重复验证。",
                 inputSchema = new
                 {
                     type = "object",

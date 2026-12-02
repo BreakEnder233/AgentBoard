@@ -306,7 +306,7 @@ public static class TaskWaitClient
                 }
                 if (reusable)
                 {
-                    Console.WriteLine("[AgentBoard] 该次验证在干净代码树上全部通过，若直接提交合并且主干无冲突推进，合并队列将直接复用本次结果跳过重复验证。");
+                    Console.WriteLine("[AgentBoard] 该次验证在干净代码树上全部通过，若直接提交合并且变基到主干无代码文件冲突，合并队列将直接复用本次结果跳过重复验证。");
                 }
                 if (!string.IsNullOrWhiteSpace(errorMessage) && !string.Equals(errorMessage, summary, StringComparison.Ordinal))
                 {

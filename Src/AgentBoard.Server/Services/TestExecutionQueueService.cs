@@ -489,7 +489,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? logPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
         string summary = allSucceeded
             ? (reusableForMerge
-                ? $"全部 {stepResults.Count} 步验证通过（代码树干净，合并队列若无上游变更将直接复用本次结果）。"
+                ? $"全部 {stepResults.Count} 步验证通过（代码树干净，合并队列变基无代码文件冲突时将直接复用本次结果）。"
                 : $"全部 {stepResults.Count} 步测试验证通过。")
             : failureMessage ?? "托管测试未通过。";
 

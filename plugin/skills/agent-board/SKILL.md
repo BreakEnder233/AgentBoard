@@ -59,7 +59,7 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
 ### AutoImplement（自动开发）
 1. 仅在提示词指定的 Worktree 目录中读写代码、构建和提交 `git commit`，**严禁修改主仓库目录**。
 2. 严禁自行 `git merge main` 或 `git push`。
-3. **托管测试与防 CPU 争抢**：需要执行全量构建、测试与质量检查（或定向过滤回归）时，**不要在终端直接运行全量 `dotnet test`**；在完成本地 `git commit` 后调用 `board_run_tests(taskId, verifyPreset?, filter?)`，立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮进入零消耗等待。托管测试队列统一限制并发槽位（与合并队列共享槽位、合并队列高优先插队但不顶替运行中任务，重试工单自动提升优先级）；若在干净提交上通过完整预设，紧接着提交合并且主干未变时合并队列会直接复用结果跳过重复验证。
+3. **托管测试与防 CPU 争抢**：需要执行全量构建、测试与质量检查（或定向过滤回归）时，**不要在终端直接运行全量 `dotnet test`**；在完成本地 `git commit` 后调用 `board_run_tests(taskId, verifyPreset?, filter?)`，立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮进入零消耗等待。托管测试队列统一限制并发槽位（与合并队列共享槽位、合并队列高优先插队但不顶替运行中任务，重试工单自动提升优先级）；若在干净提交上通过完整预设，紧接着提交合并且变基到主干无代码文件冲突时，合并队列会直接复用结果跳过重复测试。
 4. 交付方式由 `autoMerge` 决定：
    - `autoMerge=true`（默认）：调用 `board_submit_for_merge(taskId, summary)` 送入串行合并队列，并立即以非守护后台命令运行其返回的 `waitMergeCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）结束本轮零消耗等待；合入 `main` 完成或遇到合并冲突/验证失败时，系统都会优先把通知与完整日志直接投递回本原会话（即使合并瞬间快失败也会保留待接取修复指令，避免新开多余 Fix 会话），收到后再按结果修复重提或向用户汇报完成。
    - `autoMerge=false`（分支交付模式）：同样调用 `board_submit_for_merge(taskId, summary)`，看板会校验工作区干净且有新提交，直接标记为已完成并保留分支与 Worktree 供母单或人工验收。
