@@ -1,3 +1,4 @@
+using System.Text;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 
@@ -5,19 +6,30 @@ namespace AgentBoard.Server.Services;
 
 internal sealed class TestQueueEntry
 {
+    private int _yieldCount;
+
     public string RunId { get; }
     public long TaskId { get; }
     public string TaskTitle { get; }
     public Enum_TestRunKind Kind { get; }
     public string VerifyPreset { get; }
     public string? Filter { get; }
+    public string? TestTarget { get; }
     public string WorkingDirectory { get; }
     public int Priority { get; }
-    public IReadOnlyList<TestRunStepSpec> Steps { get; }
+    public IReadOnlyList<TestRunStepSpec> Steps { get; private set; }
+    public bool StepsExpanded { get; private set; }
     public DateTimeOffset EnqueuedAtUtc { get; }
     public bool IsExternalSlotLease { get; }
     public TaskCompletionSource<bool>? SlotGrantedTcs { get; }
     public TaskCompletionSource<TestRunRecord> CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public string SpanRunId { get; private set; }
+    public int NextStepIndex { get; set; }
+    public bool PreStateCaptured { get; set; }
+    public bool PreClean { get; set; }
+    public List<TestRunStepResult> AccumulatedStepResults { get; } = [];
+    public StringBuilder LogBuffer { get; } = new();
 
     public Enum_TestRunStatus Status { get; private set; } = Enum_TestRunStatus.Queued;
     public DateTimeOffset? StartedAtUtc { get; private set; }
@@ -47,14 +59,17 @@ internal sealed class TestQueueEntry
         int priority,
         IReadOnlyList<TestRunStepSpec> steps,
         DateTimeOffset enqueuedAtUtc,
-        bool isExternalSlotLease = false)
+        bool isExternalSlotLease = false,
+        string? testTarget = null)
     {
         RunId = runId;
+        SpanRunId = runId;
         TaskId = taskId;
         TaskTitle = taskTitle;
         Kind = kind;
         VerifyPreset = verifyPreset;
         Filter = filter;
+        TestTarget = testTarget;
         WorkingDirectory = workingDirectory;
         Priority = priority;
         Steps = steps;
@@ -67,10 +82,32 @@ internal sealed class TestQueueEntry
         }
     }
 
+    public void ReplaceSteps(IReadOnlyList<TestRunStepSpec> expandedSteps)
+    {
+        Steps = expandedSteps;
+        StepsExpanded = true;
+        TotalStepCount = expandedSteps.Count;
+        if (CompletedStepCount > TotalStepCount)
+        {
+            CompletedStepCount = TotalStepCount;
+        }
+    }
+
     public void MarkRunning()
     {
         Status = Enum_TestRunStatus.Running;
-        StartedAtUtc = DateTimeOffset.UtcNow;
+        StartedAtUtc ??= DateTimeOffset.UtcNow;
+    }
+
+    public string MarkYieldedToQueue(int nextStepIndex, string waitReason)
+    {
+        string previousSpanId = SpanRunId;
+        _yieldCount++;
+        SpanRunId = $"{RunId}#r{_yieldCount}";
+        NextStepIndex = Math.Max(0, nextStepIndex);
+        Status = Enum_TestRunStatus.Queued;
+        CurrentStepCommand = string.IsNullOrWhiteSpace(waitReason) ? null : waitReason.Trim();
+        return previousSpanId;
     }
 
     public void UpdateProgress(int completedSteps, int totalSteps, string? currentStepCommand)

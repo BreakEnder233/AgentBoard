@@ -10,17 +10,20 @@ public sealed class MergeQueueBackgroundService : BackgroundService
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly BoardChangeNotifier _notifier;
     private readonly ILogger<MergeQueueBackgroundService> _logger;
+    private readonly TestExecutionQueueService? _testQueueService;
 
     public MergeQueueBackgroundService(
         TaskBoardService boardService,
         TaskExecutionCoordinator coordinator,
         BoardChangeNotifier notifier,
-        ILogger<MergeQueueBackgroundService> logger)
+        ILogger<MergeQueueBackgroundService> logger,
+        TestExecutionQueueService? testQueueService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
         _notifier = notifier;
         _logger = logger;
+        _testQueueService = testQueueService;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -84,5 +87,8 @@ public sealed class MergeQueueBackgroundService : BackgroundService
                 _boardService.Runtime.SetActiveMergeTaskId(null);
             }
         }
+
+        // 每次合并循环结束（可能已排空或独占锁刚变动）立即唤醒托管测试队列，避免开发测试空等。
+        _testQueueService?.NotifyConcurrencyLimitChanged();
     }
 }

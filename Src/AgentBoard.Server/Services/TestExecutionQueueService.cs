@@ -74,11 +74,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
         string runId = BuildRunId(task.Id);
         int retryTotal = task.RetryCount + task.UpstreamConflictRetryCount;
-        int effectivePriority = retryTotal > 0
-            ? BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_BOOST
-              + (retryTotal * BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_STEP)
-              + task.Priority
-            : task.Priority;
+        bool isMergeLockOwner = _boardService.Runtime.MergeLockTaskId == task.Id;
+        int effectivePriority = isMergeLockOwner
+            ? BoardCoreConsts.TEST_PRIORITY_MERGE_LOCK_BOOST + task.Priority
+            : retryTotal > 0
+                ? BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_BOOST
+                  + (retryTotal * BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_STEP)
+                  + task.Priority
+                : task.Priority;
         DateTimeOffset enqueuedAtUtc = DateTimeOffset.UtcNow;
         TestQueueEntry entry = new(
             runId,
@@ -90,7 +93,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             task.WorktreePath,
             effectivePriority,
             steps,
-            enqueuedAtUtc);
+            enqueuedAtUtc,
+            isExternalSlotLease: false,
+            testTarget: normalizedTarget);
 
         TestRunRecord snapshot;
         List<TestQueueEntry> cancelledOld = [];
@@ -113,12 +118,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             _allRuns[runId] = entry;
             InsertQueuedSortedUnderLock(entry);
             TryPersistQueuedRun(entry, normalizedTarget);
+            TryRecordSpanEnqueued(entry);
             PumpQueueUnderLock();
             snapshot = entry.ToRecord(GetQueuePositionUnderLock(entry.RunId));
         }
 
         foreach (TestQueueEntry oldEntry in cancelledOld)
         {
+            TryRecordSpanCompleted(oldEntry.SpanRunId, Enum_TestRunStatus.Cancelled, oldEntry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
             oldEntry.SignalCompleted();
         }
 
@@ -152,6 +159,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         {
             _allRuns[runId] = entry;
             InsertQueuedSortedUnderLock(entry);
+            TryRecordSpanEnqueued(entry);
             PumpQueueUnderLock();
         }
 
@@ -175,6 +183,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
                 if (cancelledFromQueue)
                 {
+                    TryRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Cancelled, entry.CompletedAtUtc ?? DateTimeOffset.UtcNow);
                     entry.SlotGrantedTcs!.TrySetCanceled(cancellationToken);
                     entry.SignalCompleted();
                     _notifier.NotifyChanged($"test_queue_cancelled:{taskId}");
@@ -348,6 +357,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             cancelled = entry;
         }
 
+        TryRecordSpanCompleted(cancelled.SpanRunId, Enum_TestRunStatus.Cancelled, cancelled.CompletedAtUtc ?? DateTimeOffset.UtcNow);
         cancelled.SlotGrantedTcs?.TrySetCanceled();
         cancelled.SignalCompleted();
         _notifier.NotifyChanged($"test_queue_cancelled:{cancelled.TaskId}");
@@ -400,7 +410,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             PumpQueueUnderLock();
         }
 
-        TryRecordSpanCompleted(entry.RunId, finalStatus, endedAtUtc);
+        TryRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
         entry.SignalCompleted();
         _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}");
     }
@@ -410,13 +420,17 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         int limit = Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
         bool queuesPaused = _boardService.Runtime.QueuesPaused;
         long? activeMergeTaskId = _boardService.Runtime.ActiveMergeTaskId;
+        long? mergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
+        bool mergePipelineBusy = _boardService.HasPendingMergeTasks();
         bool startedAny = false;
 
         while (_running.Count < limit && _queued.Count > 0)
         {
-            int nextIndex = queuesPaused
-                ? _queued.FindIndex(item => item.IsExternalSlotLease && activeMergeTaskId.HasValue && item.TaskId == activeMergeTaskId.Value)
-                : 0;
+            int nextIndex = FindNextEligibleIndexUnderLock(
+                queuesPaused,
+                activeMergeTaskId,
+                mergeLockTaskId,
+                mergePipelineBusy);
             if (nextIndex < 0)
             {
                 break;
@@ -448,33 +462,160 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         return startedAny;
     }
 
+    private int FindNextEligibleIndexUnderLock(
+        bool queuesPaused,
+        long? activeMergeTaskId,
+        long? mergeLockTaskId,
+        bool mergePipelineBusy)
+    {
+        int bestIndex = -1;
+        long bestRank = long.MinValue;
+
+        for (int i = 0; i < _queued.Count; i++)
+        {
+            TestQueueEntry item = _queued[i];
+            if (!CanStartEntry(item, queuesPaused, activeMergeTaskId, mergeLockTaskId, mergePipelineBusy))
+            {
+                continue;
+            }
+
+            long rank = ComputeEffectiveDispatchRank(item, mergeLockTaskId);
+            if (rank > bestRank)
+            {
+                bestRank = rank;
+                bestIndex = i;
+            }
+        }
+
+        return bestIndex;
+    }
+
+    private static bool CanStartEntry(
+        TestQueueEntry item,
+        bool queuesPaused,
+        long? activeMergeTaskId,
+        long? mergeLockTaskId,
+        bool mergePipelineBusy)
+    {
+        if (queuesPaused)
+        {
+            return item.IsExternalSlotLease
+                && activeMergeTaskId.HasValue
+                && item.TaskId == activeMergeTaskId.Value;
+        }
+
+        if (item.IsExternalSlotLease || item.Kind == Enum_TestRunKind.MergeVerify)
+        {
+            return true;
+        }
+
+        if (mergeLockTaskId.HasValue && item.TaskId == mergeLockTaskId.Value)
+        {
+            return true;
+        }
+
+        // 托管测试优先级永远低于合并队列：合并队列非空、合并执行中或存在冲突独占锁时，普通开发测试一律让路等待。
+        return !mergePipelineBusy;
+    }
+
+    private static long ComputeEffectiveDispatchRank(TestQueueEntry item, long? mergeLockTaskId)
+    {
+        if (item.IsExternalSlotLease || item.Kind == Enum_TestRunKind.MergeVerify)
+        {
+            return BoardCoreConsts.TEST_PRIORITY_MERGE_VERIFY + item.Priority;
+        }
+
+        if (mergeLockTaskId.HasValue && item.TaskId == mergeLockTaskId.Value)
+        {
+            return BoardCoreConsts.TEST_PRIORITY_MERGE_LOCK_BOOST + item.Priority;
+        }
+
+        return item.Priority;
+    }
+
+    private bool ShouldYieldForHigherPriorityWork(TestQueueEntry entry)
+    {
+        if (entry.IsExternalSlotLease || entry.Kind == Enum_TestRunKind.MergeVerify)
+        {
+            return false;
+        }
+
+        long? mergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
+        if (mergeLockTaskId.HasValue && entry.TaskId == mergeLockTaskId.Value)
+        {
+            return false;
+        }
+
+        return _boardService.Runtime.QueuesPaused || _boardService.HasPendingMergeTasks();
+    }
+
     private async Task ExecuteManagedTestEntryAsync(TestQueueEntry entry)
     {
         _notifier.NotifyChanged($"test_queue_started:{entry.TaskId}");
-        StringBuilder fullLog = new();
-        fullLog.AppendLine($"[TestRun] RunId={entry.RunId} Task=#{entry.TaskId} Kind={entry.Kind} Preset={entry.VerifyPreset} Filter={entry.Filter ?? "-"}");
-        fullLog.AppendLine($"[Worktree] {entry.WorkingDirectory}");
+        StringBuilder fullLog = entry.LogBuffer;
 
-        bool preClean = false;
-        string? preCommitHash = null;
-        string? preTreeHash = null;
-        if (entry.Kind == Enum_TestRunKind.Preset)
+        if (!entry.PreStateCaptured)
         {
-            (preClean, preCommitHash, preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory).ConfigureAwait(false);
-            entry.CommitHash = preCommitHash;
-            entry.TreeHash = preTreeHash;
-            fullLog.AppendLine($"[GitBefore] clean={preClean} commit={preCommitHash ?? "-"} tree={preTreeHash ?? "-"}");
+            fullLog.AppendLine($"[TestRun] RunId={entry.RunId} Task=#{entry.TaskId} Kind={entry.Kind} Preset={entry.VerifyPreset} Filter={entry.Filter ?? "-"}");
+            fullLog.AppendLine($"[Worktree] {entry.WorkingDirectory}");
+
+            if (entry.Kind == Enum_TestRunKind.Preset)
+            {
+                (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory).ConfigureAwait(false);
+                entry.PreClean = preClean;
+                entry.CommitHash = preCommitHash;
+                entry.TreeHash = preTreeHash;
+                fullLog.AppendLine($"[GitBefore] clean={preClean} commit={preCommitHash ?? "-"} tree={preTreeHash ?? "-"}");
+            }
+
+            if (!entry.StepsExpanded && entry.Steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
+            {
+                List<string> rawCommands = entry.Steps
+                    .Select(s => s.ShellCommand ?? s.DisplayCommand)
+                    .ToList();
+                List<ExpandedVerifyStep> expanded = await SmartTestStepExpander.ExpandAsync(
+                    rawCommands,
+                    entry.WorkingDirectory,
+                    _boardService.Config,
+                    _processRunner,
+                    CancellationToken.None).ConfigureAwait(false);
+                List<TestRunStepSpec> expandedSpecs = expanded.Select(s => new TestRunStepSpec
+                {
+                    DisplayCommand = s.DisplayCommand,
+                    ShellCommand = s.ShellCommand,
+                    Executable = s.Executable,
+                    Arguments = s.Arguments
+                }).ToList();
+                lock (_syncRoot)
+                {
+                    entry.ReplaceSteps(expandedSpecs);
+                }
+                fullLog.AppendLine($"[SmartTest] 已按改动面展开为 {expandedSpecs.Count} 个步骤。");
+            }
+
+            entry.PreStateCaptured = true;
+        }
+        else
+        {
+            fullLog.AppendLine();
+            fullLog.AppendLine($"[Resume] 合并队列已排空，从步骤 {entry.NextStepIndex + 1}/{entry.Steps.Count} 继续执行。");
         }
 
-        List<TestRunStepResult> stepResults = [];
+        List<TestRunStepResult> stepResults = entry.AccumulatedStepResults;
         bool allSucceeded = true;
         string? failureMessage = null;
         int totalSteps = entry.Steps.Count;
 
         try
         {
-            for (int i = 0; i < totalSteps; i++)
+            for (int i = entry.NextStepIndex; i < totalSteps; i++)
             {
+                if (ShouldYieldForHigherPriorityWork(entry))
+                {
+                    YieldEntryAtStepBoundary(entry, i, totalSteps);
+                    return;
+                }
+
                 TestRunStepSpec step = entry.Steps[i];
                 lock (_syncRoot)
                 {
@@ -528,6 +669,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                     break;
                 }
 
+                entry.NextStepIndex = i + 1;
                 lock (_syncRoot)
                 {
                     entry.StepResults = [.. stepResults];
@@ -545,10 +687,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         bool reusableForMerge = false;
-        if (allSucceeded && entry.Kind == Enum_TestRunKind.Preset && preClean && !string.IsNullOrWhiteSpace(preTreeHash))
+        if (allSucceeded && entry.Kind == Enum_TestRunKind.Preset && entry.PreClean && !string.IsNullOrWhiteSpace(entry.TreeHash))
         {
             (bool postClean, _, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory).ConfigureAwait(false);
-            reusableForMerge = postClean && string.Equals(preTreeHash, postTreeHash, StringComparison.OrdinalIgnoreCase);
+            reusableForMerge = postClean && string.Equals(entry.TreeHash, postTreeHash, StringComparison.OrdinalIgnoreCase);
             fullLog.AppendLine($"[GitAfter] clean={postClean} tree={postTreeHash ?? "-"} reusableForMerge={reusableForMerge}");
         }
 
@@ -565,25 +707,73 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         {
             _running.Remove(entry.RunId);
             entry.LogFilePath = logPath;
-            entry.StepResults = stepResults;
+            entry.StepResults = [.. stepResults];
             entry.MarkCompleted(finalStatus, summary, allSucceeded ? null : failureMessage, reusableForMerge);
             endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
 
-            if (reusableForMerge && !string.IsNullOrWhiteSpace(preTreeHash))
+            if (reusableForMerge && !string.IsNullOrWhiteSpace(entry.TreeHash))
             {
                 string presetKey = NormalizePresetKey(entry.VerifyPreset);
                 DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
-                _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(preTreeHash, entry.RunId, verifiedAtUtc);
-                TryPersistVerifiedTree(entry.TaskId, presetKey, preTreeHash, entry.RunId, verifiedAtUtc);
+                _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(entry.TreeHash, entry.RunId, verifiedAtUtc);
+                TryPersistVerifiedTree(entry.TaskId, presetKey, entry.TreeHash, entry.RunId, verifiedAtUtc);
             }
 
             RecordCompletedUnderLock(entry);
             PumpQueueUnderLock();
         }
 
-        TryRecordSpanCompleted(entry.RunId, finalStatus, endedAtUtc);
+        TryRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
         entry.SignalCompleted();
         _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}");
+    }
+
+    private void YieldEntryAtStepBoundary(TestQueueEntry entry, int nextStepIndex, int totalSteps)
+    {
+        DateTimeOffset yieldedAtUtc = DateTimeOffset.UtcNow;
+        string previousSpanId;
+        string waitReason = _boardService.Runtime.QueuesPaused
+            ? $"热更新局部排空暂停（已完成 {nextStepIndex}/{totalSteps} 步，稍后自动恢复）"
+            : $"已让路给高优先合并队列（已完成 {nextStepIndex}/{totalSteps} 步，排空后自动续跑）";
+
+        entry.LogBuffer.AppendLine();
+        entry.LogBuffer.AppendLine($"[Yield] {waitReason}");
+
+        lock (_syncRoot)
+        {
+            _running.Remove(entry.RunId);
+            entry.StepResults = [.. entry.AccumulatedStepResults];
+            previousSpanId = entry.MarkYieldedToQueue(nextStepIndex, waitReason);
+            InsertQueuedSortedUnderLock(entry);
+            TryPersistQueuedRun(entry, entry.TestTarget);
+            TryRecordSpanEnqueued(entry, yieldedAtUtc);
+            PumpQueueUnderLock();
+        }
+
+        TryRecordSpanCompleted(previousSpanId, Enum_TestRunStatus.Queued, yieldedAtUtc);
+        _notifier.NotifyChanged($"test_queue_yielded:{entry.TaskId}");
+    }
+
+    private void TryRecordSpanEnqueued(TestQueueEntry entry, DateTimeOffset? overrideEnqueuedAtUtc = null)
+    {
+        if (_timelineRepository is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _timelineRepository.RecordTestRunEnqueued(
+                entry.SpanRunId,
+                entry.TaskId,
+                entry.Kind,
+                entry.VerifyPreset,
+                overrideEnqueuedAtUtc ?? entry.EnqueuedAtUtc);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "记录测试排队开始失败：{RunId}", entry.SpanRunId);
+        }
     }
 
     private void TryRecordSpanStarted(TestQueueEntry entry)
@@ -596,15 +786,15 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         try
         {
             _timelineRepository.RecordTestRunStarted(
-                entry.RunId,
+                entry.SpanRunId,
                 entry.TaskId,
                 entry.Kind,
                 entry.VerifyPreset,
-                entry.StartedAtUtc ?? DateTimeOffset.UtcNow);
+                DateTimeOffset.UtcNow);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "记录测试时段开始失败：{RunId}", entry.RunId);
+            _logger.LogWarning(ex, "记录测试时段开始失败：{RunId}", entry.SpanRunId);
         }
     }
 
@@ -833,9 +1023,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                             persisted.WorkingDirectory,
                             persisted.Priority,
                             steps,
-                            persisted.EnqueuedAtUtc);
+                            persisted.EnqueuedAtUtc,
+                            isExternalSlotLease: false,
+                            testTarget: persisted.TestTarget);
                         _allRuns[entry.RunId] = entry;
                         InsertQueuedSortedUnderLock(entry);
+                        TryRecordSpanEnqueued(entry);
                         restoredQueuedCount++;
                     }
                     catch (Exception ex)

@@ -9,7 +9,8 @@ public sealed class TestRunSpan
     public long TaskId { get; set; }
     public Enum_TestRunKind Kind { get; set; }
     public string VerifyPreset { get; set; } = string.Empty;
-    public DateTimeOffset StartedAtUtc { get; set; }
+    public DateTimeOffset EnqueuedAtUtc { get; set; }
+    public DateTimeOffset? StartedAtUtc { get; set; }
     public DateTimeOffset? EndedAtUtc { get; set; }
     public Enum_TestRunStatus Status { get; set; }
 }

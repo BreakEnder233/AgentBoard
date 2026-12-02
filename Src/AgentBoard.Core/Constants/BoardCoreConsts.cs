@@ -20,6 +20,7 @@ public static class BoardCoreConsts
     public const int DEFAULT_TEST_QUEUE_RECENT_HISTORY_LIMIT = 30;
     public const int TEST_PRIORITY_MERGE_RETRY_BOOST = 2000;
     public const int TEST_PRIORITY_MERGE_RETRY_STEP = 10;
+    public const int TEST_PRIORITY_MERGE_LOCK_BOOST = 5000;
     public const int TEST_PRIORITY_MERGE_VERIFY = 10000;
     public const string DEFAULT_TEST_LOG_SUBDIR = "test-logs";
     public const int DEFAULT_MAX_MERGE_RETRIES = 2;

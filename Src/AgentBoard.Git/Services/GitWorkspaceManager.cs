@@ -273,21 +273,36 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                         CancellationToken ct,
                         Action<int, int, string>? reportProgress)
                     {
-                        for (int i = 0; i < verifyCommands.Count; i++)
+                        List<ExpandedVerifyStep> expandedSteps = await SmartTestStepExpander.ExpandAsync(
+                            verifyCommands,
+                            mergeWorktreePath,
+                            _config,
+                            _processRunner,
+                            ct).ConfigureAwait(false);
+
+                        for (int i = 0; i < expandedSteps.Count; i++)
                         {
-                            string verifyCommand = verifyCommands[i];
-                            reportProgress?.Invoke(i, verifyCommands.Count, verifyCommand);
+                            ExpandedVerifyStep step = expandedSteps[i];
+                            reportProgress?.Invoke(i, expandedSteps.Count, step.DisplayCommand);
                             ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(mergeWorktreePath);
                             ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(
                                 _config,
                                 _runtimeController?.EffectiveTestMaxCpuCores);
-                            logBuilder.AppendLine($"[验证] {verifyCommand}");
-                            CommandExecutionResult verifyResult = await _processRunner.RunShellCommandAsync(
-                                verifyCommand,
-                                mergeWorktreePath,
-                                TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
-                                executionOptions,
-                                ct).ConfigureAwait(false);
+                            logBuilder.AppendLine($"[验证] {step.DisplayCommand}");
+                            CommandExecutionResult verifyResult = step.ShellCommand is not null
+                                ? await _processRunner.RunShellCommandAsync(
+                                    step.ShellCommand,
+                                    mergeWorktreePath,
+                                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                                    executionOptions,
+                                    ct).ConfigureAwait(false)
+                                : await _processRunner.RunAsync(
+                                    step.Executable!,
+                                    step.Arguments!,
+                                    mergeWorktreePath,
+                                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                                    executionOptions,
+                                    ct).ConfigureAwait(false);
 
                             if (!string.IsNullOrWhiteSpace(verifyResult.CombinedOutput))
                             {
@@ -296,10 +311,10 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
                             if (!verifyResult.Succeeded)
                             {
-                                return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{verifyCommand}", logBuilder.ToString(), baseHeadHash);
+                                return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{step.DisplayCommand}", logBuilder.ToString(), baseHeadHash);
                             }
 
-                            reportProgress?.Invoke(i + 1, verifyCommands.Count, verifyCommand);
+                            reportProgress?.Invoke(i + 1, expandedSteps.Count, step.DisplayCommand);
                         }
 
                         return null;

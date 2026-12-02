@@ -74,7 +74,7 @@ public sealed class TestExecutionQueueTests : IDisposable
         TaskItem t3 = CreateRunningTask("普通排队单3", priority: 80);
         TaskItem tRetry = CreateRunningTask("合并失败重试单", priority: 40);
         _boardService.MarkSubmittedForMerge(tRetry.Id, "提交");
-        _boardService.MarkMergeRetryNeededWithOutcome(tRetry.Id, "rebase 冲突", "conflict", Enum_MergeFailureKind.RebaseConflict, "base-1");
+        _boardService.MarkMergeRetryNeededWithOutcome(tRetry.Id, "验证失败", "verify failed", Enum_MergeFailureKind.VerifyFailed, "base-1");
 
         TestRunRecord r1 = _testQueue.EnqueueTaskTestRun(t1.Id);
         TestRunRecord r2 = _testQueue.EnqueueTaskTestRun(t2.Id);

@@ -1,0 +1,319 @@
+using System.Collections.Concurrent;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
+using AgentBoard.Git.Models;
+using AgentBoard.Git.Services;
+using AgentBoard.Server.Services;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AgentBoard.Tests;
+
+public sealed class SmartTestAndQueuePriorityTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _dbPath;
+
+    public SmartTestAndQueuePriorityTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"agentboard-smart-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+        _dbPath = Path.Combine(_tempDir, "board.db");
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Windows 临时目录释放延迟时忽略。
+        }
+    }
+
+    [Fact]
+    public void SmartExpander_DocsAndGodotOnlyChanges_SkipsCoreTests()
+    {
+        string[] knownDirs = ["Rpg", "Server", "Net", "Content", "Physics"];
+        Dictionary<string, string[]> aliases = new() { ["Items"] = ["Server"] };
+
+        List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
+            ["Docs/DESIGN.md", "Godot/galaxy-box/scripts/Hud.cs"],
+            knownDirs,
+            aliases,
+            workingDirectory: null,
+            forceFullSharded: false);
+
+        Assert.Empty(steps);
+    }
+
+    [Fact]
+    public void SmartExpander_LocalCoreModuleChange_SelectsOnlyAffectedDirsWithoutServer()
+    {
+        string[] knownDirs = ["Rpg", "Server", "Net", "Content", "Physics"];
+        Dictionary<string, string[]> aliases = new() { ["Items"] = ["Server"] };
+
+        List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
+            ["Engine/src/GalaxyBox.Core/Rpg/QuestService.cs", "Docs/Core/Rpg/README.md"],
+            knownDirs,
+            aliases,
+            workingDirectory: null,
+            forceFullSharded: false);
+
+        Assert.Single(steps);
+        Assert.Equal("dotnet", steps[0].Executable);
+        Assert.NotNull(steps[0].Arguments);
+        string filter = steps[0].Arguments![^1];
+        Assert.Contains("FullyQualifiedName~GalaxyBox.Core.Tests.Rpg.", filter);
+        Assert.Contains("ArchitectureTests", filter);
+        Assert.DoesNotContain("ServerHost", filter);
+    }
+
+    [Fact]
+    public void SmartExpander_TestOnlyFileChange_UsesPinpointClassFilter()
+    {
+        string[] knownDirs = ["Rpg", "Server", "Net"];
+        List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
+            ["Engine/tests/GalaxyBox.Core.Tests/Server/ServerHostGravityTests.cs"],
+            knownDirs,
+            new Dictionary<string, string[]>(),
+            workingDirectory: null,
+            forceFullSharded: false);
+
+        Assert.Single(steps);
+        Assert.Equal("FullyQualifiedName~ServerHostGravityTests", steps[0].Arguments![^1]);
+    }
+
+    [Fact]
+    public void SmartExpander_ModdingBaseLayerChange_ProducesSevenBalancedZeroLeakShards()
+    {
+        string[] knownDirs = ["Rpg", "Server", "Net", "Content", "Physics"];
+        List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
+            ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
+            knownDirs,
+            new Dictionary<string, string[]>(),
+            workingDirectory: null,
+            forceFullSharded: false);
+
+        Assert.Equal(7, steps.Count);
+        Assert.Contains(steps, s => s.Arguments![^1].Contains("FullyQualifiedName!~GalaxyBox.Core.Tests.Server."));
+        Assert.Contains(steps, s => s.Arguments![^1].Contains("FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHost"));
+    }
+
+    [Fact]
+    public async Task ManagedTestQueue_YieldsToPendingMergeQueue_AndAllowsMergeLockOwnerImmediately()
+    {
+        (TaskBoardService board, SqliteTaskTimelineRepository timeline, TestExecutionQueueService queue, StepGateRunner runner) =
+            CreateTestHarness(["step-1"]);
+
+        TaskItem mergeTask = CreateRunningTaskWithWorktree(board, "待合入工单", priority: 50);
+        board.MarkSubmittedForMerge(mergeTask.Id, "ready");
+
+        TaskItem devTask = CreateRunningTaskWithWorktree(board, "开发测试工单", priority: 90);
+        TaskItem lockTask = CreateRunningTaskWithWorktree(board, "冲突独占工单", priority: 40);
+
+        // 1. 存在待合入工单时，普通开发测试必须保持排队让路。
+        TestRunRecord devRun = queue.EnqueueTaskTestRun(devTask.Id);
+        Assert.Equal(Enum_TestRunStatus.Queued, devRun.Status);
+        await Task.Delay(80);
+        Assert.Equal(Enum_TestRunStatus.Queued, queue.GetRun(devRun.RunId)!.Status);
+
+        // 2. 独占锁持有者（冲突修复单）不受普通让路阻塞，必须立刻开跑以尽快解锁合并队列。
+        board.Runtime.SetMergeLockTaskId(lockTask.Id);
+        TestRunRecord lockRun = queue.EnqueueTaskTestRun(lockTask.Id);
+        await runner.WaitStepStartedAsync(1, TimeSpan.FromSeconds(5));
+        runner.ReleaseAll();
+        TestRunRecord lockDone = (await queue.WaitForCompletionAsync(lockRun.RunId, CancellationToken.None))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, lockDone.Status);
+
+        // 普通开发单仍因 mergeTask 还在 MergeQueued + 独占锁未清空而继续让路。
+        Assert.Equal(Enum_TestRunStatus.Queued, queue.GetRun(devRun.RunId)!.Status);
+
+        // 3. 合并队列全部排空并释放独占锁后，唤醒测试队列，普通开发单立即运行完成。
+        board.MarkMergeSucceeded(mergeTask.Id, "abc12345");
+        board.Runtime.ClearMergeLockIfHeldBy(lockTask.Id);
+        queue.NotifyConcurrencyLimitChanged();
+
+        TestRunRecord devDone = (await queue.WaitForCompletionAsync(devRun.RunId, CancellationToken.None))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, devDone.Status);
+
+        // 4. 校验时间线统计能准确还原排队长度峰值（devRun 在合并等待期间确有排队时段）。
+        TimelineAnalyticsService analytics = new(
+            new SqliteTaskRepository(_dbPath),
+            timeline,
+            new TagService(new SqliteTagRepository(_dbPath), new BoardChangeNotifier()),
+            board.Runtime);
+        TimelineReport report = analytics.BuildReport(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddMinutes(1));
+        Assert.True(report.PeakQueuedTestCount >= 1);
+        Assert.Contains(report.ConcurrencySeries, p => p.QueuedTestCount >= 1);
+    }
+
+    [Fact]
+    public async Task ManagedTestQueue_PreemptsMultiStepDevTestAtShardBoundary_AndResumesWithoutRepeatingStep()
+    {
+        (TaskBoardService board, _, TestExecutionQueueService queue, StepGateRunner runner) =
+            CreateTestHarness(["shard-1", "shard-2"]);
+
+        TaskItem devTask = CreateRunningTaskWithWorktree(board, "多分片开发单", priority: 50);
+        TaskItem incomingMerge = CreateRunningTaskWithWorktree(board, "新到合并单", priority: 50);
+
+        TestRunRecord devRun = queue.EnqueueTaskTestRun(devTask.Id);
+        await runner.WaitStepStartedAsync(1, TimeSpan.FromSeconds(5));
+
+        // 在第 1 分片运行期间有新单进入合并队列：放行第 1 分片后，应立刻在分片边界让出槽位，不继续跑第 2 分片。
+        board.MarkSubmittedForMerge(incomingMerge.Id, "ready");
+        runner.ReleaseStep(1);
+
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (DateTimeOffset.UtcNow < deadline && queue.GetRun(devRun.RunId)?.Status != Enum_TestRunStatus.Queued)
+        {
+            await Task.Delay(25);
+        }
+
+        TestRunRecord paused = queue.GetRun(devRun.RunId)!;
+        Assert.Equal(Enum_TestRunStatus.Queued, paused.Status);
+        Assert.Equal(1, paused.CompletedStepCount);
+        Assert.Equal(["shard-1"], runner.ExecutedCommands);
+
+        // 合并队列排空后恢复执行，直接从第 2 分片续跑，不会重跑 shard-1。
+        board.MarkMergeSucceeded(incomingMerge.Id, "def67890");
+        runner.ReleaseAll();
+        queue.NotifyConcurrencyLimitChanged();
+
+        TestRunRecord completed = (await queue.WaitForCompletionAsync(devRun.RunId, CancellationToken.None))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, completed.Status);
+        Assert.Equal(["shard-1", "shard-2"], runner.ExecutedCommands);
+    }
+
+    private (TaskBoardService Board, SqliteTaskTimelineRepository Timeline, TestExecutionQueueService Queue, StepGateRunner Runner)
+        CreateTestHarness(IReadOnlyList<string> verifyCommands)
+    {
+        BoardProjectConfig config = new()
+        {
+            RepositoryRoot = _tempDir,
+            DataDirectory = _tempDir,
+            MaxConcurrentTestRuns = 1,
+            VerifyCommands = [.. verifyCommands]
+        };
+        SqliteTaskRepository taskRepo = new(_dbPath);
+        taskRepo.Initialize();
+        SqliteTaskTimelineRepository timelineRepo = new(_dbPath);
+        BoardChangeNotifier notifier = new();
+        BoardRuntimeController runtime = new(config, notifier);
+        TaskBoardService board = new(taskRepo, config, notifier, runtimeController: runtime);
+        StepGateRunner runner = new();
+        TestExecutionQueueService queue = new(
+            board,
+            runner,
+            notifier,
+            NullLogger<TestExecutionQueueService>.Instance,
+            timelineRepo,
+            new SqliteTestQueueStateRepository(_dbPath));
+        return (board, timelineRepo, queue, runner);
+    }
+
+    private TaskItem CreateRunningTaskWithWorktree(TaskBoardService board, string title, int priority)
+    {
+        board.CreateTask(new CreateTaskRequest
+        {
+            Title = title,
+            Priority = priority,
+            PublishImmediately = true
+        });
+        TaskItem claimed = board.TryClaimNextQueuedTask(_ => true)!;
+        string wt = Path.Combine(_tempDir, $"wt-{claimed.Id}");
+        Directory.CreateDirectory(wt);
+        return board.BindExecutionContext(claimed.Id, $"sess-{claimed.Id}", title, $"task/t-{claimed.Id}", wt);
+    }
+
+    private sealed class StepGateRunner : IProcessRunner
+    {
+        private readonly Lock _lock = new();
+        private readonly ConcurrentDictionary<int, TaskCompletionSource<bool>> _stepStarted = new();
+        private readonly ConcurrentDictionary<int, TaskCompletionSource<bool>> _stepRelease = new();
+        private readonly List<string> _executedCommands = [];
+        private int _shellCount;
+        private bool _releaseAll;
+
+        public IReadOnlyList<string> ExecutedCommands
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return [.. _executedCommands];
+                }
+            }
+        }
+
+        public Task WaitStepStartedAsync(int stepNumber, TimeSpan timeout)
+        {
+            return _stepStarted
+                .GetOrAdd(stepNumber, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .Task.WaitAsync(timeout);
+        }
+
+        public void ReleaseStep(int stepNumber)
+        {
+            _stepRelease
+                .GetOrAdd(stepNumber, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .TrySetResult(true);
+        }
+
+        public void ReleaseAll()
+        {
+            _releaseAll = true;
+            foreach (TaskCompletionSource<bool> tcs in _stepRelease.Values)
+            {
+                tcs.TrySetResult(true);
+            }
+        }
+
+        public Task<CommandExecutionResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            string output = arguments.Count > 0 && arguments[0] == "status" ? string.Empty : "mock-hash";
+            return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = output });
+        }
+
+        public async Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            int seq;
+            lock (_lock)
+            {
+                _shellCount++;
+                seq = _shellCount;
+                _executedCommands.Add(shellCommand);
+            }
+
+            _stepStarted
+                .GetOrAdd(seq, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously))
+                .TrySetResult(true);
+
+            if (!_releaseAll)
+            {
+                TaskCompletionSource<bool> gate = _stepRelease
+                    .GetOrAdd(seq, _ => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
+                await gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" };
+        }
+    }
+}

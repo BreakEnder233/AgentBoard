@@ -816,6 +816,35 @@ public sealed class TaskBoardService
             .FirstOrDefault();
     }
 
+    public bool HasPendingMergeTasks()
+    {
+        if (_runtimeController.ActiveMergeTaskId.HasValue)
+        {
+            return true;
+        }
+
+        IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
+        long? lockTaskId = _runtimeController.MergeLockTaskId;
+        if (lockTaskId.HasValue)
+        {
+            TaskItem? owner = tasks.FirstOrDefault(task => task.Id == lockTaskId.Value);
+            bool ownerCanStillMerge = owner is not null &&
+                                      !owner.IsArchived &&
+                                      owner.Status is Enum_TaskStatus.Running
+                                          or Enum_TaskStatus.MergeQueued
+                                          or Enum_TaskStatus.Queued
+                                          or Enum_TaskStatus.Waiting;
+            if (ownerCanStillMerge)
+            {
+                return true;
+            }
+
+            _runtimeController.ClearMergeLockIfHeldBy(lockTaskId.Value);
+        }
+
+        return tasks.Any(task => !task.IsArchived && task.Status == Enum_TaskStatus.MergeQueued);
+    }
+
     public TaskItem MarkMergeSucceeded(long taskId, string mergedCommitHash, string? detail = null)
     {
         TaskItem updated;

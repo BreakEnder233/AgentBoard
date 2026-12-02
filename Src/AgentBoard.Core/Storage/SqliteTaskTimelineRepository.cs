@@ -83,6 +83,27 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
         }
     }
 
+    public void RecordTestRunEnqueued(string runId, long taskId, Enum_TestRunKind kind, string verifyPreset, DateTimeOffset enqueuedAtUtc)
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            EnsureTestRunSpansTable(connection);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT OR IGNORE INTO TestRunSpans (RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status)
+                VALUES ($runId, $taskId, $kind, $verifyPreset, $enqueuedAtUtc, '', NULL, $status);
+                """;
+            command.Parameters.AddWithValue("$runId", runId);
+            command.Parameters.AddWithValue("$taskId", taskId);
+            command.Parameters.AddWithValue("$kind", (int)kind);
+            command.Parameters.AddWithValue("$verifyPreset", verifyPreset ?? string.Empty);
+            command.Parameters.AddWithValue("$enqueuedAtUtc", enqueuedAtUtc.ToString("O"));
+            command.Parameters.AddWithValue("$status", (int)Enum_TestRunStatus.Queued);
+            command.ExecuteNonQuery();
+        }
+    }
+
     public void RecordTestRunStarted(string runId, long taskId, Enum_TestRunKind kind, string verifyPreset, DateTimeOffset startedAtUtc)
     {
         lock (_syncRoot)
@@ -91,8 +112,12 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             EnsureTestRunSpansTable(connection);
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
-                INSERT OR REPLACE INTO TestRunSpans (RunId, TaskId, Kind, VerifyPreset, StartedAtUtc, EndedAtUtc, Status)
-                VALUES ($runId, $taskId, $kind, $verifyPreset, $startedAtUtc, NULL, $status);
+                INSERT INTO TestRunSpans (RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status)
+                VALUES ($runId, $taskId, $kind, $verifyPreset, $startedAtUtc, $startedAtUtc, NULL, $status)
+                ON CONFLICT(RunId) DO UPDATE SET
+                    StartedAtUtc = excluded.StartedAtUtc,
+                    EndedAtUtc = NULL,
+                    Status = excluded.Status;
                 """;
             command.Parameters.AddWithValue("$runId", runId);
             command.Parameters.AddWithValue("$taskId", taskId);
@@ -133,9 +158,9 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             EnsureTestRunSpansTable(connection);
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
-                SELECT Id, RunId, TaskId, Kind, VerifyPreset, StartedAtUtc, EndedAtUtc, Status
+                SELECT Id, RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status
                 FROM TestRunSpans
-                ORDER BY StartedAtUtc ASC, Id ASC;
+                ORDER BY COALESCE(NULLIF(EnqueuedAtUtc, ''), StartedAtUtc) ASC, Id ASC;
                 """;
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
@@ -155,11 +180,11 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             EnsureTestRunSpansTable(connection);
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
-                SELECT Id, RunId, TaskId, Kind, VerifyPreset, StartedAtUtc, EndedAtUtc, Status
+                SELECT Id, RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status
                 FROM TestRunSpans
-                WHERE StartedAtUtc <= $toUtc
+                WHERE COALESCE(NULLIF(EnqueuedAtUtc, ''), StartedAtUtc) <= $toUtc
                   AND (EndedAtUtc IS NULL OR EndedAtUtc >= $fromUtc)
-                ORDER BY StartedAtUtc ASC, Id ASC;
+                ORDER BY COALESCE(NULLIF(EnqueuedAtUtc, ''), StartedAtUtc) ASC, Id ASC;
                 """;
             command.Parameters.AddWithValue("$fromUtc", fromUtc.ToString("O"));
             command.Parameters.AddWithValue("$toUtc", toUtc.ToString("O"));
@@ -182,16 +207,48 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
                 TaskId INTEGER NOT NULL,
                 Kind INTEGER NOT NULL DEFAULT 0,
                 VerifyPreset TEXT NOT NULL DEFAULT '',
+                EnqueuedAtUtc TEXT NULL,
                 StartedAtUtc TEXT NOT NULL,
                 EndedAtUtc TEXT NULL,
                 Status INTEGER NOT NULL DEFAULT 1
             );
             """;
         command.ExecuteNonQuery();
+
+        bool hasEnqueuedColumn = false;
+        using (SqliteCommand pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(TestRunSpans);";
+            using SqliteDataReader reader = pragma.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "EnqueuedAtUtc", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasEnqueuedColumn = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasEnqueuedColumn)
+        {
+            using SqliteCommand alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE TestRunSpans ADD COLUMN EnqueuedAtUtc TEXT NULL;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     private static TestRunSpan ReadTestRunSpan(SqliteDataReader reader)
     {
+        string? rawEnqueued = reader.IsDBNull(5) ? null : reader.GetString(5);
+        string? rawStarted = reader.IsDBNull(6) ? null : reader.GetString(6);
+        DateTimeOffset? startedAtUtc = string.IsNullOrWhiteSpace(rawStarted)
+            ? null
+            : DateTimeOffset.Parse(rawStarted);
+        DateTimeOffset enqueuedAtUtc = !string.IsNullOrWhiteSpace(rawEnqueued)
+            ? DateTimeOffset.Parse(rawEnqueued)
+            : startedAtUtc ?? DateTimeOffset.UtcNow;
+
         return new TestRunSpan
         {
             Id = reader.GetInt64(0),
@@ -199,9 +256,10 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             TaskId = reader.GetInt64(2),
             Kind = (Enum_TestRunKind)reader.GetInt32(3),
             VerifyPreset = reader.GetString(4),
-            StartedAtUtc = DateTimeOffset.Parse(reader.GetString(5)),
-            EndedAtUtc = reader.IsDBNull(6) ? null : DateTimeOffset.Parse(reader.GetString(6)),
-            Status = (Enum_TestRunStatus)reader.GetInt32(7)
+            EnqueuedAtUtc = enqueuedAtUtc,
+            StartedAtUtc = startedAtUtc,
+            EndedAtUtc = reader.IsDBNull(7) ? null : DateTimeOffset.Parse(reader.GetString(7)),
+            Status = (Enum_TestRunStatus)reader.GetInt32(8)
         };
     }
 

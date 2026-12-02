@@ -10,6 +10,8 @@ public sealed class TimelineReport
     public double AverageActiveConcurrency { get; set; }
     public int PeakTestConcurrency { get; set; }
     public double AverageTestConcurrency { get; set; }
+    public int PeakQueuedTestCount { get; set; }
+    public double AverageQueuedTestCount { get; set; }
     public IReadOnlyList<TimelineConcurrencyPoint> ConcurrencySeries { get; set; } = [];
     public IReadOnlyList<TimelineStageSummary> StageSummaries { get; set; } = [];
     public IReadOnlyList<TimelineTaskRow> Tasks { get; set; } = [];

@@ -261,6 +261,8 @@ export interface TimelineReport {
   averageActiveConcurrency: number;
   peakTestConcurrency?: number;
   averageTestConcurrency?: number;
+  peakQueuedTestCount?: number;
+  averageQueuedTestCount?: number;
   concurrencySeries: Array<{
     atUtc: string;
     activeExecutionCount: number;
@@ -268,6 +270,7 @@ export interface TimelineReport {
     mergeQueuedCount: number;
     planReadyCount: number;
     activeTestCount?: number;
+    queuedTestCount?: number;
   }>;
   stageSummaries: Array<{
     status: string;

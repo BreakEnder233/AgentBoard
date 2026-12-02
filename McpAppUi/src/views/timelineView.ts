@@ -1,7 +1,7 @@
 import type { TagItem, TimelineReport } from '../types';
 import { STAGE_COLORS, STATUS_LABELS, esc, formatDuration, formatShortTime, formatTime } from '../utils';
 
-type SeriesKey = 'active' | 'test' | 'waiting' | 'merge' | 'planReady';
+type SeriesKey = 'active' | 'test' | 'testQueued' | 'waiting' | 'merge' | 'planReady';
 type ConcurrencyPoint = TimelineReport['concurrencySeries'][number];
 
 interface SeriesConfig {
@@ -33,6 +33,15 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
     fillArea: 'rgba(168,85,247,0.14)',
     swatchClass: 'legend-swatch',
     pick: (p) => p.activeTestCount ?? 0
+  },
+  {
+    key: 'testQueued',
+    label: '测试排队长度',
+    color: '#ec4899',
+    strokeWidth: 2,
+    dashArray: '4 2.5',
+    swatchClass: 'legend-swatch legend-swatch-dashed',
+    pick: (p) => p.queuedTestCount ?? 0
   },
   {
     key: 'waiting',
@@ -88,6 +97,7 @@ export function renderTimelineView(
     { label: '平均活跃并发', value: String(report.averageActiveConcurrency), accent: 'var(--ok)' },
     { label: '峰值测试并发', value: `${report.peakTestConcurrency ?? 0} / ${report.maxConcurrentTestRuns ?? 2}`, accent: '#a855f7' },
     { label: '平均测试并发', value: String(report.averageTestConcurrency ?? 0), accent: '#c084fc' },
+    { label: '峰值测试排队', value: `${report.peakQueuedTestCount ?? 0} (均 ${report.averageQueuedTestCount ?? 0})`, accent: '#ec4899' },
     { label: '窗口内工单数', value: String(report.tasks.length), accent: 'var(--text)' },
     ...report.stageSummaries
       .filter(s => ['Queued', 'Planning', 'PlanReady', 'Running', 'Waiting', 'MergeQueued'].includes(s.status))
@@ -258,7 +268,15 @@ function mountConcurrencyChart(
   const visibleConfigs = SERIES_CONFIGS.filter(cfg => !hiddenSeries.has(cfg.key));
 
   const maxSeriesVal = series.reduce(
-    (m, p) => Math.max(m, p.activeExecutionCount, p.activeTestCount ?? 0, p.waitingCount, p.mergeQueuedCount, p.planReadyCount),
+    (m, p) => Math.max(
+      m,
+      p.activeExecutionCount,
+      p.activeTestCount ?? 0,
+      p.queuedTestCount ?? 0,
+      p.waitingCount,
+      p.mergeQueuedCount,
+      p.planReadyCount
+    ),
     0
   );
   const maxY = Math.max(report.maxConcurrency + 1, (report.maxConcurrentTestRuns ?? 0) + 1, maxSeriesVal + 1, 2);
