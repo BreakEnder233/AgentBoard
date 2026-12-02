@@ -180,7 +180,7 @@ export function createTaskModal(
             <label class="picker-row">
               <input type="checkbox" value="${t.id}" ${checked} />
               <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
-              <span class="task-id">#${t.id}</span>
+              <span class="task-key task-key-sm">#${t.id}</span>
               <span class="picker-text">${esc(t.title)}</span>
             </label>
           `;

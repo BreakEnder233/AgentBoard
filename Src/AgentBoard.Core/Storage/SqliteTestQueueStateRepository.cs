@@ -45,6 +45,16 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     VerifiedAtUtc TEXT NOT NULL,
                     PRIMARY KEY (TaskId, PresetKey)
                 );
+
+                CREATE TABLE IF NOT EXISTS TestStepDurationHistory (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    CommandKey TEXT NOT NULL,
+                    CpuCores INTEGER NOT NULL,
+                    DurationMs INTEGER NOT NULL,
+                    RecordedAtUtc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS IX_TestStepDurationHistory_Key_Cores_Id
+                    ON TestStepDurationHistory (CommandKey, CpuCores, Id DESC);
                 """;
             command.ExecuteNonQuery();
         }
@@ -186,6 +196,92 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     RunId = reader.GetString(3),
                     VerifiedAtUtc = DateTimeOffset.Parse(reader.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
                 });
+            }
+
+            return rows;
+        }
+    }
+
+    public void AppendStepDurationSample(PersistedStepDurationSample sample)
+    {
+        ArgumentNullException.ThrowIfNull(sample);
+        if (string.IsNullOrWhiteSpace(sample.CommandKey) || sample.DurationMs <= 0)
+        {
+            return;
+        }
+
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand insert = connection.CreateCommand();
+            insert.CommandText = """
+                INSERT INTO TestStepDurationHistory (CommandKey, CpuCores, DurationMs, RecordedAtUtc)
+                VALUES ($commandKey, $cpuCores, $durationMs, $recordedAtUtc);
+                """;
+            insert.Parameters.AddWithValue("$commandKey", sample.CommandKey);
+            insert.Parameters.AddWithValue("$cpuCores", sample.CpuCores);
+            insert.Parameters.AddWithValue("$durationMs", sample.DurationMs);
+            insert.Parameters.AddWithValue("$recordedAtUtc", sample.RecordedAtUtc.ToString("O", CultureInfo.InvariantCulture));
+            insert.ExecuteNonQuery();
+
+            using SqliteCommand trim = connection.CreateCommand();
+            trim.CommandText = """
+                DELETE FROM TestStepDurationHistory
+                WHERE CommandKey = $commandKey
+                  AND CpuCores = $cpuCores
+                  AND Id NOT IN (
+                      SELECT Id FROM TestStepDurationHistory
+                      WHERE CommandKey = $commandKey AND CpuCores = $cpuCores
+                      ORDER BY Id DESC
+                      LIMIT 20
+                  );
+                """;
+            trim.Parameters.AddWithValue("$commandKey", sample.CommandKey);
+            trim.Parameters.AddWithValue("$cpuCores", sample.CpuCores);
+            trim.ExecuteNonQuery();
+        }
+    }
+
+    public IReadOnlyList<PersistedStepDurationSample> LoadRecentStepDurationSamples(int maxSamplesPerKey)
+    {
+        int cap = Math.Max(1, maxSamplesPerKey);
+        lock (_syncRoot)
+        {
+            List<PersistedStepDurationSample> rows = [];
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT CommandKey, CpuCores, DurationMs, RecordedAtUtc
+                FROM TestStepDurationHistory
+                ORDER BY Id ASC;
+                """;
+            Dictionary<(string, int), List<PersistedStepDurationSample>> grouped = [];
+            using SqliteDataReader reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                PersistedStepDurationSample item = new()
+                {
+                    CommandKey = reader.GetString(0),
+                    CpuCores = reader.GetInt32(1),
+                    DurationMs = reader.GetInt64(2),
+                    RecordedAtUtc = DateTimeOffset.Parse(reader.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                };
+                var key = (item.CommandKey, item.CpuCores);
+                if (!grouped.TryGetValue(key, out List<PersistedStepDurationSample>? list))
+                {
+                    list = [];
+                    grouped[key] = list;
+                }
+                list.Add(item);
+                if (list.Count > cap)
+                {
+                    list.RemoveAt(0);
+                }
+            }
+
+            foreach (List<PersistedStepDurationSample> list in grouped.Values)
+            {
+                rows.AddRange(list);
             }
 
             return rows;

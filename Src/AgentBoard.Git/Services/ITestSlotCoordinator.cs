@@ -1,3 +1,5 @@
+using AgentBoard.Core.Models;
+
 namespace AgentBoard.Git.Services;
 
 /// <summary>
@@ -18,4 +20,10 @@ public interface ITestSlotCoordinator
         string verifyPreset,
         string treeHash,
         out string? verifiedRunId);
+
+    bool HasAnyVerifiedTreeForTask(long taskId, string verifyPreset) => false;
+
+    void RecordExternalVerifyStepResult(long taskId, TestRunStepResult stepResult) { }
+
+    string? GetActiveMergeVerifyRunId(long taskId) => null;
 }

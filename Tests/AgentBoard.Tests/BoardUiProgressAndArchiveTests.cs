@@ -1,0 +1,178 @@
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
+using AgentBoard.Server.Services;
+
+namespace AgentBoard.Tests;
+
+public sealed class BoardUiProgressAndArchiveTests : IDisposable
+{
+    private readonly string _tempDir;
+    private readonly string _dbPath;
+    private readonly BoardProjectConfig _config;
+    private readonly BoardChangeNotifier _notifier = new();
+    private readonly SqliteTaskRepository _taskRepo;
+    private readonly SqliteTagRepository _tagRepo;
+    private readonly SqliteTaskTimelineRepository _timelineRepo;
+    private readonly SqliteTestQueueStateRepository _queueStateRepo;
+    private readonly TagService _tagService;
+    private readonly TaskBoardService _boardService;
+    private readonly TimelineAnalyticsService _timelineService;
+
+    public BoardUiProgressAndArchiveTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), "AgentBoardUiProgressTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+        _dbPath = Path.Combine(_tempDir, "board.db");
+
+        _config = new BoardProjectConfig
+        {
+            RepositoryName = "UiRedesignRepo",
+            RepositoryRoot = _tempDir,
+            DataDirectory = _tempDir,
+            MaxConcurrency = 4,
+            MaxConcurrentTestRuns = 2
+        };
+
+        _taskRepo = new SqliteTaskRepository(_dbPath);
+        _taskRepo.Initialize();
+        _tagRepo = new SqliteTagRepository(_dbPath);
+        _timelineRepo = new SqliteTaskTimelineRepository(_dbPath);
+        _queueStateRepo = new SqliteTestQueueStateRepository(_dbPath);
+        _queueStateRepo.Initialize();
+        _tagService = new TagService(_tagRepo, _notifier);
+        _boardService = new TaskBoardService(_taskRepo, _config, _notifier, _tagService, _timelineRepo);
+        _timelineService = new TimelineAnalyticsService(_taskRepo, _timelineRepo, _tagService, _boardService.Runtime);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // 忽略临时目录清理延迟。
+        }
+    }
+
+    // 行为: AgentBoard/历史耗时统计按同核数中位数估算并抵抗尖峰异常值，持久化重启后可恢复
+    [Fact]
+    public void TestDurationStats_ComputesMedianPerCoreTier_AndPersistsAcrossRestart()
+    {
+        TestDurationStatsService stats = new(_queueStateRepo);
+        Assert.Null(stats.EstimateStepDurationMs("dotnet test Engine/GalaxyBox.sln", 8));
+
+        stats.RecordSample("dotnet test Engine/GalaxyBox.sln", 8, 20_000);
+        stats.RecordSample("dotnet test Engine/GalaxyBox.sln", 8, 22_000);
+        stats.RecordSample("dotnet test Engine/GalaxyBox.sln", 8, 180_000); // 偶发卡顿尖峰
+
+        Assert.Equal(22_000, stats.EstimateStepDurationMs("dotnet test Engine/GalaxyBox.sln", 8));
+        // 新核数档位样本不足时降级使用同命令全局中位数。
+        Assert.Equal(22_000, stats.EstimateStepDurationMs("dotnet test Engine/GalaxyBox.sln", 4));
+
+        // 重启后从 SQLite 恢复历史样本。
+        TestDurationStatsService reloaded = new(_queueStateRepo);
+        Assert.Equal(22_000, reloaded.EstimateStepDurationMs("dotnet test Engine/GalaxyBox.sln", 8));
+    }
+
+    // 行为: AgentBoard/时间线分析默认排除已归档工单并统计隐藏数量，按需开启后可完整复盘
+    [Fact]
+    public void TimelineAnalytics_ExcludesArchivedByDefault_AndReportsExcludedCount()
+    {
+        TaskItem activeTask = CreateAndRunTask("活跃工单");
+        TaskItem archivedTask = CreateAndRunTask("已归档旧单");
+        _boardService.MarkCompletedManually(archivedTask.Id, "abc1234", "完成", autoDetected: false);
+        _boardService.ArchiveTask(archivedTask.Id, archived: true);
+
+        TimelineReport defaultReport = _timelineService.BuildReport(null, null);
+        Assert.Equal(1, defaultReport.ExcludedArchivedTaskCount);
+        Assert.Single(defaultReport.Tasks);
+        Assert.Equal(activeTask.Id, defaultReport.Tasks[0].TaskId);
+
+        TimelineReport fullReport = _timelineService.BuildReport(null, null, includeArchived: true);
+        Assert.Equal(0, fullReport.ExcludedArchivedTaskCount);
+        Assert.Equal(2, fullReport.Tasks.Count);
+    }
+
+    // 行为: AgentBoard/归档箱支持独立分页按归档时间倒序查询且看板快照准确区分活跃与归档计数
+    [Fact]
+    public void ArchivedInbox_SupportsPagingAndSnapshotCounts()
+    {
+        TaskItem active = _boardService.CreateTask(new CreateTaskRequest { Title = "活跃单", PublishImmediately = true });
+        List<long> archivedIds = [];
+        for (int i = 0; i < 4; i++)
+        {
+            TaskItem item = _boardService.CreateTask(new CreateTaskRequest { Title = $"归档单-{i}", PublishImmediately = true });
+            _boardService.ArchiveTask(item.Id, archived: true);
+            archivedIds.Add(item.Id);
+        }
+
+        BoardSnapshot snap = _boardService.GetBoardSnapshot();
+        Assert.Equal(5, snap.TotalTaskCount);
+        Assert.Equal(1, snap.ActiveTotalTaskCount);
+        Assert.Equal(4, snap.ArchivedTaskCount);
+        Assert.Single(snap.Tasks);
+        Assert.Equal(active.Id, snap.Tasks[0].Id);
+
+        TaskFilterQuery pageQuery = new() { ArchivedOnly = true, IncludeArchived = true, Offset = 1, Limit = 2 };
+        Assert.Equal(4, _boardService.CountMatchingTasks(pageQuery));
+        IReadOnlyList<TaskItem> page = _boardService.ListTasks(pageQuery);
+        Assert.Equal(2, page.Count);
+        Assert.All(page, item => Assert.True(item.IsArchived));
+    }
+
+    // 行为: AgentBoard/合并进度追踪器与快照构建器准确暴露实时阶段、排队顺位与合并独占锁阻塞态
+    [Fact]
+    public void MergeQueueSnapshot_ExposesActiveStageOrderAndLockBlocking()
+    {
+        TaskItem t1 = CreateAndRunTask("先合单", priority: 60);
+        TaskItem t2 = CreateAndRunTask("后合单", priority: 40);
+        _boardService.MarkSubmittedForMerge(t1.Id, "done1");
+        _boardService.MarkSubmittedForMerge(t2.Id, "done2");
+
+        MergeProgressTracker tracker = new(_notifier);
+        tracker.BeginMerge(t1.Id, t1.Title);
+        tracker.ReportStage(t1.Id, Enum_MergeStage.Rebasing, "变基到 origin/main");
+        _boardService.Runtime.SetActiveMergeTaskId(t1.Id);
+        _boardService.Runtime.SetMergeLockTaskId(t1.Id);
+
+        BoardSnapshotPayloadBuilder builder = new(
+            _boardService,
+            new HarnessAdapterRegistry([]),
+            new SessionWakeHub(_notifier),
+            mergeProgressTracker: tracker);
+
+        MergeQueueSnapshot mq = builder.BuildMergeQueueSnapshot();
+        Assert.NotNull(mq.Active);
+        Assert.Equal(t1.Id, mq.Active!.TaskId);
+        Assert.Equal(Enum_MergeStage.Rebasing, mq.Active.Stage);
+        Assert.Equal(3, mq.Active.StageIndex);
+        Assert.Single(mq.Queued);
+        Assert.Equal(t2.Id, mq.Queued[0].TaskId);
+        Assert.Equal(1, mq.Queued[0].QueuePosition);
+        Assert.True(mq.Queued[0].BlockedByMergeLock);
+
+        tracker.EndMerge(t1.Id);
+        Assert.Null(tracker.GetActiveStatus());
+    }
+
+    private TaskItem CreateAndRunTask(string title, int priority = 50)
+    {
+        TaskItem created = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = title,
+            Priority = priority,
+            PublishImmediately = true
+        });
+        TaskItem claimed = _boardService.TryClaimNextQueuedTask(_ => true)!;
+        return claimed;
+    }
+}

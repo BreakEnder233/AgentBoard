@@ -1,0 +1,77 @@
+/* 父子依赖树视图 */
+.tree-page {
+  flex: 1;
+  overflow: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tree-card {
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tree-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tree-header h3 { margin: 0; font-size: 13.5px; }
+
+.tree-list { display: flex; flex-direction: column; gap: 6px; }
+.tree-node { display: flex; flex-direction: column; gap: 6px; }
+.tree-children {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-left: 20px;
+  padding-left: 12px;
+  border-left: 1.5px solid var(--border-subtle);
+}
+.tree-wave-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+.tree-node-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.tree-node-card:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+.tree-node-card.is-failed { border-left: 3px solid var(--err); }
+.tree-node-card.is-plan { border-left: 3px solid var(--warn); }
+.tree-node-card.is-cycle { border-color: var(--err); }
+.tree-node-left, .tree-node-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.tree-node-title {
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-word;
+}

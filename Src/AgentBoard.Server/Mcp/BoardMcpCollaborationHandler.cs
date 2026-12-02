@@ -212,7 +212,8 @@ internal sealed class BoardMcpCollaborationHandler
         DateTimeOffset? toUtc = McpJsonArgReader.GetDateTimeOffset(args, "toUtc");
         List<long> tagIds = McpJsonArgReader.GetLongList(args, "tagIds");
         bool includeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true;
-        return timeline.BuildReport(fromUtc, toUtc, tagIds.Count > 0 ? tagIds : null, includeChildTags);
+        bool includeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false;
+        return timeline.BuildReport(fromUtc, toUtc, tagIds.Count > 0 ? tagIds : null, includeChildTags, includeArchived);
     }
 
     public object HandleUpdateRuntime(JsonElement args)

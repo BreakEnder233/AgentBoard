@@ -13,4 +13,6 @@ public interface ITestQueueStateRepository
     IReadOnlyList<PersistedQueuedTestRun> LoadQueuedRuns();
     void UpsertVerifiedTree(PersistedVerifiedTree record);
     IReadOnlyList<PersistedVerifiedTree> LoadVerifiedTrees();
+    void AppendStepDurationSample(PersistedStepDurationSample sample) { }
+    IReadOnlyList<PersistedStepDurationSample> LoadRecentStepDurationSamples(int maxSamplesPerKey) => [];
 }

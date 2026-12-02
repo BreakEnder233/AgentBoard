@@ -1,7 +1,16 @@
 import type { TagItem, TimelineReport } from '../types';
-import { STAGE_COLORS, STATUS_LABELS, esc, formatDuration, formatShortTime, formatTime } from '../utils';
+import {
+  STAGE_COLORS,
+  STATUS_LABELS,
+  esc,
+  formatClockTime,
+  formatClockTimeWithSeconds,
+  formatDuration,
+  formatTime
+} from '../utils';
 
 type SeriesKey = 'active' | 'test' | 'testQueued' | 'waiting' | 'merge' | 'planReady';
+type ChartMode = 'full' | 'mini' | 'collapsed';
 type ConcurrencyPoint = TimelineReport['concurrencySeries'][number];
 
 interface SeriesConfig {
@@ -10,7 +19,6 @@ interface SeriesConfig {
   color: string;
   strokeWidth: number;
   dashArray?: string;
-  fillArea?: string;
   swatchClass: string;
   pick: (point: ConcurrencyPoint) => number;
 }
@@ -18,19 +26,17 @@ interface SeriesConfig {
 const SERIES_CONFIGS: readonly SeriesConfig[] = [
   {
     key: 'active',
-    label: '活跃执行槽(规划/开发)',
-    color: '#4f8cff',
-    strokeWidth: 2.2,
-    fillArea: 'rgba(79,140,255,0.16)',
+    label: '活跃执行槽',
+    color: '#5e8bff',
+    strokeWidth: 2.1,
     swatchClass: 'legend-swatch',
     pick: (p) => p.activeExecutionCount
   },
   {
     key: 'test',
     label: '测试并发槽',
-    color: '#a855f7',
-    strokeWidth: 2.2,
-    fillArea: 'rgba(168,85,247,0.14)',
+    color: '#a78bfa',
+    strokeWidth: 2.1,
     swatchClass: 'legend-swatch',
     pick: (p) => p.activeTestCount ?? 0
   },
@@ -39,7 +45,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
     label: '测试排队长度',
     color: '#ec4899',
     strokeWidth: 2,
-    dashArray: '4 2.5',
+    dashArray: '4 3',
     swatchClass: 'legend-swatch legend-swatch-dashed',
     pick: (p) => p.queuedTestCount ?? 0
   },
@@ -47,7 +53,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
     key: 'waiting',
     label: '协作等待',
     color: '#f97316',
-    strokeWidth: 2,
+    strokeWidth: 1.9,
     dashArray: '6 3',
     swatchClass: 'legend-swatch legend-swatch-dashed',
     pick: (p) => p.waitingCount
@@ -56,7 +62,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
     key: 'merge',
     label: '合并队列',
     color: '#22d3ee',
-    strokeWidth: 2,
+    strokeWidth: 1.9,
     dashArray: '3 2.5',
     swatchClass: 'legend-swatch legend-swatch-dotted',
     pick: (p) => p.mergeQueuedCount
@@ -64,156 +70,546 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
   {
     key: 'planReady',
     label: '待批方案',
-    color: '#f5b642',
-    strokeWidth: 1.9,
+    color: '#f0ad3e',
+    strokeWidth: 1.8,
     dashArray: '9 3 2 3',
     swatchClass: 'legend-swatch legend-swatch-dashed',
     pick: (p) => p.planReadyCount
   }
 ];
 
+const NICE_STEP_MS = [
+  60_000,
+  2 * 60_000,
+  5 * 60_000,
+  10 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+  60 * 60_000,
+  2 * 3600_000,
+  6 * 3600_000,
+  12 * 3600_000,
+  24 * 3600_000
+];
+
+const VIRTUAL_SCROLL_THRESHOLD = 80;
+
 const hiddenSeries = new Set<SeriesKey>();
-let activeChartResizeObserver: ResizeObserver | null = null;
+let chartMode: ChartMode = 'full';
+let savedWindowKey = '';
+let viewStartMs = 0;
+let viewEndMs = 0;
+let savedScrollTop = 0;
+let activeResizeObserver: ResizeObserver | null = null;
+
+export interface TimelineViewCallbacks {
+  onSelectTask: (taskId: number) => void;
+  includeArchived: boolean;
+  onToggleIncludeArchived: () => void;
+}
+
+interface AxisTick {
+  ms: number;
+  pct: number;
+  label: string;
+}
+
+function computeNiceTicks(startMs: number, endMs: number, trackWidthPx: number): AxisTick[] {
+  const spanMs = Math.max(60_000, endMs - startMs);
+  const targetCount = Math.max(3, Math.min(10, Math.floor(trackWidthPx / 108)));
+  const rawStep = spanMs / targetCount;
+
+  let stepMs = NICE_STEP_MS[NICE_STEP_MS.length - 1];
+  for (const candidate of NICE_STEP_MS) {
+    if (candidate >= rawStep) {
+      stepMs = candidate;
+      break;
+    }
+  }
+
+  const includeDate = spanMs >= 16 * 3600_000 || new Date(startMs).getDate() !== new Date(endMs).getDate();
+  const firstTick = Math.ceil(startMs / stepMs) * stepMs;
+  const ticks: AxisTick[] = [];
+
+  for (let ms = firstTick; ms <= endMs; ms += stepMs) {
+    const pct = ((ms - startMs) / spanMs) * 100;
+    if (pct >= 0 && pct <= 100) {
+      ticks.push({ ms, pct, label: formatClockTime(ms, includeDate) });
+    }
+  }
+
+  if (ticks.length === 0 || ticks[0].pct > 14) {
+    ticks.unshift({ ms: startMs, pct: 0, label: formatClockTime(startMs, includeDate) });
+  }
+  if (ticks[ticks.length - 1].pct < 86) {
+    ticks.push({ ms: endMs, pct: 100, label: formatClockTime(endMs, includeDate) });
+  }
+
+  return ticks;
+}
 
 export function renderTimelineView(
   container: HTMLElement,
   report: TimelineReport,
   tags: TagItem[],
-  onSelectTask: (taskId: number) => void
+  callbacks: TimelineViewCallbacks
 ): void {
-  if (activeChartResizeObserver) {
-    activeChartResizeObserver.disconnect();
-    activeChartResizeObserver = null;
+  if (activeResizeObserver) {
+    activeResizeObserver.disconnect();
+    activeResizeObserver = null;
   }
 
   container.className = 'timeline-page';
   const tagById = new Map(tags.map(t => [t.id, t]));
-  const startMs = new Date(report.windowStartUtc).getTime();
-  const endMs = Math.max(startMs + 60_000, new Date(report.windowEndUtc).getTime());
-  const spanMs = endMs - startMs;
+  const fullStartMs = new Date(report.windowStartUtc).getTime();
+  const fullEndMs = Math.max(fullStartMs + 60_000, new Date(report.windowEndUtc).getTime());
+  const windowKey = `${report.windowStartUtc}|${callbacks.includeArchived}`;
 
-  const kpiCards = [
-    { label: '峰值活跃并发', value: `${report.peakActiveConcurrency} / ${report.maxConcurrency}`, accent: 'var(--accent)' },
-    { label: '平均活跃并发', value: String(report.averageActiveConcurrency), accent: 'var(--ok)' },
-    { label: '峰值测试并发', value: `${report.peakTestConcurrency ?? 0} / ${report.maxConcurrentTestRuns ?? 2}`, accent: '#a855f7' },
-    { label: '平均测试并发', value: String(report.averageTestConcurrency ?? 0), accent: '#c084fc' },
-    { label: '峰值测试排队', value: `${report.peakQueuedTestCount ?? 0} (均 ${report.averageQueuedTestCount ?? 0})`, accent: '#ec4899' },
-    { label: '窗口内工单数', value: String(report.tasks.length), accent: 'var(--text)' },
-    ...report.stageSummaries
-      .filter(s => ['Queued', 'Planning', 'PlanReady', 'Running', 'Waiting', 'MergeQueued'].includes(s.status))
-      .map(s => ({
-        label: `${STATUS_LABELS[s.status] || s.status} 平均耗时`,
-        value: `${formatDuration(s.averageSeconds)} (${s.spanCount}次)`,
-        accent: STAGE_COLORS[s.status] || 'var(--text-muted)'
-      }))
-  ];
+  if (savedWindowKey !== windowKey || viewEndMs <= viewStartMs || viewStartMs < fullStartMs - 60_000 || viewEndMs > fullEndMs + 300_000) {
+    savedWindowKey = windowKey;
+    viewStartMs = fullStartMs;
+    viewEndMs = fullEndMs;
+  } else if (Math.abs(viewEndMs - fullEndMs) < 30_000 && Math.abs(viewStartMs - fullStartMs) < 30_000) {
+    viewStartMs = fullStartMs;
+    viewEndMs = fullEndMs;
+  }
 
-  const nowMs = Date.now();
-  const rowsHtml = report.tasks.length === 0
-    ? '<div class="empty-col" style="padding:24px;text-align:center;">当前筛选时间窗口内暂无工单阶段耗时记录。</div>'
-    : report.tasks.map(row => {
-        const tagPills = row.tagIds.map(id => {
-          const tg = tagById.get(id);
-          return tg ? `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>` : '';
-        }).join('');
-
-        const bars = row.spans.map(sp => {
-          const sMs = Math.max(startMs, new Date(sp.startedAtUtc).getTime());
-          const eMs = Math.min(endMs, sp.endedAtUtc ? new Date(sp.endedAtUtc).getTime() : nowMs);
-          if (eMs <= sMs) return '';
-          const leftPct = ((sMs - startMs) / spanMs) * 100;
-          const widthPct = Math.max(0.5, ((eMs - sMs) / spanMs) * 100);
-          const color = STAGE_COLORS[sp.status] || '#64748b';
-          const durSec = Math.max(0, (eMs - sMs) / 1000);
-          const tooltip = `${STATUS_LABELS[sp.status] || sp.status}（第 ${sp.attempt} 次）\n${formatTime(sp.startedAtUtc)} ~ ${sp.endedAtUtc ? formatTime(sp.endedAtUtc) : '进行中'}\n耗时：${formatDuration(durSec)}${sp.note ? `\n说明：${sp.note}` : ''}`;
-          return `<div class="gantt-seg" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%;background:${color};" title="${esc(tooltip)}"></div>`;
-        }).join('');
-
-        return `
-          <div class="gantt-row" data-task-id="${row.taskId}">
-            <div class="gantt-label">
-              <div class="gantt-title">
-                <span class="task-id">#${row.taskId}</span>
-                <span>${esc(row.title)}</span>
-              </div>
-              <div class="gantt-sub">
-                <span class="status-badge st-${esc(row.currentStatus)}">${esc(STATUS_LABELS[row.currentStatus] || row.currentStatus)}</span>
-                <span class="task-id">${esc(row.model)}</span>
-                ${tagPills}
-              </div>
-            </div>
-            <div class="gantt-track">${bars}</div>
-          </div>
-        `;
-      }).join('');
-
-  const legendItems = ['Queued', 'Planning', 'PlanReady', 'Running', 'Waiting', 'MergeQueued', 'Failed'].map(st => `
-    <span class="legend-item">
-      <i class="legend-dot" style="background:${STAGE_COLORS[st]};"></i>
-      ${esc(STATUS_LABELS[st])}
-    </span>
-  `).join('');
+  const excludedCount = report.excludedArchivedTaskCount ?? 0;
+  const archivedNoticeHtml = callbacks.includeArchived
+    ? `<span class="tl-archived-notice">已包含历史归档工单 <button type="button" class="btn btn-xs" id="tlToggleArchivedBtn">恢复隐藏归档</button></span>`
+    : excludedCount > 0
+      ? `<span class="tl-archived-notice">已隐藏 ${excludedCount} 条已归档工单 <button type="button" class="btn btn-xs" id="tlToggleArchivedBtn">纳入复盘历史并发</button></span>`
+      : '';
 
   const seriesLegendHtml = SERIES_CONFIGS.map(cfg => {
     const hiddenCls = hiddenSeries.has(cfg.key) ? 'is-hidden' : '';
     return `
-      <button type="button" class="legend-item legend-toggle ${hiddenCls}" data-series-toggle="${cfg.key}" title="点击显示/隐藏该曲线">
+      <button type="button" class="legend-item legend-toggle ${hiddenCls}" data-series-toggle="${cfg.key}" title="点击开关该曲线">
         <i class="${cfg.swatchClass}" style="border-top-color:${cfg.color};"></i>
         <span>${esc(cfg.label)}</span>
       </button>
     `;
   }).join('');
 
+  const stageLegendHtml = ['Queued', 'Planning', 'PlanReady', 'Running', 'Waiting', 'MergeQueued', 'Failed'].map(st => `
+    <span class="legend-item">
+      <i class="legend-dot" style="background:${STAGE_COLORS[st]};"></i>
+      ${esc(STATUS_LABELS[st])}
+    </span>
+  `).join('');
+
   container.innerHTML = `
-    <section class="kpi-grid">
-      ${kpiCards.map(c => `
-        <div class="kpi-card">
-          <div class="kpi-label">${esc(c.label)}</div>
-          <div class="kpi-value" style="color:${c.accent};">${esc(c.value)}</div>
-        </div>
-      `).join('')}
+    <section class="tl-kpi-strip">
+      <div class="tl-kpi-items">
+        <span class="tl-kpi-item">峰值活跃 <strong style="color:var(--accent);">${report.peakActiveConcurrency} / ${report.maxConcurrency}</strong></span>
+        <span class="tl-kpi-item">均值活跃 <strong style="color:var(--ok);">${report.averageActiveConcurrency}</strong></span>
+        <span class="tl-kpi-item">峰值测试 <strong style="color:var(--purple);">${report.peakTestConcurrency ?? 0} / ${report.maxConcurrentTestRuns ?? 1}</strong></span>
+        <span class="tl-kpi-item">峰值测试排队 <strong style="color:#ec4899;">${report.peakQueuedTestCount ?? 0}</strong> <span class="text-faint">(均 ${report.averageQueuedTestCount ?? 0})</span></span>
+        <span class="tl-kpi-item">工单数 <strong>${report.tasks.length}</strong></span>
+      </div>
+      ${archivedNoticeHtml}
     </section>
 
-    <section class="timeline-card">
-      <div class="timeline-card-header">
-        <div>
-          <h3>时间 - 并行度趋势</h3>
-          <span class="task-id">${formatShortTime(report.windowStartUtc)} ～ ${formatShortTime(report.windowEndUtc)} · 重叠数值自动分轨错位，点击图例可开关曲线</span>
-        </div>
+    <section class="tl-workspace" id="tlWorkspace">
+      <div class="tl-toolbar">
         <div class="legend-bar">
           ${seriesLegendHtml}
-          <span class="legend-item"><i class="legend-dash"></i>并发上限(${report.maxConcurrency})</span>
+          <span class="legend-item"><i class="legend-dash"></i>上限(${report.maxConcurrency})</span>
+        </div>
+        <div class="action-bar" style="gap:5px;">
+          <div class="view-switch">
+            <button type="button" class="view-btn ${chartMode === 'full' ? 'active' : ''}" data-chart-mode="full">曲线展开</button>
+            <button type="button" class="view-btn ${chartMode === 'mini' ? 'active' : ''}" data-chart-mode="mini">迷你</button>
+            <button type="button" class="view-btn ${chartMode === 'collapsed' ? 'active' : ''}" data-chart-mode="collapsed">收起</button>
+          </div>
         </div>
       </div>
-      <div class="chart-wrap" id="concurrencyChartWrap"></div>
+
+      <div class="tl-split-row tl-chart-band ${chartMode === 'mini' ? 'is-mini' : chartMode === 'collapsed' ? 'is-collapsed' : ''}" id="tlChartBand">
+        <div class="tl-left-col tl-yaxis-col" id="tlYAxisCol"></div>
+        <div class="tl-right-col">
+          <div class="tl-chart-wrap" id="tlChartWrap"></div>
+        </div>
+      </div>
+
+      <div class="tl-split-row tl-axis-band">
+        <div class="tl-left-col">
+          <div class="tl-zoom-controls">
+            <span class="text-faint">时间轴</span>
+            <div class="action-bar" style="gap:3px;">
+              <button type="button" class="btn btn-xs" id="tlZoomOutBtn" title="缩小时间窗口">−</button>
+              <button type="button" class="btn btn-xs" id="tlZoomInBtn" title="放大时间窗口">+</button>
+              <button type="button" class="btn btn-xs" id="tlZoomResetBtn" title="重置为完整窗口（也可双击刻度尺）">全部</button>
+            </div>
+          </div>
+        </div>
+        <div class="tl-right-col tl-axis-track" id="tlTopAxisTrack" title="拖拽平移时间轴，Ctrl+滚轮缩放，双击重置">
+          <div id="tlTopTicks"></div>
+          <div id="tlCrosshairPill" class="tl-crosshair-pill hidden"></div>
+        </div>
+      </div>
+
+      <div class="tl-body-wrap" id="tlBodyWrap">
+        <div class="tl-scroll" id="tlScroll">
+          <div id="tlRowsHost"></div>
+        </div>
+      </div>
+
+      <div class="tl-split-row tl-axis-band tl-axis-band-bottom">
+        <div class="tl-left-col" style="justify-content:space-between;">
+          <span class="text-faint">共 ${report.tasks.length} 条工单</span>
+          <span class="text-faint">点击行看详情</span>
+        </div>
+        <div class="tl-right-col tl-axis-track" id="tlBottomAxisTrack">
+          <div id="tlBottomTicks"></div>
+        </div>
+      </div>
+
+      <div id="tlCrosshairLine" class="tl-crosshair-line hidden"></div>
+      <div id="tlChartTooltip" class="chart-tooltip hidden"></div>
     </section>
 
-    <section class="timeline-card">
-      <div class="timeline-card-header">
-        <h3>工单阶段耗时甘特条（点击工单查看详情）</h3>
-        <div class="legend-bar">${legendItems}</div>
-      </div>
-      <div class="gantt-axis">
-        <div class="gantt-axis-spacer"></div>
-        <div class="gantt-axis-ticks">
-          <span>${formatShortTime(report.windowStartUtc)}</span>
-          <span>${formatShortTime(new Date(startMs + spanMs * 0.25).toISOString())}</span>
-          <span>${formatShortTime(new Date(startMs + spanMs * 0.5).toISOString())}</span>
-          <span>${formatShortTime(new Date(startMs + spanMs * 0.75).toISOString())}</span>
-          <span>${formatShortTime(report.windowEndUtc)}</span>
-        </div>
-      </div>
-      <div class="gantt-list">${rowsHtml}</div>
-    </section>
+    <div class="legend-bar" style="padding:0 4px;flex-shrink:0;">
+      <span class="text-faint">阶段图例：</span>
+      ${stageLegendHtml}
+    </div>
   `;
 
-  const chartWrap = container.querySelector<HTMLElement>('#concurrencyChartWrap');
-  const redrawChart = () => {
-    if (!chartWrap) return;
-    const measuredWidth = Math.floor(chartWrap.clientWidth || container.clientWidth - 52 || 920);
-    const chartWidth = Math.max(460, measuredWidth);
-    mountConcurrencyChart(chartWrap, report, startMs, endMs, chartWidth);
+  const workspaceEl = container.querySelector<HTMLElement>('#tlWorkspace')!;
+  const chartBandEl = container.querySelector<HTMLElement>('#tlChartBand')!;
+  const yAxisColEl = container.querySelector<HTMLElement>('#tlYAxisCol')!;
+  const chartWrapEl = container.querySelector<HTMLElement>('#tlChartWrap')!;
+  const topAxisTrackEl = container.querySelector<HTMLElement>('#tlTopAxisTrack')!;
+  const topTicksEl = container.querySelector<HTMLElement>('#tlTopTicks')!;
+  const bottomTicksEl = container.querySelector<HTMLElement>('#tlBottomTicks')!;
+  const scrollEl = container.querySelector<HTMLElement>('#tlScroll')!;
+  const rowsHostEl = container.querySelector<HTMLElement>('#tlRowsHost')!;
+  const crosshairLineEl = container.querySelector<HTMLElement>('#tlCrosshairLine')!;
+  const crosshairPillEl = container.querySelector<HTMLElement>('#tlCrosshairPill')!;
+  const tooltipEl = container.querySelector<HTMLElement>('#tlChartTooltip')!;
+
+  const nowMs = Date.now();
+  const series = report.concurrencySeries || [];
+  const pointTimes = series.map(p => new Date(p.atUtc).getTime());
+
+  let currentTicks: AxisTick[] = [];
+
+  const getTrackRect = () => topAxisTrackEl.getBoundingClientRect();
+  const getRowHeight = () => (window.innerWidth <= 640 ? 60 : 44);
+
+  const renderAxisTicks = () => {
+    const width = Math.max(240, topAxisTrackEl.clientWidth || 640);
+    currentTicks = computeNiceTicks(viewStartMs, viewEndMs, width);
+    const ticksHtml = currentTicks.map((tk, idx) => {
+      const edgeCls = idx === 0 && tk.pct < 4 ? 'is-first' : idx === currentTicks.length - 1 && tk.pct > 96 ? 'is-last' : '';
+      return `<span class="tl-tick-label ${edgeCls}" style="left:${tk.pct.toFixed(3)}%;">${esc(tk.label)}</span>`;
+    }).join('');
+    topTicksEl.innerHTML = ticksHtml;
+    bottomTicksEl.innerHTML = ticksHtml;
   };
+
+  const renderChart = () => {
+    if (chartMode === 'collapsed') return;
+    const width = Math.max(240, Math.floor(chartWrapEl.clientWidth || topAxisTrackEl.clientWidth || 640));
+    const height = chartMode === 'mini' ? 64 : 154;
+    const padT = 10;
+    const padB = 8;
+    const plotH = Math.max(24, height - padT - padB);
+    const spanMs = Math.max(1, viewEndMs - viewStartMs);
+
+    const visibleConfigs = SERIES_CONFIGS.filter(cfg => !hiddenSeries.has(cfg.key));
+    const maxSeriesVal = series.reduce(
+      (m, p) => Math.max(
+        m,
+        p.activeExecutionCount,
+        p.activeTestCount ?? 0,
+        p.queuedTestCount ?? 0,
+        p.waitingCount,
+        p.mergeQueuedCount,
+        p.planReadyCount
+      ),
+      0
+    );
+    const maxY = Math.max(report.maxConcurrency + 1, (report.maxConcurrentTestRuns ?? 0) + 1, maxSeriesVal + 1, 2);
+
+    const xOfMs = (ms: number) => ((ms - viewStartMs) / spanMs) * width;
+    const yOfVal = (v: number) => padT + plotH - (v / maxY) * plotH;
+
+    yAxisColEl.innerHTML = `<span>${maxY}</span>${chartMode === 'full' ? `<span>${Math.round(maxY / 2)}</span>` : ''}<span>0</span>`;
+
+    const pixelsPerUnit = plotH / maxY;
+    const laneGap = Math.min(3.2, Math.max(1.8, pixelsPerUnit * 0.22));
+    const minY = padT + 2;
+    const maxBaselineY = padT + plotH - 1.5;
+
+    const laneYBySeries = new Map<SeriesKey, number[]>();
+    for (const cfg of visibleConfigs) laneYBySeries.set(cfg.key, new Array<number>(series.length));
+
+    for (let i = 0; i < series.length; i++) {
+      const point = series[i];
+      const groupsByValue = new Map<number, SeriesConfig[]>();
+      for (const cfg of visibleConfigs) {
+        const val = cfg.pick(point);
+        const list = groupsByValue.get(val) || [];
+        list.push(cfg);
+        groupsByValue.set(val, list);
+      }
+      for (const [val, group] of groupsByValue.entries()) {
+        const baseY = yOfVal(val);
+        const count = group.length;
+        for (let idx = 0; idx < count; idx++) {
+          let adjustedY = baseY;
+          if (count > 1) {
+            adjustedY = val === 0
+              ? maxBaselineY - (count - 1 - idx) * laneGap
+              : baseY + (idx - (count - 1) / 2) * laneGap;
+          } else if (val === 0) {
+            adjustedY = maxBaselineY;
+          }
+          laneYBySeries.get(group[idx].key)![i] = Math.max(minY, Math.min(maxBaselineY, adjustedY));
+        }
+      }
+    }
+
+    const buildPath = (cfg: SeriesConfig): string => {
+      if (series.length === 0) return '';
+      const ys = laneYBySeries.get(cfg.key);
+      if (!ys || ys.length === 0) return '';
+      let d = `M ${xOfMs(pointTimes[0]).toFixed(1)} ${ys[0].toFixed(1)}`;
+      for (let i = 1; i < series.length; i++) {
+        const prevY = ys[i - 1].toFixed(1);
+        const curX = xOfMs(pointTimes[i]).toFixed(1);
+        const curY = ys[i].toFixed(1);
+        d += ` L ${curX} ${prevY} L ${curX} ${curY}`;
+      }
+      return d;
+    };
+
+    const buildArea = (): string => {
+      if (series.length === 0 || hiddenSeries.has('active')) return '';
+      let d = `M ${xOfMs(pointTimes[0]).toFixed(1)} ${yOfVal(series[0].activeExecutionCount).toFixed(1)}`;
+      for (let i = 1; i < series.length; i++) {
+        const prevY = yOfVal(series[i - 1].activeExecutionCount).toFixed(1);
+        const curX = xOfMs(pointTimes[i]).toFixed(1);
+        const curY = yOfVal(series[i].activeExecutionCount).toFixed(1);
+        d += ` L ${curX} ${prevY} L ${curX} ${curY}`;
+      }
+      const lastX = xOfMs(pointTimes[series.length - 1]).toFixed(1);
+      const firstX = xOfMs(pointTimes[0]).toFixed(1);
+      const baseY = (padT + plotH).toFixed(1);
+      return `${d} L ${lastX} ${baseY} L ${firstX} ${baseY} Z`;
+    };
+
+    const gridVLines = currentTicks
+      .map(tk => {
+        const x = (tk.pct / 100) * width;
+        return `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${(padT + plotH).toFixed(1)}" stroke="currentColor" stroke-opacity="0.07" stroke-width="1" />`;
+      })
+      .join('');
+
+    const gridHLines = [0, Math.round(maxY / 2), maxY]
+      .filter((v, i, arr) => arr.indexOf(v) === i)
+      .map(v => {
+        const y = yOfVal(v);
+        return `<line x1="0" y1="${y.toFixed(1)}" x2="${width}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.1" stroke-width="1" />`;
+      })
+      .join('');
+
+    const maxLineY = yOfVal(report.maxConcurrency);
+    const areaPath = buildArea();
+    const pathsHtml = visibleConfigs.map(cfg => {
+      const d = buildPath(cfg);
+      if (!d) return '';
+      const dash = cfg.dashArray ? ` stroke-dasharray="${cfg.dashArray}"` : '';
+      return `<path d="${d}" fill="none" stroke="${cfg.color}" stroke-width="${cfg.strokeWidth}"${dash} stroke-linejoin="round" stroke-linecap="round" />`;
+    }).join('');
+
+    chartWrapEl.innerHTML = `
+      <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" class="concurrency-svg" preserveAspectRatio="none">
+        ${gridHLines}
+        ${gridVLines}
+        <line x1="0" y1="${maxLineY.toFixed(1)}" x2="${width}" y2="${maxLineY.toFixed(1)}" stroke="#f26874" stroke-dasharray="5 4" stroke-width="1.2" />
+        ${areaPath ? `<path d="${areaPath}" fill="rgba(94,139,255,0.14)" />` : ''}
+        ${pathsHtml}
+      </svg>
+    `;
+  };
+
+  const renderGanttRows = () => {
+    const total = report.tasks.length;
+    if (total === 0) {
+      rowsHostEl.style.paddingTop = '0px';
+      rowsHostEl.style.paddingBottom = '0px';
+      rowsHostEl.innerHTML = '<div class="empty-col" style="padding:36px;">当前筛选时间窗口内暂无工单阶段记录。</div>';
+      return;
+    }
+
+    const rowHeight = getRowHeight();
+    const spanMs = Math.max(1, viewEndMs - viewStartMs);
+    const useVirtual = total > VIRTUAL_SCROLL_THRESHOLD;
+
+    let startIdx = 0;
+    let endIdx = total;
+    if (useVirtual) {
+      const viewportH = scrollEl.clientHeight || 480;
+      const visibleCount = Math.ceil(viewportH / rowHeight);
+      startIdx = Math.max(0, Math.floor(scrollEl.scrollTop / rowHeight) - 8);
+      endIdx = Math.min(total, startIdx + visibleCount + 16);
+      rowsHostEl.style.paddingTop = `${startIdx * rowHeight}px`;
+      rowsHostEl.style.paddingBottom = `${Math.max(0, total - endIdx) * rowHeight}px`;
+    } else {
+      rowsHostEl.style.paddingTop = '0px';
+      rowsHostEl.style.paddingBottom = '0px';
+    }
+
+    const gridLinesHtml = currentTicks
+      .map(tk => `<span class="gantt-gridline" style="left:${tk.pct.toFixed(3)}%;"></span>`)
+      .join('');
+
+    const slice = report.tasks.slice(startIdx, endIdx);
+    rowsHostEl.innerHTML = slice.map(row => {
+      const tagPills = row.tagIds.slice(0, 1).map(id => {
+        const tg = tagById.get(id);
+        return tg ? `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>` : '';
+      }).join('');
+
+      const bars = row.spans.map(sp => {
+        const rawStart = new Date(sp.startedAtUtc).getTime();
+        const rawEnd = sp.endedAtUtc ? new Date(sp.endedAtUtc).getTime() : nowMs;
+        if (rawEnd <= viewStartMs || rawStart >= viewEndMs) return '';
+        const sMs = Math.max(viewStartMs, rawStart);
+        const eMs = Math.min(viewEndMs, rawEnd);
+        if (eMs <= sMs) return '';
+        const leftPct = ((sMs - viewStartMs) / spanMs) * 100;
+        const widthPct = Math.max(0.45, ((eMs - sMs) / spanMs) * 100);
+        const color = STAGE_COLORS[sp.status] || '#64748b';
+        const durSec = Math.max(0, (rawEnd - rawStart) / 1000);
+        const tip = `${STATUS_LABELS[sp.status] || sp.status}（第 ${sp.attempt} 次）\n${formatTime(sp.startedAtUtc)} ~ ${sp.endedAtUtc ? formatTime(sp.endedAtUtc) : '进行中'}\n耗时：${formatDuration(durSec)}${sp.note ? `\n说明：${sp.note}` : ''}`;
+        return `<div class="gantt-seg" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%;background:${color};" title="${esc(tip)}"></div>`;
+      }).join('');
+
+      const keyCls = row.currentStatus === 'Failed' ? 'task-key-err' : row.currentStatus === 'PlanReady' ? 'task-key-warn' : '';
+      return `
+        <div class="gantt-row" data-task-id="${row.taskId}">
+          <div class="gantt-label">
+            <div class="gantt-title-line">
+              <span class="task-key task-key-sm ${keyCls}">#${row.taskId}</span>
+              <span class="gantt-title" title="${esc(row.title)}">${esc(row.title)}</span>
+            </div>
+            <div class="gantt-sub">
+              <span class="status-badge st-${esc(row.currentStatus)}" style="padding:1px 6px;font-size:10px;">${esc(STATUS_LABELS[row.currentStatus] || row.currentStatus)}</span>
+              ${tagPills}
+            </div>
+          </div>
+          <div class="gantt-track">
+            ${gridLinesHtml}
+            <div class="gantt-bar-wrap">${bars}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+  };
+
+  const redrawAll = () => {
+    renderAxisTicks();
+    renderChart();
+    renderGanttRows();
+  };
+
+  const updateCrosshair = (clientX: number, showSeriesTooltip: boolean) => {
+    const trackRect = getTrackRect();
+    const wsRect = workspaceEl.getBoundingClientRect();
+    if (trackRect.width <= 0) return;
+
+    const relX = clientX - trackRect.left;
+    if (relX < 0 || relX > trackRect.width) {
+      hideCrosshair();
+      return;
+    }
+
+    const lineXInWorkspace = (trackRect.left - wsRect.left) + relX;
+    const topOfAxisOrChart = (chartMode === 'collapsed' ? topAxisTrackEl : chartBandEl).getBoundingClientRect().top - wsRect.top;
+    const bottomOfScroll = scrollEl.getBoundingClientRect().bottom - wsRect.top;
+
+    crosshairLineEl.style.top = `${Math.max(0, Math.round(topOfAxisOrChart))}px`;
+    crosshairLineEl.style.height = `${Math.max(0, Math.round(bottomOfScroll - topOfAxisOrChart))}px`;
+    crosshairLineEl.style.transform = `translateX(${lineXInWorkspace.toFixed(1)}px)`;
+    crosshairLineEl.classList.remove('hidden');
+
+    const ratio = relX / trackRect.width;
+    const cursorMs = viewStartMs + ratio * (viewEndMs - viewStartMs);
+    crosshairPillEl.textContent = formatClockTimeWithSeconds(cursorMs);
+    const clampedPillX = Math.max(58, Math.min(trackRect.width - 58, relX));
+    crosshairPillEl.style.left = `${clampedPillX.toFixed(0)}px`;
+    crosshairPillEl.classList.remove('hidden');
+
+    if (showSeriesTooltip && series.length > 0 && chartMode !== 'collapsed') {
+      let pointIdx = 0;
+      for (let i = 0; i < pointTimes.length; i++) {
+        if (pointTimes[i] <= cursorMs) pointIdx = i;
+        else break;
+      }
+      const point = series[pointIdx];
+      const rows = SERIES_CONFIGS.map(cfg => `
+        <div class="chart-tooltip-row" ${hiddenSeries.has(cfg.key) ? 'style="opacity:0.4;"' : ''}>
+          <span class="chart-tooltip-name"><i class="legend-dot" style="background:${cfg.color};"></i>${esc(cfg.label)}</span>
+          <span class="chart-tooltip-val">${cfg.pick(point)}</span>
+        </div>
+      `).join('');
+      tooltipEl.innerHTML = `
+        <div class="chart-tooltip-time">${esc(formatClockTimeWithSeconds(cursorMs))}</div>
+        ${rows}
+      `;
+      tooltipEl.classList.remove('hidden');
+      const tipW = tooltipEl.offsetWidth || 180;
+      const chartTop = chartBandEl.getBoundingClientRect().top - wsRect.top + 8;
+      const prefLeft = lineXInWorkspace + 12;
+      const finalLeft = prefLeft + tipW > wsRect.width - 8
+        ? Math.max(8, lineXInWorkspace - tipW - 12)
+        : prefLeft;
+      tooltipEl.style.top = `${Math.round(chartTop)}px`;
+      tooltipEl.style.left = `${Math.round(finalLeft)}px`;
+    } else {
+      tooltipEl.classList.add('hidden');
+    }
+  };
+
+  const hideCrosshair = () => {
+    crosshairLineEl.classList.add('hidden');
+    crosshairPillEl.classList.add('hidden');
+    tooltipEl.classList.add('hidden');
+  };
+
+  const zoomAround = (factor: number, anchorRatio = 0.5) => {
+    const fullSpan = Math.max(60_000, fullEndMs - fullStartMs);
+    const curSpan = viewEndMs - viewStartMs;
+    const minSpan = Math.min(fullSpan, 60_000);
+    const nextSpan = Math.max(minSpan, Math.min(fullSpan, curSpan * factor));
+    const anchorMs = viewStartMs + curSpan * anchorRatio;
+    let nextStart = anchorMs - nextSpan * anchorRatio;
+    let nextEnd = nextStart + nextSpan;
+
+    if (nextStart < fullStartMs) {
+      nextStart = fullStartMs;
+      nextEnd = Math.min(fullEndMs, nextStart + nextSpan);
+    }
+    if (nextEnd > fullEndMs) {
+      nextEnd = fullEndMs;
+      nextStart = Math.max(fullStartMs, nextEnd - nextSpan);
+    }
+    viewStartMs = nextStart;
+    viewEndMs = nextEnd;
+    redrawAll();
+  };
+
+  const resetZoom = () => {
+    viewStartMs = fullStartMs;
+    viewEndMs = fullEndMs;
+    redrawAll();
+  };
+
+  const toggleArchivedBtn = container.querySelector<HTMLButtonElement>('#tlToggleArchivedBtn');
+  if (toggleArchivedBtn) toggleArchivedBtn.onclick = () => callbacks.onToggleIncludeArchived();
 
   container.querySelectorAll<HTMLButtonElement>('[data-series-toggle]').forEach(btn => {
     btn.onclick = () => {
@@ -225,271 +621,104 @@ export function renderTimelineView(
         hiddenSeries.add(key);
         btn.classList.add('is-hidden');
       }
-      redrawChart();
+      renderChart();
     };
   });
 
-  redrawChart();
-
-  if (chartWrap && typeof ResizeObserver !== 'undefined') {
-    let lastRenderedWidth = Math.floor(chartWrap.clientWidth);
-    activeChartResizeObserver = new ResizeObserver((entries) => {
-      const nextWidth = Math.floor(entries[0]?.contentRect.width || 0);
-      if (nextWidth > 0 && Math.abs(nextWidth - lastRenderedWidth) >= 8) {
-        lastRenderedWidth = nextWidth;
-        redrawChart();
-      }
-    });
-    activeChartResizeObserver.observe(chartWrap);
-  }
-
-  container.querySelectorAll<HTMLElement>('.gantt-row').forEach(el => {
-    el.onclick = () => onSelectTask(Number(el.dataset.taskId));
+  container.querySelectorAll<HTMLButtonElement>('[data-chart-mode]').forEach(btn => {
+    btn.onclick = () => {
+      chartMode = (btn.dataset.chartMode as ChartMode) || 'full';
+      container.querySelectorAll<HTMLButtonElement>('[data-chart-mode]').forEach(b => b.classList.toggle('active', b === btn));
+      chartBandEl.classList.toggle('is-mini', chartMode === 'mini');
+      chartBandEl.classList.toggle('is-collapsed', chartMode === 'collapsed');
+      redrawAll();
+    };
   });
-}
 
-function mountConcurrencyChart(
-  chartWrap: HTMLElement,
-  report: TimelineReport,
-  startMs: number,
-  endMs: number,
-  width: number
-): void {
-  const height = 210;
-  const padL = 40;
-  const padR = 18;
-  const padT = 16;
-  const padB = 30;
-  const plotW = Math.max(120, width - padL - padR);
-  const plotH = height - padT - padB;
-  const spanMs = Math.max(1, endMs - startMs);
+  container.querySelector<HTMLButtonElement>('#tlZoomInBtn')!.onclick = () => zoomAround(0.6);
+  container.querySelector<HTMLButtonElement>('#tlZoomOutBtn')!.onclick = () => zoomAround(1.65);
+  container.querySelector<HTMLButtonElement>('#tlZoomResetBtn')!.onclick = () => resetZoom();
+  topAxisTrackEl.ondblclick = () => resetZoom();
 
-  const series = report.concurrencySeries || [];
-  const visibleConfigs = SERIES_CONFIGS.filter(cfg => !hiddenSeries.has(cfg.key));
-
-  const maxSeriesVal = series.reduce(
-    (m, p) => Math.max(
-      m,
-      p.activeExecutionCount,
-      p.activeTestCount ?? 0,
-      p.queuedTestCount ?? 0,
-      p.waitingCount,
-      p.mergeQueuedCount,
-      p.planReadyCount
-    ),
-    0
-  );
-  const maxY = Math.max(report.maxConcurrency + 1, (report.maxConcurrentTestRuns ?? 0) + 1, maxSeriesVal + 1, 2);
-
-  const xOfMs = (ms: number) => padL + ((ms - startMs) / spanMs) * plotW;
-  const yOfVal = (v: number) => padT + plotH - (v / maxY) * plotH;
-
-  // 单格像素高度决定重叠分轨间距，保证多条整数曲线重合时色带分明且不跨入相邻整数刻度。
-  const pixelsPerUnit = plotH / maxY;
-  const laneGap = Math.min(3.4, Math.max(2.0, pixelsPerUnit * 0.22));
-  const minY = padT + 2;
-  const maxBaselineY = padT + plotH - 1.5;
-
-  const pointTimes = series.map(p => new Date(p.atUtc).getTime());
-
-  // 为每个时间段上处于同一整数值的可见曲线分配独立微轨道 Y 坐标，避免完全重叠覆盖。
-  const laneYBySeries = new Map<SeriesKey, number[]>();
-  for (const cfg of visibleConfigs) {
-    laneYBySeries.set(cfg.key, new Array<number>(series.length));
-  }
-
-  for (let i = 0; i < series.length; i++) {
-    const point = series[i];
-    const groupsByValue = new Map<number, SeriesConfig[]>();
-    for (const cfg of visibleConfigs) {
-      const val = cfg.pick(point);
-      const list = groupsByValue.get(val) || [];
-      list.push(cfg);
-      groupsByValue.set(val, list);
-    }
-
-    for (const [val, group] of groupsByValue.entries()) {
-      const baseY = yOfVal(val);
-      const count = group.length;
-      for (let idx = 0; idx < count; idx++) {
-        let adjustedY = baseY;
-        if (count > 1) {
-          if (val === 0) {
-            // y=0 底线上的多条曲线向上依次错开，避免掉出 X 轴底边。
-            adjustedY = maxBaselineY - (count - 1 - idx) * laneGap;
-          } else {
-            const centeredIndex = idx - (count - 1) / 2;
-            adjustedY = baseY + centeredIndex * laneGap;
-          }
-        } else if (val === 0) {
-          adjustedY = maxBaselineY;
-        }
-        adjustedY = Math.max(minY, Math.min(maxBaselineY, adjustedY));
-        laneYBySeries.get(group[idx].key)![i] = adjustedY;
+  let dragStartX: number | null = null;
+  let dragOrigStart = 0;
+  let dragOrigEnd = 0;
+  topAxisTrackEl.onmousedown = (ev) => {
+    dragStartX = ev.clientX;
+    dragOrigStart = viewStartMs;
+    dragOrigEnd = viewEndMs;
+    const onMove = (moveEv: MouseEvent) => {
+      if (dragStartX === null) return;
+      const trackW = Math.max(1, topAxisTrackEl.clientWidth);
+      const dx = moveEv.clientX - dragStartX;
+      const span = dragOrigEnd - dragOrigStart;
+      const shiftMs = -(dx / trackW) * span;
+      let nextStart = dragOrigStart + shiftMs;
+      let nextEnd = dragOrigEnd + shiftMs;
+      if (nextStart < fullStartMs) {
+        nextStart = fullStartMs;
+        nextEnd = fullStartMs + span;
       }
-    }
-  }
-
-  const buildOffsetStepPath = (cfg: SeriesConfig): string => {
-    if (series.length === 0) return '';
-    const ys = laneYBySeries.get(cfg.key);
-    if (!ys || ys.length === 0) return '';
-
-    let d = `M ${xOfMs(pointTimes[0]).toFixed(1)} ${ys[0].toFixed(1)}`;
-    for (let i = 1; i < series.length; i++) {
-      const prevY = ys[i - 1].toFixed(1);
-      const curX = xOfMs(pointTimes[i]).toFixed(1);
-      const curY = ys[i].toFixed(1);
-      d += ` L ${curX} ${prevY} L ${curX} ${curY}`;
-    }
-    return d;
+      if (nextEnd > fullEndMs) {
+        nextEnd = fullEndMs;
+        nextStart = Math.max(fullStartMs, fullEndMs - span);
+      }
+      viewStartMs = nextStart;
+      viewEndMs = nextEnd;
+      redrawAll();
+    };
+    const onUp = () => {
+      dragStartX = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   };
 
-  const buildActiveAreaPath = (): string => {
-    if (series.length === 0 || hiddenSeries.has('active')) return '';
-    let d = `M ${xOfMs(pointTimes[0]).toFixed(1)} ${yOfVal(series[0].activeExecutionCount).toFixed(1)}`;
-    for (let i = 1; i < series.length; i++) {
-      const prevY = yOfVal(series[i - 1].activeExecutionCount).toFixed(1);
-      const curX = xOfMs(pointTimes[i]).toFixed(1);
-      const curY = yOfVal(series[i].activeExecutionCount).toFixed(1);
-      d += ` L ${curX} ${prevY} L ${curX} ${curY}`;
+  const handleWheelZoom = (ev: WheelEvent, requireCtrl: boolean) => {
+    if (requireCtrl && !ev.ctrlKey && !ev.metaKey) return;
+    ev.preventDefault();
+    const rect = getTrackRect();
+    const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) : 0.5;
+    zoomAround(ev.deltaY > 0 ? 1.35 : 0.74, ratio);
+  };
+  topAxisTrackEl.addEventListener('wheel', (ev) => handleWheelZoom(ev, false), { passive: false });
+  workspaceEl.addEventListener('wheel', (ev) => handleWheelZoom(ev, true), { passive: false });
+
+  chartWrapEl.onmousemove = (ev) => updateCrosshair(ev.clientX, true);
+  scrollEl.onmousemove = (ev) => updateCrosshair(ev.clientX, false);
+  workspaceEl.onmouseleave = () => hideCrosshair();
+
+  rowsHostEl.onclick = (ev) => {
+    const rowEl = (ev.target as HTMLElement).closest<HTMLElement>('.gantt-row');
+    if (rowEl && rowEl.dataset.taskId) {
+      callbacks.onSelectTask(Number(rowEl.dataset.taskId));
     }
-    const lastX = xOfMs(pointTimes[series.length - 1]).toFixed(1);
-    const firstX = xOfMs(pointTimes[0]).toFixed(1);
-    const baseY = (padT + plotH).toFixed(1);
-    return `${d} L ${lastX} ${baseY} L ${firstX} ${baseY} Z`;
   };
 
-  const yTicks: string[] = [];
-  const stepY = maxY > 8 ? Math.ceil(maxY / 5) : 1;
-  for (let v = 0; v <= maxY; v += stepY) {
-    const y = yOfVal(v);
-    yTicks.push(`
-      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-width="1" />
-      <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#93a0b8" font-size="11">${v}</text>
-    `);
+  scrollEl.onscroll = () => {
+    savedScrollTop = scrollEl.scrollTop;
+    if (report.tasks.length > VIRTUAL_SCROLL_THRESHOLD) {
+      renderGanttRows();
+    }
+  };
+
+  redrawAll();
+  scrollEl.scrollTop = savedScrollTop;
+  if (report.tasks.length > VIRTUAL_SCROLL_THRESHOLD && savedScrollTop > 0) {
+    renderGanttRows();
   }
 
-  const xTickCount = width >= 1400 ? 9 : width >= 960 ? 7 : width >= 620 ? 5 : 3;
-  const xTicks: string[] = [];
-  for (let idx = 0; idx < xTickCount; idx++) {
-    const frac = xTickCount === 1 ? 0 : idx / (xTickCount - 1);
-    const x = padL + frac * plotW;
-    const anchor = idx === 0 ? 'start' : idx === xTickCount - 1 ? 'end' : 'middle';
-    const label = formatShortTime(new Date(startMs + frac * spanMs).toISOString());
-    xTicks.push(`
-      <line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${(padT + plotH).toFixed(1)}" stroke="rgba(148,163,184,0.06)" stroke-width="1" />
-      <text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" fill="#93a0b8" font-size="11">${label}</text>
-    `);
-  }
-
-  const maxLineY = yOfVal(report.maxConcurrency);
-  const areaPath = buildActiveAreaPath();
-  const seriesPathsHtml = visibleConfigs.map(cfg => {
-    const d = buildOffsetStepPath(cfg);
-    if (!d) return '';
-    const dashAttr = cfg.dashArray ? ` stroke-dasharray="${cfg.dashArray}"` : '';
-    return `<path d="${d}" fill="none" stroke="${cfg.color}" stroke-width="${cfg.strokeWidth}"${dashAttr} stroke-linejoin="round" stroke-linecap="round" />`;
-  }).join('');
-
-  const hoverDotsHtml = visibleConfigs
-    .map(cfg => `<circle data-hover-dot="${cfg.key}" cx="0" cy="0" r="3.6" fill="${cfg.color}" stroke="#11151d" stroke-width="1.4" style="display:none;" />`)
-    .join('');
-
-  chartWrap.innerHTML = `
-    <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" class="concurrency-svg">
-      ${yTicks.join('')}
-      ${xTicks.join('')}
-      <line x1="${padL}" y1="${maxLineY.toFixed(1)}" x2="${width - padR}" y2="${maxLineY.toFixed(1)}" stroke="#ff7b86" stroke-dasharray="5 4" stroke-width="1.3" />
-      ${areaPath ? `<path d="${areaPath}" fill="rgba(79,140,255,0.16)" />` : ''}
-      ${seriesPathsHtml}
-      <line id="chartHoverLine" x1="0" y1="${padT}" x2="0" y2="${(padT + plotH).toFixed(1)}" stroke="rgba(232,237,247,0.42)" stroke-dasharray="3 3" stroke-width="1" style="display:none;" />
-      ${hoverDotsHtml}
-      <rect id="chartHoverOverlay" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
-    </svg>
-    <div id="chartTooltip" class="chart-tooltip hidden"></div>
-  `;
-
-  if (series.length === 0) {
-    return;
-  }
-
-  const overlay = chartWrap.querySelector<SVGRectElement>('#chartHoverOverlay');
-  const hoverLine = chartWrap.querySelector<SVGLineElement>('#chartHoverLine');
-  const tooltip = chartWrap.querySelector<HTMLDivElement>('#chartTooltip');
-  if (!overlay || !hoverLine || !tooltip) {
-    return;
-  }
-
-  const hideHover = () => {
-    hoverLine.style.display = 'none';
-    tooltip.classList.add('hidden');
-    chartWrap.querySelectorAll<SVGCircleElement>('[data-hover-dot]').forEach(dot => {
-      dot.style.display = 'none';
+  if (typeof ResizeObserver !== 'undefined') {
+    let lastW = Math.floor(topAxisTrackEl.clientWidth);
+    activeResizeObserver = new ResizeObserver(() => {
+      const nextW = Math.floor(topAxisTrackEl.clientWidth);
+      if (nextW > 0 && Math.abs(nextW - lastW) >= 6) {
+        lastW = nextW;
+        redrawAll();
+      }
     });
-  };
-
-  overlay.onmouseleave = hideHover;
-  overlay.onmousemove = (ev: MouseEvent) => {
-    const rect = overlay.getBoundingClientRect();
-    const relX = Math.max(0, Math.min(plotW, ev.clientX - rect.left));
-    const cursorMs = startMs + (relX / plotW) * spanMs;
-
-    // 阶梯图取不晚于 cursorMs 的最后一个采样点。
-    let pointIdx = 0;
-    for (let i = 0; i < pointTimes.length; i++) {
-      if (pointTimes[i] <= cursorMs) {
-        pointIdx = i;
-      } else {
-        break;
-      }
-    }
-
-    const point = series[pointIdx];
-    const lineX = padL + relX;
-    hoverLine.setAttribute('x1', lineX.toFixed(1));
-    hoverLine.setAttribute('x2', lineX.toFixed(1));
-    hoverLine.style.display = '';
-
-    for (const cfg of visibleConfigs) {
-      const dot = chartWrap.querySelector<SVGCircleElement>(`[data-hover-dot="${cfg.key}"]`);
-      const ys = laneYBySeries.get(cfg.key);
-      if (dot && ys) {
-        dot.setAttribute('cx', lineX.toFixed(1));
-        dot.setAttribute('cy', ys[pointIdx].toFixed(1));
-        dot.style.display = '';
-      }
-    }
-
-    const rows = SERIES_CONFIGS.map(cfg => {
-      const val = cfg.pick(point);
-      const dimmed = hiddenSeries.has(cfg.key) ? 'style="opacity:0.45;"' : '';
-      return `
-        <div class="chart-tooltip-row" ${dimmed}>
-          <span class="chart-tooltip-name">
-            <i class="legend-dot" style="background:${cfg.color};"></i>
-            ${esc(cfg.label)}
-          </span>
-          <span class="chart-tooltip-val">${val}</span>
-        </div>
-      `;
-    }).join('');
-
-    tooltip.innerHTML = `
-      <div class="chart-tooltip-time">${esc(formatTime(new Date(cursorMs).toISOString()))}</div>
-      ${rows}
-      <div class="chart-tooltip-row" style="margin-top:3px;color:var(--text-muted);">
-        <span>并发上限</span>
-        <span class="chart-tooltip-val">${report.maxConcurrency}</span>
-      </div>
-    `;
-    tooltip.classList.remove('hidden');
-
-    const tipWidth = tooltip.offsetWidth || 190;
-    const preferredLeft = lineX + 12;
-    const finalLeft = preferredLeft + tipWidth > width - 6
-      ? Math.max(padL + 4, lineX - tipWidth - 12)
-      : preferredLeft;
-    tooltip.style.left = `${finalLeft.toFixed(0)}px`;
-  };
+    activeResizeObserver.observe(topAxisTrackEl);
+  }
 }

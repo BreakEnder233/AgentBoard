@@ -157,6 +157,16 @@ export interface TestRunStepResult {
   outputSnippet?: string;
 }
 
+export interface TestRunStepPlanItem {
+  index: number;
+  command: string;
+  shortLabel: string;
+  status: 'Pending' | 'Running' | 'Succeeded' | 'Failed' | 'Skipped' | string;
+  actualDurationMs?: number | null;
+  estimatedDurationMs?: number | null;
+  exitCode?: number | null;
+}
+
 export interface TestRunRecord {
   runId: string;
   taskId: number;
@@ -170,6 +180,9 @@ export interface TestRunRecord {
   completedStepCount?: number;
   currentStepIndex?: number;
   currentStepCommand?: string | null;
+  currentStepStartedAtUtc?: string | null;
+  estimatedTotalMs?: number | null;
+  estimatedRemainingMs?: number | null;
   enqueuedAtUtc?: string;
   startedAtUtc?: string | null;
   completedAtUtc?: string | null;
@@ -178,6 +191,49 @@ export interface TestRunRecord {
   errorMessage?: string | null;
   logFilePath?: string | null;
   steps?: TestRunStepResult[];
+  plannedSteps?: TestRunStepPlanItem[];
+}
+
+export interface ActiveMergeStatus {
+  taskId: number;
+  taskTitle: string;
+  stage: string;
+  stageLabel: string;
+  stageIndex: number;
+  totalStages: number;
+  startedAtUtc: string;
+  stageStartedAtUtc: string;
+  detailNote?: string | null;
+  reusedVerifiedRunId?: string | null;
+  verifyRunId?: string | null;
+  estimatedRemainingMs?: number | null;
+}
+
+export interface MergeQueueEntrySnapshot {
+  taskId: number;
+  taskTitle: string;
+  queuePosition: number;
+  priority: number;
+  enqueuedAtUtc?: string | null;
+  retryCount: number;
+  upstreamConflictRetryCount: number;
+  blockedByMergeLock: boolean;
+  likelyReusableVerification: boolean;
+  estimatedWaitMs?: number | null;
+}
+
+export interface MergeQueueSnapshot {
+  queuesPaused: boolean;
+  mergeLockTaskId?: number | null;
+  active?: ActiveMergeStatus | null;
+  queued: MergeQueueEntrySnapshot[];
+}
+
+export interface ArchivedTasksPage {
+  totalCount: number;
+  offset: number;
+  limit: number;
+  tasks: TaskItem[];
 }
 
 export interface TestQueueSnapshot {
@@ -198,10 +254,14 @@ export interface BoardPayload {
     maxConcurrentTestRuns?: number;
     testMaxCpuCores?: number;
     totalLogicalProcessors?: number;
+    queuesPaused?: boolean;
+    activeMergeTaskId?: number | null;
     mergeLockTaskId?: number | null;
     activeSlotCount: number;
     dispatchPaused: boolean;
     totalTaskCount: number;
+    activeTotalTaskCount?: number;
+    archivedTaskCount?: number;
     tasks: TaskItem[];
     tags: TagItem[];
     scheduledTasks: ScheduledTaskItem[];
@@ -217,6 +277,7 @@ export interface BoardPayload {
   connectedMergeWaiterTaskIds?: number[];
   pendingMergeRetryTaskIds?: number[];
   testQueue?: TestQueueSnapshot | null;
+  mergeQueue?: MergeQueueSnapshot | null;
   config: {
     defaultAdapter: string;
     defaultModel: string;
@@ -263,6 +324,7 @@ export interface TimelineReport {
   averageTestConcurrency?: number;
   peakQueuedTestCount?: number;
   averageQueuedTestCount?: number;
+  excludedArchivedTaskCount?: number;
   concurrencySeries: Array<{
     atUtc: string;
     activeExecutionCount: number;

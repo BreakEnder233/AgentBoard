@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
@@ -16,18 +17,21 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     private readonly GitCommitInspector _commitInspector;
     private readonly ITestSlotCoordinator? _testSlotCoordinator;
     private readonly BoardRuntimeController? _runtimeController;
+    private readonly IMergeProgressObserver? _mergeProgressObserver;
     private readonly SemaphoreSlim _gitMutationLock = new(1, 1);
 
     public GitWorkspaceManager(
         BoardProjectConfig config,
         IProcessRunner processRunner,
         ITestSlotCoordinator? testSlotCoordinator = null,
-        BoardRuntimeController? runtimeController = null)
+        BoardRuntimeController? runtimeController = null,
+        IMergeProgressObserver? mergeProgressObserver = null)
     {
         _config = config;
         _processRunner = processRunner;
         _testSlotCoordinator = testSlotCoordinator;
         _runtimeController = runtimeController;
+        _mergeProgressObserver = mergeProgressObserver;
         _commitInspector = new GitCommitInspector(config, processRunner);
     }
 
@@ -180,6 +184,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
         try
         {
+            _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CheckingWorkspace, "检查分支与工作区干净状态");
             if (string.IsNullOrWhiteSpace(task.BranchName) || string.IsNullOrWhiteSpace(task.WorktreePath))
             {
                 return Fail(Enum_MergeFailureKind.WorkspaceInvalid, "工单尚未绑定有效分支或 Worktree，无法执行合并。", string.Empty);
@@ -206,6 +211,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 }
             }
 
+            _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.FetchingBase, $"同步基线分支 {_config.BaseBranch}");
             (string baseRef, bool hasRemote) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
             logBuilder.AppendLine($"[合并基线] {baseRef}（远端：{(hasRemote ? _config.RemoteName : "无")}）");
 
@@ -217,6 +223,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 return Fail(Enum_MergeFailureKind.WorkspaceInvalid, "任务分支相对主分支没有任何新提交。", logBuilder.ToString(), baseHeadHash);
             }
 
+            _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.Rebasing, $"变基到 {baseRef}");
             Directory.CreateDirectory(_config.ResolveWorktreeRootPath());
             if (Directory.Exists(mergeWorktreePath))
             {
@@ -256,6 +263,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 .ToList();
             if (verifyCommands.Count > 0)
             {
+                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CheckingReuse, "校验已通过的托管测试结果");
                 string mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
                 string? reusedRunId = null;
                 bool canReuseVerifiedResult = _testSlotCoordinator is not null &&
@@ -266,9 +274,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 {
                     string shortTree = taskTreeHash[..Math.Min(12, taskTreeHash.Length)];
                     logBuilder.AppendLine($"[验证复用] 任务分支代码树 {shortTree} 已通过托管测试 #{reusedRunId}（预设：{task.VerifyPreset}），且变基到 {baseRef} 无代码文件冲突，跳过重复验证。");
+                    _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CheckingReuse, $"命中已验证结果 {reusedRunId}，跳过重跑", reusedVerifiedRunId: reusedRunId);
                 }
                 else
                 {
+                    _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.WaitingVerifySlot, $"申请验证槽位（共 {verifyCommands.Count} 步）");
+
                     async Task<MergeExecutionResult?> RunVerifyCommandsAsync(
                         CancellationToken ct,
                         Action<int, int, string>? reportProgress)
@@ -280,6 +291,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                             _processRunner,
                             ct).ConfigureAwait(false);
 
+                        string? activeVerifyRunId = _testSlotCoordinator?.GetActiveMergeVerifyRunId(task.Id);
+                        _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.Verifying, $"执行合并验证（共 {expandedSteps.Count} 步）", verifyRunId: activeVerifyRunId);
+
                         for (int i = 0; i < expandedSteps.Count; i++)
                         {
                             ExpandedVerifyStep step = expandedSteps[i];
@@ -289,6 +303,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                                 _config,
                                 _runtimeController?.EffectiveTestMaxCpuCores);
                             logBuilder.AppendLine($"[验证] {step.DisplayCommand}");
+                            Stopwatch sw = Stopwatch.StartNew();
                             CommandExecutionResult verifyResult = step.ShellCommand is not null
                                 ? await _processRunner.RunShellCommandAsync(
                                     step.ShellCommand,
@@ -303,6 +318,16 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                                     TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
                                     executionOptions,
                                     ct).ConfigureAwait(false);
+                            sw.Stop();
+
+                            _testSlotCoordinator?.RecordExternalVerifyStepResult(task.Id, new TestRunStepResult
+                            {
+                                Command = step.DisplayCommand,
+                                ExitCode = verifyResult.ExitCode,
+                                Succeeded = verifyResult.Succeeded,
+                                DurationMs = sw.ElapsedMilliseconds,
+                                OutputSnippet = TrimSnippet(verifyResult.CombinedOutput)
+                            });
 
                             if (!string.IsNullOrWhiteSpace(verifyResult.CombinedOutput))
                             {
@@ -336,6 +361,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 }
             }
 
+            _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.PushingAndFastForwarding, hasRemote && _config.AutoPush ? $"推送到 {_config.RemoteName}/{_config.BaseBranch}" : $"快进本地 {_config.BaseBranch}");
             string mergedCommitHash = await RequireGitOutputAsync(["rev-parse", "HEAD"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
             bool pushedToRemote = false;
             bool localBaseBranchUpdated;

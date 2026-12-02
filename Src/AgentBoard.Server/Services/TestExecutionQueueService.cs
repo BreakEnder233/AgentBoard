@@ -28,6 +28,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private readonly ILogger<TestExecutionQueueService> _logger;
     private readonly ITaskTimelineRepository? _timelineRepository;
     private readonly ITestQueueStateRepository? _stateRepository;
+    private readonly TestDurationStatsService? _durationStats;
     private readonly Lock _syncRoot = new();
     private readonly List<TestQueueEntry> _queued = [];
     private readonly Dictionary<string, TestQueueEntry> _running = new(StringComparer.OrdinalIgnoreCase);
@@ -41,7 +42,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         BoardChangeNotifier notifier,
         ILogger<TestExecutionQueueService> logger,
         ITaskTimelineRepository? timelineRepository = null,
-        ITestQueueStateRepository? stateRepository = null)
+        ITestQueueStateRepository? stateRepository = null,
+        TestDurationStatsService? durationStats = null)
     {
         _boardService = boardService;
         _processRunner = processRunner;
@@ -49,6 +51,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         _logger = logger;
         _timelineRepository = timelineRepository;
         _stateRepository = stateRepository;
+        _durationStats = durationStats;
         RestorePersistedState();
     }
 
@@ -142,6 +145,15 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     {
         string runId = BuildRunId(taskId, prefix: "merge");
         string resolvedPreset = string.IsNullOrWhiteSpace(verifyPreset) ? BoardCoreConsts.VERIFY_PRESET_DEFAULT : verifyPreset.Trim();
+        List<TestRunStepSpec> plannedSteps = _boardService.Config
+            .ResolveVerifyCommands(resolvedPreset)
+            .Where(cmd => !string.IsNullOrWhiteSpace(cmd))
+            .Select(cmd => new TestRunStepSpec
+            {
+                DisplayCommand = cmd.Trim(),
+                ShellCommand = cmd.Trim()
+            })
+            .ToList();
         TestQueueEntry entry = new(
             runId,
             taskId,
@@ -151,7 +163,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             filter: null,
             workingDirectory: _boardService.Config.RepositoryRoot,
             priority: BoardCoreConsts.TEST_PRIORITY_MERGE_VERIFY,
-            steps: [],
+            steps: plannedSteps,
             enqueuedAtUtc: DateTimeOffset.UtcNow,
             isExternalSlotLease: true);
 
@@ -248,6 +260,87 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         return false;
     }
 
+    public bool HasAnyVerifiedTreeForTask(long taskId, string verifyPreset)
+    {
+        string presetKey = NormalizePresetKey(verifyPreset);
+        lock (_syncRoot)
+        {
+            return _verifiedTrees.ContainsKey((taskId, presetKey));
+        }
+    }
+
+    public void RecordExternalVerifyStepResult(long taskId, TestRunStepResult stepResult)
+    {
+        int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
+        bool updated = false;
+        lock (_syncRoot)
+        {
+            TestQueueEntry? active = _running.Values
+                .Where(item => item.TaskId == taskId && item.Kind == Enum_TestRunKind.MergeVerify)
+                .OrderByDescending(item => item.StartedAtUtc)
+                .FirstOrDefault();
+            if (active is not null)
+            {
+                active.AppendStepResult(stepResult);
+                updated = true;
+            }
+        }
+
+        if (stepResult.Succeeded && stepResult.DurationMs > 0)
+        {
+            _durationStats?.RecordSample(stepResult.Command, cpuCores, stepResult.DurationMs);
+        }
+
+        if (updated)
+        {
+            _notifier.NotifyChanged($"test_queue_progress:{taskId}");
+        }
+    }
+
+    public string? GetActiveMergeVerifyRunId(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return _running.Values
+                .Where(item => item.TaskId == taskId && item.Kind == Enum_TestRunKind.MergeVerify)
+                .OrderByDescending(item => item.StartedAtUtc)
+                .Select(item => item.RunId)
+                .FirstOrDefault();
+        }
+    }
+
+    public long? EstimatePresetDurationMs(string verifyPreset)
+    {
+        if (_durationStats is null)
+        {
+            return null;
+        }
+
+        int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
+        List<string> commands = _boardService.Config
+            .ResolveVerifyCommands(verifyPreset)
+            .Where(cmd => !string.IsNullOrWhiteSpace(cmd))
+            .ToList();
+        if (commands.Count == 0)
+        {
+            return 0;
+        }
+
+        long total = 0;
+        bool any = false;
+        foreach (string cmd in commands)
+        {
+            long? est = _durationStats.EstimateStepDurationMs(cmd, cpuCores);
+            if (est.HasValue)
+            {
+                total += est.Value;
+                any = true;
+            }
+        }
+
+        return any ? total : null;
+    }
+
     public void NotifyConcurrencyLimitChanged()
     {
         bool startedAny;
@@ -264,6 +357,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     public TestRunRecord? GetRun(string runId)
     {
+        int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
         lock (_syncRoot)
         {
             if (!_allRuns.TryGetValue(runId, out TestQueueEntry? entry))
@@ -271,7 +365,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 return null;
             }
 
-            return entry.ToRecord(GetQueuePositionUnderLock(entry.RunId));
+            int pos = GetQueuePositionUnderLock(entry.RunId);
+            long? waitEst = pos > 0 ? ComputeQueuedWaitEstimatesUnderLock(cpuCores).GetValueOrDefault(entry.RunId) : null;
+            return entry.ToRecord(pos, _durationStats, cpuCores, waitEst);
         }
     }
 
@@ -286,6 +382,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     public TestRunRecord? GetLatestRunForTask(long taskId)
     {
+        int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
         lock (_syncRoot)
         {
             TestQueueEntry? running = _running.Values
@@ -294,14 +391,15 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 .FirstOrDefault();
             if (running is not null)
             {
-                return running.ToRecord(0);
+                return running.ToRecord(0, _durationStats, cpuCores);
             }
 
             for (int i = 0; i < _queued.Count; i++)
             {
                 if (_queued[i].TaskId == taskId)
                 {
-                    return _queued[i].ToRecord(i + 1);
+                    long? waitEst = ComputeQueuedWaitEstimatesUnderLock(cpuCores).GetValueOrDefault(_queued[i].RunId);
+                    return _queued[i].ToRecord(i + 1, _durationStats, cpuCores, waitEst);
                 }
             }
 
@@ -309,7 +407,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             {
                 if (_allRuns.TryGetValue(id, out TestQueueEntry? item) && item.TaskId == taskId)
                 {
-                    return item.ToRecord(0);
+                    return item.ToRecord(0, _durationStats, cpuCores);
                 }
             }
 
@@ -366,15 +464,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     public TestQueueSnapshot GetSnapshot()
     {
+        int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
         lock (_syncRoot)
         {
+            Dictionary<string, long?> waitEstimates = ComputeQueuedWaitEstimatesUnderLock(cpuCores);
+
             List<TestRunRecord> running = _running.Values
                 .OrderBy(item => item.StartedAtUtc)
-                .Select(item => item.ToRecord(0))
+                .Select(item => item.ToRecord(0, _durationStats, cpuCores))
                 .ToList();
 
             List<TestRunRecord> queued = _queued
-                .Select((item, idx) => item.ToRecord(idx + 1))
+                .Select((item, idx) => item.ToRecord(idx + 1, _durationStats, cpuCores, waitEstimates.GetValueOrDefault(item.RunId)))
                 .ToList();
 
             List<TestRunRecord> recentCompleted = [];
@@ -382,7 +483,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             {
                 if (_allRuns.TryGetValue(id, out TestQueueEntry? item))
                 {
-                    recentCompleted.Add(item.ToRecord(0));
+                    recentCompleted.Add(item.ToRecord(0, _durationStats, cpuCores));
                 }
             }
 
@@ -396,6 +497,50 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 RecentCompleted = recentCompleted
             };
         }
+    }
+
+    private Dictionary<string, long?> ComputeQueuedWaitEstimatesUnderLock(int cpuCores)
+    {
+        Dictionary<string, long?> result = new(StringComparer.OrdinalIgnoreCase);
+        if (_queued.Count == 0 || _durationStats is null)
+        {
+            return result;
+        }
+
+        int slots = Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
+        List<long> slotFreeAtMs = [];
+        foreach (TestQueueEntry runningItem in _running.Values)
+        {
+            TestRunRecord rec = runningItem.ToRecord(0, _durationStats, cpuCores);
+            if (!rec.EstimatedRemainingMs.HasValue)
+            {
+                // 当前运行中的任务没有历史样本时，无法可靠估算后续排队等待时间。
+                return result;
+            }
+            slotFreeAtMs.Add(Math.Max(0, rec.EstimatedRemainingMs.Value));
+        }
+
+        while (slotFreeAtMs.Count < slots)
+        {
+            slotFreeAtMs.Add(0);
+        }
+
+        foreach (TestQueueEntry queuedItem in _queued)
+        {
+            slotFreeAtMs.Sort();
+            long waitMs = slotFreeAtMs[0];
+            result[queuedItem.RunId] = waitMs;
+
+            TestRunRecord rec = queuedItem.ToRecord(0, _durationStats, cpuCores);
+            if (!rec.EstimatedTotalMs.HasValue)
+            {
+                // 队列前序存在无历史样本的任务，后续排队 ETA 不再继续虚估。
+                break;
+            }
+            slotFreeAtMs[0] = waitMs + Math.Max(1_000, rec.EstimatedTotalMs.Value);
+        }
+
+        return result;
     }
 
     private void CompleteExternalLease(TestQueueEntry entry, Enum_TestRunStatus finalStatus, string summary, string? error)
@@ -661,6 +806,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                     DurationMs = sw.ElapsedMilliseconds,
                     OutputSnippet = TrimTail(cmdResult.CombinedOutput, STEP_SNIPPET_LIMIT)
                 });
+
+                if (cmdResult.Succeeded && sw.ElapsedMilliseconds > 0)
+                {
+                    _durationStats?.RecordSample(step.DisplayCommand, _boardService.Runtime.EffectiveTestMaxCpuCores, sw.ElapsedMilliseconds);
+                }
 
                 if (!cmdResult.Succeeded)
                 {

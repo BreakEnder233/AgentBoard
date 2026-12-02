@@ -32,6 +32,7 @@ public sealed class BoardMcpToolDispatcher
     private readonly CollaborationWaitHub? _collabWaitHub;
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TestExecutionQueueService? _testQueueService;
+    private readonly BoardSnapshotPayloadBuilder _payloadBuilder;
     private readonly BoardMcpCollaborationHandler _collabHandler;
     private readonly BoardMcpTestHandler _testHandler;
     private readonly Lock _htmlCacheLock = new();
@@ -51,7 +52,8 @@ public sealed class BoardMcpToolDispatcher
         CollaborationWaitHub? collabWaitHub = null,
         ScheduledTaskService? scheduledTaskService = null,
         MergeWaitHub? mergeWaitHub = null,
-        TestExecutionQueueService? testQueueService = null)
+        TestExecutionQueueService? testQueueService = null,
+        MergeProgressTracker? mergeProgressTracker = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -62,6 +64,15 @@ public sealed class BoardMcpToolDispatcher
         _collabWaitHub = collabWaitHub;
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
+        _payloadBuilder = new BoardSnapshotPayloadBuilder(
+            boardService,
+            adapterRegistry,
+            wakeHub,
+            modelCatalog,
+            collabWaitHub,
+            mergeWaitHub,
+            testQueueService,
+            mergeProgressTracker);
         _collabHandler = new BoardMcpCollaborationHandler(
             boardService,
             coordinator,
@@ -270,35 +281,7 @@ public sealed class BoardMcpToolDispatcher
     private object BuildBoardSnapshotPayload(JsonElement args)
     {
         TaskFilterQuery? filter = ParseFilterFromArgs(args);
-        BoardSnapshot snapshot = _boardService.GetBoardSnapshot(filter);
-        var adapters = _adapterRegistry.GetAll().Select(adapter => new
-        {
-            name = adapter.Name,
-            isAvailable = adapter.IsAvailable,
-            statusSummary = adapter.StatusSummary
-        }).ToList();
-
-        return new
-        {
-            snapshot,
-            adapters,
-            modelsByAdapter = _modelCatalog?.GetAllModelsByAdapter() ?? new Dictionary<string, IReadOnlyList<AdapterModelOption>>(),
-            connectedWaiterTaskIds = _wakeHub.GetConnectedTaskIds().ToList(),
-            connectedCollabWaiterTaskIds = _collabWaitHub?.GetConnectedCallerTaskIds().ToList() ?? [],
-            connectedMergeWaiterTaskIds = _mergeWaitHub?.GetConnectedTaskIds().ToList() ?? [],
-            pendingMergeRetryTaskIds = _mergeWaitHub?.GetPendingRetryTaskIds().ToList() ?? [],
-            testQueue = _testQueueService?.GetSnapshot(),
-            config = new
-            {
-                _boardService.Config.DefaultAdapter,
-                _boardService.Config.DefaultModel,
-                _boardService.Config.AutoMergeByDefault,
-                _boardService.Config.AutoPush,
-                _boardService.Config.DefaultWaitTimeoutSeconds,
-                _boardService.Config.MaxWaitTimeoutSeconds,
-                verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList()
-            }
-        };
+        return _payloadBuilder.Build(filter);
     }
 
     private string BuildBoardSummaryText()
@@ -338,10 +321,14 @@ public sealed class BoardMcpToolDispatcher
     private object HandleListTasks(JsonElement args)
     {
         TaskFilterQuery filter = ParseFilterFromArgs(args) ?? new TaskFilterQuery();
+        int totalCount = _boardService.CountMatchingTasks(filter);
         IReadOnlyList<TaskItem> tasks = _boardService.ListTasks(filter);
         return new
         {
             count = tasks.Count,
+            totalCount,
+            offset = filter.Offset ?? 0,
+            limit = filter.Limit,
             tasks = tasks.Select(item => new
             {
                 item.Id,
@@ -356,7 +343,11 @@ public sealed class BoardMcpToolDispatcher
                 item.DependencyIds,
                 item.SessionId,
                 item.MergedCommitHash,
-                item.DeliveredBranchHash
+                item.DeliveredBranchHash,
+                item.IsArchived,
+                item.ArchivedAtUtc,
+                item.CompletedAtUtc,
+                item.UpdatedAtUtc
             }).ToList()
         };
     }
@@ -743,7 +734,10 @@ public sealed class BoardMcpToolDispatcher
             SearchText = McpJsonArgReader.GetString(args, "search"),
             IncludeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true,
             ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
-            IncludeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false
+            IncludeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false,
+            ArchivedOnly = McpJsonArgReader.GetBool(args, "archivedOnly") ?? false,
+            Limit = McpJsonArgReader.GetInt(args, "limit"),
+            Offset = McpJsonArgReader.GetInt(args, "offset")
         };
 
         string? rawStatus = McpJsonArgReader.GetString(args, "status");

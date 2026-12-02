@@ -15,6 +15,8 @@ public sealed class BoardSnapshot
     public long? ActiveMergeTaskId { get; init; }
     public long? MergeLockTaskId { get; init; }
     public required int TotalTaskCount { get; init; }
+    public int ActiveTotalTaskCount { get; init; }
+    public int ArchivedTaskCount { get; init; }
     public required IReadOnlyList<TaskItem> Tasks { get; init; }
     public IReadOnlyList<TagItem> Tags { get; init; } = [];
     public IReadOnlyList<ScheduledTaskItem> ScheduledTasks { get; init; } = [];

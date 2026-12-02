@@ -16,44 +16,10 @@ public static class BoardApiEndpoints
     {
         app.MapGet("/api/board", (
             HttpContext httpContext,
-            TaskBoardService boardService,
-            HarnessAdapterRegistry adapterRegistry,
-            ModelCatalogService modelCatalog,
-            SessionWakeHub wakeHub,
-            CollaborationWaitHub collabWakeHub,
-            MergeWaitHub mergeWaitHub,
-            TestExecutionQueueService testQueueService) =>
+            BoardSnapshotPayloadBuilder payloadBuilder) =>
         {
             TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
-            BoardSnapshot snapshot = boardService.GetBoardSnapshot(filter);
-            var adapters = adapterRegistry.GetAll().Select(adapter => new
-            {
-                name = adapter.Name,
-                isAvailable = adapter.IsAvailable,
-                statusSummary = adapter.StatusSummary
-            });
-
-            return Results.Ok(new
-            {
-                snapshot,
-                adapters,
-                modelsByAdapter = modelCatalog.GetAllModelsByAdapter(),
-                connectedWaiterTaskIds = wakeHub.GetConnectedTaskIds().ToList(),
-                connectedCollabWaiterTaskIds = collabWakeHub.GetConnectedCallerTaskIds().ToList(),
-                connectedMergeWaiterTaskIds = mergeWaitHub.GetConnectedTaskIds().ToList(),
-                pendingMergeRetryTaskIds = mergeWaitHub.GetPendingRetryTaskIds().ToList(),
-                testQueue = testQueueService.GetSnapshot(),
-                config = new
-                {
-                    boardService.Config.DefaultAdapter,
-                    boardService.Config.DefaultModel,
-                    boardService.Config.AutoMergeByDefault,
-                    boardService.Config.AutoPush,
-                    boardService.Config.DefaultWaitTimeoutSeconds,
-                    boardService.Config.MaxWaitTimeoutSeconds,
-                    verifyPresets = boardService.Config.VerifyPresets.Keys.ToList()
-                }
-            });
+            return Results.Ok(payloadBuilder.Build(filter));
         });
 
         app.MapPut("/api/runtime", (
@@ -90,6 +56,18 @@ public static class BoardApiEndpoints
 
         app.MapGet("/api/tasks", (HttpContext httpContext, TaskBoardService boardService) =>
             Results.Ok(boardService.ListTasks(ParseFilterQuery(httpContext.Request.Query))));
+
+        app.MapGet("/api/tasks/archived", (HttpContext httpContext, TaskBoardService boardService) =>
+        {
+            TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
+            filter.ArchivedOnly = true;
+            filter.IncludeArchived = true;
+            filter.Limit = Math.Clamp(filter.Limit ?? AgentBoard.Core.Constants.BoardCoreConsts.DEFAULT_ARCHIVED_PAGE_SIZE, 1, AgentBoard.Core.Constants.BoardCoreConsts.MAX_ARCHIVED_PAGE_SIZE);
+            filter.Offset = Math.Max(0, filter.Offset ?? 0);
+            int totalCount = boardService.CountMatchingTasks(filter);
+            IReadOnlyList<TaskItem> tasks = boardService.ListTasks(filter);
+            return Results.Ok(new { totalCount, offset = filter.Offset.Value, limit = filter.Limit.Value, tasks });
+        });
 
         app.MapGet("/api/tasks/{taskId:long}", async (
             long taskId,
@@ -362,6 +340,18 @@ public static class BoardApiEndpoints
         if (bool.TryParse(query["includeArchived"].FirstOrDefault(), out bool includeArchived))
         {
             filter.IncludeArchived = includeArchived;
+        }
+        if (bool.TryParse(query["archivedOnly"].FirstOrDefault(), out bool archivedOnly))
+        {
+            filter.ArchivedOnly = archivedOnly;
+        }
+        if (int.TryParse(query["limit"].FirstOrDefault(), out int limit) && limit >= 0)
+        {
+            filter.Limit = limit;
+        }
+        if (int.TryParse(query["offset"].FirstOrDefault(), out int offset) && offset >= 0)
+        {
+            filter.Offset = offset;
         }
         string? search = query["search"].FirstOrDefault();
         if (!string.IsNullOrWhiteSpace(search))

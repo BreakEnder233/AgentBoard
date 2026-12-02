@@ -12,6 +12,7 @@ public sealed class TimelineReport
     public double AverageTestConcurrency { get; set; }
     public int PeakQueuedTestCount { get; set; }
     public double AverageQueuedTestCount { get; set; }
+    public int ExcludedArchivedTaskCount { get; set; }
     public IReadOnlyList<TimelineConcurrencyPoint> ConcurrencySeries { get; set; } = [];
     public IReadOnlyList<TimelineStageSummary> StageSummaries { get; set; } = [];
     public IReadOnlyList<TimelineTaskRow> Tasks { get; set; } = [];

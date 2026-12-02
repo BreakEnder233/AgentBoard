@@ -19,7 +19,8 @@ public static class CollaborationApiEndpoints
                 filter.FromUtc,
                 filter.ToUtc,
                 filter.TagIds,
-                filter.IncludeChildTags);
+                filter.IncludeChildTags,
+                filter.IncludeArchived);
             return Results.Ok(report);
         });
 

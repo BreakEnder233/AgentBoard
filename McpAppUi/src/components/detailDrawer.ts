@@ -1,9 +1,17 @@
 import type { BoardTransport } from '../transport';
-import type { ScheduledTaskItem, TaskCommitInspection, TaskDetailPayload, TaskItem } from '../types';
+import type {
+  ActiveMergeStatus,
+  MergeQueueEntrySnapshot,
+  ScheduledTaskItem,
+  TaskCommitInspection,
+  TaskDetailPayload,
+  TaskItem
+} from '../types';
 import {
   MESSAGE_KIND_LABELS,
   STAGE_COLORS,
   STATUS_LABELS,
+  copyTextWithToast,
   esc,
   formatCountdown,
   formatDuration,
@@ -11,8 +19,9 @@ import {
   shortHash,
   showToast
 } from '../utils';
+import { topoSortSiblings } from '../utils/topoSort';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
-import { renderDetailTestProgressSection } from './testProgressBar';
+import { renderDetailMergeProgressSection, renderDetailTestProgressSection } from './testProgressBar';
 
 export interface DetailDrawerCallbacks {
   onRefresh: () => Promise<void>;
@@ -22,68 +31,165 @@ export interface DetailDrawerCallbacks {
   onCloseDrawer: () => void;
 }
 
+export interface DetailDrawerContext {
+  schedules: ScheduledTaskItem[];
+  allTasksById: Map<number, TaskItem>;
+  activeMerge?: ActiveMergeStatus | null;
+  mergeQueueEntry?: MergeQueueEntrySnapshot;
+}
+
+// 缓存同一工单的提交检查结果与折叠状态，避免 4 秒轮询把用户刚点开的 diff 刷没。
+let mountedTaskId: number | null = null;
+const commitInspectCache = new Map<number, TaskCommitInspection>();
+const archivedSubtasksExpandedByParent = new Set<number>();
+
+export function resetDetailDrawerState(): void {
+  mountedTaskId = null;
+}
+
 export function renderDetailDrawer(
   payload: TaskDetailPayload,
   transport: BoardTransport,
   callbacks: DetailDrawerCallbacks,
-  schedules: ScheduledTaskItem[] = []
+  ctx: DetailDrawerContext
 ): void {
-  const { detail, sessionOpenHint, liveSessionState, waiterConnected, collabWaiterConnected, mergeWaiterConnected, pendingMergeRetry, isStaleSession } = payload;
+  const { detail, sessionOpenHint } = payload;
   const t = detail.task;
+  const bodyEl = document.getElementById('detailBody')!;
 
-  document.getElementById('detailId')!.textContent = `#${t.id}`;
+  const detailIdEl = document.getElementById('detailId')!;
+  detailIdEl.textContent = `#${t.id}`;
+  detailIdEl.className = `task-key task-key-lg ${t.status === 'Failed' ? 'task-key-err' : t.status === 'PlanReady' ? 'task-key-warn' : ''}`;
+  detailIdEl.onclick = () => copyTextWithToast(`#${t.id}`, '已复制工单编号');
+
   const st = document.getElementById('detailStatus')!;
   st.textContent = STATUS_LABELS[t.status] || t.status;
   st.className = `status-badge st-${t.status}`;
   document.getElementById('detailTitle')!.textContent = t.title;
 
+  const isSameTaskMounted = mountedTaskId === t.id && Boolean(bodyEl.querySelector('#detailSlotTop'));
+
+  // 首次打开或切换工单时创建“静态表单壳 + 动态内容槽”，静默刷新时绝不销毁输入框与提交检查区。
+  if (!isSameTaskMounted) {
+    mountedTaskId = t.id;
+    bodyEl.innerHTML = `
+      <div id="detailSlotTop" class="stack-sm"></div>
+      <div id="detailSlotInfo" class="stack-sm"></div>
+      <div class="section">
+        <div class="section-head">
+          <h3>Git 提交与改动检查</h3>
+          <button type="button" class="btn btn-sm" id="actInspectCommits">🔍 检查提交情况</button>
+        </div>
+        <div id="commitInspectArea" class="text-muted">点击按钮读取分支提交记录、领先/落后主干数、未提交改动与文件统计。</div>
+      </div>
+      <div class="section">
+        <div class="section-head">
+          <h3 id="detailMsgHeading">工单信箱 / 紧急协调消息</h3>
+          <span id="detailMsgAckWrap"></span>
+        </div>
+        <div id="detailMsgList" class="msg-list"></div>
+        <form id="sendMsgForm" class="msg-form">
+          <select id="msgKind" class="inline-select">
+            <option value="Instruction">紧急指令（合入前拦截提醒）</option>
+            <option value="Question">提问确认</option>
+            <option value="Reply">回复说明</option>
+            <option value="Notice">普通提醒</option>
+          </select>
+          <input id="msgContent" type="text" placeholder="向该工单信箱发送协调消息（等待中实时唤醒，超时也会自动吐出）..." required />
+          <button type="submit" class="btn btn-primary btn-sm">发送</button>
+        </form>
+      </div>
+      <div id="detailSlotRelations" class="stack-sm"></div>
+      <div id="detailSlotCancel"></div>
+      <div id="detailSlotEvents"></div>
+    `;
+
+    // 如果之前查过此工单的提交检查，立即恢复展示
+    const cachedCommit = commitInspectCache.get(t.id);
+    if (cachedCommit) {
+      const area = document.getElementById('commitInspectArea');
+      if (area) area.innerHTML = renderCommitInspection(cachedCommit);
+    }
+
+    bindStaticShellEvents(t.id, transport, callbacks);
+  }
+
+  const prevScrollTop = bodyEl.scrollTop;
+  const msgListEl = document.getElementById('detailMsgList')!;
+  const prevMsgScrollTop = msgListEl.scrollTop;
+
+  updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
+
+  bodyEl.scrollTop = prevScrollTop;
+  msgListEl.scrollTop = prevMsgScrollTop;
+  document.getElementById('detailDrawer')!.classList.remove('hidden');
+}
+
+function updateDynamicSlots(
+  payload: TaskDetailPayload,
+  transport: BoardTransport,
+  callbacks: DetailDrawerCallbacks,
+  ctx: DetailDrawerContext,
+  sessionOpenHint: string
+): void {
+  const {
+    detail,
+    liveSessionState,
+    waiterConnected,
+    collabWaiterConnected,
+    mergeWaiterConnected,
+    pendingMergeRetry,
+    isStaleSession
+  } = payload;
+  const t = detail.task;
+
   const actions: string[] = [];
   if (!['Done', 'Cancelled'].includes(t.status)) {
-    actions.push('<button class="btn btn-sm" id="actEdit">编辑工单</button>');
+    actions.push('<button type="button" class="btn btn-sm" id="actEdit">编辑工单</button>');
   }
   if (t.status === 'Draft') {
-    actions.push('<button class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
+    actions.push('<button type="button" class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
   }
   if (t.status === 'Waiting') {
-    actions.push('<button class="btn btn-warn btn-sm" id="actForceWake">⚡ 强制唤醒会话</button>');
+    actions.push('<button type="button" class="btn btn-warn btn-sm" id="actForceWake">⚡ 强制唤醒会话</button>');
   }
   if (t.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued', 'Failed'].includes(t.status)) {
-    actions.push('<button class="btn btn-sm" id="actSwitchNew">改由新会话启动</button>');
+    actions.push('<button type="button" class="btn btn-sm" id="actSwitchNew">改由新会话启动</button>');
   }
   if (t.status === 'PlanReady') {
-    actions.push('<button class="btn btn-success btn-sm" id="actApprove">批准方案并开干</button>');
+    actions.push('<button type="button" class="btn btn-success btn-sm" id="actApprove">✓ 批准方案并开干</button>');
   }
   if (t.executionMode !== 'ExternalSession' && ['Running', 'Waiting', 'Failed'].includes(t.status)) {
-    actions.push(`<button class="btn btn-sm" id="actMerge">${t.autoMerge ? '手动送入合并队列' : '手动标记分支交付'}</button>`);
+    actions.push(`<button type="button" class="btn btn-sm" id="actMerge">${t.autoMerge ? '手动送入合并队列' : '手动标记分支交付'}</button>`);
   }
   if (['Running', 'Planning', 'PlanReady', 'Waiting', 'MergeQueued', 'Failed'].includes(t.status)) {
-    actions.push('<button class="btn btn-success btn-sm" id="actComplete">标记已完成</button>');
+    actions.push('<button type="button" class="btn btn-success btn-sm" id="actComplete">标记已完成</button>');
   }
   if (t.status === 'Failed' || t.status === 'Cancelled') {
-    actions.push('<button class="btn btn-primary btn-sm" id="actRetry">重新激活</button>');
+    actions.push('<button type="button" class="btn btn-primary btn-sm" id="actRetry">↻ 重新激活</button>');
   }
-  actions.push('<button class="btn btn-sm" id="actCreateSub">+ 派发子单</button>');
+  actions.push('<button type="button" class="btn btn-sm" id="actCreateSub">+ 派发子单</button>');
   const hasSubtasks = (detail.subtasks?.length || 0) > 0;
   if (t.isArchived) {
-    actions.push('<button class="btn btn-sm" id="actUnarchive" title="取消归档并同步恢复全部关联 Antigravity 会话">📤 取消归档</button>');
+    actions.push('<button type="button" class="btn btn-sm" id="actUnarchive">📤 取消归档</button>');
     if (hasSubtasks) {
-      actions.push(`<button class="btn btn-sm" id="actUnarchiveTree" title="同时取消归档本工单及全部子工单的关联会话">📤 恢复含子单(${detail.subtasks.length})</button>`);
+      actions.push(`<button type="button" class="btn btn-sm" id="actUnarchiveTree">📤 恢复含子单(${detail.subtasks.length})</button>`);
     }
   } else {
-    actions.push('<button class="btn btn-sm" id="actArchive" title="归档此工单并同步归档全部关联 Antigravity 会话">📦 归档工单与会话</button>');
+    actions.push('<button type="button" class="btn btn-sm" id="actArchive">📦 归档</button>');
     if (hasSubtasks) {
-      actions.push(`<button class="btn btn-sm" id="actArchiveTree" title="同时归档本工单、全部子工单及其关联会话">📦 归档含子单(${detail.subtasks.length})</button>`);
+      actions.push(`<button type="button" class="btn btn-sm" id="actArchiveTree">📦 归档含子单(${detail.subtasks.length})</button>`);
     }
   }
 
   const warnings: string[] = [];
   if (t.isArchived) {
-    warnings.push(`<div class="banner banner-warn">📦 该工单已于 ${formatTime(t.archivedAtUtc)} 归档（默认不在看板展示，可随时点击上方“取消归档”恢复）。</div>`);
+    warnings.push(`<div class="banner banner-warn">📦 该工单已于 ${formatTime(t.archivedAtUtc)} 归档（已收纳到归档箱，可随时点击上方“取消归档”恢复）。</div>`);
   }
   if (pendingMergeRetry) {
-    warnings.push('<div class="banner banner-warn">⏳ 合并/变基验证失败，修复指令已投递回原会话等待接取（运行 waitMergeCommand 后将直接在原会话中继续修复，避免新开 Fix 会话）。</div>');
+    warnings.push('<div class="banner banner-warn">⏳ 合并/变基验证失败，修复指令已投递回原会话等待接取。</div>');
   }
-  const blockingSchedules = schedules.filter(s => s.hasOverlapWarning && s.lastTaskId === t.id);
+  const blockingSchedules = ctx.schedules.filter(s => s.hasOverlapWarning && s.lastTaskId === t.id);
   for (const sch of blockingSchedules) {
     warnings.push(`<div class="banner banner-err">⚠ ${esc(sch.overlapWarningMessage || `该工单尚未完成，已阻塞定时任务「${sch.name}」创建新工单。`)}</div>`);
   }
@@ -91,93 +197,30 @@ export function renderDetailDrawer(
     warnings.push('<div class="banner banner-err">⚠ 检测到该工单关联会话已持续空闲，疑似等待人工确认或忘记提交交付，请打开会话查看。</div>');
   }
   if (detail.unreadMessageCount > 0 && !collabWaiterConnected) {
-    warnings.push(`<div class="banner banner-warn">✉ 当前有 ${detail.unreadMessageCount} 条未读信箱消息（目标会话未挂协作监听，将在其调用看板工具或交卷前收到）。</div>`);
+    warnings.push(`<div class="banner banner-warn">✉ 当前有 ${detail.unreadMessageCount} 条未读信箱消息（将在目标会话调用看板工具或交卷前送达）。</div>`);
   }
 
+  const activeMergeForTask = ctx.activeMerge && ctx.activeMerge.taskId === t.id ? ctx.activeMerge : null;
+  const mergeProgressHtml = t.status === 'MergeQueued' || activeMergeForTask
+    ? renderDetailMergeProgressSection(activeMergeForTask, ctx.mergeQueueEntry)
+    : '';
+  const testProgressHtml = renderDetailTestProgressSection(payload.latestTestRun);
+
+  document.getElementById('detailSlotTop')!.innerHTML = `
+    <div class="action-bar">${actions.join('')}</div>
+    ${warnings.join('')}
+    ${mergeProgressHtml}
+    ${testProgressHtml}
+  `;
+
+  // 基本与 Git 信息槽
   const tagsHtml = detail.tags?.length
     ? detail.tags.map(tg => `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>`).join(' ')
-    : '<span class="task-id">未打标签</span>';
+    : '<span class="text-muted">未打标签</span>';
 
   const parentHtml = detail.parentTask
-    ? `<button class="link-chip" data-jump-task="${detail.parentTask.id}">↑ #${detail.parentTask.id} [${esc(STATUS_LABELS[detail.parentTask.status] || detail.parentTask.status)}] ${esc(detail.parentTask.title)}</button>`
-    : '<span class="task-id">顶层工单</span>';
-
-  const subtaskProgress = detail.subtaskProgress || computeFallbackSubtaskProgress(detail.subtasks || []);
-  const subtaskProgressHtml = renderSubtaskProgressBar(subtaskProgress, 'detail');
-
-  const subtasksHtml = detail.subtasks?.length
-    ? detail.subtasks.map(sub => `
-        <div class="subtask-row" data-jump-task="${sub.id}">
-          <span class="status-badge st-${esc(sub.status)}">${esc(STATUS_LABELS[sub.status] || sub.status)}</span>
-          <strong>#${sub.id}</strong>
-          <span>${esc(sub.title)}</span>
-          ${sub.mergedCommitHash ? `<span class="tag tag-hash">${esc(shortHash(sub.mergedCommitHash))}</span>` : ''}
-          ${!sub.mergedCommitHash && sub.deliveredBranchHash ? `<span class="tag tag-branch">分支@${esc(shortHash(sub.deliveredBranchHash))}</span>` : ''}
-        </div>
-      `).join('')
-    : '<span class="task-id">暂无子工单</span>';
-
-  const spansHtml = renderStageSpansSection(detail.stageSpans || []);
-
-  const prereqHtml = detail.prerequisites.length
-    ? detail.prerequisites.map(p => `
-        <div class="subtask-row" data-jump-task="${p.taskId}">
-          <span class="status-badge st-${esc(p.status)}">${esc(STATUS_LABELS[p.status] || p.status)}</span>
-          <strong>#${p.taskId}</strong> ${esc(p.title)}
-          ${p.mergedCommitHash ? `<span class="tag tag-hash">${esc(shortHash(p.mergedCommitHash))}</span>` : ''}
-        </div>
-      `).join('')
-    : '<span class="task-id">无前置任务</span>';
-
-  const depHtml = detail.dependents.length
-    ? detail.dependents.map(d => `<button class="link-chip" data-jump-task="${d.id}">#${d.id} ${esc(d.title)}</button>`).join(' ')
-    : '<span class="task-id">无下游任务</span>';
-
-  const messagesHtml = (detail.messages || []).length > 0
-    ? detail.messages.map(m => {
-        const sender = m.senderRole === 'User'
-          ? '用户'
-          : m.fromTaskId ? `工单 #${m.fromTaskId}` : m.senderRole;
-        const readTag = m.ackedAtUtc
-          ? '<span class="tag tag-hash">已确认</span>'
-          : m.readAtUtc
-            ? '<span class="tag">已送达</span>'
-            : '<span class="tag tag-warn">未读</span>';
-        return `
-          <div class="msg-item ${m.readAtUtc ? '' : 'msg-unread'}">
-            <div class="msg-head">
-              <span><strong>${esc(sender)}</strong> · <span class="tag">${esc(MESSAGE_KIND_LABELS[m.kind] || m.kind)}</span> ${readTag}</span>
-              <span class="task-id">${formatTime(m.createdAtUtc)}</span>
-            </div>
-            <div class="msg-body">${esc(m.content)}</div>
-          </div>
-        `;
-      }).join('')
-    : '<div class="task-id">暂无工单信箱消息</div>';
-
-  const canCancel = t.status !== 'Done' && t.status !== 'Cancelled';
-  const cancelHtml = canCancel ? `
-    <div class="section">
-      <h3>撤销任务</h3>
-      <div class="action-bar">
-        <select id="cancelPolicy" class="inline-select">
-          <option value="KeepDependentsBlocked">下游保持阻塞</option>
-          <option value="DetachDependents">解除下游依赖</option>
-          <option value="CancelDependents">连带取消下游</option>
-        </select>
-        <label class="checkbox-inline"><input type="checkbox" id="cancelCleanWt" /> 清理 Worktree</label>
-        <button class="btn btn-danger btn-sm" id="actCancel">确认撤销</button>
-      </div>
-    </div>
-  ` : '';
-
-  const eventsHtml = detail.events.slice().reverse().map(ev => `
-    <div class="event-item">
-      <div class="event-time">${formatTime(ev.createdAtUtc)} · ${esc(ev.kind)}</div>
-      <div>${esc(ev.message)}</div>
-      ${ev.detail ? `<pre class="event-detail">${esc(ev.detail)}</pre>` : ''}
-    </div>
-  `).join('');
+    ? `<button type="button" class="link-chip" data-jump-task="${detail.parentTask.id}">↑ #${detail.parentTask.id} [${esc(STATUS_LABELS[detail.parentTask.status] || detail.parentTask.status)}] ${esc(detail.parentTask.title)}</button>`
+    : '<span class="text-muted">顶层工单</span>';
 
   const waitingInfoRow = t.status === 'Waiting'
     ? `
@@ -190,32 +233,27 @@ export function renderDetailDrawer(
     `
     : '';
 
-  const sourceSchedule = t.scheduledTaskId ? schedules.find(s => s.id === t.scheduledTaskId) : null;
+  const sourceSchedule = t.scheduledTaskId ? ctx.schedules.find(s => s.id === t.scheduledTaskId) : null;
   const scheduleRowHtml = t.scheduledTaskId
     ? `<div class="kv-k">来源定时</div><div><span class="tag tag-schedule">⏱ ${esc(sourceSchedule ? `${sourceSchedule.name} (#${sourceSchedule.id})` : `定时任务 #${t.scheduledTaskId}`)}</span></div>`
     : '';
 
   const mergeWaitRow = t.status === 'MergeQueued'
-    ? `<div class="kv-k">合入回告</div><div>${mergeWaiterConnected ? '<span class="tag tag-hash">原会话在线等待合入结果</span>' : '<span class="task-id">合并完成后将自动同步原会话状态</span>'}</div>`
+    ? `<div class="kv-k">合入回告</div><div>${mergeWaiterConnected ? '<span class="tag tag-hash">原会话在线等待合入结果</span>' : '<span class="text-muted">合并完成后将自动同步原会话状态</span>'}</div>`
     : '';
 
   const allSessionIds = Array.from(new Set([...(t.sessionIds || []), ...(t.sessionId ? [t.sessionId] : [])].filter(Boolean)));
   const extraSessionsHtml = allSessionIds.length > 1
-    ? `<div class="task-id" style="margin-top:4px;">共关联 ${allSessionIds.length} 个会话（归档时将一并处理）：${allSessionIds.map(s => `<code>${esc(s)}</code>`).join('、')}</div>`
+    ? `<div class="text-muted" style="margin-top:4px;">共关联 ${allSessionIds.length} 个会话：${allSessionIds.map(s => `<code>${esc(s)}</code>`).join('、')}</div>`
     : '';
 
-  const testProgressHtml = renderDetailTestProgressSection(payload.latestTestRun);
+  const spansHtml = renderStageSpansSection(detail.stageSpans || []);
 
-  document.getElementById('detailBody')!.innerHTML = `
-    <div class="action-bar">${actions.join('')}</div>
-    ${warnings.join('')}
-    ${testProgressHtml}
-
+  document.getElementById('detailSlotInfo')!.innerHTML = `
     <div class="section">
       <h3>需求描述</h3>
       <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
     </div>
-
     <div class="section">
       <h3>执行与 Git 信息</h3>
       <div class="kv">
@@ -230,7 +268,7 @@ export function renderDetailDrawer(
         <div class="kv-k">关联会话</div>
         <div class="mono">
           ${esc(t.sessionTitle || '-')}${liveSessionState ? ` [${esc(liveSessionState)}]` : ''}<br/>
-          ${sessionOpenHint ? `${esc(sessionOpenHint)} <button class="btn btn-sm" id="copySessionBtn">复制</button>` : '-'}
+          ${sessionOpenHint ? `${esc(sessionOpenHint)} <button type="button" class="btn btn-xs" id="copySessionBtn">复制</button>` : '-'}
           ${extraSessionsHtml}
         </div>
         <div class="kv-k">分支 / 目录</div><div class="mono">${esc(t.branchName || '-')}<br/>${esc(t.worktreePath || '-')}</div>
@@ -243,55 +281,181 @@ export function renderDetailDrawer(
         ${t.lastError ? `<div class="kv-k">最近异常</div><div style="color:var(--err);white-space:pre-wrap;">${esc(t.lastError)}</div>` : ''}
       </div>
     </div>
-
     ${spansHtml}
+  `;
 
+  // 信箱动态槽（不碰底部表单输入框！）
+  document.getElementById('detailMsgHeading')!.textContent = `工单信箱 / 紧急协调消息（${detail.messages?.length || 0}）`;
+  document.getElementById('detailMsgAckWrap')!.innerHTML = (detail.messages || []).some(m => !m.ackedAtUtc)
+    ? '<button type="button" class="btn btn-sm" id="actAckMsgs">全部标为已确认</button>'
+    : '';
+
+  document.getElementById('detailMsgList')!.innerHTML = (detail.messages || []).length > 0
+    ? detail.messages.map(m => {
+        const sender = m.senderRole === 'User'
+          ? '用户'
+          : m.fromTaskId ? `工单 #${m.fromTaskId}` : m.senderRole;
+        const readTag = m.ackedAtUtc
+          ? '<span class="tag tag-hash">已确认</span>'
+          : m.readAtUtc
+            ? '<span class="tag">已送达</span>'
+            : '<span class="tag tag-warn">未读</span>';
+        return `
+          <div class="msg-item ${m.readAtUtc ? '' : 'msg-unread'}">
+            <div class="msg-head">
+              <span><strong>${esc(sender)}</strong> · <span class="tag">${esc(MESSAGE_KIND_LABELS[m.kind] || m.kind)}</span> ${readTag}</span>
+              <span class="text-muted">${formatTime(m.createdAtUtc)}</span>
+            </div>
+            <div class="msg-body">${esc(m.content)}</div>
+          </div>
+        `;
+      }).join('')
+    : '<div class="text-muted">暂无工单信箱消息</div>';
+
+  // 子单（拓扑分层 + 已归档子单折叠）与前置/下游关系槽
+  const lookupMap = new Map<number, TaskItem>(ctx.allTasksById);
+  for (const sub of detail.subtasks || []) lookupMap.set(sub.id, sub);
+
+  const activeSubtasks = (detail.subtasks || []).filter(s => !s.isArchived);
+  const archivedSubtasks = (detail.subtasks || []).filter(s => s.isArchived);
+  const subtaskProgress = detail.subtaskProgress || computeFallbackSubtaskProgress(detail.subtasks || []);
+  const subtaskProgressHtml = renderSubtaskProgressBar(subtaskProgress, 'detail');
+
+  const renderSubtaskList = (items: TaskItem[]): string => {
+    if (items.length === 0) return '<span class="text-muted">暂无活跃子工单</span>';
+    const topo = topoSortSiblings(items, lookupMap);
+    const showWaves = topo.hasInternalDeps && topo.waveCount > 1;
+    const waveCounts = new Map<number, number>();
+    for (const n of topo.nodes) waveCounts.set(n.waveIndex, (waveCounts.get(n.waveIndex) || 0) + 1);
+
+    let lastWave = -1;
+    const parts: string[] = [];
+    if (topo.hasCycle) {
+      parts.push('<div class="banner banner-err">⚠ 子单存在依赖环，已兜底排到末尾。</div>');
+    }
+
+    for (const node of topo.nodes) {
+      if (showWaves && node.waveIndex !== lastWave) {
+        lastWave = node.waveIndex;
+        const cnt = waveCounts.get(node.waveIndex) || 1;
+        const label = node.inCycle
+          ? '依赖环兜底'
+          : `第 ${node.waveIndex + 1} 批${cnt > 1 ? ` · 可并行 ×${cnt}` : ''}`;
+        parts.push(`<div class="wave-group-head"><span class="wave-pill">${esc(label)}</span></div>`);
+      }
+
+      const sub = node.task;
+      const depPills = [
+        ...node.inSiblingDeps.map(depId => renderDepBadge(depId, lookupMap, false)),
+        ...node.externalDeps.map(depId => renderDepBadge(depId, lookupMap, true))
+      ].join('');
+
+      parts.push(`
+        <div class="subtask-row" data-jump-task="${sub.id}">
+          <span class="task-key task-key-sm">#${sub.id}</span>
+          <span class="status-badge st-${esc(sub.status)}">${esc(STATUS_LABELS[sub.status] || sub.status)}</span>
+          <span style="flex:1;min-width:120px;">${esc(sub.title)}</span>
+          ${depPills}
+          ${sub.mergedCommitHash ? `<span class="tag tag-hash">${esc(shortHash(sub.mergedCommitHash))}</span>` : ''}
+          ${!sub.mergedCommitHash && sub.deliveredBranchHash ? `<span class="tag tag-branch">分支@${esc(shortHash(sub.deliveredBranchHash))}</span>` : ''}
+        </div>
+      `);
+    }
+    return parts.join('');
+  };
+
+  const archivedSubExpanded = archivedSubtasksExpandedByParent.has(t.id);
+  const archivedSubHtml = archivedSubtasks.length > 0
+    ? `
+      <button type="button" class="col-subhead col-subhead-sep col-subhead-toggle" id="toggleArchivedSubsBtn">
+        <span>📦 已归档子单 (${archivedSubtasks.length})</span>
+        <span>${archivedSubExpanded ? '▾' : '▸'}</span>
+      </button>
+      ${archivedSubExpanded ? `<div class="stack-sm">${renderSubtaskList(archivedSubtasks)}</div>` : ''}
+    `
+    : '';
+
+  const prereqHtml = detail.prerequisites.length
+    ? detail.prerequisites.map(p => `
+        <div class="subtask-row" data-jump-task="${p.taskId}">
+          <span class="task-key task-key-sm">#${p.taskId}</span>
+          <span class="status-badge st-${esc(p.status)}">${esc(STATUS_LABELS[p.status] || p.status)}</span>
+          <span>${esc(p.title)}</span>
+          ${p.mergedCommitHash ? `<span class="tag tag-hash">${esc(shortHash(p.mergedCommitHash))}</span>` : ''}
+        </div>
+      `).join('')
+    : '<span class="text-muted">无前置任务</span>';
+
+  const depHtml = detail.dependents.length
+    ? detail.dependents.map(d => `<button type="button" class="link-chip" data-jump-task="${d.id}">#${d.id} ${esc(d.title)}</button>`).join(' ')
+    : '<span class="text-muted">无下游任务</span>';
+
+  document.getElementById('detailSlotRelations')!.innerHTML = `
     <div class="section">
       <div class="section-head">
-        <h3>Git 提交与改动检查</h3>
-        <button class="btn btn-sm" id="actInspectCommits">🔍 检查提交情况</button>
+        <h3>子工单（活跃 ${activeSubtasks.length}${archivedSubtasks.length > 0 ? ` · 已归档 ${archivedSubtasks.length}` : ''}）</h3>
+        <span class="text-faint">按前置依赖拓扑排序</span>
       </div>
-      <div id="commitInspectArea" class="task-id">点击按钮读取分支提交记录、领先/落后主干数、未提交改动与文件统计。</div>
-    </div>
-
-    <div class="section">
-      <div class="section-head">
-        <h3>工单信箱 / 紧急协调消息（${detail.messages?.length || 0}）</h3>
-        ${(detail.messages || []).some(m => !m.ackedAtUtc) ? '<button class="btn btn-sm" id="actAckMsgs">全部标为已确认</button>' : ''}
-      </div>
-      <div class="msg-list">${messagesHtml}</div>
-      <form id="sendMsgForm" class="msg-form">
-        <select id="msgKind" class="inline-select">
-          <option value="Instruction">紧急指令（合入前拦截提醒）</option>
-          <option value="Question">提问确认</option>
-          <option value="Reply">回复说明</option>
-          <option value="Notice">普通提醒</option>
-        </select>
-        <input id="msgContent" type="text" placeholder="向该工单信箱发送协调消息（等待中实时唤醒，超时也会自动吐出）..." required />
-        <button type="submit" class="btn btn-primary btn-sm">发送</button>
-      </form>
-    </div>
-
-    <div class="section">
-      <h3>子工单（${detail.subtasks?.length || 0}）</h3>
       ${subtaskProgressHtml}
-      <div class="stack-sm">${subtasksHtml}</div>
-      <h3 style="margin-top:10px;">前置依赖</h3>
+      <div class="stack-sm">${renderSubtaskList(activeSubtasks)}</div>
+      ${archivedSubHtml}
+      <h3 style="margin-top:11px;">前置依赖</h3>
       <div class="stack-sm">${prereqHtml}</div>
-      <h3 style="margin-top:10px;">下游依赖</h3>
+      <h3 style="margin-top:11px;">下游依赖</h3>
       <div class="action-bar">${depHtml}</div>
     </div>
+  `;
 
-    ${cancelHtml}
+  // 撤销区
+  const canCancel = t.status !== 'Done' && t.status !== 'Cancelled';
+  const cancelSlot = document.getElementById('detailSlotCancel')!;
+  if (canCancel && !cancelSlot.querySelector('#actCancel')) {
+    cancelSlot.innerHTML = `
+      <div class="section">
+        <h3>撤销任务</h3>
+        <div class="action-bar">
+          <select id="cancelPolicy" class="inline-select">
+            <option value="KeepDependentsBlocked">下游保持阻塞</option>
+            <option value="DetachDependents">解除下游依赖</option>
+            <option value="CancelDependents">连带取消下游</option>
+          </select>
+          <label class="checkbox-inline"><input type="checkbox" id="cancelCleanWt" /> 清理 Worktree</label>
+          <button type="button" class="btn btn-danger btn-sm" id="actCancel">确认撤销</button>
+        </div>
+      </div>
+    `;
+  } else if (!canCancel) {
+    cancelSlot.innerHTML = '';
+  }
 
+  // 事件日志槽
+  const eventsHtml = detail.events.slice().reverse().map(ev => `
+    <div class="event-item">
+      <div class="event-time">${formatTime(ev.createdAtUtc)} · ${esc(ev.kind)}</div>
+      <div>${esc(ev.message)}</div>
+      ${ev.detail ? `<pre class="event-detail">${esc(ev.detail)}</pre>` : ''}
+    </div>
+  `).join('');
+
+  document.getElementById('detailSlotEvents')!.innerHTML = `
     <div class="section">
       <h3>事件记录（最近 ${detail.events.length} 条）</h3>
       <div>${eventsHtml}</div>
     </div>
   `;
 
-  bindDetailEvents(t, sessionOpenHint, transport, callbacks);
-  document.getElementById('detailDrawer')!.classList.remove('hidden');
+  bindDynamicSlotEvents(t, sessionOpenHint, transport, callbacks, payload, ctx);
+}
+
+function renderDepBadge(depId: number, map: Map<number, TaskItem>, isExternal: boolean): string {
+  const dep = map.get(depId);
+  if (!dep) {
+    return `<span class="dep-pill ${isExternal ? 'dep-pill-ext' : ''}" data-dep-jump="${depId}">${isExternal ? '↗ ' : '← '}#${depId}</span>`;
+  }
+  const done = dep.status === 'Done';
+  const cls = done ? 'dep-pill-done' : isExternal ? 'dep-pill-ext' : 'dep-pill-wait';
+  const icon = done ? '✓' : isExternal ? '↗' : '⏳';
+  return `<span class="dep-pill ${cls}" data-dep-jump="${dep.id}" title="${esc(`#${dep.id} [${STATUS_LABELS[dep.status] || dep.status}] ${dep.title}`)}">${icon} #${dep.id}</span>`;
 }
 
 function renderStageSpansSection(spans: TaskDetailPayload['detail']['stageSpans']): string {
@@ -312,9 +476,9 @@ function renderStageSpansSection(spans: TaskDetailPayload['detail']['stageSpans'
 
   const listHtml = durations.map(({ span, sec }) => `
     <div class="span-row">
-      <span><i class="legend-dot" style="background:${STAGE_COLORS[span.status] || '#64748b'};"></i>${esc(STATUS_LABELS[span.status] || span.status)} #${span.attempt}</span>
-      <span class="task-id">${formatTime(span.startedAtUtc)} → ${span.endedAtUtc ? formatTime(span.endedAtUtc) : '进行中'}</span>
-      <strong>${formatDuration(sec)}</strong>
+      <span><i class="legend-dot" style="background:${STAGE_COLORS[span.status] || '#64748b'};margin-right:5px;"></i>${esc(STATUS_LABELS[span.status] || span.status)} #${span.attempt}</span>
+      <span class="text-muted">${formatTime(span.startedAtUtc)} → ${span.endedAtUtc ? formatTime(span.endedAtUtc) : '进行中'}</span>
+      <strong class="mono">${formatDuration(sec)}</strong>
     </div>
   `).join('');
 
@@ -339,10 +503,10 @@ function renderCommitInspection(info: TaskCommitInspection): string {
         <div class="commit-row">
           <span class="tag tag-hash">${esc(c.shortHash)}</span>
           <span>${esc(c.subject)}</span>
-          <span class="task-id">${esc(c.author)} · ${formatTime(c.committedAtUtc)}</span>
+          <span class="text-muted">${esc(c.author)} · ${formatTime(c.committedAtUtc)}</span>
         </div>
       `).join('')
-    : '<div class="task-id">暂无相对主分支的新提交</div>';
+    : '<div class="text-muted">暂无相对主分支的新提交</div>';
 
   return `
     <div class="kv" style="margin-bottom:6px;">
@@ -355,11 +519,57 @@ function renderCommitInspection(info: TaskCommitInspection): string {
   `;
 }
 
-function bindDetailEvents(
+function bindStaticShellEvents(
+  taskId: number,
+  transport: BoardTransport,
+  callbacks: DetailDrawerCallbacks
+): void {
+  const inspectBtn = document.getElementById('actInspectCommits');
+  if (inspectBtn) {
+    inspectBtn.onclick = () => {
+      void (async () => {
+        const area = document.getElementById('commitInspectArea')!;
+        area.textContent = '正在读取 Git 提交信息...';
+        try {
+          const info = await transport.inspectCommits(taskId);
+          commitInspectCache.set(taskId, info);
+          area.innerHTML = renderCommitInspection(info);
+        } catch (err) {
+          area.innerHTML = `<div class="banner banner-err">${esc((err as Error).message)}</div>`;
+        }
+      })();
+    };
+  }
+
+  const msgForm = document.getElementById('sendMsgForm') as HTMLFormElement | null;
+  if (msgForm) {
+    msgForm.onsubmit = (ev) => {
+      ev.preventDefault();
+      void (async () => {
+        try {
+          const kind = (document.getElementById('msgKind') as HTMLSelectElement).value;
+          const input = document.getElementById('msgContent') as HTMLInputElement;
+          const content = input.value.trim();
+          if (!content) return;
+          await transport.sendMessage(taskId, content, kind);
+          input.value = '';
+          showToast('已写入工单信箱');
+          await callbacks.onRefresh();
+        } catch (err) {
+          showToast(`发送失败：${(err as Error).message}`);
+        }
+      })();
+    };
+  }
+}
+
+function bindDynamicSlotEvents(
   task: TaskItem,
   sessionOpenHint: string,
   transport: BoardTransport,
-  callbacks: DetailDrawerCallbacks
+  callbacks: DetailDrawerCallbacks,
+  payload: TaskDetailPayload,
+  ctx: DetailDrawerContext
 ): void {
   const wire = (id: string, fn: () => Promise<void>) => {
     const btn = document.getElementById(id);
@@ -374,14 +584,29 @@ function bindDetailEvents(
 
   const copySessionBtn = document.getElementById('copySessionBtn');
   if (copySessionBtn) {
-    copySessionBtn.onclick = () => {
-      void navigator.clipboard.writeText(sessionOpenHint);
-      showToast('已复制会话标识');
+    copySessionBtn.onclick = () => copyTextWithToast(sessionOpenHint, '已复制会话标识');
+  }
+
+  const toggleArchivedSubsBtn = document.getElementById('toggleArchivedSubsBtn');
+  if (toggleArchivedSubsBtn) {
+    toggleArchivedSubsBtn.onclick = () => {
+      if (archivedSubtasksExpandedByParent.has(task.id)) {
+        archivedSubtasksExpandedByParent.delete(task.id);
+      } else {
+        archivedSubtasksExpandedByParent.add(task.id);
+      }
+      updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
     };
   }
 
-  document.querySelectorAll<HTMLElement>('[data-jump-task]').forEach(el => {
+  document.getElementById('detailBody')!.querySelectorAll<HTMLElement>('[data-jump-task]').forEach(el => {
     el.onclick = () => callbacks.onSelectTask(Number(el.dataset.jumpTask));
+  });
+  document.getElementById('detailBody')!.querySelectorAll<HTMLElement>('[data-dep-jump]').forEach(el => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      callbacks.onSelectTask(Number(el.dataset.depJump));
+    };
   });
 
   wire('actPublish', async () => {
@@ -460,37 +685,9 @@ function bindDetailEvents(
     await callbacks.onRefresh();
   });
 
-  wire('actInspectCommits', async () => {
-    const area = document.getElementById('commitInspectArea')!;
-    area.textContent = '正在读取 Git 提交信息...';
-    const info = await transport.inspectCommits(task.id);
-    area.innerHTML = renderCommitInspection(info);
-  });
-
   wire('actAckMsgs', async () => {
     await transport.ackMessages(task.id);
     showToast('已全部标为已确认');
     await callbacks.onRefresh();
   });
-
-  const msgForm = document.getElementById('sendMsgForm') as HTMLFormElement | null;
-  if (msgForm) {
-    msgForm.onsubmit = (ev) => {
-      ev.preventDefault();
-      void (async () => {
-        try {
-          const kind = (document.getElementById('msgKind') as HTMLSelectElement).value;
-          const input = document.getElementById('msgContent') as HTMLInputElement;
-          const content = input.value.trim();
-          if (!content) return;
-          await transport.sendMessage(task.id, content, kind);
-          input.value = '';
-          showToast('已写入工单信箱');
-          await callbacks.onRefresh();
-        } catch (err) {
-          showToast(`发送失败：${(err as Error).message}`);
-        }
-      })();
-    };
-  }
 }

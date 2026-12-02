@@ -1,5 +1,6 @@
 import type {
   AdapterModelOption,
+  ArchivedTasksPage,
   BoardPayload,
   OrphanWorktreeInfo,
   ScheduledTaskItem,
@@ -15,6 +16,7 @@ export interface BoardTransport {
   readonly mode: 'web' | 'mcp';
   connect(onInitialPayload: (payload: BoardPayload) => void, onLiveChange: () => void, onStatusText: (text: string) => void): Promise<void>;
   getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload>;
+  listArchivedTasks(params: { search?: string; limit: number; offset: number }): Promise<ArchivedTasksPage>;
   getTask(taskId: number): Promise<TaskDetailPayload>;
   createTask(payload: Record<string, unknown>): Promise<{ id: number }>;
   updateTask(taskId: number, payload: Record<string, unknown>): Promise<unknown>;
@@ -98,6 +100,10 @@ export class WebBoardTransport implements BoardTransport {
 
   getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
     return apiJson<BoardPayload>(`/api/board${toQueryString(filterParams)}`);
+  }
+
+  listArchivedTasks(params: { search?: string; limit: number; offset: number }): Promise<ArchivedTasksPage> {
+    return apiJson<ArchivedTasksPage>(`/api/tasks/archived${toQueryString(params)}`);
   }
 
   getTask(taskId: number): Promise<TaskDetailPayload> {

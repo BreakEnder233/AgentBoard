@@ -1,0 +1,157 @@
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Services;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+
+namespace AgentBoard.Server.Services;
+
+/// <summary>
+/// 统一构建 HTTP 与 MCP 看板快照响应体（含测试队列与合并队列实时进度），避免双端字段漂移。
+/// </summary>
+public sealed class BoardSnapshotPayloadBuilder
+{
+    private const long MERGE_REUSE_BASE_OVERHEAD_MS = 12_000;
+    private const long MERGE_VERIFY_BASE_OVERHEAD_MS = 18_000;
+
+    private readonly TaskBoardService _boardService;
+    private readonly HarnessAdapterRegistry _adapterRegistry;
+    private readonly SessionWakeHub _wakeHub;
+    private readonly ModelCatalogService? _modelCatalog;
+    private readonly CollaborationWaitHub? _collabWaitHub;
+    private readonly MergeWaitHub? _mergeWaitHub;
+    private readonly TestExecutionQueueService? _testQueueService;
+    private readonly MergeProgressTracker? _mergeProgressTracker;
+
+    public BoardSnapshotPayloadBuilder(
+        TaskBoardService boardService,
+        HarnessAdapterRegistry adapterRegistry,
+        SessionWakeHub wakeHub,
+        ModelCatalogService? modelCatalog = null,
+        CollaborationWaitHub? collabWaitHub = null,
+        MergeWaitHub? mergeWaitHub = null,
+        TestExecutionQueueService? testQueueService = null,
+        MergeProgressTracker? mergeProgressTracker = null)
+    {
+        _boardService = boardService;
+        _adapterRegistry = adapterRegistry;
+        _wakeHub = wakeHub;
+        _modelCatalog = modelCatalog;
+        _collabWaitHub = collabWaitHub;
+        _mergeWaitHub = mergeWaitHub;
+        _testQueueService = testQueueService;
+        _mergeProgressTracker = mergeProgressTracker;
+    }
+
+    public object Build(TaskFilterQuery? filter)
+    {
+        BoardSnapshot snapshot = _boardService.GetBoardSnapshot(filter);
+        TestQueueSnapshot? testQueue = _testQueueService?.GetSnapshot();
+        MergeQueueSnapshot mergeQueue = BuildMergeQueueSnapshot(testQueue);
+
+        var adapters = _adapterRegistry.GetAll().Select(adapter => new
+        {
+            name = adapter.Name,
+            isAvailable = adapter.IsAvailable,
+            statusSummary = adapter.StatusSummary
+        }).ToList();
+
+        return new
+        {
+            snapshot,
+            adapters,
+            modelsByAdapter = _modelCatalog?.GetAllModelsByAdapter() ?? new Dictionary<string, IReadOnlyList<AdapterModelOption>>(),
+            connectedWaiterTaskIds = _wakeHub.GetConnectedTaskIds().ToList(),
+            connectedCollabWaiterTaskIds = _collabWaitHub?.GetConnectedCallerTaskIds().ToList() ?? [],
+            connectedMergeWaiterTaskIds = _mergeWaitHub?.GetConnectedTaskIds().ToList() ?? [],
+            pendingMergeRetryTaskIds = _mergeWaitHub?.GetPendingRetryTaskIds().ToList() ?? [],
+            testQueue,
+            mergeQueue,
+            config = new
+            {
+                _boardService.Config.DefaultAdapter,
+                _boardService.Config.DefaultModel,
+                _boardService.Config.AutoMergeByDefault,
+                _boardService.Config.AutoPush,
+                _boardService.Config.DefaultWaitTimeoutSeconds,
+                _boardService.Config.MaxWaitTimeoutSeconds,
+                verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList()
+            }
+        };
+    }
+
+    public MergeQueueSnapshot BuildMergeQueueSnapshot(TestQueueSnapshot? testQueue = null)
+    {
+        long? lockTaskId = _boardService.Runtime.MergeLockTaskId;
+        long? activeMergeTaskId = _boardService.Runtime.ActiveMergeTaskId;
+
+        long? activeVerifyRemainingMs = null;
+        if (activeMergeTaskId.HasValue && testQueue is not null)
+        {
+            TestRunRecord? activeMergeVerify = testQueue.Running.FirstOrDefault(r => r.TaskId == activeMergeTaskId.Value && r.Kind == Core.Enums.Enum_TestRunKind.MergeVerify)
+                ?? testQueue.Queued.FirstOrDefault(r => r.TaskId == activeMergeTaskId.Value && r.Kind == Core.Enums.Enum_TestRunKind.MergeVerify);
+            activeVerifyRemainingMs = activeMergeVerify?.EstimatedRemainingMs;
+        }
+
+        ActiveMergeStatus? activeStatus = _mergeProgressTracker?.GetActiveStatus(activeVerifyRemainingMs);
+        IReadOnlyList<TaskItem> orderedMergeTasks = _boardService.GetOrderedMergeQueue();
+
+        List<MergeQueueEntrySnapshot> queuedEntries = [];
+        long accumulatedWaitMs = activeStatus?.EstimatedRemainingMs ?? 0;
+        bool canAccumulateWait = activeStatus is null || activeStatus.EstimatedRemainingMs.HasValue;
+
+        int pos = 1;
+        foreach (TaskItem item in orderedMergeTasks)
+        {
+            if (activeMergeTaskId.HasValue && item.Id == activeMergeTaskId.Value)
+            {
+                continue;
+            }
+
+            bool blockedByLock = lockTaskId.HasValue && lockTaskId.Value != item.Id;
+            bool likelyReusable = _testQueueService?.HasAnyVerifiedTreeForTask(item.Id, item.VerifyPreset) == true;
+            long? estimatedWaitMs = !blockedByLock && canAccumulateWait ? accumulatedWaitMs : null;
+
+            queuedEntries.Add(new MergeQueueEntrySnapshot
+            {
+                TaskId = item.Id,
+                TaskTitle = item.Title,
+                QueuePosition = pos++,
+                Priority = item.Priority,
+                EnqueuedAtUtc = item.UpdatedAtUtc,
+                RetryCount = item.RetryCount,
+                UpstreamConflictRetryCount = item.UpstreamConflictRetryCount,
+                BlockedByMergeLock = blockedByLock,
+                LikelyReusableVerification = likelyReusable,
+                EstimatedWaitMs = estimatedWaitMs
+            });
+
+            if (canAccumulateWait && !blockedByLock)
+            {
+                if (likelyReusable)
+                {
+                    accumulatedWaitMs += MERGE_REUSE_BASE_OVERHEAD_MS;
+                }
+                else
+                {
+                    long? presetEst = _testQueueService?.EstimatePresetDurationMs(item.VerifyPreset);
+                    if (presetEst.HasValue)
+                    {
+                        accumulatedWaitMs += MERGE_VERIFY_BASE_OVERHEAD_MS + presetEst.Value;
+                    }
+                    else
+                    {
+                        canAccumulateWait = false;
+                    }
+                }
+            }
+        }
+
+        return new MergeQueueSnapshot
+        {
+            QueuesPaused = _boardService.Runtime.QueuesPaused,
+            MergeLockTaskId = lockTaskId,
+            Active = activeStatus,
+            Queued = queuedEntries
+        };
+    }
+}

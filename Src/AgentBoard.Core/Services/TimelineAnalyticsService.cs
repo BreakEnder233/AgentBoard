@@ -27,7 +27,8 @@ public sealed class TimelineAnalyticsService
         DateTimeOffset? fromUtc,
         DateTimeOffset? toUtc,
         IReadOnlyList<long>? tagIds = null,
-        bool includeChildTags = true)
+        bool includeChildTags = true,
+        bool includeArchived = false)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         IReadOnlyList<TaskItem> allTasks = _taskRepository.GetAllTasks();
@@ -50,6 +51,7 @@ public sealed class TimelineAnalyticsService
             : _timelineRepository.GetAllTestRunSpans();
 
         List<TaskStageSpan> filteredSpans = [];
+        HashSet<long> excludedArchivedTaskIds = [];
         foreach (TaskStageSpan span in rawSpans)
         {
             if (!taskById.TryGetValue(span.TaskId, out TaskItem? task))
@@ -72,18 +74,22 @@ public sealed class TimelineAnalyticsService
                 continue;
             }
 
+            if (!includeArchived && task.IsArchived)
+            {
+                excludedArchivedTaskIds.Add(task.Id);
+                continue;
+            }
+
             filteredSpans.Add(span);
         }
 
         List<TestRunSpan> filteredTestSpans = [];
         foreach (TestRunSpan testSpan in rawTestSpans)
         {
-            if (expandedTagIds is not null)
+            bool hasTask = taskById.TryGetValue(testSpan.TaskId, out TaskItem? task);
+            if (expandedTagIds is not null && (!hasTask || !task!.TagIds.Any(expandedTagIds.Contains)))
             {
-                if (!taskById.TryGetValue(testSpan.TaskId, out TaskItem? task) || !task.TagIds.Any(expandedTagIds.Contains))
-                {
-                    continue;
-                }
+                continue;
             }
 
             if (fromUtc.HasValue && (testSpan.EndedAtUtc ?? now) < fromUtc.Value)
@@ -93,6 +99,12 @@ public sealed class TimelineAnalyticsService
 
             if (toUtc.HasValue && testSpan.EnqueuedAtUtc > toUtc.Value)
             {
+                continue;
+            }
+
+            if (!includeArchived && hasTask && task!.IsArchived)
+            {
+                excludedArchivedTaskIds.Add(task.Id);
                 continue;
             }
 
@@ -148,6 +160,7 @@ public sealed class TimelineAnalyticsService
             AverageTestConcurrency = Math.Round(avgTest, 2),
             PeakQueuedTestCount = peakQueuedTest,
             AverageQueuedTestCount = Math.Round(avgQueuedTest, 2),
+            ExcludedArchivedTaskCount = excludedArchivedTaskIds.Count,
             ConcurrencySeries = series,
             StageSummaries = stageSummaries,
             Tasks = rows

@@ -51,4 +51,9 @@ public static class BoardCoreConsts
     public const string VERIFY_PRESET_DEFAULT = "default";
     public const string VERIFY_PRESET_SKIP = "skip";
     public const string DEFAULT_TAG_COLOR = "#4f8cff";
+    public const int MERGE_TOTAL_STAGES = 8;
+    public const int MAX_STEP_DURATION_SAMPLES_PER_KEY = 15;
+    public const int MIN_EXACT_CORE_DURATION_SAMPLES = 2;
+    public const int DEFAULT_ARCHIVED_PAGE_SIZE = 50;
+    public const int MAX_ARCHIVED_PAGE_SIZE = 200;
 }

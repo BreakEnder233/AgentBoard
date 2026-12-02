@@ -18,6 +18,9 @@ public sealed class TestRunRecord
     public int CompletedStepCount { get; init; }
     public int CurrentStepIndex { get; init; }
     public string? CurrentStepCommand { get; init; }
+    public DateTimeOffset? CurrentStepStartedAtUtc { get; init; }
+    public long? EstimatedTotalMs { get; init; }
+    public long? EstimatedRemainingMs { get; init; }
     public string? CommitHash { get; init; }
     public string? TreeHash { get; init; }
     public bool ReusableForMerge { get; init; }
@@ -28,4 +31,5 @@ public sealed class TestRunRecord
     public string? ErrorMessage { get; init; }
     public string? LogFilePath { get; init; }
     public IReadOnlyList<TestRunStepResult> Steps { get; init; } = [];
+    public IReadOnlyList<TestRunStepPlanItem> PlannedSteps { get; init; } = [];
 }

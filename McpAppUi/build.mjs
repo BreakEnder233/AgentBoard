@@ -5,7 +5,17 @@ import * as esbuild from 'esbuild';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const templateFile = path.join(__dirname, 'src', 'template.html');
+const stylesDir = path.join(__dirname, 'src', 'styles');
 const wwwrootDir = path.resolve(__dirname, '..', 'Src', 'AgentBoard.Server', 'wwwroot');
+
+const STYLE_FILES = [
+  'tokens.css',
+  'layout.css',
+  'board.css',
+  'components.css',
+  'timeline.css',
+  'tree.css'
+];
 
 // 剔除 zod/v4 中除英文与索引外的多语言包，大幅缩减通过 MCP stdio 传输的单文件体积。
 const stripUnusedZodLocalesPlugin = {
@@ -24,10 +34,16 @@ const stripUnusedZodLocalesPlugin = {
   }
 };
 
-const template = fs.readFileSync(templateFile, 'utf8');
+const combinedCss = STYLE_FILES
+  .map(name => fs.readFileSync(path.join(stylesDir, name), 'utf8'))
+  .join('\n\n');
+
+const rawTemplate = fs.readFileSync(templateFile, 'utf8');
+const template = rawTemplate.replace('<!-- INLINE_STYLE -->', () => `<style>\n${combinedCss}\n</style>`);
+
 fs.mkdirSync(wwwrootDir, { recursive: true });
 
-// 1. 构建 MCP App 侧边栏单文件（内联脚本）
+// 1. 构建 MCP App 侧边栏单文件（内联样式与脚本）
 const mcpBundle = await esbuild.build({
   entryPoints: [path.join(__dirname, 'src', 'entry-mcp.ts')],
   bundle: true,

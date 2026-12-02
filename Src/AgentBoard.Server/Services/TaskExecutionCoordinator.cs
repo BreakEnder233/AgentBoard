@@ -20,6 +20,7 @@ public sealed class TaskExecutionCoordinator
     private readonly CollaborationWaitHub? _collaborationWaitHub;
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TaskMessageService? _messageService;
+    private readonly IMergeProgressObserver? _mergeProgressObserver;
     private readonly TaskSessionArchiveService _archiveService;
     private readonly MergeRetryCoordinator _mergeRetryCoordinator;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
@@ -33,7 +34,8 @@ public sealed class TaskExecutionCoordinator
         TagService? tagService = null,
         CollaborationWaitHub? collaborationWaitHub = null,
         MergeWaitHub? mergeWaitHub = null,
-        TaskMessageService? messageService = null)
+        TaskMessageService? messageService = null,
+        IMergeProgressObserver? mergeProgressObserver = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -44,6 +46,7 @@ public sealed class TaskExecutionCoordinator
         _collaborationWaitHub = collaborationWaitHub;
         _mergeWaitHub = mergeWaitHub;
         _messageService = messageService;
+        _mergeProgressObserver = mergeProgressObserver;
         _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger);
         _mergeRetryCoordinator = new MergeRetryCoordinator(boardService, adapterRegistry, mergeWaitHub, messageService, logger);
     }
@@ -351,50 +354,59 @@ public sealed class TaskExecutionCoordinator
     public async Task ProcessMergeAsync(TaskItem task, CancellationToken cancellationToken)
     {
         _logger.LogInformation("开始处理工单 #{TaskId} 的串行合并与验证", task.Id);
-        MergeExecutionResult result = await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
-
-        if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
+        _mergeProgressObserver?.BeginMerge(task.Id, task.Title);
+        try
         {
-            _boardService.MarkMergeSucceeded(task.Id, result.MergedCommitHash, result.OutputLog);
-            if (result.PushedToRemote && !result.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(result.LocalBaseBranchSyncMessage))
+            MergeExecutionResult result = await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
+
+            if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
             {
-                _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{result.LocalBaseBranchSyncMessage}");
+                _boardService.MarkMergeSucceeded(task.Id, result.MergedCommitHash, result.OutputLog);
+                if (result.PushedToRemote && !result.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(result.LocalBaseBranchSyncMessage))
+                {
+                    _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{result.LocalBaseBranchSyncMessage}");
+                }
+
+                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CleaningWorktree, "清理任务工作树与分支");
+                bool worktreeCleaned = true;
+                try
+                {
+                    await _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch: true, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    worktreeCleaned = false;
+                    _logger.LogWarning(ex, "工单 #{TaskId} 合入成功，但清理 Worktree 时出现警告", task.Id);
+                    _boardService.AppendTaskNotice(task.Id, $"合入已完成，但清理 Worktree 失败，请稍后手动清理：{ex.Message}");
+                }
+
+                await NotifyOriginalSessionMergedAsync(task, result.MergedCommitHash, worktreeCleaned, cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation("工单 #{TaskId} 已成功合入主分支，Commit={Commit}", task.Id, result.MergedCommitHash);
+                return;
             }
 
-            bool worktreeCleaned = true;
-            try
-            {
-                await _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch: true, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                worktreeCleaned = false;
-                _logger.LogWarning(ex, "工单 #{TaskId} 合入成功，但清理 Worktree 时出现警告", task.Id);
-                _boardService.AppendTaskNotice(task.Id, $"合入已完成，但清理 Worktree 失败，请稍后手动清理：{ex.Message}");
-            }
+            string failureReason = result.FailureReason ?? "未知合并错误";
+            MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
+                task.Id,
+                failureReason,
+                result.OutputLog,
+                result.FailureKind,
+                result.BaseHeadHash);
+            TaskItem updated = retryOutcome.Task;
 
-            await NotifyOriginalSessionMergedAsync(task, result.MergedCommitHash, worktreeCleaned, cancellationToken).ConfigureAwait(false);
-            _logger.LogInformation("工单 #{TaskId} 已成功合入主分支，Commit={Commit}", task.Id, result.MergedCommitHash);
-            return;
+            if (updated.Status == Enum_TaskStatus.Running)
+            {
+                string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
+                await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
+            }
+            else if (updated.Status == Enum_TaskStatus.Failed)
+            {
+                _mergeWaitHub?.NotifyMergeFailed(updated.Id, _boardService.Config.BaseBranch, failureReason);
+            }
         }
-
-        string failureReason = result.FailureReason ?? "未知合并错误";
-        MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
-            task.Id,
-            failureReason,
-            result.OutputLog,
-            result.FailureKind,
-            result.BaseHeadHash);
-        TaskItem updated = retryOutcome.Task;
-
-        if (updated.Status == Enum_TaskStatus.Running)
+        finally
         {
-            string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
-            await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
-        }
-        else if (updated.Status == Enum_TaskStatus.Failed)
-        {
-            _mergeWaitHub?.NotifyMergeFailed(updated.Id, _boardService.Config.BaseBranch, failureReason);
+            _mergeProgressObserver?.EndMerge(task.Id);
         }
     }
 

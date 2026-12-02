@@ -1,14 +1,21 @@
 import type { FilterState, TagItem } from './types';
 
-export const COLUMNS = [
-  { key: 'draft_blocked', title: '草稿 / 等待前置', statuses: ['Draft', 'Blocked'] },
-  { key: 'queued', title: '排队就绪', statuses: ['Queued'] },
-  { key: 'active', title: '规划 / 开发中', statuses: ['Planning', 'Running'] },
-  { key: 'waiting', title: '协作等待中', statuses: ['Waiting'] },
-  { key: 'plan_ready', title: '待批方案', statuses: ['PlanReady'] },
-  { key: 'merge', title: '合并队列', statuses: ['MergeQueued'] },
-  { key: 'done', title: '已完成', statuses: ['Done'] },
-  { key: 'closed', title: '需介入 / 撤销', statuses: ['Failed', 'Cancelled'] }
+export interface ColumnDef {
+  key: string;
+  title: string;
+  dotColor: string;
+  statuses: string[];
+  collapsible?: boolean;
+  columnClass?: string;
+}
+
+export const COLUMNS: ColumnDef[] = [
+  { key: 'failed', title: '需介入', dotColor: 'var(--err)', statuses: ['Failed'], columnClass: 'column-urgent' },
+  { key: 'plan_ready', title: '待批方案', dotColor: 'var(--warn)', statuses: ['PlanReady'], columnClass: 'column-plan' },
+  { key: 'active', title: '执行中', dotColor: 'var(--accent)', statuses: ['Planning', 'Running', 'Waiting'] },
+  { key: 'merge', title: '合并队列', dotColor: 'var(--cyan)', statuses: ['MergeQueued'] },
+  { key: 'backlog', title: '待派发', dotColor: '#8c97ad', statuses: ['Queued', 'Blocked', 'Draft'] },
+  { key: 'done', title: '已完成', dotColor: 'var(--ok)', statuses: ['Done', 'Cancelled'], collapsible: true }
 ];
 
 export const STATUS_LABELS: Record<string, string> = {
@@ -29,13 +36,13 @@ export const STAGE_COLORS: Record<string, string> = {
   Draft: '#59657d',
   Blocked: '#6b7280',
   Queued: '#8b95a9',
-  Planning: '#a77bff',
-  PlanReady: '#f5b642',
-  Running: '#4f8cff',
+  Planning: '#a78bfa',
+  PlanReady: '#f0ad3e',
+  Running: '#5e8bff',
   Waiting: '#f97316',
   MergeQueued: '#22d3ee',
-  Done: '#3bd189',
-  Failed: '#ff6b78',
+  Done: '#30c48d',
+  Failed: '#f26874',
   Cancelled: '#64748b'
 };
 
@@ -72,6 +79,28 @@ export function formatShortTime(iso: string): string {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
+export function formatClockTime(ms: number, includeDate: boolean): string {
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  if (!includeDate) {
+    return `${hh}:${mi}`;
+  }
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+export function formatClockTimeWithSeconds(ms: number): string {
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+}
+
 export function formatDuration(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   if (total < 60) return `${total}s`;
@@ -81,6 +110,11 @@ export function formatDuration(seconds: number): string {
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
   return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+export function formatMsDuration(ms?: number | null): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '';
+  return formatDuration(Math.max(0, ms) / 1000);
 }
 
 export function formatCountdown(deadlineIso?: string | null): string {
@@ -97,6 +131,14 @@ export function showToast(msg: string): void {
   el.classList.remove('hidden');
   window.clearTimeout((el as unknown as { _t?: number })._t);
   (el as unknown as { _t?: number })._t = window.setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+export function copyTextWithToast(text: string, label = '已复制'): void {
+  if (!navigator.clipboard) {
+    showToast(text);
+    return;
+  }
+  void navigator.clipboard.writeText(text).then(() => showToast(`${label}：${text}`)).catch(() => showToast(text));
 }
 
 export interface FlatTagNode {
@@ -135,11 +177,11 @@ export function buildFlatTagTree(tags: TagItem[]): FlatTagNode[] {
   return result;
 }
 
-export function buildFilterParams(filter: FilterState): Record<string, unknown> {
+export function buildFilterParams(filter: FilterState, overrideIncludeArchived?: boolean): Record<string, unknown> {
   const params: Record<string, unknown> = {
     filterTerminalOnly: filter.filterTerminalOnly,
     includeChildTags: filter.includeChildTags,
-    includeArchived: filter.includeArchived
+    includeArchived: overrideIncludeArchived ?? false
   };
 
   const now = new Date();

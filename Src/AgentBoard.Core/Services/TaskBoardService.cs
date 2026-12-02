@@ -45,6 +45,8 @@ public sealed class TaskBoardService
     {
         IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
         IReadOnlyList<TaskItem> visibleTasks = TaskFilterMatcher.Apply(allTasks, filter ?? new TaskFilterQuery(), _tagService);
+        int archivedCount = allTasks.Count(task => task.IsArchived);
+        int activeTotalCount = allTasks.Count - archivedCount;
         int activeSlots = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
         IReadOnlyList<TagItem> tags = _tagService?.GetAllTags() ?? [];
         IReadOnlyList<ScheduledTaskItem> schedules = LoadEnrichedSchedules(allTasks);
@@ -66,6 +68,8 @@ public sealed class TaskBoardService
             ActiveMergeTaskId = _runtimeController.ActiveMergeTaskId,
             MergeLockTaskId = _runtimeController.MergeLockTaskId,
             TotalTaskCount = allTasks.Count,
+            ActiveTotalTaskCount = activeTotalCount,
+            ArchivedTaskCount = archivedCount,
             Tasks = visibleTasks,
             Tags = tags,
             ScheduledTasks = schedules,
@@ -807,13 +811,56 @@ public sealed class TaskBoardService
             }
         }
 
+        return OrderMergeCandidates(tasks).FirstOrDefault();
+    }
+
+    public IReadOnlyList<TaskItem> GetOrderedMergeQueue()
+    {
+        IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
+        long? lockTaskId = _runtimeController.MergeLockTaskId;
+        List<TaskItem> ordered = OrderMergeCandidates(tasks).ToList();
+        if (lockTaskId.HasValue)
+        {
+            int lockIdx = ordered.FindIndex(item => item.Id == lockTaskId.Value);
+            if (lockIdx > 0)
+            {
+                TaskItem lockedTask = ordered[lockIdx];
+                ordered.RemoveAt(lockIdx);
+                ordered.Insert(0, lockedTask);
+            }
+        }
+        return ordered;
+    }
+
+    public int CountMatchingTasks(TaskFilterQuery? filter)
+    {
+        TaskFilterQuery countQuery = filter is null
+            ? new TaskFilterQuery()
+            : new TaskFilterQuery
+            {
+                Status = filter.Status,
+                ActiveOnly = filter.ActiveOnly,
+                FromUtc = filter.FromUtc,
+                ToUtc = filter.ToUtc,
+                FilterTerminalOnly = filter.FilterTerminalOnly,
+                SearchText = filter.SearchText,
+                TagIds = filter.TagIds,
+                IncludeChildTags = filter.IncludeChildTags,
+                ParentTaskId = filter.ParentTaskId,
+                IncludeArchived = filter.IncludeArchived,
+                ArchivedOnly = filter.ArchivedOnly
+            };
+        return TaskFilterMatcher.Apply(_repository.GetAllTasks(), countQuery, _tagService).Count;
+    }
+
+    private static IOrderedEnumerable<TaskItem> OrderMergeCandidates(IReadOnlyList<TaskItem> tasks)
+    {
         return tasks
-            .Where(task => task.Status == Enum_TaskStatus.MergeQueued)
+            .Where(task => task.Status == Enum_TaskStatus.MergeQueued && !task.IsArchived)
             .OrderByDescending(task => task.RetryCount > 0 || task.UpstreamConflictRetryCount > 0 ? 1 : 0)
             .ThenByDescending(task => task.UpstreamConflictRetryCount + task.RetryCount)
             .ThenByDescending(task => task.Priority)
-            .ThenBy(task => task.UpdatedAtUtc)
-            .FirstOrDefault();
+            .ThenBy(task => task.UpdatedAtUtc);
     }
 
     public bool HasPendingMergeTasks()

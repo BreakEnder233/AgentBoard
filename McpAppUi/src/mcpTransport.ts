@@ -6,6 +6,7 @@ import {
 import type { BoardTransport } from './transport';
 import type {
   AdapterModelOption,
+  ArchivedTasksPage,
   BoardPayload,
   OrphanWorktreeInfo,
   ScheduledTaskItem,
@@ -91,6 +92,25 @@ export class McpBoardTransport implements BoardTransport {
 
   getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
     return this.callTool<BoardPayload>('board_get_snapshot', filterParams);
+  }
+
+  async listArchivedTasks(params: { search?: string; limit: number; offset: number }): Promise<ArchivedTasksPage> {
+    const res = await this.callTool<{ totalCount?: number; count?: number; offset?: number; limit?: number; tasks?: ArchivedTasksPage['tasks'] }>(
+      'board_list_tasks',
+      {
+        archivedOnly: true,
+        includeArchived: true,
+        search: params.search || undefined,
+        limit: params.limit,
+        offset: params.offset
+      }
+    );
+    return {
+      totalCount: res.totalCount ?? res.count ?? (res.tasks?.length ?? 0),
+      offset: res.offset ?? params.offset,
+      limit: res.limit ?? params.limit,
+      tasks: res.tasks || []
+    };
   }
 
   getTask(taskId: number): Promise<TaskDetailPayload> {

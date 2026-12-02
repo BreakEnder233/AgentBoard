@@ -28,7 +28,14 @@ public static class TaskFilterMatcher
         List<TaskItem> filtered = [];
         foreach (TaskItem task in tasks)
         {
-            if (!query.IncludeArchived && task.IsArchived)
+            if (query.ArchivedOnly)
+            {
+                if (!task.IsArchived)
+                {
+                    continue;
+                }
+            }
+            else if (!query.IncludeArchived && task.IsArchived)
             {
                 continue;
             }
@@ -78,6 +85,28 @@ public static class TaskFilterMatcher
             }
 
             filtered.Add(task);
+        }
+
+        if (query.ArchivedOnly)
+        {
+            filtered.Sort((a, b) =>
+            {
+                DateTimeOffset timeA = a.ArchivedAtUtc ?? a.CompletedAtUtc ?? a.UpdatedAtUtc;
+                DateTimeOffset timeB = b.ArchivedAtUtc ?? b.CompletedAtUtc ?? b.UpdatedAtUtc;
+                int cmp = timeB.CompareTo(timeA);
+                return cmp != 0 ? cmp : b.Id.CompareTo(a.Id);
+            });
+        }
+
+        int offset = Math.Max(0, query.Offset ?? 0);
+        if (offset > 0 || query.Limit.HasValue)
+        {
+            IEnumerable<TaskItem> sliced = filtered.Skip(offset);
+            if (query.Limit.HasValue && query.Limit.Value >= 0)
+            {
+                sliced = sliced.Take(query.Limit.Value);
+            }
+            return sliced.ToList();
         }
 
         return filtered;
