@@ -20,6 +20,7 @@ public sealed class TaskItem
     public string VerifyPreset { get; set; } = BoardCoreConsts.VERIFY_PRESET_DEFAULT;
     public string? SessionId { get; set; }
     public string? SessionTitle { get; set; }
+    public List<string> SessionIds { get; set; } = [];
     public string? BranchName { get; set; }
     public string? WorktreePath { get; set; }
     public string? PlanSummary { get; set; }

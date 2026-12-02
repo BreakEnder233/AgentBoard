@@ -335,12 +335,59 @@
       gap: 8px;
     }
     .timeline-card-header h3 { margin: 0; font-size: 13px; }
-    .legend-bar { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--text-muted); }
-    .legend-item { display: inline-flex; align-items: center; gap: 4px; }
+    .legend-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 11px; color: var(--text-muted); align-items: center; }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-toggle {
+      cursor: pointer;
+      user-select: none;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      transition: opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+    .legend-toggle:hover { border-color: var(--border); background: var(--surface-2); }
+    .legend-toggle.is-hidden { opacity: 0.42; text-decoration: line-through; }
     .legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; }
-    .legend-dash { display: inline-block; width: 14px; border-top: 2px dashed #ff7b86; }
-    .chart-wrap { width: 100%; overflow-x: auto; }
-    .concurrency-svg { width: 100%; min-width: 520px; height: 185px; display: block; }
+    .legend-swatch { display: inline-block; width: 18px; height: 0; border-top-width: 2.5px; border-top-style: solid; }
+    .legend-swatch-dashed { border-top-style: dashed; }
+    .legend-swatch-dotted { border-top-style: dotted; }
+    .legend-dash { display: inline-block; width: 16px; border-top: 2px dashed #ff7b86; }
+    .chart-wrap { position: relative; width: 100%; overflow-x: auto; }
+    .concurrency-svg { display: block; height: 210px; }
+    .chart-tooltip {
+      position: absolute;
+      top: 8px;
+      left: 0;
+      z-index: 12;
+      pointer-events: none;
+      min-width: 176px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--surface) 94%, #000);
+      border: 1px solid var(--border);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text);
+    }
+    .chart-tooltip-time {
+      font-family: Consolas, monospace;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+      border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+      padding-bottom: 3px;
+    }
+    .chart-tooltip-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .chart-tooltip-name { display: inline-flex; align-items: center; gap: 5px; }
+    .chart-tooltip-val { font-family: Consolas, monospace; font-weight: 700; }
 
     .gantt-axis { display: flex; align-items: center; gap: 10px; font-size: 10px; color: var(--text-muted); }
     .gantt-axis-spacer { width: 240px; flex-shrink: 0; }

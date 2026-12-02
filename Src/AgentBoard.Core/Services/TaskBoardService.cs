@@ -590,8 +590,10 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            RecordAssociatedSession(task, task.SessionId);
             task.SessionId = sessionId;
             task.SessionTitle = sessionTitle;
+            RecordAssociatedSession(task, sessionId);
             if (!string.IsNullOrWhiteSpace(branchName))
             {
                 task.BranchName = branchName;
@@ -916,6 +918,7 @@ public sealed class TaskBoardService
                 VerifyPreset = BoardCoreConsts.VERIFY_PRESET_SKIP,
                 SessionId = request.SessionId.Trim(),
                 SessionTitle = title,
+                SessionIds = [request.SessionId.Trim()],
                 BaselineCommitHash = string.IsNullOrWhiteSpace(baselineCommitHash) ? null : baselineCommitHash.Trim(),
                 AutoCompleteOnIdlePush = request.AutoCompleteOnIdlePush,
                 CreatedAtUtc = now,
@@ -1144,7 +1147,9 @@ public sealed class TaskBoardService
             }
 
             task.DispatchMode = Enum_SessionDispatchMode.WakeBoundSession;
+            RecordAssociatedSession(task, task.SessionId);
             task.SessionId = sessionId.Trim();
+            RecordAssociatedSession(task, task.SessionId);
             task.SessionTitle = string.IsNullOrWhiteSpace(sessionTitle)
                 ? $"[#{task.Id}][等待唤醒] {task.Title}"
                 : sessionTitle.Trim();
@@ -1338,6 +1343,20 @@ public sealed class TaskBoardService
         task.WaitingForTaskIds = [];
         task.WaitResumeStatus = null;
         task.WaitReason = null;
+    }
+
+    private static void RecordAssociatedSession(TaskItem task, string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+
+        string trimmed = sessionId.Trim();
+        if (!task.SessionIds.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+        {
+            task.SessionIds.Add(trimmed);
+        }
     }
 
     private TaskItem RequireTask(long taskId)

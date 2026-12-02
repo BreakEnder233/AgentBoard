@@ -25,6 +25,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     private readonly TaskMessageService _messageService;
     private readonly TaskBoardService _boardService;
     private readonly MergeWaitHub _mergeWaitHub;
+    private readonly SessionWakeHub _wakeHub;
     private readonly RecordingAdapter _adapter = new();
     private readonly StubMergeGitManager _gitManager = new();
     private readonly TaskExecutionCoordinator _coordinator;
@@ -54,12 +55,12 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         _mergeWaitHub = new MergeWaitHub(_boardService, _notifier);
 
         HarnessAdapterRegistry registry = new([_adapter]);
-        SessionWakeHub wakeHub = new(_notifier);
+        _wakeHub = new SessionWakeHub(_notifier);
         _coordinator = new TaskExecutionCoordinator(
             _boardService,
             _gitManager,
             registry,
-            wakeHub,
+            _wakeHub,
             NullLogger<TaskExecutionCoordinator>.Instance,
             mergeWaitHub: _mergeWaitHub,
             messageService: _messageService);
@@ -68,7 +69,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
             _boardService,
             _coordinator,
             registry,
-            wakeHub,
+            _wakeHub,
             messageService: _messageService,
             mergeWaitHub: _mergeWaitHub);
     }
@@ -171,6 +172,139 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         Assert.Single(_boardService.GetBoardSnapshot().Tasks);
     }
 
+    // 行为: AgentBoard/合并冲突快失败早于wait-merge连接时缓存修复指令并投递回原会话而不新开Fix会话
+    [Fact]
+    public async Task ProcessMergeRetry_FastConflictBeforeWaiterConnects_DeliversBackToOriginalSessionWithoutLaunchingFix()
+    {
+        _gitManager.NextMergeResult = new MergeExecutionResult
+        {
+            Succeeded = false,
+            FailureReason = "将分支 task/t-1 变基到 origin/main 时发生冲突。",
+            OutputLog = "CONFLICT (content): Merge conflict in Foo.cs"
+        };
+
+        TaskItem task = CreateRunningTask("快速变基冲突回投原会话", "conv-orig-conflict");
+        _boardService.MarkSubmittedForMerge(task.Id, "提交合并");
+
+        TaskItem queuedTask = _boardService.PeekNextMergeTask()!;
+        await _coordinator.ProcessMergeAsync(queuedTask, CancellationToken.None);
+
+        Assert.Equal(0, _adapter.LaunchCount);
+        Assert.True(_mergeWaitHub.HasPendingRetry(task.Id));
+
+        MergeOutcomeSignal signal = await _mergeWaitHub.WaitForMergeOutcomeAsync(task.Id, CancellationToken.None);
+        Assert.Equal("MERGE_RETRY", signal.Outcome);
+        Assert.Contains("变基", signal.RetryPrompt);
+        Assert.Contains("Foo.cs", signal.RetryPrompt);
+        Assert.False(_mergeWaitHub.HasPendingRetry(task.Id));
+        Assert.Equal(0, _adapter.LaunchCount);
+    }
+
+    // 行为: AgentBoard/合并失败待原会话接取期间若原会话持续运行不新开Fix，仅在确认空闲超时后兜底
+    [Fact]
+    public async Task ProcessPendingMergeRetryFallbacks_WaitsWhileOriginalRunning_ThenLaunchesFixAfterIdleGrace()
+    {
+        _config.MergeRetryOriginalSessionGraceSeconds = 30;
+        _config.MergeRetryOriginalSessionIdleConfirmSeconds = 10;
+        _config.MergeRetryOriginalSessionMaxWaitSeconds = 180;
+        _gitManager.NextMergeResult = new MergeExecutionResult { Succeeded = false, FailureReason = "rebase conflict", OutputLog = "conflict" };
+
+        TaskItem task = CreateRunningTask("兜底宽限测试", "conv-orig-idle");
+        _boardService.MarkSubmittedForMerge(task.Id, "提交合并");
+        await _coordinator.ProcessMergeAsync(_boardService.PeekNextMergeTask()!, CancellationToken.None);
+
+        DateTimeOffset t0 = _mergeWaitHub.GetPendingRetrySnapshots().Single().CreatedAtUtc;
+        _adapter.NextRunState = Enum_SessionRunState.Running;
+        await _coordinator.ProcessPendingMergeRetryFallbacksAsync(CancellationToken.None, t0.AddSeconds(60));
+        Assert.Equal(0, _adapter.LaunchCount);
+
+        _adapter.NextRunState = Enum_SessionRunState.Idle;
+        await _coordinator.ProcessPendingMergeRetryFallbacksAsync(CancellationToken.None, t0.AddSeconds(65));
+        Assert.Equal(0, _adapter.LaunchCount);
+
+        await _coordinator.ProcessPendingMergeRetryFallbacksAsync(CancellationToken.None, t0.AddSeconds(80));
+        Assert.Equal(1, _adapter.LaunchCount);
+        Assert.False(_mergeWaitHub.HasPendingRetry(task.Id));
+    }
+
+    // 行为: AgentBoard/归档工单时同步归档该工单历史绑定与适配器发现的全部关联会话
+    [Fact]
+    public async Task ArchiveTask_SyncsAllAssociatedHistoricalAndDiscoveredSessions()
+    {
+        TaskItem task = CreateRunningTask("多会话归档工单", "conv-dev-1");
+        _boardService.BindExecutionContext(task.Id, "conv-fix-1", $"[#{task.Id}][Fix-1] 多会话归档工单", task.BranchName, task.WorktreePath);
+        _boardService.MarkCompletedManually(task.Id, "feedface", "修复并完成");
+        _adapter.DiscoveredSessionsByTask[task.Id] = ["conv-legacy-0", "conv-dev-1"];
+
+        JsonDocument archivedResp = await CallMcpToolAsync("board_archive_task", new { taskId = task.Id, archived = true });
+        Assert.Equal(3, archivedResp.RootElement.GetProperty("archivedSessionCount").GetInt32());
+        Assert.Equal(3, archivedResp.RootElement.GetProperty("totalSessionCount").GetInt32());
+        Assert.Contains(("conv-dev-1", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-fix-1", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-legacy-0", true), _adapter.ArchiveCalls);
+
+        _adapter.ArchiveCalls.Clear();
+        await CallMcpToolAsync("board_archive_task", new { taskId = task.Id, archived = false });
+        Assert.Equal(3, _adapter.ArchiveCalls.Count(call => !call.Archived));
+    }
+
+    // 行为: AgentBoard/归档父工单开启含子单时级联归档全部子单与全部关联会话
+    [Fact]
+    public async Task ArchiveTask_WithIncludeSubtasks_ArchivesParentSubtasksAndAllSessions()
+    {
+        TaskItem parent = CreateRunningTask("统筹父单", "conv-parent");
+        TaskItem sub1 = _boardService.CreateTask(new CreateTaskRequest { Title = "子单1", ParentTaskId = parent.Id, PublishImmediately = true });
+        TaskItem sub2 = _boardService.CreateTask(new CreateTaskRequest { Title = "子单2", ParentTaskId = parent.Id, PublishImmediately = true });
+        _boardService.BindExecutionContext(sub1.Id, "conv-sub-1", "子单1会话", "task/t-sub1", _tempDir);
+        _boardService.BindExecutionContext(sub2.Id, "conv-sub-2", "子单2会话", "task/t-sub2", _tempDir);
+
+        JsonDocument resp = await CallMcpToolAsync("board_archive_task", new { taskId = parent.Id, archived = true, includeSubtasks = true });
+        Assert.Equal(3, resp.RootElement.GetProperty("archivedTaskCount").GetInt32());
+        Assert.Equal(3, resp.RootElement.GetProperty("archivedSessionCount").GetInt32());
+        Assert.Empty(_boardService.GetBoardSnapshot().Tasks);
+        Assert.Contains(("conv-parent", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-sub-1", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-sub-2", true), _adapter.ArchiveCalls);
+    }
+
+    // 行为: AgentBoard/父单将全部子单设为前置并绑定当前会话等待，子单全部完成后自动唤醒父会话收尾
+    [Fact]
+    public async Task DesignerParentTask_DependsOnAllSubtasksAndBindsWaitSession_WakesWhenAllSubtasksDone()
+    {
+        TaskItem parent = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "设计统筹总单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AutoMerge = false,
+            PublishImmediately = false
+        });
+        IReadOnlyList<TaskItem> subs = _boardService.CreateTaskBatch(
+        [
+            new BatchTaskSpec { TempKey = "s1", Title = "子单A", ParentTaskId = parent.Id, PublishImmediately = false },
+            new BatchTaskSpec { TempKey = "s2", Title = "子单B", ParentTaskId = parent.Id, DependsOnTempKeys = ["s1"], PublishImmediately = false }
+        ]);
+        _boardService.UpdateTask(parent.Id, new UpdateTaskRequest { DependencyIds = subs.Select(s => s.Id).ToList() });
+        _boardService.BindWaitingSession(parent.Id, "conv-designer", "设计师总单会话");
+        foreach (TaskItem sub in subs) _boardService.PublishTask(sub.Id);
+        TaskItem publishedParent = _boardService.PublishTask(parent.Id);
+        Assert.Equal(Enum_TaskStatus.Blocked, publishedParent.Status);
+
+        Task<SessionWakeSignal> wakeTask = _wakeHub.WaitForDispatchAsync(parent.Id, CancellationToken.None);
+        _boardService.MarkCompletedManually(_boardService.TryClaimNextQueuedTask(_ => true)!.Id, "aaa111", "子单A完成");
+        Assert.Equal(Enum_TaskStatus.Blocked, _boardService.GetTaskDetail(parent.Id)!.Task.Status);
+        _boardService.MarkCompletedManually(_boardService.TryClaimNextQueuedTask(_ => true)!.Id, "bbb222", "子单B完成");
+
+        TaskItem claimedParent = _boardService.TryClaimNextQueuedTask(_coordinator.CanDispatchTask)!;
+        Assert.Equal(parent.Id, claimedParent.Id);
+        await _coordinator.DispatchClaimedTaskAsync(claimedParent, CancellationToken.None);
+
+        SessionWakeSignal signal = await wakeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("DISPATCHED", signal.Outcome);
+        Assert.Contains("统筹父单自动唤醒收尾", signal.Prompt);
+        Assert.Contains("子单A完成", signal.Prompt);
+        Assert.Contains("子单B完成", signal.Prompt);
+    }
+
     private TaskItem CreateRunningTask(string title, string sessionId)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest
@@ -207,8 +341,11 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         public bool IsAvailable => true;
         public string StatusSummary => "ready";
         public int LaunchCount { get; private set; }
+        public Enum_SessionRunState NextRunState { get; set; } = Enum_SessionRunState.Idle;
         public List<string> MergedSessionIds { get; } = [];
         public (string SessionId, bool Archived)? LastArchiveCall { get; private set; }
+        public List<(string SessionId, bool Archived)> ArchiveCalls { get; } = [];
+        public Dictionary<long, List<string>> DiscoveredSessionsByTask { get; } = [];
 
         public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
         {
@@ -222,7 +359,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         }
 
         public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken) =>
-            Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Idle, OpenHint = sessionId });
+            Task.FromResult(new AdapterSessionStatus { RunState = NextRunState, OpenHint = sessionId });
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) =>
             Task.FromResult(true);
@@ -230,7 +367,14 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         public Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken)
         {
             LastArchiveCall = (sessionId, archived);
+            ArchiveCalls.Add((sessionId, archived));
             return Task.FromResult(true);
+        }
+
+        public Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)
+        {
+            return Task.FromResult<IReadOnlyList<string>>(
+                DiscoveredSessionsByTask.TryGetValue(taskId, out List<string>? list) ? list : []);
         }
 
         public Task<bool> MarkSessionMergedAsync(string sessionId, long taskId, string? currentTitle, string mergedCommitHash, CancellationToken cancellationToken)

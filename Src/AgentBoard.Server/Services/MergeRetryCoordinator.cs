@@ -1,0 +1,252 @@
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+
+namespace AgentBoard.Server.Services;
+
+/// <summary>
+/// 合并失败重试投递协调器：遇到合并冲突或验证失败时优先投递回原会话，
+/// 并在原会话尚未连上 wait-merge 监听时先进入缓冲宽限期，仅在原会话确认空闲/超时未接取时才兜底新开 Fix 会话。
+/// </summary>
+public sealed class MergeRetryCoordinator
+{
+    private readonly TaskBoardService _boardService;
+    private readonly HarnessAdapterRegistry _adapterRegistry;
+    private readonly MergeWaitHub? _mergeWaitHub;
+    private readonly TaskMessageService? _messageService;
+    private readonly ILogger _logger;
+
+    public MergeRetryCoordinator(
+        TaskBoardService boardService,
+        HarnessAdapterRegistry adapterRegistry,
+        MergeWaitHub? mergeWaitHub,
+        TaskMessageService? messageService,
+        ILogger logger)
+    {
+        _boardService = boardService;
+        _adapterRegistry = adapterRegistry;
+        _mergeWaitHub = mergeWaitHub;
+        _messageService = messageService;
+        _logger = logger;
+    }
+
+    public async Task HandleRetryableFailureAsync(
+        TaskItem updatedTask,
+        string failureReason,
+        string retryPrompt,
+        CancellationToken cancellationToken)
+    {
+        string baseBranch = _boardService.Config.BaseBranch;
+        bool hasOriginalSession = !string.IsNullOrWhiteSpace(updatedTask.SessionId);
+
+        if (_mergeWaitHub is not null)
+        {
+            Enum_MergeRetryDeliveryStatus deliveryStatus = _mergeWaitHub.DeliverOrQueueMergeRetry(
+                updatedTask.Id,
+                baseBranch,
+                failureReason,
+                retryPrompt,
+                updatedTask.SessionId,
+                updatedTask.RetryCount,
+                queueIfNoWaiter: hasOriginalSession);
+
+            if (deliveryStatus == Enum_MergeRetryDeliveryStatus.DeliveredImmediately)
+            {
+                _boardService.AppendTaskNotice(updatedTask.Id, "合并验证失败，已直接唤醒正在等待合入结果的原会话进行修复。");
+                _logger.LogInformation("工单 #{TaskId} 合并失败，已唤醒原会话直接修复", updatedTask.Id);
+                return;
+            }
+
+            if (deliveryStatus == Enum_MergeRetryDeliveryStatus.QueuedForOriginalSession)
+            {
+                WriteMailboxNotice(updatedTask, failureReason);
+                _boardService.AppendTaskNotice(
+                    updatedTask.Id,
+                    "合并验证失败，已将修复指令投递至原会话待接取队列（等待原会话运行 waitMergeCommand 接取，不再立即新开 Fix 会话）。");
+                _logger.LogInformation(
+                    "工单 #{TaskId} 合并失败，已缓存修复指令等待原会话 {SessionId} 接取",
+                    updatedTask.Id,
+                    updatedTask.SessionId);
+                return;
+            }
+        }
+
+        await LaunchFixSessionAsync(updatedTask, failureReason, retryPrompt, isFallbackAfterGrace: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ProcessPendingFallbacksAsync(
+        CancellationToken cancellationToken,
+        DateTimeOffset? nowOverride = null)
+    {
+        if (_mergeWaitHub is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<PendingMergeRetrySnapshot> pendingList = _mergeWaitHub.GetPendingRetrySnapshots();
+        if (pendingList.Count == 0)
+        {
+            return;
+        }
+
+        DateTimeOffset now = nowOverride ?? DateTimeOffset.UtcNow;
+        int graceSeconds = Math.Max(0, _boardService.Config.MergeRetryOriginalSessionGraceSeconds);
+        int idleConfirmSeconds = Math.Max(0, _boardService.Config.MergeRetryOriginalSessionIdleConfirmSeconds);
+        int maxWaitSeconds = Math.Max(graceSeconds, _boardService.Config.MergeRetryOriginalSessionMaxWaitSeconds);
+
+        foreach (PendingMergeRetrySnapshot pending in pendingList)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            TaskDetailSnapshot? detail = _boardService.GetTaskDetail(pending.TaskId);
+            if (detail is null ||
+                detail.Task.Status != Enum_TaskStatus.Running ||
+                detail.Task.RetryCount != pending.RetryCount ||
+                !string.Equals(detail.Task.SessionId, pending.OriginalSessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                _mergeWaitHub.ClearPendingRetry(pending.TaskId);
+                continue;
+            }
+
+            double elapsedSeconds = Math.Max(0, (now - pending.CreatedAtUtc).TotalSeconds);
+            AdapterSessionStatus? liveStatus = await TryGetLiveSessionStatusAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+
+            if (liveStatus?.RunState == Enum_SessionRunState.Running)
+            {
+                _mergeWaitHub.MarkPendingRetryIdleObservation(pending.TaskId, pending.RetryCount, null);
+                if (elapsedSeconds < maxWaitSeconds)
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                DateTimeOffset firstIdleAt = pending.FirstObservedIdleAtUtc ?? now;
+                if (!pending.FirstObservedIdleAtUtc.HasValue)
+                {
+                    _mergeWaitHub.MarkPendingRetryIdleObservation(pending.TaskId, pending.RetryCount, now);
+                }
+
+                double idleSeconds = Math.Max(0, (now - firstIdleAt).TotalSeconds);
+                if (elapsedSeconds < graceSeconds || idleSeconds < idleConfirmSeconds)
+                {
+                    continue;
+                }
+            }
+
+            if (!_mergeWaitHub.TryConsumePendingRetry(pending.TaskId, pending.RetryCount, out PendingMergeRetrySnapshot? consumed) ||
+                consumed is null)
+            {
+                continue;
+            }
+
+            if (_boardService.Config.AutoLaunchFixSessionOnMergeFallback)
+            {
+                await LaunchFixSessionAsync(
+                    detail.Task,
+                    consumed.FailureReason,
+                    consumed.RetryPrompt,
+                    isFallbackAfterGrace: true,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                _boardService.MarkBlockedOrFailed(
+                    detail.Task.Id,
+                    $"合并验证失败且原会话超时未接取修复指令（已禁用自动新开 Fix 会话，请在原会话或 Worktree 中修复后重新提交）：{consumed.FailureReason}",
+                    isBlockedReport: false);
+            }
+        }
+    }
+
+    private async Task LaunchFixSessionAsync(
+        TaskItem updated,
+        string failureReason,
+        string retryPrompt,
+        bool isFallbackAfterGrace,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
+            if (!adapter.IsAvailable)
+            {
+                _boardService.MarkBlockedOrFailed(
+                    updated.Id,
+                    $"合并失败且适配器 {adapter.Name} 当前不可用，无法自动拉起修复会话：{failureReason}",
+                    isBlockedReport: false);
+                return;
+            }
+
+            string retryTitle = $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}";
+            AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            {
+                Task = updated,
+                SessionTitle = retryTitle,
+                Prompt = retryPrompt,
+                ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                WorktreePath = updated.WorktreePath,
+                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
+            }, cancellationToken).ConfigureAwait(false);
+
+            _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, updated.BranchName, updated.WorktreePath);
+            if (isFallbackAfterGrace)
+            {
+                _boardService.AppendTaskNotice(
+                    updated.Id,
+                    $"原会话已空闲/超时未接取合并修复指令，已自动兜底拉起修复会话：{launch.SessionTitle}。");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "为工单 #{TaskId} 拉起修复会话失败", updated.Id);
+            _boardService.MarkBlockedOrFailed(updated.Id, $"合并失败且拉起修复会话出错：{ex.Message}", isBlockedReport: false);
+        }
+    }
+
+    private void WriteMailboxNotice(TaskItem updatedTask, string failureReason)
+    {
+        try
+        {
+            _messageService?.SendMessage(updatedTask.Id, new SendTaskMessageRequest
+            {
+                SenderRole = Enum_MessageSenderRole.System,
+                Kind = Enum_MessageKind.Notice,
+                Content = $"合并/变基验证失败（第 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries} 次）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到完整日志并继续修复。"
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "写入工单 #{TaskId} 合并失败通知消息失败", updatedTask.Id);
+        }
+    }
+
+    private async Task<AdapterSessionStatus?> TryGetLiveSessionStatusAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            return null;
+        }
+
+        try
+        {
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            if (!adapter.IsAvailable)
+            {
+                return null;
+            }
+
+            return await adapter.GetSessionStatusAsync(task.SessionId, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}

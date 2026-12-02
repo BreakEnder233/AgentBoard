@@ -5,7 +5,8 @@ using AgentBoard.Core.Services;
 namespace AgentBoard.Server.Services;
 
 /// <summary>
-/// 合并结果等待中心：允许原会话在提交合并后零消耗等待，合入 main 成功/重试/失败/取消时立即唤醒通知。
+/// 合并结果等待中心：允许原会话在提交合并后零消耗等待，合入 main 成功/重试/失败/取消时立即唤醒通知；
+/// 当合并快速失败（例如变基冲突）且原会话尚未连上监听时，先缓存修复指令等待原会话接取，避免误开多余 Fix 会话。
 /// </summary>
 public sealed class MergeWaitHub
 {
@@ -13,6 +14,7 @@ public sealed class MergeWaitHub
     private readonly BoardChangeNotifier _notifier;
     private readonly Lock _syncRoot = new();
     private readonly Dictionary<long, WaiterRegistration> _waiters = [];
+    private readonly Dictionary<long, PendingMergeRetryEntry> _pendingRetries = [];
 
     public MergeWaitHub(TaskBoardService boardService, BoardChangeNotifier notifier)
     {
@@ -28,6 +30,14 @@ public sealed class MergeWaitHub
         }
     }
 
+    public bool HasPendingRetry(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return _pendingRetries.ContainsKey(taskId);
+        }
+    }
+
     public IReadOnlySet<long> GetConnectedTaskIds()
     {
         lock (_syncRoot)
@@ -36,8 +46,92 @@ public sealed class MergeWaitHub
         }
     }
 
+    public IReadOnlySet<long> GetPendingRetryTaskIds()
+    {
+        lock (_syncRoot)
+        {
+            return new HashSet<long>(_pendingRetries.Keys);
+        }
+    }
+
+    public IReadOnlyList<PendingMergeRetrySnapshot> GetPendingRetrySnapshots()
+    {
+        lock (_syncRoot)
+        {
+            return _pendingRetries.Values
+                .Select(entry => entry.ToSnapshot())
+                .ToList();
+        }
+    }
+
+    public void MarkPendingRetryIdleObservation(long taskId, int expectedRetryCount, DateTimeOffset? observedIdleAtUtc)
+    {
+        lock (_syncRoot)
+        {
+            if (!_pendingRetries.TryGetValue(taskId, out PendingMergeRetryEntry? entry) ||
+                entry.RetryCount != expectedRetryCount)
+            {
+                return;
+            }
+
+            if (observedIdleAtUtc is null)
+            {
+                entry.FirstObservedIdleAtUtc = null;
+            }
+            else if (!entry.FirstObservedIdleAtUtc.HasValue)
+            {
+                entry.FirstObservedIdleAtUtc = observedIdleAtUtc;
+            }
+        }
+    }
+
+    public bool TryConsumePendingRetry(long taskId, int expectedRetryCount, out PendingMergeRetrySnapshot? snapshot)
+    {
+        bool removed = false;
+        snapshot = null;
+        lock (_syncRoot)
+        {
+            if (_pendingRetries.TryGetValue(taskId, out PendingMergeRetryEntry? entry) &&
+                entry.RetryCount == expectedRetryCount)
+            {
+                _pendingRetries.Remove(taskId);
+                snapshot = entry.ToSnapshot();
+                removed = true;
+            }
+        }
+
+        if (removed)
+        {
+            _notifier.NotifyChanged($"merge_retry_pending_cleared:{taskId}");
+        }
+
+        return removed;
+    }
+
+    public void ClearPendingRetry(long taskId)
+    {
+        bool removed;
+        lock (_syncRoot)
+        {
+            removed = _pendingRetries.Remove(taskId);
+        }
+
+        if (removed)
+        {
+            _notifier.NotifyChanged($"merge_retry_pending_cleared:{taskId}");
+        }
+    }
+
     public async Task<MergeOutcomeSignal> WaitForMergeOutcomeAsync(long taskId, CancellationToken cancellationToken)
     {
+        PendingMergeRetrySnapshot? pendingBeforeLock = TryTakeValidPendingRetry(taskId);
+        if (pendingBeforeLock is not null)
+        {
+            _boardService.AppendTaskNotice(taskId, "原会话已接入合并等待连接，已将合并冲突/验证失败修复指令直接投递回原会话。");
+            _notifier.NotifyChanged($"merge_retry_delivered_original:{taskId}");
+            return pendingBeforeLock.Signal;
+        }
+
         MergeOutcomeSignal? immediate = TryBuildImmediateSignal(taskId);
         if (immediate is not null)
         {
@@ -47,22 +141,37 @@ public sealed class MergeWaitHub
         Guid waiterId = Guid.NewGuid();
         TaskCompletionSource<MergeOutcomeSignal> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         WaiterRegistration? replaced = null;
+        PendingMergeRetrySnapshot? pendingUnderLock = null;
 
         lock (_syncRoot)
         {
-            // 在加锁后再检查一次，避免登记前瞬间已合并完成造成遗漏。
-            MergeOutcomeSignal? doubleCheck = TryBuildImmediateSignal(taskId);
-            if (doubleCheck is not null)
+            if (TryTakeValidPendingRetryUnderLock(taskId, out PendingMergeRetrySnapshot? taken))
             {
-                return doubleCheck;
+                pendingUnderLock = taken;
             }
-
-            if (_waiters.TryGetValue(taskId, out WaiterRegistration? existing))
+            else
             {
-                replaced = existing;
-            }
+                // 在加锁后再检查一次，避免登记前瞬间已合并完成造成遗漏。
+                MergeOutcomeSignal? doubleCheck = TryBuildImmediateSignal(taskId);
+                if (doubleCheck is not null)
+                {
+                    return doubleCheck;
+                }
 
-            _waiters[taskId] = new WaiterRegistration(waiterId, tcs);
+                if (_waiters.TryGetValue(taskId, out WaiterRegistration? existing))
+                {
+                    replaced = existing;
+                }
+
+                _waiters[taskId] = new WaiterRegistration(waiterId, tcs);
+            }
+        }
+
+        if (pendingUnderLock is not null)
+        {
+            _boardService.AppendTaskNotice(taskId, "原会话已接入合并等待连接，已将合并冲突/验证失败修复指令直接投递回原会话。");
+            _notifier.NotifyChanged($"merge_retry_delivered_original:{taskId}");
+            return pendingUnderLock.Signal;
         }
 
         replaced?.CompletionSource.TrySetResult(new MergeOutcomeSignal
@@ -117,7 +226,28 @@ public sealed class MergeWaitHub
 
     public bool NotifyMergeRetry(long taskId, string baseBranch, string failureReason, string retryPrompt)
     {
-        return Deliver(taskId, new MergeOutcomeSignal
+        Enum_MergeRetryDeliveryStatus status = DeliverOrQueueMergeRetry(
+            taskId,
+            baseBranch,
+            failureReason,
+            retryPrompt,
+            originalSessionId: null,
+            retryCount: 0,
+            queueIfNoWaiter: false);
+        return status == Enum_MergeRetryDeliveryStatus.DeliveredImmediately;
+    }
+
+    public Enum_MergeRetryDeliveryStatus DeliverOrQueueMergeRetry(
+        long taskId,
+        string baseBranch,
+        string failureReason,
+        string retryPrompt,
+        string? originalSessionId,
+        int retryCount,
+        bool queueIfNoWaiter,
+        DateTimeOffset? createdAtUtc = null)
+    {
+        MergeOutcomeSignal signal = new()
         {
             Outcome = "MERGE_RETRY",
             TaskId = taskId,
@@ -125,7 +255,67 @@ public sealed class MergeWaitHub
             BaseBranch = baseBranch,
             Message = $"合并验证失败，请直接在当前会话中修复后重新提交：{failureReason}",
             RetryPrompt = retryPrompt
-        });
+        };
+
+        WaiterRegistration? registration = null;
+        bool queued = false;
+        lock (_syncRoot)
+        {
+            if (_waiters.Remove(taskId, out registration))
+            {
+                _pendingRetries.Remove(taskId);
+            }
+            else if (queueIfNoWaiter && !string.IsNullOrWhiteSpace(originalSessionId))
+            {
+                _pendingRetries[taskId] = new PendingMergeRetryEntry(
+                    taskId,
+                    originalSessionId.Trim(),
+                    retryCount,
+                    baseBranch,
+                    failureReason,
+                    retryPrompt,
+                    createdAtUtc ?? DateTimeOffset.UtcNow,
+                    signal);
+                queued = true;
+            }
+        }
+
+        if (registration is not null)
+        {
+            if (registration.CompletionSource.TrySetResult(signal))
+            {
+                return Enum_MergeRetryDeliveryStatus.DeliveredImmediately;
+            }
+
+            // 极端并发下监听连接在投递瞬间刚取消，改存入待接取队列以免丢失。
+            if (queueIfNoWaiter && !string.IsNullOrWhiteSpace(originalSessionId))
+            {
+                lock (_syncRoot)
+                {
+                    _pendingRetries[taskId] = new PendingMergeRetryEntry(
+                        taskId,
+                        originalSessionId.Trim(),
+                        retryCount,
+                        baseBranch,
+                        failureReason,
+                        retryPrompt,
+                        createdAtUtc ?? DateTimeOffset.UtcNow,
+                        signal);
+                }
+                _notifier.NotifyChanged($"merge_retry_pending:{taskId}");
+                return Enum_MergeRetryDeliveryStatus.QueuedForOriginalSession;
+            }
+
+            return Enum_MergeRetryDeliveryStatus.NotDelivered;
+        }
+
+        if (queued)
+        {
+            _notifier.NotifyChanged($"merge_retry_pending:{taskId}");
+            return Enum_MergeRetryDeliveryStatus.QueuedForOriginalSession;
+        }
+
+        return Enum_MergeRetryDeliveryStatus.NotDelivered;
     }
 
     public bool NotifyMergeFailed(long taskId, string baseBranch, string failureReason)
@@ -156,6 +346,7 @@ public sealed class MergeWaitHub
         WaiterRegistration? registration;
         lock (_syncRoot)
         {
+            _pendingRetries.Remove(taskId);
             if (!_waiters.Remove(taskId, out registration))
             {
                 return false;
@@ -163,6 +354,38 @@ public sealed class MergeWaitHub
         }
 
         return registration.CompletionSource.TrySetResult(signal);
+    }
+
+    private PendingMergeRetrySnapshot? TryTakeValidPendingRetry(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return TryTakeValidPendingRetryUnderLock(taskId, out PendingMergeRetrySnapshot? taken)
+                ? taken
+                : null;
+        }
+    }
+
+    private bool TryTakeValidPendingRetryUnderLock(long taskId, out PendingMergeRetrySnapshot? snapshot)
+    {
+        snapshot = null;
+        if (!_pendingRetries.TryGetValue(taskId, out PendingMergeRetryEntry? entry))
+        {
+            return false;
+        }
+
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
+        if (detail is null ||
+            detail.Task.Status != Enum_TaskStatus.Running ||
+            detail.Task.RetryCount != entry.RetryCount)
+        {
+            _pendingRetries.Remove(taskId);
+            return false;
+        }
+
+        _pendingRetries.Remove(taskId);
+        snapshot = entry.ToSnapshot();
+        return true;
     }
 
     private MergeOutcomeSignal? TryBuildImmediateSignal(long taskId)
@@ -237,4 +460,38 @@ public sealed class MergeWaitHub
     }
 
     private sealed record WaiterRegistration(Guid WaiterId, TaskCompletionSource<MergeOutcomeSignal> CompletionSource);
+
+    private sealed class PendingMergeRetryEntry(
+        long taskId,
+        string originalSessionId,
+        int retryCount,
+        string baseBranch,
+        string failureReason,
+        string retryPrompt,
+        DateTimeOffset createdAtUtc,
+        MergeOutcomeSignal signal)
+    {
+        public long TaskId { get; } = taskId;
+        public string OriginalSessionId { get; } = originalSessionId;
+        public int RetryCount { get; } = retryCount;
+        public string BaseBranch { get; } = baseBranch;
+        public string FailureReason { get; } = failureReason;
+        public string RetryPrompt { get; } = retryPrompt;
+        public DateTimeOffset CreatedAtUtc { get; } = createdAtUtc;
+        public DateTimeOffset? FirstObservedIdleAtUtc { get; set; }
+        public MergeOutcomeSignal Signal { get; } = signal;
+
+        public PendingMergeRetrySnapshot ToSnapshot() => new()
+        {
+            TaskId = TaskId,
+            OriginalSessionId = OriginalSessionId,
+            RetryCount = RetryCount,
+            BaseBranch = BaseBranch,
+            FailureReason = FailureReason,
+            RetryPrompt = RetryPrompt,
+            CreatedAtUtc = CreatedAtUtc,
+            FirstObservedIdleAtUtc = FirstObservedIdleAtUtc,
+            Signal = Signal
+        };
+    }
 }

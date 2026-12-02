@@ -67,7 +67,7 @@ public static class TaskPromptBuilder
         sb.AppendLine();
         if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
         {
-            AppendPlanOnlyInstructions(sb, task, config);
+            AppendPlanOnlyInstructions(sb, detail, config);
         }
         else
         {
@@ -99,14 +99,25 @@ public static class TaskPromptBuilder
         return sb.ToString();
     }
 
-    private static void AppendPlanOnlyInstructions(StringBuilder sb, TaskItem task, BoardProjectConfig config)
+    private static void AppendPlanOnlyInstructions(StringBuilder sb, TaskDetailSnapshot detail, BoardProjectConfig config)
     {
+        TaskItem task = detail.Task;
+        if (detail.Subtasks.Count > 0 && task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+        {
+            sb.AppendLine("## 执行要求（统筹父单自动唤醒收尾）");
+            sb.AppendLine("1. 你所依赖的全部子工单已经完成（上方已汇总各子单的提交哈希与交付摘要）。");
+            sb.AppendLine("2. 请根据本总单的任务类型完成收尾工作（例如验收成果、产出汇总示意图/文档、或简明向用户汇报全部子单完成情况）。");
+            sb.AppendLine($"3. 若无需改代码合入主分支，收尾完成后直接调用 `board_complete_task(taskId={task.Id}, summary=\"...\")` 结束父单。");
+            sb.AppendLine($"4. 若收尾需要修改仓库代码并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id})` 获取专属 Worktree 与分支，开发测试并提交 commit 后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")`，并立即以非守护后台命令运行返回的 `waitMergeCommand` 等待合入结果通知。");
+            return;
+        }
+
         sb.AppendLine("## 执行要求（仅制定方案模式）");
         sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行 git 提交。**");
         sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险与验证计划。");
         sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
         sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
-        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 提交交付。");
+        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 并立即以非守护后台命令运行其返回的 `waitMergeCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`）等待合入结果或冲突修复通知。");
     }
 
     private static void AppendAutoImplementInstructions(

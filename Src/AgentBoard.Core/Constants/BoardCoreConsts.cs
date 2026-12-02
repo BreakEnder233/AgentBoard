@@ -31,6 +31,9 @@ public static class BoardCoreConsts
     public const int MIN_WAIT_TIMEOUT_SECONDS = 10;
     public const int MAX_WAIT_TIMEOUT_SECONDS = 3600;
     public const int DEFAULT_STALE_SESSION_IDLE_SECONDS = 120;
+    public const int DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_GRACE_SECONDS = 45;
+    public const int DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_IDLE_CONFIRM_SECONDS = 15;
+    public const int DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_MAX_WAIT_SECONDS = 180;
     public const int DEFAULT_COMMIT_INSPECT_LIMIT = 20;
     public const string TASK_BRANCH_PREFIX = "task/t-";
     public const string WORKTREE_FOLDER_PREFIX = "t-";

@@ -38,6 +38,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             {
                 await PollExternalSessionsAsync(stoppingToken).ConfigureAwait(false);
                 await PollManagedSessionHealthAsync(stoppingToken).ConfigureAwait(false);
+                await _coordinator.ProcessPendingMergeRetryFallbacksAsync(stoppingToken).ConfigureAwait(false);
                 SweepExpiredWaitingTasks();
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

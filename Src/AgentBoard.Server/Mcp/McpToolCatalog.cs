@@ -180,7 +180,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task_batch",
-                description = "一次性原子创建一组带有前后依赖或父子关系的工单，自动校验无环（拆单时应先通过 board_attach_session 为当前设计会话建父单并把子单挂在 parentTaskId 下；先以草稿建单设好前后置依赖，核对无误后默认调用 board_publish_task 将全部子单派发出去）。",
+                description = "一次性原子创建一组带有前后依赖或父子关系的工单，自动校验无环（设计师拆单时先用 board_create_task 创建草稿父单，再批量创建子单挂在该 parentTaskId 下，接着把父单的 dependencyIds 设为全部子单并用 board_bind_wait_session 绑定当前会话，发布全部子单与父单后运行 waitCommand 等待所有子单完成自动唤醒收尾）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -379,7 +379,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_archive_task",
-                description = "归档（或取消归档）看板工单，并同步将关联的 Antigravity 会话归档（或取消归档）。",
+                description = "归档（或取消归档）看板工单，并同步将该工单历史关联的全部 Antigravity 会话一并归档（或取消归档）；可选同时级联归档子工单及其全部关联会话。",
                 inputSchema = new
                 {
                     type = "object",
@@ -387,7 +387,8 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer", description = "工单编号" },
-                        archived = new { type = "boolean", description = "true=归档（默认）；false=取消归档" }
+                        archived = new { type = "boolean", description = "true=归档（默认）；false=取消归档" },
+                        includeSubtasks = new { type = "boolean", description = "true=同时归档（或取消归档）该工单下全部子工单及其关联会话；默认 false" }
                     }
                 }
             },

@@ -137,8 +137,8 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_retry_task', { taskId });
   }
 
-  archiveTask(taskId: number, archived: boolean): Promise<TaskArchiveResult> {
-    return this.callTool<TaskArchiveResult>('board_archive_task', { taskId, archived });
+  archiveTask(taskId: number, archived: boolean, includeSubtasks = false): Promise<TaskArchiveResult> {
+    return this.callTool<TaskArchiveResult>('board_archive_task', { taskId, archived, includeSubtasks });
   }
 
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {

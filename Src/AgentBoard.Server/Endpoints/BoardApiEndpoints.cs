@@ -40,6 +40,7 @@ public static class BoardApiEndpoints
                 connectedWaiterTaskIds = wakeHub.GetConnectedTaskIds().ToList(),
                 connectedCollabWaiterTaskIds = collabWakeHub.GetConnectedCallerTaskIds().ToList(),
                 connectedMergeWaiterTaskIds = mergeWaitHub.GetConnectedTaskIds().ToList(),
+                pendingMergeRetryTaskIds = mergeWaitHub.GetPendingRetryTaskIds().ToList(),
                 config = new
                 {
                     boardService.Config.DefaultAdapter,
@@ -105,6 +106,7 @@ public static class BoardApiEndpoints
                 waiterConnected = wakeHub.HasActiveWaiter(taskId),
                 collabWaiterConnected = collabWakeHub.HasActiveWaiter(taskId),
                 mergeWaiterConnected = mergeWaitHub.HasActiveWaiter(taskId),
+                pendingMergeRetry = mergeWaitHub.HasPendingRetry(taskId),
                 isStaleSession = boardService.Runtime.IsStaleSession(taskId)
             });
         });
@@ -133,7 +135,8 @@ public static class BoardApiEndpoints
             await ExecuteSafeAsync(async () =>
             {
                 bool archived = request?.Archived ?? true;
-                TaskArchiveResult result = await coordinator.ArchiveTaskAsync(taskId, archived, cancellationToken).ConfigureAwait(false);
+                bool includeSubtasks = request?.IncludeSubtasks ?? false;
+                TaskArchiveResult result = await coordinator.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken).ConfigureAwait(false);
                 return Results.Ok(result);
             }).ConfigureAwait(false));
 

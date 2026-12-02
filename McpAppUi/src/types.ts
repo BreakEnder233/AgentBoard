@@ -98,6 +98,7 @@ export interface TaskItem {
   verifyPreset: string;
   sessionId?: string | null;
   sessionTitle?: string | null;
+  sessionIds?: string[];
   branchName?: string | null;
   worktreePath?: string | null;
   planSummary?: string | null;
@@ -128,6 +129,11 @@ export interface TaskArchiveResult {
   task?: TaskItem;
   isArchived?: boolean;
   sessionArchived: boolean;
+  archivedSessionCount?: number;
+  totalSessionCount?: number;
+  archivedSessionIds?: string[];
+  archivedTaskCount?: number;
+  archivedTaskIds?: number[];
   message: string;
 }
 
@@ -163,6 +169,7 @@ export interface BoardPayload {
   connectedWaiterTaskIds?: number[];
   connectedCollabWaiterTaskIds?: number[];
   connectedMergeWaiterTaskIds?: number[];
+  pendingMergeRetryTaskIds?: number[];
   config: {
     defaultAdapter: string;
     defaultModel: string;
@@ -193,6 +200,7 @@ export interface TaskDetailPayload {
   waiterConnected?: boolean;
   collabWaiterConnected?: boolean;
   mergeWaiterConnected?: boolean;
+  pendingMergeRetry?: boolean;
   isStaleSession?: boolean;
 }
 

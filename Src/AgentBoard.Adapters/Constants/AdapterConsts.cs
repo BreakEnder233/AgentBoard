@@ -15,8 +15,11 @@ public static class AdapterConsts
     public const string HEADER_ANTIGRAVITY_CSRF = "x-antigravity-csrf-token";
 
     public const string PATH_CREATE_CONVERSATION = "/product.v1.ConversationService/CreateConversation";
+    public const string PATH_LIST_CONVERSATIONS = "/product.v1.ConversationService/ListConversations";
     public const string PATH_GET_CONVERSATION = "/product.v1.ConversationService/GetConversation";
     public const string PATH_UPDATE_CONVERSATION = "/product.v1.ConversationService/UpdateConversation";
+    public const int LIST_CONVERSATIONS_PAGE_SIZE = 100;
+    public const int LIST_CONVERSATIONS_MAX_PAGES = 5;
 
     public const string TAG_AGENT_BOARD = "agentboard";
     public const string TAG_PLAN_ONLY = "plan-only";

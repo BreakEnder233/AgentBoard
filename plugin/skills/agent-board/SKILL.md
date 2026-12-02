@@ -28,15 +28,18 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
      - **存在明确前置依赖**（新单依赖旧单的接口、数据结构、重构或基础能力）：必须把旧单编号填入 `dependencyIds`（批量建单填 `existingDependencyIds`），避免提前并发开跑。
      - **存在代码或内容冲突风险**（两者会改同一核心模块、公共注册表、同一内容包或同一批文件）：优先将新单挂为旧单的后置依赖串行执行；若拿不准是否需要串行，先向用户说明可能冲突的旧单编号和原因，由用户拍板后再发布。
      - **需求高度重复**：不要重复建单，先向用户确认是否直接复用或用 `board_update_task` 更新原工单。
-2. **先开绑定当前会话的父单，再在其下拆子单（禁止直接平铺）**：
-   - 当讨论完需求需要拆解出多个子任务，或由当前设计/规划会话统筹派单时，**必须先为当前会话创建一张绑定的父单**：
-     - 读取当前会话 ID（`$env:ANTIGRAVITY_CONVERSATION_ID` 或系统上下文提供的 `Conversation ID`）；
-     - 若当前会话尚未关联工单，先调用 `board_attach_session(sessionId=<当前会话ID>, title="<总需求/统筹父单标题>", description="<总体目标与拆单说明>", autoCompleteOnIdlePush=false)` 创建绑定当前会话的父单（如需打标签，随后调用 `board_update_task(taskId=<父单ID>, tagIds=[...])`）；
-     - 再将拆解出的所有执行工单通过 `board_create_task_batch`（每条填入 `parentTaskId=<父单ID>`）或 `board_create_task(parentTaskId=<父单ID>, ...)` **统一创建在该父单下**，禁止平铺成无父单归属的孤立顶层工单。
+2. **先开草稿父单，再拆子单，最后把父单前置设为全部子单并绑定当前会话等待唤醒（禁止直接平铺）**：
+   - 当讨论完需求需要拆解出多个子任务，或由当前设计/规划会话统筹派单时，**必须按以下顺序编排父子工单与唤醒链路**：
+     1. **创建草稿父单**：调用 `board_create_task(title="<总需求/统筹父单标题>", description="<总体目标、拆单说明与全部子单完成后的收尾工作>", executionMode="PlanOnly", autoMerge=false, publishImmediately=false, tagIds=[...])` 创建父单 `#P`（草稿状态不占执行槽，也允许随后设置前置依赖与绑定等待唤醒）；
+     2. **批量创建子单**：将拆解出的所有执行工单通过 `board_create_task_batch`（每条填入 `parentTaskId=#P`、`publishImmediately=false`，并设置子单之间的 `dependsOnTempKeys` 与已有工单的 `existingDependencyIds`）或 `board_create_task(parentTaskId=#P, publishImmediately=false, ...)` **统一创建在父单 `#P` 下**，禁止平铺成无父单归属的孤立顶层工单；
+     3. **将父单的前置依赖设为全部子单**：核对子单编号列表 `[#C1, #C2, ...]`，调用 `board_update_task(taskId=#P, dependencyIds=[#C1, #C2, ...])`（若父单本身还依赖外部前置工单也一并并入）；
+     4. **将当前设计师会话绑定到父单**：读取当前会话 ID（`$env:ANTIGRAVITY_CONVERSATION_ID` 或系统上下文提供的 `Conversation ID`），调用 `board_bind_wait_session(taskId=#P, sessionId=<当前会话ID>)`，拿到返回的 `waitCommand`；
+     5. **发布全部子单与父单**：先逐一调用 `board_publish_task` 发布全部子单 `#C1, #C2, ...`，再调用 `board_publish_task(taskId=#P)`（父单会因前置子单尚未完成自动进入 `Blocked`，不占并发槽）；
+     6. **进入零消耗等待，等待全部子单完成后自动唤醒收尾**：以非守护后台命令运行 `board_bind_wait_session` 返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`），向用户简明汇报已派发的父单/子单清单后结束本轮。当全部子单完成后，系统会自动唤醒当前设计师会话并附上所有子单的提交哈希与交付摘要，由当前会话完成收尾工作（例如产出示意图、验收文档、整合检查，或简明汇报完成情况，取决于任务类型），最后调用 `board_complete_task(taskId=#P, summary="...")`（如需改代码合入主干则先 `board_start_implementation` 再 `board_submit_for_merge`）结束父单。
    - 仅当用户只提出一个独立的单一小任务、不需要拆解也不需要当前会话统筹跟进时，才可直接创建单条顶层工单。
 3. **默认开单与自动派发流程（草稿编排 → 设好依赖 → 全部派发）**：
    - 多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`existingDependencyIds`、`parentTaskId`、`parentTempKey`）。
-   - **默认规则**：先以草稿形式（`publishImmediately: false`）开出各个子单，把父子归属与前后置依赖关系全部设置并核对无误后，**立即逐一调用 `board_publish_task(taskId)` 将所有子单正式派发出去**，不要停留在草稿状态等待用户手动确认。
+   - **默认规则**：先以草稿形式（`publishImmediately: false`）开出父单与各个子单，把父子归属、子单前后置依赖以及“父单前置 = 全部子单”全部设置并核对无误后，**立即逐一调用 `board_publish_task(taskId)` 将全部子单与父单正式派发出去**，不要停留在草稿状态等待用户手动确认。
    - 仅当用户明确要求“先存草稿 / 先别发布”，或排查到无法自行决断的潜在冲突需要用户拍板时，才保留为草稿。
 4. **标签 vs 父子关系**：
    - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型或验证预设，建单未显式覆盖时会自动继承。
@@ -51,13 +54,13 @@ pwsh -File Tools/AgentBoard/DeployLocal.ps1
 ### PlanOnly（仅制定方案）
 1. 只读调研代码并输出详细方案，**严禁修改代码或执行 git 提交**。
 2. 方案完成后调用 `board_submit_plan(taskId, summary, planDocPath)`，然后停止等待用户在当前会话中回复。
-3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属 Worktree 路径与分支，开发、测试并提交 commit 后调用 `board_submit_for_merge(taskId, summary)`。
+3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属 Worktree 路径与分支，开发、测试并提交 commit 后调用 `board_submit_for_merge(taskId, summary)`，并立即以非守护后台命令运行其返回的 `waitMergeCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）等待合入结果或冲突修复通知。
 
 ### AutoImplement（自动开发）
 1. 仅在提示词指定的 Worktree 目录中读写代码、构建、测试和提交 `git commit`，**严禁修改主仓库目录**。
 2. 严禁自行 `git merge main` 或 `git push`。
 3. 交付方式由 `autoMerge` 决定：
-   - `autoMerge=true`（默认）：调用 `board_submit_for_merge(taskId, summary)` 送入串行合并队列，并立即以非守护后台命令运行其返回的 `waitMergeCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）结束本轮零消耗等待；合入 `main` 完成（或合并失败需修复）时系统会自动唤醒本会话通知最终结果，收到后再向用户汇报完成，避免会话状态停留在“等待合入”。
+   - `autoMerge=true`（默认）：调用 `board_submit_for_merge(taskId, summary)` 送入串行合并队列，并立即以非守护后台命令运行其返回的 `waitMergeCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）结束本轮零消耗等待；合入 `main` 完成或遇到合并冲突/验证失败时，系统都会优先把通知与完整日志直接投递回本原会话（即使合并瞬间快失败也会保留待接取修复指令，避免新开多余 Fix 会话），收到后再按结果修复重提或向用户汇报完成。
    - `autoMerge=false`（分支交付模式）：同样调用 `board_submit_for_merge(taskId, summary)`，看板会校验工作区干净且有新提交，直接标记为已完成并保留分支与 Worktree 供母单或人工验收。
 4. 遇到无法自行决断的问题，调用 `board_report_blocked(taskId, reason)` 请求人工介入。
 

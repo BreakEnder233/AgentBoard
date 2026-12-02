@@ -278,6 +278,7 @@ public sealed class BoardMcpToolDispatcher
             connectedWaiterTaskIds = _wakeHub.GetConnectedTaskIds().ToList(),
             connectedCollabWaiterTaskIds = _collabWaitHub?.GetConnectedCallerTaskIds().ToList() ?? [],
             connectedMergeWaiterTaskIds = _mergeWaitHub?.GetConnectedTaskIds().ToList() ?? [],
+            pendingMergeRetryTaskIds = _mergeWaitHub?.GetPendingRetryTaskIds().ToList() ?? [],
             config = new
             {
                 _boardService.Config.DefaultAdapter,
@@ -379,6 +380,7 @@ public sealed class BoardMcpToolDispatcher
             waiterConnected = _wakeHub.HasActiveWaiter(taskId),
             collabWaiterConnected = _collabWaitHub?.HasActiveWaiter(taskId) ?? false,
             mergeWaiterConnected = _mergeWaitHub?.HasActiveWaiter(taskId) ?? false,
+            pendingMergeRetry = _mergeWaitHub?.HasPendingRetry(taskId) ?? false,
             isStaleSession = _boardService.Runtime.IsStaleSession(taskId)
         };
     }
@@ -628,7 +630,7 @@ public sealed class BoardMcpToolDispatcher
             updated.BranchName,
             updated.WorktreePath,
             unreadMessages = unread,
-            instruction = $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)。"
+            instruction = $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，并立即以非守护后台命令运行其返回的 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）等待合入结果或冲突修复通知。"
         };
     }
 
@@ -690,13 +692,19 @@ public sealed class BoardMcpToolDispatcher
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         bool archived = McpJsonArgReader.GetBool(args, "archived") ?? true;
-        TaskArchiveResult result = await _coordinator.ArchiveTaskAsync(taskId, archived, cancellationToken).ConfigureAwait(false);
+        bool includeSubtasks = McpJsonArgReader.GetBool(args, "includeSubtasks") ?? false;
+        TaskArchiveResult result = await _coordinator.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken).ConfigureAwait(false);
         return new
         {
             result.Task.Id,
             result.Task.IsArchived,
             result.Task.ArchivedAtUtc,
             result.SessionArchived,
+            result.ArchivedSessionCount,
+            result.TotalSessionCount,
+            result.ArchivedSessionIds,
+            result.ArchivedTaskCount,
+            result.ArchivedTaskIds,
             result.Message
         };
     }

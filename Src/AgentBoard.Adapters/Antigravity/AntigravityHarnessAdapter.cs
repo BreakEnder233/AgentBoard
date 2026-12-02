@@ -238,6 +238,73 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         }
     }
 
+    public async Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || taskId <= 0)
+        {
+            return [];
+        }
+
+        List<string> results = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        string? pageToken = null;
+
+        try
+        {
+            for (int page = 0; page < AdapterConsts.LIST_CONVERSATIONS_MAX_PAGES; page++)
+            {
+                Dictionary<string, object?> payload = new()
+                {
+                    ["pageSize"] = AdapterConsts.LIST_CONVERSATIONS_PAGE_SIZE,
+                    ["tags"] = new[] { AdapterConsts.TAG_AGENT_BOARD, $"task-{taskId}" },
+                    ["includeArchived"] = true
+                };
+
+                if (!string.IsNullOrWhiteSpace(info.ProjectId))
+                {
+                    payload["projectId"] = info.ProjectId;
+                }
+
+                if (!string.IsNullOrWhiteSpace(pageToken))
+                {
+                    payload["pageToken"] = pageToken;
+                }
+
+                using JsonDocument responseDoc = await PostConnectAsync(info, AdapterConsts.PATH_LIST_CONVERSATIONS, payload, cancellationToken).ConfigureAwait(false);
+                JsonElement root = responseDoc.RootElement;
+                if (root.TryGetProperty("conversations", out JsonElement convsEl) && convsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement convEl in convsEl.EnumerateArray())
+                    {
+                        if (convEl.TryGetProperty("id", out JsonElement idEl))
+                        {
+                            string? id = idEl.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                            {
+                                results.Add(id);
+                            }
+                        }
+                    }
+                }
+
+                pageToken = root.TryGetProperty("nextPageToken", out JsonElement nextEl) && nextEl.ValueKind == JsonValueKind.String
+                    ? nextEl.GetString()
+                    : null;
+                if (string.IsNullOrWhiteSpace(pageToken))
+                {
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            return results;
+        }
+
+        return results;
+    }
+
     public async Task<bool> MarkSessionMergedAsync(
         string sessionId,
         long taskId,

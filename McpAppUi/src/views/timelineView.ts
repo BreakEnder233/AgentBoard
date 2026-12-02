@@ -1,12 +1,73 @@
 import type { TagItem, TimelineReport } from '../types';
 import { STAGE_COLORS, STATUS_LABELS, esc, formatDuration, formatShortTime, formatTime } from '../utils';
 
+type SeriesKey = 'active' | 'waiting' | 'merge' | 'planReady';
+type ConcurrencyPoint = TimelineReport['concurrencySeries'][number];
+
+interface SeriesConfig {
+  key: SeriesKey;
+  label: string;
+  color: string;
+  strokeWidth: number;
+  dashArray?: string;
+  fillArea?: string;
+  swatchClass: string;
+  pick: (point: ConcurrencyPoint) => number;
+}
+
+const SERIES_CONFIGS: readonly SeriesConfig[] = [
+  {
+    key: 'active',
+    label: '活跃执行槽(规划/开发)',
+    color: '#4f8cff',
+    strokeWidth: 2.2,
+    fillArea: 'rgba(79,140,255,0.16)',
+    swatchClass: 'legend-swatch',
+    pick: (p) => p.activeExecutionCount
+  },
+  {
+    key: 'waiting',
+    label: '协作等待',
+    color: '#f97316',
+    strokeWidth: 2,
+    dashArray: '6 3',
+    swatchClass: 'legend-swatch legend-swatch-dashed',
+    pick: (p) => p.waitingCount
+  },
+  {
+    key: 'merge',
+    label: '合并队列',
+    color: '#22d3ee',
+    strokeWidth: 2,
+    dashArray: '3 2.5',
+    swatchClass: 'legend-swatch legend-swatch-dotted',
+    pick: (p) => p.mergeQueuedCount
+  },
+  {
+    key: 'planReady',
+    label: '待批方案',
+    color: '#f5b642',
+    strokeWidth: 1.9,
+    dashArray: '9 3 2 3',
+    swatchClass: 'legend-swatch legend-swatch-dashed',
+    pick: (p) => p.planReadyCount
+  }
+];
+
+const hiddenSeries = new Set<SeriesKey>();
+let activeChartResizeObserver: ResizeObserver | null = null;
+
 export function renderTimelineView(
   container: HTMLElement,
   report: TimelineReport,
   tags: TagItem[],
   onSelectTask: (taskId: number) => void
 ): void {
+  if (activeChartResizeObserver) {
+    activeChartResizeObserver.disconnect();
+    activeChartResizeObserver = null;
+  }
+
   container.className = 'timeline-page';
   const tagById = new Map(tags.map(t => [t.id, t]));
   const startMs = new Date(report.windowStartUtc).getTime();
@@ -25,8 +86,6 @@ export function renderTimelineView(
         accent: STAGE_COLORS[s.status] || 'var(--text-muted)'
       }))
   ];
-
-  const chartSvg = buildConcurrencySvg(report, startMs, endMs);
 
   const nowMs = Date.now();
   const rowsHtml = report.tasks.length === 0
@@ -74,6 +133,16 @@ export function renderTimelineView(
     </span>
   `).join('');
 
+  const seriesLegendHtml = SERIES_CONFIGS.map(cfg => {
+    const hiddenCls = hiddenSeries.has(cfg.key) ? 'is-hidden' : '';
+    return `
+      <button type="button" class="legend-item legend-toggle ${hiddenCls}" data-series-toggle="${cfg.key}" title="点击显示/隐藏该曲线">
+        <i class="${cfg.swatchClass}" style="border-top-color:${cfg.color};"></i>
+        <span>${esc(cfg.label)}</span>
+      </button>
+    `;
+  }).join('');
+
   container.innerHTML = `
     <section class="kpi-grid">
       ${kpiCards.map(c => `
@@ -88,17 +157,14 @@ export function renderTimelineView(
       <div class="timeline-card-header">
         <div>
           <h3>时间 - 并行度趋势</h3>
-          <span class="task-id">${formatShortTime(report.windowStartUtc)} ～ ${formatShortTime(report.windowEndUtc)}</span>
+          <span class="task-id">${formatShortTime(report.windowStartUtc)} ～ ${formatShortTime(report.windowEndUtc)} · 重叠数值自动分轨错位，点击图例可开关曲线</span>
         </div>
         <div class="legend-bar">
-          <span class="legend-item"><i class="legend-dot" style="background:#4f8cff;"></i>活跃执行槽(规划/开发)</span>
-          <span class="legend-item"><i class="legend-dot" style="background:#f97316;"></i>协作等待</span>
-          <span class="legend-item"><i class="legend-dot" style="background:#22d3ee;"></i>合并队列</span>
-          <span class="legend-item"><i class="legend-dot" style="background:#f5b642;"></i>待批方案</span>
+          ${seriesLegendHtml}
           <span class="legend-item"><i class="legend-dash"></i>并发上限(${report.maxConcurrency})</span>
         </div>
       </div>
-      <div class="chart-wrap">${chartSvg}</div>
+      <div class="chart-wrap" id="concurrencyChartWrap"></div>
     </section>
 
     <section class="timeline-card">
@@ -120,75 +186,281 @@ export function renderTimelineView(
     </section>
   `;
 
+  const chartWrap = container.querySelector<HTMLElement>('#concurrencyChartWrap');
+  const redrawChart = () => {
+    if (!chartWrap) return;
+    const measuredWidth = Math.floor(chartWrap.clientWidth || container.clientWidth - 52 || 920);
+    const chartWidth = Math.max(460, measuredWidth);
+    mountConcurrencyChart(chartWrap, report, startMs, endMs, chartWidth);
+  };
+
+  container.querySelectorAll<HTMLButtonElement>('[data-series-toggle]').forEach(btn => {
+    btn.onclick = () => {
+      const key = btn.dataset.seriesToggle as SeriesKey;
+      if (hiddenSeries.has(key)) {
+        hiddenSeries.delete(key);
+        btn.classList.remove('is-hidden');
+      } else {
+        hiddenSeries.add(key);
+        btn.classList.add('is-hidden');
+      }
+      redrawChart();
+    };
+  });
+
+  redrawChart();
+
+  if (chartWrap && typeof ResizeObserver !== 'undefined') {
+    let lastRenderedWidth = Math.floor(chartWrap.clientWidth);
+    activeChartResizeObserver = new ResizeObserver((entries) => {
+      const nextWidth = Math.floor(entries[0]?.contentRect.width || 0);
+      if (nextWidth > 0 && Math.abs(nextWidth - lastRenderedWidth) >= 8) {
+        lastRenderedWidth = nextWidth;
+        redrawChart();
+      }
+    });
+    activeChartResizeObserver.observe(chartWrap);
+  }
+
   container.querySelectorAll<HTMLElement>('.gantt-row').forEach(el => {
     el.onclick = () => onSelectTask(Number(el.dataset.taskId));
   });
 }
 
-function buildConcurrencySvg(report: TimelineReport, startMs: number, endMs: number): string {
-  const width = 920;
-  const height = 180;
-  const padL = 36;
-  const padR = 14;
-  const padT = 14;
-  const padB = 26;
-  const plotW = width - padL - padR;
+function mountConcurrencyChart(
+  chartWrap: HTMLElement,
+  report: TimelineReport,
+  startMs: number,
+  endMs: number,
+  width: number
+): void {
+  const height = 210;
+  const padL = 40;
+  const padR = 18;
+  const padT = 16;
+  const padB = 30;
+  const plotW = Math.max(120, width - padL - padR);
   const plotH = height - padT - padB;
   const spanMs = Math.max(1, endMs - startMs);
 
   const series = report.concurrencySeries || [];
-  const maxSeriesVal = series.reduce((m, p) => Math.max(m, p.activeExecutionCount, p.waitingCount, p.mergeQueuedCount, p.planReadyCount), 0);
+  const visibleConfigs = SERIES_CONFIGS.filter(cfg => !hiddenSeries.has(cfg.key));
+
+  const maxSeriesVal = series.reduce(
+    (m, p) => Math.max(m, p.activeExecutionCount, p.waitingCount, p.mergeQueuedCount, p.planReadyCount),
+    0
+  );
   const maxY = Math.max(report.maxConcurrency + 1, maxSeriesVal + 1, 2);
 
-  const xOf = (iso: string) => padL + ((new Date(iso).getTime() - startMs) / spanMs) * plotW;
-  const yOf = (v: number) => padT + plotH - (v / maxY) * plotH;
+  const xOfMs = (ms: number) => padL + ((ms - startMs) / spanMs) * plotW;
+  const yOfVal = (v: number) => padT + plotH - (v / maxY) * plotH;
 
-  const buildStepPath = (pick: (p: TimelineReport['concurrencySeries'][number]) => number, fillArea: boolean): string => {
-    if (series.length === 0) return '';
-    let d = `M ${xOf(series[0].atUtc).toFixed(1)} ${yOf(pick(series[0])).toFixed(1)}`;
-    for (let i = 1; i < series.length; i++) {
-      const prevY = yOf(pick(series[i - 1])).toFixed(1);
-      const curX = xOf(series[i].atUtc).toFixed(1);
-      const curY = yOf(pick(series[i])).toFixed(1);
-      d += ` L ${curX} ${prevY} L ${curX} ${curY}`;
+  // 单格像素高度决定重叠分轨间距，保证多条整数曲线重合时色带分明且不跨入相邻整数刻度。
+  const pixelsPerUnit = plotH / maxY;
+  const laneGap = Math.min(3.4, Math.max(2.0, pixelsPerUnit * 0.22));
+  const minY = padT + 2;
+  const maxBaselineY = padT + plotH - 1.5;
+
+  const pointTimes = series.map(p => new Date(p.atUtc).getTime());
+
+  // 为每个时间段上处于同一整数值的可见曲线分配独立微轨道 Y 坐标，避免完全重叠覆盖。
+  const laneYBySeries = new Map<SeriesKey, number[]>();
+  for (const cfg of visibleConfigs) {
+    laneYBySeries.set(cfg.key, new Array<number>(series.length));
+  }
+
+  for (let i = 0; i < series.length; i++) {
+    const point = series[i];
+    const groupsByValue = new Map<number, SeriesConfig[]>();
+    for (const cfg of visibleConfigs) {
+      const val = cfg.pick(point);
+      const list = groupsByValue.get(val) || [];
+      list.push(cfg);
+      groupsByValue.set(val, list);
     }
-    if (fillArea) {
-      const lastX = xOf(series[series.length - 1].atUtc).toFixed(1);
-      const firstX = xOf(series[0].atUtc).toFixed(1);
-      const baseY = (padT + plotH).toFixed(1);
-      d += ` L ${lastX} ${baseY} L ${firstX} ${baseY} Z`;
+
+    for (const [val, group] of groupsByValue.entries()) {
+      const baseY = yOfVal(val);
+      const count = group.length;
+      for (let idx = 0; idx < count; idx++) {
+        let adjustedY = baseY;
+        if (count > 1) {
+          if (val === 0) {
+            // y=0 底线上的多条曲线向上依次错开，避免掉出 X 轴底边。
+            adjustedY = maxBaselineY - (count - 1 - idx) * laneGap;
+          } else {
+            const centeredIndex = idx - (count - 1) / 2;
+            adjustedY = baseY + centeredIndex * laneGap;
+          }
+        } else if (val === 0) {
+          adjustedY = maxBaselineY;
+        }
+        adjustedY = Math.max(minY, Math.min(maxBaselineY, adjustedY));
+        laneYBySeries.get(group[idx].key)![i] = adjustedY;
+      }
+    }
+  }
+
+  const buildOffsetStepPath = (cfg: SeriesConfig): string => {
+    if (series.length === 0) return '';
+    const ys = laneYBySeries.get(cfg.key);
+    if (!ys || ys.length === 0) return '';
+
+    let d = `M ${xOfMs(pointTimes[0]).toFixed(1)} ${ys[0].toFixed(1)}`;
+    for (let i = 1; i < series.length; i++) {
+      const prevY = ys[i - 1].toFixed(1);
+      const curX = xOfMs(pointTimes[i]).toFixed(1);
+      const curY = ys[i].toFixed(1);
+      d += ` L ${curX} ${prevY} L ${curX} ${curY}`;
     }
     return d;
   };
 
+  const buildActiveAreaPath = (): string => {
+    if (series.length === 0 || hiddenSeries.has('active')) return '';
+    let d = `M ${xOfMs(pointTimes[0]).toFixed(1)} ${yOfVal(series[0].activeExecutionCount).toFixed(1)}`;
+    for (let i = 1; i < series.length; i++) {
+      const prevY = yOfVal(series[i - 1].activeExecutionCount).toFixed(1);
+      const curX = xOfMs(pointTimes[i]).toFixed(1);
+      const curY = yOfVal(series[i].activeExecutionCount).toFixed(1);
+      d += ` L ${curX} ${prevY} L ${curX} ${curY}`;
+    }
+    const lastX = xOfMs(pointTimes[series.length - 1]).toFixed(1);
+    const firstX = xOfMs(pointTimes[0]).toFixed(1);
+    const baseY = (padT + plotH).toFixed(1);
+    return `${d} L ${lastX} ${baseY} L ${firstX} ${baseY} Z`;
+  };
+
   const yTicks: string[] = [];
-  const stepY = maxY > 6 ? Math.ceil(maxY / 4) : 1;
+  const stepY = maxY > 8 ? Math.ceil(maxY / 5) : 1;
   for (let v = 0; v <= maxY; v += stepY) {
-    const y = yOf(v);
+    const y = yOfVal(v);
     yTicks.push(`
       <line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.14)" stroke-width="1" />
-      <text x="${padL - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#93a0b8" font-size="10">${v}</text>
+      <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#93a0b8" font-size="11">${v}</text>
     `);
   }
 
-  const maxLineY = yOf(report.maxConcurrency);
-  const xTickFractions = [0, 0.25, 0.5, 0.75, 1];
-  const xTicks = xTickFractions.map(f => {
-    const x = padL + f * plotW;
-    const label = formatShortTime(new Date(startMs + f * spanMs).toISOString());
-    return `<text x="${x.toFixed(1)}" y="${height - 6}" text-anchor="middle" fill="#93a0b8" font-size="10">${label}</text>`;
+  const xTickCount = width >= 1400 ? 9 : width >= 960 ? 7 : width >= 620 ? 5 : 3;
+  const xTicks: string[] = [];
+  for (let idx = 0; idx < xTickCount; idx++) {
+    const frac = xTickCount === 1 ? 0 : idx / (xTickCount - 1);
+    const x = padL + frac * plotW;
+    const anchor = idx === 0 ? 'start' : idx === xTickCount - 1 ? 'end' : 'middle';
+    const label = formatShortTime(new Date(startMs + frac * spanMs).toISOString());
+    xTicks.push(`
+      <line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${(padT + plotH).toFixed(1)}" stroke="rgba(148,163,184,0.06)" stroke-width="1" />
+      <text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="${anchor}" fill="#93a0b8" font-size="11">${label}</text>
+    `);
+  }
+
+  const maxLineY = yOfVal(report.maxConcurrency);
+  const areaPath = buildActiveAreaPath();
+  const seriesPathsHtml = visibleConfigs.map(cfg => {
+    const d = buildOffsetStepPath(cfg);
+    if (!d) return '';
+    const dashAttr = cfg.dashArray ? ` stroke-dasharray="${cfg.dashArray}"` : '';
+    return `<path d="${d}" fill="none" stroke="${cfg.color}" stroke-width="${cfg.strokeWidth}"${dashAttr} stroke-linejoin="round" stroke-linecap="round" />`;
   }).join('');
 
-  return `
-    <svg viewBox="0 0 ${width} ${height}" class="concurrency-svg" preserveAspectRatio="none">
+  const hoverDotsHtml = visibleConfigs
+    .map(cfg => `<circle data-hover-dot="${cfg.key}" cx="0" cy="0" r="3.6" fill="${cfg.color}" stroke="#11151d" stroke-width="1.4" style="display:none;" />`)
+    .join('');
+
+  chartWrap.innerHTML = `
+    <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" class="concurrency-svg">
       ${yTicks.join('')}
+      ${xTicks.join('')}
       <line x1="${padL}" y1="${maxLineY.toFixed(1)}" x2="${width - padR}" y2="${maxLineY.toFixed(1)}" stroke="#ff7b86" stroke-dasharray="5 4" stroke-width="1.3" />
-      <path d="${buildStepPath(p => p.activeExecutionCount, true)}" fill="rgba(79,140,255,0.22)" />
-      <path d="${buildStepPath(p => p.activeExecutionCount, false)}" fill="none" stroke="#4f8cff" stroke-width="2" />
-      <path d="${buildStepPath(p => p.waitingCount, false)}" fill="none" stroke="#f97316" stroke-width="1.6" />
-      <path d="${buildStepPath(p => p.mergeQueuedCount, false)}" fill="none" stroke="#22d3ee" stroke-width="1.6" />
-      <path d="${buildStepPath(p => p.planReadyCount, false)}" fill="none" stroke="#f5b642" stroke-width="1.5" />
-      ${xTicks}
+      ${areaPath ? `<path d="${areaPath}" fill="rgba(79,140,255,0.16)" />` : ''}
+      ${seriesPathsHtml}
+      <line id="chartHoverLine" x1="0" y1="${padT}" x2="0" y2="${(padT + plotH).toFixed(1)}" stroke="rgba(232,237,247,0.42)" stroke-dasharray="3 3" stroke-width="1" style="display:none;" />
+      ${hoverDotsHtml}
+      <rect id="chartHoverOverlay" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
     </svg>
+    <div id="chartTooltip" class="chart-tooltip hidden"></div>
   `;
+
+  if (series.length === 0) {
+    return;
+  }
+
+  const overlay = chartWrap.querySelector<SVGRectElement>('#chartHoverOverlay');
+  const hoverLine = chartWrap.querySelector<SVGLineElement>('#chartHoverLine');
+  const tooltip = chartWrap.querySelector<HTMLDivElement>('#chartTooltip');
+  if (!overlay || !hoverLine || !tooltip) {
+    return;
+  }
+
+  const hideHover = () => {
+    hoverLine.style.display = 'none';
+    tooltip.classList.add('hidden');
+    chartWrap.querySelectorAll<SVGCircleElement>('[data-hover-dot]').forEach(dot => {
+      dot.style.display = 'none';
+    });
+  };
+
+  overlay.onmouseleave = hideHover;
+  overlay.onmousemove = (ev: MouseEvent) => {
+    const rect = overlay.getBoundingClientRect();
+    const relX = Math.max(0, Math.min(plotW, ev.clientX - rect.left));
+    const cursorMs = startMs + (relX / plotW) * spanMs;
+
+    // 阶梯图取不晚于 cursorMs 的最后一个采样点。
+    let pointIdx = 0;
+    for (let i = 0; i < pointTimes.length; i++) {
+      if (pointTimes[i] <= cursorMs) {
+        pointIdx = i;
+      } else {
+        break;
+      }
+    }
+
+    const point = series[pointIdx];
+    const lineX = padL + relX;
+    hoverLine.setAttribute('x1', lineX.toFixed(1));
+    hoverLine.setAttribute('x2', lineX.toFixed(1));
+    hoverLine.style.display = '';
+
+    for (const cfg of visibleConfigs) {
+      const dot = chartWrap.querySelector<SVGCircleElement>(`[data-hover-dot="${cfg.key}"]`);
+      const ys = laneYBySeries.get(cfg.key);
+      if (dot && ys) {
+        dot.setAttribute('cx', lineX.toFixed(1));
+        dot.setAttribute('cy', ys[pointIdx].toFixed(1));
+        dot.style.display = '';
+      }
+    }
+
+    const rows = SERIES_CONFIGS.map(cfg => {
+      const val = cfg.pick(point);
+      const dimmed = hiddenSeries.has(cfg.key) ? 'style="opacity:0.45;"' : '';
+      return `
+        <div class="chart-tooltip-row" ${dimmed}>
+          <span class="chart-tooltip-name">
+            <i class="legend-dot" style="background:${cfg.color};"></i>
+            ${esc(cfg.label)}
+          </span>
+          <span class="chart-tooltip-val">${val}</span>
+        </div>
+      `;
+    }).join('');
+
+    tooltip.innerHTML = `
+      <div class="chart-tooltip-time">${esc(formatTime(new Date(cursorMs).toISOString()))}</div>
+      ${rows}
+      <div class="chart-tooltip-row" style="margin-top:3px;color:var(--text-muted);">
+        <span>并发上限</span>
+        <span class="chart-tooltip-val">${report.maxConcurrency}</span>
+      </div>
+    `;
+    tooltip.classList.remove('hidden');
+
+    const tipWidth = tooltip.offsetWidth || 190;
+    const preferredLeft = lineX + 12;
+    const finalLeft = preferredLeft + tipWidth > width - 6
+      ? Math.max(padL + 4, lineX - tipWidth - 12)
+      : preferredLeft;
+    tooltip.style.left = `${finalLeft.toFixed(0)}px`;
+  };
 }

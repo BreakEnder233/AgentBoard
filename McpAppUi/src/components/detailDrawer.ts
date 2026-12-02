@@ -27,7 +27,7 @@ export function renderDetailDrawer(
   callbacks: DetailDrawerCallbacks,
   schedules: ScheduledTaskItem[] = []
 ): void {
-  const { detail, sessionOpenHint, liveSessionState, waiterConnected, collabWaiterConnected, mergeWaiterConnected, isStaleSession } = payload;
+  const { detail, sessionOpenHint, liveSessionState, waiterConnected, collabWaiterConnected, mergeWaiterConnected, pendingMergeRetry, isStaleSession } = payload;
   const t = detail.task;
 
   document.getElementById('detailId')!.textContent = `#${t.id}`;
@@ -62,15 +62,25 @@ export function renderDetailDrawer(
     actions.push('<button class="btn btn-primary btn-sm" id="actRetry">重新激活</button>');
   }
   actions.push('<button class="btn btn-sm" id="actCreateSub">+ 派发子单</button>');
+  const hasSubtasks = (detail.subtasks?.length || 0) > 0;
   if (t.isArchived) {
-    actions.push('<button class="btn btn-sm" id="actUnarchive" title="取消归档并同步恢复 Antigravity 会话">📤 取消归档</button>');
+    actions.push('<button class="btn btn-sm" id="actUnarchive" title="取消归档并同步恢复全部关联 Antigravity 会话">📤 取消归档</button>');
+    if (hasSubtasks) {
+      actions.push(`<button class="btn btn-sm" id="actUnarchiveTree" title="同时取消归档本工单及全部子工单的关联会话">📤 恢复含子单(${detail.subtasks.length})</button>`);
+    }
   } else {
-    actions.push('<button class="btn btn-sm" id="actArchive" title="归档此工单并同步归档 Antigravity 内的关联会话">📦 归档工单与会话</button>');
+    actions.push('<button class="btn btn-sm" id="actArchive" title="归档此工单并同步归档全部关联 Antigravity 会话">📦 归档工单与会话</button>');
+    if (hasSubtasks) {
+      actions.push(`<button class="btn btn-sm" id="actArchiveTree" title="同时归档本工单、全部子工单及其关联会话">📦 归档含子单(${detail.subtasks.length})</button>`);
+    }
   }
 
   const warnings: string[] = [];
   if (t.isArchived) {
     warnings.push(`<div class="banner banner-warn">📦 该工单已于 ${formatTime(t.archivedAtUtc)} 归档（默认不在看板展示，可随时点击上方“取消归档”恢复）。</div>`);
+  }
+  if (pendingMergeRetry) {
+    warnings.push('<div class="banner banner-warn">⏳ 合并/变基验证失败，修复指令已投递回原会话等待接取（运行 waitMergeCommand 后将直接在原会话中继续修复，避免新开 Fix 会话）。</div>');
   }
   const blockingSchedules = schedules.filter(s => s.hasOverlapWarning && s.lastTaskId === t.id);
   for (const sch of blockingSchedules) {
@@ -188,6 +198,11 @@ export function renderDetailDrawer(
     ? `<div class="kv-k">合入回告</div><div>${mergeWaiterConnected ? '<span class="tag tag-hash">原会话在线等待合入结果</span>' : '<span class="task-id">合并完成后将自动同步原会话状态</span>'}</div>`
     : '';
 
+  const allSessionIds = Array.from(new Set([...(t.sessionIds || []), ...(t.sessionId ? [t.sessionId] : [])].filter(Boolean)));
+  const extraSessionsHtml = allSessionIds.length > 1
+    ? `<div class="task-id" style="margin-top:4px;">共关联 ${allSessionIds.length} 个会话（归档时将一并处理）：${allSessionIds.map(s => `<code>${esc(s)}</code>`).join('、')}</div>`
+    : '';
+
   document.getElementById('detailBody')!.innerHTML = `
     <div class="action-bar">${actions.join('')}</div>
     ${warnings.join('')}
@@ -212,6 +227,7 @@ export function renderDetailDrawer(
         <div class="mono">
           ${esc(t.sessionTitle || '-')}${liveSessionState ? ` [${esc(liveSessionState)}]` : ''}<br/>
           ${sessionOpenHint ? `${esc(sessionOpenHint)} <button class="btn btn-sm" id="copySessionBtn">复制</button>` : '-'}
+          ${extraSessionsHtml}
         </div>
         <div class="kv-k">分支 / 目录</div><div class="mono">${esc(t.branchName || '-')}<br/>${esc(t.worktreePath || '-')}</div>
         <div class="kv-k">合入 / 交付</div>
@@ -407,15 +423,28 @@ function bindDetailEvents(
   });
 
   wire('actArchive', async () => {
-    const res = await transport.archiveTask(task.id, true);
+    const res = await transport.archiveTask(task.id, true, false);
     showToast(res.message || `工单 #${task.id} 已归档`);
     callbacks.onCloseDrawer();
     await callbacks.onRefresh();
   });
 
+  wire('actArchiveTree', async () => {
+    const res = await transport.archiveTask(task.id, true, true);
+    showToast(res.message || `工单 #${task.id} 及子单已归档`);
+    callbacks.onCloseDrawer();
+    await callbacks.onRefresh();
+  });
+
   wire('actUnarchive', async () => {
-    const res = await transport.archiveTask(task.id, false);
+    const res = await transport.archiveTask(task.id, false, false);
     showToast(res.message || `工单 #${task.id} 已取消归档`);
+    await callbacks.onRefresh();
+  });
+
+  wire('actUnarchiveTree', async () => {
+    const res = await transport.archiveTask(task.id, false, true);
+    showToast(res.message || `工单 #${task.id} 及子单已取消归档`);
     await callbacks.onRefresh();
   });
 

@@ -13,7 +13,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
         WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
-        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc
+        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson
         """;
 
     private readonly string _connectionString;
@@ -74,7 +74,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     CompletedAtUtc TEXT NULL,
                     ScheduledTaskId INTEGER NULL,
                     IsArchived INTEGER NOT NULL DEFAULT 0,
-                    ArchivedAtUtc TEXT NULL
+                    ArchivedAtUtc TEXT NULL,
+                    SessionIdsJson TEXT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS TaskDependencies (
@@ -205,6 +206,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
             EnsureColumnExists(connection, "Tasks", "ScheduledTaskId", "INTEGER NULL");
             EnsureColumnExists(connection, "Tasks", "IsArchived", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExists(connection, "Tasks", "ArchivedAtUtc", "TEXT NULL");
+            EnsureColumnExists(connection, "Tasks", "SessionIdsJson", "TEXT NULL");
 
             BackfillMissingStageSpans(connection);
         }
@@ -351,14 +353,14 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         WorktreePath, PlanSummary, PlanDocPath, CompletionSummary,
                         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
                         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
-                        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc
+                        WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
                         $worktreePath, $planSummary, $planDocPath, $completionSummary,
                         $mergedCommitHash, $deliveredBranchHash, $baselineCommitHash, $autoCompleteOnIdlePush,
                         $lastError, $retryCount, $waitingSinceUtc, $waitTimeoutAtUtc, $waitingForTaskIdsJson,
-                        $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc, $scheduledTaskId, $isArchived, $archivedAtUtc
+                        $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc, $scheduledTaskId, $isArchived, $archivedAtUtc, $sessionIdsJson
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -416,7 +418,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         CompletedAtUtc = $completedAtUtc,
                         ScheduledTaskId = $scheduledTaskId,
                         IsArchived = $isArchived,
-                        ArchivedAtUtc = $archivedAtUtc
+                        ArchivedAtUtc = $archivedAtUtc,
+                        SessionIdsJson = $sessionIdsJson
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -778,6 +781,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$scheduledTaskId", (object?)item.ScheduledTaskId ?? DBNull.Value);
         command.Parameters.AddWithValue("$isArchived", item.IsArchived ? 1 : 0);
         command.Parameters.AddWithValue("$archivedAtUtc", item.ArchivedAtUtc.HasValue ? item.ArchivedAtUtc.Value.ToString("O") : DBNull.Value);
+        string? sessionIdsJson = item.SessionIds.Count > 0 ? JsonSerializer.Serialize(item.SessionIds) : null;
+        command.Parameters.AddWithValue("$sessionIdsJson", (object?)sessionIdsJson ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -795,6 +800,38 @@ public sealed class SqliteTaskRepository : ITaskRepository
             }
         }
 
+        string? sessionId = reader.IsDBNull(12) ? null : reader.GetString(12);
+        List<string> sessionIds = [];
+        if (!reader.IsDBNull(37))
+        {
+            try
+            {
+                List<string>? parsed = JsonSerializer.Deserialize<List<string>>(reader.GetString(37));
+                if (parsed is not null)
+                {
+                    foreach (string raw in parsed)
+                    {
+                        string trimmed = raw.Trim();
+                        if (!string.IsNullOrWhiteSpace(trimmed) &&
+                            !sessionIds.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+                        {
+                            sessionIds.Add(trimmed);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                sessionIds = [];
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(sessionId) &&
+            !sessionIds.Contains(sessionId.Trim(), StringComparer.OrdinalIgnoreCase))
+        {
+            sessionIds.Add(sessionId.Trim());
+        }
+
         return new TaskItem
         {
             Id = reader.GetInt64(0),
@@ -809,8 +846,9 @@ public sealed class SqliteTaskRepository : ITaskRepository
             AdapterName = reader.GetString(9),
             Model = reader.GetString(10),
             VerifyPreset = reader.GetString(11),
-            SessionId = reader.IsDBNull(12) ? null : reader.GetString(12),
+            SessionId = sessionId,
             SessionTitle = reader.IsDBNull(13) ? null : reader.GetString(13),
+            SessionIds = sessionIds,
             BranchName = reader.IsDBNull(14) ? null : reader.GetString(14),
             WorktreePath = reader.IsDBNull(15) ? null : reader.GetString(15),
             PlanSummary = reader.IsDBNull(16) ? null : reader.GetString(16),

@@ -20,6 +20,8 @@ public sealed class TaskExecutionCoordinator
     private readonly CollaborationWaitHub? _collaborationWaitHub;
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TaskMessageService? _messageService;
+    private readonly TaskSessionArchiveService _archiveService;
+    private readonly MergeRetryCoordinator _mergeRetryCoordinator;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
 
     public TaskExecutionCoordinator(
@@ -42,6 +44,8 @@ public sealed class TaskExecutionCoordinator
         _collaborationWaitHub = collaborationWaitHub;
         _mergeWaitHub = mergeWaitHub;
         _messageService = messageService;
+        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger);
+        _mergeRetryCoordinator = new MergeRetryCoordinator(boardService, adapterRegistry, mergeWaitHub, messageService, logger);
     }
 
     public bool IsAdapterAvailable(string adapterName)
@@ -199,46 +203,28 @@ public sealed class TaskExecutionCoordinator
         return updated;
     }
 
-    public async Task<TaskArchiveResult> ArchiveTaskAsync(
+    public Task<TaskArchiveResult> ArchiveTaskAsync(
         long taskId,
         bool archived,
         CancellationToken cancellationToken)
     {
-        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        return _archiveService.ArchiveTaskAsync(taskId, archived, includeSubtasks: false, cancellationToken);
+    }
 
-        bool sessionArchived = false;
-        string? sessionId = detail.Task.SessionId;
-        if (!string.IsNullOrWhiteSpace(sessionId))
-        {
-            try
-            {
-                IHarnessAdapter adapter = _adapterRegistry.Resolve(detail.Task.AdapterName);
-                if (adapter.IsAvailable)
-                {
-                    sessionArchived = await adapter.ArchiveSessionAsync(sessionId, archived, cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "同步{Action}工单 #{TaskId} 关联会话 {SessionId} 时发生异常", archived ? "归档" : "取消归档", taskId, sessionId);
-            }
-        }
+    public Task<TaskArchiveResult> ArchiveTaskAsync(
+        long taskId,
+        bool archived,
+        bool includeSubtasks,
+        CancellationToken cancellationToken)
+    {
+        return _archiveService.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken);
+    }
 
-        string actionText = archived ? "归档" : "取消归档";
-        string note = sessionArchived
-            ? $"工单已{actionText}，并已同步{actionText} {detail.Task.AdapterName} 会话（{sessionId}）。"
-            : string.IsNullOrWhiteSpace(sessionId)
-                ? $"工单已{actionText}（未关联外部会话）。"
-                : $"工单已{actionText}（未能同步{actionText} {detail.Task.AdapterName} 会话，可能未连接或适配器不支持）。";
-
-        TaskItem updated = _boardService.ArchiveTask(taskId, archived, note);
-        return new TaskArchiveResult
-        {
-            Task = updated,
-            SessionArchived = sessionArchived,
-            Message = note
-        };
+    public Task ProcessPendingMergeRetryFallbacksAsync(
+        CancellationToken cancellationToken,
+        DateTimeOffset? nowOverride = null)
+    {
+        return _mergeRetryCoordinator.ProcessPendingFallbacksAsync(cancellationToken, nowOverride);
     }
 
     public async Task<AdapterSessionStatus?> TryGetLiveSessionStatusAsync(TaskItem task, CancellationToken cancellationToken)
@@ -397,41 +383,7 @@ public sealed class TaskExecutionCoordinator
         if (updated.Status == Enum_TaskStatus.Running)
         {
             string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
-            if (_mergeWaitHub?.NotifyMergeRetry(updated.Id, _boardService.Config.BaseBranch, failureReason, retryPrompt) == true)
-            {
-                _boardService.AppendTaskNotice(updated.Id, "合并验证失败，已直接唤醒正在等待合入结果的原会话进行修复。");
-                _logger.LogInformation("工单 #{TaskId} 合并失败，已唤醒原会话直接修复", updated.Id);
-                return;
-            }
-
-            try
-            {
-                IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
-                if (adapter.IsAvailable)
-                {
-                    string retryTitle = $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}";
-                    AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
-                    {
-                        Task = updated,
-                        SessionTitle = retryTitle,
-                        Prompt = retryPrompt,
-                        ExecutionMode = Enum_ExecutionMode.AutoImplement,
-                        WorktreePath = updated.WorktreePath,
-                        Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
-                    }, cancellationToken).ConfigureAwait(false);
-
-                    _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, updated.BranchName, updated.WorktreePath);
-                }
-                else
-                {
-                    _boardService.MarkBlockedOrFailed(updated.Id, $"合并失败且适配器 {adapter.Name} 当前不可用，无法自动拉起修复会话：{failureReason}", isBlockedReport: false);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "为工单 #{TaskId} 拉起修复会话失败", updated.Id);
-                _boardService.MarkBlockedOrFailed(updated.Id, $"合并失败且拉起修复会话出错：{ex.Message}", isBlockedReport: false);
-            }
+            await _mergeRetryCoordinator.HandleRetryableFailureAsync(updated, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
         }
         else if (updated.Status == Enum_TaskStatus.Failed)
         {
@@ -504,6 +456,7 @@ public sealed class TaskExecutionCoordinator
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
+        _mergeWaitHub?.ClearPendingRetry(taskId);
         if (!detail.Task.AutoMerge)
         {
             string branchCommitHash = await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);

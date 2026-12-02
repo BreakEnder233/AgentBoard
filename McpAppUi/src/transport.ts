@@ -25,7 +25,7 @@ export interface BoardTransport {
   submitForMerge(taskId: number, summary: string, acknowledgeMessages?: boolean): Promise<Record<string, unknown>>;
   completeTask(taskId: number, summary: string): Promise<unknown>;
   retryTask(taskId: number): Promise<unknown>;
-  archiveTask(taskId: number, archived: boolean): Promise<TaskArchiveResult>;
+  archiveTask(taskId: number, archived: boolean, includeSubtasks?: boolean): Promise<TaskArchiveResult>;
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown>;
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
@@ -143,10 +143,10 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/tasks/${taskId}/retry`, { method: 'POST' });
   }
 
-  archiveTask(taskId: number, archived: boolean): Promise<TaskArchiveResult> {
+  archiveTask(taskId: number, archived: boolean, includeSubtasks = false): Promise<TaskArchiveResult> {
     return apiJson<TaskArchiveResult>(`/api/tasks/${taskId}/archive`, {
       method: 'POST',
-      body: JSON.stringify({ archived })
+      body: JSON.stringify({ archived, includeSubtasks })
     });
   }
 
