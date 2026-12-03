@@ -42,9 +42,11 @@ public sealed class MergeRetryCoordinator
         TaskItem updatedTask = retryOutcome.Task;
         string baseBranch = _boardService.Config.BaseBranch;
         bool hasOriginalSession = !string.IsNullOrWhiteSpace(updatedTask.SessionId);
+        bool preferFreshFix = _boardService.Config.PreferFreshFixSessionOnMergeFailure;
 
         if (_mergeWaitHub is not null)
         {
+            bool shouldQueueForOriginal = hasOriginalSession && !preferFreshFix;
             Enum_MergeRetryDeliveryStatus deliveryStatus = _mergeWaitHub.DeliverOrQueueMergeRetry(
                 updatedTask.Id,
                 baseBranch,
@@ -52,7 +54,7 @@ public sealed class MergeRetryCoordinator
                 retryPrompt,
                 updatedTask.SessionId,
                 updatedTask.RetryCount,
-                queueIfNoWaiter: hasOriginalSession,
+                queueIfNoWaiter: shouldQueueForOriginal,
                 upstreamConflictRetryCount: updatedTask.UpstreamConflictRetryCount,
                 countedAsFailure: retryOutcome.CountedAsFailure);
 
@@ -214,12 +216,10 @@ public sealed class MergeRetryCoordinator
             }, cancellationToken).ConfigureAwait(false);
 
             _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, updated.BranchName, updated.WorktreePath);
-            if (isFallbackAfterGrace)
-            {
-                _boardService.AppendTaskNotice(
-                    updated.Id,
-                    $"原会话已空闲/超时未接取合并修复指令，已自动兜底拉起修复会话：{launch.SessionTitle}。");
-            }
+            string notice = isFallbackAfterGrace
+                ? $"原会话已空闲/超时未接取合并修复指令，已自动兜底拉起修复会话：{launch.SessionTitle}（新旧会话均已记录在本工单下，归档时将一并归档）。"
+                : $"合并/验证失败，已自动拉起轻量化修复会话：{launch.SessionTitle}（原会话与新修复会话均已记录在本工单下，归档时将一并归档）。";
+            _boardService.AppendTaskNotice(updated.Id, notice);
         }
         catch (Exception ex)
         {

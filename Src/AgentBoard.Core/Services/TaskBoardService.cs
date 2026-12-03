@@ -553,11 +553,11 @@ public sealed class TaskBoardService
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             int activeCount = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
 
-            // 已绑定原会话的总单收尾唤醒（WakeBoundSession）不新开重型 Worktree/编译进程，
-            // 只要全部前置与子单均已终结且等待连接在线，优先立即唤醒，不受开发并发槽位上限阻塞。
+            // 统筹父单收尾（已绑定原会话唤醒或有子单的 PlanOnly 收尾总单）不新开重型 Worktree/编译进程，
+            // 只要全部前置与子单均已终结即可优先立即派发，不受开发并发槽位上限阻塞。
             TaskItem? candidate = allTasks
                 .Where(task => task.Status == Enum_TaskStatus.Queued &&
-                               task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession &&
+                               IsPriorityWrapUpTask(task, allTasks) &&
                                AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
                                (canDispatchTask is null || canDispatchTask(task)))
                 .OrderByDescending(task => task.Priority)
@@ -573,7 +573,7 @@ public sealed class TaskBoardService
 
                 candidate = allTasks
                     .Where(task => task.Status == Enum_TaskStatus.Queued &&
-                                   task.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession &&
+                                   !IsPriorityWrapUpTask(task, allTasks) &&
                                    AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
                                    (canDispatchTask is null || canDispatchTask(task)))
                     .OrderByDescending(task => task.Priority)
@@ -612,6 +612,52 @@ public sealed class TaskBoardService
         }
 
         return claimed;
+    }
+
+    public TaskItem BindWorktreeLocation(
+        long taskId,
+        string? branchName,
+        string? worktreePath)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            bool changed = false;
+            if (!string.IsNullOrWhiteSpace(branchName) &&
+                !string.Equals(task.BranchName, branchName, StringComparison.Ordinal))
+            {
+                task.BranchName = branchName;
+                changed = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(worktreePath) &&
+                !string.Equals(task.WorktreePath, worktreePath, StringComparison.Ordinal))
+            {
+                task.WorktreePath = worktreePath;
+                changed = true;
+            }
+
+            if (!changed)
+            {
+                return task;
+            }
+
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.SystemNotice,
+                    "已预创建专属 Worktree 并落库，正在拉起执行会话。",
+                    $"Branch={task.BranchName ?? "(未分配)"}; Worktree={task.WorktreePath ?? "(未分配)"}");
+            });
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_worktree_bound:{updated.Id}");
+        return updated;
     }
 
     public TaskItem BindExecutionContext(
@@ -1236,6 +1282,14 @@ public sealed class TaskBoardService
             .ToList();
     }
 
+    public IReadOnlyList<TaskItem> GetActiveManagedExecutionTasks()
+    {
+        return _repository.GetAllTasks()
+            .Where(item => item.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+                           item.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning)
+            .ToList();
+    }
+
     public IReadOnlyList<TaskItem> GetWaitingTasks()
     {
         return _repository.GetAllTasks()
@@ -1340,6 +1394,54 @@ public sealed class TaskBoardService
         return updated;
     }
 
+    public TaskItem RegisterSourceSessionForWrapUp(long taskId, string sessionId, string? sessionTitle = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new ArgumentException("会话 ID 不能为空。", nameof(sessionId));
+        }
+
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (!TaskStateMachine.CanEditDependencies(task.Status))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能登记原设计会话。");
+            }
+
+            if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不能改为自动拉起收尾会话模式。");
+            }
+
+            string trimmedId = sessionId.Trim();
+            task.DispatchMode = Enum_SessionDispatchMode.CreateNewSession;
+            RecordAssociatedSession(task, task.SessionId);
+            RecordAssociatedSession(task, trimmedId);
+            if (!string.IsNullOrWhiteSpace(sessionTitle))
+            {
+                task.SessionTitle = sessionTitle.Trim();
+            }
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.SystemNotice,
+                    $"已登记原设计会话：{trimmedId}（全部前置完成后将自动拉起干净的收尾会话，新旧会话均记入本工单下以便一并归档）。",
+                    $"SessionId={trimmedId}");
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_wrapup_session_registered:{updated.Id}");
+        return updated;
+    }
+
     public TaskItem BindWaitingSession(long taskId, string sessionId, string? sessionTitle)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
@@ -1418,9 +1520,19 @@ public sealed class TaskBoardService
         TaskItem updated;
         lock (_mutationLock)
         {
-            TaskItem task = RequireTask(taskId);
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            TaskItem task = RequireTask(taskById, taskId);
+            if (TaskStateMachine.IsTerminal(task.Status))
+            {
+                return task;
+            }
+
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.Status = Enum_TaskStatus.Queued;
+            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                ? Enum_TaskStatus.Queued
+                : Enum_TaskStatus.Blocked;
+            ClearWaitingFields(task);
             task.UpdatedAtUtc = now;
 
             _repository.ExecuteInTransaction(() =>
@@ -1433,6 +1545,112 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        _runtimeController.RemoveStaleSessionTaskId(updated.Id);
+        _notifier.NotifyChanged($"task_requeued:{updated.Id}");
+        return updated;
+    }
+
+    public IReadOnlyList<TaskItem> RecoverOrphanedClaimedTasks(
+        string reason,
+        IReadOnlySet<long>? excludeTaskIds = null)
+    {
+        List<TaskItem> recovered = [];
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            List<TaskItem> orphans = allTasks
+                .Where(item => item.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+                               item.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning &&
+                               string.IsNullOrWhiteSpace(item.SessionId) &&
+                               (excludeTaskIds is null || !excludeTaskIds.Contains(item.Id)))
+                .ToList();
+
+            if (orphans.Count == 0)
+            {
+                return recovered;
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            _repository.ExecuteInTransaction(() =>
+            {
+                foreach (TaskItem task in orphans)
+                {
+                    task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                        ? Enum_TaskStatus.Queued
+                        : Enum_TaskStatus.Blocked;
+                    ClearWaitingFields(task);
+                    task.UpdatedAtUtc = now;
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, task.Status, now, "自动恢复无会话执行工单");
+                    _repository.AppendEvent(task.Id, Enum_EventKind.StatusChanged, reason);
+                    recovered.Add(task);
+                }
+            });
+        }
+
+        foreach (TaskItem item in recovered)
+        {
+            _runtimeController.RemoveStaleSessionTaskId(item.Id);
+        }
+
+        if (recovered.Count > 0)
+        {
+            _notifier.NotifyChanged($"orphan_tasks_recovered:{recovered.Count}");
+        }
+
+        return recovered;
+    }
+
+    public TaskItem RequeueActiveOrStaleTask(long taskId, string? reason = null)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            TaskItem task = RequireTask(taskById, taskId);
+
+            if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不支持重置回排队。");
+            }
+
+            if (task.Status is not (Enum_TaskStatus.Running or Enum_TaskStatus.Planning or Enum_TaskStatus.Waiting or Enum_TaskStatus.Failed))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不支持重置回排队。");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            RecordAssociatedSession(task, task.SessionId);
+            if (task.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
+            {
+                task.SessionId = null;
+                task.SessionTitle = null;
+            }
+
+            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                ? Enum_TaskStatus.Queued
+                : Enum_TaskStatus.Blocked;
+            task.LastError = null;
+            ClearWaitingFields(task);
+            task.UpdatedAtUtc = now;
+
+            string eventReason = string.IsNullOrWhiteSpace(reason)
+                ? $"已手动重置回排队（状态：{task.Status}），原有会话已保留在历史记录中，等待调度器重新派发。"
+                : reason.Trim();
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.RecordStageTransition(task.Id, task.Status, now, "重置回排队");
+                _repository.AppendEvent(task.Id, Enum_EventKind.StatusChanged, eventReason);
+            });
+
+            updated = task;
+        }
+
+        _runtimeController.RemoveStaleSessionTaskId(updated.Id);
         _notifier.NotifyChanged($"task_requeued:{updated.Id}");
         return updated;
     }
@@ -1635,9 +1853,9 @@ public sealed class TaskBoardService
             return false;
         }
 
-        // 绑定原会话等待收尾的总单（WakeBoundSession）除了显式前置依赖外，还必须等全部未归档直接子单均已终结，
-        // 避免漏填某条前置依赖或后续新增子单时被提前放行进排队队列。
-        if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+        // 统筹父单（WakeBoundSession 或名下挂有直接子单的 PlanOnly 父单）除了显式前置依赖外，
+        // 还必须等全部未归档直接子单均已终结，避免漏填某条前置依赖或后续新增子单时被提前放行。
+        if (IsPriorityWrapUpTask(task, allTasks))
         {
             foreach (TaskItem child in allTasks)
             {
@@ -1649,6 +1867,22 @@ public sealed class TaskBoardService
         }
 
         return true;
+    }
+
+    private static bool IsPriorityWrapUpTask(TaskItem task, IReadOnlyList<TaskItem> allTasks)
+    {
+        if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+        {
+            return true;
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
+            allTasks.Any(child => child.ParentTaskId == task.Id && !child.IsArchived))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static bool AreAllDependenciesDone(IReadOnlyList<long> dependencyIds, Dictionary<long, TaskItem> taskById)

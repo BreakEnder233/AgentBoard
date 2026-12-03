@@ -16,6 +16,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     private readonly TestExecutionQueueService _testQueueService;
     private readonly ILogger<ExternalSessionMonitorBackgroundService> _logger;
     private readonly HashSet<long> _idleNotifiedTaskIds = [];
+    private readonly HashSet<long> _missingSessionNotifiedTaskIds = [];
     private readonly Dictionary<long, DateTimeOffset> _managedIdleSinceUtc = [];
 
     public ExternalSessionMonitorBackgroundService(
@@ -139,7 +140,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
     public async Task PollManagedSessionHealthAsync(DateTimeOffset nowUtc, CancellationToken cancellationToken = default)
     {
-        IReadOnlyList<TaskItem> activeTasks = _boardService.GetActiveManagedSessionTasks();
+        IReadOnlyList<TaskItem> activeTasks = _boardService.GetActiveManagedExecutionTasks();
         HashSet<long> activeIds = activeTasks.Select(t => t.Id).ToHashSet();
 
         foreach (long trackedId in _managedIdleSinceUtc.Keys.Where(id => !activeIds.Contains(id)).ToList())
@@ -147,8 +148,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             _managedIdleSinceUtc.Remove(trackedId);
         }
 
+        _missingSessionNotifiedTaskIds.RemoveWhere(id => !activeIds.Contains(id));
+
         List<long> staleIds = [];
         int staleThresholdSeconds = Math.Max(30, _boardService.Config.StaleSessionIdleSeconds);
+        int orphanGraceSeconds = Math.Max(30, _boardService.Config.OrphanDispatchGraceSeconds);
         DateTimeOffset now = nowUtc;
 
         foreach (TaskItem task in activeTasks)
@@ -156,6 +160,32 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             if (cancellationToken.IsCancellationRequested)
             {
                 break;
+            }
+
+            if (string.IsNullOrWhiteSpace(task.SessionId))
+            {
+                _managedIdleSinceUtc.Remove(task.Id);
+                _missingSessionNotifiedTaskIds.Remove(task.Id);
+
+                if (_coordinator.TryGetDispatchStartedAtUtc(task.Id, out DateTimeOffset startedAtUtc))
+                {
+                    if ((now - startedAtUtc).TotalSeconds < orphanGraceSeconds)
+                    {
+                        continue;
+                    }
+
+                    _logger.LogWarning("工单 #{TaskId} 处于派发中超过 {GraceSeconds} 秒仍未绑定会话，自动退回排队", task.Id, orphanGraceSeconds);
+                    _boardService.ReturnClaimedTaskToQueued(
+                        task.Id,
+                        $"运行期巡检发现工单派发超过 {orphanGraceSeconds} 秒仍未绑定会话，已自动退回排队等待重新派发。");
+                    continue;
+                }
+
+                _logger.LogWarning("运行期巡检发现工单 #{TaskId} 处于 {Status} 但无绑定会话且不在派发中，自动退回排队", task.Id, task.Status);
+                _boardService.ReturnClaimedTaskToQueued(
+                    task.Id,
+                    "运行期巡检发现工单处于执行中但未绑定有效会话且不在派发中，已自动退回排队重新派发。");
+                continue;
             }
 
             if (_testQueueService.HasActiveOrQueuedRunForTask(task.Id) ||
@@ -171,6 +201,21 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             {
                 continue;
             }
+
+            if (liveStatus.RunState == Enum_SessionRunState.NotFound)
+            {
+                _managedIdleSinceUtc.Remove(task.Id);
+                staleIds.Add(task.Id);
+                if (_missingSessionNotifiedTaskIds.Add(task.Id))
+                {
+                    _boardService.AppendTaskNotice(
+                        task.Id,
+                        $"健康巡检发现关联会话（{task.SessionId}）在远端已不存在，请直接在看板点击“重置回排队”重新拉起会话。");
+                }
+                continue;
+            }
+
+            _missingSessionNotifiedTaskIds.Remove(task.Id);
 
             if (liveStatus.RunState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited)
             {

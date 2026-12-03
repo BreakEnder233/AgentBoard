@@ -268,6 +268,12 @@ public static class BoardApiEndpoints
         app.MapPost("/api/tasks/{taskId:long}/retry", (long taskId, TaskBoardService boardService) =>
             ExecuteSafe(() => Results.Ok(boardService.RetryTask(taskId))));
 
+        app.MapPost("/api/tasks/{taskId:long}/requeue", (
+            long taskId,
+            RequeueTaskApiRequest? request,
+            TaskBoardService boardService) =>
+            ExecuteSafe(() => Results.Ok(boardService.RequeueActiveOrStaleTask(taskId, request?.Reason))));
+
         app.MapPost("/api/tasks/{taskId:long}/cancel", async (
             long taskId,
             CancelTaskApiRequest? request,

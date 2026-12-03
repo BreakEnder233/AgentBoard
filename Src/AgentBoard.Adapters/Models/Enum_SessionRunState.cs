@@ -6,5 +6,6 @@ public enum Enum_SessionRunState
     Idle = 1,
     Running = 2,
     Cancelling = 3,
-    Exited = 4
+    Exited = 4,
+    NotFound = 5
 }

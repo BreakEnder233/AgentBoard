@@ -238,7 +238,8 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         {
             taskId = task.Id,
             sessionId = "current-session-42",
-            sessionTitle = "当前讨论会话"
+            sessionTitle = "当前讨论会话",
+            wakeExistingSession = true
         });
 
         // 等待连接未上线前，调度器不认领也不误判失败。

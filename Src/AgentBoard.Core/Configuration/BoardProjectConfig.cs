@@ -21,10 +21,15 @@ public sealed class BoardProjectConfig
     public int DefaultWaitTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_WAIT_TIMEOUT_SECONDS;
     public int MaxWaitTimeoutSeconds { get; set; } = BoardCoreConsts.MAX_WAIT_TIMEOUT_SECONDS;
     public int StaleSessionIdleSeconds { get; set; } = BoardCoreConsts.DEFAULT_STALE_SESSION_IDLE_SECONDS;
+    public int DispatchWorktreeTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_DISPATCH_WORKTREE_TIMEOUT_SECONDS;
+    public int DispatchLaunchTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_DISPATCH_LAUNCH_TIMEOUT_SECONDS;
+    public int OrphanDispatchGraceSeconds { get; set; } = BoardCoreConsts.DEFAULT_ORPHAN_DISPATCH_GRACE_SECONDS;
     public int MergeRetryOriginalSessionGraceSeconds { get; set; } = BoardCoreConsts.DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_GRACE_SECONDS;
     public int MergeRetryOriginalSessionIdleConfirmSeconds { get; set; } = BoardCoreConsts.DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_IDLE_CONFIRM_SECONDS;
     public int MergeRetryOriginalSessionMaxWaitSeconds { get; set; } = BoardCoreConsts.DEFAULT_MERGE_RETRY_ORIGINAL_SESSION_MAX_WAIT_SECONDS;
     public bool AutoLaunchFixSessionOnMergeFallback { get; set; } = true;
+    public bool PreferFreshFixSessionOnMergeFailure { get; set; } = true;
+    public bool RequireWaitMergeAfterSubmit { get; set; } = false;
     public string WorktreeRoot { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_ROOT_RELATIVE;
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;
     public string DefaultAdapter { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;

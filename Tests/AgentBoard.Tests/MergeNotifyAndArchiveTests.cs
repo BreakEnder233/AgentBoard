@@ -93,6 +93,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     [Fact]
     public async Task ProcessMergeSucceeded_WakesOriginalSessionAndUpdatesAdapterMetadata()
     {
+        _config.RequireWaitMergeAfterSubmit = true;
         TaskItem task = CreateRunningTask("合入通知测试", "conv-merge-001");
         JsonDocument submitResp = await CallMcpToolAsync("board_submit_for_merge", new
         {
@@ -176,6 +177,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     [Fact]
     public async Task ProcessMergeRetry_FastConflictBeforeWaiterConnects_DeliversBackToOriginalSessionWithoutLaunchingFix()
     {
+        _config.PreferFreshFixSessionOnMergeFailure = false;
         _gitManager.NextMergeResult = new MergeExecutionResult
         {
             Succeeded = false,
@@ -204,6 +206,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     [Fact]
     public async Task ProcessPendingMergeRetryFallbacks_WaitsWhileOriginalRunning_ThenLaunchesFixAfterIdleGrace()
     {
+        _config.PreferFreshFixSessionOnMergeFailure = false;
         _config.MergeRetryOriginalSessionGraceSeconds = 30;
         _config.MergeRetryOriginalSessionIdleConfirmSeconds = 10;
         _config.MergeRetryOriginalSessionMaxWaitSeconds = 180;
@@ -418,7 +421,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
 
         SessionWakeSignal signal = await wakeTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("DISPATCHED", signal.Outcome);
-        Assert.Contains("统筹父单自动唤醒收尾", signal.Prompt);
+        Assert.Contains("统筹父单自动收尾", signal.Prompt);
         Assert.Contains("子单A完成", signal.Prompt);
         Assert.Contains("子单B完成", signal.Prompt);
     }
@@ -427,6 +430,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     [Fact]
     public async Task ProcessMergeRetry_UpstreamAdvanceRebaseConflicts_DoNotAccumulateRetryCount()
     {
+        _config.PreferFreshFixSessionOnMergeFailure = false;
         TaskItem task = CreateRunningTask("上游推进冲突不计数", "conv-upstream-rebase");
         string[] baseHashes = ["base-commit-001", "base-commit-002", "base-commit-003"];
 
@@ -464,6 +468,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     [Fact]
     public async Task ProcessMergeRetry_SameBaseHashRebaseConflict_AccumulatesRetryCountAndFailsOverLimit()
     {
+        _config.PreferFreshFixSessionOnMergeFailure = false;
         TaskItem task = CreateRunningTask("同基线重复冲突计数", "conv-same-base");
         const string sameBaseHash = "base-commit-fixed";
 
@@ -496,6 +501,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
     [Fact]
     public async Task ProcessMergeRetry_PushRejectedAndUpstreamLimit_ProtectsAgainstInfiniteLoop()
     {
+        _config.PreferFreshFixSessionOnMergeFailure = false;
         _config.MaxUpstreamConflictRetries = 2;
         TaskItem task = CreateRunningTask("推送被拒与上限保护", "conv-push-rejected");
 

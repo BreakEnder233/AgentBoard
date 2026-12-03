@@ -157,6 +157,10 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_retry_task', { taskId });
   }
 
+  requeueTask(taskId: number, reason?: string): Promise<unknown> {
+    return this.callTool('board_requeue_task', { taskId, reason });
+  }
+
   archiveTask(taskId: number, archived: boolean, includeSubtasks = false): Promise<TaskArchiveResult> {
     return this.callTool<TaskArchiveResult>('board_archive_task', {
       taskId,

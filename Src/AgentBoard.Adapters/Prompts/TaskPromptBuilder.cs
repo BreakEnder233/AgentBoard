@@ -13,6 +13,17 @@ public static class TaskPromptBuilder
         return $"[#{task.Id}][{modePrefix}] {task.Title}";
     }
 
+    public static string BuildSessionTitle(TaskDetailSnapshot detail)
+    {
+        TaskItem task = detail.Task;
+        if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly && detail.Subtasks.Count > 0)
+        {
+            return $"[#{task.Id}][收尾] {task.Title}";
+        }
+
+        return BuildSessionTitle(task);
+    }
+
     public static string BuildInitialPrompt(
         TaskDetailSnapshot detail,
         BoardProjectConfig config,
@@ -94,21 +105,35 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 修复步骤");
         sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
         sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
-        sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行（立即以非守护后台命令运行返回的 `waitTestCommand` 并结束本轮零消耗等待，**禁止在终端直接运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
-        sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（变基到主干无代码文件冲突时合并队列将直接复用测试结果秒级合入，且重试工单优先出队），并立即以非守护后台命令运行其返回的 `waitMergeCommand` 等待合入结果通知后再向用户汇报完成。");
+        sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
+        sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（变基到主干无代码文件冲突时合并队列将直接复用测试结果秒级合入，且重试工单优先出队）。**提交合并后请直接简明汇报并结束本轮，无需常驻等待合入完成**；若仍遇冲突或失败，看板会自动拉起新的轻量化修复会话跟进。");
+        sb.AppendLine("5. 该 Worktree 分支已包含原开发提交，请先执行 `git status` 与 `git log -n 5 --oneline`，直接针对上方失败日志精准修复，不要从零重读整个代码库。");
         return sb.ToString();
     }
 
     private static void AppendPlanOnlyInstructions(StringBuilder sb, TaskDetailSnapshot detail, BoardProjectConfig config)
     {
         TaskItem task = detail.Task;
-        if (detail.Subtasks.Count > 0 && task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+        if (detail.Subtasks.Count > 0)
         {
-            sb.AppendLine("## 执行要求（统筹父单自动唤醒收尾）");
-            sb.AppendLine("1. 你所依赖的全部子工单已经完成（上方已汇总各子单的提交哈希与交付摘要）。");
-            sb.AppendLine("2. 请根据本总单的任务类型完成收尾工作（例如验收成果、产出汇总示意图/文档、或简明向用户汇报全部子单完成情况）。");
+            sb.AppendLine("## 全部子工单交付汇总");
+            foreach (TaskItem sub in detail.Subtasks.OrderBy(item => item.Id))
+            {
+                string commitPart = !string.IsNullOrWhiteSpace(sub.MergedCommitHash)
+                    ? $"合入提交 `{sub.MergedCommitHash[..Math.Min(12, sub.MergedCommitHash.Length)]}`"
+                    : !string.IsNullOrWhiteSpace(sub.DeliveredBranchHash)
+                        ? $"分支交付 `{sub.BranchName}@{sub.DeliveredBranchHash[..Math.Min(12, sub.DeliveredBranchHash.Length)]}`"
+                        : "无提交哈希";
+                string summaryText = string.IsNullOrWhiteSpace(sub.CompletionSummary) ? "已完成" : sub.CompletionSummary;
+                sb.AppendLine($"- 子工单 #{sub.Id}《{sub.Title}》[{sub.Status}]（{commitPart}）：{summaryText}");
+            }
+            sb.AppendLine();
+
+            sb.AppendLine("## 执行要求（统筹父单自动收尾）");
+            sb.AppendLine("1. 你所依赖的全部子工单均已终结（上方已汇总各子单的提交哈希与交付摘要）。");
+            sb.AppendLine("2. 请根据本总单的任务目标与设计文档完成收尾工作（例如验收成果、产出汇总示意图/文档、或简明向用户汇报全部子单完成情况）。");
             sb.AppendLine($"3. 若无需改代码合入主分支，收尾完成后直接调用 `board_complete_task(taskId={task.Id}, summary=\"...\")` 结束父单。");
-            sb.AppendLine($"4. 若收尾需要修改仓库代码并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id})` 获取专属 Worktree 与分支，开发测试并提交 commit 后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")`，并立即以非守护后台命令运行返回的 `waitMergeCommand` 等待合入结果通知。");
+            sb.AppendLine($"4. 若收尾需要修改仓库代码并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id})` 获取专属 Worktree 与分支，开发测试并提交 commit 后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 即可结束本轮（无需常驻等待合入）。");
             return;
         }
 
@@ -117,7 +142,7 @@ public static class TaskPromptBuilder
         sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险与验证计划。");
         sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
         sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
-        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 并立即以非守护后台命令运行其返回的 `waitMergeCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`）等待合入结果或冲突修复通知。");
+        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");
     }
 
     private static void AppendAutoImplementInstructions(
@@ -129,17 +154,28 @@ public static class TaskPromptBuilder
     {
         sb.AppendLine("## 执行要求（自动开发模式）");
         sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
-        sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。");
-        sb.AppendLine($"3. 完成功能并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})` 将构建、全量测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`）结束本轮零消耗等待（**禁止在终端直接并发跑全量 `dotnet test` 抢占多核 CPU**；开发期间如需快速定位单测也可传 `filter` 参数给 `board_run_tests`）。");
+        sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
+        sb.AppendLine($"3. 完成功能并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})` 将构建、全量测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 抢占多核 CPU**；开发期间仅允许运行带精确 `--filter` 的快速定向单测，或传 `filter` 给 `board_run_tests`）。");
         if (task.AutoMerge)
         {
-            sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请立即以非守护后台命令运行它（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮进入零消耗等待，待合入 `{config.BaseBranch}` 完成唤醒后再向用户汇报最终合入结果（避免会话停留在等待合入状态）。");
+            if (config.RequireWaitMergeAfterSubmit)
+            {
+                sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请立即以非守护后台命令运行它（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮等待。");
+            }
+            else
+            {
+                sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列。**提交成功后直接向用户简明汇报并结束本轮即可，无需再挂起等待合入**；合入成功后看板会自动标记会话，若遇变基冲突或验证失败，看板会自动拉起轻量化修复会话处理（新旧会话均记录在本工单下）。");
+            }
         }
         else
         {
             sb.AppendLine($"4. 本工单采用**分支交付模式（AutoMerge=false）**：提交完成后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")`，看板会校验分支干净与提交存在并标记为已完成，保留分支与 Worktree 供母单或人工验收。");
         }
         sb.AppendLine($"5. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}, reason=\"...\")` 通知人工介入。");
+        sb.AppendLine();
+        sb.AppendLine("## 上下文与 Token 开销控制建议");
+        sb.AppendLine("- **隔离大范围只读调研**：需要摸底多个陌生模块、通读大型配置/源码文件（如 `content/vanilla/*.json`、`ServerHost.cs`）或排查长日志时，优先委派 `invoke_subagent(TypeName=\"research\", ...)` 返回精简结论，并按调研复杂度显式选用合适的轻量模型档位（如 `flash` / `flash_lite`），避免把整篇大文件塞进主开发会话。");
+        sb.AppendLine("- **分段阅读与截断检索**：对超过 250 行的文件先用精准检索定位行号再按区间调用 `read_file`；使用 `git grep` / PowerShell 搜索时加上结果数量上限（如 `Select-Object -First 60`），防止单轮注入数万 Token 拖慢后续所有轮次。");
     }
 
     private static void AppendCollaborationInstructions(StringBuilder sb, TaskItem task)

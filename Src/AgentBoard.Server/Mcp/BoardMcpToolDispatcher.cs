@@ -225,6 +225,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_get_snapshot" => BuildBoardSnapshotPayload(args),
                 "board_approve_plan" => await HandleApprovePlanAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_retry_task" => HandleRetryTask(args),
+                "board_requeue_task" => HandleRequeueTask(args),
                 "board_update_runtime" => _collabHandler.HandleUpdateRuntime(args),
                 "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
@@ -318,6 +319,20 @@ public sealed class BoardMcpToolDispatcher
         return new { updated.Id, status = updated.Status.ToString() };
     }
 
+    private object HandleRequeueTask(JsonElement args)
+    {
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string? reason = McpJsonArgReader.GetString(args, "reason");
+        TaskItem updated = _boardService.RequeueActiveOrStaleTask(taskId, reason);
+        return new
+        {
+            updated.Id,
+            status = updated.Status.ToString(),
+            updated.SessionId,
+            updated.SessionIds
+        };
+    }
+
     private object HandleListTasks(JsonElement args)
     {
         TaskFilterQuery filter = ParseFilterFromArgs(args) ?? new TaskFilterQuery();
@@ -391,6 +406,22 @@ public sealed class BoardMcpToolDispatcher
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string sessionId = McpJsonArgReader.RequireString(args, "sessionId");
         string? sessionTitle = McpJsonArgReader.GetString(args, "sessionTitle");
+        bool wakeExistingSession = McpJsonArgReader.GetBool(args, "wakeExistingSession") ?? false;
+
+        if (!wakeExistingSession)
+        {
+            TaskItem registered = _boardService.RegisterSourceSessionForWrapUp(taskId, sessionId, sessionTitle);
+            return new
+            {
+                registered.Id,
+                status = registered.Status.ToString(),
+                dispatchMode = registered.DispatchMode.ToString(),
+                registered.SessionId,
+                registered.SessionIds,
+                waitCommand = (string?)null,
+                instruction = "已将当前原设计会话登记至父工单关联会话列表（归档时将一并归档）。发布全部子单与父单后，请直接向用户汇报并结束本轮，无需运行后台等待命令（避免触发 Antigravity 每 30 分钟空闲提醒消耗大量冷缓存 Token）；全部子单完成后，AgentBoard 会自动拉起干净的收尾会话并附上全部子单交付摘要，新旧会话均记录在本父单下。"
+            };
+        }
 
         TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle);
         string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
@@ -403,8 +434,9 @@ public sealed class BoardMcpToolDispatcher
             status = updated.Status.ToString(),
             dispatchMode = updated.DispatchMode.ToString(),
             updated.SessionId,
+            updated.SessionIds,
             waitCommand,
-            instruction = "请在当前会话中以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500、IsDaemon=false），然后结束本轮等待。前置任务完成后后台命令会自动退出并唤醒当前会话。等待期间若收到系统 30 分钟自动闲置提醒（[Notice] ... idle for 30m）且 waitCommand 尚未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮即可。"
+            instruction = "已按显式请求切换为原会话等待唤醒模式：请在当前会话中以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500、IsDaemon=false）并结束本轮等待。注意：长时间挂起后台进程会被宿主平台每 30 分钟发一次空闲提醒，推荐使用默认自动拉起新收尾会话模式以节省 Token。"
         };
     }
 
@@ -624,6 +656,10 @@ public sealed class BoardMcpToolDispatcher
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         TaskItem updated = await _coordinator.StartImplementationAsync(taskId, launchNewSession: false, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
+        string implInstruction = _boardService.Config.RequireWaitMergeAfterSubmit
+            ? $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，并立即以非守护后台命令运行其返回的 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）等待合入结果或冲突修复通知。"
+            : $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入串行合并队列即可结束本轮（无需常驻等待合入，如遇冲突或验证失败看板会自动拉起轻量化修复会话并记录在同一工单下）。";
+
         return new
         {
             updated.Id,
@@ -631,7 +667,7 @@ public sealed class BoardMcpToolDispatcher
             updated.BranchName,
             updated.WorktreePath,
             unreadMessages = unread,
-            instruction = $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，并立即以非守护后台命令运行其返回的 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）等待合入结果或冲突修复通知。"
+            instruction = implInstruction
         };
     }
 
@@ -667,14 +703,23 @@ public sealed class BoardMcpToolDispatcher
         string? instruction = null;
         if (updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)
         {
-            string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
-            string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-            waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}";
-            instruction = "请立即以非守护后台命令运行 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗等待；合入主分支完成（或需要修复）时系统会自动唤醒本会话通知最终结果，收到后再向用户汇报完成（避免会话停留在等待合入状态）。等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮。";
+            if (_boardService.Config.RequireWaitMergeAfterSubmit)
+            {
+                string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
+                string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+                waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}";
+                instruction = "请立即以非守护后台命令运行 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮等待合入通知。";
+            }
+            else
+            {
+                instruction = "已成功送入串行合并与验证队列。请直接简明向用户汇报本次提交并结束本轮，无需运行后台等待命令；合入成功后看板会自动标记全部关联会话，若遇到合并冲突或验证失败将自动拉起轻量化修复会话处理（新旧会话均记录在本工单下，归档时一起归档）。";
+            }
         }
 
         string msg = updated.AutoMerge
-            ? "已进入串行合并与验证队列，请执行 waitMergeCommand 零消耗等待合入通知后再结束任务。"
+            ? (_boardService.Config.RequireWaitMergeAfterSubmit
+                ? "已进入串行合并与验证队列，请执行 waitMergeCommand 等待合入通知后再结束任务。"
+                : "已进入串行合并与验证队列，可直接结束本会话；若合入失败看板将自动拉起轻量化修复会话处理。")
             : $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），分支与 Worktree 已保留供母单或人工验收。";
         return new
         {

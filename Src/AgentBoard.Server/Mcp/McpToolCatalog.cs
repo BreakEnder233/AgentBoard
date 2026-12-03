@@ -90,6 +90,22 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_requeue_task",
+                description = "将异常无会话、远端会话已消失或持续僵死的执行中工单直接重置回排队重新派发（保留历史会话记录供一并归档；供看板界面调用）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer", description = "工单编号" },
+                        reason = new { type = "string", description = "可选重置原因说明" }
+                    }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
                 name = "board_update_runtime",
                 description = "运行期调整自动派发开关、执行槽并发上限或托管测试并发上限（供看板界面调用）。",
                 inputSchema = new
@@ -284,7 +300,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_bind_wait_session",
-                description = "将当前会话绑定到指定待执行工单上（WakeBoundSession 模式），前置满足后直接唤醒当前会话。",
+                description = "将当前设计师会话登记至统筹父单关联会话列表（默认 wakeExistingSession=false：无需长挂后台等待命令，全部前置完成后由看板自动新开干净的收尾会话，新旧会话均记入父单下以便一并归档；仅当显式传入 wakeExistingSession=true 时才启用旧原会话挂起唤醒模式）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -293,7 +309,8 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         sessionId = new { type = "string" },
-                        sessionTitle = new { type = "string" }
+                        sessionTitle = new { type = "string" },
+                        wakeExistingSession = new { type = "boolean", description = "默认 false（推荐，子单完成后自动拉起轻量化收尾会话，避免 30 分钟空闲唤醒耗费冷缓存）；true 表示沿用旧的原会话长挂等待唤醒模式" }
                     }
                 }
             },
@@ -366,7 +383,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_for_merge",
-                description = "在 Worktree 内完成开发、测试与 git commit 后调用：AutoMerge=true 时进入串行合并队列并返回零消耗等待命令 waitMergeCommand（执行后合入 main 完成会自动唤醒原会话）；AutoMerge=false 时校验分支提交并标记为分支交付完成。如信箱存在未确认的紧急指令会先拦截提醒。",
+                description = "在 Worktree 内完成开发、测试与 git commit 后调用：AutoMerge=true 时进入串行合并队列即可结束本会话（合入失败时由看板自动拉起轻量化修复会话并记录在同一工单下统一归档）；AutoMerge=false 时校验分支提交并标记为分支交付完成。如信箱存在未确认的紧急指令会先拦截提醒。",
                 inputSchema = new
                 {
                     type = "object",

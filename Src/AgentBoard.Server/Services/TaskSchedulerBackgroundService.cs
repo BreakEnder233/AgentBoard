@@ -1,3 +1,4 @@
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
@@ -25,6 +26,8 @@ public sealed class TaskSchedulerBackgroundService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        RecoverOrphanedTasksOnStartup();
+
         (Guid subId, var reader) = _notifier.Subscribe();
         try
         {
@@ -52,6 +55,27 @@ public sealed class TaskSchedulerBackgroundService : BackgroundService
         {
             _notifier.Unsubscribe(subId);
         }
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        await _coordinator.WaitForInFlightDispatchesAsync(
+            TimeSpan.FromSeconds(BoardCoreConsts.DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECONDS),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public IReadOnlyList<TaskItem> RecoverOrphanedTasksOnStartup()
+    {
+        IReadOnlyList<TaskItem> recovered = _boardService.RecoverOrphanedClaimedTasks(
+            "服务启动自检发现工单处于 Running/Planning 但未绑定有效会话（上次派发可能被重启或热更新中断），已自动退回排队等待重新派发。");
+        if (recovered.Count > 0)
+        {
+            string ids = string.Join(", ", recovered.Select(item => $"#{item.Id}"));
+            _logger.LogWarning("启动自检已自动恢复 {Count} 个无会话执行工单：{TaskIds}", recovered.Count, ids);
+        }
+
+        return recovered;
     }
 
     private async Task DispatchAvailableTasksAsync(CancellationToken cancellationToken)

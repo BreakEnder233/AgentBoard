@@ -165,6 +165,17 @@ function updateDynamicSlots(
   if (['Running', 'Planning', 'PlanReady', 'Waiting', 'MergeQueued', 'Failed'].includes(t.status)) {
     actions.push('<button type="button" class="btn btn-success btn-sm" id="actComplete">标记已完成</button>');
   }
+  const isOrphanRunning = t.executionMode !== 'ExternalSession'
+    && ['Running', 'Planning'].includes(t.status)
+    && !t.sessionId;
+  const isSessionNotFound = liveSessionState === 'NotFound';
+  const canRequeue = t.executionMode !== 'ExternalSession'
+    && ['Running', 'Planning', 'Waiting'].includes(t.status)
+    && (isStaleSession || isOrphanRunning || isSessionNotFound);
+
+  if (canRequeue) {
+    actions.push('<button type="button" class="btn btn-warn btn-sm" id="actRequeue">↻ 重置回排队</button>');
+  }
   if (t.status === 'Failed' || t.status === 'Cancelled') {
     actions.push('<button type="button" class="btn btn-primary btn-sm" id="actRetry">↻ 重新激活</button>');
   }
@@ -193,8 +204,12 @@ function updateDynamicSlots(
   for (const sch of blockingSchedules) {
     warnings.push(`<div class="banner banner-err">⚠ ${esc(sch.overlapWarningMessage || `该工单尚未完成，已阻塞定时任务「${sch.name}」创建新工单。`)}</div>`);
   }
-  if (isStaleSession) {
-    warnings.push('<div class="banner banner-err">⚠ 检测到该工单关联会话已持续空闲，疑似等待人工确认或忘记提交交付，请打开会话查看。</div>');
+  if (isOrphanRunning) {
+    warnings.push('<div class="banner banner-err">⚠ 该工单处于执行中但未绑定有效会话（可能因服务重启或派发中断导致），可点击上方“↻ 重置回排队”或等待自动巡检恢复。</div>');
+  } else if (isSessionNotFound) {
+    warnings.push('<div class="banner banner-err">⚠ 检测到该工单关联会话在远端已不存在，可点击上方“↻ 重置回排队”重新拉起会话（原会话记录将保留供归档）。</div>');
+  } else if (isStaleSession) {
+    warnings.push('<div class="banner banner-err">⚠ 检测到该工单关联会话已持续空闲，疑似等待人工确认或忘记提交交付，请打开会话查看或点击“↻ 重置回排队”。</div>');
   }
   if (detail.unreadMessageCount > 0 && !collabWaiterConnected) {
     warnings.push(`<div class="banner banner-warn">✉ 当前有 ${detail.unreadMessageCount} 条未读信箱消息（将在目标会话调用看板工具或交卷前送达）。</div>`);
@@ -244,7 +259,7 @@ function updateDynamicSlots(
 
   const allSessionIds = Array.from(new Set([...(t.sessionIds || []), ...(t.sessionId ? [t.sessionId] : [])].filter(Boolean)));
   const extraSessionsHtml = allSessionIds.length > 1
-    ? `<div class="text-muted" style="margin-top:4px;">共关联 ${allSessionIds.length} 个会话：${allSessionIds.map(s => `<code>${esc(s)}</code>`).join('、')}</div>`
+    ? `<div class="text-muted" style="margin-top:4px;">共关联 ${allSessionIds.length} 个会话（归档时将一并归档）：${allSessionIds.map(s => `<code>${esc(s)}</code>`).join('、')}</div>`
     : '';
 
   const spansHtml = renderStageSpansSection(detail.stageSpans || []);
@@ -648,6 +663,12 @@ function bindDynamicSlotEvents(
   wire('actRetry', async () => {
     await transport.retryTask(task.id);
     showToast(`工单 #${task.id} 已重新激活`);
+    await callbacks.onRefresh();
+  });
+
+  wire('actRequeue', async () => {
+    await transport.requeueTask(task.id, '用户在详情抽屉点击重置回排队');
+    showToast(`工单 #${task.id} 已重置回排队，等待调度器重新派发`);
     await callbacks.onRefresh();
   });
 

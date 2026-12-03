@@ -143,7 +143,22 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
             ["conversationId"] = sessionId
         };
 
-        using JsonDocument responseDoc = await PostConnectAsync(info, AdapterConsts.PATH_GET_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
+        (System.Net.HttpStatusCode statusCode, string rawBody) = await PostConnectRawAsync(info, AdapterConsts.PATH_GET_CONVERSATION, payload, cancellationToken).ConfigureAwait(false);
+        if (IsSessionNotFoundResponse(statusCode, rawBody))
+        {
+            return new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.NotFound,
+                OpenHint = BuildSessionOpenHint(sessionId)
+            };
+        }
+
+        if ((int)statusCode < 200 || (int)statusCode >= 300)
+        {
+            throw new InvalidOperationException($"调用 Antigravity 接口失败（HTTP {(int)statusCode}）：{rawBody}");
+        }
+
+        using JsonDocument responseDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(rawBody) ? "{}" : rawBody);
         JsonElement root = responseDoc.RootElement;
         if (root.TryGetProperty("conversation", out JsonElement wrapped))
         {
@@ -359,6 +374,21 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         object payload,
         CancellationToken cancellationToken)
     {
+        (System.Net.HttpStatusCode statusCode, string body) = await PostConnectRawAsync(info, path, payload, cancellationToken).ConfigureAwait(false);
+        if ((int)statusCode < 200 || (int)statusCode >= 300)
+        {
+            throw new InvalidOperationException($"调用 Antigravity 接口失败（HTTP {(int)statusCode}）：{body}");
+        }
+
+        return JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+    }
+
+    private async Task<(System.Net.HttpStatusCode StatusCode, string Body)> PostConnectRawAsync(
+        AntigravityConnectionInfo info,
+        string path,
+        object payload,
+        CancellationToken cancellationToken)
+    {
         string url = $"http://{info.LsAddress}{path}";
         string json = JsonSerializer.Serialize(payload);
 
@@ -371,12 +401,38 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
 
         using HttpResponseMessage response = await _httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        return (response.StatusCode, body);
+    }
+
+    private static bool IsSessionNotFoundResponse(System.Net.HttpStatusCode statusCode, string body)
+    {
+        if (statusCode == System.Net.HttpStatusCode.NotFound)
         {
-            throw new InvalidOperationException($"调用 Antigravity 接口失败（HTTP {(int)response.StatusCode}）：{body}");
+            return true;
         }
 
-        return JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("code", out JsonElement codeEl) &&
+                string.Equals(codeEl.GetString(), "not_found", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // 非 JSON 错误体按文本兜底判断。
+        }
+
+        return body.Contains("not_found", StringComparison.OrdinalIgnoreCase) &&
+               body.Contains("conversation", StringComparison.OrdinalIgnoreCase);
     }
 
     private static Enum_SessionRunState ParseRunState(string? rawState)

@@ -284,4 +284,18 @@ public sealed class BoardRuntimeController
             _notifier.NotifyChanged("stale_sessions_updated");
         }
     }
+
+    public void RemoveStaleSessionTaskId(long taskId)
+    {
+        bool removed;
+        lock (_lock)
+        {
+            removed = _staleSessionTaskIds.Remove(taskId);
+        }
+
+        if (removed)
+        {
+            _notifier.NotifyChanged("stale_sessions_updated");
+        }
+    }
 }

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
@@ -24,6 +25,9 @@ public sealed class TaskExecutionCoordinator
     private readonly TaskSessionArchiveService _archiveService;
     private readonly MergeRetryCoordinator _mergeRetryCoordinator;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
+    private readonly ConcurrentDictionary<long, DateTimeOffset> _inFlightDispatches = new();
+    private readonly Lock _inFlightDrainLock = new();
+    private TaskCompletionSource<bool>? _inFlightDrainTcs;
 
     public TaskExecutionCoordinator(
         TaskBoardService boardService,
@@ -73,24 +77,74 @@ public sealed class TaskExecutionCoordinator
         return IsAdapterAvailable(task.AdapterName);
     }
 
+    public bool IsDispatchInFlight(long taskId)
+    {
+        return _inFlightDispatches.ContainsKey(taskId);
+    }
+
+    public bool TryGetDispatchStartedAtUtc(long taskId, out DateTimeOffset startedAtUtc)
+    {
+        return _inFlightDispatches.TryGetValue(taskId, out startedAtUtc);
+    }
+
+    public async Task WaitForInFlightDispatchesAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        Task? waitTask;
+        lock (_inFlightDrainLock)
+        {
+            if (_inFlightDispatches.IsEmpty)
+            {
+                return;
+            }
+
+            _inFlightDrainTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            waitTask = _inFlightDrainTcs.Task;
+        }
+
+        try
+        {
+            await waitTask.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning("等待在途派发排空超时（{TimeoutSeconds}s），仍有 {Count} 个工单处于派发阶段", timeout.TotalSeconds, _inFlightDispatches.Count);
+        }
+        catch (OperationCanceledException)
+        {
+            // 停机取消令牌触发，直接退出等待。
+        }
+    }
+
     public async Task DispatchClaimedTaskAsync(TaskItem task, CancellationToken cancellationToken)
     {
         string? branchName = task.BranchName;
         string? worktreePath = task.WorktreePath;
+        EnterInFlightDispatch(task.Id);
 
         try
         {
             if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
             {
-                WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
-                branchName = lease.BranchName;
-                worktreePath = lease.WorktreePath;
+                int worktreeTimeoutSeconds = Math.Max(1, _boardService.Config.DispatchWorktreeTimeoutSeconds);
+                using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
+                try
+                {
+                    WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, worktreeCts.Token).ConfigureAwait(false);
+                    branchName = lease.BranchName;
+                    worktreePath = lease.WorktreePath;
+                    _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"创建专属 Worktree 超时（超过 {worktreeTimeoutSeconds} 秒）。");
+                }
             }
 
             TaskDetailSnapshot detail = _boardService.GetTaskDetail(task.Id)
                 ?? throw new KeyNotFoundException($"找不到工单 #{task.Id}。");
 
-            string sessionTitle = TaskPromptBuilder.BuildSessionTitle(task);
+            string sessionTitle = TaskPromptBuilder.BuildSessionTitle(detail);
             IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
             string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName, tagHints);
 
@@ -132,23 +186,64 @@ public sealed class TaskExecutionCoordinator
                 task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? AdapterConsts.TAG_PLAN_ONLY : AdapterConsts.TAG_AUTO_IMPL
             ];
 
-            AdapterLaunchResult launchResult = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            int launchTimeoutSeconds = Math.Max(1, _boardService.Config.DispatchLaunchTimeoutSeconds);
+            using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
+            AdapterLaunchResult launchResult;
+            try
             {
-                Task = task,
-                SessionTitle = sessionTitle,
-                Prompt = prompt,
-                ExecutionMode = task.ExecutionMode,
-                WorktreePath = worktreePath,
-                Tags = tags
-            }, cancellationToken).ConfigureAwait(false);
+                launchResult = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+                {
+                    Task = task,
+                    SessionTitle = sessionTitle,
+                    Prompt = prompt,
+                    ExecutionMode = task.ExecutionMode,
+                    WorktreePath = worktreePath,
+                    Tags = tags
+                }, launchCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"调用 {adapter.Name} 拉起会话超时（超过 {launchTimeoutSeconds} 秒）。");
+            }
 
             _boardService.BindExecutionContext(task.Id, launchResult.SessionId, launchResult.SessionTitle, branchName, worktreePath);
             _logger.LogInformation("工单 #{TaskId} 已派发至 {Adapter}，会话 {SessionId}", task.Id, adapter.Name, launchResult.SessionId);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("工单 #{TaskId} 在派发过程中因服务停机被中断，正在退回排队", task.Id);
+            _boardService.ReturnClaimedTaskToQueued(task.Id, "服务停机导致派发中断，已退回排队等待重启后继续。");
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "派发工单 #{TaskId} 失败", task.Id);
             _boardService.MarkBlockedOrFailed(task.Id, $"派发任务失败：{ex.Message}", isBlockedReport: false);
+        }
+        finally
+        {
+            ExitInFlightDispatch(task.Id);
+        }
+    }
+
+    private void EnterInFlightDispatch(long taskId)
+    {
+        lock (_inFlightDrainLock)
+        {
+            _inFlightDispatches[taskId] = DateTimeOffset.UtcNow;
+        }
+    }
+
+    private void ExitInFlightDispatch(long taskId)
+    {
+        lock (_inFlightDrainLock)
+        {
+            _inFlightDispatches.TryRemove(taskId, out _);
+            if (_inFlightDispatches.IsEmpty && _inFlightDrainTcs is not null)
+            {
+                _inFlightDrainTcs.TrySetResult(true);
+                _inFlightDrainTcs = null;
+            }
         }
     }
 
@@ -433,24 +528,43 @@ public sealed class TaskExecutionCoordinator
         bool wokeWaiter = _mergeWaitHub?.NotifyMerged(task.Id, mergedCommitHash, baseBranch, mergedMessage) == true;
         bool updatedMetadata = false;
 
-        if (!string.IsNullOrWhiteSpace(task.SessionId))
+        List<string> allSessionIds = [];
+        HashSet<string> seenSessions = new(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(task.SessionId) && seenSessions.Add(task.SessionId.Trim()))
+        {
+            allSessionIds.Add(task.SessionId.Trim());
+        }
+        foreach (string sid in task.SessionIds)
+        {
+            if (!string.IsNullOrWhiteSpace(sid) && seenSessions.Add(sid.Trim()))
+            {
+                allSessionIds.Add(sid.Trim());
+            }
+        }
+
+        if (allSessionIds.Count > 0)
         {
             try
             {
                 IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
                 if (adapter.IsAvailable)
                 {
-                    updatedMetadata = await adapter.MarkSessionMergedAsync(
-                        task.SessionId,
-                        task.Id,
-                        task.SessionTitle,
-                        mergedCommitHash,
-                        cancellationToken).ConfigureAwait(false);
+                    foreach (string sid in allSessionIds)
+                    {
+                        bool isCurrentSession = string.Equals(sid, task.SessionId, StringComparison.OrdinalIgnoreCase);
+                        bool ok = await adapter.MarkSessionMergedAsync(
+                            sid,
+                            task.Id,
+                            isCurrentSession ? task.SessionTitle : null,
+                            mergedCommitHash,
+                            cancellationToken).ConfigureAwait(false);
+                        updatedMetadata |= ok;
+                    }
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "同步更新工单 #{TaskId} 原会话 {SessionId} 合入状态失败", task.Id, task.SessionId);
+                _logger.LogWarning(ex, "同步更新工单 #{TaskId} 关联会话合入状态失败", task.Id);
             }
         }
 
