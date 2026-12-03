@@ -386,12 +386,14 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
-                        taskId = new { type = "integer", description = "工单编号" },
+                        taskId = new { type = "integer", description = "单条工单编号（批量传入 taskIds 时可选）" },
+                        taskIds = new { type = "array", items = new { type = "integer" }, description = "可选：批量归档/取消归档的工单编号列表（毫秒级提交并在后台并行同步会话）" },
                         archived = new { type = "boolean", description = "true=归档（默认）；false=取消归档" },
-                        includeSubtasks = new { type = "boolean", description = "true=同时归档（或取消归档）该工单下全部子工单及其关联会话；默认 false" }
+                        includeSubtasks = new { type = "boolean", description = "true=同时归档（或取消归档）该工单下全部子工单及其关联会话；默认 false" },
+                        syncInBackground = new { type = "boolean", description = "true=立即提交归档并在后台异步同步外部会话（看板界面默认开启）" },
+                        waitForSessionSync = new { type = "boolean", description = "true=同步等待外部会话全部归档完毕后再返回" }
                     }
                 }
             },

@@ -58,6 +58,62 @@ public sealed partial class TaskSessionArchiveService
             return ArchiveTasksImmediatelyWithBackgroundSessionSync(taskId, rootDetail, targetDetails, targetTaskIds, archived, actionText);
         }
 
+        return await ArchiveTasksSynchronouslyAsync(taskId, rootDetail, targetDetails, targetTaskIds, archived, actionText, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<TaskArchiveResult> ArchiveTasksBatchAsync(
+        IReadOnlyList<long> taskIds,
+        bool archived,
+        CancellationToken cancellationToken,
+        bool syncSessionsInBackground = true)
+    {
+        List<long> uniqueIds = taskIds
+            .Where(id => id > 0)
+            .Distinct()
+            .ToList();
+        if (uniqueIds.Count == 0)
+        {
+            throw new ArgumentException("批量归档的工单编号列表不能为空。", nameof(taskIds));
+        }
+
+        string actionText = archived ? "归档" : "取消归档";
+        List<TaskDetailSnapshot> targetDetails = [];
+        List<long> resolvedIds = [];
+        foreach (long currentId in uniqueIds)
+        {
+            TaskDetailSnapshot? detail = _boardService.GetTaskDetail(currentId);
+            if (detail is not null)
+            {
+                targetDetails.Add(detail);
+                resolvedIds.Add(currentId);
+            }
+        }
+
+        if (targetDetails.Count == 0)
+        {
+            throw new KeyNotFoundException("未找到任何可归档的有效工单。");
+        }
+
+        TaskDetailSnapshot primaryDetail = targetDetails[0];
+        long primaryId = primaryDetail.Task.Id;
+        if (syncSessionsInBackground)
+        {
+            return ArchiveTasksImmediatelyWithBackgroundSessionSync(primaryId, primaryDetail, targetDetails, resolvedIds, archived, actionText);
+        }
+
+        return await ArchiveTasksSynchronouslyAsync(primaryId, primaryDetail, targetDetails, resolvedIds, archived, actionText, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<TaskArchiveResult> ArchiveTasksSynchronouslyAsync(
+        long taskId,
+        TaskDetailSnapshot rootDetail,
+        List<TaskDetailSnapshot> targetDetails,
+        List<long> targetTaskIds,
+        bool archived,
+        string actionText,
+        CancellationToken cancellationToken)
+    {
+
         // 并行拉取各工单外部会话列表与归档同步，避免树形归档时 N+1 串行阻塞。
         Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)> sessionsByTask =
             await CollectAllTaskSessionsParallelAsync(targetDetails, cancellationToken).ConfigureAwait(false);

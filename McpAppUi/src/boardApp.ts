@@ -434,19 +434,20 @@ export function mountBoardApp(transport: BoardTransport): void {
             })();
           },
           onBulkArchiveDone: (taskIds) => {
+            if (!taskIds.length) return;
             void (async () => {
-              let okCount = 0;
-              for (const id of taskIds) {
-                try {
-                  await transport.archiveTask(id, true, false);
-                  okCount++;
-                } catch {
-                  // 单条失败不中断其余归档
+              showToast(`正在归档 ${taskIds.length} 条已完成工单...`);
+              try {
+                const res = await transport.archiveTasksBatch(taskIds, true);
+                if (selectedTaskId !== null && taskIds.includes(selectedTaskId)) {
+                  closeDetailDrawer();
                 }
+                showToast(res.message || `已归档 ${res.archivedTaskCount ?? taskIds.length} 条已完成工单`);
+                await refreshAll(false, true);
+                archiveDrawer.refreshIfOpen();
+              } catch (err) {
+                showToast(`批量归档失败：${(err as Error).message}`);
               }
-              showToast(`已归档 ${okCount} / ${taskIds.length} 条已完成工单`);
-              await refreshAll(false, true);
-              archiveDrawer.refreshIfOpen();
             })();
           },
           onMobileTabChange: (tab) => {

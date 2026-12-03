@@ -28,6 +28,7 @@ export interface BoardTransport {
   completeTask(taskId: number, summary: string): Promise<unknown>;
   retryTask(taskId: number): Promise<unknown>;
   archiveTask(taskId: number, archived: boolean, includeSubtasks?: boolean): Promise<TaskArchiveResult>;
+  archiveTasksBatch(taskIds: number[], archived: boolean): Promise<TaskArchiveResult>;
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown>;
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
@@ -159,6 +160,13 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<TaskArchiveResult>(`/api/tasks/${taskId}/archive`, {
       method: 'POST',
       body: JSON.stringify({ archived, includeSubtasks })
+    });
+  }
+
+  archiveTasksBatch(taskIds: number[], archived: boolean): Promise<TaskArchiveResult> {
+    return apiJson<TaskArchiveResult>('/api/tasks/archive-batch', {
+      method: 'POST',
+      body: JSON.stringify({ taskIds, archived })
     });
   }
 

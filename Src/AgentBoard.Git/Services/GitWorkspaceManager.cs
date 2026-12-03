@@ -37,7 +37,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
     public async Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken)
     {
-        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool acquiredLock = false;
+        if (fetchRemote)
+        {
+            await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            acquiredLock = true;
+        }
         try
         {
             string baseRef = _config.BaseBranch;
@@ -77,7 +82,10 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         }
         finally
         {
-            _gitMutationLock.Release();
+            if (acquiredLock)
+            {
+                _gitMutationLock.Release();
+            }
         }
     }
 

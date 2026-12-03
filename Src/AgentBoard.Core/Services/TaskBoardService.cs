@@ -278,7 +278,9 @@ public sealed class TaskBoardService
             }
 
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            task.Status = DeterminePublishedStatus(task.DependencyIds, taskById);
+            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                ? Enum_TaskStatus.Queued
+                : Enum_TaskStatus.Blocked;
             task.UpdatedAtUtc = now;
             _repository.ExecuteInTransaction(() =>
             {
@@ -548,20 +550,36 @@ public sealed class TaskBoardService
             }
 
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
-            int activeCount = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
-            if (activeCount >= _runtimeController.EffectiveMaxConcurrency)
-            {
-                return null;
-            }
-
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            int activeCount = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
+
+            // 已绑定原会话的总单收尾唤醒（WakeBoundSession）不新开重型 Worktree/编译进程，
+            // 只要全部前置与子单均已终结且等待连接在线，优先立即唤醒，不受开发并发槽位上限阻塞。
             TaskItem? candidate = allTasks
                 .Where(task => task.Status == Enum_TaskStatus.Queued &&
-                               AreAllDependenciesDone(task.DependencyIds, taskById) &&
+                               task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession &&
+                               AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
                                (canDispatchTask is null || canDispatchTask(task)))
                 .OrderByDescending(task => task.Priority)
                 .ThenBy(task => task.Id)
                 .FirstOrDefault();
+
+            if (candidate is null)
+            {
+                if (activeCount >= _runtimeController.EffectiveMaxConcurrency)
+                {
+                    return null;
+                }
+
+                candidate = allTasks
+                    .Where(task => task.Status == Enum_TaskStatus.Queued &&
+                                   task.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession &&
+                                   AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
+                                   (canDispatchTask is null || canDispatchTask(task)))
+                    .OrderByDescending(task => task.Priority)
+                    .ThenBy(task => task.Id)
+                    .FirstOrDefault();
+            }
 
             if (candidate is null)
             {
@@ -1522,7 +1540,7 @@ public sealed class TaskBoardService
     {
         foreach (TaskItem candidate in allTasks.Where(item => item.Status == Enum_TaskStatus.Blocked))
         {
-            if (AreAllDependenciesDone(candidate.DependencyIds, taskById))
+            if (AreTaskPrerequisitesSatisfied(candidate, allTasks, taskById))
             {
                 candidate.Status = Enum_TaskStatus.Queued;
                 candidate.UpdatedAtUtc = now;
@@ -1605,6 +1623,32 @@ public sealed class TaskBoardService
         return AreAllDependenciesDone(dependencyIds, taskById)
             ? Enum_TaskStatus.Queued
             : Enum_TaskStatus.Blocked;
+    }
+
+    private static bool AreTaskPrerequisitesSatisfied(
+        TaskItem task,
+        IReadOnlyList<TaskItem> allTasks,
+        Dictionary<long, TaskItem> taskById)
+    {
+        if (!AreAllDependenciesDone(task.DependencyIds, taskById))
+        {
+            return false;
+        }
+
+        // 绑定原会话等待收尾的总单（WakeBoundSession）除了显式前置依赖外，还必须等全部未归档直接子单均已终结，
+        // 避免漏填某条前置依赖或后续新增子单时被提前放行进排队队列。
+        if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
+        {
+            foreach (TaskItem child in allTasks)
+            {
+                if (child.ParentTaskId == task.Id && !child.IsArchived && !TaskStateMachine.IsTerminal(child.Status))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private static bool AreAllDependenciesDone(IReadOnlyList<long> dependencyIds, Dictionary<long, TaskItem> taskById)

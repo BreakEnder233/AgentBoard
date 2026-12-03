@@ -193,7 +193,7 @@ public sealed class TaskExecutionCoordinator
         CancellationToken cancellationToken)
     {
         string? resolvedHash = string.IsNullOrWhiteSpace(commitHash)
-            ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false)
+            ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: false, cancellationToken).ConfigureAwait(false)
             : commitHash.Trim();
 
         TaskItem updated = _boardService.MarkCompletedManually(taskId, resolvedHash, completionSummary, autoDetected);
@@ -222,6 +222,15 @@ public sealed class TaskExecutionCoordinator
         bool syncSessionsInBackground = false)
     {
         return _archiveService.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken, syncSessionsInBackground);
+    }
+
+    public Task<TaskArchiveResult> ArchiveTasksBatchAsync(
+        IReadOnlyList<long> taskIds,
+        bool archived,
+        CancellationToken cancellationToken,
+        bool syncSessionsInBackground = true)
+    {
+        return _archiveService.ArchiveTasksBatchAsync(taskIds, archived, cancellationToken, syncSessionsInBackground);
     }
 
     public Task ProcessPendingMergeRetryFallbacksAsync(

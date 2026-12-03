@@ -304,6 +304,87 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         Assert.Contains(("conv-fast-child", true), _adapter.ArchiveCalls);
     }
 
+    // 行为: AgentBoard/批量归档全部已完成工单在后台异步同步会话并单次立即返回
+    [Fact]
+    public async Task ArchiveTasksBatch_ViaMcp_ArchivesAllImmediatelyAndSyncsSessionsInBackground()
+    {
+        TaskItem t1 = CreateRunningTask("已完成工单1", "conv-done-1");
+        TaskItem t2 = CreateRunningTask("已完成工单2", "conv-done-2");
+        _boardService.MarkCompletedManually(t1.Id, "sha-1", "done");
+        _boardService.MarkCompletedManually(t2.Id, "sha-2", "done");
+
+        TaskCompletionSource<bool> releaseAdapter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> allSynced = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _adapter.ArchiveGate = releaseAdapter.Task;
+        _adapter.OnArchiveCall = count =>
+        {
+            if (count >= 2)
+            {
+                allSynced.TrySetResult(true);
+            }
+        };
+
+        JsonDocument resp = await CallMcpToolAsync("board_archive_task", new
+        {
+            taskId = t1.Id,
+            taskIds = new[] { t1.Id, t2.Id },
+            archived = true,
+            syncInBackground = true
+        });
+
+        Assert.Equal(2, resp.RootElement.GetProperty("archivedTaskCount").GetInt32());
+        Assert.True(resp.RootElement.GetProperty("sessionSyncPending").GetBoolean());
+        Assert.Empty(_boardService.GetBoardSnapshot().Tasks);
+
+        releaseAdapter.TrySetResult(true);
+        await allSynced.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(("conv-done-1", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-done-2", true), _adapter.ArchiveCalls);
+    }
+
+    // 行为: AgentBoard/绑定原会话的总单未完成全部直接子单前保持阻塞，子单完成后即使开发槽满也立即唤醒收尾
+    [Fact]
+    public void WakeBoundParentTask_GuardsUnfinishedSubtasks_AndWakesImmediatelyEvenWhenSlotsAreFull()
+    {
+        TaskItem parent = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "统筹收尾总单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AutoMerge = false,
+            Priority = 50,
+            PublishImmediately = false
+        });
+        _boardService.BindWaitingSession(parent.Id, "conv-designer-parent", "设计会话");
+        TaskItem sub = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "子工单",
+            ParentTaskId = parent.Id,
+            PublishImmediately = false
+        });
+
+        // 即使漏填 dependencyIds，存在未完成直接子单时发布总单仍必须进入 Blocked 而非提前 Queued
+        TaskItem publishedParent = _boardService.PublishTask(parent.Id);
+        Assert.Equal(Enum_TaskStatus.Blocked, publishedParent.Status);
+
+        _boardService.PublishTask(sub.Id);
+        TaskItem claimedSub = _boardService.TryClaimNextQueuedTask(_ => true)!;
+        Assert.Equal(sub.Id, claimedSub.Id);
+
+        // 先让一条普通开发单占满唯一的并发槽，再完成子单
+        CreateRunningTask("占用槽位的普通开发单", "conv-busy-1");
+        _boardService.Runtime.UpdateRuntimeSettings(dispatchPaused: null, maxConcurrency: 1);
+        _boardService.MarkCompletedManually(sub.Id, "sha-sub", "子工单已完成");
+
+        // 子单完成后总单自动解锁进入 Queued，且尽管开发槽已满 (1/1)，仍可立刻认领唤醒原会话收尾
+        TaskItem unlockedParent = _boardService.GetTaskDetail(parent.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Queued, unlockedParent.Status);
+
+        TaskItem? claimed = _boardService.TryClaimNextQueuedTask(task => task.Id == parent.Id);
+        Assert.NotNull(claimed);
+        Assert.Equal(parent.Id, claimed!.Id);
+        Assert.Equal(Enum_TaskStatus.Planning, claimed.Status);
+    }
+
     // 行为: AgentBoard/父单将全部子单设为前置并绑定当前会话等待，子单全部完成后自动唤醒父会话收尾
     [Fact]
     public async Task DesignerParentTask_DependsOnAllSubtasksAndBindsWaitSession_WakesWhenAllSubtasksDone()

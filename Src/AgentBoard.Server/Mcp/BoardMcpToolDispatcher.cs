@@ -691,16 +691,30 @@ public sealed class BoardMcpToolDispatcher
 
     private async Task<object> HandleArchiveTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         bool archived = McpJsonArgReader.GetBool(args, "archived") ?? true;
         bool includeSubtasks = McpJsonArgReader.GetBool(args, "includeSubtasks") ?? false;
-        TaskArchiveResult result = await _coordinator.ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<long> batchIds = McpJsonArgReader.GetLongList(args, "taskIds");
+        bool? explicitBackground = McpJsonArgReader.GetBool(args, "syncInBackground");
+        bool? waitForSync = McpJsonArgReader.GetBool(args, "waitForSessionSync");
+        bool syncInBackground = explicitBackground
+            ?? (waitForSync.HasValue ? !waitForSync.Value : batchIds.Count > 0);
+
+        TaskArchiveResult result = batchIds.Count > 0
+            ? await _coordinator.ArchiveTasksBatchAsync(batchIds, archived, cancellationToken, syncInBackground).ConfigureAwait(false)
+            : await _coordinator.ArchiveTaskAsync(
+                McpJsonArgReader.RequireLong(args, "taskId"),
+                archived,
+                includeSubtasks,
+                cancellationToken,
+                syncInBackground).ConfigureAwait(false);
+
         return new
         {
             result.Task.Id,
             result.Task.IsArchived,
             result.Task.ArchivedAtUtc,
             result.SessionArchived,
+            result.SessionSyncPending,
             result.ArchivedSessionCount,
             result.TotalSessionCount,
             result.ArchivedSessionIds,

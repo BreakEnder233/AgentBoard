@@ -158,7 +158,21 @@ export class McpBoardTransport implements BoardTransport {
   }
 
   archiveTask(taskId: number, archived: boolean, includeSubtasks = false): Promise<TaskArchiveResult> {
-    return this.callTool<TaskArchiveResult>('board_archive_task', { taskId, archived, includeSubtasks });
+    return this.callTool<TaskArchiveResult>('board_archive_task', {
+      taskId,
+      archived,
+      includeSubtasks,
+      syncInBackground: true
+    });
+  }
+
+  archiveTasksBatch(taskIds: number[], archived: boolean): Promise<TaskArchiveResult> {
+    return this.callTool<TaskArchiveResult>('board_archive_task', {
+      taskId: taskIds[0],
+      taskIds,
+      archived,
+      syncInBackground: true
+    });
   }
 
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {

@@ -130,6 +130,21 @@ public static class BoardApiEndpoints
             }
         });
 
+        app.MapPost("/api/tasks/archive-batch", async (
+            ArchiveTasksBatchApiRequest? request,
+            TaskExecutionCoordinator coordinator,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                IReadOnlyList<long> taskIds = request?.TaskIds ?? [];
+                bool archived = request?.Archived ?? true;
+                bool syncInBackground = !(request?.WaitForSessionSync ?? false);
+                TaskArchiveResult result = await coordinator
+                    .ArchiveTasksBatchAsync(taskIds, archived, cancellationToken, syncInBackground)
+                    .ConfigureAwait(false);
+                return Results.Ok(result);
+            }).ConfigureAwait(false));
+
         app.MapPost("/api/tasks/{taskId:long}/archive", async (
             long taskId,
             ArchiveTaskApiRequest? request,
