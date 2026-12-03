@@ -221,23 +221,23 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 closeOrphanTestSpans.ExecuteNonQuery();
             }
 
-            EnsureColumnExists(connection, "Tasks", "BaselineCommitHash", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "AutoCompleteOnIdlePush", "INTEGER NOT NULL DEFAULT 0");
-            EnsureColumnExists(connection, "Tasks", "DispatchMode", "INTEGER NOT NULL DEFAULT 0");
-            EnsureColumnExists(connection, "Tasks", "ParentTaskId", "INTEGER NULL");
-            EnsureColumnExists(connection, "Tasks", "DeliveredBranchHash", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "WaitingSinceUtc", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "WaitTimeoutAtUtc", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "WaitingForTaskIdsJson", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "WaitMode", "INTEGER NOT NULL DEFAULT 0");
-            EnsureColumnExists(connection, "Tasks", "WaitResumeStatus", "INTEGER NULL");
-            EnsureColumnExists(connection, "Tasks", "WaitReason", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "ScheduledTaskId", "INTEGER NULL");
-            EnsureColumnExists(connection, "Tasks", "IsArchived", "INTEGER NOT NULL DEFAULT 0");
-            EnsureColumnExists(connection, "Tasks", "ArchivedAtUtc", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "SessionIdsJson", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "LastMergeConflictBaseHash", "TEXT NULL");
-            EnsureColumnExists(connection, "Tasks", "UpstreamConflictRetryCount", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "BaselineCommitHash", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "AutoCompleteOnIdlePush", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "DispatchMode", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ParentTaskId", "INTEGER NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "DeliveredBranchHash", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitingSinceUtc", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitTimeoutAtUtc", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitingForTaskIdsJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitMode", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitResumeStatus", "INTEGER NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitReason", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ScheduledTaskId", "INTEGER NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "IsArchived", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ArchivedAtUtc", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "SessionIdsJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "LastMergeConflictBaseHash", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "UpstreamConflictRetryCount", "INTEGER NOT NULL DEFAULT 0");
 
             BackfillMissingStageSpans(connection);
         }
@@ -912,23 +912,5 @@ public sealed class SqliteTaskRepository : ITaskRepository
             LastMergeConflictBaseHash = reader.IsDBNull(38) ? null : reader.GetString(38),
             UpstreamConflictRetryCount = reader.GetInt32(39)
         };
-    }
-
-    private static void EnsureColumnExists(SqliteConnection connection, string tableName, string columnName, string columnDefinition)
-    {
-        using SqliteCommand checkCommand = connection.CreateCommand();
-        checkCommand.CommandText = $"PRAGMA table_info({tableName});";
-        using SqliteDataReader reader = checkCommand.ExecuteReader();
-        while (reader.Read())
-        {
-            if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-        }
-
-        using SqliteCommand alterCommand = connection.CreateCommand();
-        alterCommand.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDefinition};";
-        alterCommand.ExecuteNonQuery();
     }
 }

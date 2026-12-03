@@ -134,16 +134,14 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         TestRunRecord lockDone = (await queue.WaitForCompletionAsync(lockRun.RunId, CancellationToken.None))!;
         Assert.Equal(Enum_TestRunStatus.Succeeded, lockDone.Status);
 
-        // 普通开发单仍因 mergeTask 还在 MergeQueued + 独占锁未清空而继续让路。
-        Assert.Equal(Enum_TestRunStatus.Queued, queue.GetRun(devRun.RunId)!.Status);
+        // 3. 锁持有者测试完成但仍在 Running 修复期间，测试队列不再空转，普通单直接开跑并完成；
+        //    此前 devRun 在无锁 MergeQueued 阶段确已处于 Queued 排队等待过。
+        TestRunRecord devDone = (await queue.WaitForCompletionAsync(devRun.RunId, CancellationToken.None))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, devDone.Status);
 
-        // 3. 合并队列全部排空并释放独占锁后，唤醒测试队列，普通开发单立即运行完成。
         board.MarkMergeSucceeded(mergeTask.Id, "abc12345");
         board.Runtime.ClearMergeLockIfHeldBy(lockTask.Id);
         queue.NotifyConcurrencyLimitChanged();
-
-        TestRunRecord devDone = (await queue.WaitForCompletionAsync(devRun.RunId, CancellationToken.None))!;
-        Assert.Equal(Enum_TestRunStatus.Succeeded, devDone.Status);
 
         // 4. 校验时间线统计能准确还原排队长度峰值（devRun 在合并等待期间确有排队时段）。
         TimelineAnalyticsService analytics = new(

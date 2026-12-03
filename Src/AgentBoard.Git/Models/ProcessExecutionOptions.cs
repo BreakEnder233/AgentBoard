@@ -7,5 +7,7 @@ public sealed class ProcessExecutionOptions
 {
     public int MaxCpuCores { get; init; }
     public bool UseBelowNormalPriority { get; init; }
+    public int CoreStartOffset { get; init; }
+    public nint? ExplicitAffinityMask { get; init; }
     public IReadOnlyDictionary<string, string>? EnvironmentVariables { get; init; }
 }

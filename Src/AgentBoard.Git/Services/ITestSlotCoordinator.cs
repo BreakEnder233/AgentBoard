@@ -1,10 +1,11 @@
+using System.Diagnostics.CodeAnalysis;
 using AgentBoard.Core.Models;
 
 namespace AgentBoard.Git.Services;
 
 /// <summary>
 /// 测试槽位与验证复用协调器：让合并队列验证与开发期托管测试共享全局并发槽位，
-/// 并在代码树完全一致时复用刚通过的完整预设验证记录。
+/// 并在代码树一致或仅含纯非代码文档变化时复用刚通过的完整预设验证记录。
 /// </summary>
 public interface ITestSlotCoordinator
 {
@@ -20,6 +21,15 @@ public interface ITestSlotCoordinator
         string verifyPreset,
         string treeHash,
         out string? verifiedRunId);
+
+    bool TryGetVerifiedTreeRecord(
+        long taskId,
+        string? verifyPreset,
+        [NotNullWhen(true)] out PersistedVerifiedTree? record)
+    {
+        record = null;
+        return false;
+    }
 
     bool HasAnyVerifiedTreeForTask(long taskId, string verifyPreset) => false;
 

@@ -34,7 +34,7 @@ public sealed class ProcessRunner : IProcessRunner
             StandardErrorEncoding = Encoding.UTF8
         };
 
-        IReadOnlyList<string> effectiveArguments = ProcessExecutionPolicyHelper.ApplyXunitParallelLimitToArguments(
+        IReadOnlyList<string> effectiveArguments = ProcessExecutionPolicyHelper.ApplyCommandPoliciesToArguments(
             fileName,
             arguments,
             options);
@@ -92,7 +92,7 @@ public sealed class ProcessRunner : IProcessRunner
         ProcessExecutionOptions? options,
         CancellationToken cancellationToken)
     {
-        string effectiveCommand = ProcessExecutionPolicyHelper.ApplyXunitParallelLimitToShellCommand(shellCommand, options);
+        string effectiveCommand = ProcessExecutionPolicyHelper.ApplyCommandPoliciesToShellCommand(shellCommand, options);
         if (OperatingSystem.IsWindows())
         {
             string shellExe = ResolveWindowsShell();

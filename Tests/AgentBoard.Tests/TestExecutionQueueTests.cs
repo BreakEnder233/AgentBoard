@@ -291,8 +291,8 @@ public sealed class TestExecutionQueueTests : IDisposable
     {
         Assert.Equal((nint)0, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(0, 16));
         Assert.Equal((nint)0, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(16, 16));
-        Assert.Equal((nint)0xFF, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(8, 16));
-        Assert.Equal((nint)0x0F, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(4, 16));
+        Assert.Equal((nint)0x5555, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(8, 16));
+        Assert.Equal((nint)0x0055, ProcessExecutionPolicyHelper.BuildProcessorAffinityMask(4, 16));
         Assert.Equal(4, ProcessExecutionPolicyHelper.ResolveXunitMaxParallelThreads(8, 16));
         Assert.Equal(
             "dotnet test Engine/GalaxyBox.sln --no-build -- xUnit.MaxParallelThreads=4",

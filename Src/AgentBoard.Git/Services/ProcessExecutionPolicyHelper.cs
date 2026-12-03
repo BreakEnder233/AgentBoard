@@ -1,18 +1,19 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Numerics;
+using System.Text.RegularExpressions;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 
 namespace AgentBoard.Git.Services;
 
 /// <summary>
-/// 托管测试与合并验证进程策略助手：计算 CPU 亲和掩码、注入 .NET/MSBuild 限核环境变量，
+/// 托管测试与合并验证进程策略助手：按真实物理核心拓扑计算 CPU 亲和掩码、区分构建与测试注入资源环境变量，
 /// 并在运行测试前清理各工作区自带的 testhost.exe 副本，使 VSTest 改用系统固定路径的 dotnet.exe 避免反复触发防火墙弹窗。
 /// </summary>
-public static class ProcessExecutionPolicyHelper
+public static partial class ProcessExecutionPolicyHelper
 {
-    private const int MAX_AFFINITY_MASK_BITS = 63;
-    private static readonly string[] TEST_HOST_EXE_NAMES = ["testhost.exe", "testhost.x86.exe"];
-
     public static ProcessExecutionOptions BuildTestExecutionOptions(BoardProjectConfig config, int? maxCpuCoresOverride = null)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -30,7 +31,28 @@ public static class ProcessExecutionPolicyHelper
             return 0;
         }
 
-        return Math.Clamp(requestedMaxCpuCores, 1, Math.Min(MAX_AFFINITY_MASK_BITS, totalLogicalProcessors - 1));
+        return Math.Clamp(requestedMaxCpuCores, 1, Math.Min(ProcessPolicyConsts.MAX_AFFINITY_MASK_BITS, totalLogicalProcessors - 1));
+    }
+
+    public static int ResolveEffectiveCpuCores(ProcessExecutionOptions? options, int totalLogicalProcessors)
+    {
+        if (options is null)
+        {
+            return 0;
+        }
+
+        if (options.MaxCpuCores > 0)
+        {
+            return ResolveEffectiveCpuCores(options.MaxCpuCores, totalLogicalProcessors);
+        }
+
+        if (options.ExplicitAffinityMask is { } explicitMask && explicitMask != 0 && totalLogicalProcessors > 1)
+        {
+            int maskBitCount = BitOperations.PopCount(unchecked((ulong)(long)explicitMask));
+            return ResolveEffectiveCpuCores(maskBitCount, totalLogicalProcessors);
+        }
+
+        return 0;
     }
 
     /// <summary>
@@ -43,6 +65,27 @@ public static class ProcessExecutionPolicyHelper
         return effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
     }
 
+    public static string ApplyCommandPoliciesToShellCommand(
+        string shellCommand,
+        ProcessExecutionOptions? options,
+        int? totalLogicalProcessorsOverride = null,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
+    {
+        string updated = ApplyXunitParallelLimitToShellCommand(shellCommand, options, totalLogicalProcessorsOverride);
+        return ApplyBuildOptionsToShellCommand(updated, options, totalLogicalProcessorsOverride, topologyOverride);
+    }
+
+    public static IReadOnlyList<string> ApplyCommandPoliciesToArguments(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        ProcessExecutionOptions? options,
+        int? totalLogicalProcessorsOverride = null,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
+    {
+        IReadOnlyList<string> updated = ApplyXunitParallelLimitToArguments(fileName, arguments, options, totalLogicalProcessorsOverride);
+        return ApplyBuildOptionsToArguments(fileName, updated, options, totalLogicalProcessorsOverride, topologyOverride);
+    }
+
     public static string ApplyXunitParallelLimitToShellCommand(
         string shellCommand,
         ProcessExecutionOptions? options,
@@ -53,10 +96,12 @@ public static class ProcessExecutionPolicyHelper
             return shellCommand;
         }
 
-        int maxParallel = ResolveXunitMaxParallelThreads(options.MaxCpuCores, totalLogicalProcessorsOverride ?? Environment.ProcessorCount);
+        int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
+        int effectiveCores = ResolveEffectiveCpuCores(options, total);
+        int maxParallel = effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
         if (maxParallel <= 0 ||
-            shellCommand.IndexOf("dotnet test", StringComparison.OrdinalIgnoreCase) < 0 ||
-            shellCommand.IndexOf("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase) >= 0)
+            !IsDotnetTestShellCommand(shellCommand) ||
+            shellCommand.Contains("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase))
         {
             return shellCommand;
         }
@@ -76,15 +121,17 @@ public static class ProcessExecutionPolicyHelper
     {
         if (options is null ||
             arguments.Count == 0 ||
-            !string.Equals(Path.GetFileNameWithoutExtension(fileName), "dotnet", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(arguments[0], "test", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(Path.GetFileNameWithoutExtension(fileName), GitConsts.DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(arguments[0], ProcessPolicyConsts.DOTNET_TEST_SUBCOMMAND, StringComparison.OrdinalIgnoreCase))
         {
             return arguments;
         }
 
-        int maxParallel = ResolveXunitMaxParallelThreads(options.MaxCpuCores, totalLogicalProcessorsOverride ?? Environment.ProcessorCount);
+        int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
+        int effectiveCores = ResolveEffectiveCpuCores(options, total);
+        int maxParallel = effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
         if (maxParallel <= 0 ||
-            arguments.Any(a => a.IndexOf("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase) >= 0))
+            arguments.Any(a => a.Contains("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase)))
         {
             return arguments;
         }
@@ -98,7 +145,101 @@ public static class ProcessExecutionPolicyHelper
         return updated;
     }
 
-    public static nint BuildProcessorAffinityMask(int requestedMaxCpuCores, int totalLogicalProcessors)
+    public static string ApplyBuildOptionsToShellCommand(
+        string shellCommand,
+        ProcessExecutionOptions? options,
+        int? totalLogicalProcessorsOverride = null,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
+    {
+        if (options is null || string.IsNullOrWhiteSpace(shellCommand) || !IsDotnetBuildShellCommand(shellCommand))
+        {
+            return shellCommand;
+        }
+
+        int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
+        int effectiveCores = ResolveEffectiveCpuCores(options, total);
+        nint affinityMask = ResolveAffinityMask(options, totalLogicalProcessorsOverride, topologyOverride);
+        if (effectiveCores <= 0 && affinityMask == 0)
+        {
+            return shellCommand;
+        }
+
+        List<string> extraFlags = BuildMissingMsbuildFlags(
+            effectiveCores,
+            affinityMask,
+            hasUseSharedCompilation: shellCommand.Contains("UseSharedCompilation", StringComparison.OrdinalIgnoreCase),
+            hasSharedCompilationId: shellCommand.Contains("SharedCompilationId", StringComparison.OrdinalIgnoreCase),
+            hasMaxCpuSwitch: HasMsbuildMaxCpuSwitch(shellCommand));
+
+        if (extraFlags.Count == 0)
+        {
+            return shellCommand;
+        }
+
+        string joined = string.Join(' ', extraFlags);
+        int separatorIndex = shellCommand.IndexOf(" -- ", StringComparison.Ordinal);
+        if (separatorIndex >= 0)
+        {
+            return $"{shellCommand[..separatorIndex]} {joined}{shellCommand[separatorIndex..]}";
+        }
+
+        return $"{shellCommand.TrimEnd()} {joined}";
+    }
+
+    public static IReadOnlyList<string> ApplyBuildOptionsToArguments(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        ProcessExecutionOptions? options,
+        int? totalLogicalProcessorsOverride = null,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
+    {
+        if (options is null ||
+            arguments.Count == 0 ||
+            !string.Equals(Path.GetFileNameWithoutExtension(fileName), GitConsts.DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(arguments[0], ProcessPolicyConsts.DOTNET_BUILD_SUBCOMMAND, StringComparison.OrdinalIgnoreCase))
+        {
+            return arguments;
+        }
+
+        int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
+        int effectiveCores = ResolveEffectiveCpuCores(options, total);
+        nint affinityMask = ResolveAffinityMask(options, totalLogicalProcessorsOverride, topologyOverride);
+        if (effectiveCores <= 0 && affinityMask == 0)
+        {
+            return arguments;
+        }
+
+        List<string> extraFlags = BuildMissingMsbuildFlags(
+            effectiveCores,
+            affinityMask,
+            hasUseSharedCompilation: arguments.Any(a => a.Contains("UseSharedCompilation", StringComparison.OrdinalIgnoreCase)),
+            hasSharedCompilationId: arguments.Any(a => a.Contains("SharedCompilationId", StringComparison.OrdinalIgnoreCase)),
+            hasMaxCpuSwitch: HasMsbuildMaxCpuSwitch(arguments));
+
+        if (extraFlags.Count == 0)
+        {
+            return arguments;
+        }
+
+        List<string> updated = [.. arguments];
+        int separatorIndex = updated.IndexOf("--");
+        if (separatorIndex >= 0)
+        {
+            updated.InsertRange(separatorIndex, extraFlags);
+        }
+        else
+        {
+            updated.AddRange(extraFlags);
+        }
+
+        return updated;
+    }
+
+    public static nint BuildProcessorAffinityMask(
+        int requestedMaxCpuCores,
+        int totalLogicalProcessors,
+        int coreStartOffset = 0,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
     {
         int effective = ResolveEffectiveCpuCores(requestedMaxCpuCores, totalLogicalProcessors);
         if (effective <= 0)
@@ -106,8 +247,40 @@ public static class ProcessExecutionPolicyHelper
             return 0;
         }
 
-        ulong mask = (1UL << effective) - 1UL;
-        return unchecked((nint)mask);
+        IReadOnlyList<CpuCoreInfo> topology = topologyOverride ?? CpuTopologyHelper.BuildFallbackTopology(totalLogicalProcessors);
+        IReadOnlyList<int> preferredOrder = CpuTopologyHelper.OrderLogicalProcessors(topology);
+        return CpuTopologyHelper.BuildAffinityMaskFromOrder(preferredOrder, effective, coreStartOffset);
+    }
+
+    public static nint ResolveAffinityMask(
+        ProcessExecutionOptions? options,
+        int? totalLogicalProcessorsOverride = null,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
+    {
+        if (options is null)
+        {
+            return 0;
+        }
+
+        if (options.ExplicitAffinityMask is { } explicitMask && explicitMask != 0)
+        {
+            return explicitMask;
+        }
+
+        int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
+        int effective = ResolveEffectiveCpuCores(options.MaxCpuCores, total);
+        if (effective <= 0)
+        {
+            return 0;
+        }
+
+        IReadOnlyList<int> preferredOrder = topologyOverride is not null
+            ? CpuTopologyHelper.OrderLogicalProcessors(topologyOverride)
+            : totalLogicalProcessorsOverride.HasValue
+                ? CpuTopologyHelper.OrderLogicalProcessors(CpuTopologyHelper.BuildFallbackTopology(total))
+                : CpuTopologyHelper.GetSystemPreferredLogicalOrder();
+
+        return CpuTopologyHelper.BuildAffinityMaskFromOrder(preferredOrder, effective, options.CoreStartOffset);
     }
 
     public static void ApplyStartInfoOptions(ProcessStartInfo startInfo, ProcessExecutionOptions? options)
@@ -117,13 +290,22 @@ public static class ProcessExecutionPolicyHelper
             return;
         }
 
-        int effectiveCores = ResolveEffectiveCpuCores(options.MaxCpuCores, Environment.ProcessorCount);
+        int effectiveCores = ResolveEffectiveCpuCores(options, Environment.ProcessorCount);
         if (effectiveCores > 0)
         {
-            startInfo.Environment["DOTNET_PROCESSOR_COUNT"] = effectiveCores.ToString();
+            startInfo.Environment["DOTNET_PROCESSOR_COUNT"] = effectiveCores.ToString(CultureInfo.InvariantCulture);
             startInfo.Environment["MSBUILDDISABLENODEREUSE"] = "1";
             startInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
-            startInfo.Environment["UseSharedCompilation"] = "false";
+
+            // 仅对 dotnet build 启用按亲和掩码隔离的受控共享编译并设置短 TTL；普通命令与 dotnet test 维持关闭共享编译。
+            if (IsDotnetBuildStartInfo(startInfo))
+            {
+                startInfo.Environment["VBCSCOMPILER_TTL"] = ProcessPolicyConsts.VBCSCOMPILER_TTL_SECONDS;
+            }
+            else
+            {
+                startInfo.Environment["UseSharedCompilation"] = "false";
+            }
         }
 
         if (options.EnvironmentVariables is not null)
@@ -156,7 +338,7 @@ public static class ProcessExecutionPolicyHelper
 
         if (OperatingSystem.IsWindows())
         {
-            nint affinityMask = BuildProcessorAffinityMask(options.MaxCpuCores, Environment.ProcessorCount);
+            nint affinityMask = ResolveAffinityMask(options);
             if (affinityMask != 0)
             {
                 try
@@ -190,7 +372,7 @@ public static class ProcessExecutionPolicyHelper
                 continue;
             }
 
-            foreach (string exeName in TEST_HOST_EXE_NAMES)
+            foreach (string exeName in ProcessPolicyConsts.TEST_HOST_EXE_NAMES)
             {
                 IEnumerable<string> matches;
                 try
@@ -219,4 +401,101 @@ public static class ProcessExecutionPolicyHelper
 
         return removedCount;
     }
+
+    private static List<string> BuildMissingMsbuildFlags(
+        int effectiveCores,
+        nint affinityMask,
+        bool hasUseSharedCompilation,
+        bool hasSharedCompilationId,
+        bool hasMaxCpuSwitch)
+    {
+        List<string> flags = [];
+        if (affinityMask != 0)
+        {
+            if (!hasUseSharedCompilation)
+            {
+                flags.Add("-p:UseSharedCompilation=true");
+            }
+
+            if (!hasSharedCompilationId)
+            {
+                ulong unsignedMask = unchecked((ulong)(long)affinityMask);
+                flags.Add($"-p:SharedCompilationId={ProcessPolicyConsts.SHARED_COMPILATION_ID_PREFIX}{unsignedMask:X}");
+            }
+        }
+
+        if (effectiveCores > 0 && !hasMaxCpuSwitch)
+        {
+            flags.Add($"-m:{effectiveCores}");
+        }
+
+        return flags;
+    }
+
+    private static bool IsDotnetBuildStartInfo(ProcessStartInfo startInfo)
+    {
+        string exeName = Path.GetFileNameWithoutExtension(startInfo.FileName);
+        if (string.Equals(exeName, GitConsts.DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase))
+        {
+            if (startInfo.ArgumentList.Count > 0)
+            {
+                return string.Equals(startInfo.ArgumentList[0], ProcessPolicyConsts.DOTNET_BUILD_SUBCOMMAND, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return IsDotnetBuildShellCommand($"dotnet {startInfo.Arguments}");
+        }
+
+        if (ProcessPolicyConsts.SHELL_EXECUTABLE_NAMES.Contains(exeName, StringComparer.OrdinalIgnoreCase))
+        {
+            if (startInfo.ArgumentList.Count > 0)
+            {
+                string commandBody = startInfo.ArgumentList[^1];
+                return IsDotnetBuildShellCommand(commandBody);
+            }
+
+            return !string.IsNullOrWhiteSpace(startInfo.Arguments) && IsDotnetBuildShellCommand(startInfo.Arguments);
+        }
+
+        return false;
+    }
+
+    private static bool IsDotnetBuildShellCommand(string command)
+    {
+        return DotnetBuildPattern().IsMatch(command) && !DotnetTestPattern().IsMatch(command);
+    }
+
+    private static bool IsDotnetTestShellCommand(string command)
+    {
+        return DotnetTestPattern().IsMatch(command);
+    }
+
+    private static bool HasMsbuildMaxCpuSwitch(string command)
+    {
+        return MsbuildMaxCpuPattern().IsMatch(command);
+    }
+
+    private static bool HasMsbuildMaxCpuSwitch(IReadOnlyList<string> arguments)
+    {
+        foreach (string arg in arguments)
+        {
+            if (MsbuildMaxCpuArgPattern().IsMatch(arg.Trim()))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    [GeneratedRegex(@"(?:^|[\s;&|""'()])dotnet(?:\.exe)?\s+build(?=$|[\s;&|""'])", RegexOptions.IgnoreCase)]
+    private static partial Regex DotnetBuildPattern();
+
+    [GeneratedRegex(@"(?:^|[\s;&|""'()])dotnet(?:\.exe)?\s+test(?=$|[\s;&|""'])", RegexOptions.IgnoreCase)]
+    private static partial Regex DotnetTestPattern();
+
+    [GeneratedRegex(@"(?:^|\s)[-/](?:m|maxcpucount)(?:[:=]\d+|\s|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex MsbuildMaxCpuPattern();
+
+    [GeneratedRegex(@"^[-/](?:m|maxcpucount)(?:[:=].*)?$", RegexOptions.IgnoreCase)]
+    private static partial Regex MsbuildMaxCpuArgPattern();
 }

@@ -41,6 +41,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     TaskId INTEGER NOT NULL,
                     PresetKey TEXT NOT NULL,
                     TreeHash TEXT NOT NULL,
+                    CommitHash TEXT NULL,
                     RunId TEXT NOT NULL,
                     VerifiedAtUtc TEXT NOT NULL,
                     PRIMARY KEY (TaskId, PresetKey)
@@ -57,6 +58,8 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     ON TestStepDurationHistory (CommandKey, CpuCores, Id DESC);
                 """;
             command.ExecuteNonQuery();
+
+            SqliteConnectionHelper.EnsureColumnExists(connection, "VerifiedTestTrees", "CommitHash", "TEXT NULL");
         }
     }
 
@@ -158,16 +161,18 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
-                INSERT INTO VerifiedTestTrees (TaskId, PresetKey, TreeHash, RunId, VerifiedAtUtc)
-                VALUES ($taskId, $presetKey, $treeHash, $runId, $verifiedAtUtc)
+                INSERT INTO VerifiedTestTrees (TaskId, PresetKey, TreeHash, CommitHash, RunId, VerifiedAtUtc)
+                VALUES ($taskId, $presetKey, $treeHash, $commitHash, $runId, $verifiedAtUtc)
                 ON CONFLICT(TaskId, PresetKey) DO UPDATE SET
                     TreeHash = excluded.TreeHash,
+                    CommitHash = excluded.CommitHash,
                     RunId = excluded.RunId,
                     VerifiedAtUtc = excluded.VerifiedAtUtc;
                 """;
             command.Parameters.AddWithValue("$taskId", record.TaskId);
             command.Parameters.AddWithValue("$presetKey", record.PresetKey);
             command.Parameters.AddWithValue("$treeHash", record.TreeHash);
+            command.Parameters.AddWithValue("$commitHash", (object?)record.CommitHash ?? DBNull.Value);
             command.Parameters.AddWithValue("$runId", record.RunId);
             command.Parameters.AddWithValue("$verifiedAtUtc", record.VerifiedAtUtc.ToString("O", CultureInfo.InvariantCulture));
             command.ExecuteNonQuery();
@@ -182,7 +187,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
-                SELECT TaskId, PresetKey, TreeHash, RunId, VerifiedAtUtc
+                SELECT TaskId, PresetKey, TreeHash, CommitHash, RunId, VerifiedAtUtc
                 FROM VerifiedTestTrees;
                 """;
             using SqliteDataReader reader = command.ExecuteReader();
@@ -193,8 +198,9 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     TaskId = reader.GetInt64(0),
                     PresetKey = reader.GetString(1),
                     TreeHash = reader.GetString(2),
-                    RunId = reader.GetString(3),
-                    VerifiedAtUtc = DateTimeOffset.Parse(reader.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                    CommitHash = reader.IsDBNull(3) ? null : reader.GetString(3),
+                    RunId = reader.GetString(4),
+                    VerifiedAtUtc = DateTimeOffset.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
                 });
             }
 

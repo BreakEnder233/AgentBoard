@@ -956,6 +956,20 @@ public sealed class TaskBoardService
         return tasks.Any(task => !task.IsArchived && task.Status == Enum_TaskStatus.MergeQueued);
     }
 
+    /// <summary>
+    /// 判定合并队列当前是否存在可执行的工作（正在合入中、无锁下有待合入单，或独占锁持有者已回到 MergeQueued）。
+    /// 独占锁持有者在 Running/Queued/Waiting 修复期间返回 false，允许其他工单继续使用测试队列而不空转。
+    /// </summary>
+    public bool HasExecutableMergeWork()
+    {
+        if (_runtimeController.ActiveMergeTaskId.HasValue)
+        {
+            return true;
+        }
+
+        return PeekNextMergeTask() is not null;
+    }
+
     public TaskItem MarkMergeSucceeded(long taskId, string mergedCommitHash, string? detail = null)
     {
         TaskItem updated;

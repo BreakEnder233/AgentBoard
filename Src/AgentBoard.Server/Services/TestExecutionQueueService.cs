@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -257,6 +258,33 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             }
         }
 
+        return false;
+    }
+
+    public bool TryGetVerifiedTreeRecord(
+        long taskId,
+        string? verifyPreset,
+        [NotNullWhen(true)] out PersistedVerifiedTree? record)
+    {
+        string presetKey = NormalizePresetKey(verifyPreset);
+        lock (_syncRoot)
+        {
+            if (_verifiedTrees.TryGetValue((taskId, presetKey), out VerifiedTreeRecord? found))
+            {
+                record = new PersistedVerifiedTree
+                {
+                    TaskId = taskId,
+                    PresetKey = presetKey,
+                    TreeHash = found.TreeHash,
+                    CommitHash = found.CommitHash,
+                    RunId = found.RunId,
+                    VerifiedAtUtc = found.VerifiedAtUtc
+                };
+                return true;
+            }
+        }
+
+        record = null;
         return false;
     }
 
@@ -566,7 +594,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         bool queuesPaused = _boardService.Runtime.QueuesPaused;
         long? activeMergeTaskId = _boardService.Runtime.ActiveMergeTaskId;
         long? mergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
-        bool mergePipelineBusy = _boardService.HasPendingMergeTasks();
+        bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
         bool startedAny = false;
 
         while (_running.Count < limit && _queued.Count > 0)
@@ -575,7 +603,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 queuesPaused,
                 activeMergeTaskId,
                 mergeLockTaskId,
-                mergePipelineBusy);
+                hasExecutableMergeWork);
             if (nextIndex < 0)
             {
                 break;
@@ -611,7 +639,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         bool queuesPaused,
         long? activeMergeTaskId,
         long? mergeLockTaskId,
-        bool mergePipelineBusy)
+        bool hasExecutableMergeWork)
     {
         int bestIndex = -1;
         long bestRank = long.MinValue;
@@ -619,7 +647,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         for (int i = 0; i < _queued.Count; i++)
         {
             TestQueueEntry item = _queued[i];
-            if (!CanStartEntry(item, queuesPaused, activeMergeTaskId, mergeLockTaskId, mergePipelineBusy))
+            if (!CanStartEntryUnderLock(item, queuesPaused, activeMergeTaskId, mergeLockTaskId, hasExecutableMergeWork))
             {
                 continue;
             }
@@ -635,12 +663,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         return bestIndex;
     }
 
-    private static bool CanStartEntry(
+    private bool CanStartEntryUnderLock(
         TestQueueEntry item,
         bool queuesPaused,
         long? activeMergeTaskId,
         long? mergeLockTaskId,
-        bool mergePipelineBusy)
+        bool hasExecutableMergeWork)
     {
         if (queuesPaused)
         {
@@ -649,7 +677,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 && item.TaskId == activeMergeTaskId.Value;
         }
 
-        if (item.IsExternalSlotLease || item.Kind == Enum_TestRunKind.MergeVerify)
+        if (IsMergeVerifyEntry(item))
         {
             return true;
         }
@@ -659,13 +687,42 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             return true;
         }
 
-        // 托管测试优先级永远低于合并队列：合并队列非空、合并执行中或存在冲突独占锁时，普通开发测试一律让路等待。
-        return !mergePipelineBusy;
+        return !ShouldPauseNormalTestsUnderLock(queuesPaused: false, mergeLockTaskId, hasExecutableMergeWork);
+    }
+
+    private bool ShouldPauseNormalTestsUnderLock(
+        bool queuesPaused,
+        long? mergeLockTaskId,
+        bool hasExecutableMergeWork)
+    {
+        if (queuesPaused || hasExecutableMergeWork)
+        {
+            return true;
+        }
+
+        if (_queued.Any(IsMergeVerifyEntry) || _running.Values.Any(IsMergeVerifyEntry))
+        {
+            return true;
+        }
+
+        if (mergeLockTaskId.HasValue &&
+            (_queued.Any(item => item.TaskId == mergeLockTaskId.Value) ||
+             _running.Values.Any(item => item.TaskId == mergeLockTaskId.Value)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsMergeVerifyEntry(TestQueueEntry entry)
+    {
+        return entry.IsExternalSlotLease || entry.Kind == Enum_TestRunKind.MergeVerify;
     }
 
     private static long ComputeEffectiveDispatchRank(TestQueueEntry item, long? mergeLockTaskId)
     {
-        if (item.IsExternalSlotLease || item.Kind == Enum_TestRunKind.MergeVerify)
+        if (IsMergeVerifyEntry(item))
         {
             return BoardCoreConsts.TEST_PRIORITY_MERGE_VERIFY + item.Priority;
         }
@@ -680,7 +737,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     private bool ShouldYieldForHigherPriorityWork(TestQueueEntry entry)
     {
-        if (entry.IsExternalSlotLease || entry.Kind == Enum_TestRunKind.MergeVerify)
+        if (IsMergeVerifyEntry(entry))
         {
             return false;
         }
@@ -691,7 +748,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             return false;
         }
 
-        return _boardService.Runtime.QueuesPaused || _boardService.HasPendingMergeTasks();
+        lock (_syncRoot)
+        {
+            bool queuesPaused = _boardService.Runtime.QueuesPaused;
+            long? latestMergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
+            if (latestMergeLockTaskId.HasValue && entry.TaskId == latestMergeLockTaskId.Value)
+            {
+                return false;
+            }
+
+            bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
+            return ShouldPauseNormalTestsUnderLock(queuesPaused, latestMergeLockTaskId, hasExecutableMergeWork);
+        }
     }
 
     private async Task ExecuteManagedTestEntryAsync(TestQueueEntry entry)
@@ -837,11 +905,34 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         bool reusableForMerge = false;
+        string? verifiedTreeHash = null;
+        string? verifiedCommitHash = null;
         if (allSucceeded && entry.Kind == Enum_TestRunKind.Preset && entry.PreClean && !string.IsNullOrWhiteSpace(entry.TreeHash))
         {
-            (bool postClean, _, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory).ConfigureAwait(false);
-            reusableForMerge = postClean && string.Equals(entry.TreeHash, postTreeHash, StringComparison.OrdinalIgnoreCase);
-            fullLog.AppendLine($"[GitAfter] clean={postClean} tree={postTreeHash ?? "-"} reusableForMerge={reusableForMerge}");
+            (bool postClean, string? postCommitHash, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory).ConfigureAwait(false);
+            if (postClean && !string.IsNullOrWhiteSpace(postTreeHash))
+            {
+                if (string.Equals(entry.TreeHash, postTreeHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    reusableForMerge = true;
+                    verifiedTreeHash = postTreeHash;
+                    verifiedCommitHash = !string.IsNullOrWhiteSpace(postCommitHash) ? postCommitHash : entry.CommitHash;
+                }
+                else if (await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
+                             _processRunner,
+                             entry.WorkingDirectory,
+                             entry.TreeHash,
+                             postTreeHash,
+                             CancellationToken.None).ConfigureAwait(false))
+                {
+                    reusableForMerge = true;
+                    verifiedTreeHash = postTreeHash;
+                    verifiedCommitHash = !string.IsNullOrWhiteSpace(postCommitHash) ? postCommitHash : entry.CommitHash;
+                    fullLog.AppendLine("[GitAfter] 测试期间仅非代码文档变更，仍保持已验证代码树缓存有效。");
+                }
+            }
+
+            fullLog.AppendLine($"[GitAfter] clean={postClean} tree={postTreeHash ?? "-"} commit={verifiedCommitHash ?? "-"} reusableForMerge={reusableForMerge}");
         }
 
         string? logPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
@@ -861,12 +952,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             entry.MarkCompleted(finalStatus, summary, allSucceeded ? null : failureMessage, reusableForMerge);
             endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
 
-            if (reusableForMerge && !string.IsNullOrWhiteSpace(entry.TreeHash))
+            if (reusableForMerge && !string.IsNullOrWhiteSpace(verifiedTreeHash))
             {
                 string presetKey = NormalizePresetKey(entry.VerifyPreset);
                 DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
-                _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(entry.TreeHash, entry.RunId, verifiedAtUtc);
-                TryPersistVerifiedTree(entry.TaskId, presetKey, entry.TreeHash, entry.RunId, verifiedAtUtc);
+                _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc);
+                TryPersistVerifiedTree(entry.TaskId, presetKey, verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc);
             }
 
             RecordCompletedUnderLock(entry);
@@ -1146,7 +1237,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 foreach (PersistedVerifiedTree tree in trees)
                 {
                     _verifiedTrees[(tree.TaskId, NormalizePresetKey(tree.PresetKey))] =
-                        new VerifiedTreeRecord(tree.TreeHash, tree.RunId, tree.VerifiedAtUtc);
+                        new VerifiedTreeRecord(tree.TreeHash, tree.CommitHash, tree.RunId, tree.VerifiedAtUtc);
                 }
 
                 foreach (PersistedQueuedTestRun persisted in queuedRuns)
@@ -1254,7 +1345,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
     }
 
-    private void TryPersistVerifiedTree(long taskId, string presetKey, string treeHash, string runId, DateTimeOffset verifiedAtUtc)
+    private void TryPersistVerifiedTree(
+        long taskId,
+        string presetKey,
+        string treeHash,
+        string? commitHash,
+        string runId,
+        DateTimeOffset verifiedAtUtc)
     {
         if (_stateRepository is null)
         {
@@ -1268,6 +1365,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 TaskId = taskId,
                 PresetKey = presetKey,
                 TreeHash = treeHash,
+                CommitHash = commitHash,
                 RunId = runId,
                 VerifiedAtUtc = verifiedAtUtc
             });
@@ -1278,5 +1376,5 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
     }
 
-    private sealed record VerifiedTreeRecord(string TreeHash, string RunId, DateTimeOffset VerifiedAtUtc);
+    private sealed record VerifiedTreeRecord(string TreeHash, string? CommitHash, string RunId, DateTimeOffset VerifiedAtUtc);
 }

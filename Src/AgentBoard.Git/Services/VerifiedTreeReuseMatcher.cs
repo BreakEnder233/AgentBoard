@@ -1,0 +1,349 @@
+using AgentBoard.Core.Models;
+using AgentBoard.Git.Constants;
+using AgentBoard.Git.Models;
+
+namespace AgentBoard.Git.Services;
+
+/// <summary>
+/// 已验证代码树缓存复用匹配器：支持精确树哈希匹配、本地仅非代码文档差异匹配，
+/// 以及变基后纯文档解冲突场景下的净代码集合全等且无上游代码交叉校验。
+/// </summary>
+public static class VerifiedTreeReuseMatcher
+{
+    private sealed record NonDocDiffEntry(string Status, string DstBlobHash);
+
+    public static bool IsDocsOnlyPreset(string? verifyPreset)
+    {
+        return string.Equals(verifyPreset?.Trim(), GitConsts.VERIFY_PRESET_DOCS_ONLY, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static async Task<VerifiedTreeReuseDecision> TryMatchAsync(
+        IProcessRunner processRunner,
+        string workingDirectory,
+        long taskId,
+        string? verifyPreset,
+        string taskTreeHash,
+        string mergedTreeHash,
+        string mergedHeadHash,
+        string baseHeadHash,
+        ITestSlotCoordinator? testSlotCoordinator,
+        CancellationToken cancellationToken)
+    {
+        if (testSlotCoordinator is null)
+        {
+            return new VerifiedTreeReuseDecision(false, false, null);
+        }
+
+        string presetKey = verifyPreset ?? string.Empty;
+        if (!testSlotCoordinator.TryGetVerifiedTreeRecord(taskId, verifyPreset, out PersistedVerifiedTree? record))
+        {
+            if (testSlotCoordinator.TryFindReusableVerifiedTree(taskId, presetKey, taskTreeHash, out string? legacyRunId) ||
+                testSlotCoordinator.TryFindReusableVerifiedTree(taskId, presetKey, mergedTreeHash, out legacyRunId))
+            {
+                return new VerifiedTreeReuseDecision(true, false, legacyRunId);
+            }
+
+            return new VerifiedTreeReuseDecision(false, false, null);
+        }
+
+        if (string.Equals(taskTreeHash, record.TreeHash, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mergedTreeHash, record.TreeHash, StringComparison.OrdinalIgnoreCase))
+        {
+            return new VerifiedTreeReuseDecision(true, false, record.RunId);
+        }
+
+        if (IsDocsOnlyPreset(verifyPreset))
+        {
+            return new VerifiedTreeReuseDecision(false, false, null);
+        }
+
+        if (await AreDiffTreeChangesOnlyNonCodeDocsAsync(
+                processRunner,
+                workingDirectory,
+                record.TreeHash,
+                taskTreeHash,
+                cancellationToken).ConfigureAwait(false))
+        {
+            return new VerifiedTreeReuseDecision(true, true, record.RunId);
+        }
+
+        if (await IsRebasedDocConflictOnlyNetCodeMatchAsync(
+                processRunner,
+                workingDirectory,
+                record.CommitHash,
+                mergedHeadHash,
+                baseHeadHash,
+                cancellationToken).ConfigureAwait(false))
+        {
+            return new VerifiedTreeReuseDecision(true, true, record.RunId);
+        }
+
+        return new VerifiedTreeReuseDecision(false, false, null);
+    }
+
+    public static async Task<bool> AreDiffTreeChangesOnlyNonCodeDocsAsync(
+        IProcessRunner processRunner,
+        string workingDirectory,
+        string oldTreeHash,
+        string newTreeHash,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(oldTreeHash) ||
+            string.IsNullOrWhiteSpace(newTreeHash) ||
+            string.Equals(oldTreeHash.Trim(), newTreeHash.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        try
+        {
+            CommandExecutionResult result = await RunGitAsync(
+                processRunner,
+                ["-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", oldTreeHash.Trim(), newTreeHash.Trim()],
+                workingDirectory,
+                cancellationToken).ConfigureAwait(false);
+            if (!result.Succeeded)
+            {
+                return false;
+            }
+
+            string[] paths = SplitNonEmptyLines(result.StandardOutput);
+            return paths.Length > 0 && NonCodePathClassifier.AreAllNonCodeDocPaths(paths);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task<bool> IsRebasedDocConflictOnlyNetCodeMatchAsync(
+        IProcessRunner processRunner,
+        string workingDirectory,
+        string? verifiedCommitHash,
+        string mergedHeadHash,
+        string baseHeadHash,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(verifiedCommitHash) ||
+            string.IsNullOrWhiteSpace(mergedHeadHash) ||
+            string.IsNullOrWhiteSpace(baseHeadHash))
+        {
+            return false;
+        }
+
+        try
+        {
+            CommandExecutionResult mergeBaseResult = await RunGitAsync(
+                processRunner,
+                ["merge-base", verifiedCommitHash.Trim(), baseHeadHash.Trim()],
+                workingDirectory,
+                cancellationToken).ConfigureAwait(false);
+            if (!mergeBaseResult.Succeeded)
+            {
+                return false;
+            }
+
+            string[] baseLines = SplitNonEmptyLines(mergeBaseResult.StandardOutput);
+            if (baseLines.Length != 1)
+            {
+                return false;
+            }
+
+            string baseOfVerified = baseLines[0];
+            Dictionary<string, NonDocDiffEntry>? verifiedNonDocEntries = await TryCollectNonDocDiffEntriesAsync(
+                processRunner,
+                workingDirectory,
+                baseOfVerified,
+                verifiedCommitHash.Trim(),
+                cancellationToken).ConfigureAwait(false);
+            if (verifiedNonDocEntries is null)
+            {
+                return false;
+            }
+
+            Dictionary<string, NonDocDiffEntry>? mergedNonDocEntries = await TryCollectNonDocDiffEntriesAsync(
+                processRunner,
+                workingDirectory,
+                baseHeadHash.Trim(),
+                mergedHeadHash.Trim(),
+                cancellationToken).ConfigureAwait(false);
+            if (mergedNonDocEntries is null)
+            {
+                return false;
+            }
+
+            HashSet<string>? upstreamChangedPaths = await TryCollectChangedPathsAsync(
+                processRunner,
+                workingDirectory,
+                baseOfVerified,
+                baseHeadHash.Trim(),
+                cancellationToken).ConfigureAwait(false);
+            if (upstreamChangedPaths is null)
+            {
+                return false;
+            }
+
+            if (!AreSameNonDocEntries(verifiedNonDocEntries, mergedNonDocEntries))
+            {
+                return false;
+            }
+
+            return !mergedNonDocEntries.Keys.Any(upstreamChangedPaths.Contains);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task<Dictionary<string, NonDocDiffEntry>?> TryCollectNonDocDiffEntriesAsync(
+        IProcessRunner processRunner,
+        string workingDirectory,
+        string fromCommit,
+        string toCommit,
+        CancellationToken cancellationToken)
+    {
+        CommandExecutionResult result = await RunGitAsync(
+            processRunner,
+            ["-c", "core.quotepath=false", "diff", "--raw", "--no-renames", fromCommit, toCommit],
+            workingDirectory,
+            cancellationToken).ConfigureAwait(false);
+        if (!result.Succeeded)
+        {
+            return null;
+        }
+
+        Dictionary<string, NonDocDiffEntry> entries = new(StringComparer.Ordinal);
+        foreach (string rawLine in SplitNonEmptyLines(result.StandardOutput))
+        {
+            int tabIndex = rawLine.IndexOf('\t');
+            if (tabIndex <= 0)
+            {
+                return null;
+            }
+
+            string meta = rawLine[..tabIndex];
+            string rawPath = rawLine[(tabIndex + 1)..];
+            if (!meta.StartsWith(':') || rawPath.Contains('\t') || IsQuotedPath(rawPath))
+            {
+                return null;
+            }
+
+            string[] tokens = meta[1..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length != 5)
+            {
+                return null;
+            }
+
+            string dstBlobHash = tokens[3];
+            string status = tokens[4];
+            string normalizedPath = NonCodePathClassifier.NormalizePath(rawPath);
+            if (string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                return null;
+            }
+
+            if (!NonCodePathClassifier.IsNonCodeDocPath(normalizedPath))
+            {
+                entries[normalizedPath] = new NonDocDiffEntry(status, dstBlobHash);
+            }
+        }
+
+        return entries;
+    }
+
+    private static async Task<HashSet<string>?> TryCollectChangedPathsAsync(
+        IProcessRunner processRunner,
+        string workingDirectory,
+        string fromCommit,
+        string toCommit,
+        CancellationToken cancellationToken)
+    {
+        CommandExecutionResult result = await RunGitAsync(
+            processRunner,
+            ["-c", "core.quotepath=false", "diff", "--name-only", fromCommit, toCommit],
+            workingDirectory,
+            cancellationToken).ConfigureAwait(false);
+        if (!result.Succeeded)
+        {
+            return null;
+        }
+
+        HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawLine in SplitNonEmptyLines(result.StandardOutput))
+        {
+            if (IsQuotedPath(rawLine))
+            {
+                return null;
+            }
+
+            string normalized = NonCodePathClassifier.NormalizePath(rawLine);
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                paths.Add(normalized);
+            }
+        }
+
+        return paths;
+    }
+
+    private static bool AreSameNonDocEntries(
+        Dictionary<string, NonDocDiffEntry> first,
+        Dictionary<string, NonDocDiffEntry> second)
+    {
+        if (first.Count != second.Count)
+        {
+            return false;
+        }
+
+        foreach ((string path, NonDocDiffEntry entryA) in first)
+        {
+            if (!second.TryGetValue(path, out NonDocDiffEntry? entryB))
+            {
+                return false;
+            }
+
+            if (!string.Equals(entryA.Status, entryB.Status, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(entryA.DstBlobHash, entryB.DstBlobHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsQuotedPath(string rawPath)
+    {
+        string trimmed = rawPath.Trim();
+        return trimmed.Length >= 2 && trimmed.StartsWith('"') && trimmed.EndsWith('"');
+    }
+
+    private static string[] SplitNonEmptyLines(string output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return [];
+        }
+
+        return output
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .Where(line => !string.IsNullOrWhiteSpace(line))
+            .ToArray();
+    }
+
+    private static Task<CommandExecutionResult> RunGitAsync(
+        IProcessRunner processRunner,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        CancellationToken cancellationToken)
+    {
+        return processRunner.RunAsync(
+            GitConsts.GIT_EXECUTABLE,
+            arguments,
+            workingDirectory,
+            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            cancellationToken);
+    }
+}
