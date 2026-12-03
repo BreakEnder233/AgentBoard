@@ -41,6 +41,10 @@ public static class TestStepLabelHelper
             return "全量单元测试";
         }
 
+        if (lower.Contains("testguard", StringComparison.Ordinal))
+        {
+            return "测试守卫检查";
+        }
         if (lower.Contains("testbudget", StringComparison.Ordinal))
         {
             return "测试预算检查";

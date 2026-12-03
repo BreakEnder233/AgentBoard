@@ -236,6 +236,81 @@ Write-Host "[4/6] 编译最新版 AgentBoard.sln (Release) 并同步插件到 $P
 dotnet build (Join-Path $agentBoardRoot 'AgentBoard.sln') -c Release
 if ($LASTEXITCODE -ne 0) { throw "dotnet build -c Release 失败（exit=$LASTEXITCODE）" }
 
+$testGuardRoot = Join-Path $RepoRoot 'Tools\TestGuard'
+$testGuardCsproj = Join-Path $testGuardRoot 'TestGuard.csproj'
+$runTestGuardScript = Join-Path $testGuardRoot 'RunTestGuard.ps1'
+if ((Test-Path -LiteralPath $testGuardCsproj -PathType Leaf) -and (Test-Path -LiteralPath $runTestGuardScript -PathType Leaf))
+{
+    $testGuardHash = (& pwsh -NoProfile -File $runTestGuardScript -RepoRoot $RepoRoot -PrintHash | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($testGuardHash))
+    {
+        throw "计算 Tools/TestGuard 指纹失败（exit=$LASTEXITCODE）"
+    }
+
+    $testGuardCacheRoot = Join-Path $RepoRoot 'local\agent-board\testguard-cache'
+    $testGuardTargetDir = Join-Path $testGuardCacheRoot $testGuardHash
+    $testGuardTargetDll = Join-Path $testGuardTargetDir 'TestGuard.dll'
+    $testGuardTargetRuntime = Join-Path $testGuardTargetDir 'TestGuard.runtimeconfig.json'
+
+    if (Test-Path -LiteralPath $testGuardCacheRoot -PathType Container)
+    {
+        foreach ($oldDir in (Get-ChildItem -Path $testGuardCacheRoot -Directory -ErrorAction SilentlyContinue))
+        {
+            if ($oldDir.Name -ne $testGuardHash)
+            {
+                try
+                {
+                    Remove-Item -Path $oldDir.FullName -Recurse -Force -ErrorAction Stop
+                }
+                catch
+                {
+                    # 旧版 TestGuard 仍在运行时安静跳过，留待下次清理。
+                }
+            }
+        }
+    }
+
+    if (-not ((Test-Path -LiteralPath $testGuardTargetDll -PathType Leaf) -and (Test-Path -LiteralPath $testGuardTargetRuntime -PathType Leaf)))
+    {
+        Write-Host "  发布 TestGuard 零编译缓存（指纹=$testGuardHash）至 $testGuardTargetDir ..." -ForegroundColor Cyan
+        New-Item -ItemType Directory -Force -Path $testGuardCacheRoot | Out-Null
+        $stageDir = Join-Path $testGuardCacheRoot ("_stage_" + $testGuardHash + "_" + [guid]::NewGuid().ToString('N'))
+        try
+        {
+            dotnet build $testGuardCsproj -c Release -o $stageDir --nologo
+            if ($LASTEXITCODE -ne 0) { throw "TestGuard.csproj Release 发布失败（exit=$LASTEXITCODE）" }
+
+            if (Test-Path -LiteralPath $testGuardTargetDir -PathType Container)
+            {
+                try
+                {
+                    Remove-Item -Path $testGuardTargetDir -Recurse -Force -ErrorAction Stop
+                }
+                catch
+                {
+                    # 并发占用时忽略删除失败，仅尝试覆盖缺失文件。
+                }
+            }
+
+            if (-not (Test-Path -LiteralPath $testGuardTargetDir -PathType Container))
+            {
+                Move-Item -Path $stageDir -Destination $testGuardTargetDir -Force
+            }
+        }
+        finally
+        {
+            if (Test-Path -LiteralPath $stageDir -PathType Container)
+            {
+                Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    else
+    {
+        Write-Host "  TestGuard 零编译缓存已存在且指纹一致（$testGuardHash），跳过重复构建。" -ForegroundColor DarkGray
+    }
+}
+
 $pluginSource = Join-Path $agentBoardRoot 'plugin'
 New-Item -ItemType Directory -Force -Path $PluginTargetDir | Out-Null
 Copy-Item -Path (Join-Path $pluginSource '*') -Destination $PluginTargetDir -Recurse -Force
