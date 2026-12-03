@@ -18,6 +18,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     private readonly ITestSlotCoordinator? _testSlotCoordinator;
     private readonly BoardRuntimeController? _runtimeController;
     private readonly IMergeProgressObserver? _mergeProgressObserver;
+    private readonly WorktreeArtifactSanitizer _sanitizer;
+    private readonly WorktreePoolManager _poolManager;
     private readonly SemaphoreSlim _gitMutationLock = new(1, 1);
 
     public GitWorkspaceManager(
@@ -25,7 +27,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         IProcessRunner processRunner,
         ITestSlotCoordinator? testSlotCoordinator = null,
         BoardRuntimeController? runtimeController = null,
-        IMergeProgressObserver? mergeProgressObserver = null)
+        IMergeProgressObserver? mergeProgressObserver = null,
+        TaskBoardService? boardService = null,
+        Func<IReadOnlyCollection<string>>? occupiedWorktreePathsProvider = null)
     {
         _config = config;
         _processRunner = processRunner;
@@ -33,6 +37,25 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         _runtimeController = runtimeController;
         _mergeProgressObserver = mergeProgressObserver;
         _commitInspector = new GitCommitInspector(config, processRunner);
+        _sanitizer = new WorktreeArtifactSanitizer(processRunner);
+        _poolManager = new WorktreePoolManager(
+            config,
+            processRunner,
+            _sanitizer,
+            testSlotCoordinator,
+            runtimeController,
+            boardService,
+            occupiedWorktreePathsProvider);
+    }
+
+    public WorktreePoolSlotMetadata GetSlotMetadata(string slotName)
+    {
+        return _poolManager.ReadMetadata(slotName);
+    }
+
+    public int GetWorktreePoolMaxSize()
+    {
+        return _poolManager.GetMaxPoolSize();
     }
 
     public async Task<string?> GetBaseBranchHeadHashAsync(bool fetchRemote, CancellationToken cancellationToken)
@@ -92,57 +115,69 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     public async Task<WorktreeLease> CreateTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
     {
         string branchName = $"{BoardCoreConsts.TASK_BRANCH_PREFIX}{taskId}";
-        string worktreePath = Path.Combine(_config.ResolveWorktreeRootPath(), $"{BoardCoreConsts.WORKTREE_FOLDER_PREFIX}{taskId}");
+        string worktreePath;
         string baseCommitHash;
 
         await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            string worktreeRoot = _config.ResolveWorktreeRootPath();
-            Directory.CreateDirectory(worktreeRoot);
-
             (string baseRef, bool _) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
             baseCommitHash = await RequireGitOutputAsync(["rev-parse", baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-
-            if (Directory.Exists(worktreePath))
-            {
-                await RemoveWorktreePathUnsafeAsync(worktreePath, cancellationToken).ConfigureAwait(false);
-            }
-
-            await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-
-            CommandExecutionResult addResult = await RunGitAsync(
-                ["worktree", "add", "-B", branchName, worktreePath, baseRef],
-                _config.RepositoryRoot,
+            worktreePath = await _poolManager.AcquireTaskWorktreeAsync(
+                taskId,
+                branchName,
+                baseRef,
+                baseCommitHash,
                 cancellationToken).ConfigureAwait(false);
-
-            if (!addResult.Succeeded)
-            {
-                throw new InvalidOperationException($"创建 Worktree 失败（分支 {branchName}）：{addResult.CombinedOutput}");
-            }
         }
         finally
         {
             _gitMutationLock.Release();
         }
 
-        foreach (string setupCommand in _config.SetupCommands)
+        try
         {
-            if (string.IsNullOrWhiteSpace(setupCommand))
+            foreach (string setupCommand in _config.SetupCommands)
             {
-                continue;
+                if (string.IsNullOrWhiteSpace(setupCommand))
+                {
+                    continue;
+                }
+
+                CommandExecutionResult setupResult = await _processRunner.RunShellCommandAsync(
+                    setupCommand,
+                    worktreePath,
+                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                    cancellationToken).ConfigureAwait(false);
+
+                if (!setupResult.Succeeded)
+                {
+                    throw new InvalidOperationException($"Worktree 初始化命令失败（{setupCommand}）：{TrimSnippet(setupResult.CombinedOutput)}");
+                }
+            }
+        }
+        catch
+        {
+            await _gitMutationLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await _poolManager.ReleaseTaskWorktreeAsync(
+                    taskId,
+                    branchName,
+                    worktreePath,
+                    deleteBranch: true,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gitMutationLock.Release();
             }
 
-            CommandExecutionResult setupResult = await _processRunner.RunShellCommandAsync(
-                setupCommand,
-                worktreePath,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
-                cancellationToken).ConfigureAwait(false);
-
-            if (!setupResult.Succeeded)
-            {
-                throw new InvalidOperationException($"Worktree 初始化命令失败（{setupCommand}）：{TrimSnippet(setupResult.CombinedOutput)}");
-            }
+            throw;
+        }
+        finally
+        {
+            _poolManager.MarkLeaseSetupCompleted(worktreePath);
         }
 
         return new WorktreeLease
@@ -163,21 +198,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            string targetPath = string.IsNullOrWhiteSpace(worktreePath)
-                ? Path.Combine(_config.ResolveWorktreeRootPath(), $"{BoardCoreConsts.WORKTREE_FOLDER_PREFIX}{taskId}")
-                : worktreePath;
-
-            if (Directory.Exists(targetPath))
-            {
-                await RemoveWorktreePathUnsafeAsync(targetPath, cancellationToken).ConfigureAwait(false);
-            }
-
-            await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-
-            if (deleteBranch && !string.IsNullOrWhiteSpace(branchName))
-            {
-                await RunGitAsync(["branch", "-D", branchName], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-            }
+            await _poolManager.ReleaseTaskWorktreeAsync(
+                taskId,
+                branchName,
+                worktreePath,
+                deleteBranch,
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -188,7 +214,6 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     public async Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken)
     {
         StringBuilder logBuilder = new();
-        string mergeWorktreePath = Path.Combine(_config.ResolveWorktreeRootPath(), GitConsts.MERGE_WORKTREE_FOLDER);
 
         MergeExecutionResult? workspaceInvalid = await ValidateTaskWorkspaceCleanAsync(task, logBuilder, cancellationToken).ConfigureAwait(false);
         if (workspaceInvalid is not null)
@@ -196,7 +221,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             return workspaceInvalid;
         }
 
-        bool mergeWorktreePrepared = false;
+        string? mergeWorktreePath = null;
+        bool mergeSucceeded = false;
+        string? mergedCommitHash = null;
         try
         {
             string baseRef;
@@ -221,31 +248,25 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 }
 
                 _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.Rebasing, $"变基到 {baseRef}");
-                Directory.CreateDirectory(_config.ResolveWorktreeRootPath());
-                if (Directory.Exists(mergeWorktreePath))
+                try
                 {
-                    await RemoveWorktreePathUnsafeAsync(mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+                    mergeWorktreePath = await _poolManager.PrepareMergeWorktreeAsync(
+                        task.BranchName!,
+                        taskHeadHash,
+                        baseHeadHash,
+                        cancellationToken).ConfigureAwait(false);
                 }
-
-                await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-
-                CommandExecutionResult checkoutResult = await RunGitAsync(
-                    ["worktree", "add", "--detach", mergeWorktreePath, task.BranchName!],
-                    _config.RepositoryRoot,
-                    cancellationToken).ConfigureAwait(false);
-                if (!checkoutResult.Succeeded)
+                catch (Exception ex)
                 {
-                    return Fail(Enum_MergeFailureKind.InternalError, $"创建独立合并 Worktree 失败：{checkoutResult.CombinedOutput}", logBuilder.ToString(), baseHeadHash);
+                    return Fail(Enum_MergeFailureKind.InternalError, ex.Message, logBuilder.ToString(), baseHeadHash);
                 }
-
-                mergeWorktreePrepared = true;
             }
             finally
             {
                 _gitMutationLock.Release();
             }
 
-            // 在独立 _merge 工作树内基于不可变 baseHeadHash 执行变基、验证与远端推送，全程不占用全局 Git 锁。
+            // 在独立常驻 _merge 工作树内基于不可变 baseHeadHash 执行变基、验证与远端推送，全程不占用全局 Git 锁。
             CommandExecutionResult rebaseResult = await RunGitAsync(
                 ["rebase", baseHeadHash],
                 mergeWorktreePath,
@@ -276,7 +297,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             }
 
             _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.PushingAndFastForwarding, hasRemote && _config.AutoPush ? $"推送到 {_config.RemoteName}/{_config.BaseBranch}" : $"快进本地 {_config.BaseBranch}");
-            string mergedCommitHash = await RequireGitOutputAsync(["rev-parse", "HEAD"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+            mergedCommitHash = await RequireGitOutputAsync(["rev-parse", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
             bool pushedToRemote = false;
 
             if (hasRemote && _config.AutoPush)
@@ -339,6 +360,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 _gitMutationLock.Release();
             }
 
+            mergeSucceeded = true;
             return new MergeExecutionResult
             {
                 Succeeded = true,
@@ -352,17 +374,15 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         }
         finally
         {
-            if (mergeWorktreePrepared || Directory.Exists(mergeWorktreePath))
+            if (!string.IsNullOrWhiteSpace(mergeWorktreePath))
             {
                 await _gitMutationLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
-                    if (Directory.Exists(mergeWorktreePath))
-                    {
-                        await RemoveWorktreePathUnsafeAsync(mergeWorktreePath, CancellationToken.None).ConfigureAwait(false);
-                    }
-
-                    await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, CancellationToken.None).ConfigureAwait(false);
+                    await _poolManager.FinalizeMergeWorktreeAsync(
+                        mergeSucceeded,
+                        mergedCommitHash,
+                        CancellationToken.None).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -574,103 +594,11 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         return branchHead;
     }
 
-    public async Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(
+    public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(
         IReadOnlyDictionary<long, TaskItem> taskById,
         CancellationToken cancellationToken)
     {
-        List<OrphanWorktreeInfo> orphans = [];
-        string worktreeRoot = _config.ResolveWorktreeRootPath();
-        if (!Directory.Exists(worktreeRoot))
-        {
-            return orphans;
-        }
-
-        string normalizedRoot = Path.GetFullPath(worktreeRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        Dictionary<string, string?> branchByPath = new(StringComparer.OrdinalIgnoreCase);
-
-        CommandExecutionResult listRes = await RunGitAsync(["worktree", "list", "--porcelain"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-        if (listRes.Succeeded)
-        {
-            string? currentPath = null;
-            foreach (string rawLine in listRes.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (rawLine.StartsWith("worktree ", StringComparison.Ordinal))
-                {
-                    currentPath = Path.GetFullPath(rawLine["worktree ".Length..].Trim());
-                    branchByPath.TryAdd(currentPath, null);
-                }
-                else if (currentPath is not null && rawLine.StartsWith("branch ", StringComparison.Ordinal))
-                {
-                    string branchRef = rawLine["branch ".Length..].Trim();
-                    const string prefix = "refs/heads/";
-                    branchByPath[currentPath] = branchRef.StartsWith(prefix, StringComparison.Ordinal)
-                        ? branchRef[prefix.Length..]
-                        : branchRef;
-                }
-            }
-        }
-
-        foreach (string dir in Directory.GetDirectories(normalizedRoot))
-        {
-            string folderName = Path.GetFileName(dir);
-            if (string.Equals(folderName, GitConsts.MERGE_WORKTREE_FOLDER, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (!folderName.StartsWith(BoardCoreConsts.WORKTREE_FOLDER_PREFIX, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            string fullPath = Path.GetFullPath(dir);
-            branchByPath.TryGetValue(fullPath, out string? branchName);
-            string idPart = folderName[BoardCoreConsts.WORKTREE_FOLDER_PREFIX.Length..];
-            long? parsedTaskId = long.TryParse(idPart, out long tid) ? tid : null;
-
-            if (!parsedTaskId.HasValue)
-            {
-                orphans.Add(new OrphanWorktreeInfo
-                {
-                    WorktreePath = fullPath,
-                    BranchName = branchName,
-                    Reason = "目录名不对应有效工单编号"
-                });
-                continue;
-            }
-
-            if (!taskById.TryGetValue(parsedTaskId.Value, out TaskItem? task))
-            {
-                orphans.Add(new OrphanWorktreeInfo
-                {
-                    WorktreePath = fullPath,
-                    BranchName = branchName ?? $"{BoardCoreConsts.TASK_BRANCH_PREFIX}{parsedTaskId.Value}",
-                    ParsedTaskId = parsedTaskId.Value,
-                    Reason = $"对应工单 #{parsedTaskId.Value} 已不存在于当前看板数据库"
-                });
-                continue;
-            }
-
-            bool isTerminal = task.Status is AgentBoard.Core.Enums.Enum_TaskStatus.Done or AgentBoard.Core.Enums.Enum_TaskStatus.Cancelled;
-            if (isTerminal)
-            {
-                string reason = task.Status == AgentBoard.Core.Enums.Enum_TaskStatus.Cancelled
-                    ? $"工单 #{task.Id} 已撤销但残留工作树"
-                    : !task.AutoMerge && !string.IsNullOrWhiteSpace(task.DeliveredBranchHash)
-                        ? $"工单 #{task.Id} 为分支交付模式（验收完后可清理）"
-                        : $"工单 #{task.Id} 已完成合入但残留工作树";
-
-                orphans.Add(new OrphanWorktreeInfo
-                {
-                    WorktreePath = fullPath,
-                    BranchName = branchName ?? task.BranchName,
-                    ParsedTaskId = task.Id,
-                    Reason = reason
-                });
-            }
-        }
-
-        return orphans.OrderBy(o => o.ParsedTaskId ?? long.MaxValue).ToList();
+        return _poolManager.ListOrphanWorktreesAsync(taskById, cancellationToken);
     }
 
     public async Task<int> CleanupOrphanWorktreesAsync(
@@ -681,23 +609,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            int cleaned = 0;
-            foreach (OrphanWorktreeInfo target in targets)
-            {
-                if (Directory.Exists(target.WorktreePath))
-                {
-                    await RemoveWorktreePathUnsafeAsync(target.WorktreePath, cancellationToken).ConfigureAwait(false);
-                    cleaned++;
-                }
-
-                if (deleteBranches && !string.IsNullOrWhiteSpace(target.BranchName))
-                {
-                    await RunGitAsync(["branch", "-D", target.BranchName], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            await RunGitAsync(["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-            return cleaned;
+            return await _poolManager.CleanupOrphanWorktreesAsync(targets, deleteBranches, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -843,19 +755,6 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         return result.Succeeded ? result.StandardOutput.Trim() : string.Empty;
     }
 
-    private async Task RemoveWorktreePathUnsafeAsync(string targetPath, CancellationToken cancellationToken)
-    {
-        CommandExecutionResult removeResult = await RunGitAsync(
-            ["worktree", "remove", "--force", targetPath],
-            _config.RepositoryRoot,
-            cancellationToken).ConfigureAwait(false);
-
-        if (!removeResult.Succeeded && Directory.Exists(targetPath))
-        {
-            TryDeleteDirectory(targetPath);
-        }
-    }
-
     private async Task<string> RequireGitOutputAsync(IReadOnlyList<string> arguments, string workingDir, CancellationToken cancellationToken)
     {
         CommandExecutionResult result = await RunGitAsync(arguments, workingDir, cancellationToken).ConfigureAwait(false);
@@ -919,17 +818,5 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         }
 
         return text[^GitConsts.MAX_LOG_SNIPPET_LENGTH..];
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            Directory.Delete(path, recursive: true);
-        }
-        catch
-        {
-            // Windows 文件句柄未释放时忽略，由后续 git worktree prune 清理引用。
-        }
     }
 }

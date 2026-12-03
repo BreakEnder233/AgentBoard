@@ -1230,6 +1230,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         {
             IReadOnlyList<PersistedVerifiedTree> trees = _stateRepository.LoadVerifiedTrees();
             IReadOnlyList<PersistedQueuedTestRun> queuedRuns = _stateRepository.LoadQueuedRuns();
+            Dictionary<long, TaskItem> taskById = _boardService
+                .ListTasks(new TaskFilterQuery { IncludeArchived = true })
+                .ToDictionary(item => item.Id);
             int restoredQueuedCount = 0;
 
             lock (_syncRoot)
@@ -1242,9 +1245,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
                 foreach (PersistedQueuedTestRun persisted in queuedRuns)
                 {
-                    if (string.IsNullOrWhiteSpace(persisted.WorkingDirectory) || !Directory.Exists(persisted.WorkingDirectory))
+                    if (!CanRestorePersistedQueuedRun(persisted, taskById))
                     {
                         TryDeletePersistedQueuedRun(persisted.RunId);
+                        _logger.LogInformation(
+                            "丢弃过期排队测试记录 {RunId}（工单 #{TaskId} 不存在、状态不可测试或工作区路径已变更）。",
+                            persisted.RunId,
+                            persisted.TaskId);
                         continue;
                     }
 
@@ -1297,6 +1304,41 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         {
             _logger.LogWarning(ex, "启动恢复托管测试队列持久化状态时发生异常");
         }
+    }
+
+    private static bool CanRestorePersistedQueuedRun(
+        PersistedQueuedTestRun persisted,
+        IReadOnlyDictionary<long, TaskItem> taskById)
+    {
+        if (string.IsNullOrWhiteSpace(persisted.WorkingDirectory) || !Directory.Exists(persisted.WorkingDirectory))
+        {
+            return false;
+        }
+
+        if (!taskById.TryGetValue(persisted.TaskId, out TaskItem? task) || task.IsArchived)
+        {
+            return false;
+        }
+
+        if (task.Status is not (Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued or Enum_TaskStatus.Waiting))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(task.WorktreePath))
+        {
+            return false;
+        }
+
+        return string.Equals(
+            NormalizeDirectoryPath(task.WorktreePath),
+            NormalizeDirectoryPath(persisted.WorkingDirectory),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeDirectoryPath(string path)
+    {
+        return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
     private void TryPersistQueuedRun(TestQueueEntry entry, string? testTarget)

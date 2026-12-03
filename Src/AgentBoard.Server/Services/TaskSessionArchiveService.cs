@@ -3,11 +3,12 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Git.Services;
 
 namespace AgentBoard.Server.Services;
 
 /// <summary>
-/// 工单归档协作服务：回收单个工单（及可选子工单树）历史产生过的全部关联会话并同步执行归档/取消归档。
+/// 工单归档协作服务：回收单个工单（及可选子工单树）历史产生过的全部关联会话与已终结工单残留工作区并同步执行归档/取消归档。
 /// </summary>
 public sealed partial class TaskSessionArchiveService
 {
@@ -17,15 +18,18 @@ public sealed partial class TaskSessionArchiveService
     private readonly TaskBoardService _boardService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly ILogger _logger;
+    private readonly IGitWorkspaceManager? _gitManager;
 
     public TaskSessionArchiveService(
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
-        ILogger logger)
+        ILogger logger,
+        IGitWorkspaceManager? gitManager = null)
     {
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
         _logger = logger;
+        _gitManager = gitManager;
     }
 
     public async Task<TaskArchiveResult> ArchiveTaskAsync(
@@ -51,6 +55,11 @@ public sealed partial class TaskSessionArchiveService
             {
                 targetDetails.Add(detail);
             }
+        }
+
+        if (archived)
+        {
+            await ReleaseTerminalTaskWorktreesAsync(targetDetails, cancellationToken).ConfigureAwait(false);
         }
 
         if (syncSessionsInBackground)
@@ -96,6 +105,11 @@ public sealed partial class TaskSessionArchiveService
 
         TaskDetailSnapshot primaryDetail = targetDetails[0];
         long primaryId = primaryDetail.Task.Id;
+        if (archived)
+        {
+            await ReleaseTerminalTaskWorktreesAsync(targetDetails, cancellationToken).ConfigureAwait(false);
+        }
+
         if (syncSessionsInBackground)
         {
             return ArchiveTasksImmediatelyWithBackgroundSessionSync(primaryId, primaryDetail, targetDetails, resolvedIds, archived, actionText);
@@ -372,6 +386,40 @@ public sealed partial class TaskSessionArchiveService
         }
 
         return results;
+    }
+
+    private async Task ReleaseTerminalTaskWorktreesAsync(
+        IReadOnlyList<TaskDetailSnapshot> targetDetails,
+        CancellationToken cancellationToken)
+    {
+        if (_gitManager is null)
+        {
+            return;
+        }
+
+        foreach (TaskDetailSnapshot detail in targetDetails)
+        {
+            TaskItem task = detail.Task;
+            if (!TaskStateMachine.IsTerminal(task.Status) || string.IsNullOrWhiteSpace(task.WorktreePath))
+            {
+                continue;
+            }
+
+            try
+            {
+                await _gitManager.RemoveTaskWorktreeAsync(
+                    task.Id,
+                    task.BranchName,
+                    task.WorktreePath,
+                    deleteBranch: false,
+                    cancellationToken).ConfigureAwait(false);
+                _boardService.ClearWorktreeLocation(task.Id);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "归档工单 #{TaskId} 时归还 Worktree 发生异常", task.Id);
+            }
+        }
     }
 
     private List<long> CollectTargetTaskIds(long rootTaskId, bool includeSubtasks)

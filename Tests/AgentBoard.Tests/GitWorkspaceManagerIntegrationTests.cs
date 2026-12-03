@@ -240,17 +240,21 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         Assert.Single(cleanInspect.Commits);
         Assert.Contains("sprite.txt", cleanInspect.DiffStat);
 
-        // 标记终态后，残留 Worktree 检测应发现它，并可一键清理。
+        // 未归档的分支交付池槽位处于保护占用态，不会被误判为孤儿；历史 t-* 残留目录仍可被检出并一键清理。
         task.Status = Enum_TaskStatus.Done;
         task.DeliveredBranchHash = deliveredHash;
         Dictionary<long, TaskItem> map = new() { [task.Id] = task };
+        Assert.Empty(await manager.ListOrphanWorktreesAsync(map, CancellationToken.None));
+
+        string legacyOrphanPath = Path.Combine(_worktreeRootDir, "t-99");
+        await RequireGitAsync(["worktree", "add", "-B", "task/t-99", legacyOrphanPath, "main"], _mainRepoDir);
         IReadOnlyList<OrphanWorktreeInfo> orphans = await manager.ListOrphanWorktreesAsync(map, CancellationToken.None);
         Assert.Single(orphans);
-        Assert.Equal(20, orphans[0].ParsedTaskId);
+        Assert.Equal(99, orphans[0].ParsedTaskId);
 
         int cleaned = await manager.CleanupOrphanWorktreesAsync(orphans, deleteBranches: true, CancellationToken.None);
         Assert.Equal(1, cleaned);
-        Assert.False(Directory.Exists(lease.WorktreePath));
+        Assert.False(Directory.Exists(legacyOrphanPath));
     }
 
     // 行为: AgentBoard/托管测试通过后无代码文件冲突变基直接复用免重复验证，未验证新提交则强制执行验证

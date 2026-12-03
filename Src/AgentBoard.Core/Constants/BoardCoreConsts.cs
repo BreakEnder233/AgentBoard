@@ -52,6 +52,7 @@ public static class BoardCoreConsts
     public const int DEFAULT_COMMIT_INSPECT_LIMIT = 20;
     public const string TASK_BRANCH_PREFIX = "task/t-";
     public const string WORKTREE_FOLDER_PREFIX = "t-";
+    public const int DEFAULT_WORKTREE_POOL_MAX_SIZE = 0;
     public const string VERIFY_PRESET_DEFAULT = "default";
     public const string VERIFY_PRESET_SKIP = "skip";
     public const string DEFAULT_TAG_COLOR = "#4f8cff";

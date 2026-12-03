@@ -56,6 +56,11 @@ public static class BoardConfigLoader
             config.MaxUpstreamConflictRetries = 0;
         }
 
+        if (config.WorktreePoolMaxSize < 0)
+        {
+            config.WorktreePoolMaxSize = BoardCoreConsts.DEFAULT_WORKTREE_POOL_MAX_SIZE;
+        }
+
         if (string.IsNullOrWhiteSpace(config.BaseBranch))
         {
             config.BaseBranch = BoardCoreConsts.DEFAULT_BASE_BRANCH;

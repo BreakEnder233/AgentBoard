@@ -51,7 +51,7 @@ public sealed class TaskExecutionCoordinator
         _mergeWaitHub = mergeWaitHub;
         _messageService = messageService;
         _mergeProgressObserver = mergeProgressObserver;
-        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger);
+        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager);
         _mergeRetryCoordinator = new MergeRetryCoordinator(boardService, adapterRegistry, mergeWaitHub, messageService, logger);
     }
 
@@ -444,6 +444,7 @@ public sealed class TaskExecutionCoordinator
                 try
                 {
                     await _gitManager.RemoveTaskWorktreeAsync(item.Id, item.BranchName, item.WorktreePath, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                    _boardService.ClearWorktreeLocation(item.Id);
                 }
                 catch (Exception ex)
                 {
@@ -465,14 +466,9 @@ public sealed class TaskExecutionCoordinator
 
             if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
             {
-                _boardService.MarkMergeSucceeded(task.Id, result.MergedCommitHash, result.OutputLog);
-                if (result.PushedToRemote && !result.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(result.LocalBaseBranchSyncMessage))
-                {
-                    _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{result.LocalBaseBranchSyncMessage}");
-                }
-
-                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CleaningWorktree, "清理任务工作树与分支");
+                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CleaningWorktree, "归还或清理任务工作树与分支");
                 bool worktreeCleaned = true;
+                string? cleanupWarning = null;
                 try
                 {
                     await _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch: true, cancellationToken).ConfigureAwait(false);
@@ -480,8 +476,24 @@ public sealed class TaskExecutionCoordinator
                 catch (Exception ex)
                 {
                     worktreeCleaned = false;
+                    cleanupWarning = ex.Message;
                     _logger.LogWarning(ex, "工单 #{TaskId} 合入成功，但清理 Worktree 时出现警告", task.Id);
-                    _boardService.AppendTaskNotice(task.Id, $"合入已完成，但清理 Worktree 失败，请稍后手动清理：{ex.Message}");
+                }
+
+                _boardService.MarkMergeSucceeded(
+                    task.Id,
+                    result.MergedCommitHash,
+                    result.OutputLog,
+                    clearWorktreeLocation: worktreeCleaned);
+
+                if (result.PushedToRemote && !result.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(result.LocalBaseBranchSyncMessage))
+                {
+                    _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{result.LocalBaseBranchSyncMessage}");
+                }
+
+                if (!worktreeCleaned && !string.IsNullOrWhiteSpace(cleanupWarning))
+                {
+                    _boardService.AppendTaskNotice(task.Id, $"合入已完成，但清理 Worktree 失败，请稍后手动清理：{cleanupWarning}");
                 }
 
                 await NotifyOriginalSessionMergedAsync(task, result.MergedCommitHash, worktreeCleaned, cancellationToken).ConfigureAwait(false);

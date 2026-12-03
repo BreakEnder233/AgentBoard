@@ -660,6 +660,35 @@ public sealed class TaskBoardService
         return updated;
     }
 
+    public TaskItem ClearWorktreeLocation(long taskId, string? note = null)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (string.IsNullOrWhiteSpace(task.WorktreePath))
+            {
+                return task;
+            }
+
+            string previousPath = task.WorktreePath;
+            task.WorktreePath = null;
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                if (!string.IsNullOrWhiteSpace(note))
+                {
+                    _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, note, $"PreviousWorktree={previousPath}");
+                }
+            });
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_worktree_cleared:{updated.Id}");
+        return updated;
+    }
+
     public TaskItem BindExecutionContext(
         long taskId,
         string sessionId,
@@ -970,7 +999,11 @@ public sealed class TaskBoardService
         return PeekNextMergeTask() is not null;
     }
 
-    public TaskItem MarkMergeSucceeded(long taskId, string mergedCommitHash, string? detail = null)
+    public TaskItem MarkMergeSucceeded(
+        long taskId,
+        string mergedCommitHash,
+        string? detail = null,
+        bool clearWorktreeLocation = false)
     {
         TaskItem updated;
         lock (_mutationLock)
@@ -982,6 +1015,10 @@ public sealed class TaskBoardService
             DateTimeOffset now = DateTimeOffset.UtcNow;
             task.Status = Enum_TaskStatus.Done;
             task.MergedCommitHash = mergedCommitHash;
+            if (clearWorktreeLocation)
+            {
+                task.WorktreePath = null;
+            }
             task.LastError = null;
             task.LastMergeConflictBaseHash = null;
             task.UpstreamConflictRetryCount = 0;

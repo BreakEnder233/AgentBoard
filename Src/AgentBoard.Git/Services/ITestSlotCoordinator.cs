@@ -36,4 +36,6 @@ public interface ITestSlotCoordinator
     void RecordExternalVerifyStepResult(long taskId, TestRunStepResult stepResult) { }
 
     string? GetActiveMergeVerifyRunId(long taskId) => null;
+
+    bool HasActiveOrQueuedRunForTask(long taskId) => false;
 }
