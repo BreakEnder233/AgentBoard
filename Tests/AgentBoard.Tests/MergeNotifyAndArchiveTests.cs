@@ -572,6 +572,28 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         Assert.Equal(3, finalTask.UpstreamConflictRetryCount);
     }
 
+    // 行为: AgentBoard/合并重试提示词按失败类型分流，纯推送被拒变基无冲突时不要求重跑全量测试
+    [Fact]
+    public void BuildMergeRetryPrompt_DifferentiatesPushRejectedAndVerifyFailed()
+    {
+        TaskItem task = new()
+        {
+            Id = 121,
+            Title = "分流测试",
+            BranchName = "task/t-121",
+            WorktreePath = "D:/wt/121"
+        };
+
+        string pushRejectedPrompt = AgentBoard.Adapters.Prompts.TaskPromptBuilder.BuildMergeRetryPrompt(
+            task, "推送被拒", "non-fast-forward", Enum_MergeFailureKind.PushRejected);
+        Assert.Contains("无需重跑 `board_run_tests`", pushRejectedPrompt);
+
+        string verifyFailedPrompt = AgentBoard.Adapters.Prompts.TaskPromptBuilder.BuildMergeRetryPrompt(
+            task, "测试失败", "Assert failed", Enum_MergeFailureKind.VerifyFailed);
+        Assert.DoesNotContain("无需重跑 `board_run_tests`", verifyFailedPrompt);
+        Assert.Contains("board_run_tests(taskId=121)", verifyFailedPrompt);
+    }
+
     private TaskItem CreateRunningTask(string title, string sessionId)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

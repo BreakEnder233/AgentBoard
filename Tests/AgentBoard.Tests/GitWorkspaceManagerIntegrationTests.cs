@@ -320,6 +320,89 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         Assert.Equal(4, countingRunner.ShellCommandCount);
     }
 
+    // 行为: AgentBoard/合并推送因远端主干推进被拒时，在队列内自动重变基并复用已有测试完成合入
+    [Fact]
+    public async Task RebaseVerifyAndMerge_AutoRebasesAndReusesTests_WhenFirstPushRejectedByRemoteAdvance()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        string otherRepoDir = Path.Combine(_rootDir, "other-clone");
+        await RequireGitAsync(["clone", _remoteBareDir, otherRepoDir], _rootDir);
+        await RequireGitAsync(["config", "user.name", "Other Dev"], otherRepoDir);
+        await RequireGitAsync(["config", "user.email", "other@agentboard.local"], otherRepoDir);
+
+        BoardProjectConfig config = BuildConfig();
+        config.VerifyCommands = ["echo verify-ran"];
+
+        bool remotePushed = false;
+        PushInterceptRunner interceptRunner = new(_runner, async () =>
+        {
+            if (remotePushed) return;
+            remotePushed = true;
+            await File.WriteAllTextAsync(Path.Combine(otherRepoDir, "upstream.txt"), "remote advanced\n");
+            await CommitAllAsync(otherRepoDir, "upstream advance");
+            await RequireGitAsync(["push", "origin", "main"], otherRepoDir);
+        });
+
+        BoardChangeNotifier notifier = new();
+        SqliteTaskRepository repo = new(Path.Combine(_rootDir, "auto-rebase-board.db"));
+        repo.Initialize();
+        TaskBoardService boardService = new(repo, config, notifier);
+        TestExecutionQueueService testQueue = new(boardService, interceptRunner, notifier, NullLogger<TestExecutionQueueService>.Instance);
+        GitWorkspaceManager manager = new(config, interceptRunner, testQueue);
+
+        TaskItem task = boardService.CreateTask(new CreateTaskRequest { Title = "推送被拒自动重变基", PublishImmediately = true });
+        WorktreeLease lease = await manager.CreateTaskWorktreeAsync(task.Id, CancellationToken.None);
+        boardService.BindExecutionContext(task.Id, "s-auto", "Auto", lease.BranchName, lease.WorktreePath);
+        await File.WriteAllTextAsync(Path.Combine(lease.WorktreePath, "feature.txt"), "F\n");
+        await CommitAllAsync(lease.WorktreePath, "add feature");
+
+        TestRunRecord rec = (await testQueue.WaitForCompletionAsync(testQueue.EnqueueTaskTestRun(task.Id).RunId, CancellationToken.None))!;
+        Assert.True(rec.ReusableForMerge);
+        Assert.Equal(1, interceptRunner.ShellCommandCount);
+
+        MergeExecutionResult mergeResult = await manager.RebaseVerifyAndMergeAsync(boardService.GetTaskDetail(task.Id)!.Task, CancellationToken.None);
+        Assert.True(mergeResult.Succeeded, mergeResult.OutputLog);
+        Assert.True(remotePushed);
+        Assert.Contains("[AutoRebaseOnPushRejected]", mergeResult.OutputLog);
+        Assert.Contains("[验证复用]", mergeResult.OutputLog);
+        Assert.Equal(1, interceptRunner.ShellCommandCount);
+    }
+
+    private sealed class PushInterceptRunner(IProcessRunner inner, Func<Task> beforeFirstPush) : IProcessRunner
+    {
+        private bool _intercepted;
+        public int ShellCommandCount { get; private set; }
+
+        public async Task<CommandExecutionResult> RunAsync(
+            string executable,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            if (!_intercepted &&
+                string.Equals(executable, "git", StringComparison.OrdinalIgnoreCase) &&
+                arguments.Count > 0 &&
+                string.Equals(arguments[0], "push", StringComparison.OrdinalIgnoreCase))
+            {
+                _intercepted = true;
+                await beforeFirstPush().ConfigureAwait(false);
+            }
+
+            return await inner.RunAsync(executable, arguments, workingDirectory, timeout, cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            ShellCommandCount++;
+            return inner.RunShellCommandAsync(shellCommand, workingDirectory, timeout, cancellationToken);
+        }
+    }
+
     private sealed class CountingProcessRunner(IProcessRunner inner) : IProcessRunner
     {
         public int ShellCommandCount { get; private set; }

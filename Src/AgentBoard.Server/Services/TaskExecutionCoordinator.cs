@@ -512,7 +512,11 @@ public sealed class TaskExecutionCoordinator
 
             if (updated.Status == Enum_TaskStatus.Running)
             {
-                string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(updated, failureReason, result.OutputLog);
+                string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
+                    updated,
+                    failureReason,
+                    result.OutputLog,
+                    result.FailureKind);
                 await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
             }
             else if (updated.Status == Enum_TaskStatus.Failed)

@@ -89,10 +89,14 @@ public static class TaskPromptBuilder
         return sb.ToString();
     }
 
-    public static string BuildMergeRetryPrompt(TaskItem task, string failureReason, string outputLog)
+    public static string BuildMergeRetryPrompt(
+        TaskItem task,
+        string failureReason,
+        string outputLog,
+        Enum_MergeFailureKind failureKind = Enum_MergeFailureKind.None)
     {
         StringBuilder sb = new();
-        sb.AppendLine($"工单 **#{task.Id}：{task.Title}** 在串行合并与验证阶段失败，需要修复后重新提交。");
+        sb.AppendLine($"工单 **#{task.Id}：{task.Title}** 在串行合并与验证阶段失败，需要处理后重新提交。");
         sb.AppendLine($"- 专属 Worktree 目录：`{task.WorktreePath}`");
         sb.AppendLine($"- 专属分支：`{task.BranchName}`");
         sb.AppendLine($"- 失败原因：{failureReason}");
@@ -102,12 +106,27 @@ public static class TaskPromptBuilder
         sb.AppendLine(outputLog);
         sb.AppendLine("```");
         sb.AppendLine();
-        sb.AppendLine("## 修复步骤");
+        sb.AppendLine("## 处理步骤");
         sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
-        sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
-        sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
-        sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（变基到主干无代码文件冲突时合并队列将直接复用测试结果秒级合入，且重试工单优先出队）。**提交合并后请直接简明汇报并结束本轮，无需常驻等待合入完成**；若仍遇冲突或失败，看板会自动拉起新的轻量化修复会话跟进。");
-        sb.AppendLine("5. 该 Worktree 分支已包含原开发提交，请先执行 `git status` 与 `git log -n 5 --oneline`，直接针对上方失败日志精准修复，不要从零重读整个代码库。");
+        if (failureKind == Enum_MergeFailureKind.PushRejected)
+        {
+            sb.AppendLine("2. 本次仅因远端主干推进导致推送被拒（**并非代码或测试失败**）。请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main`。");
+            sb.AppendLine($"3. **若变基无冲突（或仅解决了纯文档/非代码文件冲突），无需重跑 `board_run_tests`**，直接调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（合并队列将自动校验并复用已通过的测试结果秒级合入）即可结束本轮。");
+            sb.AppendLine($"4. 仅当变基发生代码文件冲突并修改了代码时，才需要在提交 `git commit` 后通过 `board_run_tests(taskId={task.Id})` 重跑托管测试（严禁在终端直接无 `--filter` 并发跑全量 `dotnet test`），待通过后再调用 `board_submit_for_merge`。");
+        }
+        else if (failureKind == Enum_MergeFailureKind.RebaseConflict)
+        {
+            sb.AppendLine("2. 本次为变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
+            sb.AppendLine($"3. 若本次冲突仅涉及纯文档/非代码文件且未改动代码逻辑，解决并完成变基后可直接调用 `board_submit_for_merge(taskId={task.Id}, summary=...)`（合并队列支持纯文档解冲突复用历史测试）。");
+            sb.AppendLine($"4. 若解决冲突时修改了代码文件，请在完成变基并提交后通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。测试通过后再调用 `board_submit_for_merge(taskId={task.Id}, summary=...)` 并结束本轮。");
+        }
+        else
+        {
+            sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
+            sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
+            sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（变基到主干无代码文件冲突时合并队列将直接复用测试结果秒级合入，且重试工单优先出队）。**提交合并后请直接简明汇报并结束本轮，无需常驻等待合入完成**；若仍遇冲突或失败，看板会自动拉起新的轻量化修复会话跟进。");
+        }
+        sb.AppendLine("5. 该 Worktree 分支已包含原开发提交，请先执行 `git status` 与 `git log -n 5 --oneline`，直接针对上方情况精准处理，不要从零重读整个代码库。");
         return sb.ToString();
     }
 
