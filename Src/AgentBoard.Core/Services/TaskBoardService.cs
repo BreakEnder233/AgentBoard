@@ -76,6 +76,7 @@ public sealed class TaskBoardService
             UnreadMessageCounts = unreadCounts,
             SubtaskProgressByTaskId = subtaskProgressByTaskId,
             StaleSessionTaskIds = _runtimeController.GetStaleSessionTaskIds(),
+            SessionActivities = _runtimeController.GetSessionActivities(),
             GeneratedAtUtc = DateTimeOffset.UtcNow
         };
     }

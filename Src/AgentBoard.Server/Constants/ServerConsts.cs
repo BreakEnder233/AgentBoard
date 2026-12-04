@@ -13,5 +13,6 @@ public static class ServerConsts
     public const int SCHEDULER_POLL_SECONDS = 3;
     public const int MERGE_QUEUE_POLL_SECONDS = 2;
     public const int EXTERNAL_SESSION_POLL_SECONDS = 8;
+    public const int SESSION_ACTIVITY_REMOTE_POLL_SECONDS = 30;
     public const int SCHEDULED_TASK_POLL_SECONDS = 15;
 }

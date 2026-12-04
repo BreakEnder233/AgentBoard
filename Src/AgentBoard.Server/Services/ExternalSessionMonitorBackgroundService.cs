@@ -1,4 +1,5 @@
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Git.Services;
@@ -8,16 +9,20 @@ namespace AgentBoard.Server.Services;
 
 public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 {
+    private sealed record RemoteActivityCacheEntry(string SessionId, DateTimeOffset CheckedAtUtc, SessionActivityStatus Activity);
+
     private readonly TaskBoardService _boardService;
     private readonly TaskExecutionCoordinator _coordinator;
     private readonly IGitWorkspaceManager _gitManager;
     private readonly CollaborationWaitHub _collaborationWaitHub;
     private readonly MergeWaitHub _mergeWaitHub;
     private readonly TestExecutionQueueService _testQueueService;
+    private readonly SessionWakeHub? _wakeHub;
     private readonly ILogger<ExternalSessionMonitorBackgroundService> _logger;
     private readonly HashSet<long> _idleNotifiedTaskIds = [];
     private readonly HashSet<long> _missingSessionNotifiedTaskIds = [];
     private readonly Dictionary<long, DateTimeOffset> _managedIdleSinceUtc = [];
+    private readonly Dictionary<long, RemoteActivityCacheEntry> _remoteActivityCache = [];
 
     public ExternalSessionMonitorBackgroundService(
         TaskBoardService boardService,
@@ -26,7 +31,8 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         CollaborationWaitHub collaborationWaitHub,
         MergeWaitHub mergeWaitHub,
         TestExecutionQueueService testQueueService,
-        ILogger<ExternalSessionMonitorBackgroundService> logger)
+        ILogger<ExternalSessionMonitorBackgroundService> logger,
+        SessionWakeHub? wakeHub = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -35,6 +41,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
         _logger = logger;
+        _wakeHub = wakeHub;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -148,11 +155,17 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             _managedIdleSinceUtc.Remove(trackedId);
         }
 
+        foreach (long cachedId in _remoteActivityCache.Keys.Where(id => !activeIds.Contains(id)).ToList())
+        {
+            _remoteActivityCache.Remove(cachedId);
+        }
+
         _missingSessionNotifiedTaskIds.RemoveWhere(id => !activeIds.Contains(id));
 
-        List<long> staleIds = [];
+        List<SessionActivityStatus> activities = [];
         int staleThresholdSeconds = Math.Max(30, _boardService.Config.StaleSessionIdleSeconds);
         int orphanGraceSeconds = Math.Max(30, _boardService.Config.OrphanDispatchGraceSeconds);
+        TimeSpan remotePollInterval = TimeSpan.FromSeconds(ServerConsts.SESSION_ACTIVITY_REMOTE_POLL_SECONDS);
         DateTimeOffset now = nowUtc;
 
         foreach (TaskItem task in activeTasks)
@@ -166,6 +179,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             {
                 _managedIdleSinceUtc.Remove(task.Id);
                 _missingSessionNotifiedTaskIds.Remove(task.Id);
+                _remoteActivityCache.Remove(task.Id);
 
                 if (_coordinator.TryGetDispatchStartedAtUtc(task.Id, out DateTimeOffset startedAtUtc))
                 {
@@ -188,11 +202,25 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 continue;
             }
 
-            if (_testQueueService.HasActiveOrQueuedRunForTask(task.Id) ||
-                _mergeWaitHub.HasActiveWaiter(task.Id) ||
-                _collaborationWaitHub.HasActiveWaiter(task.Id))
+            Enum_SessionActivityKind? waitingKind = ResolveLocalWaitingKind(task.Id);
+            if (waitingKind.HasValue)
             {
                 _managedIdleSinceUtc.Remove(task.Id);
+                _remoteActivityCache.Remove(task.Id);
+                activities.Add(new SessionActivityStatus
+                {
+                    TaskId = task.Id,
+                    Kind = waitingKind.Value,
+                    Detail = DescribeWaitingKind(waitingKind.Value)
+                });
+                continue;
+            }
+
+            if (_remoteActivityCache.TryGetValue(task.Id, out RemoteActivityCacheEntry? cached) &&
+                string.Equals(cached.SessionId, task.SessionId, StringComparison.Ordinal) &&
+                now - cached.CheckedAtUtc < remotePollInterval)
+            {
+                activities.Add(cached.Activity);
                 continue;
             }
 
@@ -202,41 +230,186 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 continue;
             }
 
-            if (liveStatus.RunState == Enum_SessionRunState.NotFound)
-            {
-                _managedIdleSinceUtc.Remove(task.Id);
-                staleIds.Add(task.Id);
-                if (_missingSessionNotifiedTaskIds.Add(task.Id))
-                {
-                    _boardService.AppendTaskNotice(
-                        task.Id,
-                        $"健康巡检发现关联会话（{task.SessionId}）在远端已不存在，请直接在看板点击“重置回排队”重新拉起会话。");
-                }
-                continue;
-            }
+            SessionActivityStatus evaluated = await EvaluateRemoteSessionActivityAsync(
+                task,
+                liveStatus,
+                staleThresholdSeconds,
+                now,
+                cancellationToken).ConfigureAwait(false);
 
-            _missingSessionNotifiedTaskIds.Remove(task.Id);
-
-            if (liveStatus.RunState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited)
-            {
-                if (!_managedIdleSinceUtc.TryGetValue(task.Id, out DateTimeOffset idleSince))
-                {
-                    idleSince = now;
-                    _managedIdleSinceUtc[task.Id] = idleSince;
-                }
-
-                if ((now - idleSince).TotalSeconds >= staleThresholdSeconds)
-                {
-                    staleIds.Add(task.Id);
-                }
-            }
-            else
-            {
-                _managedIdleSinceUtc.Remove(task.Id);
-            }
+            _remoteActivityCache[task.Id] = new RemoteActivityCacheEntry(task.SessionId, now, evaluated);
+            activities.Add(evaluated);
         }
 
-        _boardService.Runtime.ReplaceStaleSessionTaskIds(staleIds);
+        _boardService.Runtime.ReplaceSessionActivities(activities);
+    }
+
+    private Enum_SessionActivityKind? ResolveLocalWaitingKind(long taskId)
+    {
+        if (_testQueueService.HasActiveOrQueuedRunForTask(taskId))
+        {
+            return Enum_SessionActivityKind.WaitingTest;
+        }
+
+        if (_mergeWaitHub.HasActiveWaiter(taskId))
+        {
+            return Enum_SessionActivityKind.WaitingMerge;
+        }
+
+        if (_collaborationWaitHub.HasActiveWaiter(taskId))
+        {
+            return Enum_SessionActivityKind.WaitingCollab;
+        }
+
+        if (_wakeHub?.HasActiveWaiter(taskId) == true)
+        {
+            return Enum_SessionActivityKind.WaitingDispatch;
+        }
+
+        return null;
+    }
+
+    private static string DescribeWaitingKind(Enum_SessionActivityKind kind)
+    {
+        return kind switch
+        {
+            Enum_SessionActivityKind.WaitingTest => "正在等待托管测试完成",
+            Enum_SessionActivityKind.WaitingMerge => "正在等待合入队列完成",
+            Enum_SessionActivityKind.WaitingCollab => "正在等待子单或协作消息",
+            Enum_SessionActivityKind.WaitingDispatch => "正在等待看板派发唤醒",
+            _ => "等待任务中"
+        };
+    }
+
+    private async Task<SessionActivityStatus> EvaluateRemoteSessionActivityAsync(
+        TaskItem task,
+        AdapterSessionStatus liveStatus,
+        int staleThresholdSeconds,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        if (liveStatus.RunState == Enum_SessionRunState.NotFound)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            if (_missingSessionNotifiedTaskIds.Add(task.Id))
+            {
+                _boardService.AppendTaskNotice(
+                    task.Id,
+                    $"健康巡检发现关联会话（{task.SessionId}）在远端已不存在，请直接在看板点击“重置回排队”重新拉起会话。");
+            }
+
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.SessionNotFound,
+                Detail = "关联会话在远端已不存在"
+            };
+        }
+
+        _missingSessionNotifiedTaskIds.Remove(task.Id);
+
+        DateTimeOffset? mainUpdateUtc = liveStatus.UpdateTimeUtc;
+        if (mainUpdateUtc.HasValue && (now - mainUpdateUtc.Value).TotalSeconds < staleThresholdSeconds)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.Active,
+                LastUpdateTimeUtc = mainUpdateUtc,
+                Detail = "主会话近期有更新"
+            };
+        }
+
+        AdapterSubagentActivity? subagent = await _coordinator.TryGetSubagentActivityAsync(task, cancellationToken).ConfigureAwait(false);
+        DateTimeOffset? latestUpdateUtc = MaxTimestamp(mainUpdateUtc, subagent?.LatestUpdateTimeUtc);
+        int subagentCount = subagent?.TotalCount ?? 0;
+        int runningSubagents = subagent?.RunningCount ?? 0;
+
+        bool subagentRecentlyActive = subagent is not null &&
+            (runningSubagents > 0 ||
+             (subagent.LatestUpdateTimeUtc.HasValue &&
+              (now - subagent.LatestUpdateTimeUtc.Value).TotalSeconds < staleThresholdSeconds));
+
+        if (subagentRecentlyActive)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.SubagentActive,
+                LastUpdateTimeUtc = latestUpdateUtc,
+                SubagentCount = subagentCount,
+                RunningSubagentCount = runningSubagents,
+                Detail = runningSubagents > 0
+                    ? $"有 {runningSubagents} 个子代理正在运行"
+                    : "子代理近期有更新"
+            };
+        }
+
+        if (mainUpdateUtc.HasValue)
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+            return new SessionActivityStatus
+            {
+                TaskId = task.Id,
+                Kind = Enum_SessionActivityKind.SuspectedStale,
+                LastUpdateTimeUtc = latestUpdateUtc,
+                SubagentCount = subagentCount,
+                RunningSubagentCount = runningSubagents,
+                Detail = $"主会话与子代理均已超过 {staleThresholdSeconds} 秒无更新"
+            };
+        }
+
+        if (liveStatus.RunState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited)
+        {
+            if (!_managedIdleSinceUtc.TryGetValue(task.Id, out DateTimeOffset idleSince))
+            {
+                idleSince = now;
+                _managedIdleSinceUtc[task.Id] = idleSince;
+            }
+
+            if ((now - idleSince).TotalSeconds >= staleThresholdSeconds)
+            {
+                return new SessionActivityStatus
+                {
+                    TaskId = task.Id,
+                    Kind = Enum_SessionActivityKind.SuspectedStale,
+                    LastUpdateTimeUtc = latestUpdateUtc,
+                    SubagentCount = subagentCount,
+                    RunningSubagentCount = runningSubagents,
+                    Detail = $"会话已连续空闲超过 {staleThresholdSeconds} 秒"
+                };
+            }
+        }
+        else
+        {
+            _managedIdleSinceUtc.Remove(task.Id);
+        }
+
+        return new SessionActivityStatus
+        {
+            TaskId = task.Id,
+            Kind = Enum_SessionActivityKind.Active,
+            LastUpdateTimeUtc = latestUpdateUtc,
+            SubagentCount = subagentCount,
+            RunningSubagentCount = runningSubagents
+        };
+    }
+
+    private static DateTimeOffset? MaxTimestamp(DateTimeOffset? first, DateTimeOffset? second)
+    {
+        if (!first.HasValue)
+        {
+            return second;
+        }
+
+        if (!second.HasValue)
+        {
+            return first;
+        }
+
+        return first.Value >= second.Value ? first : second;
     }
 
     private void SweepExpiredWaitingTasks()

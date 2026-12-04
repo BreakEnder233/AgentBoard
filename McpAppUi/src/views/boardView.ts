@@ -3,6 +3,7 @@ import type {
   BoardPayload,
   MergeQueueEntrySnapshot,
   ScheduledTaskItem,
+  SessionActivityStatus,
   SubtaskProgressSummary,
   TagItem,
   TaskItem,
@@ -54,6 +55,7 @@ export function renderBoardView(
     }
   }
   const staleSet = new Set<number>(snapshot.staleSessionTaskIds || []);
+  const sessionActivities = snapshot.sessionActivities || {};
   const unreadCounts = snapshot.unreadMessageCounts || {};
   const subtaskProgressMap = buildSubtaskProgressMap(snapshot.tasks, snapshot.subtaskProgressByTaskId);
   const testRunByTaskMap = buildTestRunByTaskMap(boardState.testQueue);
@@ -88,6 +90,7 @@ export function renderBoardView(
     scheduleById,
     blockingSchedulesByTaskId,
     staleSet,
+    sessionActivities,
     unreadCounts,
     subtaskProgressMap,
     testRunByTaskMap,
@@ -235,6 +238,7 @@ interface CardRenderContext {
   scheduleById: Map<number, ScheduledTaskItem>;
   blockingSchedulesByTaskId: Map<number, ScheduledTaskItem[]>;
   staleSet: Set<number>;
+  sessionActivities: Record<string, SessionActivityStatus>;
   unreadCounts: Record<string, number>;
   subtaskProgressMap: Map<number, SubtaskProgressSummary>;
   testRunByTaskMap: Map<number, TestRunRecord>;
@@ -351,6 +355,7 @@ function buildSubtaskProgressMap(
 function renderCard(t: TaskItem, ctx: CardRenderContext): string {
   const blockingSchedules = ctx.blockingSchedulesByTaskId.get(t.id) || [];
   const isStale = ctx.staleSet.has(t.id);
+  const sessionActivity = ctx.sessionActivities[String(t.id)];
   const unread = ctx.unreadCounts[String(t.id)] || 0;
   const isMergeLocked = ctx.boardState.snapshot.mergeLockTaskId === t.id;
   const testRun = ctx.testRunByTaskMap.get(t.id);
@@ -401,7 +406,8 @@ function renderCard(t: TaskItem, ctx: CardRenderContext): string {
   if (t.parentTaskId) badges.push(`<span class="tag tag-parent">↑ #${t.parentTaskId}</span>`);
   if (unread > 0) badges.push(`<span class="tag tag-msg">✉ ${unread} 未读</span>`);
   if (isMergeLocked) badges.push('<span class="tag tag-warn">🔒 合并独占</span>');
-  if (isStale) badges.push('<span class="tag tag-err">⚠ 会话疑卡住</span>');
+  const activityBadge = renderSessionActivityBadge(sessionActivity, isStale);
+  if (activityBadge) badges.push(activityBadge);
   for (const sch of blockingSchedules) {
     badges.push(`<span class="tag tag-err" title="${esc(sch.overlapWarningMessage || '')}">⚠ 阻塞定时:${esc(sch.name)}</span>`);
   }
@@ -458,4 +464,32 @@ function renderCard(t: TaskItem, ctx: CardRenderContext): string {
       ${actionsHtml}
     </article>
   `;
+}
+
+function renderSessionActivityBadge(activity: SessionActivityStatus | undefined, isStaleFallback: boolean): string {
+  const titleAttr = activity?.detail ? ` title="${esc(activity.detail)}"` : '';
+  switch (activity?.kind) {
+    case 'WaitingTest':
+      return `<span class="tag tag-wait"${titleAttr}>⏳ 等待测试</span>`;
+    case 'WaitingMerge':
+      return `<span class="tag tag-wait"${titleAttr}>⏳ 等待合入</span>`;
+    case 'WaitingCollab':
+      return `<span class="tag tag-wait"${titleAttr}>⏳ 等待协作</span>`;
+    case 'WaitingDispatch':
+      return `<span class="tag tag-wait"${titleAttr}>⏳ 等待派发</span>`;
+    case 'SubagentActive': {
+      const countText = activity.runningSubagentCount > 0
+        ? `(${activity.runningSubagentCount})`
+        : activity.subagentCount > 0
+          ? `(${activity.subagentCount})`
+          : '';
+      return `<span class="tag tag-branch"${titleAttr}>🤖 子代理活跃${countText}</span>`;
+    }
+    case 'SessionNotFound':
+      return `<span class="tag tag-err"${titleAttr}>⚠ 会话已失联</span>`;
+    case 'SuspectedStale':
+      return `<span class="tag tag-err"${titleAttr}>⚠ 会话疑卡住</span>`;
+    default:
+      return isStaleFallback ? '<span class="tag tag-err">⚠ 会话疑卡住</span>' : '';
+  }
 }

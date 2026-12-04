@@ -1,5 +1,7 @@
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
 
 namespace AgentBoard.Core.Services;
 
@@ -16,6 +18,7 @@ public sealed class BoardRuntimeController
     private int _effectiveMaxConcurrentTestRuns;
     private int _effectiveTestMaxCpuCores;
     private readonly HashSet<long> _staleSessionTaskIds = [];
+    private readonly Dictionary<long, SessionActivityStatus> _sessionActivities = [];
 
     public BoardRuntimeController(BoardProjectConfig config, BoardChangeNotifier notifier)
     {
@@ -173,6 +176,22 @@ public sealed class BoardRuntimeController
         }
     }
 
+    public IReadOnlyDictionary<long, SessionActivityStatus> GetSessionActivities()
+    {
+        lock (_lock)
+        {
+            return new Dictionary<long, SessionActivityStatus>(_sessionActivities);
+        }
+    }
+
+    public SessionActivityStatus? GetSessionActivity(long taskId)
+    {
+        lock (_lock)
+        {
+            return _sessionActivities.TryGetValue(taskId, out SessionActivityStatus? status) ? status : null;
+        }
+    }
+
     public void UpdateRuntimeSettings(
         bool? dispatchPaused,
         int? maxConcurrency,
@@ -285,17 +304,93 @@ public sealed class BoardRuntimeController
         }
     }
 
+    public void ReplaceSessionActivities(IReadOnlyCollection<SessionActivityStatus> activities)
+    {
+        bool changed = false;
+        HashSet<long> nextStaleIds = [];
+        Dictionary<long, SessionActivityStatus> nextMap = new();
+        foreach (SessionActivityStatus item in activities)
+        {
+            nextMap[item.TaskId] = item;
+            if (item.Kind is Enum_SessionActivityKind.SuspectedStale or Enum_SessionActivityKind.SessionNotFound)
+            {
+                nextStaleIds.Add(item.TaskId);
+            }
+        }
+
+        lock (_lock)
+        {
+            if (!_staleSessionTaskIds.SetEquals(nextStaleIds))
+            {
+                _staleSessionTaskIds.Clear();
+                foreach (long id in nextStaleIds)
+                {
+                    _staleSessionTaskIds.Add(id);
+                }
+                changed = true;
+            }
+
+            if (!AreSessionActivitiesEqual(_sessionActivities, nextMap))
+            {
+                _sessionActivities.Clear();
+                foreach ((long key, SessionActivityStatus value) in nextMap)
+                {
+                    _sessionActivities[key] = value;
+                }
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("session_activities_updated");
+        }
+    }
+
     public void RemoveStaleSessionTaskId(long taskId)
     {
         bool removed;
         lock (_lock)
         {
             removed = _staleSessionTaskIds.Remove(taskId);
+            if (_sessionActivities.Remove(taskId))
+            {
+                removed = true;
+            }
         }
 
         if (removed)
         {
             _notifier.NotifyChanged("stale_sessions_updated");
         }
+    }
+
+    private static bool AreSessionActivitiesEqual(
+        IReadOnlyDictionary<long, SessionActivityStatus> left,
+        IReadOnlyDictionary<long, SessionActivityStatus> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        foreach ((long key, SessionActivityStatus leftVal) in left)
+        {
+            if (!right.TryGetValue(key, out SessionActivityStatus? rightVal))
+            {
+                return false;
+            }
+
+            if (leftVal.Kind != rightVal.Kind ||
+                leftVal.LastUpdateTimeUtc != rightVal.LastUpdateTimeUtc ||
+                leftVal.SubagentCount != rightVal.SubagentCount ||
+                leftVal.RunningSubagentCount != rightVal.RunningSubagentCount ||
+                !string.Equals(leftVal.Detail, rightVal.Detail, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

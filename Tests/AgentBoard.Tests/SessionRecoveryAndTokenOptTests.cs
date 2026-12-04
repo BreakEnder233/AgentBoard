@@ -85,7 +85,8 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
             _collabWaitHub,
             _mergeWaitHub,
             _testQueueService,
-            NullLogger<ExternalSessionMonitorBackgroundService>.Instance);
+            NullLogger<ExternalSessionMonitorBackgroundService>.Instance,
+            _wakeHub);
 
         _mcp = new BoardMcpToolDispatcher(
             _boardService,
@@ -284,6 +285,91 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
         Assert.Contains(("conv-child-1", true), _adapter.ArchiveCalls);
     }
 
+    // 行为: AgentBoard/健康巡检区分等待任务、子代理活跃与真正无更新的怀疑卡死状态
+    [Fact]
+    public async Task HealthMonitor_DistinguishesWaitingTask_SubagentActive_AndSuspectedStale()
+    {
+        DateTimeOffset now = new(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+
+        TaskItem dispatchWaiting = _boardService.CreateTask(new CreateTaskRequest { Title = "等待派发单", PublishImmediately = true });
+        _boardService.TryClaimNextQueuedTask(_ => true);
+        _boardService.BindExecutionContext(dispatchWaiting.Id, "conv-wait-dispatch", "等待派发", "task/t-1", _tempDir);
+
+        TaskItem subagentTask = _boardService.CreateTask(new CreateTaskRequest { Title = "子代理活跃单", PublishImmediately = true });
+        _boardService.TryClaimNextQueuedTask(_ => true);
+        _boardService.BindExecutionContext(subagentTask.Id, "conv-subagent", "子代理", "task/t-2", _tempDir);
+
+        TaskItem staleTask = _boardService.CreateTask(new CreateTaskRequest { Title = "真正卡死单", PublishImmediately = true });
+        _boardService.TryClaimNextQueuedTask(_ => true);
+        _boardService.BindExecutionContext(staleTask.Id, "conv-stale", "卡死会话", "task/t-3", _tempDir);
+
+        using CancellationTokenSource waitCts = new();
+        Task dispatchWait = _wakeHub.WaitForDispatchAsync(dispatchWaiting.Id, waitCts.Token);
+
+        _adapter.SessionStatusBySessionId["conv-subagent"] = new AdapterSessionStatus
+        {
+            RunState = Enum_SessionRunState.Idle,
+            UpdateTimeUtc = now.AddMinutes(-10),
+            OpenHint = "conv-subagent"
+        };
+        _adapter.SubagentBySessionId["conv-subagent"] = new AdapterSubagentActivity
+        {
+            TotalCount = 2,
+            RunningCount = 1,
+            LatestUpdateTimeUtc = now.AddSeconds(-15)
+        };
+
+        _adapter.SessionStatusBySessionId["conv-stale"] = new AdapterSessionStatus
+        {
+            RunState = Enum_SessionRunState.Running,
+            UpdateTimeUtc = now.AddMinutes(-10),
+            OpenHint = "conv-stale"
+        };
+        _adapter.SubagentBySessionId["conv-stale"] = new AdapterSubagentActivity
+        {
+            TotalCount = 1,
+            RunningCount = 0,
+            LatestUpdateTimeUtc = now.AddMinutes(-8)
+        };
+
+        await _monitor.PollManagedSessionHealthAsync(now, CancellationToken.None);
+
+        BoardSnapshot snapshot = _boardService.GetBoardSnapshot();
+        Assert.Equal(Enum_SessionActivityKind.WaitingDispatch, snapshot.SessionActivities[dispatchWaiting.Id].Kind);
+        Assert.Equal(Enum_SessionActivityKind.SubagentActive, snapshot.SessionActivities[subagentTask.Id].Kind);
+        Assert.Equal(Enum_SessionActivityKind.SuspectedStale, snapshot.SessionActivities[staleTask.Id].Kind);
+        Assert.DoesNotContain(dispatchWaiting.Id, snapshot.StaleSessionTaskIds);
+        Assert.DoesNotContain(subagentTask.Id, snapshot.StaleSessionTaskIds);
+        Assert.Contains(staleTask.Id, snapshot.StaleSessionTaskIds);
+
+        waitCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatchWait);
+    }
+
+    // 行为: AgentBoard/健康巡检对远端会话与子代理状态查询按间隔节流，避免频繁刷新
+    [Fact]
+    public async Task HealthMonitor_ThrottlesRemoteStatusAndSubagentQueries()
+    {
+        DateTimeOffset t0 = new(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+        TaskItem task = _boardService.CreateTask(new CreateTaskRequest { Title = "节流测试单", PublishImmediately = true });
+        _boardService.TryClaimNextQueuedTask(_ => true);
+        _boardService.BindExecutionContext(task.Id, "conv-throttle", "节流会话", "task/t-1", _tempDir);
+
+        _adapter.SessionStatusBySessionId["conv-throttle"] = new AdapterSessionStatus
+        {
+            RunState = Enum_SessionRunState.Running,
+            UpdateTimeUtc = t0.AddSeconds(-5),
+            OpenHint = "conv-throttle"
+        };
+
+        await _monitor.PollManagedSessionHealthAsync(t0, CancellationToken.None);
+        await _monitor.PollManagedSessionHealthAsync(t0.AddSeconds(10), CancellationToken.None);
+        Assert.Equal(1, _adapter.StatusQueryCount);
+
+        await _monitor.PollManagedSessionHealthAsync(t0.AddSeconds(35), CancellationToken.None);
+        Assert.Equal(2, _adapter.StatusQueryCount);
+    }
+
     private async Task<JsonDocument> CallMcpToolAsync(string toolName, object arguments)
     {
         string requestJson = JsonSerializer.Serialize(new
@@ -309,6 +395,9 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
         public bool IsAvailable => true;
         public string StatusSummary => "ok";
         public Enum_SessionRunState NextRunState { get; set; } = Enum_SessionRunState.Running;
+        public Dictionary<string, AdapterSessionStatus> SessionStatusBySessionId { get; } = [];
+        public Dictionary<string, AdapterSubagentActivity> SubagentBySessionId { get; } = [];
+        public int StatusQueryCount { get; private set; }
         public Func<CancellationToken, Task<AdapterLaunchResult>>? OnLaunchAsync { get; set; }
         public List<AdapterLaunchRequest> LaunchedRequests { get; } = [];
         public List<string> MergedSessionIds { get; } = [];
@@ -334,7 +423,18 @@ public sealed class SessionRecoveryAndTokenOptTests : IDisposable
 
         public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
         {
+            StatusQueryCount++;
+            if (SessionStatusBySessionId.TryGetValue(sessionId, out AdapterSessionStatus? custom))
+            {
+                return Task.FromResult(custom);
+            }
+
             return Task.FromResult(new AdapterSessionStatus { RunState = NextRunState, OpenHint = sessionId });
+        }
+
+        public Task<AdapterSubagentActivity?> GetSubagentActivityAsync(string parentSessionId, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(SubagentBySessionId.TryGetValue(parentSessionId, out AdapterSubagentActivity? subagent) ? subagent : null);
         }
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);

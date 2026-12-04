@@ -245,6 +245,26 @@ export interface TestQueueSnapshot {
   recentCompleted: TestRunRecord[];
 }
 
+export type SessionActivityKind =
+  | 'None'
+  | 'Active'
+  | 'WaitingTest'
+  | 'WaitingMerge'
+  | 'WaitingCollab'
+  | 'WaitingDispatch'
+  | 'SubagentActive'
+  | 'SuspectedStale'
+  | 'SessionNotFound';
+
+export interface SessionActivityStatus {
+  taskId: number;
+  kind: SessionActivityKind;
+  lastUpdateTimeUtc?: string | null;
+  subagentCount: number;
+  runningSubagentCount: number;
+  detail?: string | null;
+}
+
 export interface BoardPayload {
   snapshot: {
     repositoryName: string;
@@ -268,6 +288,7 @@ export interface BoardPayload {
     unreadMessageCounts: Record<string, number>;
     subtaskProgressByTaskId?: Record<string, SubtaskProgressSummary>;
     staleSessionTaskIds: number[];
+    sessionActivities?: Record<string, SessionActivityStatus>;
     generatedAtUtc: string;
   };
   adapters: Array<{ name: string; isAvailable: boolean; statusSummary: string }>;
@@ -310,6 +331,7 @@ export interface TaskDetailPayload {
   mergeWaiterConnected?: boolean;
   pendingMergeRetry?: boolean;
   isStaleSession?: boolean;
+  sessionActivity?: SessionActivityStatus | null;
   latestTestRun?: TestRunRecord | null;
 }
 

@@ -16,6 +16,8 @@ public interface IHarnessAdapter
     Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(false);
     Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<string>>([]);
+    Task<AdapterSubagentActivity?> GetSubagentActivityAsync(string parentSessionId, CancellationToken cancellationToken) =>
+        Task.FromResult<AdapterSubagentActivity?>(null);
     Task<bool> MarkSessionMergedAsync(string sessionId, long taskId, string? currentTitle, string mergedCommitHash, CancellationToken cancellationToken) => Task.FromResult(false);
     string BuildSessionOpenHint(string sessionId);
 }

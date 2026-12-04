@@ -3,6 +3,7 @@ import type {
   ActiveMergeStatus,
   MergeQueueEntrySnapshot,
   ScheduledTaskItem,
+  SessionActivityStatus,
   TaskCommitInspection,
   TaskDetailPayload,
   TaskItem
@@ -139,7 +140,8 @@ function updateDynamicSlots(
     collabWaiterConnected,
     mergeWaiterConnected,
     pendingMergeRetry,
-    isStaleSession
+    isStaleSession,
+    sessionActivity
   } = payload;
   const t = detail.task;
 
@@ -282,7 +284,8 @@ function updateDynamicSlots(
         ${waitingInfoRow}
         <div class="kv-k">关联会话</div>
         <div class="mono">
-          ${esc(t.sessionTitle || '-')}${liveSessionState ? ` [${esc(liveSessionState)}]` : ''}<br/>
+          ${esc(t.sessionTitle || '-')}${liveSessionState ? ` [${esc(liveSessionState)}]` : ''}${renderDetailActivityTag(sessionActivity)}<br/>
+          ${sessionActivity?.lastUpdateTimeUtc ? `<span class="text-muted">最近活跃：${esc(formatTime(sessionActivity.lastUpdateTimeUtc))}</span><br/>` : ''}
           ${sessionOpenHint ? `${esc(sessionOpenHint)} <button type="button" class="btn btn-xs" id="copySessionBtn">复制</button>` : '-'}
           ${extraSessionsHtml}
         </div>
@@ -711,4 +714,32 @@ function bindDynamicSlotEvents(
     showToast('已全部标为已确认');
     await callbacks.onRefresh();
   });
+}
+
+function renderDetailActivityTag(activity: SessionActivityStatus | null | undefined): string {
+  if (!activity || activity.kind === 'None') {
+    return '';
+  }
+
+  const titleAttr = activity.detail ? ` title="${esc(activity.detail)}"` : '';
+  switch (activity.kind) {
+    case 'WaitingTest':
+      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待测试</span>`;
+    case 'WaitingMerge':
+      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待合入</span>`;
+    case 'WaitingCollab':
+      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待协作</span>`;
+    case 'WaitingDispatch':
+      return ` <span class="tag tag-wait"${titleAttr}>⏳ 等待派发</span>`;
+    case 'SubagentActive':
+      return ` <span class="tag tag-branch"${titleAttr}>🤖 子代理活跃${activity.runningSubagentCount > 0 ? `(${activity.runningSubagentCount})` : ''}</span>`;
+    case 'SuspectedStale':
+      return ` <span class="tag tag-err"${titleAttr}>⚠ 会话疑卡住</span>`;
+    case 'SessionNotFound':
+      return ` <span class="tag tag-err"${titleAttr}>⚠ 会话已失联</span>`;
+    case 'Active':
+      return ` <span class="tag tag-hash"${titleAttr}>● 活跃</span>`;
+    default:
+      return '';
+  }
 }

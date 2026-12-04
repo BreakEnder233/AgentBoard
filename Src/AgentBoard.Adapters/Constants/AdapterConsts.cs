@@ -20,6 +20,7 @@ public static class AdapterConsts
     public const string PATH_UPDATE_CONVERSATION = "/product.v1.ConversationService/UpdateConversation";
     public const int LIST_CONVERSATIONS_PAGE_SIZE = 100;
     public const int LIST_CONVERSATIONS_MAX_PAGES = 5;
+    public const int LIST_SUBAGENTS_PAGE_SIZE = 50;
 
     public const string TAG_AGENT_BOARD = "agentboard";
     public const string TAG_PLAN_ONLY = "plan-only";

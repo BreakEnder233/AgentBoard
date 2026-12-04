@@ -358,6 +358,29 @@ public sealed class TaskExecutionCoordinator
         }
     }
 
+    public async Task<AdapterSubagentActivity?> TryGetSubagentActivityAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            return null;
+        }
+
+        try
+        {
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            if (!adapter.IsAvailable)
+            {
+                return null;
+            }
+
+            return await adapter.GetSubagentActivityAsync(task.SessionId, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<TaskItem> StartImplementationAsync(long taskId, bool launchNewSession, CancellationToken cancellationToken)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)

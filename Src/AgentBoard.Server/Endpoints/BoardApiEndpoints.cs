@@ -110,6 +110,7 @@ public static class BoardApiEndpoints
                 mergeWaiterConnected = mergeWaitHub.HasActiveWaiter(taskId),
                 pendingMergeRetry = mergeWaitHub.HasPendingRetry(taskId),
                 isStaleSession = boardService.Runtime.IsStaleSession(taskId),
+                sessionActivity = boardService.Runtime.GetSessionActivity(taskId),
                 latestTestRun = testQueueService.GetLatestRunForTask(taskId)
             });
         });

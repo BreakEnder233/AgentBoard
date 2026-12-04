@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
@@ -168,6 +169,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         Enum_SessionRunState runState = Enum_SessionRunState.Unknown;
         string? title = null;
         string? summary = null;
+        DateTimeOffset? updateTimeUtc = null;
         if (root.TryGetProperty("annotations", out JsonElement annotationsEl) &&
             annotationsEl.TryGetProperty("title", out JsonElement titleEl))
         {
@@ -185,6 +187,11 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
             {
                 summary = summaryEl.GetString();
             }
+
+            if (stateEl.TryGetProperty("updateTime", out JsonElement updateTimeEl))
+            {
+                updateTimeUtc = TryParseUpdateTimeUtc(updateTimeEl.GetString());
+            }
         }
 
         return new AdapterSessionStatus
@@ -192,7 +199,8 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
             RunState = runState,
             Title = string.IsNullOrWhiteSpace(title) ? summary : title,
             Summary = summary,
-            OpenHint = BuildSessionOpenHint(sessionId)
+            OpenHint = BuildSessionOpenHint(sessionId),
+            UpdateTimeUtc = updateTimeUtc
         };
     }
 
@@ -320,6 +328,74 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         return results;
     }
 
+    public async Task<AdapterSubagentActivity?> GetSubagentActivityAsync(string parentSessionId, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || string.IsNullOrWhiteSpace(parentSessionId))
+        {
+            return null;
+        }
+
+        Dictionary<string, object?> payload = new()
+        {
+            ["parentConversationId"] = parentSessionId,
+            ["pageSize"] = AdapterConsts.LIST_SUBAGENTS_PAGE_SIZE,
+            ["includeArchived"] = false
+        };
+
+        if (!string.IsNullOrWhiteSpace(info.ProjectId))
+        {
+            payload["projectId"] = info.ProjectId;
+        }
+
+        try
+        {
+            using JsonDocument responseDoc = await PostConnectAsync(info, AdapterConsts.PATH_LIST_CONVERSATIONS, payload, cancellationToken).ConfigureAwait(false);
+            JsonElement root = responseDoc.RootElement;
+            int totalCount = 0;
+            int runningCount = 0;
+            DateTimeOffset? latestUpdateTimeUtc = null;
+
+            if (root.TryGetProperty("conversations", out JsonElement convsEl) && convsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement convEl in convsEl.EnumerateArray())
+                {
+                    totalCount++;
+                    if (!convEl.TryGetProperty("state", out JsonElement stateEl))
+                    {
+                        continue;
+                    }
+
+                    if (stateEl.TryGetProperty("runState", out JsonElement runStateEl) &&
+                        ParseRunState(runStateEl.GetString()) == Enum_SessionRunState.Running)
+                    {
+                        runningCount++;
+                    }
+
+                    if (stateEl.TryGetProperty("updateTime", out JsonElement updateTimeEl))
+                    {
+                        DateTimeOffset? parsed = TryParseUpdateTimeUtc(updateTimeEl.GetString());
+                        if (parsed.HasValue && (!latestUpdateTimeUtc.HasValue || parsed.Value > latestUpdateTimeUtc.Value))
+                        {
+                            latestUpdateTimeUtc = parsed.Value;
+                        }
+                    }
+                }
+            }
+
+            return new AdapterSubagentActivity
+            {
+                TotalCount = totalCount,
+                RunningCount = runningCount,
+                LatestUpdateTimeUtc = latestUpdateTimeUtc
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<bool> MarkSessionMergedAsync(
         string sessionId,
         long taskId,
@@ -433,6 +509,22 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
 
         return body.Contains("not_found", StringComparison.OrdinalIgnoreCase) &&
                body.Contains("conversation", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static DateTimeOffset? TryParseUpdateTimeUtc(string? rawTimestamp)
+    {
+        if (string.IsNullOrWhiteSpace(rawTimestamp))
+        {
+            return null;
+        }
+
+        return DateTimeOffset.TryParse(
+            rawTimestamp,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out DateTimeOffset parsed)
+            ? parsed
+            : null;
     }
 
     private static Enum_SessionRunState ParseRunState(string? rawState)

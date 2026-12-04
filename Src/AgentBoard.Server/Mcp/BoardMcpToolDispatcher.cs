@@ -397,6 +397,7 @@ public sealed class BoardMcpToolDispatcher
             mergeWaiterConnected = _mergeWaitHub?.HasActiveWaiter(taskId) ?? false,
             pendingMergeRetry = _mergeWaitHub?.HasPendingRetry(taskId) ?? false,
             isStaleSession = _boardService.Runtime.IsStaleSession(taskId),
+            sessionActivity = _boardService.Runtime.GetSessionActivity(taskId),
             latestTestRun = _testQueueService?.GetLatestRunForTask(taskId)
         };
     }

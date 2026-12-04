@@ -23,5 +23,6 @@ public sealed class BoardSnapshot
     public IReadOnlyDictionary<long, int> UnreadMessageCounts { get; init; } = new Dictionary<long, int>();
     public IReadOnlyDictionary<long, SubtaskProgressSummary> SubtaskProgressByTaskId { get; init; } = new Dictionary<long, SubtaskProgressSummary>();
     public IReadOnlyList<long> StaleSessionTaskIds { get; init; } = [];
+    public IReadOnlyDictionary<long, SessionActivityStatus> SessionActivities { get; init; } = new Dictionary<long, SessionActivityStatus>();
     public required DateTimeOffset GeneratedAtUtc { get; init; }
 }
