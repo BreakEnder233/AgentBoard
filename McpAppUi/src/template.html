@@ -309,6 +309,16 @@
               </label>
             </div>
           </div>
+          <div class="field-row">
+            <label class="field" style="flex:3;min-width:210px;">
+              <span>前置检查命令（可选，0 Token 本地运行；留空则按默认模板直接建单）</span>
+              <textarea id="schPrecheckCommand" rows="2" class="mono" maxlength="4000" placeholder="例如：pwsh -File Tools/Check.ps1（输出 { hasIssues, summary, tasks } JSON）"></textarea>
+            </label>
+            <label class="field" style="flex:0 0 118px;min-width:105px;">
+              <span>检查超时 (秒)</span>
+              <input id="schPrecheckTimeout" type="number" min="5" max="1800" value="120" />
+            </label>
+          </div>
           <label class="field">
             <span>工单标题模板 *（支持 {date} / {time} / {datetime} / {run}）</span>
             <input id="schTitleTemplate" type="text" required maxlength="200" placeholder="例如：[每日巡检] {date} 自动化测试与质量扫描" />

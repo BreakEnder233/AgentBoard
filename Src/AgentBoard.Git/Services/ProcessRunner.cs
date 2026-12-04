@@ -65,6 +65,11 @@ public sealed class ProcessRunner : IProcessRunner
             timedOut = true;
             TryKillProcessTree(process);
         }
+        catch (OperationCanceledException)
+        {
+            TryKillProcessTree(process);
+            throw;
+        }
 
         string stdout = await SafeAwaitOutputAsync(stdoutTask).ConfigureAwait(false);
         string stderr = await SafeAwaitOutputAsync(stderrTask).ConfigureAwait(false);

@@ -1209,6 +1209,41 @@ body {
   margin-bottom: 8px;
 }
 .schedule-card-warn { border-color: var(--err); }
+.schedule-precheck-box {
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.schedule-precheck-box.is-healthy { border-color: color-mix(in srgb, var(--ok) 38%, transparent); }
+.schedule-precheck-box.is-triggered { border-color: color-mix(in srgb, var(--warn) 42%, transparent); }
+.schedule-precheck-box.is-failed { border-color: color-mix(in srgb, var(--err) 46%, transparent); background: color-mix(in srgb, var(--err) 7%, transparent); }
+.schedule-precheck-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.schedule-precheck-cmd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.schedule-precheck-summary {
+  color: var(--text);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 
 .subtask-row {
   display: flex;
@@ -2113,6 +2148,16 @@ body {
                 </select>
               </label>
             </div>
+          </div>
+          <div class="field-row">
+            <label class="field" style="flex:3;min-width:210px;">
+              <span>前置检查命令（可选，0 Token 本地运行；留空则按默认模板直接建单）</span>
+              <textarea id="schPrecheckCommand" rows="2" class="mono" maxlength="4000" placeholder="例如：pwsh -File Tools/Check.ps1（输出 { hasIssues, summary, tasks } JSON）"></textarea>
+            </label>
+            <label class="field" style="flex:0 0 118px;min-width:105px;">
+              <span>检查超时 (秒)</span>
+              <input id="schPrecheckTimeout" type="number" min="5" max="1800" value="120" />
+            </label>
           </div>
           <label class="field">
             <span>工单标题模板 *（支持 {date} / {time} / {datetime} / {run}）</span>

@@ -43,6 +43,8 @@ export interface TaskMessage {
   ackedAtUtc?: string | null;
 }
 
+export type PrecheckOutcome = 'None' | 'Healthy' | 'Triggered' | 'Failed';
+
 export interface ScheduledTaskItem {
   id: number;
   name: string;
@@ -60,6 +62,12 @@ export interface ScheduledTaskItem {
   verifyPreset: string;
   tagIds: number[];
   publishImmediately: boolean;
+  precheckCommand?: string | null;
+  precheckTimeoutSeconds: number;
+  lastPrecheckAtUtc?: string | null;
+  lastPrecheckOutcome: PrecheckOutcome | string;
+  lastPrecheckSummary?: string | null;
+  healthySkipCount: number;
   lastTaskId?: number | null;
   lastTaskStatus?: string | null;
   lastTriggeredAtUtc?: string | null;
@@ -78,7 +86,12 @@ export interface ScheduleTriggerResult {
   created: boolean;
   blockedByUnfinishedTask: boolean;
   createdTask?: TaskItem | null;
+  createdTasks?: TaskItem[];
   blockingTaskId?: number | null;
+  blockedTaskIds?: number[];
+  skippedIssueKeys?: string[];
+  precheckOutcome?: PrecheckOutcome | string;
+  precheckSummary?: string | null;
   message: string;
 }
 
@@ -86,6 +99,7 @@ export interface TaskItem {
   id: number;
   parentTaskId?: number | null;
   scheduledTaskId?: number | null;
+  scheduledIssueKey?: string | null;
   title: string;
   description: string;
   priority: number;

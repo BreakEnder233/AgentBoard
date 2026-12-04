@@ -36,6 +36,12 @@ public static class BoardCoreConsts
     public const int MIN_SCHEDULE_INTERVAL_MINUTES = 1;
     public const int MAX_SCHEDULE_INTERVAL_MINUTES = 43200;
     public const int DEFAULT_SCHEDULE_INTERVAL_MINUTES = 60;
+    public const int DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS = 120;
+    public const int MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS = 5;
+    public const int MAX_SCHEDULE_PRECHECK_TIMEOUT_SECONDS = 1800;
+    public const int MAX_PRECHECK_COMMAND_LENGTH = 4000;
+    public const int MAX_PRECHECK_SUMMARY_LENGTH = 1000;
+    public const int MAX_SCHEDULED_ISSUE_KEY_LENGTH = 120;
     public const int MAX_SUBTASK_DEPTH = 3;
     public const int MAX_SUBTASKS_PER_PARENT = 20;
     public const int DEFAULT_WAIT_TIMEOUT_SECONDS = 300;

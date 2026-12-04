@@ -264,3 +264,22 @@ export function confirmAction(
     okBtn.focus();
   });
 }
+
+export interface PrecheckOutcomeDisplay {
+  label: string;
+  tagClass: string;
+  boxClass: string;
+}
+
+export function describePrecheckOutcome(outcome?: string | null): PrecheckOutcomeDisplay {
+  switch (outcome) {
+    case 'Healthy':
+      return { label: '✓ 健康跳过', tagClass: 'tag-hash', boxClass: 'is-healthy' };
+    case 'Triggered':
+      return { label: '⚡ 已触发建单', tagClass: 'tag-warn', boxClass: 'is-triggered' };
+    case 'Failed':
+      return { label: '✕ 检查失败', tagClass: 'tag-err', boxClass: 'is-failed' };
+    default:
+      return { label: '待首次检查', tagClass: '', boxClass: '' };
+  }
+}

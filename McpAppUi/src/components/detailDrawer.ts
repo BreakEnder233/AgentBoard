@@ -13,6 +13,7 @@ import {
   STAGE_COLORS,
   STATUS_LABELS,
   copyTextWithToast,
+  describePrecheckOutcome,
   esc,
   formatCountdown,
   formatDuration,
@@ -252,7 +253,14 @@ function updateDynamicSlots(
 
   const sourceSchedule = t.scheduledTaskId ? ctx.schedules.find(s => s.id === t.scheduledTaskId) : null;
   const scheduleRowHtml = t.scheduledTaskId
-    ? `<div class="kv-k">来源定时</div><div><span class="tag tag-schedule">⏱ ${esc(sourceSchedule ? `${sourceSchedule.name} (#${sourceSchedule.id})` : `定时任务 #${t.scheduledTaskId}`)}</span></div>`
+    ? `
+      <div class="kv-k">来源定时</div>
+      <div>
+        <span class="tag tag-schedule">⏱ ${esc(sourceSchedule ? `${sourceSchedule.name} (#${sourceSchedule.id})` : `定时任务 #${t.scheduledTaskId}`)}</span>
+        ${t.scheduledIssueKey ? `<span class="tag tag-parent">问题类型：${esc(t.scheduledIssueKey)}</span>` : ''}
+        ${renderSourceSchedulePrecheckHtml(sourceSchedule)}
+      </div>
+    `
     : '';
 
   const mergeWaitRow = t.status === 'MergeQueued'
@@ -742,4 +750,35 @@ function renderDetailActivityTag(activity: SessionActivityStatus | null | undefi
     default:
       return '';
   }
+}
+
+function renderSourceSchedulePrecheckHtml(schedule: ScheduledTaskItem | null | undefined): string {
+  if (!schedule) {
+    return '';
+  }
+
+  const hasPrecheckConfig = Boolean(schedule.precheckCommand && schedule.precheckCommand.trim());
+  const hasPrecheckState = schedule.lastPrecheckOutcome && schedule.lastPrecheckOutcome !== 'None';
+  if (!hasPrecheckConfig && !hasPrecheckState && (schedule.healthySkipCount || 0) <= 0) {
+    return '';
+  }
+
+  const meta = describePrecheckOutcome(schedule.lastPrecheckOutcome);
+  const checkedAtText = schedule.lastPrecheckAtUtc ? ` · ${formatTime(schedule.lastPrecheckAtUtc)}` : '';
+  const summaryText = schedule.lastPrecheckSummary
+    ? `<div class="schedule-precheck-summary" style="margin-top:3px;">${esc(schedule.lastPrecheckSummary)}</div>`
+    : '';
+
+  return `
+    <div class="schedule-precheck-box ${meta.boxClass}" style="margin-top:5px;">
+      <div class="schedule-precheck-head">
+        <span>
+          <span class="tag ${meta.tagClass}">${esc(meta.label)}</span>
+          <span class="tag">健康跳过 ${schedule.healthySkipCount || 0} 次</span>
+        </span>
+        <span class="text-muted">最近检查${esc(checkedAtText || '：-')}</span>
+      </div>
+      ${summaryText}
+    </div>
+  `;
 }

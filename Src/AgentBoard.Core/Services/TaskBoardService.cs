@@ -1772,10 +1772,19 @@ public sealed class TaskBoardService
             ? request.VerifyPreset.Trim()
             : inheritedPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT;
 
+        string? normalizedIssueKey = string.IsNullOrWhiteSpace(request.ScheduledIssueKey)
+            ? null
+            : request.ScheduledIssueKey.Trim();
+        if (normalizedIssueKey is not null && normalizedIssueKey.Length > BoardCoreConsts.MAX_SCHEDULED_ISSUE_KEY_LENGTH)
+        {
+            normalizedIssueKey = normalizedIssueKey[..BoardCoreConsts.MAX_SCHEDULED_ISSUE_KEY_LENGTH];
+        }
+
         TaskItem item = new()
         {
             ParentTaskId = request.ParentTaskId,
             ScheduledTaskId = request.ScheduledTaskId,
+            ScheduledIssueKey = normalizedIssueKey,
             Title = request.Title.Trim(),
             Description = request.Description.Trim(),
             Priority = request.Priority,

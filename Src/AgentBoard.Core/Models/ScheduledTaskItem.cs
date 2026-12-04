@@ -21,6 +21,12 @@ public sealed class ScheduledTaskItem
     public string VerifyPreset { get; set; } = BoardCoreConsts.VERIFY_PRESET_DEFAULT;
     public List<long> TagIds { get; set; } = [];
     public bool PublishImmediately { get; set; } = true;
+    public string? PrecheckCommand { get; set; }
+    public int PrecheckTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS;
+    public DateTimeOffset? LastPrecheckAtUtc { get; set; }
+    public Enum_PrecheckOutcome LastPrecheckOutcome { get; set; } = Enum_PrecheckOutcome.None;
+    public string? LastPrecheckSummary { get; set; }
+    public int HealthySkipCount { get; set; }
     public long? LastTaskId { get; set; }
     public Enum_TaskStatus? LastTaskStatus { get; set; }
     public DateTimeOffset? LastTriggeredAtUtc { get; set; }

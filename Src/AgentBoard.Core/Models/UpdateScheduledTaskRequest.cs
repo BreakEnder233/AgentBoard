@@ -19,4 +19,7 @@ public sealed class UpdateScheduledTaskRequest
     public string? VerifyPreset { get; set; }
     public List<long>? TagIds { get; set; }
     public bool? PublishImmediately { get; set; }
+    public string? PrecheckCommand { get; set; }
+    public bool ClearPrecheckCommand { get; set; }
+    public int? PrecheckTimeoutSeconds { get; set; }
 }

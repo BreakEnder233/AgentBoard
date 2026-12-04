@@ -1,6 +1,6 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, ScheduledTaskItem } from '../types';
-import { STATUS_LABELS, buildFlatTagTree, esc, formatTime, showToast } from '../utils';
+import { STATUS_LABELS, buildFlatTagTree, describePrecheckOutcome, esc, formatTime, showToast } from '../utils';
 
 export interface ScheduleModalController {
   open(boardState: BoardPayload): void;
@@ -24,6 +24,8 @@ export function createScheduleModal(
   const inInterval = document.getElementById('schIntervalMinutes') as HTMLInputElement;
   const inCron = document.getElementById('schCronExpr') as HTMLInputElement;
   const inCronPreset = document.getElementById('schCronPreset') as HTMLSelectElement;
+  const inPrecheckCommand = document.getElementById('schPrecheckCommand') as HTMLTextAreaElement;
+  const inPrecheckTimeout = document.getElementById('schPrecheckTimeout') as HTMLInputElement;
   const inTitleTpl = document.getElementById('schTitleTemplate') as HTMLInputElement;
   const inDesc = document.getElementById('schDesc') as HTMLTextAreaElement;
   const inPriority = document.getElementById('schPriority') as HTMLInputElement;
@@ -108,6 +110,8 @@ export function createScheduleModal(
     inInterval.value = '60';
     inCron.value = '0 9 * * *';
     inCronPreset.value = '';
+    inPrecheckCommand.value = '';
+    inPrecheckTimeout.value = '120';
     inPriority.value = '50';
     inMode.value = 'AutoImplement';
     inAutoMerge.value = currentBoard?.config.autoMergeByDefault === false ? 'false' : 'true';
@@ -126,6 +130,8 @@ export function createScheduleModal(
     inInterval.value = String(item.intervalMinutes || 60);
     inCron.value = item.cronExpression || '0 9 * * *';
     inCronPreset.value = '';
+    inPrecheckCommand.value = item.precheckCommand || '';
+    inPrecheckTimeout.value = String(item.precheckTimeoutSeconds || 120);
     inTitleTpl.value = item.taskTitleTemplate;
     inDesc.value = item.taskDescription || '';
     inPriority.value = String(item.priority);
@@ -147,6 +153,40 @@ export function createScheduleModal(
     return `每 ${mins} 分钟`;
   };
 
+  const renderPrecheckSection = (item: ScheduledTaskItem): string => {
+    const hasPrecheckConfig = Boolean(item.precheckCommand && item.precheckCommand.trim());
+    const hasPrecheckState = item.lastPrecheckOutcome && item.lastPrecheckOutcome !== 'None';
+    if (!hasPrecheckConfig && !hasPrecheckState && (item.healthySkipCount || 0) <= 0) {
+      return '';
+    }
+
+    const meta = describePrecheckOutcome(item.lastPrecheckOutcome);
+    const timeoutText = `${item.precheckTimeoutSeconds || 120}s`;
+    const checkedTimeHtml = item.lastPrecheckAtUtc
+      ? `<span class="text-muted">最近检查：${esc(formatTime(item.lastPrecheckAtUtc))}</span>`
+      : '';
+    const cmdHtml = hasPrecheckConfig
+      ? `<div class="schedule-precheck-cmd" title="${esc(item.precheckCommand)}">命令 (${timeoutText})：${esc(item.precheckCommand)}</div>`
+      : '';
+    const summaryHtml = item.lastPrecheckSummary
+      ? `<div class="schedule-precheck-summary" title="${esc(item.lastPrecheckSummary)}">${esc(item.lastPrecheckSummary)}</div>`
+      : '';
+
+    return `
+      <div class="schedule-precheck-box ${meta.boxClass}">
+        <div class="schedule-precheck-head">
+          <span>
+            <span class="tag ${meta.tagClass}">${esc(meta.label)}</span>
+            <span class="tag">健康跳过 ${item.healthySkipCount || 0} 次</span>
+          </span>
+          ${checkedTimeHtml}
+        </div>
+        ${cmdHtml}
+        ${summaryHtml}
+      </div>
+    `;
+  };
+
   const renderList = () => {
     if (!currentBoard) return;
     const schedules = currentBoard.snapshot.scheduledTasks || [];
@@ -158,10 +198,13 @@ export function createScheduleModal(
     listEl.innerHTML = schedules.map(item => {
       const lastStatusText = item.lastTaskStatus ? (STATUS_LABELS[item.lastTaskStatus] || item.lastTaskStatus) : '已移除';
       const isBlocking = Boolean(item.lastTaskId && item.lastTaskStatus && !['Done', 'Cancelled'].includes(item.lastTaskStatus));
+      const hasPrecheck = Boolean(item.precheckCommand && item.precheckCommand.trim());
+      const precheckOutcomeMeta = describePrecheckOutcome(item.lastPrecheckOutcome);
       const lastTaskHtml = item.lastTaskId
         ? `<button type="button" class="link-chip" data-jump-sch-task="${item.lastTaskId}">上次工单 #${item.lastTaskId} [${esc(lastStatusText)}]</button>`
-        : '<span class="task-id">尚未触发过</span>';
+        : '<span class="task-id">尚未触发建单</span>';
 
+      const precheckSectionHtml = renderPrecheckSection(item);
       const warningBanner = item.hasOverlapWarning
         ? `
           <div class="banner banner-err" style="margin-top:6px;">
@@ -175,29 +218,38 @@ export function createScheduleModal(
         `
         : '';
 
+      const precheckBadgeHtml = hasPrecheck || (item.lastPrecheckOutcome && item.lastPrecheckOutcome !== 'None')
+        ? `<span class="tag ${precheckOutcomeMeta.tagClass}">${esc(precheckOutcomeMeta.label)}</span>`
+        : '';
+      const skipCounterText = hasPrecheck || (item.healthySkipCount || 0) > 0
+        ? ` · 健康跳过 ${item.healthySkipCount || 0} 次`
+        : '';
+
       return `
-        <div class="schedule-card ${item.hasOverlapWarning ? 'schedule-card-warn' : ''}">
+        <div class="schedule-card ${item.hasOverlapWarning || item.lastPrecheckOutcome === 'Failed' ? 'schedule-card-warn' : ''}">
           <div class="card-top">
             <div>
               <strong>${esc(item.name)}</strong>
               <span class="tag ${item.enabled ? 'tag-hash' : ''}">${item.enabled ? '运行中' : '已停用'}</span>
               <span class="tag tag-schedule">${esc(describeRule(item))}</span>
-              ${isBlocking ? '<span class="tag tag-warn">上个工单进行中</span>' : ''}
+              ${precheckBadgeHtml}
+              ${!hasPrecheck && isBlocking ? '<span class="tag tag-warn">上个工单进行中</span>' : ''}
             </div>
-            <span class="task-id">#${item.id} · 累计 ${item.triggerCount} 次</span>
+            <span class="task-id">#${item.id} · 建单 ${item.triggerCount} 次${skipCounterText}</span>
           </div>
           <div class="task-id" style="margin-bottom:5px;">
-            工单标题：${esc(item.taskTitleTemplate)} · ${esc(item.model)} · P${item.priority}
+            默认标题：${esc(item.taskTitleTemplate)} · ${esc(item.model)} · P${item.priority}
           </div>
           <div class="task-id" style="margin-bottom:6px;">
             下次触发：<strong>${item.enabled ? esc(formatTime(item.nextRunAtUtc)) : '已停用'}</strong>
-            ${item.lastTriggeredAtUtc ? ` · 上次触发：${esc(formatTime(item.lastTriggeredAtUtc))}` : ''}
+            ${item.lastTriggeredAtUtc ? ` · 上次建单：${esc(formatTime(item.lastTriggeredAtUtc))}` : ''}
           </div>
+          ${precheckSectionHtml}
           <div class="action-bar" style="justify-content:space-between;">
             <div>${lastTaskHtml}</div>
             <div class="action-bar">
               <button type="button" class="btn btn-sm" data-toggle-sch="${item.id}" data-next-enabled="${item.enabled ? 'false' : 'true'}">${item.enabled ? '停用' : '启用'}</button>
-              <button type="button" class="btn btn-sm" data-trigger-sch="${item.id}">立即触发</button>
+              <button type="button" class="btn btn-sm" data-trigger-sch="${item.id}">${hasPrecheck ? '立即体检' : '立即触发'}</button>
               <button type="button" class="btn btn-sm" data-edit-sch="${item.id}">编辑</button>
               <button type="button" class="btn btn-danger btn-sm" data-del-sch="${item.id}">删除</button>
             </div>
@@ -235,13 +287,19 @@ export function createScheduleModal(
     listEl.querySelectorAll<HTMLButtonElement>('[data-trigger-sch]').forEach(btn => {
       btn.onclick = () => {
         const id = Number(btn.dataset.triggerSch);
+        const origText = btn.textContent || '立即触发';
+        btn.disabled = true;
+        btn.textContent = '执行中…';
         void (async () => {
           try {
             const res = await transport.triggerScheduleNow(id);
-            showToast(res.message || (res.created ? '已触发创建工单' : '上次工单未完成，已拦截创建'));
+            showToast(res.message || (res.created ? '已触发创建工单' : '检查完成'));
             await onChanged();
           } catch (err) {
             showToast(`触发失败：${(err as Error).message}`);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = origText;
           }
         })();
       };
@@ -301,6 +359,12 @@ export function createScheduleModal(
     ev.preventDefault();
     void (async () => {
       try {
+        const precheckCommand = inPrecheckCommand.value.trim();
+        const parsedTimeout = Number(inPrecheckTimeout.value);
+        const precheckTimeoutSeconds = Number.isFinite(parsedTimeout) && inPrecheckTimeout.value.trim() !== ''
+          ? Math.round(parsedTimeout)
+          : 120;
+
         const payload: Record<string, unknown> = {
           name: inName.value.trim(),
           enabled: inEnabled.checked,
@@ -316,7 +380,10 @@ export function createScheduleModal(
           model: inModel.value,
           verifyPreset: inPreset.value,
           tagIds: [...selectedTagIds],
-          publishImmediately: inPublish.checked
+          publishImmediately: inPublish.checked,
+          precheckCommand: precheckCommand || null,
+          clearPrecheckCommand: editingScheduleId !== null && !precheckCommand,
+          precheckTimeoutSeconds
         };
 
         if (editingScheduleId !== null) {

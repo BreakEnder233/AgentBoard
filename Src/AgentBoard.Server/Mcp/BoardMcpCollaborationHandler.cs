@@ -273,7 +273,7 @@ internal sealed class BoardMcpCollaborationHandler
         return new { deleted = true, tagId };
     }
 
-    public object HandleManageSchedules(JsonElement args)
+    public async Task<object> HandleManageSchedulesAsync(JsonElement args, CancellationToken cancellationToken)
     {
         ScheduledTaskService service = _scheduledTaskService ?? throw new InvalidOperationException("定时任务服务未启用。");
         string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
@@ -296,7 +296,9 @@ internal sealed class BoardMcpCollaborationHandler
                 Model = McpJsonArgReader.GetString(args, "model"),
                 VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
                 TagIds = McpJsonArgReader.GetLongList(args, "tagIds"),
-                PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? true
+                PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? true,
+                PrecheckCommand = McpJsonArgReader.GetString(args, "precheckCommand"),
+                PrecheckTimeoutSeconds = McpJsonArgReader.GetInt(args, "precheckTimeoutSeconds") ?? BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS
             }),
             "update" => UpdateSchedule(service, args),
             "delete" => new
@@ -307,7 +309,9 @@ internal sealed class BoardMcpCollaborationHandler
             "toggle" => service.SetEnabled(
                 McpJsonArgReader.RequireLong(args, "scheduleId"),
                 McpJsonArgReader.GetBool(args, "enabled") ?? true),
-            "trigger_now" => service.TriggerNow(McpJsonArgReader.RequireLong(args, "scheduleId")),
+            "trigger_now" => await service
+                .TriggerNowAsync(McpJsonArgReader.RequireLong(args, "scheduleId"), cancellationToken: cancellationToken)
+                .ConfigureAwait(false),
             "clear_warning" => service.ClearOverlapWarning(McpJsonArgReader.RequireLong(args, "scheduleId")),
             _ => throw new ArgumentException($"不支持的定时任务操作：{action}")
         };
@@ -342,7 +346,10 @@ internal sealed class BoardMcpCollaborationHandler
             Model = McpJsonArgReader.GetString(args, "model"),
             VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
             TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
-            PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately")
+            PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately"),
+            PrecheckCommand = McpJsonArgReader.GetString(args, "precheckCommand"),
+            ClearPrecheckCommand = McpJsonArgReader.GetBool(args, "clearPrecheckCommand") ?? false,
+            PrecheckTimeoutSeconds = McpJsonArgReader.GetInt(args, "precheckTimeoutSeconds")
         });
     }
 }

@@ -9,6 +9,7 @@ public sealed class CreateTaskRequest
     public string Description { get; set; } = string.Empty;
     public long? ParentTaskId { get; set; }
     public long? ScheduledTaskId { get; set; }
+    public string? ScheduledIssueKey { get; set; }
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
     public bool? AutoMerge { get; set; }

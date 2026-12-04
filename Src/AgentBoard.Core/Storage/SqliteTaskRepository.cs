@@ -14,7 +14,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
-        LastMergeConflictBaseHash, UpstreamConflictRetryCount
+        LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey
         """;
 
     private readonly string _connectionString;
@@ -78,7 +78,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     ArchivedAtUtc TEXT NULL,
                     SessionIdsJson TEXT NULL,
                     LastMergeConflictBaseHash TEXT NULL,
-                    UpstreamConflictRetryCount INTEGER NOT NULL DEFAULT 0
+                    UpstreamConflictRetryCount INTEGER NOT NULL DEFAULT 0,
+                    ScheduledIssueKey TEXT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS TaskDependencies (
@@ -181,6 +182,12 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     OverlapWarningMessage TEXT NULL,
                     OverlapWarningAtUtc TEXT NULL,
                     SkippedCount INTEGER NOT NULL DEFAULT 0,
+                    PrecheckCommand TEXT NULL,
+                    PrecheckTimeoutSeconds INTEGER NOT NULL DEFAULT 120,
+                    LastPrecheckAtUtc TEXT NULL,
+                    LastPrecheckOutcome INTEGER NOT NULL DEFAULT 0,
+                    LastPrecheckSummary TEXT NULL,
+                    HealthySkipCount INTEGER NOT NULL DEFAULT 0,
                     CreatedAtUtc TEXT NOT NULL,
                     UpdatedAtUtc TEXT NOT NULL
                 );
@@ -238,6 +245,20 @@ public sealed class SqliteTaskRepository : ITaskRepository
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "SessionIdsJson", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "LastMergeConflictBaseHash", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "UpstreamConflictRetryCount", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ScheduledIssueKey", "TEXT NULL");
+
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "PrecheckCommand", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "PrecheckTimeoutSeconds", "INTEGER NOT NULL DEFAULT 120");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "LastPrecheckAtUtc", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "LastPrecheckOutcome", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "LastPrecheckSummary", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "HealthySkipCount", "INTEGER NOT NULL DEFAULT 0");
+
+            using (SqliteCommand indexCmd = connection.CreateCommand())
+            {
+                indexCmd.CommandText = "CREATE INDEX IF NOT EXISTS IX_Tasks_ScheduledTask_IssueKey ON Tasks(ScheduledTaskId, ScheduledIssueKey);";
+                indexCmd.ExecuteNonQuery();
+            }
 
             BackfillMissingStageSpans(connection);
         }
@@ -385,7 +406,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
                         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
                         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
-                        LastMergeConflictBaseHash, UpstreamConflictRetryCount
+                        LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -393,7 +414,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         $mergedCommitHash, $deliveredBranchHash, $baselineCommitHash, $autoCompleteOnIdlePush,
                         $lastError, $retryCount, $waitingSinceUtc, $waitTimeoutAtUtc, $waitingForTaskIdsJson,
                         $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc, $scheduledTaskId, $isArchived, $archivedAtUtc, $sessionIdsJson,
-                        $lastMergeConflictBaseHash, $upstreamConflictRetryCount
+                        $lastMergeConflictBaseHash, $upstreamConflictRetryCount, $scheduledIssueKey
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -454,7 +475,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         ArchivedAtUtc = $archivedAtUtc,
                         SessionIdsJson = $sessionIdsJson,
                         LastMergeConflictBaseHash = $lastMergeConflictBaseHash,
-                        UpstreamConflictRetryCount = $upstreamConflictRetryCount
+                        UpstreamConflictRetryCount = $upstreamConflictRetryCount,
+                        ScheduledIssueKey = $scheduledIssueKey
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -820,6 +842,7 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$sessionIdsJson", (object?)sessionIdsJson ?? DBNull.Value);
         command.Parameters.AddWithValue("$lastMergeConflictBaseHash", (object?)item.LastMergeConflictBaseHash ?? DBNull.Value);
         command.Parameters.AddWithValue("$upstreamConflictRetryCount", item.UpstreamConflictRetryCount);
+        command.Parameters.AddWithValue("$scheduledIssueKey", (object?)item.ScheduledIssueKey ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -910,7 +933,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
             IsArchived = reader.GetInt32(35) != 0,
             ArchivedAtUtc = reader.IsDBNull(36) ? null : DateTimeOffset.Parse(reader.GetString(36)),
             LastMergeConflictBaseHash = reader.IsDBNull(38) ? null : reader.GetString(38),
-            UpstreamConflictRetryCount = reader.GetInt32(39)
+            UpstreamConflictRetryCount = reader.GetInt32(39),
+            ScheduledIssueKey = reader.IsDBNull(40) ? null : reader.GetString(40)
         };
     }
 }

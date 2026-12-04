@@ -252,7 +252,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_list_messages" => _collabHandler.HandleListMessages(args),
                 "board_force_wake" => _collabHandler.HandleForceWake(args),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
-                "board_manage_schedules" => _collabHandler.HandleManageSchedules(args),
+                "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_run_tests" => _testHandler.HandleRunTests(args),
                 "board_get_test_queue" => _testHandler.HandleGetTestQueue(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
@@ -348,6 +348,8 @@ public sealed class BoardMcpToolDispatcher
             {
                 item.Id,
                 item.ParentTaskId,
+                item.ScheduledTaskId,
+                item.ScheduledIssueKey,
                 item.Title,
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
@@ -613,6 +615,8 @@ public sealed class BoardMcpToolDispatcher
             {
                 item.Id,
                 item.ParentTaskId,
+                item.ScheduledTaskId,
+                item.ScheduledIssueKey,
                 item.Title,
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),

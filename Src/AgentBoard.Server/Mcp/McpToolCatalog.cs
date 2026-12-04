@@ -577,7 +577,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_schedules",
-                description = "管理定时任务（按固定间隔或 5 段 Cron 表达式定时创建工单；若上次工单未完成会自动拦截并在看板留下警告标识）。支持 list / create / update / delete / toggle / trigger_now / clear_warning。",
+                description = "管理定时任务（按固定间隔或 5 段 Cron 表达式定时创建工单；支持配置本地前置检查命令 PrecheckCommand，健康时 0 Token 静默跳过，发现问题时按标准化 JSON 协议按问题类型分模型建单并按类型防重；未配置前置检查时上单未完成自动拦截）。支持 list / create / update / delete / toggle / trigger_now / clear_warning。",
                 inputSchema = new
                 {
                     type = "object",
@@ -590,8 +590,8 @@ public static class McpToolCatalog
                         scheduleKind = new { type = "string", @enum = new[] { "Interval", "Cron" }, description = "调度类型：Interval=固定分钟间隔；Cron=标准 5 段 Cron（按本机时区）" },
                         intervalMinutes = new { type = "integer", description = "固定间隔分钟数（1-43200）" },
                         cronExpression = new { type = "string", description = "5 段 Cron 表达式（分 时 日 月 周，如 0 9 * * *）" },
-                        taskTitleTemplate = new { type = "string", description = "工单标题模板（支持 {date}/{time}/{datetime}/{run} 占位符）" },
-                        taskDescription = new { type = "string", description = "工单详细说明与验收标准" },
+                        taskTitleTemplate = new { type = "string", description = "工单标题模板（支持 {date}/{time}/{datetime}/{run} 占位符；开启前置检查时作为默认回退标题）" },
+                        taskDescription = new { type = "string", description = "工单详细说明与验收标准（开启前置检查时作为默认回退说明）" },
                         priority = new { type = "integer", description = "优先级（0-1000）" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
                         autoMerge = new { type = "boolean" },
@@ -599,7 +599,10 @@ public static class McpToolCatalog
                         model = new { type = "string" },
                         verifyPreset = new { type = "string" },
                         tagIds = new { type = "array", items = new { type = "integer" } },
-                        publishImmediately = new { type = "boolean", description = "创建工单后是否立即发布进入调度（默认 true）" }
+                        publishImmediately = new { type = "boolean", description = "创建工单后是否立即发布进入调度（默认 true）" },
+                        precheckCommand = new { type = "string", description = "可选：本地前置检查命令（定时到期后先以 0 Token 执行，输出标准协议 JSON；留空则沿用直接建单）" },
+                        clearPrecheckCommand = new { type = "boolean", description = "更新时设为 true 可清空已配置的前置检查命令" },
+                        precheckTimeoutSeconds = new { type = "integer", description = "前置检查命令超时秒数（默认 120，范围 5-1800）" }
                     }
                 }
             },

@@ -7,7 +7,8 @@ using AgentBoard.Core.Storage;
 namespace AgentBoard.Core.Services;
 
 /// <summary>
-/// 定时任务管理与调度执行服务：负责定时创建工单，并在上个工单未完成时拦截创建并记录警告标识。
+/// 定时任务管理与调度执行服务：支持直接按模板建单（上单未完成时拦截告警），
+/// 也支持先在锁外执行本地前置检查命令，再按问题类型动态选模型建单并按类型防重。
 /// </summary>
 public sealed class ScheduledTaskService
 {
@@ -18,7 +19,10 @@ public sealed class ScheduledTaskService
     private readonly BoardChangeNotifier _notifier;
     private readonly TagService? _tagService;
     private readonly TimeZoneInfo _timeZone;
+    private readonly IScheduledPrecheckRunner? _precheckRunner;
+    private readonly ScheduledPrecheckApplier _precheckApplier;
     private readonly Lock _syncLock = new();
+    private readonly HashSet<long> _inFlightScheduleIds = [];
 
     public ScheduledTaskService(
         IScheduledTaskRepository scheduleRepository,
@@ -27,7 +31,8 @@ public sealed class ScheduledTaskService
         BoardProjectConfig config,
         BoardChangeNotifier notifier,
         TagService? tagService = null,
-        TimeZoneInfo? timeZone = null)
+        TimeZoneInfo? timeZone = null,
+        IScheduledPrecheckRunner? precheckRunner = null)
     {
         _scheduleRepository = scheduleRepository;
         _taskRepository = taskRepository;
@@ -36,6 +41,8 @@ public sealed class ScheduledTaskService
         _notifier = notifier;
         _tagService = tagService;
         _timeZone = timeZone ?? TimeZoneInfo.Local;
+        _precheckRunner = precheckRunner;
+        _precheckApplier = new ScheduledPrecheckApplier(scheduleRepository, taskRepository, boardService, tagService, _timeZone);
     }
 
     public IReadOnlyList<ScheduledTaskItem> GetAllSchedules()
@@ -73,6 +80,9 @@ public sealed class ScheduledTaskService
         ValidateNameAndTemplate(request.Name, request.TaskTitleTemplate, request.Priority);
         ScheduleExpressionParser.Validate(request.ScheduleKind, request.IntervalMinutes, request.CronExpression);
 
+        string? precheckCommand = NormalizePrecheckCommand(request.PrecheckCommand);
+        ValidatePrecheckSettings(precheckCommand, request.PrecheckTimeoutSeconds);
+
         List<long> distinctTags = request.TagIds.Distinct().ToList();
         _tagService?.EnsureTagsExist(distinctTags);
         (string? inheritedModel, string? inheritedPreset) = _tagService is not null
@@ -103,6 +113,8 @@ public sealed class ScheduledTaskService
             VerifyPreset = !string.IsNullOrWhiteSpace(request.VerifyPreset) ? request.VerifyPreset.Trim() : inheritedPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT,
             TagIds = distinctTags,
             PublishImmediately = request.PublishImmediately,
+            PrecheckCommand = precheckCommand,
+            PrecheckTimeoutSeconds = request.PrecheckTimeoutSeconds,
             NextRunAtUtc = nextRunAtUtc,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
@@ -134,6 +146,14 @@ public sealed class ScheduledTaskService
             int nextInterval = request.IntervalMinutes ?? schedule.IntervalMinutes;
             string? nextCron = request.CronExpression is not null ? request.CronExpression.Trim() : schedule.CronExpression;
             ScheduleExpressionParser.Validate(nextKind, nextInterval, nextCron);
+
+            string? nextPrecheckCmd = request.ClearPrecheckCommand
+                ? null
+                : request.PrecheckCommand is not null
+                    ? NormalizePrecheckCommand(request.PrecheckCommand)
+                    : schedule.PrecheckCommand;
+            int nextPrecheckTimeout = request.PrecheckTimeoutSeconds ?? schedule.PrecheckTimeoutSeconds;
+            ValidatePrecheckSettings(nextPrecheckCmd, nextPrecheckTimeout);
 
             bool scheduleRuleChanged =
                 nextKind != schedule.ScheduleKind ||
@@ -187,6 +207,8 @@ public sealed class ScheduledTaskService
             {
                 schedule.PublishImmediately = request.PublishImmediately.Value;
             }
+            schedule.PrecheckCommand = nextPrecheckCmd;
+            schedule.PrecheckTimeoutSeconds = nextPrecheckTimeout;
 
             if (!schedule.Enabled)
             {
@@ -254,24 +276,92 @@ public sealed class ScheduledTaskService
 
     public ScheduleTriggerResult TriggerNow(long scheduleId, DateTimeOffset? nowUtc = null)
     {
-        ScheduleTriggerResult result;
-        lock (_syncLock)
-        {
-            ScheduledTaskItem schedule = RequireSchedule(scheduleId);
-            DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
-            result = ExecuteTriggerUnderLock(schedule, now, isScheduledTick: false);
-        }
+        return TriggerNowAsync(scheduleId, nowUtc, CancellationToken.None).GetAwaiter().GetResult();
+    }
 
-        _notifier.NotifyChanged(result.Created
-            ? $"schedule_triggered:{scheduleId}"
-            : $"schedule_overlap_warning:{scheduleId}");
-        return result;
+    public async Task<ScheduleTriggerResult> TriggerNowAsync(
+        long scheduleId,
+        DateTimeOffset? nowUtc = null,
+        CancellationToken cancellationToken = default)
+    {
+        ScheduleTriggerResult? result = await ExecuteTriggerCoreAsync(
+            scheduleId,
+            nowUtc,
+            isScheduledTick: false,
+            alreadyClaimed: false,
+            notifyOnComplete: true,
+            cancellationToken).ConfigureAwait(false);
+
+        return result ?? throw new KeyNotFoundException($"找不到定时任务 #{scheduleId}。");
     }
 
     public IReadOnlyList<ScheduleTriggerResult> ProcessDueSchedules(DateTimeOffset? nowUtc = null)
     {
-        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        return ProcessDueSchedulesAsync(nowUtc, CancellationToken.None).GetAwaiter().GetResult();
+    }
+
+    public async Task<IReadOnlyList<ScheduleTriggerResult>> ProcessDueSchedulesAsync(
+        DateTimeOffset? nowUtc = null,
+        CancellationToken cancellationToken = default)
+    {
+        DateTimeOffset effectiveNow = nowUtc ?? DateTimeOffset.UtcNow;
+        IReadOnlyList<long> dueIds = ClaimDueScheduleIdsForTick(effectiveNow);
+        if (dueIds.Count == 0)
+        {
+            return [];
+        }
+
         List<ScheduleTriggerResult> results = [];
+        if (dueIds.Count == 1)
+        {
+            ScheduleTriggerResult? single = await ExecuteTriggerCoreAsync(
+                dueIds[0],
+                nowUtc,
+                isScheduledTick: true,
+                alreadyClaimed: true,
+                notifyOnComplete: false,
+                cancellationToken).ConfigureAwait(false);
+            if (single is not null)
+            {
+                results.Add(single);
+            }
+        }
+        else
+        {
+            Task<ScheduleTriggerResult?>[] tasks = dueIds
+                .Select(id => ExecuteTriggerCoreAsync(
+                    id,
+                    nowUtc,
+                    isScheduledTick: true,
+                    alreadyClaimed: true,
+                    notifyOnComplete: false,
+                    cancellationToken))
+                .ToArray();
+            ScheduleTriggerResult?[] completed = await Task.WhenAll(tasks).ConfigureAwait(false);
+            foreach (ScheduleTriggerResult? item in completed)
+            {
+                if (item is not null)
+                {
+                    results.Add(item);
+                }
+            }
+        }
+
+        if (results.Count > 0)
+        {
+            _notifier.NotifyChanged($"schedule_tick:{results.Count}");
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// 在锁内认领所有已到期且当前未在执行中的定时任务 ID，避免后台轮询重复拉起同一个长耗时检查。
+    /// </summary>
+    public IReadOnlyList<long> ClaimDueScheduleIdsForTick(DateTimeOffset? nowUtc = null)
+    {
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        List<long> claimedIds = [];
 
         lock (_syncLock)
         {
@@ -301,34 +391,206 @@ public sealed class ScheduledTaskService
                     continue;
                 }
 
-                ScheduleTriggerResult result = ExecuteTriggerUnderLock(schedule, now, isScheduledTick: true);
-                results.Add(result);
+                if (_inFlightScheduleIds.Add(schedule.Id))
+                {
+                    claimedIds.Add(schedule.Id);
+                }
             }
         }
 
-        if (results.Count > 0)
-        {
-            _notifier.NotifyChanged($"schedule_tick:{results.Count}");
-        }
-
-        return results;
+        return claimedIds;
     }
 
-    private ScheduleTriggerResult ExecuteTriggerUnderLock(
+    /// <summary>
+    /// 执行已被 <see cref="ClaimDueScheduleIdsForTick"/> 认领的定时任务，并在完成后释放认领标记并通知看板刷新。
+    /// </summary>
+    public Task<ScheduleTriggerResult?> ExecuteClaimedDueScheduleAsync(
+        long scheduleId,
+        DateTimeOffset? nowUtc = null,
+        CancellationToken cancellationToken = default)
+    {
+        return ExecuteTriggerCoreAsync(
+            scheduleId,
+            nowUtc,
+            isScheduledTick: true,
+            alreadyClaimed: true,
+            notifyOnComplete: true,
+            cancellationToken);
+    }
+
+    private async Task<ScheduleTriggerResult?> ExecuteTriggerCoreAsync(
+        long scheduleId,
+        DateTimeOffset? nowUtc,
+        bool isScheduledTick,
+        bool alreadyClaimed,
+        bool notifyOnComplete,
+        CancellationToken cancellationToken)
+    {
+        bool ownsClaim = alreadyClaimed;
+        try
+        {
+            string? precheckCommand;
+            int precheckTimeoutSeconds = BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS;
+            string workingDirectory = _config.RepositoryRoot;
+            ScheduleTriggerResult? legacyResult = null;
+            DateTimeOffset initialNow = nowUtc ?? DateTimeOffset.UtcNow;
+
+            lock (_syncLock)
+            {
+                if (!alreadyClaimed)
+                {
+                    if (!_inFlightScheduleIds.Add(scheduleId))
+                    {
+                        if (isScheduledTick)
+                        {
+                            return null;
+                        }
+
+                        ScheduledTaskItem? existing = _scheduleRepository.GetSchedule(scheduleId);
+                        string displayName = existing?.Name ?? $"#{scheduleId}";
+                        throw new InvalidOperationException($"定时任务「{displayName}」的前置检查正在执行中，请稍后再试。");
+                    }
+
+                    ownsClaim = true;
+                }
+
+                ScheduledTaskItem? schedule = _scheduleRepository.GetSchedule(scheduleId);
+                if (schedule is null)
+                {
+                    if (isScheduledTick)
+                    {
+                        return null;
+                    }
+                    throw new KeyNotFoundException($"找不到定时任务 #{scheduleId}。");
+                }
+
+                if (isScheduledTick && !schedule.Enabled)
+                {
+                    return null;
+                }
+
+                precheckCommand = NormalizePrecheckCommand(schedule.PrecheckCommand);
+                if (precheckCommand is null)
+                {
+                    legacyResult = ExecuteLegacyTriggerUnderLock(schedule, initialNow, isScheduledTick);
+                }
+                else
+                {
+                    precheckTimeoutSeconds = Math.Clamp(
+                        schedule.PrecheckTimeoutSeconds,
+                        BoardCoreConsts.MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS,
+                        BoardCoreConsts.MAX_SCHEDULE_PRECHECK_TIMEOUT_SECONDS);
+                    workingDirectory = _config.RepositoryRoot;
+                }
+            }
+
+            if (legacyResult is not null)
+            {
+                if (notifyOnComplete)
+                {
+                    NotifySingleResult(legacyResult);
+                }
+                return legacyResult;
+            }
+
+            // 在 _syncLock 锁外异步运行外部检查命令，防止耗时检查阻塞看板接口与其它定时任务。
+            ScheduledPrecheckExecutionResult execResult = await ExecutePrecheckOutsideLockAsync(
+                precheckCommand!,
+                workingDirectory,
+                precheckTimeoutSeconds,
+                cancellationToken).ConfigureAwait(false);
+
+            ScheduleTriggerResult? finalResult;
+            lock (_syncLock)
+            {
+                ScheduledTaskItem? latestSchedule = _scheduleRepository.GetSchedule(scheduleId);
+                if (latestSchedule is null)
+                {
+                    if (isScheduledTick)
+                    {
+                        return null;
+                    }
+                    throw new KeyNotFoundException($"找不到定时任务 #{scheduleId}。");
+                }
+
+                if (isScheduledTick && !latestSchedule.Enabled)
+                {
+                    return null;
+                }
+
+                DateTimeOffset applyTime = nowUtc ?? DateTimeOffset.UtcNow;
+                finalResult = _precheckApplier.ApplyExecutionResultUnderLock(
+                    latestSchedule,
+                    execResult,
+                    precheckTimeoutSeconds,
+                    applyTime,
+                    isScheduledTick);
+            }
+
+            if (finalResult is not null && notifyOnComplete)
+            {
+                NotifySingleResult(finalResult);
+            }
+
+            return finalResult;
+        }
+        finally
+        {
+            if (ownsClaim)
+            {
+                lock (_syncLock)
+                {
+                    _inFlightScheduleIds.Remove(scheduleId);
+                }
+            }
+        }
+    }
+
+    private async Task<ScheduledPrecheckExecutionResult> ExecutePrecheckOutsideLockAsync(
+        string precheckCommand,
+        string workingDirectory,
+        int precheckTimeoutSeconds,
+        CancellationToken cancellationToken)
+    {
+        if (_precheckRunner is null)
+        {
+            return new ScheduledPrecheckExecutionResult
+            {
+                ExitCode = -1,
+                StartFailed = true,
+                ErrorMessage = "系统未注册前置检查执行器 IScheduledPrecheckRunner。"
+            };
+        }
+
+        try
+        {
+            return await _precheckRunner.RunAsync(
+                precheckCommand,
+                workingDirectory,
+                TimeSpan.FromSeconds(precheckTimeoutSeconds),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new ScheduledPrecheckExecutionResult
+            {
+                ExitCode = -1,
+                StartFailed = true,
+                ErrorMessage = ex.Message
+            };
+        }
+    }
+
+    private ScheduleTriggerResult ExecuteLegacyTriggerUnderLock(
         ScheduledTaskItem schedule,
         DateTimeOffset now,
         bool isScheduledTick)
     {
-        // 如果由定时巡检触发，或者原有计划点已过期，将下次触发点推进到严格晚于 now 的时间，防止休眠/重启后连环补发。
-        if (schedule.Enabled && (isScheduledTick || !schedule.NextRunAtUtc.HasValue || schedule.NextRunAtUtc.Value <= now))
-        {
-            schedule.NextRunAtUtc = ScheduleExpressionParser.ComputeNextRunUtc(
-                schedule.ScheduleKind,
-                schedule.IntervalMinutes,
-                schedule.CronExpression,
-                now,
-                _timeZone);
-        }
+        ScheduledPrecheckApplier.AdvanceNextRunIfNeeded(schedule, now, isScheduledTick, _timeZone);
 
         TaskItem? lastTask = schedule.LastTaskId.HasValue
             ? _taskRepository.GetTask(schedule.LastTaskId.Value)
@@ -340,7 +602,7 @@ public sealed class ScheduledTaskService
             schedule.HasOverlapWarning = true;
             schedule.OverlapWarningAtUtc = now;
             string localTimeText = TimeZoneInfo.ConvertTime(now, _timeZone).ToString("MM-dd HH:mm");
-            string statusText = FormatStatusText(lastTask.Status);
+            string statusText = ScheduledPrecheckApplier.FormatStatusText(lastTask.Status);
             string triggerKindText = isScheduledTick ? "按计划触发" : "手动触发";
             schedule.OverlapWarningMessage =
                 $"定时任务「{schedule.Name}」于 {localTimeText} {triggerKindText}时，上次工单 #{lastTask.Id}（{statusText}）尚未完成，已禁止创建新工单（连续跳过 {schedule.SkippedCount} 次）。";
@@ -359,12 +621,13 @@ public sealed class ScheduledTaskService
                 Created = false,
                 BlockedByUnfinishedTask = true,
                 BlockingTaskId = lastTask.Id,
+                BlockedTaskIds = [lastTask.Id],
                 Message = schedule.OverlapWarningMessage
             };
         }
 
         int nextRunNumber = schedule.TriggerCount + 1;
-        string title = RenderTitleTemplate(schedule.TaskTitleTemplate, now, nextRunNumber);
+        string title = ScheduledPrecheckApplier.RenderTitleTemplate(schedule.TaskTitleTemplate, now, nextRunNumber, _timeZone);
 
         TaskItem createdTask = _boardService.CreateTask(new CreateTaskRequest
         {
@@ -399,25 +662,25 @@ public sealed class ScheduledTaskService
             Created = true,
             BlockedByUnfinishedTask = false,
             CreatedTask = createdTask,
+            CreatedTasks = [createdTask],
             Message = $"定时任务「{schedule.Name}」已创建工单 #{createdTask.Id}（{createdTask.Title}）。"
         };
     }
 
-    private string RenderTitleTemplate(string template, DateTimeOffset nowUtc, int runNumber)
+    private void NotifySingleResult(ScheduleTriggerResult result)
     {
-        DateTimeOffset local = TimeZoneInfo.ConvertTime(nowUtc, _timeZone);
-        string rendered = template
-            .Replace("{date}", local.ToString("yyyy-MM-dd"), StringComparison.OrdinalIgnoreCase)
-            .Replace("{time}", local.ToString("HH:mm"), StringComparison.OrdinalIgnoreCase)
-            .Replace("{datetime}", local.ToString("yyyy-MM-dd HH:mm"), StringComparison.OrdinalIgnoreCase)
-            .Replace("{run}", runNumber.ToString(), StringComparison.OrdinalIgnoreCase)
-            .Trim();
-
-        if (rendered.Length > BoardCoreConsts.MAX_TITLE_LENGTH)
-        {
-            rendered = rendered[..BoardCoreConsts.MAX_TITLE_LENGTH];
-        }
-        return rendered;
+        long id = result.Schedule.Id;
+        string reason = result.Created
+            ? $"schedule_triggered:{id}"
+            : result.BlockedByUnfinishedTask
+                ? $"schedule_overlap_warning:{id}"
+                : result.PrecheckOutcome switch
+                {
+                    Enum_PrecheckOutcome.Healthy => $"schedule_precheck_healthy:{id}",
+                    Enum_PrecheckOutcome.Failed => $"schedule_precheck_failed:{id}",
+                    _ => $"schedule_updated:{id}"
+                };
+        _notifier.NotifyChanged(reason);
     }
 
     private ScheduledTaskItem RequireSchedule(long scheduleId)
@@ -428,15 +691,9 @@ public sealed class ScheduledTaskService
 
     private void EnrichSingleLastTaskStatus(ScheduledTaskItem schedule)
     {
-        if (schedule.LastTaskId.HasValue)
-        {
-            TaskItem? lastTask = _taskRepository.GetTask(schedule.LastTaskId.Value);
-            schedule.LastTaskStatus = lastTask?.Status;
-        }
-        else
-        {
-            schedule.LastTaskStatus = null;
-        }
+        schedule.LastTaskStatus = schedule.LastTaskId.HasValue
+            ? _taskRepository.GetTask(schedule.LastTaskId.Value)?.Status
+            : null;
     }
 
     private static void EnrichLastTaskStatus(ScheduledTaskItem schedule, Dictionary<long, Enum_TaskStatus> statusById)
@@ -475,22 +732,22 @@ public sealed class ScheduledTaskService
         }
     }
 
-    private static string FormatStatusText(Enum_TaskStatus status)
+    private static void ValidatePrecheckSettings(string? precheckCommand, int timeoutSeconds)
     {
-        return status switch
+        if (precheckCommand is not null && precheckCommand.Length > BoardCoreConsts.MAX_PRECHECK_COMMAND_LENGTH)
         {
-            Enum_TaskStatus.Draft => "草稿",
-            Enum_TaskStatus.Blocked => "等待前置",
-            Enum_TaskStatus.Queued => "待派发",
-            Enum_TaskStatus.Planning => "方案设计中",
-            Enum_TaskStatus.PlanReady => "待人工批方案",
-            Enum_TaskStatus.Running => "开发中",
-            Enum_TaskStatus.Waiting => "限时等待中",
-            Enum_TaskStatus.MergeQueued => "合并队列中",
-            Enum_TaskStatus.Failed => "失败待处理",
-            Enum_TaskStatus.Done => "已完成",
-            Enum_TaskStatus.Cancelled => "已撤销",
-            _ => status.ToString()
-        };
+            throw new ArgumentException($"前置检查命令不能超过 {BoardCoreConsts.MAX_PRECHECK_COMMAND_LENGTH} 个字符。");
+        }
+        if (timeoutSeconds < BoardCoreConsts.MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS ||
+            timeoutSeconds > BoardCoreConsts.MAX_SCHEDULE_PRECHECK_TIMEOUT_SECONDS)
+        {
+            throw new ArgumentException(
+                $"前置检查超时秒数必须介于 {BoardCoreConsts.MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS} 到 {BoardCoreConsts.MAX_SCHEDULE_PRECHECK_TIMEOUT_SECONDS} 之间。");
+        }
+    }
+
+    private static string? NormalizePrecheckCommand(string? command)
+    {
+        return string.IsNullOrWhiteSpace(command) ? null : command.Trim();
     }
 }

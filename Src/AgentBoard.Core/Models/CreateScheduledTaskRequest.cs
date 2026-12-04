@@ -20,4 +20,6 @@ public sealed class CreateScheduledTaskRequest
     public string? VerifyPreset { get; set; }
     public List<long> TagIds { get; set; } = [];
     public bool PublishImmediately { get; set; } = true;
+    public string? PrecheckCommand { get; set; }
+    public int PrecheckTimeoutSeconds { get; set; } = BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS;
 }

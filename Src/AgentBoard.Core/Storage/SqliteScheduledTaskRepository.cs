@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using Microsoft.Data.Sqlite;
@@ -13,7 +14,9 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
         AdapterName, Model, VerifyPreset, TagIdsJson, PublishImmediately,
         LastTaskId, LastTriggeredAtUtc, NextRunAtUtc, TriggerCount,
         HasOverlapWarning, OverlapWarningMessage, OverlapWarningAtUtc, SkippedCount,
-        CreatedAtUtc, UpdatedAtUtc
+        CreatedAtUtc, UpdatedAtUtc,
+        PrecheckCommand, PrecheckTimeoutSeconds, LastPrecheckAtUtc, LastPrecheckOutcome,
+        LastPrecheckSummary, HealthySkipCount
         """;
 
     private readonly string _connectionString;
@@ -75,14 +78,18 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
                     AdapterName, Model, VerifyPreset, TagIdsJson, PublishImmediately,
                     LastTaskId, LastTriggeredAtUtc, NextRunAtUtc, TriggerCount,
                     HasOverlapWarning, OverlapWarningMessage, OverlapWarningAtUtc, SkippedCount,
-                    CreatedAtUtc, UpdatedAtUtc
+                    CreatedAtUtc, UpdatedAtUtc,
+                    PrecheckCommand, PrecheckTimeoutSeconds, LastPrecheckAtUtc, LastPrecheckOutcome,
+                    LastPrecheckSummary, HealthySkipCount
                 ) VALUES (
                     $name, $enabled, $scheduleKind, $intervalMinutes, $cronExpression,
                     $taskTitleTemplate, $taskDescription, $priority, $executionMode, $autoMerge,
                     $adapterName, $model, $verifyPreset, $tagIdsJson, $publishImmediately,
                     $lastTaskId, $lastTriggeredAtUtc, $nextRunAtUtc, $triggerCount,
                     $hasOverlapWarning, $overlapWarningMessage, $overlapWarningAtUtc, $skippedCount,
-                    $createdAtUtc, $updatedAtUtc
+                    $createdAtUtc, $updatedAtUtc,
+                    $precheckCommand, $precheckTimeoutSeconds, $lastPrecheckAtUtc, $lastPrecheckOutcome,
+                    $lastPrecheckSummary, $healthySkipCount
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -124,6 +131,12 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
                     OverlapWarningMessage = $overlapWarningMessage,
                     OverlapWarningAtUtc = $overlapWarningAtUtc,
                     SkippedCount = $skippedCount,
+                    PrecheckCommand = $precheckCommand,
+                    PrecheckTimeoutSeconds = $precheckTimeoutSeconds,
+                    LastPrecheckAtUtc = $lastPrecheckAtUtc,
+                    LastPrecheckOutcome = $lastPrecheckOutcome,
+                    LastPrecheckSummary = $lastPrecheckSummary,
+                    HealthySkipCount = $healthySkipCount,
                     UpdatedAtUtc = $updatedAtUtc
                 WHERE Id = $id;
                 """;
@@ -170,6 +183,12 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
         command.Parameters.AddWithValue("$overlapWarningMessage", (object?)schedule.OverlapWarningMessage ?? DBNull.Value);
         command.Parameters.AddWithValue("$overlapWarningAtUtc", (object?)schedule.OverlapWarningAtUtc?.ToString("O") ?? DBNull.Value);
         command.Parameters.AddWithValue("$skippedCount", schedule.SkippedCount);
+        command.Parameters.AddWithValue("$precheckCommand", (object?)schedule.PrecheckCommand ?? DBNull.Value);
+        command.Parameters.AddWithValue("$precheckTimeoutSeconds", schedule.PrecheckTimeoutSeconds);
+        command.Parameters.AddWithValue("$lastPrecheckAtUtc", (object?)schedule.LastPrecheckAtUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("$lastPrecheckOutcome", (int)schedule.LastPrecheckOutcome);
+        command.Parameters.AddWithValue("$lastPrecheckSummary", (object?)schedule.LastPrecheckSummary ?? DBNull.Value);
+        command.Parameters.AddWithValue("$healthySkipCount", schedule.HealthySkipCount);
         command.Parameters.AddWithValue("$createdAtUtc", schedule.CreatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$updatedAtUtc", schedule.UpdatedAtUtc.ToString("O"));
     }
@@ -178,6 +197,12 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
     {
         string rawTags = reader.IsDBNull(14) ? "[]" : reader.GetString(14);
         List<long> tagIds = JsonSerializer.Deserialize<List<long>>(rawTags) ?? [];
+
+        int rawTimeout = reader.IsDBNull(27) ? BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS : reader.GetInt32(27);
+        int rawOutcome = reader.IsDBNull(29) ? 0 : reader.GetInt32(29);
+        Enum_PrecheckOutcome outcome = Enum.IsDefined((Enum_PrecheckOutcome)rawOutcome)
+            ? (Enum_PrecheckOutcome)rawOutcome
+            : Enum_PrecheckOutcome.None;
 
         return new ScheduledTaskItem
         {
@@ -206,7 +231,13 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
             OverlapWarningAtUtc = reader.IsDBNull(22) ? null : DateTimeOffset.Parse(reader.GetString(22)),
             SkippedCount = reader.GetInt32(23),
             CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(24)),
-            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(25))
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(25)),
+            PrecheckCommand = reader.IsDBNull(26) ? null : reader.GetString(26),
+            PrecheckTimeoutSeconds = rawTimeout > 0 ? rawTimeout : BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS,
+            LastPrecheckAtUtc = reader.IsDBNull(28) ? null : DateTimeOffset.Parse(reader.GetString(28)),
+            LastPrecheckOutcome = outcome,
+            LastPrecheckSummary = reader.IsDBNull(30) ? null : reader.GetString(30),
+            HealthySkipCount = reader.IsDBNull(31) ? 0 : reader.GetInt32(31)
         };
     }
 }
