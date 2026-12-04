@@ -1,5 +1,5 @@
 import type { BoardPayload } from '../types';
-import { esc, formatMsDuration } from '../utils';
+import { confirmAction, esc, formatMsDuration } from '../utils';
 import { renderCardMergeProgress, renderCardTestProgress } from './testProgressBar';
 
 export interface PopoverCallbacks {
@@ -142,8 +142,15 @@ export function renderQueuePopoverContent(
   if (unlockBtn && mergeQueue?.mergeLockTaskId) {
     const lockedId = mergeQueue.mergeLockTaskId;
     unlockBtn.onclick = () => {
-      if (!window.confirm(`确定手动解除工单 #${lockedId} 的合并独占锁吗？`)) return;
-      void callbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, true);
+      void (async () => {
+        const ok = await confirmAction(
+          `确定手动解除工单 #${lockedId} 的合并独占锁吗？`,
+          '解除合并独占锁',
+          '确认解除'
+        );
+        if (!ok) return;
+        void callbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, true);
+      })();
     };
   }
 }

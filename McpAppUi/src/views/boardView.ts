@@ -8,7 +8,7 @@ import type {
   TaskItem,
   TestRunRecord
 } from '../types';
-import { COLUMNS, STATUS_LABELS, esc, formatCountdown } from '../utils';
+import { COLUMNS, STATUS_LABELS, confirmAction, esc, formatCountdown } from '../utils';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from '../components/subtaskProgressBar';
 import {
   buildMergeQueueEntryMap,
@@ -216,8 +216,15 @@ export function renderBoardView(
     bulkArchiveBtn.onclick = () => {
       const doneIds = snapshot.tasks.filter(t => t.status === 'Done' && !t.isArchived).map(t => t.id);
       if (doneIds.length === 0) return;
-      if (!window.confirm(`确定将当前看板中全部 ${doneIds.length} 条已完成工单归档到归档箱吗？`)) return;
-      callbacks.onBulkArchiveDone(doneIds);
+      void (async () => {
+        const ok = await confirmAction(
+          `确定将当前看板中全部 ${doneIds.length} 条已完成工单（含其关联子单）归档到归档箱吗？`,
+          '批量归档已完成工单',
+          '确认归档'
+        );
+        if (!ok) return;
+        callbacks.onBulkArchiveDone(doneIds);
+      })();
     };
   }
 }

@@ -8,7 +8,7 @@ import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
 import type { BoardTransport } from './transport';
 import type { BoardPayload, FilterState, TaskItem, TimelineReport } from './types';
-import { buildFilterParams, buildFlatTagTree, esc, formatMsDuration, showToast } from './utils';
+import { buildFilterParams, buildFlatTagTree, confirmAction, esc, formatMsDuration, showToast } from './utils';
 import { renderBoardView } from './views/boardView';
 import { renderTimelineView } from './views/timelineView';
 import { renderTreeView } from './views/treeView';
@@ -320,8 +320,15 @@ export function mountBoardApp(transport: BoardTransport): void {
     systemAlertBarEl.querySelectorAll<HTMLButtonElement>('[data-alert-unlock-lock]').forEach(btn => {
       btn.onclick = () => {
         const lockedId = Number(btn.dataset.alertUnlockLock);
-        if (!window.confirm(`确定手动解除工单 #${lockedId} 的合并独占锁，放行其他排队工单合入吗？`)) return;
-        void popoverCallbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, true);
+        void (async () => {
+          const ok = await confirmAction(
+            `确定手动解除工单 #${lockedId} 的合并独占锁，放行其他排队工单合入吗？`,
+            '解除合并独占锁',
+            '确认解除'
+          );
+          if (!ok) return;
+          void popoverCallbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, true);
+        })();
       };
     });
 

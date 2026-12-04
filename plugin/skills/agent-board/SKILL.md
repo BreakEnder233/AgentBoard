@@ -16,7 +16,7 @@ pwsh -File Tools/AgentBoard/SyncAntigravity.ps1
 修改 `Tools/AgentBoard` 代码后，可执行一键零中断热更新脚本构建前端与 Release 服务端、同步插件并平滑切换后台 `--daemon`（自动等待合并/测试队列排空、保留所有总单 `--wait-task` 与 `--mcp-stdio` 进程不断线、还原运行期配置并校验自动重连；如需强杀全部旧进程可加 `-ForceRestartAll`）：
 
 ```powershell
-pwsh -File Tools/AgentBoard/DeployLocal.ps1
+pwsh -File Tools/AgentBoard/HotUpdate.ps1
 ```
 
 ## 一、讨论完需求后替用户新建工单

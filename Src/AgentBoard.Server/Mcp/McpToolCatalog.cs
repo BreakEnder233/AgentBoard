@@ -399,16 +399,16 @@ public static class McpToolCatalog
             new
             {
                 name = "board_archive_task",
-                description = "归档（或取消归档）看板工单，并同步将该工单历史关联的全部 Antigravity 会话一并归档（或取消归档）；可选同时级联归档子工单及其全部关联会话。",
+                description = "归档（或取消归档）看板工单，并同步将该工单历史关联的全部 Antigravity 会话一并归档（或取消归档）；归档父工单时会自动递归归档其全部子工单及关联会话。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
                         taskId = new { type = "integer", description = "单条工单编号（批量传入 taskIds 时可选）" },
-                        taskIds = new { type = "array", items = new { type = "integer" }, description = "可选：批量归档/取消归档的工单编号列表（毫秒级提交并在后台并行同步会话）" },
+                        taskIds = new { type = "array", items = new { type = "integer" }, description = "可选：批量归档/取消归档的工单编号列表（毫秒级提交并在后台并行同步会话；归档时自动递归包含子工单）" },
                         archived = new { type = "boolean", description = "true=归档（默认）；false=取消归档" },
-                        includeSubtasks = new { type = "boolean", description = "true=同时归档（或取消归档）该工单下全部子工单及其关联会话；默认 false" },
+                        includeSubtasks = new { type = "boolean", description = "取消归档时是否同时取消归档全部子工单（归档时默认始终递归包含子工单）" },
                         syncInBackground = new { type = "boolean", description = "true=立即提交归档并在后台异步同步外部会话（看板界面默认开启）" },
                         waitForSessionSync = new { type = "boolean", description = "true=同步等待外部会话全部归档完毕后再返回" }
                     }

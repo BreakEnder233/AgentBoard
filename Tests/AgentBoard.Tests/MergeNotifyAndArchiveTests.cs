@@ -345,6 +345,48 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         Assert.Contains(("conv-done-2", true), _adapter.ArchiveCalls);
     }
 
+    // 行为: AgentBoard/归档父单即使未显式开启含子单也默认递归归档全部子孙工单及关联会话
+    [Fact]
+    public async Task ArchiveTask_ParentWithoutIncludeSubtasks_RecursivelyArchivesAllDescendants()
+    {
+        TaskItem parent = CreateRunningTask("递归父单", "conv-rec-parent");
+        TaskItem child = _boardService.CreateTask(new CreateTaskRequest { Title = "递归子单", ParentTaskId = parent.Id, PublishImmediately = true });
+        TaskItem grandchild = _boardService.CreateTask(new CreateTaskRequest { Title = "递归孙单", ParentTaskId = child.Id, PublishImmediately = true });
+        _boardService.BindExecutionContext(child.Id, "conv-rec-child", "子单会话", "task/t-rec-child", _tempDir);
+        _boardService.BindExecutionContext(grandchild.Id, "conv-rec-grandchild", "孙单会话", "task/t-rec-grandchild", _tempDir);
+
+        JsonDocument resp = await CallMcpToolAsync("board_archive_task", new { taskId = parent.Id, archived = true });
+        Assert.Equal(3, resp.RootElement.GetProperty("archivedTaskCount").GetInt32());
+        Assert.Equal(3, resp.RootElement.GetProperty("archivedSessionCount").GetInt32());
+        Assert.Empty(_boardService.GetBoardSnapshot().Tasks);
+        Assert.Contains(("conv-rec-parent", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-rec-child", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-rec-grandchild", true), _adapter.ArchiveCalls);
+    }
+
+    // 行为: AgentBoard/批量归档包含父单时自动递归展开归档全部子单
+    [Fact]
+    public async Task ArchiveTasksBatch_WithParentTask_RecursivelyArchivesDescendants()
+    {
+        TaskItem parent = CreateRunningTask("批量父单", "conv-batch-parent");
+        TaskItem standalone = CreateRunningTask("独立单", "conv-batch-standalone");
+        TaskItem child = _boardService.CreateTask(new CreateTaskRequest { Title = "批量子单", ParentTaskId = parent.Id, PublishImmediately = true });
+        _boardService.BindExecutionContext(child.Id, "conv-batch-child", "子单会话", "task/t-batch-child", _tempDir);
+
+        TaskArchiveResult result = await _coordinator.ArchiveTasksBatchAsync(
+            [parent.Id, standalone.Id],
+            archived: true,
+            CancellationToken.None,
+            syncSessionsInBackground: false);
+
+        Assert.Equal(3, result.ArchivedTaskCount);
+        Assert.Equal(3, result.ArchivedSessionCount);
+        Assert.Empty(_boardService.GetBoardSnapshot().Tasks);
+        Assert.Contains(("conv-batch-parent", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-batch-child", true), _adapter.ArchiveCalls);
+        Assert.Contains(("conv-batch-standalone", true), _adapter.ArchiveCalls);
+    }
+
     // 行为: AgentBoard/绑定原会话的总单未完成全部直接子单前保持阻塞，子单完成后即使开发槽满也立即唤醒收尾
     [Fact]
     public void WakeBoundParentTask_GuardsUnfinishedSubtasks_AndWakesImmediatelyEvenWhenSlotsAreFull()

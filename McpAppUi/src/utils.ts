@@ -210,3 +210,57 @@ export function buildFilterParams(filter: FilterState, overrideIncludeArchived?:
 
   return params;
 }
+
+export function confirmAction(
+  message: string,
+  title = '确认操作',
+  confirmLabel = '确定'
+): Promise<boolean> {
+  const modal = document.getElementById('confirmModal');
+  const titleEl = document.getElementById('confirmModalTitle');
+  const msgEl = document.getElementById('confirmModalMessage');
+  const okBtn = document.getElementById('confirmModalOkBtn') as HTMLButtonElement | null;
+  const cancelBtn = document.getElementById('confirmModalCancelBtn') as HTMLButtonElement | null;
+  const closeBtn = document.getElementById('confirmModalCloseBtn') as HTMLButtonElement | null;
+
+  if (!modal || !titleEl || !msgEl || !okBtn || !cancelBtn || !closeBtn) {
+    return Promise.resolve(false);
+  }
+
+  titleEl.textContent = title;
+  msgEl.textContent = message;
+  okBtn.textContent = confirmLabel;
+  modal.classList.remove('hidden');
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (accepted: boolean) => {
+      if (settled) return;
+      settled = true;
+      modal.classList.add('hidden');
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      closeBtn.onclick = null;
+      modal.onclick = null;
+      window.removeEventListener('keydown', onKeyDown, true);
+      resolve(accepted);
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finish(false);
+      }
+    };
+
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    closeBtn.onclick = () => finish(false);
+    modal.onclick = (ev) => {
+      if (ev.target === modal) finish(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    okBtn.focus();
+  });
+}

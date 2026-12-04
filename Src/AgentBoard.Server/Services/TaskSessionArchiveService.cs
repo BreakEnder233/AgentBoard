@@ -42,7 +42,8 @@ public sealed partial class TaskSessionArchiveService
         TaskDetailSnapshot rootDetail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
-        List<long> targetTaskIds = CollectTargetTaskIds(taskId, includeSubtasks);
+        bool effectiveIncludeSubtasks = archived || includeSubtasks;
+        List<long> targetTaskIds = CollectTargetTaskIds([taskId], effectiveIncludeSubtasks);
         string actionText = archived ? "归档" : "取消归档";
 
         List<TaskDetailSnapshot> targetDetails = [];
@@ -85,10 +86,14 @@ public sealed partial class TaskSessionArchiveService
             throw new ArgumentException("批量归档的工单编号列表不能为空。", nameof(taskIds));
         }
 
+        List<long> targetTaskIds = archived
+            ? CollectTargetTaskIds(uniqueIds, includeSubtasks: true)
+            : uniqueIds;
+
         string actionText = archived ? "归档" : "取消归档";
         List<TaskDetailSnapshot> targetDetails = [];
         List<long> resolvedIds = [];
-        foreach (long currentId in uniqueIds)
+        foreach (long currentId in targetTaskIds)
         {
             TaskDetailSnapshot? detail = _boardService.GetTaskDetail(currentId);
             if (detail is not null)
@@ -422,11 +427,11 @@ public sealed partial class TaskSessionArchiveService
         }
     }
 
-    private List<long> CollectTargetTaskIds(long rootTaskId, bool includeSubtasks)
+    private List<long> CollectTargetTaskIds(IReadOnlyList<long> rootTaskIds, bool includeSubtasks)
     {
         if (!includeSubtasks)
         {
-            return [rootTaskId];
+            return rootTaskIds.Distinct().ToList();
         }
 
         IReadOnlyList<TaskItem> allTasks = _boardService.ListTasks(new TaskFilterQuery { IncludeArchived = true });
@@ -449,7 +454,10 @@ public sealed partial class TaskSessionArchiveService
         List<long> ordered = [];
         HashSet<long> visited = [];
         Queue<long> queue = new();
-        queue.Enqueue(rootTaskId);
+        foreach (long rootTaskId in rootTaskIds)
+        {
+            queue.Enqueue(rootTaskId);
+        }
 
         while (queue.Count > 0)
         {

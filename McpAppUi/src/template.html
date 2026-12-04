@@ -502,6 +502,23 @@
     </div>
   </div>
 
+  <!-- 通用确认弹窗（替代在沙盒内被禁用的 window.confirm） -->
+  <div id="confirmModal" class="overlay hidden" style="z-index:1200;">
+    <div class="modal-card" style="width:min(400px, 92vw);">
+      <div class="panel-header">
+        <h2 id="confirmModalTitle">确认操作</h2>
+        <button type="button" id="confirmModalCloseBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div class="panel-body">
+        <p id="confirmModalMessage" style="margin:0 0 14px;line-height:1.5;color:var(--text);"></p>
+        <div class="action-bar" style="justify-content:flex-end;">
+          <button type="button" id="confirmModalCancelBtn" class="btn btn-sm">取消</button>
+          <button type="button" id="confirmModalOkBtn" class="btn btn-primary btn-sm">确定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <!-- INLINE_SCRIPT -->
 </body>

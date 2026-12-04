@@ -30,10 +30,10 @@ dotnet build Tools/AgentBoard/AgentBoard.sln -c Release
 dotnet test Tools/AgentBoard/AgentBoard.sln
 ```
 
-### 2. 一键同步插件并重启本地后台服务
+### 2. 一键零中断热更新（构建 + 同步插件 + 平滑切换本地后台服务）
 
 ```powershell
-pwsh -File Tools/AgentBoard/DeployLocal.ps1
+pwsh -File Tools/AgentBoard/HotUpdate.ps1
 ```
 
 浏览器访问 `http://127.0.0.1:18490`，或在 Antigravity 侧边栏打开 **AgentBoard** 即可使用。
