@@ -93,7 +93,7 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
     }
 
     [Fact]
-    public void SmartExpander_ModdingBaseLayerChange_ProducesSevenBalancedZeroLeakShards()
+    public void SmartExpander_ModdingBaseLayerChange_ProducesNineBalancedZeroLeakShards()
     {
         string[] knownDirs = ["Rpg", "Server", "Net", "Content", "Physics"];
         List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
@@ -103,9 +103,11 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
             workingDirectory: null,
             forceFullSharded: false);
 
-        Assert.Equal(7, steps.Count);
+        Assert.Equal(9, steps.Count);
+        Assert.Contains(steps, s => s.Arguments![^1] == "Isolation=Physics");
         Assert.Contains(steps, s => s.Arguments![^1].Contains("FullyQualifiedName!~GalaxyBox.Core.Tests.Server."));
-        Assert.Contains(steps, s => s.Arguments![^1].Contains("FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHost"));
+        Assert.Contains(steps, s => s.Arguments![^1].Contains("Isolation=Server&Isolation!=Physics"));
+        Assert.Contains(steps, s => s.Arguments![^1].Contains("FullyQualifiedName!~E2ETests"));
     }
 
     [Fact]

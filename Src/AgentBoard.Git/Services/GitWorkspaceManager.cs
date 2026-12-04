@@ -489,57 +489,41 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 mergeWorktreePath,
                 _config,
                 _processRunner,
-                ct).ConfigureAwait(false);
+                ct,
+                _runtimeController?.EffectiveTestMaxCpuCores).ConfigureAwait(false);
 
             string? activeVerifyRunId = _testSlotCoordinator?.GetActiveMergeVerifyRunId(task.Id);
             _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.Verifying, $"执行合并验证（共 {expandedSteps.Count} 步）", verifyRunId: activeVerifyRunId);
 
-            for (int i = 0; i < expandedSteps.Count; i++)
+            VerifyBatchRunOutcome outcome = await VerifyStepBatchRunner.RunAsync(new VerifyBatchRunRequest
             {
-                ExpandedVerifyStep step = expandedSteps[i];
-                reportProgress?.Invoke(i, expandedSteps.Count, step.DisplayCommand);
-                ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(mergeWorktreePath);
-                ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(
-                    _config,
-                    _runtimeController?.EffectiveTestMaxCpuCores);
-                logBuilder.AppendLine($"[验证] {step.DisplayCommand}");
-                Stopwatch sw = Stopwatch.StartNew();
-                CommandExecutionResult verifyResult = step.ShellCommand is not null
-                    ? await _processRunner.RunShellCommandAsync(
-                        step.ShellCommand,
-                        mergeWorktreePath,
-                        TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
-                        executionOptions,
-                        ct).ConfigureAwait(false)
-                    : await _processRunner.RunAsync(
-                        step.Executable!,
-                        step.Arguments!,
-                        mergeWorktreePath,
-                        TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
-                        executionOptions,
-                        ct).ConfigureAwait(false);
-                sw.Stop();
-
-                _testSlotCoordinator?.RecordExternalVerifyStepResult(task.Id, new TestRunStepResult
+                Steps = expandedSteps,
+                StartStepIndex = 0,
+                WorkingDirectory = mergeWorktreePath,
+                Config = _config,
+                EffectiveTestMaxCpuCores = _runtimeController?.EffectiveTestMaxCpuCores,
+                ProcessRunner = _processRunner,
+                CancellationToken = ct,
+                OutputSnippetMaxLength = GitConsts.MAX_LOG_SNIPPET_LENGTH,
+                OnBatchStarting = (activeNumbers, display) =>
                 {
-                    Command = step.DisplayCommand,
-                    ExitCode = verifyResult.ExitCode,
-                    Succeeded = verifyResult.Succeeded,
-                    DurationMs = sw.ElapsedMilliseconds,
-                    OutputSnippet = TrimSnippet(verifyResult.CombinedOutput)
-                });
-
-                if (!string.IsNullOrWhiteSpace(verifyResult.CombinedOutput))
+                    int completedSoFar = activeNumbers.Count > 0 ? activeNumbers[0] - 1 : 0;
+                    reportProgress?.Invoke(completedSoFar, expandedSteps.Count, display);
+                },
+                AppendLogLine = line => logBuilder.AppendLine(line),
+                OnStepCommitted = (stepResult, _) =>
                 {
-                    logBuilder.AppendLine(TrimSnippet(verifyResult.CombinedOutput));
+                    _testSlotCoordinator?.RecordExternalVerifyStepResult(task.Id, stepResult);
+                },
+                OnBatchCompleted = (completed, total, display) =>
+                {
+                    reportProgress?.Invoke(completed, total, display);
                 }
+            }).ConfigureAwait(false);
 
-                if (!verifyResult.Succeeded)
-                {
-                    return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{step.DisplayCommand}", logBuilder.ToString(), baseHeadHash);
-                }
-
-                reportProgress?.Invoke(i + 1, expandedSteps.Count, step.DisplayCommand);
+            if (!outcome.Succeeded)
+            {
+                return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{outcome.FailureMessage}", logBuilder.ToString(), baseHeadHash);
             }
 
             return null;

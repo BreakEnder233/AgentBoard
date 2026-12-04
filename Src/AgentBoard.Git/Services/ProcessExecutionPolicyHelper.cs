@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text.RegularExpressions;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 
@@ -14,13 +15,21 @@ namespace AgentBoard.Git.Services;
 /// </summary>
 public static partial class ProcessExecutionPolicyHelper
 {
-    public static ProcessExecutionOptions BuildTestExecutionOptions(BoardProjectConfig config, int? maxCpuCoresOverride = null)
+    public static ProcessExecutionOptions BuildTestExecutionOptions(
+        BoardProjectConfig config,
+        int? maxCpuCoresOverride = null,
+        Enum_TestParallelPolicy parallelPolicy = Enum_TestParallelPolicy.Default,
+        int? overrideMaxCpuCores = null,
+        int? overrideCoreStartOffset = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         return new ProcessExecutionOptions
         {
             MaxCpuCores = maxCpuCoresOverride ?? config.TestMaxCpuCores,
-            UseBelowNormalPriority = config.TestUseBelowNormalPriority
+            UseBelowNormalPriority = config.TestUseBelowNormalPriority,
+            ParallelPolicy = parallelPolicy,
+            OverrideMaxCpuCores = overrideMaxCpuCores,
+            OverrideCoreStartOffset = overrideCoreStartOffset
         };
     }
 
@@ -41,6 +50,11 @@ public static partial class ProcessExecutionPolicyHelper
             return 0;
         }
 
+        if (options.OverrideMaxCpuCores is { } overrideMax && overrideMax > 0)
+        {
+            return ResolveEffectiveCpuCores(overrideMax, totalLogicalProcessors);
+        }
+
         if (options.MaxCpuCores > 0)
         {
             return ResolveEffectiveCpuCores(options.MaxCpuCores, totalLogicalProcessors);
@@ -56,13 +70,98 @@ public static partial class ProcessExecutionPolicyHelper
     }
 
     /// <summary>
-    /// 限制逻辑核数时同步缩放 xUnit 集合并行线程数（取可用逻辑核的一半，至少 1），
-    /// 为 ServerHost 异步区块生成线程池预留算力，防止 8 并发测试挤占少数物理核引发 5000ms 启动超时。
+    /// 按分档并发策略计算 xUnit 集合并行线程数：
+    /// StrictSingleThread 固定 1；ServerSafe 取可用核一半且不限核时不超物理核一半或 8；LogicFast 放开至全部可用核。
     /// </summary>
     public static int ResolveXunitMaxParallelThreads(int requestedMaxCpuCores, int totalLogicalProcessors)
     {
+        return ResolveXunitMaxParallelThreads(
+            requestedMaxCpuCores,
+            totalLogicalProcessors,
+            Enum_TestParallelPolicy.Default,
+            topologyOverride: null);
+    }
+
+    public static int ResolveXunitMaxParallelThreads(
+        int requestedMaxCpuCores,
+        int totalLogicalProcessors,
+        Enum_TestParallelPolicy parallelPolicy,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
+    {
         int effectiveCores = ResolveEffectiveCpuCores(requestedMaxCpuCores, totalLogicalProcessors);
-        return effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
+        return ResolveXunitMaxParallelThreadsFromEffective(
+            effectiveCores,
+            totalLogicalProcessors,
+            parallelPolicy,
+            topologyOverride);
+    }
+
+    public static int ResolveXunitMaxParallelThreads(
+        ProcessExecutionOptions? options,
+        int totalLogicalProcessors,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
+    {
+        if (options is null)
+        {
+            return 0;
+        }
+
+        int effectiveCores = ResolveEffectiveCpuCores(options, totalLogicalProcessors);
+        return ResolveXunitMaxParallelThreadsFromEffective(
+            effectiveCores,
+            totalLogicalProcessors,
+            options.ParallelPolicy,
+            topologyOverride);
+    }
+
+    private static int ResolveXunitMaxParallelThreadsFromEffective(
+        int effectiveCores,
+        int totalLogicalProcessors,
+        Enum_TestParallelPolicy parallelPolicy,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride)
+    {
+        switch (parallelPolicy)
+        {
+            case Enum_TestParallelPolicy.StrictSingleThread:
+                return 1;
+
+            case Enum_TestParallelPolicy.ServerSafe:
+                if (effectiveCores > 0)
+                {
+                    return Math.Max(1, effectiveCores / 2);
+                }
+
+                int physicalCores = ResolvePhysicalCoreCount(totalLogicalProcessors, topologyOverride);
+                return Math.Min(ProcessPolicyConsts.XUNIT_DEFAULT_MAX_PARALLEL_THREADS, Math.Max(1, physicalCores / 2));
+
+            case Enum_TestParallelPolicy.LogicFast:
+                return effectiveCores > 0 ? effectiveCores : 0;
+
+            case Enum_TestParallelPolicy.Default:
+            default:
+                return effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
+        }
+    }
+
+    private static int ResolvePhysicalCoreCount(
+        int totalLogicalProcessors,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride)
+    {
+        if (topologyOverride is { Count: > 0 })
+        {
+            return topologyOverride.Count;
+        }
+
+        if (totalLogicalProcessors == Environment.ProcessorCount)
+        {
+            IReadOnlyList<CpuCoreInfo> sysTopology = CpuTopologyHelper.GetSystemTopology();
+            if (sysTopology.Count > 0)
+            {
+                return sysTopology.Count;
+            }
+        }
+
+        return Math.Max(1, CpuTopologyHelper.BuildFallbackTopology(totalLogicalProcessors).Count);
     }
 
     public static string ApplyCommandPoliciesToShellCommand(
@@ -71,7 +170,7 @@ public static partial class ProcessExecutionPolicyHelper
         int? totalLogicalProcessorsOverride = null,
         IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
     {
-        string updated = ApplyXunitParallelLimitToShellCommand(shellCommand, options, totalLogicalProcessorsOverride);
+        string updated = ApplyXunitParallelLimitToShellCommand(shellCommand, options, totalLogicalProcessorsOverride, topologyOverride);
         return ApplyBuildOptionsToShellCommand(updated, options, totalLogicalProcessorsOverride, topologyOverride);
     }
 
@@ -82,14 +181,15 @@ public static partial class ProcessExecutionPolicyHelper
         int? totalLogicalProcessorsOverride = null,
         IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
     {
-        IReadOnlyList<string> updated = ApplyXunitParallelLimitToArguments(fileName, arguments, options, totalLogicalProcessorsOverride);
+        IReadOnlyList<string> updated = ApplyXunitParallelLimitToArguments(fileName, arguments, options, totalLogicalProcessorsOverride, topologyOverride);
         return ApplyBuildOptionsToArguments(fileName, updated, options, totalLogicalProcessorsOverride, topologyOverride);
     }
 
     public static string ApplyXunitParallelLimitToShellCommand(
         string shellCommand,
         ProcessExecutionOptions? options,
-        int? totalLogicalProcessorsOverride = null)
+        int? totalLogicalProcessorsOverride = null,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
     {
         if (options is null || string.IsNullOrWhiteSpace(shellCommand))
         {
@@ -97,8 +197,7 @@ public static partial class ProcessExecutionPolicyHelper
         }
 
         int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
-        int effectiveCores = ResolveEffectiveCpuCores(options, total);
-        int maxParallel = effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
+        int maxParallel = ResolveXunitMaxParallelThreads(options, total, topologyOverride);
         if (maxParallel <= 0 ||
             !IsDotnetTestShellCommand(shellCommand) ||
             shellCommand.Contains("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase))
@@ -117,7 +216,8 @@ public static partial class ProcessExecutionPolicyHelper
         string fileName,
         IReadOnlyList<string> arguments,
         ProcessExecutionOptions? options,
-        int? totalLogicalProcessorsOverride = null)
+        int? totalLogicalProcessorsOverride = null,
+        IReadOnlyList<CpuCoreInfo>? topologyOverride = null)
     {
         if (options is null ||
             arguments.Count == 0 ||
@@ -128,8 +228,7 @@ public static partial class ProcessExecutionPolicyHelper
         }
 
         int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
-        int effectiveCores = ResolveEffectiveCpuCores(options, total);
-        int maxParallel = effectiveCores > 0 ? Math.Max(1, effectiveCores / 2) : 0;
+        int maxParallel = ResolveXunitMaxParallelThreads(options, total, topologyOverride);
         if (maxParallel <= 0 ||
             arguments.Any(a => a.Contains("xUnit.MaxParallelThreads", StringComparison.OrdinalIgnoreCase)))
         {
@@ -268,7 +367,7 @@ public static partial class ProcessExecutionPolicyHelper
         }
 
         int total = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
-        int effective = ResolveEffectiveCpuCores(options.MaxCpuCores, total);
+        int effective = ResolveEffectiveCpuCores(options, total);
         if (effective <= 0)
         {
             return 0;
@@ -280,7 +379,8 @@ public static partial class ProcessExecutionPolicyHelper
                 ? CpuTopologyHelper.OrderLogicalProcessors(CpuTopologyHelper.BuildFallbackTopology(total))
                 : CpuTopologyHelper.GetSystemPreferredLogicalOrder();
 
-        return CpuTopologyHelper.BuildAffinityMaskFromOrder(preferredOrder, effective, options.CoreStartOffset);
+        int startOffset = options.OverrideCoreStartOffset ?? options.CoreStartOffset;
+        return CpuTopologyHelper.BuildAffinityMaskFromOrder(preferredOrder, effective, startOffset);
     }
 
     public static void ApplyStartInfoOptions(ProcessStartInfo startInfo, ProcessExecutionOptions? options)

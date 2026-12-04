@@ -12,4 +12,5 @@ public sealed class TestRunStepPlanItem
     public long? ActualDurationMs { get; init; }
     public long? EstimatedDurationMs { get; init; }
     public int? ExitCode { get; init; }
+    public string? ParallelBatchId { get; init; }
 }

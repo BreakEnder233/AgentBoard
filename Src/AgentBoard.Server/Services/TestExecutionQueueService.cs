@@ -791,14 +791,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                     entry.WorkingDirectory,
                     _boardService.Config,
                     _processRunner,
-                    CancellationToken.None).ConfigureAwait(false);
-                List<TestRunStepSpec> expandedSpecs = expanded.Select(s => new TestRunStepSpec
-                {
-                    DisplayCommand = s.DisplayCommand,
-                    ShellCommand = s.ShellCommand,
-                    Executable = s.Executable,
-                    Arguments = s.Arguments
-                }).ToList();
+                    CancellationToken.None,
+                    _boardService.Runtime.EffectiveTestMaxCpuCores).ConfigureAwait(false);
+                List<TestRunStepSpec> expandedSpecs = expanded
+                    .Select(TestRunStepSpec.FromExpandedVerifyStep)
+                    .ToList();
                 lock (_syncRoot)
                 {
                     entry.ReplaceSteps(expandedSpecs);
@@ -821,79 +818,64 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
         try
         {
-            for (int i = entry.NextStepIndex; i < totalSteps; i++)
+            List<ExpandedVerifyStep> runnerSteps = entry.Steps
+                .Select(s => s.ToExpandedVerifyStep())
+                .ToList();
+
+            VerifyBatchRunOutcome outcome = await VerifyStepBatchRunner.RunAsync(new VerifyBatchRunRequest
             {
-                if (ShouldYieldForHigherPriorityWork(entry))
+                Steps = runnerSteps,
+                StartStepIndex = entry.NextStepIndex,
+                WorkingDirectory = entry.WorkingDirectory,
+                Config = _boardService.Config,
+                EffectiveTestMaxCpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores,
+                ProcessRunner = _processRunner,
+                CancellationToken = CancellationToken.None,
+                OutputSnippetMaxLength = STEP_SNIPPET_LIMIT,
+                ShouldYieldBeforeBatch = _ => ShouldYieldForHigherPriorityWork(entry),
+                OnBatchStarting = (activeNumbers, batchDisplay) =>
                 {
-                    YieldEntryAtStepBoundary(entry, i, totalSteps);
-                    return;
+                    int completedSoFar = activeNumbers.Count > 0 ? activeNumbers[0] - 1 : 0;
+                    lock (_syncRoot)
+                    {
+                        entry.UpdateProgress(completedSoFar, totalSteps, batchDisplay, activeNumbers);
+                    }
+                    _notifier.NotifyChanged($"test_queue_progress:{entry.TaskId}");
+                },
+                AppendLogLine = line => fullLog.AppendLine(line),
+                OnStepCommitted = (stepResult, _) =>
+                {
+                    stepResults.Add(stepResult);
+                    if (stepResult.Succeeded && stepResult.DurationMs > 0)
+                    {
+                        _durationStats?.RecordSample(
+                            stepResult.Command,
+                            _boardService.Runtime.EffectiveTestMaxCpuCores,
+                            stepResult.DurationMs);
+                    }
+                },
+                OnBatchCompleted = (completedCount, total, batchDisplay) =>
+                {
+                    entry.NextStepIndex = completedCount;
+                    lock (_syncRoot)
+                    {
+                        entry.StepResults = [.. stepResults];
+                        entry.UpdateProgress(completedCount, total, batchDisplay);
+                    }
+                    _notifier.NotifyChanged($"test_queue_progress:{entry.TaskId}");
                 }
+            }).ConfigureAwait(false);
 
-                TestRunStepSpec step = entry.Steps[i];
-                lock (_syncRoot)
-                {
-                    entry.UpdateProgress(i, totalSteps, step.DisplayCommand);
-                }
-                _notifier.NotifyChanged($"test_queue_progress:{entry.TaskId}");
+            if (outcome.Yielded)
+            {
+                YieldEntryAtStepBoundary(entry, outcome.NextStepIndex, totalSteps);
+                return;
+            }
 
-                ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(entry.WorkingDirectory);
-                ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(
-                    _boardService.Config,
-                    _boardService.Runtime.EffectiveTestMaxCpuCores);
-
-                fullLog.AppendLine();
-                fullLog.AppendLine($"=== [STEP {i + 1}/{totalSteps}] {step.DisplayCommand} ===");
-                Stopwatch sw = Stopwatch.StartNew();
-
-                CommandExecutionResult cmdResult = step.ShellCommand is not null
-                    ? await _processRunner.RunShellCommandAsync(
-                        step.ShellCommand,
-                        entry.WorkingDirectory,
-                        TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
-                        executionOptions,
-                        CancellationToken.None).ConfigureAwait(false)
-                    : await _processRunner.RunAsync(
-                        step.Executable!,
-                        step.Arguments!,
-                        entry.WorkingDirectory,
-                        TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
-                        executionOptions,
-                        CancellationToken.None).ConfigureAwait(false);
-
-                sw.Stop();
-                if (!string.IsNullOrWhiteSpace(cmdResult.CombinedOutput))
-                {
-                    fullLog.AppendLine(cmdResult.CombinedOutput);
-                }
-
-                stepResults.Add(new TestRunStepResult
-                {
-                    Command = step.DisplayCommand,
-                    ExitCode = cmdResult.ExitCode,
-                    Succeeded = cmdResult.Succeeded,
-                    DurationMs = sw.ElapsedMilliseconds,
-                    OutputSnippet = TrimTail(cmdResult.CombinedOutput, STEP_SNIPPET_LIMIT)
-                });
-
-                if (cmdResult.Succeeded && sw.ElapsedMilliseconds > 0)
-                {
-                    _durationStats?.RecordSample(step.DisplayCommand, _boardService.Runtime.EffectiveTestMaxCpuCores, sw.ElapsedMilliseconds);
-                }
-
-                if (!cmdResult.Succeeded)
-                {
-                    allSucceeded = false;
-                    failureMessage = $"步骤执行失败（exit={cmdResult.ExitCode}）：{step.DisplayCommand}";
-                    break;
-                }
-
-                entry.NextStepIndex = i + 1;
-                lock (_syncRoot)
-                {
-                    entry.StepResults = [.. stepResults];
-                    entry.UpdateProgress(i + 1, totalSteps, step.DisplayCommand);
-                }
-                _notifier.NotifyChanged($"test_queue_progress:{entry.TaskId}");
+            if (!outcome.Succeeded)
+            {
+                allSucceeded = false;
+                failureMessage = outcome.FailureMessage;
             }
         }
         catch (Exception ex)

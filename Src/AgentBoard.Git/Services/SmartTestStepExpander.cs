@@ -1,4 +1,3 @@
-using System.Text.Json;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
@@ -6,60 +5,11 @@ using AgentBoard.Git.Models;
 namespace AgentBoard.Git.Services;
 
 /// <summary>
-/// 智能测试步进展开器：把配置中的 @smart-dotnet-test / @smart-dotnet-test:full 按 Git 改动面
-/// 自动缩减为受影响目录，或拆分为均衡、零遗漏且可在分片边界让路的多个独立 dotnet test 分片步骤。
+/// 智能测试步进展开器：展开 @smart-dotnet-test / @smart-dotnet-test:full，
+/// 在预设包含 @smart-* 时同步按改动面安全裁剪无关构建与 TestGuard 检查，并将首轮构建与 TestGuard 编排为并行批次。
 /// </summary>
 public static class SmartTestStepExpander
 {
-    private const string CORE_TESTS_PROJECT_REL = "Engine/tests/GalaxyBox.Core.Tests/GalaxyBox.Core.Tests.csproj";
-    private const string CORE_TESTS_ROOT_REL = "Engine/tests/GalaxyBox.Core.Tests";
-    private const string TEST_AFFINITY_REL = "Tools/TestAffinity.json";
-    private const string AGENT_BOARD_SLN_REL = "Tools/AgentBoard/AgentBoard.sln";
-    private const string CORE_TESTS_NAMESPACE_PREFIX = "GalaxyBox.Core.Tests.";
-    private const string ARCHITECTURE_TESTS_FILTER = "FullyQualifiedName~GalaxyBox.Core.Tests.ArchitectureTests";
-
-    private static readonly string[] IgnoredTestFolders = ["bin", "obj", "TestResults", "Harness"];
-
-    private static readonly string[] NonServerShard1Dirs = ["Net", "Client", "Localization"];
-    private static readonly string[] NonServerShard2Dirs = ["Content", "TestContent", "Modding", "Profiles", "Generation"];
-
-    private static readonly (string Label, string Filter)[] ServerBalancedShards =
-    [
-        (
-            "Server 1/4 (ServerHost[A-D])",
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostA|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostB|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostC|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostD"
-        ),
-        (
-            "Server 2/4 (ServerHost[E-I])",
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostE|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostF|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostG|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostH|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostI"
-        ),
-        (
-            "Server 3/4 (ServerHost[其他])",
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHost&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostA&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostB&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostC&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostD&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostE&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostF&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostG&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostH&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostI"
-        ),
-        (
-            "Server 4/4 (Server[其他])",
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHost"
-        )
-    ];
-
     public static bool ContainsSmartToken(IReadOnlyList<string> rawCommands)
     {
         return rawCommands.Any(IsSmartToken);
@@ -77,20 +27,17 @@ public static class SmartTestStepExpander
         string workingDirectory,
         BoardProjectConfig config,
         IProcessRunner processRunner,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? effectiveMaxCpuCoresOverride = null,
+        int? totalLogicalProcessorsOverride = null)
     {
-        List<ExpandedVerifyStep> expanded = [];
         if (!ContainsSmartToken(rawCommands))
         {
-            foreach (string raw in rawCommands)
-            {
-                string trimmed = raw.Trim();
-                if (!string.IsNullOrWhiteSpace(trimmed))
-                {
-                    expanded.Add(new ExpandedVerifyStep { DisplayCommand = trimmed, ShellCommand = trimmed });
-                }
-            }
-            return expanded;
+            return rawCommands
+                .Select(raw => raw.Trim())
+                .Where(trimmed => !string.IsNullOrWhiteSpace(trimmed))
+                .Select(trimmed => new ExpandedVerifyStep { DisplayCommand = trimmed, ShellCommand = trimmed })
+                .ToList();
         }
 
         IReadOnlyList<string> changedPaths = await CollectChangedPathsAsync(
@@ -98,8 +45,88 @@ public static class SmartTestStepExpander
             config,
             processRunner,
             cancellationToken).ConfigureAwait(false);
-        Dictionary<string, string[]> affinityAliases = LoadAffinityAliases(workingDirectory);
-        HashSet<string> allTestDirs = DiscoverCoreTestDirectories(workingDirectory);
+        TestAffinityConfig affinity = SmartTestScopeClassifier.LoadAffinityConfig(workingDirectory);
+        HashSet<string> allTestDirs = SmartTestScopeClassifier.DiscoverCoreTestDirectories(workingDirectory);
+
+        int totalLogical = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
+        int effectiveCores = ProcessExecutionPolicyHelper.ResolveEffectiveCpuCores(
+            effectiveMaxCpuCoresOverride ?? config.TestMaxCpuCores,
+            totalLogical);
+
+        return ExpandFromChangedPaths(
+            rawCommands,
+            changedPaths,
+            allTestDirs,
+            affinity,
+            workingDirectory,
+            effectiveCores,
+            totalLogical);
+    }
+
+    /// <summary>
+    /// 仅针对 @smart-* 展开（兼容无外部构建命令上下文的单元测试调用入口）。
+    /// </summary>
+    public static List<ExpandedVerifyStep> BuildStepsForChangedPaths(
+        IReadOnlyList<string> changedPaths,
+        IReadOnlyCollection<string> allTestDirs,
+        IReadOnlyDictionary<string, string[]> affinityAliases,
+        string? workingDirectory,
+        bool forceFullSharded,
+        IReadOnlyDictionary<string, string[]>? serverHostingSubdirAliases = null,
+        int? effectiveCpuCoresOverride = null,
+        int? totalLogicalProcessorsOverride = null)
+    {
+        TestAffinityConfig affinity = new()
+        {
+            CoreSubdirAliases = affinityAliases,
+            ServerHostingSubdirAliases = serverHostingSubdirAliases
+                ?? new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+        };
+        HashSet<string> knownTestDirs = new(allTestDirs, StringComparer.OrdinalIgnoreCase);
+        ChangedScopeClassification scope = SmartTestScopeClassifier.ClassifyChangedPaths(
+            changedPaths,
+            knownTestDirs,
+            affinity);
+        int totalLogical = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
+        int effectiveCores = ProcessExecutionPolicyHelper.ResolveEffectiveCpuCores(
+            effectiveCpuCoresOverride ?? 0,
+            totalLogical);
+
+        return BuildSmartTokenSteps(
+            scope,
+            workingDirectory,
+            forceFullSharded,
+            effectiveCores,
+            totalLogical);
+    }
+
+    public static List<ExpandedVerifyStep> ExpandFromChangedPaths(
+        IReadOnlyList<string> rawCommands,
+        IReadOnlyList<string> changedPaths,
+        IReadOnlyCollection<string> allTestDirs,
+        TestAffinityConfig affinity,
+        string? workingDirectory,
+        int effectiveCpuCores,
+        int totalLogicalProcessors)
+    {
+        HashSet<string> knownTestDirs = new(allTestDirs, StringComparer.OrdinalIgnoreCase);
+        ChangedScopeClassification scope = SmartTestScopeClassifier.ClassifyChangedPaths(
+            changedPaths,
+            knownTestDirs,
+            affinity);
+
+        bool pruneEngineBuild = !scope.FallbackToFull && (
+            scope.IsPureDocsOnly
+            || scope.IsGodotAndDocsOnly
+            || scope.IsToolsOnly);
+        bool pruneGodotBuild = !scope.FallbackToFull && (
+            scope.IsPureDocsOnly
+            || scope.IsToolsOnly
+            || scope.IsNonGodotEngineAndDocsOnly);
+        bool pruneTestGuard = !scope.FallbackToFull && scope.IsToolsOnly;
+
+        List<ExpandedVerifyStep> expanded = [];
+        bool hasCoreTestSteps = false;
 
         foreach (string raw in rawCommands)
         {
@@ -109,43 +136,67 @@ public static class SmartTestStepExpander
                 continue;
             }
 
-            if (string.Equals(trimmed, GitConsts.SMART_DOTNET_TEST_FULL_TOKEN, StringComparison.OrdinalIgnoreCase))
+            if (IsSmartToken(trimmed))
             {
-                expanded.AddRange(BuildStepsForChangedPaths(
-                    changedPaths,
-                    allTestDirs,
-                    affinityAliases,
+                bool forceFullSharded = string.Equals(
+                    trimmed,
+                    GitConsts.SMART_DOTNET_TEST_FULL_TOKEN,
+                    StringComparison.OrdinalIgnoreCase);
+                List<ExpandedVerifyStep> smartSteps = BuildSmartTokenSteps(
+                    scope,
                     workingDirectory,
-                    forceFullSharded: true));
+                    forceFullSharded,
+                    effectiveCpuCores,
+                    totalLogicalProcessors);
+                if (smartSteps.Any(CoreTestShardPlanner.IsCoreTestStep))
+                {
+                    hasCoreTestSteps = true;
+                }
+
+                expanded.AddRange(smartSteps);
+                continue;
             }
-            else if (string.Equals(trimmed, GitConsts.SMART_DOTNET_TEST_TOKEN, StringComparison.OrdinalIgnoreCase))
+
+            if (IsGodotBuildCommand(trimmed) && pruneGodotBuild)
             {
-                expanded.AddRange(BuildStepsForChangedPaths(
-                    changedPaths,
-                    allTestDirs,
-                    affinityAliases,
-                    workingDirectory,
-                    forceFullSharded: false));
+                continue;
             }
-            else
+
+            if (IsTestGuardCommand(trimmed) && pruneTestGuard)
             {
-                expanded.Add(new ExpandedVerifyStep { DisplayCommand = trimmed, ShellCommand = trimmed });
+                continue;
             }
+
+            expanded.Add(new ExpandedVerifyStep { DisplayCommand = trimmed, ShellCommand = trimmed });
         }
 
-        return expanded;
+        // 绝对底线：若展开后不存在 Core.Tests 步骤且满足安全裁剪条件，方可移除 Engine 构建；
+        // 反之只要含任意 GalaxyBox.Core.Tests 步骤，必须保留 Engine 构建在测试步骤之前，绝不加 --no-restore 或 --no-dependencies。
+        if (!hasCoreTestSteps && pruneEngineBuild)
+        {
+            expanded.RemoveAll(step => IsEngineBuildCommand(step.DisplayCommand));
+        }
+        else if (hasCoreTestSteps && !expanded.Any(step => IsEngineBuildCommand(step.DisplayCommand)))
+        {
+            expanded.Insert(0, new ExpandedVerifyStep
+            {
+                DisplayCommand = SmartTestConsts.ENGINE_BUILD_DISPLAY_COMMAND,
+                ShellCommand = SmartTestConsts.ENGINE_BUILD_DISPLAY_COMMAND
+            });
+        }
+
+        return ApplyBuildAndGuardParallelBatch(expanded);
     }
 
-    public static List<ExpandedVerifyStep> BuildStepsForChangedPaths(
-        IReadOnlyList<string> changedPaths,
-        IReadOnlyCollection<string> allTestDirs,
-        IReadOnlyDictionary<string, string[]> affinityAliases,
+    private static List<ExpandedVerifyStep> BuildSmartTokenSteps(
+        ChangedScopeClassification scope,
         string? workingDirectory,
-        bool forceFullSharded)
+        bool forceFullSharded,
+        int effectiveCpuCores,
+        int totalLogicalProcessors)
     {
-        HashSet<string> knownTestDirs = new(allTestDirs, StringComparer.OrdinalIgnoreCase);
         bool coreTestsProjectExists = string.IsNullOrWhiteSpace(workingDirectory)
-            || File.Exists(Path.Combine(workingDirectory, CORE_TESTS_PROJECT_REL));
+            || File.Exists(Path.Combine(workingDirectory, SmartTestConsts.CORE_TESTS_PROJECT_REL));
         if (!coreTestsProjectExists)
         {
             return
@@ -154,28 +205,38 @@ public static class SmartTestStepExpander
                 {
                     DisplayCommand = "dotnet test Engine/GalaxyBox.sln --no-build",
                     Executable = GitConsts.DOTNET_EXECUTABLE,
-                    Arguments = ["test", "Engine/GalaxyBox.sln", "--no-build"]
+                    Arguments = [SmartTestConsts.DOTNET_TEST_SUBCOMMAND, SmartTestConsts.ENGINE_SLN_REL, "--no-build"]
                 }
             ];
         }
 
-        ScopeClassification scope = ClassifyChangedPaths(changedPaths, knownTestDirs, affinityAliases);
         List<ExpandedVerifyStep> result = [];
-
-        if (scope.NeedsAgentBoardTests &&
-            (string.IsNullOrWhiteSpace(workingDirectory) || File.Exists(Path.Combine(workingDirectory, AGENT_BOARD_SLN_REL))))
+        if (scope.NeedsAgentBoardTests && SolutionExists(workingDirectory, SmartTestConsts.AGENT_BOARD_SLN_REL))
         {
             result.Add(new ExpandedVerifyStep
             {
-                DisplayCommand = $"智能测试 [AgentBoard] dotnet test {AGENT_BOARD_SLN_REL}",
+                DisplayCommand = $"智能测试 [AgentBoard] dotnet test {SmartTestConsts.AGENT_BOARD_SLN_REL}",
                 Executable = GitConsts.DOTNET_EXECUTABLE,
-                Arguments = ["test", AGENT_BOARD_SLN_REL]
+                Arguments = [SmartTestConsts.DOTNET_TEST_SUBCOMMAND, SmartTestConsts.AGENT_BOARD_SLN_REL]
+            });
+        }
+
+        if (scope.NeedsTestGuardTests && SolutionExists(workingDirectory, SmartTestConsts.TEST_GUARD_SLN_REL))
+        {
+            result.Add(new ExpandedVerifyStep
+            {
+                DisplayCommand = $"智能测试 [TestGuard] dotnet test {SmartTestConsts.TEST_GUARD_SLN_REL}",
+                Executable = GitConsts.DOTNET_EXECUTABLE,
+                Arguments = [SmartTestConsts.DOTNET_TEST_SUBCOMMAND, SmartTestConsts.TEST_GUARD_SLN_REL]
             });
         }
 
         if (forceFullSharded || scope.FallbackToFull)
         {
-            result.AddRange(BuildFullShardedSteps(scope.SelectedDirs));
+            result.AddRange(CoreTestShardPlanner.BuildFullShardedSteps(
+                scope.SelectedDirs,
+                effectiveCpuCores,
+                totalLogicalProcessors));
             return result;
         }
 
@@ -184,287 +245,80 @@ public static class SmartTestStepExpander
             return result;
         }
 
-        if (scope.TestOnlyClassNames.Count > 0 && !scope.HasEngineSourceOrContentChange && !scope.HasBroadTestSupportChange)
-        {
-            string classFilter = string.Join("|", scope.TestOnlyClassNames
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                .Select(name => $"FullyQualifiedName~{name}"));
-            string label = scope.TestOnlyClassNames.Count <= 3
-                ? string.Join(", ", scope.TestOnlyClassNames.OrderBy(name => name, StringComparer.OrdinalIgnoreCase))
-                : $"{scope.TestOnlyClassNames.Count} 个变更测试类";
-            result.Add(CreateCoreShardStep($"定向测试 [{label}]", classFilter));
-            return result;
-        }
-
-        List<string> nonServerDirs = scope.SelectedDirs
-            .Where(dir => !string.Equals(dir, "Server", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(dir => dir, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        bool includeServer = scope.SelectedDirs.Contains("Server");
-
-        if (nonServerDirs.Count > 0)
-        {
-            List<string> clauses = nonServerDirs
-                .Select(dir => $"FullyQualifiedName~{CORE_TESTS_NAMESPACE_PREFIX}{dir}.")
-                .ToList();
-            if (scope.HasEngineSourceOrContentChange)
-            {
-                clauses.Add(ARCHITECTURE_TESTS_FILTER);
-            }
-
-            string dirSummary = nonServerDirs.Count <= 5
-                ? string.Join("/", nonServerDirs)
-                : $"{string.Join("/", nonServerDirs.Take(4))} 等 {nonServerDirs.Count} 目录";
-            result.Add(CreateCoreShardStep($"受影响目录 [{dirSummary}]", string.Join("|", clauses)));
-        }
-        else if (scope.HasEngineSourceOrContentChange && includeServer)
-        {
-            result.Add(CreateCoreShardStep("架构约束 [ArchitectureTests]", ARCHITECTURE_TESTS_FILTER));
-        }
-
-        if (includeServer)
-        {
-            foreach ((string label, string filter) in ServerBalancedShards)
-            {
-                result.Add(CreateCoreShardStep(label, filter));
-            }
-        }
-
+        result.AddRange(CoreTestShardPlanner.BuildAffectedSteps(
+            scope,
+            effectiveCpuCores,
+            totalLogicalProcessors));
         return result;
     }
 
-    private static List<ExpandedVerifyStep> BuildFullShardedSteps(HashSet<string> priorityDirs)
+    private static List<ExpandedVerifyStep> ApplyBuildAndGuardParallelBatch(List<ExpandedVerifyStep> steps)
     {
-        string shard1Filter = string.Join("|", NonServerShard1Dirs.Select(d => $"FullyQualifiedName~{CORE_TESTS_NAMESPACE_PREFIX}{d}."));
-        string shard2Filter = string.Join("|", NonServerShard2Dirs.Select(d => $"FullyQualifiedName~{CORE_TESTS_NAMESPACE_PREFIX}{d}."));
-
-        List<string> excludedFromCatchAll = ["Server", .. NonServerShard1Dirs, .. NonServerShard2Dirs];
-        string shard3Filter = string.Join("&", excludedFromCatchAll.Select(d => $"FullyQualifiedName!~{CORE_TESTS_NAMESPACE_PREFIX}{d}."));
-
-        List<(bool Prioritized, ExpandedVerifyStep Step)> nonServerShards =
-        [
-            (
-                priorityDirs.Overlaps(NonServerShard1Dirs),
-                CreateCoreShardStep("全量分片 1/7 · Net/Client/Localization", shard1Filter)
-            ),
-            (
-                priorityDirs.Overlaps(NonServerShard2Dirs),
-                CreateCoreShardStep("全量分片 2/7 · Content/Modding/Profiles/Generation", shard2Filter)
-            ),
-            (
-                priorityDirs.Any(d => !excludedFromCatchAll.Contains(d, StringComparer.OrdinalIgnoreCase)),
-                CreateCoreShardStep("全量分片 3/7 · 核心单测/物理/存档/根测试兜底", shard3Filter)
-            )
-        ];
-
-        List<ExpandedVerifyStep> ordered = nonServerShards
-            .OrderByDescending(item => item.Prioritized ? 1 : 0)
-            .Select(item => item.Step)
-            .ToList();
-
-        int idx = 4;
-        foreach ((string label, string filter) in ServerBalancedShards)
+        int firstBuildIndex = steps.FindIndex(step => IsDotnetBuildCommand(step.DisplayCommand));
+        int guardIndex = steps.FindIndex(step => IsTestGuardCommand(step.DisplayCommand));
+        if (firstBuildIndex < 0 || guardIndex < 0)
         {
-            ordered.Add(CreateCoreShardStep($"全量分片 {idx}/7 · {label}", filter));
-            idx++;
+            return steps;
         }
 
-        return ordered;
+        ExpandedVerifyStep firstBuild = WithBatchId(steps[firstBuildIndex], ProcessPolicyConsts.PARALLEL_BATCH_BUILD_AND_GUARD);
+        ExpandedVerifyStep guardStep = WithBatchId(steps[guardIndex], ProcessPolicyConsts.PARALLEL_BATCH_BUILD_AND_GUARD);
+
+        List<ExpandedVerifyStep> reordered = new(steps.Count);
+        for (int i = 0; i < steps.Count; i++)
+        {
+            if (i == guardIndex)
+            {
+                continue;
+            }
+
+            if (i == firstBuildIndex)
+            {
+                reordered.Add(firstBuild);
+                reordered.Add(guardStep);
+            }
+            else
+            {
+                reordered.Add(steps[i]);
+            }
+        }
+
+        return reordered;
     }
 
-    private static ExpandedVerifyStep CreateCoreShardStep(string label, string filter)
+    private static ExpandedVerifyStep WithBatchId(ExpandedVerifyStep step, string batchId)
     {
         return new ExpandedVerifyStep
         {
-            DisplayCommand = $"智能测试 [{label}] dotnet test {CORE_TESTS_PROJECT_REL} --no-build",
-            Executable = GitConsts.DOTNET_EXECUTABLE,
-            Arguments = ["test", CORE_TESTS_PROJECT_REL, "--no-build", "--filter", filter]
+            DisplayCommand = step.DisplayCommand,
+            ShellCommand = step.ShellCommand,
+            Executable = step.Executable,
+            Arguments = step.Arguments,
+            ParallelBatchId = batchId,
+            ParallelPolicy = step.ParallelPolicy,
+            OverrideMaxCpuCores = step.OverrideMaxCpuCores,
+            OverrideCoreStartOffset = step.OverrideCoreStartOffset
         };
     }
 
-    private static ScopeClassification ClassifyChangedPaths(
-        IReadOnlyList<string> changedPaths,
-        HashSet<string> knownTestDirs,
-        IReadOnlyDictionary<string, string[]> affinityAliases)
-    {
-        ScopeClassification result = new();
-        if (changedPaths.Count == 0)
-        {
-            result.FallbackToFull = true;
-            return result;
-        }
+    private static bool SolutionExists(string? workingDirectory, string relativePath) =>
+        string.IsNullOrWhiteSpace(workingDirectory) || File.Exists(Path.Combine(workingDirectory, relativePath));
 
-        foreach (string rawPath in changedPaths)
-        {
-            string normalized = rawPath.Replace('\\', '/').Trim().TrimStart('/');
-            if (string.IsNullOrWhiteSpace(normalized))
-            {
-                continue;
-            }
+    private static bool IsDotnetBuildCommand(string command) =>
+        command.Contains(SmartTestConsts.DOTNET_BUILD_PREFIX, StringComparison.OrdinalIgnoreCase);
 
-            if (IsZeroCoreImpactPath(normalized))
-            {
-                if (normalized.StartsWith("Tools/AgentBoard/", StringComparison.OrdinalIgnoreCase))
-                {
-                    result.NeedsAgentBoardTests = true;
-                }
-                continue;
-            }
+    private static bool IsEngineBuildCommand(string command) =>
+        IsDotnetBuildCommand(command)
+        && command.Replace('\\', '/').Contains(SmartTestConsts.ENGINE_SLN_REL, StringComparison.OrdinalIgnoreCase);
 
-            if (normalized.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
-                normalized.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
-                normalized.EndsWith("xunit.runner.json", StringComparison.OrdinalIgnoreCase) ||
-                normalized.StartsWith("Directory.Build.", StringComparison.OrdinalIgnoreCase))
-            {
-                result.FallbackToFull = true;
-                continue;
-            }
+    private static bool IsGodotBuildCommand(string command) =>
+        IsDotnetBuildCommand(command)
+        && command.Replace('\\', '/').Contains(SmartTestConsts.GODOT_CSPROJ_REL, StringComparison.OrdinalIgnoreCase);
 
-            if (normalized.StartsWith("Engine/tests/GalaxyBox.Core.Tests/", StringComparison.OrdinalIgnoreCase))
-            {
-                result.HasCoreTestImpact = true;
-                string rel = normalized["Engine/tests/GalaxyBox.Core.Tests/".Length..];
-                string[] parts = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length < 2 || string.Equals(parts[0], "Harness", StringComparison.OrdinalIgnoreCase))
-                {
-                    result.FallbackToFull = true;
-                    continue;
-                }
-
-                string testDir = parts[0];
-                string fileName = parts[^1];
-                AddIfKnown(result.SelectedDirs, knownTestDirs, testDir);
-
-                if (fileName.EndsWith("Tests.cs", StringComparison.OrdinalIgnoreCase))
-                {
-                    string stem = Path.GetFileNameWithoutExtension(fileName);
-                    int dotIndex = stem.IndexOf('.');
-                    string className = dotIndex > 0 ? stem[..dotIndex] : stem;
-                    result.TestOnlyClassNames.Add(className);
-                }
-                else
-                {
-                    result.HasBroadTestSupportChange = true;
-                }
-                continue;
-            }
-
-            if (normalized.StartsWith("Engine/tests/GalaxyBox.Modding.TestMod/", StringComparison.OrdinalIgnoreCase))
-            {
-                result.HasCoreTestImpact = true;
-                result.HasEngineSourceOrContentChange = true;
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Modding", "TestContent", "Server"]);
-                continue;
-            }
-
-            if (normalized.StartsWith("content/vanilla/", StringComparison.OrdinalIgnoreCase) ||
-                normalized.StartsWith("Engine/src/GalaxyBox.Vanilla/", StringComparison.OrdinalIgnoreCase))
-            {
-                result.HasCoreTestImpact = true;
-                result.HasEngineSourceOrContentChange = true;
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Content", "TestContent", "Server"]);
-                continue;
-            }
-
-            if (normalized.StartsWith("Engine/src/", StringComparison.OrdinalIgnoreCase))
-            {
-                result.HasCoreTestImpact = true;
-                result.HasEngineSourceOrContentChange = true;
-                ClassifyEngineSourcePath(normalized, knownTestDirs, affinityAliases, result);
-                continue;
-            }
-
-            result.FallbackToFull = true;
-        }
-
-        return result;
-    }
-
-    private static void ClassifyEngineSourcePath(
-        string normalizedPath,
-        HashSet<string> knownTestDirs,
-        IReadOnlyDictionary<string, string[]> affinityAliases,
-        ScopeClassification result)
-    {
-        string[] segments = normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length < 4)
-        {
-            result.FallbackToFull = true;
-            return;
-        }
-
-        string project = segments[2];
-        string subDir = segments.Length >= 5 ? segments[3] : string.Empty;
-
-        switch (project)
-        {
-            case "GalaxyBox.Core":
-            {
-                bool matched = false;
-                if (!string.IsNullOrWhiteSpace(subDir) && knownTestDirs.Contains(subDir))
-                {
-                    result.SelectedDirs.Add(subDir);
-                    matched = true;
-                }
-
-                if (!string.IsNullOrWhiteSpace(subDir) && affinityAliases.TryGetValue(subDir, out string[]? extras))
-                {
-                    AddManyIfKnown(result.SelectedDirs, knownTestDirs, extras);
-                    matched = true;
-                }
-
-                if (!matched)
-                {
-                    result.FallbackToFull = true;
-                }
-                break;
-            }
-            case "GalaxyBox.Physics":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Physics", "EnvironmentPhysics", "Server"]);
-                break;
-            case "GalaxyBox.Net":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Net", "Server", "Client"]);
-                break;
-            case "GalaxyBox.Localization":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Localization", "Client", "Content"]);
-                break;
-            case "GalaxyBox.ClientText":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Client", "Localization"]);
-                break;
-            case "GalaxyBox.Editor.Core":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Editor"]);
-                break;
-            case "GalaxyBox.Vanilla.TestContent":
-            case "GalaxyBox.ContentCli":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["TestContent", "Content"]);
-                break;
-            case "GalaxyBox.Server":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Server"]);
-                break;
-            case "GalaxyBox.Server.Hosting":
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Server", "Net"]);
-                result.FallbackToFull = true;
-                break;
-            default:
-                // GalaxyBox.Modding 及未登记公共模块一律回退全量分片，确保零漏检。
-                result.FallbackToFull = true;
-                break;
-        }
-    }
-
-    private static bool IsZeroCoreImpactPath(string normalizedPath)
-    {
-        return normalizedPath.StartsWith("Docs/", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.StartsWith("Godot/", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.StartsWith("Tools/", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.StartsWith("Temp/", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.StartsWith(".agents/", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.StartsWith(".github/", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalizedPath, ".agentboard.json", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalizedPath, ".gitignore", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalizedPath, ".editorconfig", StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool IsTestGuardCommand(string command) =>
+        command.Contains(SmartTestConsts.TEST_GUARD_SCRIPT_MARKER, StringComparison.OrdinalIgnoreCase)
+        || (command.Contains(SmartTestConsts.TEST_GUARD_EXE_MARKER, StringComparison.OrdinalIgnoreCase)
+            && !command.Contains(SmartTestConsts.TEST_GUARD_SLN_REL, StringComparison.OrdinalIgnoreCase));
 
     private static async Task<IReadOnlyList<string>> CollectChangedPathsAsync(
         string workingDirectory,
@@ -539,92 +393,5 @@ public static class SmartTestStepExpander
         }
 
         return paths.ToList();
-    }
-
-    private static Dictionary<string, string[]> LoadAffinityAliases(string workingDirectory)
-    {
-        Dictionary<string, string[]> result = new(StringComparer.OrdinalIgnoreCase);
-        string affinityPath = Path.Combine(workingDirectory, TEST_AFFINITY_REL);
-        if (!File.Exists(affinityPath))
-        {
-            return result;
-        }
-
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(affinityPath));
-            if (doc.RootElement.TryGetProperty("aliases", out JsonElement aliasesEl) && aliasesEl.ValueKind == JsonValueKind.Object)
-            {
-                foreach (JsonProperty prop in aliasesEl.EnumerateObject())
-                {
-                    if (prop.Value.ValueKind == JsonValueKind.Array)
-                    {
-                        string[] values = prop.Value.EnumerateArray()
-                            .Where(item => item.ValueKind == JsonValueKind.String)
-                            .Select(item => item.GetString() ?? string.Empty)
-                            .Where(item => !string.IsNullOrWhiteSpace(item))
-                            .ToArray();
-                        if (values.Length > 0)
-                        {
-                            result[prop.Name] = values;
-                        }
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // 映射表损坏时回退全量分片。
-        }
-
-        return result;
-    }
-
-    private static HashSet<string> DiscoverCoreTestDirectories(string workingDirectory)
-    {
-        HashSet<string> dirs = new(StringComparer.OrdinalIgnoreCase);
-        string testRoot = Path.Combine(workingDirectory, CORE_TESTS_ROOT_REL);
-        if (!Directory.Exists(testRoot))
-        {
-            return dirs;
-        }
-
-        foreach (string dir in Directory.GetDirectories(testRoot))
-        {
-            string name = Path.GetFileName(dir);
-            if (!IgnoredTestFolders.Contains(name, StringComparer.OrdinalIgnoreCase))
-            {
-                dirs.Add(name);
-            }
-        }
-
-        return dirs;
-    }
-
-    private static void AddIfKnown(HashSet<string> target, HashSet<string> known, string candidate)
-    {
-        if (known.Count == 0 || known.Contains(candidate))
-        {
-            target.Add(candidate);
-        }
-    }
-
-    private static void AddManyIfKnown(HashSet<string> target, HashSet<string> known, IEnumerable<string> candidates)
-    {
-        foreach (string candidate in candidates)
-        {
-            AddIfKnown(target, known, candidate);
-        }
-    }
-
-    private sealed class ScopeClassification
-    {
-        public bool FallbackToFull { get; set; }
-        public bool HasCoreTestImpact { get; set; }
-        public bool HasEngineSourceOrContentChange { get; set; }
-        public bool HasBroadTestSupportChange { get; set; }
-        public bool NeedsAgentBoardTests { get; set; }
-        public HashSet<string> SelectedDirs { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public HashSet<string> TestOnlyClassNames { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 }

@@ -7,8 +7,10 @@ namespace AgentBoard.Server.Services;
 
 internal sealed class TestQueueEntry
 {
+    private const long MIN_OVERRUN_REMAINING_MS = 2_000;
     private int _yieldCount;
     private readonly List<TestRunStepResult> _stepResults = [];
+    private readonly HashSet<int> _activeStepIndices = [];
 
     public string RunId { get; }
     public long TaskId { get; }
@@ -115,8 +117,18 @@ internal sealed class TestQueueEntry
         if (Steps.Count > 0 && CurrentStepIndex <= 0)
         {
             int idx = Math.Clamp(NextStepIndex, 0, Steps.Count - 1);
+            int batchEnd = FindBatchEndIndex(idx);
+            int batchSize = batchEnd - idx + 1;
+            _activeStepIndices.Clear();
+            for (int k = idx; k <= batchEnd; k++)
+            {
+                _activeStepIndices.Add(k + 1);
+            }
+
             CurrentStepIndex = idx + 1;
-            CurrentStepCommand = Steps[idx].DisplayCommand;
+            CurrentStepCommand = batchSize > 1
+                ? $"并行批次 ({batchSize} 项进行中)"
+                : Steps[idx].DisplayCommand;
             CurrentStepStartedAtUtc = now;
         }
     }
@@ -128,20 +140,46 @@ internal sealed class TestQueueEntry
         SpanRunId = $"{RunId}#r{_yieldCount}";
         NextStepIndex = Math.Max(0, nextStepIndex);
         Status = Enum_TestRunStatus.Queued;
+        _activeStepIndices.Clear();
         CurrentStepCommand = string.IsNullOrWhiteSpace(waitReason) ? null : waitReason.Trim();
         CurrentStepStartedAtUtc = null;
         return previousSpanId;
     }
 
-    public void UpdateProgress(int completedSteps, int totalSteps, string? currentStepCommand)
+    public void UpdateProgress(
+        int completedSteps,
+        int totalSteps,
+        string? currentStepCommand,
+        IReadOnlyCollection<int>? activeStepNumbers = null)
     {
         int prevIndex = CurrentStepIndex;
         string? prevCommand = CurrentStepCommand;
         TotalStepCount = Math.Max(0, totalSteps);
         CompletedStepCount = Math.Clamp(completedSteps, 0, Math.Max(0, TotalStepCount));
-        CurrentStepIndex = TotalStepCount > 0 && CompletedStepCount < TotalStepCount
-            ? CompletedStepCount + 1
-            : TotalStepCount;
+
+        _activeStepIndices.Clear();
+        if (activeStepNumbers is { Count: > 0 })
+        {
+            foreach (int num in activeStepNumbers)
+            {
+                if (num > 0 && num <= TotalStepCount)
+                {
+                    _activeStepIndices.Add(num);
+                }
+            }
+            CurrentStepIndex = _activeStepIndices.Count > 0 ? _activeStepIndices.Min() : TotalStepCount;
+        }
+        else
+        {
+            CurrentStepIndex = TotalStepCount > 0 && CompletedStepCount < TotalStepCount
+                ? CompletedStepCount + 1
+                : TotalStepCount;
+            if (TotalStepCount > 0 && CompletedStepCount < TotalStepCount)
+            {
+                _activeStepIndices.Add(CurrentStepIndex);
+            }
+        }
+
         CurrentStepCommand = string.IsNullOrWhiteSpace(currentStepCommand) ? null : currentStepCommand.Trim();
         if (CurrentStepIndex != prevIndex || !string.Equals(CurrentStepCommand, prevCommand, StringComparison.Ordinal))
         {
@@ -158,6 +196,7 @@ internal sealed class TestQueueEntry
     {
         Status = Enum_TestRunStatus.Cancelled;
         CompletedAtUtc = DateTimeOffset.UtcNow;
+        _activeStepIndices.Clear();
         CurrentStepIndex = 0;
         CurrentStepCommand = null;
         CurrentStepStartedAtUtc = null;
@@ -173,6 +212,7 @@ internal sealed class TestQueueEntry
         {
             CompletedStepCount = TotalStepCount;
         }
+        _activeStepIndices.Clear();
         CurrentStepIndex = 0;
         CurrentStepCommand = null;
         CurrentStepStartedAtUtc = null;
@@ -228,6 +268,24 @@ internal sealed class TestQueueEntry
         };
     }
 
+    private int FindBatchEndIndex(int startIndex)
+    {
+        string? batchId = Steps[startIndex].ParallelBatchId;
+        if (string.IsNullOrWhiteSpace(batchId))
+        {
+            return startIndex;
+        }
+
+        int endIndex = startIndex;
+        while (endIndex + 1 < Steps.Count
+            && string.Equals(Steps[endIndex + 1].ParallelBatchId, batchId, StringComparison.Ordinal))
+        {
+            endIndex++;
+        }
+
+        return endIndex;
+    }
+
     private List<TestRunStepPlanItem> BuildPlannedSteps(TestDurationStatsService? durationStats, int cpuCores)
     {
         List<string> commands = Steps.Select(s => s.DisplayCommand).ToList();
@@ -246,13 +304,15 @@ internal sealed class TestQueueEntry
             string cmd = commands[i];
             TestRunStepResult? done = i < _stepResults.Count ? _stepResults[i] : null;
             long? estMs = durationStats?.EstimateStepDurationMs(cmd, cpuCores);
+            string? batchId = i < Steps.Count ? Steps[i].ParallelBatchId : null;
 
             string stepStatus;
             if (done is not null)
             {
                 stepStatus = done.Succeeded ? "Succeeded" : "Failed";
             }
-            else if (Status == Enum_TestRunStatus.Running && CurrentStepIndex == i + 1)
+            else if (Status == Enum_TestRunStatus.Running
+                && (_activeStepIndices.Contains(i + 1) || (_activeStepIndices.Count == 0 && CurrentStepIndex == i + 1)))
             {
                 stepStatus = "Running";
             }
@@ -277,7 +337,8 @@ internal sealed class TestQueueEntry
                 Status = stepStatus,
                 ActualDurationMs = done?.DurationMs,
                 EstimatedDurationMs = estMs,
-                ExitCode = done?.ExitCode
+                ExitCode = done?.ExitCode,
+                ParallelBatchId = batchId
             });
         }
 
@@ -298,36 +359,60 @@ internal sealed class TestQueueEntry
         long remainingRunMs = 0;
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
-        foreach (TestRunStepPlanItem step in planned)
+        int index = 0;
+        while (index < planned.Count)
         {
-            if (step.ActualDurationMs.HasValue)
+            int batchEnd = FindPlannedBatchEndIndex(planned, index);
+            long? batchTotalMs = null;
+            long? batchRemainingMs = null;
+
+            for (int k = index; k <= batchEnd; k++)
             {
-                totalMs += step.ActualDurationMs.Value;
-                hasAnyEstimate = true;
-                continue;
+                TestRunStepPlanItem step = planned[k];
+                long? stepDurationMs = step.ActualDurationMs ?? step.EstimatedDurationMs;
+                if (stepDurationMs.HasValue)
+                {
+                    hasAnyEstimate = true;
+                    batchTotalMs = batchTotalMs.HasValue
+                        ? Math.Max(batchTotalMs.Value, stepDurationMs.Value)
+                        : stepDurationMs.Value;
+                }
+
+                if (step.ActualDurationMs.HasValue || !step.EstimatedDurationMs.HasValue)
+                {
+                    continue;
+                }
+
+                long est = step.EstimatedDurationMs.Value;
+                if (step.Status == "Running")
+                {
+                    long elapsed = CurrentStepStartedAtUtc.HasValue
+                        ? Math.Max(0, (long)(now - CurrentStepStartedAtUtc.Value).TotalMilliseconds)
+                        : 0;
+                    // 若已超时但未结束，至少保留少量剩余避免倒计时归零误导。
+                    long stepRemaining = Math.Max(MIN_OVERRUN_REMAINING_MS, est - elapsed);
+                    batchRemainingMs = batchRemainingMs.HasValue
+                        ? Math.Max(batchRemainingMs.Value, stepRemaining)
+                        : stepRemaining;
+                }
+                else if (step.Status == "Pending")
+                {
+                    batchRemainingMs = batchRemainingMs.HasValue
+                        ? Math.Max(batchRemainingMs.Value, est)
+                        : est;
+                }
             }
 
-            if (!step.EstimatedDurationMs.HasValue)
+            if (batchTotalMs.HasValue)
             {
-                continue;
+                totalMs += batchTotalMs.Value;
+            }
+            if (batchRemainingMs.HasValue)
+            {
+                remainingRunMs += batchRemainingMs.Value;
             }
 
-            hasAnyEstimate = true;
-            long est = step.EstimatedDurationMs.Value;
-            totalMs += est;
-
-            if (step.Status == "Running")
-            {
-                long elapsed = CurrentStepStartedAtUtc.HasValue
-                    ? Math.Max(0, (long)(now - CurrentStepStartedAtUtc.Value).TotalMilliseconds)
-                    : 0;
-                // 若已超时但未结束，至少保留少量剩余避免倒计时归零误导。
-                remainingRunMs += Math.Max(2_000, est - elapsed);
-            }
-            else if (step.Status == "Pending")
-            {
-                remainingRunMs += est;
-            }
+            index = batchEnd + 1;
         }
 
         if (!hasAnyEstimate)
@@ -346,5 +431,23 @@ internal sealed class TestQueueEntry
         }
 
         return (totalMs, 0);
+    }
+
+    private static int FindPlannedBatchEndIndex(List<TestRunStepPlanItem> planned, int startIndex)
+    {
+        string? batchId = planned[startIndex].ParallelBatchId;
+        if (string.IsNullOrWhiteSpace(batchId))
+        {
+            return startIndex;
+        }
+
+        int endIndex = startIndex;
+        while (endIndex + 1 < planned.Count
+            && string.Equals(planned[endIndex + 1].ParallelBatchId, batchId, StringComparison.Ordinal))
+        {
+            endIndex++;
+        }
+
+        return endIndex;
     }
 }
