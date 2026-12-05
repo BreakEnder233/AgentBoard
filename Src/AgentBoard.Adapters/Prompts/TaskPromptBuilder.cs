@@ -100,6 +100,19 @@ public static class TaskPromptBuilder
         sb.AppendLine($"- 专属 Worktree 目录：`{task.WorktreePath}`");
         sb.AppendLine($"- 专属分支：`{task.BranchName}`");
         sb.AppendLine($"- 失败原因：{failureReason}");
+        IReadOnlyList<string> failedTests = failureKind == Enum_MergeFailureKind.PushRejected
+            ? []
+            : MergeFailureSummaryHelper.ExtractFailedTestNames(outputLog);
+        if (failedTests.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 失败测试用例速览");
+            foreach (string testName in failedTests)
+            {
+                sb.AppendLine($"- `{testName}`");
+            }
+            sb.AppendLine("- **修复原则**：逐条核对失败用例。若因本次系统规则/接口修改导致旧测试预期过时，请同步更新旧测试及其 `// 行为:` 注释；若属于新代码引入的回归缺陷，请修复生产代码。严禁靠删除测试或放宽断言绕过失败。");
+        }
         sb.AppendLine();
         sb.AppendLine("## 失败日志摘录");
         sb.AppendLine("```text");
@@ -158,7 +171,7 @@ public static class TaskPromptBuilder
 
         sb.AppendLine("## 执行要求（仅制定方案模式）");
         sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行 git 提交。**");
-        sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险与验证计划。");
+        sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（可通过符号引用检索、`Tools/TestAffinity.json` 与 `// 行为:` 索引定位，区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
         sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
         sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
         sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");
@@ -174,23 +187,24 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 执行要求（自动开发模式）");
         sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
         sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
-        sb.AppendLine($"3. 完成功能并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})` 将构建、全量测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 抢占多核 CPU**；开发期间仅允许运行带精确 `--filter` 的快速定向单测，或传 `filter` 给 `board_run_tests`）。");
+        sb.AppendLine($"3. **同步定位并更新受影响的旧测试**：修改既有系统的接口、规则、默认值或状态机时，必须先检索引用了被改符号的测试文件与 `// 行为:` 标注，同步修复或更新受影响的旧测试（区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，严禁靠删除测试或放宽断言绕过）。");
+        sb.AppendLine($"4. 完成功能与旧测试更新并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})`（可先传 `verifyPreset=\"affected\"` 快速覆盖受影响测试目录，再跑默认预设全量验证）将构建、测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 抢占多核 CPU**；开发期间仅允许运行带精确 `--filter` 的快速定向单测，或传 `filter` 给 `board_run_tests`）。");
         if (task.AutoMerge)
         {
             if (config.RequireWaitMergeAfterSubmit)
             {
-                sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请立即以非守护后台命令运行它（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮等待。");
+                sb.AppendLine($"5. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请立即以非守护后台命令运行它（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮等待。");
             }
             else
             {
-                sb.AppendLine($"4. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列。**提交成功后直接向用户简明汇报并结束本轮即可，无需再挂起等待合入**；合入成功后看板会自动标记会话，若遇变基冲突或验证失败，看板会自动拉起轻量化修复会话处理（新旧会话均记录在本工单下）。");
+                sb.AppendLine($"5. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列。**提交成功后直接向用户简明汇报并结束本轮即可，无需再挂起等待合入**；合入成功后看板会自动标记会话，若遇变基冲突或验证失败，看板会自动拉起轻量化修复会话处理（新旧会话均记录在本工单下）。");
             }
         }
         else
         {
-            sb.AppendLine($"4. 本工单采用**分支交付模式（AutoMerge=false）**：提交完成后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")`，看板会校验分支干净与提交存在并标记为已完成，保留分支与 Worktree 供母单或人工验收。");
+            sb.AppendLine($"5. 本工单采用**分支交付模式（AutoMerge=false）**：交付前同样必须先通过受影响测试验证并修复旧测试，提交完成后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")`，看板会校验分支干净、提交存在与测试验证记录并标记为已完成，保留分支与 Worktree 供母单或人工验收。");
         }
-        sb.AppendLine($"5. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}, reason=\"...\")` 通知人工介入。");
+        sb.AppendLine($"6. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}, reason=\"...\")` 通知人工介入。");
         sb.AppendLine();
         sb.AppendLine("## 上下文与 Token 开销控制建议");
         sb.AppendLine("- **隔离大范围只读调研**：需要摸底多个陌生模块、通读大型配置/源码文件（如 `content/vanilla/*.json`、`ServerHost.cs`）或排查长日志时，优先委派 `invoke_subagent(TypeName=\"research\", ...)` 返回精简结论，并按调研复杂度显式选用合适的轻量模型档位（如 `flash` / `flash_lite`），避免把整篇大文件塞进主开发会话。");

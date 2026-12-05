@@ -392,7 +392,8 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
-                        acknowledgeMessages = new { type = "boolean", description = "若已查阅并处理未读指令，设为 true 放行提交" }
+                        acknowledgeMessages = new { type = "boolean", description = "若已查阅并处理未读指令，设为 true 放行提交" },
+                        skipTestCheck = new { type = "boolean", description = "可选：仅在极特殊人工授权场景下跳过提交前托管测试校验（默认 false）" }
                     }
                 }
             },
@@ -617,7 +618,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer", description = "工单编号" },
-                        verifyPreset = new { type = "string", description = "可选验证预设名（默认使用工单配置的 verifyPreset，如 default / fast / docs-only）" },
+                        verifyPreset = new { type = "string", description = "可选验证预设名（默认使用工单配置的 verifyPreset，如 default / affected / fast / docs-only）" },
                         filter = new { type = "string", description = "可选定向测试过滤表达式（传入后执行 dotnet build + dotnet test --filter，仅用于开发期快速回归）" },
                         testTarget = new { type = "string", description = "可选测试解决方案或项目路径（仅配合 filter 使用，默认 Engine/GalaxyBox.sln）" }
                     }

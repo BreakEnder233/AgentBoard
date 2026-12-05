@@ -30,6 +30,7 @@ public sealed class BoardProjectConfig
     public bool AutoLaunchFixSessionOnMergeFallback { get; set; } = true;
     public bool PreferFreshFixSessionOnMergeFailure { get; set; } = true;
     public bool RequireWaitMergeAfterSubmit { get; set; } = false;
+    public bool RequireTestBeforeSubmit { get; set; } = false;
     public string WorktreeRoot { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_ROOT_RELATIVE;
     public int WorktreePoolMaxSize { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_POOL_MAX_SIZE;
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;

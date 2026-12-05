@@ -31,7 +31,7 @@ pwsh -File Tools/AgentBoard/HotUpdate.ps1
 2. **先开草稿父单，再拆子单，最后把父单前置设为全部子单并登记原设计会话（禁止直接平铺）**：
    - 当讨论完需求需要拆解出多个子任务，或由当前设计/规划会话统筹派单时，**必须按以下顺序编排父子工单与自动收尾链路**：
      1. **创建草稿父单**：调用 `board_create_task(title="<总需求/统筹父单标题>", description="<总体目标、设计文档路径、拆单说明与全部子单完成后的收尾工作>", executionMode="PlanOnly", autoMerge=false, publishImmediately=false, tagIds=[...])` 创建父单 `#P`（草稿状态不占执行槽，也允许随后设置前置依赖与登记原会话）；
-     2. **批量创建子单（并按规模分级指定模型）**：将拆解出的所有执行工单通过 `board_create_task_batch`（每条填入 `parentTaskId=#P`、`publishImmediately=false`，并设置子单之间的 `dependsOnTempKeys` 与已有工单的 `existingDependencyIds`）或 `board_create_task(parentTaskId=#P, publishImmediately=false, ...)` **统一创建在父单 `#P` 下**，禁止平铺成无父单归属的孤立顶层工单。建单前先调用 `board_list_models(action="list")` 查看可用模型档位，由父会话根据每个子单的复杂度分别指定合适的 `model`（核心引擎/物理/网络架构用高阶档位，文档/内容填充/常规 UI 与小改动用 `flash` 或更轻档位，避免一股脑全上最重模型）；
+     2. **批量创建子单（并按规模分级指定模型，明确测试影响面）**：将拆解出的所有执行工单通过 `board_create_task_batch`（每条填入 `parentTaskId=#P`、`publishImmediately=false`，并设置子单之间的 `dependsOnTempKeys` 与已有工单的 `existingDependencyIds`）或 `board_create_task(parentTaskId=#P, publishImmediately=false, ...)` **统一创建在父单 `#P` 下**，禁止平铺成无父单归属的孤立顶层工单。建单前先调用 `board_list_models(action="list")` 查看可用模型档位，由父会话根据每个子单的复杂度分别指定合适的 `model`（核心引擎/物理/网络架构用高阶档位，文档/内容填充/常规 UI 与小改动用 `flash` 或更轻档位，避免一股脑全上最重模型）；涉及既有系统行为、接口或规则变更的子单，**必须在 `description` 中注明需同步排查并修复的既有测试目录或 `// 行为:` 前缀**；若跨模块大重构会产生跨子单旧测试冲突，应在末尾额外拆一个“跨模块回归测试修复与全量验证”子单（前置依赖相关系统修改子单）；
      3. **将父单的前置依赖设为全部子单**：核对子单编号列表 `[#C1, #C2, ...]`，调用 `board_update_task(taskId=#P, dependencyIds=[#C1, #C2, ...])`（若父单本身还依赖外部前置工单也一并并入）；
      4. **登记当前设计师会话至父单**：读取当前会话 ID（`$env:ANTIGRAVITY_CONVERSATION_ID` 或系统上下文提供的 `Conversation ID`），调用 `board_bind_wait_session(taskId=#P, sessionId=<当前会话ID>)`（默认 `wakeExistingSession=false`），将原设计会话记录在父单的关联会话列表中，以便归档父单时一并归档；
      5. **发布全部子单与父单**：先逐一调用 `board_publish_task` 发布全部子单 `#C1, #C2, ...`，再调用 `board_publish_task(taskId=#P)`（父单会因前置子单尚未完成自动进入 `Blocked`，不占并发槽）；
@@ -59,11 +59,12 @@ pwsh -File Tools/AgentBoard/HotUpdate.ps1
 ### AutoImplement（自动开发）
 1. 仅在提示词指定的 Worktree 目录中读写代码、构建和提交 `git commit`，**严禁修改主仓库目录**。
 2. 严禁自行 `git merge main` 或 `git push`。
-3. **托管测试与防 CPU 争抢**：需要执行全量构建、测试与质量检查（或定向过滤回归）时，**不要在终端直接无 `--filter` 运行全量 `dotnet test`**；在完成本地 `git commit` 后调用 `board_run_tests(taskId, verifyPreset?, filter?)`，立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）并结束本轮等待。托管测试队列统一限制并发槽位（与合并队列共享槽位、合并队列高优先插队但不顶替运行中任务，重试工单自动提升优先级）；若在干净提交上通过完整预设，紧接着提交合并且变基到主干无代码文件冲突时，合并队列会直接复用结果跳过重复测试。
-4. 交付方式由 `autoMerge` 决定：
+3. **主动定位并更新旧测试**：修改既有系统的接口、规则或默认行为时，必须先检索引用了被改符号的测试文件与 `// 行为:` 标注，同步更新受影响的旧测试；遇到失败时严格区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，禁止靠删除测试或放宽断言绕过。
+4. **托管测试与防 CPU 争抢**：需要执行受影响测试、全量构建测试或质量检查时，**不要在终端直接无 `--filter` 运行全量 `dotnet test`**；在完成本地 `git commit` 后调用 `board_run_tests(taskId, verifyPreset?, filter?)`（可先用 `verifyPreset="affected"` 精准扫出受影响旧测试，再跑默认预设全量验证），立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）并结束本轮等待。托管测试队列统一限制并发槽位（与合并队列共享槽位、合并队列高优先插队但不顶替运行中任务，重试工单自动提升优先级）；若在干净提交上通过完整预设，紧接着提交合并且变基到主干无代码文件冲突时，合并队列会直接复用结果跳过重复测试。
+5. 交付方式由 `autoMerge` 决定：
    - `autoMerge=true`（默认，**即交即走**）：调用 `board_submit_for_merge(taskId, summary)` 送入串行合并队列后**直接简明向用户汇报并结束本轮**，无需挂起等待合入。合入 `main` 成功后看板会自动标记全部关联会话；若遇到合并冲突或验证失败，看板会直接自动拉起轻量化 `[Fix]` / `[Rebase]` 会话在原 Worktree 上精准修复，并将新旧会话全部记录在本工单下，归档工单时一并归档。
-   - `autoMerge=false`（分支交付模式）：同样调用 `board_submit_for_merge(taskId, summary)`，看板会校验工作区干净且有新提交，直接标记为已完成并保留分支与 Worktree 供母单或人工验收。
-5. 遇到无法自行决断的问题，调用 `board_report_blocked(taskId, reason)` 请求人工介入。
+   - `autoMerge=false`（分支交付模式）：同样须先通过受影响测试验证并修复旧测试，再调用 `board_submit_for_merge(taskId, summary)`，看板会校验工作区干净、有新提交且已通过测试验证后，标记为已完成并保留分支与 Worktree 供母单或人工验收。
+6. 遇到无法自行决断的问题，调用 `board_report_blocked(taskId, reason)` 请求人工介入。
 
 ## 三、跨工单拆分子单、限时等待与紧急协调
 

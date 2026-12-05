@@ -297,6 +297,73 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
     }
 
+    public async Task<SubmitTestVerificationCheckResult> CheckTaskVerifiedForSubmitAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
+        if (!_boardService.Config.RequireTestBeforeSubmit ||
+            string.Equals(task.VerifyPreset, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))
+        {
+            return new SubmitTestVerificationCheckResult(IsAllowed: true);
+        }
+
+        if (string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
+        {
+            return new SubmitTestVerificationCheckResult(IsAllowed: true);
+        }
+
+        (bool clean, _, string? treeHash) = await CaptureWorktreeTreeStateAsync(task.WorktreePath).ConfigureAwait(false);
+        if (!clean || string.IsNullOrWhiteSpace(treeHash))
+        {
+            // 留给后续 git 交付校验给出标准的工作区未提交报错。
+            return new SubmitTestVerificationCheckResult(IsAllowed: true);
+        }
+
+        List<VerifiedTreeRecord> taskRecords;
+        lock (_syncRoot)
+        {
+            taskRecords = _verifiedTrees
+                .Where(pair => pair.Key.TaskId == task.Id)
+                .Select(pair => pair.Value)
+                .ToList();
+        }
+
+        foreach (VerifiedTreeRecord record in taskRecords)
+        {
+            if (string.Equals(record.TreeHash, treeHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
+            }
+
+            if (await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
+                    _processRunner,
+                    task.WorktreePath,
+                    record.TreeHash,
+                    treeHash,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
+            }
+        }
+
+        IReadOnlyList<string> changedPaths = await SmartTestStepExpander
+            .CollectChangedPathsAsync(task.WorktreePath, _boardService.Config, _processRunner, cancellationToken)
+            .ConfigureAwait(false);
+        if (changedPaths.Count > 0 && changedPaths.All(NonCodePathClassifier.IsNonCodeDocPath))
+        {
+            return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
+        }
+
+        string recommendedPreset = _boardService.Config.VerifyPresets.ContainsKey("affected")
+            ? "affected"
+            : BoardCoreConsts.VERIFY_PRESET_DEFAULT;
+        return new SubmitTestVerificationCheckResult(
+            IsAllowed: false,
+            HeadTreeHash: treeHash,
+            RecommendedPreset: recommendedPreset,
+            BlockReason: $"提交前校验未通过：当前提交（tree {treeHash[..Math.Min(12, treeHash.Length)]}）尚未通过任何托管测试预设。请先调用 board_run_tests(taskId={task.Id}, verifyPreset=\"{recommendedPreset}\")（或默认预设）验证并修复受影响的旧测试后再提交。");
+    }
+
     public void RecordExternalVerifyStepResult(long taskId, TestRunStepResult stepResult)
     {
         int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;

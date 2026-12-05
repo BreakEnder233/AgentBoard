@@ -320,7 +320,7 @@ public static class SmartTestStepExpander
         || (command.Contains(SmartTestConsts.TEST_GUARD_EXE_MARKER, StringComparison.OrdinalIgnoreCase)
             && !command.Contains(SmartTestConsts.TEST_GUARD_SLN_REL, StringComparison.OrdinalIgnoreCase));
 
-    private static async Task<IReadOnlyList<string>> CollectChangedPathsAsync(
+    public static async Task<IReadOnlyList<string>> CollectChangedPathsAsync(
         string workingDirectory,
         BoardProjectConfig config,
         IProcessRunner processRunner,

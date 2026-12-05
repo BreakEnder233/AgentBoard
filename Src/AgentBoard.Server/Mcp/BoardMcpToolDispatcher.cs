@@ -681,6 +681,7 @@ public sealed class BoardMcpToolDispatcher
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string summary = McpJsonArgReader.GetString(args, "summary") ?? string.Empty;
         bool ackMessages = McpJsonArgReader.GetBool(args, "acknowledgeMessages") ?? false;
+        bool skipTestCheck = McpJsonArgReader.GetBool(args, "skipTestCheck") ?? false;
 
         if (_messageService is not null)
         {
@@ -700,6 +701,28 @@ public sealed class BoardMcpToolDispatcher
             if (ackMessages)
             {
                 _messageService.AcknowledgeMessages(taskId);
+            }
+        }
+
+        if (!skipTestCheck && _testQueueService is not null && _boardService.Config.RequireTestBeforeSubmit)
+        {
+            TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
+            if (detail is not null)
+            {
+                SubmitTestVerificationCheckResult verifyCheck = await _testQueueService
+                    .CheckTaskVerifiedForSubmitAsync(detail.Task, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!verifyCheck.IsAllowed)
+                {
+                    return new
+                    {
+                        id = taskId,
+                        blockedByMissingTestVerification = true,
+                        headTreeHash = verifyCheck.HeadTreeHash,
+                        recommendedPreset = verifyCheck.RecommendedPreset,
+                        message = verifyCheck.BlockReason
+                    };
+                }
             }
         }
 
