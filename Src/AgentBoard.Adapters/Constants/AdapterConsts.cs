@@ -3,8 +3,23 @@ namespace AgentBoard.Adapters.Constants;
 public static class AdapterConsts
 {
     public const string ADAPTER_ANTIGRAVITY = "antigravity";
+    public const string ADAPTER_PASEO = "paseo";
     public const string ADAPTER_CLAUDE_CODE = "claude-code";
     public const string ADAPTER_CODEX = "codex";
+
+    public const string PASEO_DEFAULT_PROVIDER = "antigravity";
+    public const string PASEO_DEFAULT_MODEL_PRO = "gemini-4-neon";
+    public const string PASEO_DEFAULT_MODEL_FLASH = "gemini-4-carbon";
+    public const string PASEO_DEFAULT_MODEL_FLASH_LITE = "gemini-4-hydrogen";
+    public const string PASEO_DEFAULT_MODE = "full-access";
+    public const string PASEO_TASK_LABEL_KEY = "agentboard_task";
+    public const string PASEO_SOURCE_LABEL_KEY = "agentboard_source";
+    public const string PASEO_SOURCE_LABEL_VALUE = "agentboard";
+    public const string PASEO_MERGED_LABEL_KEY = "agentboard_merged";
+    public const int PASEO_COMMAND_TIMEOUT_SECONDS = 30;
+    public const int PASEO_DAEMON_PROBE_CACHE_SECONDS = 5;
+    public const int PASEO_MODEL_CACHE_SECONDS = 60;
+    public const int PASEO_CMD_PROMPT_SAFE_LENGTH = 2000;
 
     public const string ENV_ANTIGRAVITY_LS_ADDRESS = "ANTIGRAVITY_LS_ADDRESS";
     public const string ENV_ANTIGRAVITY_CSRF_TOKEN = "ANTIGRAVITY_CSRF_TOKEN";

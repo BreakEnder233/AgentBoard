@@ -3,6 +3,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Paseo;
 using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
@@ -170,6 +171,10 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp =>
     HttpClient client = factory.CreateClient(AdapterConsts.ADAPTER_ANTIGRAVITY);
     return new AntigravityHarnessAdapter(sp.GetRequiredService<AntigravityConnectionStore>(), client);
 });
+
+builder.Services.AddSingleton<IPaseoCliRunner>(_ => new PaseoCliRunner());
+builder.Services.AddSingleton<IHarnessAdapter>(sp =>
+    new PaseoHarnessAdapter(sp.GetRequiredService<IPaseoCliRunner>(), projectConfig.RepositoryRoot));
 
 builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     new CliHarnessProfile
