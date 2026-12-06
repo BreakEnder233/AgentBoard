@@ -137,14 +137,14 @@ public sealed class PaseoHarnessAdapterTests
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
         // CancelSessionAsync
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
-        // ArchiveSessionAsync: inspect -> archive agent -> workspace ls -> workspace archive
-        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_9"}""", string.Empty));
+        // ArchiveSessionAsync: ls --global --all -> archive agent -> workspace ls -> workspace archive
+        runner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_other","workspaceId":"wks_other"},{"id":"ag_a","workspaceId":"wks_task_9"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_9","name":"[#9][Dev] 示例"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
-        // MarkSessionMergedAsync: agent update -> inspect -> workspace ls -> workspace rename
+        // MarkSessionMergedAsync: agent update -> ls --global --all -> workspace ls -> workspace rename
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
-        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_9"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_a","workspaceId":"wks_task_9"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_9","name":"[#9][Dev] 示例"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
         // ListTaskSessionIdsAsync
@@ -166,13 +166,28 @@ public sealed class PaseoHarnessAdapterTests
     public async Task ArchiveSessionAsync_DoesNotArchiveSharedMainWorkspace()
     {
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
-        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_main"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_main","workspaceId":"wks_main"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_main","name":"main"}]""", string.Empty));
         PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
 
         Assert.True(await adapter.ArchiveSessionAsync("ag_main", archived: true, CancellationToken.None));
         Assert.DoesNotContain(runner.Invocations, inv => inv.Count >= 2 && inv[0] == "workspace" && inv[1] == "archive");
+    }
+
+    // 行为: AgentBoard/Paseo会话已归档时仍幂等清理未归档的工单专属工作区
+    [Fact]
+    public async Task ArchiveSessionAsync_AlreadyArchivedAgent_StillArchivesOwnedWorkspaceAndReturnsTrue()
+    {
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_done","workspaceId":"wks_task_11"}]""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(1, string.Empty, """{"error":{"code":"AGENT_ALREADY_ARCHIVED","message":"Agent ag_done is already archived"}}"""));
+        runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_11","name":"[#11][Dev] 历史残留"}]""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+
+        Assert.True(await adapter.ArchiveSessionAsync("ag_done", archived: true, CancellationToken.None));
+        Assert.Contains(runner.Invocations, inv => inv.SequenceEqual(["workspace", "archive", "wks_task_11", "--json"]));
     }
 
     // 行为: AgentBoard/Paseo守护进程探活与动态模型同步解析

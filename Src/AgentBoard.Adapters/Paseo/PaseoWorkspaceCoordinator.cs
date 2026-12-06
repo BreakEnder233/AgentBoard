@@ -118,15 +118,16 @@ internal sealed class PaseoWorkspaceCoordinator
 
         try
         {
-            PaseoCliResult inspect = await _cliRunner
-                .RunAsync(["inspect", sessionId, "--json"], workingDirectory: null, cancellationToken)
+            // paseo inspect 不返回 workspaceId，需通过全局会话列表按 id 匹配。
+            PaseoCliResult listResult = await _cliRunner
+                .RunAsync(["ls", "--global", "--all", "--json"], workingDirectory: null, cancellationToken)
                 .ConfigureAwait(false);
-            if (!inspect.IsSuccess || string.IsNullOrWhiteSpace(inspect.StdOut))
+            if (!listResult.IsSuccess || string.IsNullOrWhiteSpace(listResult.StdOut))
             {
                 return null;
             }
 
-            return ExtractWorkspaceId(inspect.StdOut);
+            return ExtractAgentWorkspaceId(listResult.StdOut, sessionId);
         }
         catch
         {
@@ -228,6 +229,68 @@ internal sealed class PaseoWorkspaceCoordinator
         }
 
         return null;
+    }
+
+    internal static string? ExtractAgentWorkspaceId(string json, string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            JsonElement arrayEl = root;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("agents", out JsonElement nested))
+            {
+                arrayEl = nested;
+            }
+
+            if (arrayEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in arrayEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    string? id = TryGetString(item, "id") ?? TryGetString(item, "agentId");
+                    if (!string.Equals(id, sessionId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string? workspaceId = TryGetString(item, "workspaceId");
+                    if (!string.IsNullOrWhiteSpace(workspaceId))
+                    {
+                        return workspaceId.Trim();
+                    }
+
+                    if (item.TryGetProperty("workspace", out JsonElement itemWs) && itemWs.ValueKind == JsonValueKind.Object)
+                    {
+                        string? nestedWsId = TryGetString(itemWs, "workspaceId") ?? TryGetString(itemWs, "id");
+                        if (!string.IsNullOrWhiteSpace(nestedWsId))
+                        {
+                            return nestedWsId.Trim();
+                        }
+                    }
+
+                    return null;
+                }
+
+                return null;
+            }
+
+            return ExtractWorkspaceId(json);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     internal static string? ExtractWorkspaceId(string json)

@@ -118,6 +118,9 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
         PaseoCliResult runResult = await _cliRunner.RunAsync(args, repoWorkingDir, cancellationToken).ConfigureAwait(false);
         if (!runResult.IsSuccess)
         {
+            await _workspaceCoordinator
+                .TryArchiveTaskWorkspaceIfOwnedAsync(taskWorkspaceId, CancellationToken.None)
+                .ConfigureAwait(false);
             string errDetail = ExtractCliErrorMessage(runResult);
             throw new InvalidOperationException($"通过 Paseo 拉起会话失败：{errDetail}");
         }
@@ -125,6 +128,9 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
         string? agentId = ExtractAgentId(runResult.StdOut);
         if (string.IsNullOrWhiteSpace(agentId))
         {
+            await _workspaceCoordinator
+                .TryArchiveTaskWorkspaceIfOwnedAsync(taskWorkspaceId, CancellationToken.None)
+                .ConfigureAwait(false);
             throw new InvalidOperationException($"paseo run 未返回有效的 agent id。原始输出：{runResult.StdOut}");
         }
 
@@ -209,14 +215,15 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
             .RunAsync(["archive", sessionId, "--force", "--json"], workingDirectory: null, cancellationToken)
             .ConfigureAwait(false);
 
-        if (result.IsSuccess)
+        bool archivedOrAlreadyArchived = result.IsSuccess || IsAlreadyArchivedError(result);
+        if (archivedOrAlreadyArchived)
         {
             await _workspaceCoordinator
                 .TryArchiveTaskWorkspaceIfOwnedAsync(workspaceId, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        return result.IsSuccess;
+        return archivedOrAlreadyArchived;
     }
 
     public async Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)
@@ -569,6 +576,18 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
         }
 
         return errorCode.Contains("NOT_FOUND", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsAlreadyArchivedError(PaseoCliResult result)
+    {
+        string? errorCode = TryExtractErrorCode(result);
+        if (string.Equals(errorCode, "AGENT_ALREADY_ARCHIVED", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return result.StdErr.Contains("already archived", StringComparison.OrdinalIgnoreCase) ||
+               result.StdOut.Contains("already archived", StringComparison.OrdinalIgnoreCase);
     }
 
     private static DateTimeOffset? TryParseTimestamp(string? value)
