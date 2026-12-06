@@ -9,7 +9,7 @@ public static class AdapterConsts
 
     public const string PASEO_DEFAULT_PROVIDER = "antigravity";
     public const string PASEO_DEFAULT_MODEL_PRO = "gemini-4-neon";
-    public const string PASEO_DEFAULT_MODEL_FLASH = "gemini-4-carbon";
+    public const string PASEO_DEFAULT_MODEL_FLASH = "gemini-4-hydrogen";
     public const string PASEO_DEFAULT_MODEL_FLASH_LITE = "gemini-4-hydrogen";
     public const string PASEO_DEFAULT_MODE = "full-access";
     public const string PASEO_TASK_LABEL_KEY = "agentboard_task";

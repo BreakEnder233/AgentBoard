@@ -53,8 +53,8 @@ public sealed class PaseoModelResolver
             {
                 AdapterName = AdapterConsts.ADAPTER_PASEO,
                 ModelId = "flash",
-                DisplayName = "Flash（Paseo → Gemini 4 Carbon）",
-                Description = "兼容均衡档位别名，自动映射至 Paseo antigravity/gemini-4-carbon",
+                DisplayName = "Flash（Paseo → Gemini 4 Hydrogen）",
+                Description = "兼容均衡档位别名，自动映射至 Paseo antigravity/gemini-4-hydrogen",
                 Source = "builtin",
                 IsCustom = false,
                 SortOrder = 1
@@ -225,9 +225,9 @@ public sealed class PaseoModelResolver
         new AdapterModelOption
         {
             AdapterName = AdapterConsts.ADAPTER_PASEO,
-            ModelId = AdapterConsts.PASEO_DEFAULT_MODEL_FLASH,
+            ModelId = "gemini-4-carbon",
             DisplayName = "Gemini 4 Carbon",
-            Description = "Paseo Antigravity 默认均衡模型",
+            Description = "Paseo Antigravity 备选模型",
             Source = "builtin",
             IsCustom = false,
             SortOrder = 11

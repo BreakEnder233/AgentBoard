@@ -12,7 +12,7 @@ public sealed class PaseoHarnessAdapterTests
     [Theory]
     [InlineData(null, "antigravity", "gemini-4-neon")]
     [InlineData("pro", "antigravity", "gemini-4-neon")]
-    [InlineData("flash", "antigravity", "gemini-4-carbon")]
+    [InlineData("flash", "antigravity", "gemini-4-hydrogen")]
     [InlineData("flash_lite", "antigravity", "gemini-4-hydrogen")]
     [InlineData("claude-opus-5-5", "antigravity", "claude-opus-5-5")]
     [InlineData("codex/gpt-5.4", "codex", "gpt-5.4")]
@@ -63,7 +63,7 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Contains("--workspace", args);
         Assert.Contains("wks_task_42", args);
         Assert.DoesNotContain("--cwd", args);
-        Assert.Contains("gemini-4-carbon", args);
+        Assert.Contains("gemini-4-hydrogen", args);
         Assert.Equal("第一行\n第二行", args[^1]);
     }
 
