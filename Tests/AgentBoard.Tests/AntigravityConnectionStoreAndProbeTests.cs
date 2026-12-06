@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Server.Services;
 
 namespace AgentBoard.Tests;
 
@@ -104,6 +105,31 @@ public sealed class AntigravityConnectionStoreAndProbeTests : IDisposable
         Assert.Equal("localhost:16666", store.GetSnapshot().LsAddress);
         Assert.Equal("new-token", store.GetSnapshot().CsrfToken);
         Assert.Equal("proj-new", store.GetSnapshot().ProjectId);
+    }
+
+    // 行为: AgentBoard/Antigravity同步脚本绝对路径解析
+    [Fact]
+    public void ResolveAntigravitySyncScriptPath_ReturnsAbsolutePathFromRepoOrAppBase()
+    {
+        string fakeRepo = Path.Combine(_tempDir, "repo-with-script");
+        string expectedScript = Path.Combine(fakeRepo, "Tools", "AgentBoard", "SyncAntigravity.ps1");
+        Directory.CreateDirectory(Path.GetDirectoryName(expectedScript)!);
+        File.WriteAllText(expectedScript, "# sync");
+
+        string resolvedFromRepo = BoardSnapshotPayloadBuilder.ResolveAntigravitySyncScriptPath(fakeRepo, _tempDir);
+        Assert.True(Path.IsPathRooted(resolvedFromRepo));
+        Assert.Equal(Path.GetFullPath(expectedScript), resolvedFromRepo);
+
+        string fakeAppNested = Path.Combine(_tempDir, "standalone-agentboard", "Src", "AgentBoard.Server", "bin", "Release");
+        string standaloneScript = Path.Combine(_tempDir, "standalone-agentboard", "SyncAntigravity.ps1");
+        Directory.CreateDirectory(fakeAppNested);
+        File.WriteAllText(standaloneScript, "# sync");
+
+        string emptyRepo = Path.Combine(_tempDir, "other-repo");
+        Directory.CreateDirectory(emptyRepo);
+        string resolvedFromAppBase = BoardSnapshotPayloadBuilder.ResolveAntigravitySyncScriptPath(emptyRepo, fakeAppNested);
+        Assert.True(Path.IsPathRooted(resolvedFromAppBase));
+        Assert.Equal(Path.GetFullPath(standaloneScript), resolvedFromAppBase);
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler

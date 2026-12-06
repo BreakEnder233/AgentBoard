@@ -330,6 +330,7 @@ export interface BoardPayload {
     defaultWaitTimeoutSeconds: number;
     maxWaitTimeoutSeconds: number;
     verifyPresets: string[];
+    antigravitySyncScriptPath?: string;
   };
 }
 

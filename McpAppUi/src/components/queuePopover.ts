@@ -2,7 +2,29 @@ import type { AntigravityProbeResult, BoardPayload } from '../types';
 import { confirmAction, esc, formatMsDuration } from '../utils';
 import { renderCardMergeProgress, renderCardTestProgress } from './testProgressBar';
 
-const SYNC_ANTIGRAVITY_CMD = 'pwsh -File Tools/AgentBoard/SyncAntigravity.ps1';
+function resolveAntigravitySyncScriptPath(boardState: BoardPayload): string {
+  const fromConfig = boardState.config?.antigravitySyncScriptPath?.trim();
+  if (fromConfig) {
+    return fromConfig;
+  }
+
+  const repoRoot = boardState.snapshot.repositoryRoot?.trim() ?? '';
+  if (!repoRoot) {
+    return 'Tools/AgentBoard/SyncAntigravity.ps1';
+  }
+
+  const sep = repoRoot.includes('\\') ? '\\' : '/';
+  const normalizedRoot = repoRoot.replace(/[\\/]+$/, '');
+  return `${normalizedRoot}${sep}Tools${sep}AgentBoard${sep}SyncAntigravity.ps1`;
+}
+
+function buildAntigravityTerminalCommand(scriptPath: string): string {
+  return `pwsh -File "${scriptPath}"`;
+}
+
+function buildAntigravityChatPrompt(scriptPath: string): string {
+  return `请帮我重新连接 AgentBoard：在当前 Antigravity 会话终端中执行同步脚本 "${scriptPath}"（例如 pwsh -File "${scriptPath}"，若本机未安装 pwsh 可改用 powershell -File "${scriptPath}"），完成后探活确认连接成功。`;
+}
 
 export interface PopoverCallbacks {
   onSelectTask: (taskId: number) => void;
@@ -180,6 +202,9 @@ export function renderResourcePopoverContent(
   const coresLabel = configuredCores > 0 && configuredCores < totalCores ? `${configuredCores}/${totalCores}` : `不限(${totalCores})`;
   const antigravity = adapters.find(a => a.name === 'antigravity');
   const connectOpen = panel.dataset.antigravityConnectOpen === '1';
+  const syncScriptPath = resolveAntigravitySyncScriptPath(boardState);
+  const syncTerminalCmd = buildAntigravityTerminalCommand(syncScriptPath);
+  const syncChatPrompt = buildAntigravityChatPrompt(syncScriptPath);
 
   const adaptersHtml = adapters.map(a => `
     <span class="tag ${a.isAvailable ? 'tag-hash' : 'tag-warn'}" title="${esc(a.statusSummary)}">
@@ -238,12 +263,18 @@ export function renderResourcePopoverContent(
       </div>
       <div class="card-meta">${adaptersHtml}</div>
       <div id="resAntigravityForm" class="${connectOpen ? '' : 'hidden'}" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2, rgba(255,255,255,0.03));">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
           <span style="font-size:11px;font-weight:600;">同步或手动连接 Antigravity</span>
-          <button type="button" class="btn btn-sm" id="resCopySyncCmdBtn" title="${esc(SYNC_ANTIGRAVITY_CMD)}">复制同步命令</button>
+          <div style="display:flex;gap:4px;">
+            <button type="button" class="btn btn-sm ${antigravity?.isAvailable ? '' : 'btn-primary'}" id="resCopyChatPromptBtn" title="${esc(syncChatPrompt)}">复制对话指令</button>
+            <button type="button" class="btn btn-sm" id="resCopySyncCmdBtn" title="${esc(syncTerminalCmd)}">复制脚本命令</button>
+          </div>
         </div>
-        <div class="text-muted" style="font-size:11px;margin-bottom:6px;line-height:1.4;">
-          在 Antigravity 终端执行同步脚本，或直接粘贴地址与令牌：
+        <div class="text-muted" style="font-size:11px;margin-bottom:6px;line-height:1.45;">
+          Antigravity GUI 用户请点「复制对话指令」并发送到任意 Antigravity 对话中执行（外部系统终端无连接环境变量）；也可直接填入地址与令牌：
+        </div>
+        <div style="font-size:10px;padding:4px 6px;margin-bottom:6px;border-radius:4px;background:rgba(0,0,0,0.18);word-break:break-all;user-select:all;font-family:var(--font-mono, monospace);" title="同步脚本绝对路径">
+          ${esc(syncScriptPath)}
         </div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           <input type="text" class="input input-sm" id="resAgAddress" placeholder="服务地址，例如 localhost:1653" style="width:100%;font-size:11px;padding:4px 6px;" />
@@ -318,13 +349,24 @@ export function renderResourcePopoverContent(
     };
   }
 
+  const copyChatPromptBtn = panel.querySelector<HTMLButtonElement>('#resCopyChatPromptBtn');
+  if (copyChatPromptBtn) {
+    copyChatPromptBtn.onclick = () => {
+      void navigator.clipboard?.writeText(syncChatPrompt).then(() => {
+        callbacks.onShowToast?.('已复制对话指令（含绝对路径），请粘贴发送到任意 Antigravity 对话执行');
+      }).catch(() => {
+        callbacks.onShowToast?.(`请复制发送到 Antigravity 对话：${syncChatPrompt}`);
+      });
+    };
+  }
+
   const copyBtn = panel.querySelector<HTMLButtonElement>('#resCopySyncCmdBtn');
   if (copyBtn) {
     copyBtn.onclick = () => {
-      void navigator.clipboard?.writeText(SYNC_ANTIGRAVITY_CMD).then(() => {
-        callbacks.onShowToast?.('已复制同步命令，请在 Antigravity 终端粘贴回车');
+      void navigator.clipboard?.writeText(syncTerminalCmd).then(() => {
+        callbacks.onShowToast?.('已复制脚本命令（含绝对路径），需在具备 Antigravity 环境变量的会话终端执行');
       }).catch(() => {
-        callbacks.onShowToast?.(`请手动执行：${SYNC_ANTIGRAVITY_CMD}`);
+        callbacks.onShowToast?.(`请手动执行：${syncTerminalCmd}`);
       });
     };
   }

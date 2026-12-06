@@ -461,7 +461,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
             {
                 Connected = false,
                 StatusSummary = StatusSummary,
-                Message = "当前未保存 Antigravity 连接信息，请在 Antigravity 终端执行 SyncAntigravity.ps1 或手动填入连接参数。"
+                Message = "当前未保存 Antigravity 连接信息。Antigravity GUI 用户请点“手动连接”复制对话指令发给任意 Antigravity 对话执行，或手动填入连接参数。"
             };
         }
 

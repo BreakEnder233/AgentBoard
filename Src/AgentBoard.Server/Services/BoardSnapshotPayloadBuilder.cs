@@ -79,9 +79,51 @@ public sealed class BoardSnapshotPayloadBuilder
                 _boardService.Config.AutoPush,
                 _boardService.Config.DefaultWaitTimeoutSeconds,
                 _boardService.Config.MaxWaitTimeoutSeconds,
-                verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList()
+                verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList(),
+                antigravitySyncScriptPath = ResolveAntigravitySyncScriptPath(snapshot.RepositoryRoot)
             }
         };
+    }
+
+    public static string ResolveAntigravitySyncScriptPath(string? repositoryRoot, string? appBaseDirectory = null)
+    {
+        if (!string.IsNullOrWhiteSpace(repositoryRoot))
+        {
+            string repoCandidate = Path.GetFullPath(Path.Combine(repositoryRoot, "Tools", "AgentBoard", "SyncAntigravity.ps1"));
+            if (File.Exists(repoCandidate))
+            {
+                return repoCandidate;
+            }
+        }
+
+        string baseDir = string.IsNullOrWhiteSpace(appBaseDirectory) ? AppContext.BaseDirectory : appBaseDirectory;
+        if (!string.IsNullOrWhiteSpace(baseDir))
+        {
+            DirectoryInfo? current = new(Path.GetFullPath(baseDir));
+            for (int depth = 0; depth < 8 && current is not null; depth++)
+            {
+                string directCandidate = Path.Combine(current.FullName, "SyncAntigravity.ps1");
+                if (File.Exists(directCandidate))
+                {
+                    return Path.GetFullPath(directCandidate);
+                }
+
+                string nestedCandidate = Path.Combine(current.FullName, "Tools", "AgentBoard", "SyncAntigravity.ps1");
+                if (File.Exists(nestedCandidate))
+                {
+                    return Path.GetFullPath(nestedCandidate);
+                }
+
+                current = current.Parent;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(repositoryRoot))
+        {
+            return Path.GetFullPath(Path.Combine(repositoryRoot, "Tools", "AgentBoard", "SyncAntigravity.ps1"));
+        }
+
+        return Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "Tools", "AgentBoard", "SyncAntigravity.ps1"));
     }
 
     public MergeQueueSnapshot BuildMergeQueueSnapshot(TestQueueSnapshot? testQueue = null)

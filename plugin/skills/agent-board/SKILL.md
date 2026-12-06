@@ -7,11 +7,13 @@ description: 使用 AgentBoard 看板 MCP 工具管理开发工单：和用户�
 
 ## 连接检查与本地更新
 
-如果发现看板中的 `antigravity` 运行环境显示“未连接 / 未就绪”，在终端执行：
+如果发现看板中的 `antigravity` 运行环境显示“未连接 / 未就绪”，注意 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 仅存在于 Antigravity 对话 Agent 的执行环境中（外部系统终端无法获取）。请在当前 Antigravity 对话中以**绝对路径**执行同步脚本（若本机未安装 `pwsh`，改用 `powershell -File`）：
 
 ```powershell
-pwsh -File Tools/AgentBoard/SyncAntigravity.ps1
+pwsh -File "<仓库绝对路径>/Tools/AgentBoard/SyncAntigravity.ps1"
 ```
+
+执行后可调用 `POST http://127.0.0.1:18490/api/adapters/antigravity/probe` 验证探活返回 `connected: true`。
 
 修改 `Tools/AgentBoard` 代码后，可执行一键零中断热更新脚本构建前端与 Release 服务端、同步插件并平滑切换后台 `--daemon`（自动等待合并/测试队列排空、保留所有总单 `--wait-task` 与 `--mcp-stdio` 进程不断线、还原运行期配置并校验自动重连；如需强杀全部旧进程可加 `-ForceRestartAll`）：
 
