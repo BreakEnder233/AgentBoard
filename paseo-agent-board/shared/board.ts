@@ -40,13 +40,13 @@ export const boardSnapshotOutputSchema = z.object({
 export type BoardSnapshotOutput = z.infer<typeof boardSnapshotOutputSchema>;
 
 export const getBoardSnapshotRpc = defineRpc({
-  name: "board.getSnapshot",
+  name: "board.snapshot",
   input: z.object({}),
   output: boardSnapshotOutputSchema,
 });
 
 export const runBoardActionRpc = defineRpc({
-  name: "board.runAction",
+  name: "board.action",
   input: z.object({
     action: z.enum(["publish", "approve-plan", "retry", "cancel", "archive", "toggle-dispatch"]),
     taskId: z.number().optional(),
