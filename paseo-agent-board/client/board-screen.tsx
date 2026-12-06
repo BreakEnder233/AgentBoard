@@ -1,12 +1,13 @@
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   type BoardTask,
   getBoardSnapshotRpc,
   runBoardActionRpc,
 } from "../shared/board";
+import { PerformancePlanPanel } from "./performance-panel";
 import { openExternal } from "./web";
 
 type FilterKey = "all" | "active" | "plan_ready" | "merge" | "backlog" | "failed" | "done";
@@ -48,7 +49,12 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
   const fetchSnapshot = useRpc(getBoardSnapshotRpc);
   const executeAction = useRpc(runBoardActionRpc);
   const [filter, setFilter] = useState<FilterKey>("all");
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const [perfPanelOpen, setPerfPanelOpen] = useState(false);
+  const [ffConfirmOpen, setFfConfirmOpen] = useState(false);
+  const [ffCleanUntracked, setFfCleanUntracked] = useState(false);
+  const lastPerfEventIdRef = useRef<string | null>(null);
+  const perfEventInitRef = useRef(false);
 
   const boardQuery = useQuery({
     queryKey: ["agentboard", "snapshot"],
@@ -59,16 +65,37 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
   const actionMutation = useMutation({
     mutationFn: executeAction,
     onSuccess: (res) => {
-      setFeedback(res.message);
+      setFeedback({ text: res.message, isError: !res.ok });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "snapshot"] });
     },
     onError: (err) => {
-      setFeedback(err instanceof Error ? err.message : "执行失败");
+      setFeedback({ text: err instanceof Error ? err.message : "执行失败", isError: true });
     },
   });
 
   const data = boardQuery.data;
   const allTasks = data?.tasks ?? [];
+  const taskById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
+
+  useEffect(() => {
+    const latest = data?.performancePlan?.recentEvents?.[0];
+    if (!perfEventInitRef.current) {
+      if (data?.performancePlan) {
+        perfEventInitRef.current = true;
+        lastPerfEventIdRef.current = latest?.eventId ?? null;
+      }
+      return;
+    }
+    if (latest && latest.eventId !== lastPerfEventIdRef.current) {
+      lastPerfEventIdRef.current = latest.eventId;
+      if (latest.triggerSource === "schedule") {
+        setFeedback({
+          text: `性能计划已自动触发「${latest.presetName}」：${latest.summary}`,
+          isError: !latest.succeeded,
+        });
+      }
+    }
+  }, [data?.performancePlan]);
 
   const filterCounts = useMemo(() => {
     const counts: Record<FilterKey, number> = {
@@ -150,6 +177,17 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
                   })
                 }
               />
+              <SmallButton
+                label={perfPanelOpen ? "收起性能计划" : "性能计划"}
+                theme={theme}
+                onPress={() => setPerfPanelOpen((v) => !v)}
+              />
+              <SmallButton
+                label={`快进本地 ${data.baseBranch || "main"}`}
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() => setFfConfirmOpen((v) => !v)}
+              />
             </>
           ) : null}
 
@@ -182,6 +220,23 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
             }
             theme={theme}
           />
+          {data.performancePlan ? (
+            <StatCard
+              label="最大 CPU 性能"
+              value={
+                data.performancePlan.currentMaxCpuPerformancePercent !== null
+                  ? `${data.performancePlan.currentMaxCpuPerformancePercent}%${
+                      data.performancePlan.nextTrigger
+                        ? ` · 下次 ${data.performancePlan.nextTrigger.displayText}`
+                        : ""
+                    }`
+                  : data.performancePlan.nextTrigger
+                    ? `下次 ${data.performancePlan.nextTrigger.displayText}`
+                    : "未配置"
+              }
+              theme={theme}
+            />
+          ) : null}
 
           <StepperCard
             label="执行并发"
@@ -248,6 +303,81 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
         </View>
       ) : null}
 
+      {data?.online && ffConfirmOpen ? (
+        <View
+          style={{
+            padding: 12,
+            borderRadius: 8,
+            backgroundColor: colors.surface1,
+            borderWidth: 1,
+            borderColor: colors.foreground,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+            确认快进本地 {data.baseBranch || "main"} 到远端？
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            将拉取远端最新提交并执行 git reset --hard，抛弃主仓库所有未提交改动及本地未推送提交。
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <SmallButton
+              label={ffCleanUntracked ? "☑ 同时清理未跟踪文件 (git clean -fd)" : "☐ 同时清理未跟踪文件 (git clean -fd)"}
+              theme={theme}
+              onPress={() => setFfCleanUntracked((v) => !v)}
+            />
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <SmallButton label="取消" theme={theme} onPress={() => setFfConfirmOpen(false)} />
+              <SmallButton
+                label="确认快进"
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() => {
+                  setFfConfirmOpen(false);
+                  actionMutation.mutate({
+                    action: "fast-forward-main",
+                    cleanUntracked: ffCleanUntracked,
+                  });
+                }}
+              />
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      {data?.online && data.performancePlan && data.performancePlan.presets.length > 0 && !perfPanelOpen ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>快捷性能预设：</Text>
+          {data.performancePlan.presets.map((p) => {
+            const active = data.performancePlan?.activePresetId === p.id;
+            return (
+              <SmallButton
+                key={p.id}
+                label={active ? `● ${p.name}` : p.name}
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() =>
+                  actionMutation.mutate({
+                    action: "perf-apply-preset",
+                    presetId: p.id,
+                    notify: false,
+                  })
+                }
+              />
+            );
+          })}
+        </View>
+      ) : null}
+
+      {data?.online && data.performancePlan && perfPanelOpen ? (
+        <PerformancePlanPanel
+          plan={data.performancePlan}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={(payload) => actionMutation.mutate(payload)}
+        />
+      ) : null}
+
       {feedback ? (
         <View
           style={{
@@ -255,13 +385,14 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
             borderRadius: 8,
             backgroundColor: colors.surface1,
             borderWidth: 1,
-            borderColor: colors.border,
+            borderColor: feedback.isError ? "#ef4444" : colors.border,
             flexDirection: "row",
             justifyContent: "space-between",
             alignItems: "center",
+            gap: 8,
           }}
         >
-          <Text style={{ color: colors.foreground, fontSize: 12, flex: 1 }}>{feedback}</Text>
+          <Text style={{ color: colors.foreground, fontSize: 12, flex: 1 }}>{feedback.text}</Text>
           <Pressable accessibilityRole="button" onPress={() => setFeedback(null)}>
             <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>关闭</Text>
           </Pressable>
@@ -316,15 +447,25 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
         </View>
       ) : (
         <View style={{ gap: 10 }}>
-          {filteredTasks.map((task) => (
-            <TaskCard
-              key={task.id}
-              task={task}
-              theme={theme}
-              busy={actionMutation.isPending}
-              onAction={(action) => actionMutation.mutate({ action, taskId: task.id })}
-            />
-          ))}
+          {filteredTasks.map((task) => {
+            const canStartNow =
+              task.status === "Queued" &&
+              (data?.activeSlotCount ?? 0) < (data?.maxConcurrency ?? 0) &&
+              task.dependencyIds.every((depId) => {
+                const dep = taskById.get(depId);
+                return !dep || dep.status === "Done" || dep.status === "Cancelled";
+              });
+            return (
+              <TaskCard
+                key={task.id}
+                task={task}
+                canStartNow={canStartNow}
+                theme={theme}
+                busy={actionMutation.isPending}
+                onAction={(action) => actionMutation.mutate({ action, taskId: task.id })}
+              />
+            );
+          })}
         </View>
       )}
     </ScrollView>
@@ -471,14 +612,16 @@ function StepperCard({
 
 function TaskCard({
   task,
+  canStartNow,
   theme,
   busy,
   onAction,
 }: {
   task: BoardTask;
+  canStartNow: boolean;
   theme: PluginScreenProps["theme"];
   busy: boolean;
-  onAction: (action: "publish" | "approve-plan" | "retry" | "cancel" | "archive") => void;
+  onAction: (action: "publish" | "approve-plan" | "retry" | "start-now" | "cancel" | "archive") => void;
 }) {
   const colors = theme.colors;
   const statusLabel = STATUS_LABELS[task.status] ?? task.status;
@@ -528,6 +671,9 @@ function TaskCard({
       ) : null}
 
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 2 }}>
+        {canStartNow ? (
+          <ActionButton label="▶ 立即执行" disabled={busy} theme={theme} onPress={() => onAction("start-now")} />
+        ) : null}
         {task.status === "Draft" ? (
           <ActionButton label="发布" disabled={busy} theme={theme} onPress={() => onAction("publish")} />
         ) : null}

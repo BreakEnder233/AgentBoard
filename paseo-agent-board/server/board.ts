@@ -1,5 +1,13 @@
 import type { RpcInput } from "@getpaseo/plugin";
-import type { BoardSnapshotOutput, BoardTask, runBoardActionRpc } from "../shared/board";
+import type {
+  BoardSnapshotOutput,
+  BoardTask,
+  PerformancePlanEvent,
+  PerformancePlanSnapshot,
+  PerformancePreset,
+  PerformanceScheduleRule,
+  runBoardActionRpc,
+} from "../shared/board";
 
 const DEFAULT_AGENTBOARD_URL = "http://127.0.0.1:18490";
 
@@ -40,6 +48,17 @@ function asBoolean(value: unknown, fallback = false): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
 
+function asNullableBoolean(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function asNumberArray(value: unknown): number[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is number => typeof item === "number" && Number.isFinite(item));
+}
+
 function parseTask(raw: unknown): BoardTask | null {
   if (!raw || typeof raw !== "object") {
     return null;
@@ -61,6 +80,83 @@ function parseTask(raw: unknown): BoardTask | null {
     sessionId: asNullableString(obj.sessionId),
     branchName: asNullableString(obj.branchName),
     lastError: asNullableString(obj.lastError),
+    dependencyIds: asNumberArray(obj.dependencyIds),
+  };
+}
+
+function parsePerformancePlan(raw: unknown): PerformancePlanSnapshot | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawPresets = Array.isArray(obj.presets) ? obj.presets : [];
+  const rawRules = Array.isArray(obj.rules) ? obj.rules : [];
+  const rawEvents = Array.isArray(obj.recentEvents) ? obj.recentEvents : [];
+  const nextRaw = obj.nextTrigger && typeof obj.nextTrigger === "object"
+    ? (obj.nextTrigger as Record<string, unknown>)
+    : null;
+
+  const presets: PerformancePreset[] = rawPresets
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((p) => ({
+      id: asString(p.id),
+      name: asString(p.name),
+      description: asString(p.description),
+      dispatchPaused: asNullableBoolean(p.dispatchPaused),
+      maxCpuPerformancePercent: asNullableNumber(p.maxCpuPerformancePercent),
+      testMaxCpuCores: asNullableNumber(p.testMaxCpuCores),
+      maxConcurrency: asNullableNumber(p.maxConcurrency),
+      maxConcurrentTestRuns: asNullableNumber(p.maxConcurrentTestRuns),
+    }))
+    .filter((p) => p.id.length > 0);
+
+  const rules: PerformanceScheduleRule[] = rawRules
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((r) => ({
+      id: asString(r.id),
+      name: asString(r.name),
+      enabled: asBoolean(r.enabled, true),
+      presetId: asString(r.presetId),
+      daysOfWeek: asNumberArray(r.daysOfWeek),
+      timeOfDay: asString(r.timeOfDay, "09:00"),
+      notifyOnTrigger: asBoolean(r.notifyOnTrigger, true),
+      lastTriggeredAtUtc: asNullableString(r.lastTriggeredAtUtc),
+    }))
+    .filter((r) => r.id.length > 0);
+
+  const recentEvents: PerformancePlanEvent[] = rawEvents
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((e) => ({
+      eventId: asString(e.eventId),
+      triggeredAtUtc: asString(e.triggeredAtUtc),
+      triggerSource: asString(e.triggerSource, "manual"),
+      presetId: asString(e.presetId),
+      presetName: asString(e.presetName),
+      succeeded: asBoolean(e.succeeded, true),
+      summary: asString(e.summary),
+      errorMessage: asNullableString(e.errorMessage),
+    }))
+    .filter((e) => e.eventId.length > 0);
+
+  return {
+    enabled: asBoolean(obj.enabled, true),
+    currentMaxCpuPerformancePercent: asNullableNumber(obj.currentMaxCpuPerformancePercent),
+    cpuControlSupported: asBoolean(obj.cpuControlSupported, false),
+    systemNotificationSupported: asBoolean(obj.systemNotificationSupported, false),
+    activePresetId: asNullableString(obj.activePresetId),
+    activePresetName: asNullableString(obj.activePresetName),
+    nextTrigger: nextRaw
+      ? {
+          ruleId: asString(nextRaw.ruleId),
+          ruleName: asString(nextRaw.ruleName),
+          presetId: asString(nextRaw.presetId),
+          presetName: asString(nextRaw.presetName),
+          displayText: asString(nextRaw.displayText),
+        }
+      : null,
+    presets,
+    rules,
+    recentEvents,
   };
 }
 
@@ -104,6 +200,7 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
       serverUrl,
       error: null,
       repositoryName: asString(snapshot.repositoryName, "AgentBoard"),
+      baseBranch: asString(snapshot.baseBranch, "main"),
       activeSlotCount: asNumber(snapshot.activeSlotCount, 0),
       maxConcurrency: asNumber(snapshot.maxConcurrency, 1),
       maxConcurrentTestRuns: asNumber(snapshot.maxConcurrentTestRuns, 1),
@@ -121,6 +218,7 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
       defaultAdapter: asString(config.defaultAdapter, "paseo"),
       defaultModel: asString(config.defaultModel, "pro"),
       tasks,
+      performancePlan: parsePerformancePlan(data.performancePlan),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : "无法连接到本地 AgentBoard 服务";
@@ -134,33 +232,101 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     let url = "";
     let method = "POST";
     let body: string | undefined;
+    let timeoutMs = 8000;
+    let defaultOkMessage = "操作已执行。";
 
-    if (input.action === "toggle-dispatch" || input.action === "update-runtime") {
-      url = `${serverUrl}/api/runtime`;
-      method = "PUT";
-      const payload: Record<string, unknown> = {};
-      if (typeof input.dispatchPaused === "boolean") {
-        payload.dispatchPaused = input.dispatchPaused;
+    switch (input.action) {
+      case "toggle-dispatch":
+      case "update-runtime": {
+        url = `${serverUrl}/api/runtime`;
+        method = "PUT";
+        const payload: Record<string, unknown> = {};
+        if (typeof input.dispatchPaused === "boolean") payload.dispatchPaused = input.dispatchPaused;
+        if (typeof input.queuesPaused === "boolean") payload.queuesPaused = input.queuesPaused;
+        if (typeof input.maxConcurrency === "number") payload.maxConcurrency = input.maxConcurrency;
+        if (typeof input.maxConcurrentTestRuns === "number") payload.maxConcurrentTestRuns = input.maxConcurrentTestRuns;
+        if (typeof input.testMaxCpuCores === "number") payload.testMaxCpuCores = input.testMaxCpuCores;
+        body = JSON.stringify(payload);
+        break;
       }
-      if (typeof input.queuesPaused === "boolean") {
-        payload.queuesPaused = input.queuesPaused;
-      }
-      if (typeof input.maxConcurrency === "number") {
-        payload.maxConcurrency = input.maxConcurrency;
-      }
-      if (typeof input.maxConcurrentTestRuns === "number") {
-        payload.maxConcurrentTestRuns = input.maxConcurrentTestRuns;
-      }
-      if (typeof input.testMaxCpuCores === "number") {
-        payload.testMaxCpuCores = input.testMaxCpuCores;
-      }
-      body = JSON.stringify(payload);
-    } else {
-      if (!input.taskId) {
-        return { ok: false, message: "缺少工单编号 taskId。" };
-      }
-      url = `${serverUrl}/api/tasks/${input.taskId}/${input.action}`;
-      body = JSON.stringify({});
+
+      case "fast-forward-main":
+        url = `${serverUrl}/api/maintenance/fast-forward-main`;
+        method = "POST";
+        body = JSON.stringify({ cleanUntracked: Boolean(input.cleanUntracked) });
+        timeoutMs = 30000;
+        defaultOkMessage = "已将本地 main 快进至远端。";
+        break;
+
+      case "perf-set-enabled":
+        url = `${serverUrl}/api/performance-plans/enabled`;
+        method = "PUT";
+        body = JSON.stringify({ enabled: Boolean(input.enabled) });
+        defaultOkMessage = input.enabled ? "已启用自动性能计划。" : "已停用自动性能计划。";
+        break;
+
+      case "perf-apply-preset":
+        if (!input.presetId) return { ok: false, message: "缺少预设 ID。" };
+        url = `${serverUrl}/api/performance-plans/presets/${encodeURIComponent(input.presetId)}/apply`;
+        method = "POST";
+        body = JSON.stringify({ notify: Boolean(input.notify) });
+        timeoutMs = 15000;
+        defaultOkMessage = "已应用性能预设。";
+        break;
+
+      case "perf-save-preset":
+        url = `${serverUrl}/api/performance-plans/presets`;
+        method = "POST";
+        body = JSON.stringify(input.preset ?? {});
+        defaultOkMessage = "已保存性能预设。";
+        break;
+
+      case "perf-delete-preset":
+        if (!input.presetId) return { ok: false, message: "缺少预设 ID。" };
+        url = `${serverUrl}/api/performance-plans/presets/${encodeURIComponent(input.presetId)}`;
+        method = "DELETE";
+        defaultOkMessage = "已删除性能预设。";
+        break;
+
+      case "perf-save-rule":
+        url = `${serverUrl}/api/performance-plans/rules`;
+        method = "POST";
+        body = JSON.stringify(input.rule ?? {});
+        defaultOkMessage = "已保存定时计划规则。";
+        break;
+
+      case "perf-delete-rule":
+        if (!input.ruleId) return { ok: false, message: "缺少规则 ID。" };
+        url = `${serverUrl}/api/performance-plans/rules/${encodeURIComponent(input.ruleId)}`;
+        method = "DELETE";
+        defaultOkMessage = "已删除定时计划规则。";
+        break;
+
+      case "perf-toggle-rule":
+        if (!input.ruleId) return { ok: false, message: "缺少规则 ID。" };
+        url = `${serverUrl}/api/performance-plans/rules/${encodeURIComponent(input.ruleId)}/toggle`;
+        method = "POST";
+        body = JSON.stringify({ enabled: Boolean(input.enabled) });
+        defaultOkMessage = input.enabled ? "已启用定时规则。" : "已停用定时规则。";
+        break;
+
+      case "perf-apply-template":
+        url = `${serverUrl}/api/performance-plans/apply-template`;
+        method = "POST";
+        body = JSON.stringify({ replaceExisting: Boolean(input.replaceExisting) });
+        defaultOkMessage = "已载入推荐作息预设与定时规则。";
+        break;
+
+      default:
+        if (!input.taskId) {
+          return { ok: false, message: "缺少工单编号 taskId。" };
+        }
+        url = `${serverUrl}/api/tasks/${input.taskId}/${input.action}`;
+        body = JSON.stringify({});
+        if (input.action === "start-now") {
+          defaultOkMessage = `工单 #${input.taskId} 已手动开始执行。`;
+        }
+        break;
     }
 
     const response = await fetchWithTimeout(
@@ -173,15 +339,43 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         },
         body,
       },
-      8000,
+      timeoutMs,
     );
 
-    if (!response.ok) {
-      const text = await response.text();
-      return { ok: false, message: `操作失败（HTTP ${response.status}）：${text.slice(0, 160)}` };
+    const text = await response.text();
+    let parsed: Record<string, unknown> | null = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
     }
 
-    return { ok: true, message: "操作已执行。" };
+    if (!response.ok) {
+      const errMsg = parsed && typeof parsed.error === "string"
+        ? parsed.error
+        : text.slice(0, 200);
+      return { ok: false, message: `操作失败（HTTP ${response.status}）：${errMsg}` };
+    }
+
+    if (parsed && typeof parsed.message === "string" && parsed.message.trim().length > 0) {
+      return { ok: true, message: parsed.message };
+    }
+    if (parsed && parsed.record && typeof parsed.record === "object") {
+      const rec = parsed.record as Record<string, unknown>;
+      const presetName = asString(rec.presetName);
+      const summary = asString(rec.summary);
+      const err = asNullableString(rec.errorMessage);
+      if (presetName) {
+        return {
+          ok: asBoolean(rec.succeeded, true),
+          message: err ? `预设「${presetName}」部分失败：${err}` : `已应用预设「${presetName}」：${summary}`,
+        };
+      }
+    }
+
+    return { ok: true, message: defaultOkMessage };
   } catch (err) {
     const message = err instanceof Error ? err.message : "请求失败";
     return { ok: false, message };
@@ -194,6 +388,7 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     serverUrl,
     error,
     repositoryName: "AgentBoard",
+    baseBranch: "main",
     activeSlotCount: 0,
     maxConcurrency: 0,
     maxConcurrentTestRuns: 0,
@@ -211,5 +406,6 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     defaultAdapter: "paseo",
     defaultModel: "pro",
     tasks: [],
+    performancePlan: null,
   };
 }

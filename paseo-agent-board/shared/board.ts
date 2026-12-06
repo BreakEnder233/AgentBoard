@@ -13,15 +13,79 @@ export const boardTaskSchema = z.object({
   sessionId: z.string().nullable(),
   branchName: z.string().nullable(),
   lastError: z.string().nullable(),
+  dependencyIds: z.array(z.number()),
 });
 
 export type BoardTask = z.infer<typeof boardTaskSchema>;
+
+export const performancePresetSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  dispatchPaused: z.boolean().nullable(),
+  maxCpuPerformancePercent: z.number().nullable(),
+  testMaxCpuCores: z.number().nullable(),
+  maxConcurrency: z.number().nullable(),
+  maxConcurrentTestRuns: z.number().nullable(),
+});
+
+export type PerformancePreset = z.infer<typeof performancePresetSchema>;
+
+export const performanceScheduleRuleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  enabled: z.boolean(),
+  presetId: z.string(),
+  daysOfWeek: z.array(z.number()),
+  timeOfDay: z.string(),
+  notifyOnTrigger: z.boolean(),
+  lastTriggeredAtUtc: z.string().nullable(),
+});
+
+export type PerformanceScheduleRule = z.infer<typeof performanceScheduleRuleSchema>;
+
+export const performancePlanEventSchema = z.object({
+  eventId: z.string(),
+  triggeredAtUtc: z.string(),
+  triggerSource: z.string(),
+  presetId: z.string(),
+  presetName: z.string(),
+  succeeded: z.boolean(),
+  summary: z.string(),
+  errorMessage: z.string().nullable(),
+});
+
+export type PerformancePlanEvent = z.infer<typeof performancePlanEventSchema>;
+
+export const performanceNextTriggerSchema = z.object({
+  ruleId: z.string(),
+  ruleName: z.string(),
+  presetId: z.string(),
+  presetName: z.string(),
+  displayText: z.string(),
+});
+
+export const performancePlanSnapshotSchema = z.object({
+  enabled: z.boolean(),
+  currentMaxCpuPerformancePercent: z.number().nullable(),
+  cpuControlSupported: z.boolean(),
+  systemNotificationSupported: z.boolean(),
+  activePresetId: z.string().nullable(),
+  activePresetName: z.string().nullable(),
+  nextTrigger: performanceNextTriggerSchema.nullable(),
+  presets: z.array(performancePresetSchema),
+  rules: z.array(performanceScheduleRuleSchema),
+  recentEvents: z.array(performancePlanEventSchema),
+});
+
+export type PerformancePlanSnapshot = z.infer<typeof performancePlanSnapshotSchema>;
 
 export const boardSnapshotOutputSchema = z.object({
   online: z.boolean(),
   serverUrl: z.string(),
   error: z.string().nullable(),
   repositoryName: z.string(),
+  baseBranch: z.string(),
   activeSlotCount: z.number(),
   maxConcurrency: z.number(),
   maxConcurrentTestRuns: z.number(),
@@ -39,6 +103,7 @@ export const boardSnapshotOutputSchema = z.object({
   defaultAdapter: z.string(),
   defaultModel: z.string(),
   tasks: z.array(boardTaskSchema),
+  performancePlan: performancePlanSnapshotSchema.nullable(),
 });
 
 export type BoardSnapshotOutput = z.infer<typeof boardSnapshotOutputSchema>;
@@ -56,10 +121,20 @@ export const runBoardActionRpc = defineRpc({
       "publish",
       "approve-plan",
       "retry",
+      "start-now",
       "cancel",
       "archive",
       "toggle-dispatch",
       "update-runtime",
+      "fast-forward-main",
+      "perf-set-enabled",
+      "perf-apply-preset",
+      "perf-save-preset",
+      "perf-delete-preset",
+      "perf-save-rule",
+      "perf-delete-rule",
+      "perf-toggle-rule",
+      "perf-apply-template",
     ]),
     taskId: z.number().optional(),
     dispatchPaused: z.boolean().optional(),
@@ -67,6 +142,14 @@ export const runBoardActionRpc = defineRpc({
     maxConcurrency: z.number().optional(),
     maxConcurrentTestRuns: z.number().optional(),
     testMaxCpuCores: z.number().optional(),
+    cleanUntracked: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+    presetId: z.string().optional(),
+    ruleId: z.string().optional(),
+    notify: z.boolean().optional(),
+    replaceExisting: z.boolean().optional(),
+    preset: performancePresetSchema.partial().optional(),
+    rule: performanceScheduleRuleSchema.partial().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
