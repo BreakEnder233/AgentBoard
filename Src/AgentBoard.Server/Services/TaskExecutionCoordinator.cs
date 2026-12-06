@@ -682,6 +682,33 @@ public sealed class TaskExecutionCoordinator
         return await _gitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, cancellationToken).ConfigureAwait(false);
     }
 
+    public Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
+        bool cleanUntracked,
+        CancellationToken cancellationToken)
+    {
+        return _gitManager.ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken);
+    }
+
+    /// <summary>
+    /// 手动认领指定排队工单并在后台立即拉起执行（忽略暂停派发开关）。
+    /// </summary>
+    public TaskItem ManualStartQueuedTask(long taskId)
+    {
+        TaskItem claimed = _boardService.ClaimSpecificQueuedTask(taskId, CanDispatchTask);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await DispatchClaimedTaskAsync(claimed, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "手动启动工单 #{TaskId} 时出现未捕获异常", claimed.Id);
+            }
+        });
+        return claimed;
+    }
+
     private static TaskItem CloneAsAutoImplement(TaskItem source)
     {
         return new TaskItem

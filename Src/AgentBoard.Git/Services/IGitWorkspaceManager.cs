@@ -14,4 +14,6 @@ public interface IGitWorkspaceManager
     Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(IReadOnlyDictionary<long, TaskItem> taskById, CancellationToken cancellationToken);
     Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken);
     Task<IReadOnlySet<string>?> GetTaskChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult<IReadOnlySet<string>?>(null);
+    Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(bool cleanUntracked, CancellationToken cancellationToken)
+        => Task.FromResult(new FastForwardMainResult { Succeeded = false, Message = "当前 Git 管理器未实现强制快进本地主干。" });
 }

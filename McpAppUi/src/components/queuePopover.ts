@@ -15,6 +15,8 @@ export interface PopoverCallbacks {
   ) => Promise<void>;
   onProbeAntigravity?: () => Promise<AntigravityProbeResult | null>;
   onConnectAntigravity?: (payload: { lsAddress: string; csrfToken: string; projectId?: string }) => Promise<AntigravityProbeResult | null>;
+  onApplyPerformancePreset?: (presetId: string) => Promise<void>;
+  onOpenPerformancePlanModal?: () => void;
   onShowToast?: (message: string) => void;
 }
 
@@ -223,6 +225,7 @@ export function renderResourcePopoverContent(
         <button type="button" class="btn btn-sm" id="resIncCores">+</button>
       </div>
     </div>
+    ${renderResourcePerformanceSection(boardState)}
     <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
         <span class="text-muted">运行环境状态</span>
@@ -276,6 +279,20 @@ export function renderResourcePopoverContent(
     const next = configuredCores + 1 >= totalCores ? 0 : configuredCores + 1;
     void callbacks.onUpdateRuntime(undefined, undefined, undefined, next);
   };
+
+  panel.querySelector<HTMLButtonElement>('#resOpenPerfPlanBtn')?.addEventListener('click', () => {
+    callbacks.onOpenPerformancePlanModal?.();
+  });
+  panel.querySelectorAll<HTMLButtonElement>('.res-quick-preset-btn').forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.presetId || '';
+      if (!id || !callbacks.onApplyPerformancePreset) return;
+      btn.disabled = true;
+      void callbacks.onApplyPerformancePreset(id).finally(() => {
+        btn.disabled = false;
+      });
+    };
+  });
 
   const probeBtn = panel.querySelector<HTMLButtonElement>('#resProbeAntigravityBtn');
   if (probeBtn) {
@@ -339,4 +356,33 @@ export function renderResourcePopoverContent(
       });
     };
   }
+}
+
+function renderResourcePerformanceSection(boardState: BoardPayload): string {
+  const perf = boardState.performancePlan;
+  if (!perf) return '';
+  const cpuText = perf.currentMaxCpuPerformancePercent !== null && perf.currentMaxCpuPerformancePercent !== undefined
+    ? `${perf.currentMaxCpuPerformancePercent}%`
+    : (perf.cpuControlSupported ? '未知' : '不支持');
+  const nextText = perf.nextTrigger
+    ? `下次：${perf.nextTrigger.displayText} → ${perf.nextTrigger.presetName}`
+    : (perf.enabled ? '暂无待触发规则' : '自动计划已停用');
+
+  const presetBtns = (perf.presets || []).slice(0, 6).map(p => {
+    const isActive = perf.activePresetId === p.id;
+    return `<button type="button" class="btn btn-xs ${isActive ? 'btn-primary' : ''} res-quick-preset-btn" data-preset-id="${esc(p.id)}" title="${esc(p.description || p.name)}">${esc(p.name)}</button>`;
+  }).join('');
+
+  return `
+    <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;">
+        <div>
+          <div style="font-size:12px;font-weight:600;">性能计划 · 最大 CPU ${esc(cpuText)}</div>
+          <div class="text-muted" style="font-size:11px;">${esc(nextText)}</div>
+        </div>
+        <button type="button" class="btn btn-sm" id="resOpenPerfPlanBtn">⚙ 管理计划</button>
+      </div>
+      ${presetBtns ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">${presetBtns}</div>` : ''}
+    </div>
+  `;
 }

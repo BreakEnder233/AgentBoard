@@ -2,6 +2,7 @@ import { createArchiveDrawer } from './components/archiveDrawer';
 import { renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
 import { startLiveClock, tickLiveClock } from './components/liveClock';
 import { createMaintenanceModal } from './components/maintenanceModal';
+import { renderPerformancePlanModal, type PerformancePlanModalCallbacks } from './components/performancePlanModal';
 import { positionPopover, renderQueuePopoverContent, renderResourcePopoverContent } from './components/queuePopover';
 import { createScheduleModal } from './components/scheduleModal';
 import { createTagManagerModal } from './components/tagManagerModal';
@@ -29,6 +30,8 @@ export function mountBoardApp(transport: BoardTransport): void {
   let searchDebounceTimer: number | undefined;
   let lastBoardSignature = '';
   let lastTimelineSignature = '';
+  let lastSeenPerfEventId: string | null = null;
+  let perfEventInitialized = false;
 
   const filterState: FilterState = {
     timePreset: 'all',
@@ -150,10 +153,97 @@ export function mountBoardApp(transport: BoardTransport): void {
         return null;
       }
     },
+    onApplyPerformancePreset: async (presetId: string) => {
+      try {
+        const res = await transport.applyPerformancePreset(presetId, false);
+        showToast(
+          res.record.succeeded
+            ? `已应用性能预设「${res.record.presetName}」：${res.record.summary}`
+            : `预设「${res.record.presetName}」部分失败：${res.record.errorMessage || res.record.summary}`
+        );
+        await refreshAll(false, true);
+      } catch (err) {
+        showToast(`应用性能预设失败：${(err as Error).message}`);
+      }
+    },
+    onOpenPerformancePlanModal: () => {
+      closeAllPopovers();
+      void openPerformancePlanModal();
+    },
     onShowToast: (msg: string) => {
       showToast(msg);
     }
   };
+
+  const perfPlanCallbacks: PerformancePlanModalCallbacks = {
+    onRefresh: () => transport.getPerformancePlans(),
+    onSetEnabled: async (enabled) => {
+      const next = await transport.setPerformancePlanEnabled(enabled);
+      await refreshAll(true, true);
+      return next;
+    },
+    onSavePreset: async (preset) => {
+      const res = await transport.savePerformancePreset(preset);
+      await refreshAll(true, true);
+      return res.snapshot;
+    },
+    onDeletePreset: async (presetId) => {
+      const next = await transport.deletePerformancePreset(presetId);
+      await refreshAll(true, true);
+      return next;
+    },
+    onApplyPreset: async (presetId, notify) => {
+      const res = await transport.applyPerformancePreset(presetId, notify);
+      await refreshAll(true, true);
+      return res;
+    },
+    onSaveRule: async (rule) => {
+      const res = await transport.savePerformanceRule(rule);
+      await refreshAll(true, true);
+      return res.snapshot;
+    },
+    onDeleteRule: async (ruleId) => {
+      const next = await transport.deletePerformanceRule(ruleId);
+      await refreshAll(true, true);
+      return next;
+    },
+    onToggleRule: async (ruleId, enabled) => {
+      const res = await transport.togglePerformanceRule(ruleId, enabled);
+      await refreshAll(true, true);
+      return res.snapshot;
+    },
+    onApplyTemplate: async (replaceExisting) => {
+      const next = await transport.applyPerformanceTemplate(replaceExisting);
+      await refreshAll(true, true);
+      return next;
+    },
+    onConfirm: (title, message, okText = '确定', danger = false) => confirmAction(message, title, okText, danger),
+    onShowToast: (msg) => showToast(msg)
+  };
+
+  async function openPerformancePlanModal(): Promise<void> {
+    const modal = document.getElementById('perfPlanModal')!;
+    modal.classList.remove('hidden');
+    if (boardState?.performancePlan) {
+      renderPerformancePlanModal(boardState.performancePlan, perfPlanCallbacks);
+    }
+    try {
+      const latest = await transport.getPerformancePlans();
+      renderPerformancePlanModal(latest, perfPlanCallbacks);
+    } catch (err) {
+      showToast(`加载性能计划失败：${(err as Error).message}`);
+    }
+  }
+
+  function openFastForwardModal(): void {
+    const modal = document.getElementById('fastForwardModal')!;
+    const hint = document.getElementById('fastForwardTargetHint');
+    if (hint && boardState) {
+      hint.textContent = `目标仓库：${boardState.snapshot.repositoryName} · 本地分支：${boardState.snapshot.baseBranch}`;
+    }
+    (document.getElementById('fastForwardCleanUntracked') as HTMLInputElement).checked = false;
+    modal.classList.remove('hidden');
+  }
 
   function computeBoardSignature(payload: BoardPayload): string {
     const { generatedAtUtc: _ignored, ...restSnapshot } = payload.snapshot;
@@ -165,7 +255,8 @@ export function mountBoardApp(transport: BoardTransport): void {
       connectedMergeWaiterTaskIds: payload.connectedMergeWaiterTaskIds,
       pendingMergeRetryTaskIds: payload.pendingMergeRetryTaskIds,
       testQueue: payload.testQueue,
-      mergeQueue: payload.mergeQueue
+      mergeQueue: payload.mergeQueue,
+      performancePlan: payload.performancePlan
     });
   }
 
@@ -202,7 +293,35 @@ export function mountBoardApp(transport: BoardTransport): void {
       : snapshot.activeSlotCount > 0
         ? 'live-dot is-run'
         : 'live-dot';
-    document.getElementById('resourcePillText')!.textContent = `槽位 ${snapshot.activeSlotCount}/${snapshot.maxConcurrency} · ${coresShort}`;
+    const cpuPct = boardState.performancePlan?.currentMaxCpuPerformancePercent;
+    const cpuShort = cpuPct !== null && cpuPct !== undefined && cpuPct < 100 ? ` · CPU ${cpuPct}%` : '';
+    document.getElementById('resourcePillText')!.textContent = `槽位 ${snapshot.activeSlotCount}/${snapshot.maxConcurrency} · ${coresShort}${cpuShort}`;
+
+    // 检测后台自动性能计划触发事件并在前端同步弹出提示
+    const latestPerfEvent = boardState.performancePlan?.recentEvents?.[0];
+    if (!perfEventInitialized) {
+      perfEventInitialized = true;
+      lastSeenPerfEventId = latestPerfEvent?.eventId || null;
+    } else if (latestPerfEvent && latestPerfEvent.eventId !== lastSeenPerfEventId) {
+      lastSeenPerfEventId = latestPerfEvent.eventId;
+      if (latestPerfEvent.triggerSource === 'schedule') {
+        showToast(`🎛 性能计划已自动触发「${latestPerfEvent.presetName}」：${latestPerfEvent.summary}`);
+      }
+    }
+
+    const perfMetaEl = document.getElementById('menuPerfPlanMeta');
+    if (perfMetaEl) {
+      const perf = boardState.performancePlan;
+      if (!perf) {
+        perfMetaEl.textContent = '';
+      } else if (!perf.enabled) {
+        perfMetaEl.textContent = '已停用';
+      } else if (perf.nextTrigger) {
+        perfMetaEl.textContent = `下次 ${perf.nextTrigger.displayText}`;
+      } else {
+        perfMetaEl.textContent = perf.presets.length > 0 ? `${perf.presets.length} 预设` : '';
+      }
+    }
 
     // 测试/合并队列实况胶囊
     const activeMerge = mergeQueue?.active;
@@ -454,6 +573,17 @@ export function mountBoardApp(transport: BoardTransport): void {
               }
             })();
           },
+          onStartTaskNow: (id) => {
+            void (async () => {
+              try {
+                await transport.startTaskNow(id);
+                showToast(`工单 #${id} 已手动开始执行`);
+                await refreshAll(false, true);
+              } catch (err) {
+                showToast(`手动开始执行失败：${(err as Error).message}`);
+              }
+            })();
+          },
           onArchiveTask: (id, archived) => {
             void (async () => {
               try {
@@ -655,6 +785,8 @@ export function mountBoardApp(transport: BoardTransport): void {
   document.getElementById('createBtn')!.onclick = () => { closeAllPopovers(); if (boardState) taskModal.openCreate(boardState, null); };
   archiveBoxBtn.onclick = () => { closeAllPopovers(); archiveDrawer.open(); };
   document.getElementById('menuArchiveBtn')!.onclick = () => { closeAllPopovers(); archiveDrawer.open(); };
+  document.getElementById('menuPerfPlanBtn')!.onclick = () => { closeAllPopovers(); void openPerformancePlanModal(); };
+  document.getElementById('menuFastForwardMainBtn')!.onclick = () => { closeAllPopovers(); openFastForwardModal(); };
   document.getElementById('menuScheduleBtn')!.onclick = () => { closeAllPopovers(); if (boardState) scheduleModal.open(boardState); };
   document.getElementById('menuTagBtn')!.onclick = () => { closeAllPopovers(); if (boardState) tagManager.open(boardState); };
   document.getElementById('menuMaintBtn')!.onclick = () => { closeAllPopovers(); if (boardState) maintenanceModal.open(boardState); };
@@ -664,6 +796,38 @@ export function mountBoardApp(transport: BoardTransport): void {
   };
   document.getElementById('closeAttachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.add('hidden');
   document.getElementById('cancelAttachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.add('hidden');
+  document.getElementById('closePerfPlanModalBtn')!.onclick = () => document.getElementById('perfPlanModal')!.classList.add('hidden');
+  document.getElementById('perfPlanModal')!.addEventListener('click', (ev) => {
+    if (ev.target === document.getElementById('perfPlanModal')) {
+      document.getElementById('perfPlanModal')!.classList.add('hidden');
+    }
+  });
+  document.getElementById('closeFastForwardModalBtn')!.onclick = () => document.getElementById('fastForwardModal')!.classList.add('hidden');
+  document.getElementById('cancelFastForwardBtn')!.onclick = () => document.getElementById('fastForwardModal')!.classList.add('hidden');
+  document.getElementById('fastForwardModal')!.addEventListener('click', (ev) => {
+    if (ev.target === document.getElementById('fastForwardModal')) {
+      document.getElementById('fastForwardModal')!.classList.add('hidden');
+    }
+  });
+  document.getElementById('confirmFastForwardBtn')!.onclick = () => {
+    const btn = document.getElementById('confirmFastForwardBtn') as HTMLButtonElement;
+    const cleanUntracked = (document.getElementById('fastForwardCleanUntracked') as HTMLInputElement).checked;
+    btn.disabled = true;
+    btn.textContent = '正在快进...';
+    void transport.fastForwardMain(cleanUntracked)
+      .then(res => {
+        document.getElementById('fastForwardModal')!.classList.add('hidden');
+        showToast(res.message || '本地 main 已快进至远端');
+        return refreshAll(false, true);
+      })
+      .catch(err => {
+        showToast(`快进本地 main 失败：${(err as Error).message}`);
+      })
+      .finally(() => {
+        btn.disabled = false;
+        btn.textContent = '⚡ 确认快进本地 main';
+      });
+  };
   document.getElementById('closeDetailBtn')!.onclick = closeDetailDrawer;
   document.getElementById('detailDrawer')!.addEventListener('click', (ev) => {
     if (ev.target === document.getElementById('detailDrawer')) closeDetailDrawer();
@@ -756,7 +920,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     if (ev.key === 'Escape') {
       closeAllPopovers();
-      for (const modalId of ['taskModal', 'attachModal', 'scheduleModal', 'tagModal', 'maintModal']) {
+      for (const modalId of ['taskModal', 'attachModal', 'scheduleModal', 'tagModal', 'maintModal', 'perfPlanModal', 'fastForwardModal']) {
         const el = document.getElementById(modalId);
         if (el && !el.classList.contains('hidden')) {
           el.classList.add('hidden');

@@ -17,4 +17,5 @@ public static class ServerConsts
     public const int EXTERNAL_SESSION_POLL_SECONDS = 8;
     public const int SESSION_ACTIVITY_REMOTE_POLL_SECONDS = 30;
     public const int SCHEDULED_TASK_POLL_SECONDS = 15;
+    public const int PERFORMANCE_PLAN_POLL_SECONDS = 10;
 }

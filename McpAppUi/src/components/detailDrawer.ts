@@ -153,6 +153,14 @@ function updateDynamicSlots(
   if (t.status === 'Draft') {
     actions.push('<button type="button" class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
   }
+  if (t.status === 'Queued') {
+    const unmetDeps = (detail.prerequisites || []).filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
+    const depBlocked = unmetDeps.length > 0;
+    const tip = depBlocked
+      ? `前置依赖 ${unmetDeps.map(d => `#${d.taskId}`).join('、')} 尚未完成`
+      : '忽略暂停派发开关，在槽位不满时立即开始执行此工单';
+    actions.push(`<button type="button" class="btn btn-primary btn-sm" id="actStartNow" ${depBlocked ? 'disabled' : ''} title="${esc(tip)}">▶ 立即开始执行</button>`);
+  }
   if (t.status === 'Waiting') {
     actions.push('<button type="button" class="btn btn-warn btn-sm" id="actForceWake">⚡ 强制唤醒会话</button>');
   }
@@ -638,6 +646,12 @@ function bindDynamicSlotEvents(
   wire('actPublish', async () => {
     await transport.publishTask(task.id);
     showToast(`工单 #${task.id} 已发布`);
+    await callbacks.onRefresh();
+  });
+
+  wire('actStartNow', async () => {
+    await transport.startTaskNow(task.id);
+    showToast(`工单 #${task.id} 已手动开始执行`);
     await callbacks.onRefresh();
   });
 

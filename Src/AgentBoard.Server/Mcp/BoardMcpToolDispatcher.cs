@@ -38,6 +38,7 @@ public sealed class BoardMcpToolDispatcher
     private readonly BoardSnapshotPayloadBuilder _payloadBuilder;
     private readonly BoardMcpCollaborationHandler _collabHandler;
     private readonly BoardMcpTestHandler _testHandler;
+    private readonly BoardMcpPerformanceHandler _performanceHandler;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
     private DateTime _cachedHtmlWriteUtc;
@@ -56,7 +57,8 @@ public sealed class BoardMcpToolDispatcher
         ScheduledTaskService? scheduledTaskService = null,
         MergeWaitHub? mergeWaitHub = null,
         TestExecutionQueueService? testQueueService = null,
-        MergeProgressTracker? mergeProgressTracker = null)
+        MergeProgressTracker? mergeProgressTracker = null,
+        PerformancePlanService? performancePlanService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -75,7 +77,8 @@ public sealed class BoardMcpToolDispatcher
             collabWaitHub,
             mergeWaitHub,
             testQueueService,
-            mergeProgressTracker);
+            mergeProgressTracker,
+            performancePlanService);
         _collabHandler = new BoardMcpCollaborationHandler(
             boardService,
             coordinator,
@@ -87,6 +90,7 @@ public sealed class BoardMcpToolDispatcher
             scheduledTaskService,
             testQueueService);
         _testHandler = new BoardMcpTestHandler(testQueueService);
+        _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -228,9 +232,12 @@ public sealed class BoardMcpToolDispatcher
                 "board_get_snapshot" => BuildBoardSnapshotPayload(args),
                 "board_approve_plan" => await HandleApprovePlanAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_retry_task" => HandleRetryTask(args),
+                "board_start_task_now" => _performanceHandler.HandleStartTaskNow(args),
                 "board_requeue_task" => HandleRequeueTask(args),
                 "board_update_runtime" => _collabHandler.HandleUpdateRuntime(args),
                 "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_fast_forward_main" => await _performanceHandler.HandleFastForwardMainAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_manage_performance_plans" => await _performanceHandler.HandleManagePerformancePlansAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_manage_antigravity" => await HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
                 "board_get_task" => await HandleGetTaskAsync(args, cancellationToken).ConfigureAwait(false),

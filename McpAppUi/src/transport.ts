@@ -3,7 +3,12 @@ import type {
   AntigravityProbeResult,
   ArchivedTasksPage,
   BoardPayload,
+  FastForwardMainResult,
   OrphanWorktreeInfo,
+  PerformancePlanEventRecord,
+  PerformancePlanSnapshot,
+  PerformancePreset,
+  PerformanceScheduleRule,
   ScheduledTaskItem,
   ScheduleTriggerResult,
   TagItem,
@@ -28,6 +33,7 @@ export interface BoardTransport {
   submitForMerge(taskId: number, summary: string, acknowledgeMessages?: boolean): Promise<Record<string, unknown>>;
   completeTask(taskId: number, summary: string): Promise<unknown>;
   retryTask(taskId: number): Promise<unknown>;
+  startTaskNow(taskId: number): Promise<unknown>;
   requeueTask(taskId: number, reason?: string): Promise<unknown>;
   archiveTask(taskId: number, archived: boolean, includeSubtasks?: boolean): Promise<TaskArchiveResult>;
   archiveTasksBatch(taskIds: number[], archived: boolean): Promise<TaskArchiveResult>;
@@ -51,6 +57,16 @@ export interface BoardTransport {
   ): Promise<unknown>;
   listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]>;
   cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }>;
+  fastForwardMain(cleanUntracked: boolean): Promise<FastForwardMainResult>;
+  getPerformancePlans(): Promise<PerformancePlanSnapshot>;
+  setPerformancePlanEnabled(enabled: boolean): Promise<PerformancePlanSnapshot>;
+  savePerformancePreset(preset: Partial<PerformancePreset>): Promise<{ preset: PerformancePreset; snapshot: PerformancePlanSnapshot }>;
+  deletePerformancePreset(presetId: string): Promise<PerformancePlanSnapshot>;
+  applyPerformancePreset(presetId: string, notify?: boolean): Promise<{ record: PerformancePlanEventRecord; snapshot: PerformancePlanSnapshot }>;
+  savePerformanceRule(rule: Partial<PerformanceScheduleRule>): Promise<{ rule: PerformanceScheduleRule; snapshot: PerformancePlanSnapshot }>;
+  deletePerformanceRule(ruleId: string): Promise<PerformancePlanSnapshot>;
+  togglePerformanceRule(ruleId: string, enabled: boolean): Promise<{ rule: PerformanceScheduleRule; snapshot: PerformancePlanSnapshot }>;
+  applyPerformanceTemplate(replaceExisting?: boolean): Promise<PerformancePlanSnapshot>;
   createSchedule(payload: Record<string, unknown>): Promise<ScheduledTaskItem>;
   updateSchedule(scheduleId: number, payload: Record<string, unknown>): Promise<ScheduledTaskItem>;
   deleteSchedule(scheduleId: number): Promise<unknown>;
@@ -160,6 +176,10 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/tasks/${taskId}/retry`, { method: 'POST' });
   }
 
+  startTaskNow(taskId: number): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/start-now`, { method: 'POST' });
+  }
+
   requeueTask(taskId: number, reason?: string): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/requeue`, {
       method: 'POST',
@@ -258,6 +278,71 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<{ cleaned: number }>('/api/maintenance/worktrees/cleanup', {
       method: 'POST',
       body: JSON.stringify({ worktreePaths: paths, deleteBranches })
+    });
+  }
+
+  fastForwardMain(cleanUntracked: boolean): Promise<FastForwardMainResult> {
+    return apiJson<FastForwardMainResult>('/api/maintenance/fast-forward-main', {
+      method: 'POST',
+      body: JSON.stringify({ cleanUntracked })
+    });
+  }
+
+  getPerformancePlans(): Promise<PerformancePlanSnapshot> {
+    return apiJson<PerformancePlanSnapshot>('/api/performance-plans');
+  }
+
+  setPerformancePlanEnabled(enabled: boolean): Promise<PerformancePlanSnapshot> {
+    return apiJson<PerformancePlanSnapshot>('/api/performance-plans/enabled', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled })
+    });
+  }
+
+  savePerformancePreset(preset: Partial<PerformancePreset>): Promise<{ preset: PerformancePreset; snapshot: PerformancePlanSnapshot }> {
+    return apiJson('/api/performance-plans/presets', {
+      method: 'POST',
+      body: JSON.stringify(preset)
+    });
+  }
+
+  deletePerformancePreset(presetId: string): Promise<PerformancePlanSnapshot> {
+    return apiJson<PerformancePlanSnapshot>(`/api/performance-plans/presets/${encodeURIComponent(presetId)}`, {
+      method: 'DELETE'
+    });
+  }
+
+  applyPerformancePreset(presetId: string, notify = false): Promise<{ record: PerformancePlanEventRecord; snapshot: PerformancePlanSnapshot }> {
+    return apiJson(`/api/performance-plans/presets/${encodeURIComponent(presetId)}/apply`, {
+      method: 'POST',
+      body: JSON.stringify({ notify })
+    });
+  }
+
+  savePerformanceRule(rule: Partial<PerformanceScheduleRule>): Promise<{ rule: PerformanceScheduleRule; snapshot: PerformancePlanSnapshot }> {
+    return apiJson('/api/performance-plans/rules', {
+      method: 'POST',
+      body: JSON.stringify(rule)
+    });
+  }
+
+  deletePerformanceRule(ruleId: string): Promise<PerformancePlanSnapshot> {
+    return apiJson<PerformancePlanSnapshot>(`/api/performance-plans/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE'
+    });
+  }
+
+  togglePerformanceRule(ruleId: string, enabled: boolean): Promise<{ rule: PerformanceScheduleRule; snapshot: PerformancePlanSnapshot }> {
+    return apiJson(`/api/performance-plans/rules/${encodeURIComponent(ruleId)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled })
+    });
+  }
+
+  applyPerformanceTemplate(replaceExisting = false): Promise<PerformancePlanSnapshot> {
+    return apiJson<PerformancePlanSnapshot>('/api/performance-plans/apply-template', {
+      method: 'POST',
+      body: JSON.stringify({ replaceExisting })
     });
   }
 

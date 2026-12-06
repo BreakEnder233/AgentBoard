@@ -132,5 +132,19 @@ public static class CollaborationApiEndpoints
                     cancellationToken).ConfigureAwait(false);
                 return Results.Ok(new { cleaned });
             }).ConfigureAwait(false));
+
+        app.MapPost("/api/maintenance/fast-forward-main", async (
+            FastForwardMainApiRequest? request,
+            TaskExecutionCoordinator coordinator,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                FastForwardMainResult result = await coordinator.ForceFastForwardLocalMainAsync(
+                    request?.CleanUntracked ?? false,
+                    cancellationToken).ConfigureAwait(false);
+                return result.Succeeded
+                    ? Results.Ok(result)
+                    : Results.BadRequest(new { error = result.Message, result });
+            }).ConfigureAwait(false));
     }
 }

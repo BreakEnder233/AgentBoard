@@ -321,6 +321,7 @@ export interface BoardPayload {
   pendingMergeRetryTaskIds?: number[];
   testQueue?: TestQueueSnapshot | null;
   mergeQueue?: MergeQueueSnapshot | null;
+  performancePlan?: PerformancePlanSnapshot | null;
   config: {
     defaultAdapter: string;
     defaultModel: string;
@@ -437,4 +438,72 @@ export interface FilterState {
   selectedTagId: number | null;
   includeChildTags: boolean;
   includeArchived: boolean;
+}
+
+export interface FastForwardMainResult {
+  succeeded: boolean;
+  baseBranch: string;
+  remoteName: string;
+  previousCommitHash?: string | null;
+  newCommitHash?: string | null;
+  cleanedUntracked: boolean;
+  message: string;
+}
+
+export interface PerformancePreset {
+  id: string;
+  name: string;
+  description: string;
+  dispatchPaused?: boolean | null;
+  maxCpuPerformancePercent?: number | null;
+  testMaxCpuCores?: number | null;
+  maxConcurrency?: number | null;
+  maxConcurrentTestRuns?: number | null;
+}
+
+export interface PerformanceScheduleRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  presetId: string;
+  daysOfWeek: number[];
+  timeOfDay: string;
+  notifyOnTrigger: boolean;
+  lastTriggeredDateKey?: string | null;
+  lastTriggeredAtUtc?: string | null;
+}
+
+export interface PerformancePlanEventRecord {
+  eventId: string;
+  triggeredAtUtc: string;
+  triggerSource: 'schedule' | 'manual' | string;
+  ruleId?: string | null;
+  ruleName?: string | null;
+  presetId: string;
+  presetName: string;
+  succeeded: boolean;
+  summary: string;
+  errorMessage?: string | null;
+}
+
+export interface PerformanceNextTriggerInfo {
+  ruleId: string;
+  ruleName: string;
+  presetId: string;
+  presetName: string;
+  triggerAtLocal: string;
+  displayText: string;
+}
+
+export interface PerformancePlanSnapshot {
+  enabled: boolean;
+  currentMaxCpuPerformancePercent?: number | null;
+  cpuControlSupported: boolean;
+  systemNotificationSupported: boolean;
+  activePresetId?: string | null;
+  activePresetName?: string | null;
+  nextTrigger?: PerformanceNextTriggerInfo | null;
+  presets: PerformancePreset[];
+  rules: PerformanceScheduleRule[];
+  recentEvents: PerformancePlanEventRecord[];
 }

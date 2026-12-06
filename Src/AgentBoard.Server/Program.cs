@@ -154,6 +154,18 @@ builder.Services.AddSingleton<IMergeProgressObserver>(sp => sp.GetRequiredServic
 builder.Services.AddSingleton<TestDurationStatsService>();
 builder.Services.AddSingleton<TestExecutionQueueService>();
 builder.Services.AddSingleton<ITestSlotCoordinator>(sp => sp.GetRequiredService<TestExecutionQueueService>());
+builder.Services.AddSingleton<ISystemCpuPerformanceController, WindowsCpuPerformanceController>();
+builder.Services.AddSingleton<ISystemNotificationSender, WindowsSystemNotificationSender>();
+string performancePlanPath = Path.Combine(
+    Path.GetDirectoryName(databasePath) ?? repoRoot,
+    AgentBoard.Core.Constants.PerformancePlanConsts.STORE_FILE_NAME);
+builder.Services.AddSingleton(sp => new PerformancePlanService(
+    performancePlanPath,
+    sp.GetRequiredService<BoardRuntimeController>(),
+    sp.GetRequiredService<BoardChangeNotifier>(),
+    sp.GetRequiredService<ISystemCpuPerformanceController>(),
+    sp.GetRequiredService<ISystemNotificationSender>(),
+    onTestConcurrencyChanged: () => sp.GetRequiredService<TestExecutionQueueService>().NotifyConcurrencyLimitChanged()));
 builder.Services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
 string antigravityConnectionPath = Path.Combine(
     Path.GetDirectoryName(databasePath) ?? repoRoot,
@@ -206,6 +218,7 @@ builder.Services.AddSingleton<TaskExecutionCoordinator>();
 builder.Services.AddSingleton<BoardMcpToolDispatcher>();
 builder.Services.AddHostedService<TaskSchedulerBackgroundService>();
 builder.Services.AddHostedService<ScheduledTaskBackgroundService>();
+builder.Services.AddHostedService<PerformancePlanBackgroundService>();
 builder.Services.AddHostedService<MergeQueueBackgroundService>();
 builder.Services.AddHostedService<ExternalSessionMonitorBackgroundService>();
 
@@ -215,6 +228,7 @@ app.UseStaticFiles();
 app.MapBoardApi();
 app.MapTagAndModelApi();
 app.MapScheduledTaskApi();
+app.MapPerformancePlanApi();
 app.MapCollaborationApi();
 app.MapTestQueueApi();
 app.MapMcpEndpoints();

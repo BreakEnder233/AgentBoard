@@ -21,6 +21,7 @@ public sealed class BoardSnapshotPayloadBuilder
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly MergeProgressTracker? _mergeProgressTracker;
+    private readonly PerformancePlanService? _performancePlanService;
 
     public BoardSnapshotPayloadBuilder(
         TaskBoardService boardService,
@@ -30,7 +31,8 @@ public sealed class BoardSnapshotPayloadBuilder
         CollaborationWaitHub? collabWaitHub = null,
         MergeWaitHub? mergeWaitHub = null,
         TestExecutionQueueService? testQueueService = null,
-        MergeProgressTracker? mergeProgressTracker = null)
+        MergeProgressTracker? mergeProgressTracker = null,
+        PerformancePlanService? performancePlanService = null)
     {
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
@@ -40,6 +42,7 @@ public sealed class BoardSnapshotPayloadBuilder
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
         _mergeProgressTracker = mergeProgressTracker;
+        _performancePlanService = performancePlanService;
     }
 
     public object Build(TaskFilterQuery? filter)
@@ -47,6 +50,7 @@ public sealed class BoardSnapshotPayloadBuilder
         BoardSnapshot snapshot = _boardService.GetBoardSnapshot(filter);
         TestQueueSnapshot? testQueue = _testQueueService?.GetSnapshot();
         MergeQueueSnapshot mergeQueue = BuildMergeQueueSnapshot(testQueue);
+        PerformancePlanSnapshot? performancePlan = _performancePlanService?.GetSnapshot();
 
         var adapters = _adapterRegistry.GetAll().Select(adapter => new
         {
@@ -66,6 +70,7 @@ public sealed class BoardSnapshotPayloadBuilder
             pendingMergeRetryTaskIds = _mergeWaitHub?.GetPendingRetryTaskIds().ToList() ?? [],
             testQueue,
             mergeQueue,
+            performancePlan,
             config = new
             {
                 _boardService.Config.DefaultAdapter,

@@ -9,7 +9,12 @@ import type {
   AntigravityProbeResult,
   ArchivedTasksPage,
   BoardPayload,
+  FastForwardMainResult,
   OrphanWorktreeInfo,
+  PerformancePlanEventRecord,
+  PerformancePlanSnapshot,
+  PerformancePreset,
+  PerformanceScheduleRule,
   ScheduledTaskItem,
   ScheduleTriggerResult,
   TagItem,
@@ -158,6 +163,10 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_retry_task', { taskId });
   }
 
+  startTaskNow(taskId: number): Promise<unknown> {
+    return this.callTool('board_start_task_now', { taskId });
+  }
+
   requeueTask(taskId: number, reason?: string): Promise<unknown> {
     return this.callTool('board_requeue_task', { taskId, reason });
   }
@@ -257,6 +266,46 @@ export class McpBoardTransport implements BoardTransport {
       worktreePaths: paths,
       deleteBranches
     });
+  }
+
+  fastForwardMain(cleanUntracked: boolean): Promise<FastForwardMainResult> {
+    return this.callTool<FastForwardMainResult>('board_fast_forward_main', { cleanUntracked });
+  }
+
+  getPerformancePlans(): Promise<PerformancePlanSnapshot> {
+    return this.callTool<PerformancePlanSnapshot>('board_manage_performance_plans', { action: 'get' });
+  }
+
+  setPerformancePlanEnabled(enabled: boolean): Promise<PerformancePlanSnapshot> {
+    return this.callTool<PerformancePlanSnapshot>('board_manage_performance_plans', { action: 'set_enabled', enabled });
+  }
+
+  savePerformancePreset(preset: Partial<PerformancePreset>): Promise<{ preset: PerformancePreset; snapshot: PerformancePlanSnapshot }> {
+    return this.callTool('board_manage_performance_plans', { action: 'save_preset', ...preset });
+  }
+
+  deletePerformancePreset(presetId: string): Promise<PerformancePlanSnapshot> {
+    return this.callTool<PerformancePlanSnapshot>('board_manage_performance_plans', { action: 'delete_preset', presetId });
+  }
+
+  applyPerformancePreset(presetId: string, notify = false): Promise<{ record: PerformancePlanEventRecord; snapshot: PerformancePlanSnapshot }> {
+    return this.callTool('board_manage_performance_plans', { action: 'apply_preset', presetId, notify });
+  }
+
+  savePerformanceRule(rule: Partial<PerformanceScheduleRule>): Promise<{ rule: PerformanceScheduleRule; snapshot: PerformancePlanSnapshot }> {
+    return this.callTool('board_manage_performance_plans', { action: 'save_rule', ...rule });
+  }
+
+  deletePerformanceRule(ruleId: string): Promise<PerformancePlanSnapshot> {
+    return this.callTool<PerformancePlanSnapshot>('board_manage_performance_plans', { action: 'delete_rule', ruleId });
+  }
+
+  togglePerformanceRule(ruleId: string, enabled: boolean): Promise<{ rule: PerformanceScheduleRule; snapshot: PerformancePlanSnapshot }> {
+    return this.callTool('board_manage_performance_plans', { action: 'toggle_rule', ruleId, enabled });
+  }
+
+  applyPerformanceTemplate(replaceExisting = false): Promise<PerformancePlanSnapshot> {
+    return this.callTool<PerformancePlanSnapshot>('board_manage_performance_plans', { action: 'apply_template', replaceExisting });
   }
 
   createSchedule(payload: Record<string, unknown>): Promise<ScheduledTaskItem> {

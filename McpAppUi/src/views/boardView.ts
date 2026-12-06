@@ -25,6 +25,7 @@ export interface BoardViewCallbacks {
   onBulkArchiveDone: (taskIds: number[]) => void;
   onApprovePlan: (taskId: number) => void;
   onRetryTask: (taskId: number) => void;
+  onStartTaskNow: (taskId: number) => void;
   onMobileTabChange: (tab: string) => void;
   onToggleDoneCollapsed: () => void;
   onToggleCancelledExpanded: () => void;
@@ -84,8 +85,10 @@ export function renderBoardView(
     btn.onclick = () => callbacks.onMobileTabChange(btn.dataset.tab || 'attention');
   });
 
+  const taskById = new Map(snapshot.tasks.map(t => [t.id, t]));
   const renderContext = {
     boardState,
+    taskById,
     tagById,
     scheduleById,
     blockingSchedulesByTaskId,
@@ -234,6 +237,7 @@ export function renderBoardView(
 
 interface CardRenderContext {
   boardState: BoardPayload;
+  taskById: Map<number, TaskItem>;
   tagById: Map<number, TagItem>;
   scheduleById: Map<number, ScheduledTaskItem>;
   blockingSchedulesByTaskId: Map<number, ScheduledTaskItem[]>;
@@ -321,6 +325,12 @@ function wireCardButtons(container: HTMLElement, callbacks: BoardViewCallbacks):
       callbacks.onRetryTask(Number(btn.dataset.taskId));
     };
   });
+  container.querySelectorAll<HTMLButtonElement>('.card-start-now-btn').forEach(btn => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      callbacks.onStartTaskNow(Number(btn.dataset.taskId));
+    };
+  });
 }
 
 function buildSubtaskProgressMap(
@@ -350,6 +360,21 @@ function buildSubtaskProgressMap(
     if (summary) result.set(parentId, summary);
   }
   return result;
+}
+
+function canManualStartQueuedTask(t: TaskItem, ctx: CardRenderContext): boolean {
+  if (t.status !== 'Queued') return false;
+  if (ctx.boardState.snapshot.activeSlotCount >= ctx.boardState.snapshot.maxConcurrency) {
+    return false;
+  }
+  const deps = t.dependencyIds || [];
+  for (const depId of deps) {
+    const dep = ctx.taskById.get(depId);
+    if (dep && dep.status !== 'Done' && dep.status !== 'Cancelled') {
+      return false;
+    }
+  }
+  return true;
 }
 
 function renderCard(t: TaskItem, ctx: CardRenderContext): string {
@@ -431,8 +456,11 @@ function renderCard(t: TaskItem, ctx: CardRenderContext): string {
     badges.push(`<span class="tag">+${customTags.length - 2}</span>`);
   }
 
-  // 高频直达按钮（失败一键重试、待批一键批准、等待一键唤醒、完成一键归档）
+  // 高频直达按钮（排队手动立即执行、失败一键重试、待批一键批准、等待一键唤醒、完成一键归档）
   const actions: string[] = [];
+  if (canManualStartQueuedTask(t, ctx)) {
+    actions.push(`<button type="button" class="btn btn-primary btn-xs card-start-now-btn" data-task-id="${t.id}" title="满足前置条件且槽位未满，立即开始执行（无视暂停派发开关）">▶ 立即执行</button>`);
+  }
   if (t.status === 'Failed') {
     actions.push(`<button type="button" class="btn btn-primary btn-xs card-retry-btn" data-task-id="${t.id}">↻ 重新激活</button>`);
   }

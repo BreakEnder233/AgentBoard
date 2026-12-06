@@ -678,6 +678,164 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         }
     }
 
+    /// <summary>
+    /// 抛弃主仓库所有本地改动，强制将本地主干分支快进/重置到远端最新提交。
+    /// </summary>
+    public async Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
+        bool cleanUntracked,
+        CancellationToken cancellationToken)
+    {
+        string baseBranch = _config.BaseBranch;
+        string remoteName = _config.RemoteName;
+        if (string.IsNullOrWhiteSpace(remoteName))
+        {
+            return new FastForwardMainResult
+            {
+                Succeeded = false,
+                BaseBranch = baseBranch,
+                RemoteName = remoteName,
+                Message = "当前项目未配置远端仓库名称（RemoteName），无法快进到远端。"
+            };
+        }
+
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            CommandExecutionResult remoteCheck = await RunGitAsync(
+                ["remote", "get-url", remoteName],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            if (!remoteCheck.Succeeded)
+            {
+                return new FastForwardMainResult
+                {
+                    Succeeded = false,
+                    BaseBranch = baseBranch,
+                    RemoteName = remoteName,
+                    Message = $"找不到远端 {remoteName}：{TrimSnippet(remoteCheck.CombinedOutput)}"
+                };
+            }
+
+            CommandExecutionResult fetchResult = await RunGitAsync(
+                ["fetch", remoteName, baseBranch],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            if (!fetchResult.Succeeded)
+            {
+                return new FastForwardMainResult
+                {
+                    Succeeded = false,
+                    BaseBranch = baseBranch,
+                    RemoteName = remoteName,
+                    Message = $"拉取远端 {remoteName}/{baseBranch} 失败：{TrimSnippet(fetchResult.CombinedOutput)}"
+                };
+            }
+
+            CommandExecutionResult prevHeadResult = await RunGitAsync(
+                ["rev-parse", "HEAD"],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            string? previousHash = prevHeadResult.Succeeded ? prevHeadResult.StandardOutput.Trim() : null;
+
+            string remoteRef = $"refs/remotes/{remoteName}/{baseBranch}";
+            CommandExecutionResult remoteHeadResult = await RunGitAsync(
+                ["rev-parse", remoteRef],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+            if (!remoteHeadResult.Succeeded || string.IsNullOrWhiteSpace(remoteHeadResult.StandardOutput))
+            {
+                return new FastForwardMainResult
+                {
+                    Succeeded = false,
+                    BaseBranch = baseBranch,
+                    RemoteName = remoteName,
+                    PreviousCommitHash = previousHash,
+                    Message = $"无法解析远端分支 {remoteName}/{baseBranch} 的最新提交：{TrimSnippet(remoteHeadResult.CombinedOutput)}"
+                };
+            }
+
+            string targetHash = remoteHeadResult.StandardOutput.Trim();
+            string currentBranch = await GetCurrentBranchNameAsync(_config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+
+            CommandExecutionResult resetResult;
+            if (string.Equals(currentBranch, baseBranch, StringComparison.Ordinal))
+            {
+                resetResult = await RunGitAsync(
+                    ["reset", "--hard", targetHash],
+                    _config.RepositoryRoot,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                // 先清掉当前工作区暂存/已跟踪改动，避免切换分支时被拒绝。
+                await RunGitAsync(["reset", "--hard"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+                resetResult = await RunGitAsync(
+                    ["checkout", "-B", baseBranch, targetHash],
+                    _config.RepositoryRoot,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!resetResult.Succeeded)
+            {
+                return new FastForwardMainResult
+                {
+                    Succeeded = false,
+                    BaseBranch = baseBranch,
+                    RemoteName = remoteName,
+                    PreviousCommitHash = previousHash,
+                    Message = $"强制重置本地 {baseBranch} 失败：{TrimSnippet(resetResult.CombinedOutput)}"
+                };
+            }
+
+            bool cleaned = false;
+            if (cleanUntracked)
+            {
+                CommandExecutionResult cleanResult = await RunGitAsync(
+                    ["clean", "-fd"],
+                    _config.RepositoryRoot,
+                    cancellationToken).ConfigureAwait(false);
+                if (!cleanResult.Succeeded)
+                {
+                    return new FastForwardMainResult
+                    {
+                        Succeeded = false,
+                        BaseBranch = baseBranch,
+                        RemoteName = remoteName,
+                        PreviousCommitHash = previousHash,
+                        NewCommitHash = targetHash,
+                        Message = $"已重置本地 {baseBranch} 到 {ShortHash(targetHash)}，但清理未跟踪文件失败：{TrimSnippet(cleanResult.CombinedOutput)}"
+                    };
+                }
+
+                cleaned = true;
+            }
+
+            string shortPrev = string.IsNullOrWhiteSpace(previousHash) ? "未知" : ShortHash(previousHash);
+            string shortNew = ShortHash(targetHash);
+            string commitText = string.Equals(previousHash, targetHash, StringComparison.OrdinalIgnoreCase)
+                ? $"已重置并保持在 {shortNew}"
+                : $"{shortPrev} → {shortNew}";
+            string cleanSuffix = cleaned ? "，并清理了未跟踪文件" : string.Empty;
+
+            return new FastForwardMainResult
+            {
+                Succeeded = true,
+                BaseBranch = baseBranch,
+                RemoteName = remoteName,
+                PreviousCommitHash = previousHash,
+                NewCommitHash = targetHash,
+                CleanedUntracked = cleaned,
+                Message = $"已抛弃本地改动并将 {baseBranch} 快进至 {remoteName}/{baseBranch}（{commitText}）{cleanSuffix}。"
+            };
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+    }
+
+    private static string ShortHash(string hash) => hash.Length <= 8 ? hash : hash[..8];
+
     private async Task<(string BaseRef, bool HasRemote)> ResolveBaseRefAsync(CancellationToken cancellationToken)
     {
         if (_config.AutoPush && !string.IsNullOrWhiteSpace(_config.RemoteName))

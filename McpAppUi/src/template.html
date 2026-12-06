@@ -75,9 +75,11 @@
   <div id="queuePopover" class="popover-panel queue-popover hidden"></div>
   <div id="resourcePopover" class="popover-panel hidden" style="width:min(340px, 92vw);"></div>
   <div id="toolsMenuPopover" class="popover-panel popover-menu hidden">
+    <button type="button" id="menuPerfPlanBtn" class="menu-item"><span>🎛 性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
     <button type="button" id="menuScheduleBtn" class="menu-item"><span>⏱ 定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
     <button type="button" id="menuArchiveBtn" class="menu-item"><span>📦 归档箱</span><span id="menuArchiveMeta" class="text-muted"></span></button>
     <div class="menu-sep"></div>
+    <button type="button" id="menuFastForwardMainBtn" class="menu-item"><span>⚡ 快进本地 main</span></button>
     <button type="button" id="menuTagBtn" class="menu-item"><span>🏷 标签管理</span></button>
     <button type="button" id="menuMaintBtn" class="menu-item"><span>🛠 模型与工作树维护</span></button>
     <button type="button" id="menuAttachBtn" class="menu-item"><span>🔗 绑定现有会话</span></button>
@@ -509,6 +511,44 @@
         <button id="closeDetailBtn" class="btn btn-sm">✕</button>
       </div>
       <div id="detailBody" class="panel-body"></div>
+    </div>
+  </div>
+
+  <!-- 性能计划管理弹窗 -->
+  <div id="perfPlanModal" class="overlay hidden">
+    <div class="modal-card modal-lg" style="width:min(860px, 95vw);">
+      <div class="panel-header">
+        <div>
+          <h2>🎛 性能计划与预设</h2>
+          <div id="perfPlanHeaderSub" class="text-muted" style="font-size:12px;">按工作日/周末时间段自动切换派发状态、最大 CPU 性能与测试核数</div>
+        </div>
+        <button type="button" id="closePerfPlanModalBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div id="perfPlanModalBody" class="panel-body"></div>
+    </div>
+  </div>
+
+  <!-- 快进本地 main 确认弹窗 -->
+  <div id="fastForwardModal" class="overlay hidden" style="z-index:1150;">
+    <div class="modal-card" style="width:min(460px, 92vw);">
+      <div class="panel-header">
+        <h2>⚡ 快进本地 main 到远端</h2>
+        <button type="button" id="closeFastForwardModalBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div class="panel-body">
+        <div class="banner banner-warn" style="margin-bottom:12px;">
+          ⚠ 此操作将拉取远端最新提交并执行 <code>git reset --hard</code>，<strong>抛弃主仓库所有未提交改动及未推送的本地提交</strong>，使其与远端完全一致。
+        </div>
+        <div id="fastForwardTargetHint" class="text-muted" style="font-size:12px;margin-bottom:10px;"></div>
+        <label class="checkbox-inline" style="margin-bottom:14px;">
+          <input id="fastForwardCleanUntracked" type="checkbox" />
+          <span>同时清理未跟踪文件（<code>git clean -fd</code>，保留 <code>.gitignore</code> 忽略项）</span>
+        </label>
+        <div class="action-bar" style="justify-content:flex-end;">
+          <button type="button" id="cancelFastForwardBtn" class="btn btn-sm">取消</button>
+          <button type="button" id="confirmFastForwardBtn" class="btn btn-danger btn-sm">⚡ 确认快进本地 main</button>
+        </div>
+      </div>
     </div>
   </div>
 

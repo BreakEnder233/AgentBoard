@@ -615,6 +615,71 @@ public sealed class TaskBoardService
         return claimed;
     }
 
+    /// <summary>
+    /// 手动认领指定排队工单立即开始执行（忽略暂停派发开关，但仍严格校验前置条件、执行槽位上限与适配器可用性）。
+    /// </summary>
+    public TaskItem ClaimSpecificQueuedTask(long taskId, Func<TaskItem, bool>? canDispatchTask = null)
+    {
+        TaskItem claimed;
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            if (!taskById.TryGetValue(taskId, out TaskItem? candidate))
+            {
+                throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+            }
+
+            if (candidate.Status != Enum_TaskStatus.Queued)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {candidate.Status}，仅排队中的工单可手动开始执行。");
+            }
+
+            if (!AreTaskPrerequisitesSatisfied(candidate, allTasks, taskById))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 仍有未完成的前置依赖或子任务，暂不满足开始条件。");
+            }
+
+            int activeCount = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
+            bool isPriorityWrapUp = IsPriorityWrapUpTask(candidate, allTasks);
+            if (!isPriorityWrapUp && activeCount >= _runtimeController.EffectiveMaxConcurrency)
+            {
+                throw new InvalidOperationException(
+                    $"当前执行槽位已满（{activeCount}/{_runtimeController.EffectiveMaxConcurrency}），请等待空闲或调高运行槽上限后再试。");
+            }
+
+            if (canDispatchTask is not null && !canDispatchTask(candidate))
+            {
+                string hint = candidate.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession
+                    ? "绑定的等待会话当前未连接"
+                    : $"执行环境 {candidate.AdapterName} 当前不可用";
+                throw new InvalidOperationException($"工单 #{taskId} 暂时无法派发：{hint}。");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            candidate.Status = candidate.ExecutionMode == Enum_ExecutionMode.PlanOnly
+                ? Enum_TaskStatus.Planning
+                : Enum_TaskStatus.Running;
+            candidate.LastError = null;
+            candidate.UpdatedAtUtc = now;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(candidate);
+                _repository.RecordStageTransition(candidate.Id, candidate.Status, now, "用户手动触发开始执行");
+                string message = candidate.ExecutionMode == Enum_ExecutionMode.PlanOnly
+                    ? "用户已手动开始工单，正在制定方案（Plan-only 模式）。"
+                    : "用户已手动开始工单，正在派发自动开发。";
+                _repository.AppendEvent(candidate.Id, Enum_EventKind.StatusChanged, message);
+            });
+
+            claimed = candidate;
+        }
+
+        _notifier.NotifyChanged($"task_claimed:{claimed.Id}");
+        return claimed;
+    }
+
     public TaskItem BindWorktreeLocation(
         long taskId,
         string? branchName,
