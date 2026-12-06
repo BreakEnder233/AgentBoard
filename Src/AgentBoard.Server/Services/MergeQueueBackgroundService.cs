@@ -1,5 +1,7 @@
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Git.Services;
 using AgentBoard.Server.Constants;
 
 namespace AgentBoard.Server.Services;
@@ -11,19 +13,22 @@ public sealed class MergeQueueBackgroundService : BackgroundService
     private readonly BoardChangeNotifier _notifier;
     private readonly ILogger<MergeQueueBackgroundService> _logger;
     private readonly TestExecutionQueueService? _testQueueService;
+    private readonly IGitWorkspaceManager? _gitWorkspaceManager;
 
     public MergeQueueBackgroundService(
         TaskBoardService boardService,
         TaskExecutionCoordinator coordinator,
         BoardChangeNotifier notifier,
         ILogger<MergeQueueBackgroundService> logger,
-        TestExecutionQueueService? testQueueService = null)
+        TestExecutionQueueService? testQueueService = null,
+        IGitWorkspaceManager? gitWorkspaceManager = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
         _notifier = notifier;
         _logger = logger;
         _testQueueService = testQueueService;
+        _gitWorkspaceManager = gitWorkspaceManager;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -66,7 +71,7 @@ public sealed class MergeQueueBackgroundService : BackgroundService
                 break;
             }
 
-            TaskItem? nextMergeTask = _boardService.PeekNextMergeTask();
+            TaskItem? nextMergeTask = await SelectNextMergeTaskAsync(cancellationToken).ConfigureAwait(false);
             if (nextMergeTask is null)
             {
                 break;
@@ -90,5 +95,68 @@ public sealed class MergeQueueBackgroundService : BackgroundService
 
         // 每次合并循环结束（可能已排空或独占锁刚变动）立即唤醒托管测试队列，避免开发测试空等。
         _testQueueService?.NotifyConcurrencyLimitChanged();
+    }
+
+    private async Task<TaskItem?> SelectNextMergeTaskAsync(CancellationToken cancellationToken)
+    {
+        bool IsFastMerge(TaskItem task)
+        {
+            IReadOnlyList<string> commands = _boardService.Config.ResolveVerifyCommands(task.VerifyPreset);
+            bool hasVerifiedTree = _testQueueService?.HasAnyVerifiedTreeForTask(task.Id, task.VerifyPreset) == true;
+            return MergeQueueBypassPolicy.IsFastMergeCandidate(task, commands, hasVerifiedTree);
+        }
+
+        long? lockTaskId = _boardService.Runtime.MergeLockTaskId;
+        if (!lockTaskId.HasValue || _gitWorkspaceManager is null)
+        {
+            return _boardService.PeekNextMergeTask(IsFastMerge, canBypassMergeLock: null);
+        }
+
+        TaskItem? lockOwner = _boardService.GetTaskDetail(lockTaskId.Value)?.Task;
+        if (lockOwner is null || lockOwner.Status == Enum_TaskStatus.MergeQueued)
+        {
+            return _boardService.PeekNextMergeTask(IsFastMerge, canBypassMergeLock: null);
+        }
+
+        IReadOnlyList<TaskItem> candidates = _boardService.GetOrderedMergeQueue(IsFastMerge);
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        IReadOnlySet<string>? lockOwnerPaths = await _gitWorkspaceManager
+            .GetTaskChangedPathsAsync(lockOwner, cancellationToken)
+            .ConfigureAwait(false);
+        if (lockOwnerPaths is null || lockOwnerPaths.Count == 0)
+        {
+            return _boardService.PeekNextMergeTask(IsFastMerge, canBypassMergeLock: null);
+        }
+
+        Dictionary<long, IReadOnlySet<string>?> candidatePathsById = new(candidates.Count);
+        foreach (TaskItem candidate in candidates)
+        {
+            if (candidate.Id == lockOwner.Id)
+            {
+                continue;
+            }
+
+            candidatePathsById[candidate.Id] = await _gitWorkspaceManager
+                .GetTaskChangedPathsAsync(candidate, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        TaskItem? selected = _boardService.PeekNextMergeTask(
+            IsFastMerge,
+            (_, candidate) => candidatePathsById.TryGetValue(candidate.Id, out IReadOnlySet<string>? paths)
+                              && MergeQueueBypassPolicy.CanBypassMergeLock(lockOwnerPaths, paths));
+        if (selected is not null && selected.Id != lockOwner.Id)
+        {
+            _logger.LogInformation(
+                "工单 #{TaskId} 改动路径与合并独占锁持有者 #{LockTaskId} 完全不相交，绕行独占锁先行合入",
+                selected.Id,
+                lockOwner.Id);
+        }
+
+        return selected;
     }
 }

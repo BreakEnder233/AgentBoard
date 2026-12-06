@@ -884,6 +884,13 @@ public sealed class TaskBoardService
 
     public TaskItem? PeekNextMergeTask()
     {
+        return PeekNextMergeTask(isFastMergeSelector: null, canBypassMergeLock: null);
+    }
+
+    public TaskItem? PeekNextMergeTask(
+        Func<TaskItem, bool>? isFastMergeSelector,
+        Func<TaskItem, TaskItem, bool>? canBypassMergeLock)
+    {
         IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
         long? lockTaskId = _runtimeController.MergeLockTaskId;
         if (lockTaskId.HasValue)
@@ -899,20 +906,36 @@ public sealed class TaskBoardService
             {
                 _runtimeController.ClearMergeLockIfHeldBy(lockTaskId.Value);
             }
+            else if (owner!.Status == Enum_TaskStatus.MergeQueued)
+            {
+                return owner;
+            }
+            else if (canBypassMergeLock is not null)
+            {
+                foreach (TaskItem candidate in OrderMergeCandidates(tasks, isFastMergeSelector))
+                {
+                    if (candidate.Id != owner.Id && canBypassMergeLock(owner, candidate))
+                    {
+                        return candidate;
+                    }
+                }
+
+                return null;
+            }
             else
             {
-                return owner!.Status == Enum_TaskStatus.MergeQueued ? owner : null;
+                return null;
             }
         }
 
-        return OrderMergeCandidates(tasks).FirstOrDefault();
+        return OrderMergeCandidates(tasks, isFastMergeSelector).FirstOrDefault();
     }
 
-    public IReadOnlyList<TaskItem> GetOrderedMergeQueue()
+    public IReadOnlyList<TaskItem> GetOrderedMergeQueue(Func<TaskItem, bool>? isFastMergeSelector = null)
     {
         IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
         long? lockTaskId = _runtimeController.MergeLockTaskId;
-        List<TaskItem> ordered = OrderMergeCandidates(tasks).ToList();
+        List<TaskItem> ordered = OrderMergeCandidates(tasks, isFastMergeSelector).ToList();
         if (lockTaskId.HasValue)
         {
             int lockIdx = ordered.FindIndex(item => item.Id == lockTaskId.Value);
@@ -947,12 +970,15 @@ public sealed class TaskBoardService
         return TaskFilterMatcher.Apply(_repository.GetAllTasks(), countQuery, _tagService).Count;
     }
 
-    private static IOrderedEnumerable<TaskItem> OrderMergeCandidates(IReadOnlyList<TaskItem> tasks)
+    private static IOrderedEnumerable<TaskItem> OrderMergeCandidates(
+        IReadOnlyList<TaskItem> tasks,
+        Func<TaskItem, bool>? isFastMergeSelector = null)
     {
         return tasks
             .Where(task => task.Status == Enum_TaskStatus.MergeQueued && !task.IsArchived)
             .OrderByDescending(task => task.RetryCount > 0 || task.UpstreamConflictRetryCount > 0 ? 1 : 0)
             .ThenByDescending(task => task.UpstreamConflictRetryCount + task.RetryCount)
+            .ThenByDescending(task => isFastMergeSelector is not null && isFastMergeSelector(task) ? 1 : 0)
             .ThenByDescending(task => task.Priority)
             .ThenBy(task => task.UpdatedAtUtc);
     }

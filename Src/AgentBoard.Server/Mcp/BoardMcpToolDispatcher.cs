@@ -257,7 +257,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_force_wake" => _collabHandler.HandleForceWake(args),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_run_tests" => _testHandler.HandleRunTests(args),
+                "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_test_queue" => _testHandler.HandleGetTestQueue(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };

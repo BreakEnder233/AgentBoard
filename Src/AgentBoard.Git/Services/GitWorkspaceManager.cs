@@ -571,6 +571,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 WorkingDirectory = mergeWorktreePath,
                 Config = _config,
                 EffectiveTestMaxCpuCores = _runtimeController?.EffectiveTestMaxCpuCores,
+                ResolveDynamicResourceBudget = _testSlotCoordinator is not null
+                    ? () => _testSlotCoordinator.ResolveDynamicResourceBudget(task.Id, isMergeVerify: true)
+                    : null,
                 ProcessRunner = _processRunner,
                 CancellationToken = ct,
                 OutputSnippetMaxLength = GitConsts.MAX_LOG_SNIPPET_LENGTH,
@@ -615,6 +618,11 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         CancellationToken cancellationToken)
     {
         return _commitInspector.InspectAsync(task, maxCommits, includeDiffStat, cancellationToken);
+    }
+
+    public Task<IReadOnlySet<string>?> GetTaskChangedPathsAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        return GitTaskChangedPathsCollector.CollectAsync(_processRunner, _config, task, cancellationToken);
     }
 
     public async Task<string> VerifyBranchReadyForDeliveryAsync(TaskItem task, CancellationToken cancellationToken)

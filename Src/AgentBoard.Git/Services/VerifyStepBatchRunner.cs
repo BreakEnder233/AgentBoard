@@ -136,12 +136,18 @@ public static class VerifyStepBatchRunner
         int stepIndex)
     {
         ExpandedVerifyStep step = request.Steps[stepIndex];
+        StepResourceBudget? dynamicBudget = request.ResolveDynamicResourceBudget?.Invoke();
+        int? resolvedMaxCpuCores = dynamicBudget?.MaxCpuCores ?? request.EffectiveTestMaxCpuCores;
+        int? resolvedStepOverrideCores = step.OverrideMaxCpuCores.HasValue && resolvedMaxCpuCores.HasValue && resolvedMaxCpuCores.Value > 0
+            ? Math.Min(step.OverrideMaxCpuCores.Value, resolvedMaxCpuCores.Value)
+            : step.OverrideMaxCpuCores;
         ProcessExecutionOptions executionOptions = ProcessExecutionPolicyHelper.BuildTestExecutionOptions(
             request.Config,
-            request.EffectiveTestMaxCpuCores,
+            resolvedMaxCpuCores,
             step.ParallelPolicy,
-            step.OverrideMaxCpuCores,
-            step.OverrideCoreStartOffset);
+            resolvedStepOverrideCores,
+            step.OverrideCoreStartOffset,
+            dynamicBudget?.UseBelowNormalPriority);
 
         Stopwatch sw = Stopwatch.StartNew();
         try

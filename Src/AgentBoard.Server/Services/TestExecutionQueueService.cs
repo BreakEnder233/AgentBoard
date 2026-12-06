@@ -56,6 +56,35 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         RestorePersistedState();
     }
 
+    public async Task<MergeConflictPrecheckResult> CheckMergeConflictsBeforeTestAsync(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(filter))
+        {
+            return MergeConflictPrecheckResult.NoConflict();
+        }
+
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
+        if (detail is null || string.IsNullOrWhiteSpace(detail.Task.WorktreePath) || !Directory.Exists(detail.Task.WorktreePath))
+        {
+            return MergeConflictPrecheckResult.NoConflict();
+        }
+
+        string resolvedPreset = string.IsNullOrWhiteSpace(verifyPreset) ? detail.Task.VerifyPreset : verifyPreset.Trim();
+        if (string.Equals(resolvedPreset, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase) ||
+            VerifiedTreeReuseMatcher.IsDocsOnlyPreset(resolvedPreset))
+        {
+            return MergeConflictPrecheckResult.NoConflict();
+        }
+
+        return await GitMergeConflictPrechecker
+            .CheckAsync(_processRunner, _boardService.Config, detail.Task.WorktreePath, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     public TestRunRecord EnqueueTaskTestRun(
         long taskId,
         string? verifyPreset = null,
@@ -667,6 +696,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         while (_running.Count < limit && _queued.Count > 0)
         {
             int nextIndex = FindNextEligibleIndexUnderLock(
+                limit,
                 queuesPaused,
                 activeMergeTaskId,
                 mergeLockTaskId,
@@ -703,6 +733,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     }
 
     private int FindNextEligibleIndexUnderLock(
+        int totalSlots,
         bool queuesPaused,
         long? activeMergeTaskId,
         long? mergeLockTaskId,
@@ -714,7 +745,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         for (int i = 0; i < _queued.Count; i++)
         {
             TestQueueEntry item = _queued[i];
-            if (!CanStartEntryUnderLock(item, queuesPaused, activeMergeTaskId, mergeLockTaskId, hasExecutableMergeWork))
+            if (!CanStartEntryUnderLock(item, totalSlots, queuesPaused, activeMergeTaskId, mergeLockTaskId, hasExecutableMergeWork))
             {
                 continue;
             }
@@ -732,6 +763,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     private bool CanStartEntryUnderLock(
         TestQueueEntry item,
+        int totalSlots,
         bool queuesPaused,
         long? activeMergeTaskId,
         long? mergeLockTaskId,
@@ -754,19 +786,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             return true;
         }
 
-        return !ShouldPauseNormalTestsUnderLock(queuesPaused: false, mergeLockTaskId, hasExecutableMergeWork);
+        bool hasHighPriorityDemand = HasHighPriorityTestDemandUnderLock(mergeLockTaskId);
+        int normalSlotLimit = TestSlotAllocationPolicy.ComputeNormalTestSlotLimit(
+            totalSlots,
+            queuesPaused: false,
+            hasHighPriorityDemand,
+            hasExecutableMergeWork);
+        int runningNormalCount = CountRunningNormalTestsUnderLock(mergeLockTaskId);
+        return runningNormalCount < normalSlotLimit;
     }
 
-    private bool ShouldPauseNormalTestsUnderLock(
-        bool queuesPaused,
-        long? mergeLockTaskId,
-        bool hasExecutableMergeWork)
+    private bool HasHighPriorityTestDemandUnderLock(long? mergeLockTaskId)
     {
-        if (queuesPaused || hasExecutableMergeWork)
-        {
-            return true;
-        }
-
         if (_queued.Any(IsMergeVerifyEntry) || _running.Values.Any(IsMergeVerifyEntry))
         {
             return true;
@@ -780,6 +811,55 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         return false;
+    }
+
+    private int CountRunningNormalTestsUnderLock(long? mergeLockTaskId)
+    {
+        int count = 0;
+        foreach (TestQueueEntry running in _running.Values)
+        {
+            if (IsHighPriorityEntry(running, mergeLockTaskId))
+            {
+                continue;
+            }
+
+            count++;
+        }
+
+        return count;
+    }
+
+    private static bool IsHighPriorityEntry(TestQueueEntry entry, long? mergeLockTaskId)
+    {
+        return IsMergeVerifyEntry(entry) || (mergeLockTaskId.HasValue && entry.TaskId == mergeLockTaskId.Value);
+    }
+
+    public StepResourceBudget ResolveDynamicResourceBudget(long taskId, bool isMergeVerify)
+    {
+        int configuredCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
+        bool defaultBelowNormal = _boardService.Config.TestUseBelowNormalPriority;
+        long? mergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
+
+        lock (_syncRoot)
+        {
+            int runningTotal = Math.Max(1, _running.Count);
+            int runningHighPriority = 0;
+            foreach (TestQueueEntry item in _running.Values)
+            {
+                if (IsHighPriorityEntry(item, mergeLockTaskId))
+                {
+                    runningHighPriority++;
+                }
+            }
+
+            bool isCurrentHighPriority = isMergeVerify || (mergeLockTaskId.HasValue && taskId == mergeLockTaskId.Value);
+            return TestSlotAllocationPolicy.ResolveDynamicBudget(
+                configuredCores,
+                defaultBelowNormal,
+                runningTotal,
+                runningHighPriority,
+                isCurrentHighPriority);
+        }
     }
 
     private static bool IsMergeVerifyEntry(TestQueueEntry entry)
@@ -817,6 +897,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
         lock (_syncRoot)
         {
+            int limit = Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
             bool queuesPaused = _boardService.Runtime.QueuesPaused;
             long? latestMergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
             if (latestMergeLockTaskId.HasValue && entry.TaskId == latestMergeLockTaskId.Value)
@@ -825,7 +906,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             }
 
             bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
-            return ShouldPauseNormalTestsUnderLock(queuesPaused, latestMergeLockTaskId, hasExecutableMergeWork);
+            bool hasHighPriorityDemand = HasHighPriorityTestDemandUnderLock(latestMergeLockTaskId);
+            int runningNormalCount = CountRunningNormalTestsUnderLock(latestMergeLockTaskId);
+            return TestSlotAllocationPolicy.ShouldYieldNormalTest(
+                limit,
+                runningNormalCount,
+                queuesPaused,
+                hasHighPriorityDemand,
+                hasExecutableMergeWork);
         }
     }
 
@@ -896,6 +984,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 WorkingDirectory = entry.WorkingDirectory,
                 Config = _boardService.Config,
                 EffectiveTestMaxCpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores,
+                ResolveDynamicResourceBudget = () => ResolveDynamicResourceBudget(entry.TaskId, isMergeVerify: false),
                 ProcessRunner = _processRunner,
                 CancellationToken = CancellationToken.None,
                 OutputSnippetMaxLength = STEP_SNIPPET_LIMIT,

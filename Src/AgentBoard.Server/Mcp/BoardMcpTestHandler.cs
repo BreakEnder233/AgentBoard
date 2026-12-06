@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
+using AgentBoard.Git.Models;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Mcp;
@@ -14,13 +15,35 @@ internal sealed class BoardMcpTestHandler
         _testQueueService = testQueueService;
     }
 
-    public object HandleRunTests(JsonElement args)
+    public async Task<object> HandleRunTestsAsync(JsonElement args, CancellationToken cancellationToken)
     {
         TestExecutionQueueService queue = _testQueueService ?? throw new InvalidOperationException("托管测试队列服务未启用。");
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string? preset = McpJsonArgReader.GetString(args, "verifyPreset") ?? McpJsonArgReader.GetString(args, "preset");
         string? filter = McpJsonArgReader.GetString(args, "filter");
         string? testTarget = McpJsonArgReader.GetString(args, "testTarget");
+        bool skipConflictPrecheck = McpJsonArgReader.GetBool(args, "skipConflictPrecheck") ?? false;
+
+        if (!skipConflictPrecheck)
+        {
+            MergeConflictPrecheckResult precheck = await queue
+                .CheckMergeConflictsBeforeTestAsync(taskId, preset, filter, cancellationToken)
+                .ConfigureAwait(false);
+            if (precheck.HasConflicts)
+            {
+                string baseRefLabel = string.IsNullOrWhiteSpace(precheck.BaseRef) ? "main" : precheck.BaseRef;
+                return new
+                {
+                    blockedByMergeConflict = true,
+                    taskId,
+                    verifyPreset = preset,
+                    baseRef = baseRefLabel,
+                    conflictingFiles = precheck.ConflictingFiles,
+                    message = precheck.Summary,
+                    instruction = $"检测到当前分支与最新基线 {baseRefLabel} 存在合并冲突，继续运行完整测试将会在合并阶段失败。请先在当前 Worktree 中执行 `git rebase {baseRefLabel}` 解决冲突并提交后，再重新调用 board_run_tests（若确需忽略冲突强行跑测，可传入 skipConflictPrecheck=true）。"
+                };
+            }
+        }
 
         TestRunRecord record = queue.EnqueueTaskTestRun(taskId, preset, filter, testTarget);
         TestQueueSnapshot snapshot = queue.GetSnapshot();

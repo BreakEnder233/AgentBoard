@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using AgentBoard.Core.Models;
+using AgentBoard.Git.Models;
 
 namespace AgentBoard.Git.Services;
 
@@ -38,4 +39,6 @@ public interface ITestSlotCoordinator
     string? GetActiveMergeVerifyRunId(long taskId) => null;
 
     bool HasActiveOrQueuedRunForTask(long taskId) => false;
+
+    StepResourceBudget ResolveDynamicResourceBudget(long taskId, bool isMergeVerify) => default;
 }

@@ -20,13 +20,14 @@ public static partial class ProcessExecutionPolicyHelper
         int? maxCpuCoresOverride = null,
         Enum_TestParallelPolicy parallelPolicy = Enum_TestParallelPolicy.Default,
         int? overrideMaxCpuCores = null,
-        int? overrideCoreStartOffset = null)
+        int? overrideCoreStartOffset = null,
+        bool? useBelowNormalPriorityOverride = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         return new ProcessExecutionOptions
         {
             MaxCpuCores = maxCpuCoresOverride ?? config.TestMaxCpuCores,
-            UseBelowNormalPriority = config.TestUseBelowNormalPriority,
+            UseBelowNormalPriority = useBelowNormalPriorityOverride ?? config.TestUseBelowNormalPriority,
             ParallelPolicy = parallelPolicy,
             OverrideMaxCpuCores = overrideMaxCpuCores,
             OverrideCoreStartOffset = overrideCoreStartOffset
