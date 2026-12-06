@@ -91,6 +91,13 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
     const mergeQueued = Array.isArray(mergeQueue.queued) ? mergeQueue.queued.length : 0;
     const testQueued = Array.isArray(testQueue.queued) ? testQueue.queued.length : 0;
     const activeTest = (testQueue.active ?? null) as Record<string, unknown> | null;
+    const activeTests = Array.isArray(testQueue.activeRuns)
+      ? testQueue.activeRuns.length
+      : Array.isArray(testQueue.running)
+        ? testQueue.running.length
+        : activeTest
+          ? 1
+          : 0;
 
     return {
       online: true,
@@ -99,6 +106,9 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
       repositoryName: asString(snapshot.repositoryName, "AgentBoard"),
       activeSlotCount: asNumber(snapshot.activeSlotCount, 0),
       maxConcurrency: asNumber(snapshot.maxConcurrency, 1),
+      maxConcurrentTestRuns: asNumber(snapshot.maxConcurrentTestRuns, 1),
+      testMaxCpuCores: asNumber(snapshot.testMaxCpuCores, 0),
+      totalLogicalProcessors: asNumber(snapshot.totalLogicalProcessors, 16),
       dispatchPaused: asBoolean(snapshot.dispatchPaused, false),
       queuesPaused: asBoolean(snapshot.queuesPaused, false),
       activeTotalTaskCount: asNumber(snapshot.activeTotalTaskCount, tasks.length),
@@ -106,6 +116,7 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
       activeMergeTaskId: asNullableNumber(snapshot.activeMergeTaskId),
       mergeQueuedCount: mergeQueued,
       activeTestTaskId: activeTest ? asNullableNumber(activeTest.taskId) : null,
+      activeTestCount: activeTests,
       testQueuedCount: testQueued,
       defaultAdapter: asString(config.defaultAdapter, "paseo"),
       defaultModel: asString(config.defaultModel, "pro"),
@@ -124,10 +135,26 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     let method = "POST";
     let body: string | undefined;
 
-    if (input.action === "toggle-dispatch") {
+    if (input.action === "toggle-dispatch" || input.action === "update-runtime") {
       url = `${serverUrl}/api/runtime`;
       method = "PUT";
-      body = JSON.stringify({ dispatchPaused: input.dispatchPaused ?? false });
+      const payload: Record<string, unknown> = {};
+      if (typeof input.dispatchPaused === "boolean") {
+        payload.dispatchPaused = input.dispatchPaused;
+      }
+      if (typeof input.queuesPaused === "boolean") {
+        payload.queuesPaused = input.queuesPaused;
+      }
+      if (typeof input.maxConcurrency === "number") {
+        payload.maxConcurrency = input.maxConcurrency;
+      }
+      if (typeof input.maxConcurrentTestRuns === "number") {
+        payload.maxConcurrentTestRuns = input.maxConcurrentTestRuns;
+      }
+      if (typeof input.testMaxCpuCores === "number") {
+        payload.testMaxCpuCores = input.testMaxCpuCores;
+      }
+      body = JSON.stringify(payload);
     } else {
       if (!input.taskId) {
         return { ok: false, message: "缺少工单编号 taskId。" };
@@ -169,6 +196,9 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     repositoryName: "AgentBoard",
     activeSlotCount: 0,
     maxConcurrency: 0,
+    maxConcurrentTestRuns: 0,
+    testMaxCpuCores: 0,
+    totalLogicalProcessors: 0,
     dispatchPaused: false,
     queuesPaused: false,
     activeTotalTaskCount: 0,
@@ -176,6 +206,7 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     activeMergeTaskId: null,
     mergeQueuedCount: 0,
     activeTestTaskId: null,
+    activeTestCount: 0,
     testQueuedCount: 0,
     defaultAdapter: "paseo",
     defaultModel: "pro",

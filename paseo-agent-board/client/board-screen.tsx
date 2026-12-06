@@ -9,43 +9,38 @@ import {
 } from "../shared/board";
 import { openExternal } from "./web";
 
-type FilterKey = "all" | "running" | "review" | "blocked" | "merging" | "done" | "failed";
+type FilterKey = "all" | "active" | "plan_ready" | "merge" | "backlog" | "failed" | "done";
 
-const FILTERS: Array<{ key: FilterKey; label: string }> = [
-  { key: "all", label: "全部" },
-  { key: "running", label: "执行中" },
-  { key: "review", label: "待审方案" },
-  { key: "blocked", label: "阻塞" },
-  { key: "merging", label: "合并中" },
-  { key: "done", label: "已完成" },
-  { key: "failed", label: "失败" },
+const FILTERS: Array<{ key: FilterKey; label: string; statuses: string[] | null }> = [
+  { key: "all", label: "全部", statuses: null },
+  { key: "active", label: "执行中", statuses: ["Planning", "Running", "Waiting"] },
+  { key: "plan_ready", label: "待批方案", statuses: ["PlanReady"] },
+  { key: "merge", label: "合并队列", statuses: ["MergeQueued"] },
+  { key: "backlog", label: "待派发", statuses: ["Queued", "Blocked", "Draft"] },
+  { key: "failed", label: "需介入", statuses: ["Failed"] },
+  { key: "done", label: "已完成", statuses: ["Done", "Cancelled"] },
 ];
 
 const STATUS_LABELS: Record<string, string> = {
   Draft: "草稿",
-  Ready: "待派发",
-  Blocked: "阻塞",
+  Blocked: "等待前置",
+  Queued: "排队就绪",
   Planning: "规划中",
-  PlanReview: "待审方案",
-  Implementing: "开发中",
-  Merging: "合并中",
-  MergeConflict: "合并冲突",
-  Completed: "已完成",
-  Failed: "失败",
-  Cancelled: "已取消",
+  PlanReady: "待批方案",
+  Running: "开发中",
+  Waiting: "协作等待",
+  MergeQueued: "等待合入",
+  Done: "已完成",
+  Failed: "需介入",
+  Cancelled: "已撤销",
 };
 
 function matchesFilter(task: BoardTask, filter: FilterKey): boolean {
-  if (filter === "all") return true;
-  if (filter === "running") {
-    return task.status === "Planning" || task.status === "Implementing" || task.status === "Ready";
+  const def = FILTERS.find((item) => item.key === filter);
+  if (!def || def.statuses === null) {
+    return true;
   }
-  if (filter === "review") return task.status === "PlanReview";
-  if (filter === "blocked") return task.status === "Blocked";
-  if (filter === "merging") return task.status === "Merging" || task.status === "MergeConflict";
-  if (filter === "done") return task.status === "Completed";
-  if (filter === "failed") return task.status === "Failed" || task.status === "Cancelled";
-  return true;
+  return def.statuses.includes(task.status);
 }
 
 export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
@@ -73,13 +68,36 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
   });
 
   const data = boardQuery.data;
-  const filteredTasks = useMemo(() => {
-    const list = data?.tasks ?? [];
-    return list.filter((t) => matchesFilter(t, filter));
-  }, [data?.tasks, filter]);
+  const allTasks = data?.tasks ?? [];
+
+  const filterCounts = useMemo(() => {
+    const counts: Record<FilterKey, number> = {
+      all: allTasks.length,
+      active: 0,
+      plan_ready: 0,
+      merge: 0,
+      backlog: 0,
+      failed: 0,
+      done: 0,
+    };
+    for (const task of allTasks) {
+      for (const item of FILTERS) {
+        if (item.statuses !== null && item.statuses.includes(task.status)) {
+          counts[item.key] += 1;
+        }
+      }
+    }
+    return counts;
+  }, [allTasks]);
+
+  const filteredTasks = useMemo(
+    () => allTasks.filter((t) => matchesFilter(t, filter)),
+    [allTasks, filter],
+  );
 
   const colors = theme.colors;
   const pad = layout.compact ? 12 : 20;
+  const maxCpu = Math.max(1, data?.totalLogicalProcessors ?? 16);
 
   return (
     <ScrollView
@@ -100,72 +118,52 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
           </Text>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
             {data?.online
-              ? `默认运行环境：${data.defaultAdapter} / ${data.defaultModel} · 槽位 ${data.activeSlotCount}/${data.maxConcurrency}`
+              ? `默认环境：${data.defaultAdapter} / ${data.defaultModel} · 槽位 ${data.activeSlotCount}/${data.maxConcurrency}`
               : data?.error ?? "正在连接本地 AgentBoard 服务..."}
           </Text>
         </View>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => void boardQuery.refetch()}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 6,
-              backgroundColor: colors.surface1,
-              borderWidth: 1,
-              borderColor: colors.border,
-            }}
-          >
-            <Text style={{ color: colors.foreground, fontSize: 12 }}>刷新</Text>
-          </Pressable>
+          <SmallButton label="刷新" theme={theme} onPress={() => void boardQuery.refetch()} />
 
           {data?.online ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() =>
-                actionMutation.mutate({
-                  action: "toggle-dispatch",
-                  dispatchPaused: !data.dispatchPaused,
-                })
-              }
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 6,
-                backgroundColor: colors.surface1,
-                borderWidth: 1,
-                borderColor: colors.border,
-              }}
-            >
-              <Text style={{ color: colors.foreground, fontSize: 12 }}>
-                {data.dispatchPaused ? "恢复派发" : "暂停派发"}
-              </Text>
-            </Pressable>
+            <>
+              <SmallButton
+                label={data.dispatchPaused ? "恢复派发" : "暂停派发"}
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() =>
+                  actionMutation.mutate({
+                    action: "update-runtime",
+                    dispatchPaused: !data.dispatchPaused,
+                  })
+                }
+              />
+              <SmallButton
+                label={data.queuesPaused ? "恢复队列" : "暂停队列"}
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() =>
+                  actionMutation.mutate({
+                    action: "update-runtime",
+                    queuesPaused: !data.queuesPaused,
+                  })
+                }
+              />
+            </>
           ) : null}
 
-          <Pressable
-            accessibilityRole="button"
+          <SmallButton
+            label="浏览器打开完整看板"
+            theme={theme}
             onPress={() => void openExternal(data?.serverUrl ?? "http://127.0.0.1:18490")}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 6,
-              backgroundColor: colors.surface1,
-              borderWidth: 1,
-              borderColor: colors.border,
-            }}
-          >
-            <Text style={{ color: colors.foreground, fontSize: 12 }}>浏览器打开完整看板</Text>
-          </Pressable>
+          />
         </View>
       </View>
 
       {data?.online ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <StatCard label="活跃工单" value={String(data.activeTotalTaskCount)} theme={theme} />
-          <StatCard label="并发槽位" value={`${data.activeSlotCount} / ${data.maxConcurrency}`} theme={theme} />
           <StatCard
             label="合并队列"
             value={
@@ -178,11 +176,74 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
           <StatCard
             label="测试队列"
             value={
-              data.activeTestTaskId
-                ? `#${data.activeTestTaskId}（排队 ${data.testQueuedCount}）`
+              data.activeTestCount > 0
+                ? `运行 ${data.activeTestCount}/${data.maxConcurrentTestRuns}（排队 ${data.testQueuedCount}）`
                 : `空闲（排队 ${data.testQueuedCount}）`
             }
             theme={theme}
+          />
+
+          <StepperCard
+            label="执行并发"
+            valueText={`${data.activeSlotCount} / ${data.maxConcurrency}`}
+            canDecrement={data.maxConcurrency > 1}
+            canIncrement={data.maxConcurrency < 32}
+            busy={actionMutation.isPending}
+            theme={theme}
+            onDecrement={() =>
+              actionMutation.mutate({
+                action: "update-runtime",
+                maxConcurrency: Math.max(1, data.maxConcurrency - 1),
+              })
+            }
+            onIncrement={() =>
+              actionMutation.mutate({
+                action: "update-runtime",
+                maxConcurrency: Math.min(32, data.maxConcurrency + 1),
+              })
+            }
+          />
+
+          <StepperCard
+            label="测试并发"
+            valueText={`${data.maxConcurrentTestRuns}`}
+            canDecrement={data.maxConcurrentTestRuns > 1}
+            canIncrement={data.maxConcurrentTestRuns < 16}
+            busy={actionMutation.isPending}
+            theme={theme}
+            onDecrement={() =>
+              actionMutation.mutate({
+                action: "update-runtime",
+                maxConcurrentTestRuns: Math.max(1, data.maxConcurrentTestRuns - 1),
+              })
+            }
+            onIncrement={() =>
+              actionMutation.mutate({
+                action: "update-runtime",
+                maxConcurrentTestRuns: Math.min(16, data.maxConcurrentTestRuns + 1),
+              })
+            }
+          />
+
+          <StepperCard
+            label={`测试核心数（共 ${maxCpu} 核）`}
+            valueText={data.testMaxCpuCores <= 0 ? "自动" : `${data.testMaxCpuCores} 核`}
+            canDecrement={data.testMaxCpuCores > 0}
+            canIncrement={data.testMaxCpuCores < maxCpu}
+            busy={actionMutation.isPending}
+            theme={theme}
+            onDecrement={() =>
+              actionMutation.mutate({
+                action: "update-runtime",
+                testMaxCpuCores: Math.max(0, data.testMaxCpuCores - 1),
+              })
+            }
+            onIncrement={() =>
+              actionMutation.mutate({
+                action: "update-runtime",
+                testMaxCpuCores: Math.min(maxCpu, data.testMaxCpuCores + 1),
+              })
+            }
           />
         </View>
       ) : null}
@@ -210,6 +271,7 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
         {FILTERS.map((item) => {
           const active = filter === item.key;
+          const count = filterCounts[item.key];
           return (
             <Pressable
               key={item.key}
@@ -231,7 +293,7 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
                   fontWeight: active ? "600" : "400",
                 }}
               >
-                {item.label}
+                {item.label} ({count})
               </Text>
             </Pressable>
           );
@@ -269,6 +331,37 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
   );
 }
 
+function SmallButton({
+  label,
+  disabled,
+  theme,
+  onPress,
+}: {
+  label: string;
+  disabled?: boolean;
+  theme: PluginScreenProps["theme"];
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      disabled={disabled}
+      onPress={onPress}
+      style={{
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: 6,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        opacity: disabled ? 0.5 : 1,
+      }}
+    >
+      <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{label}</Text>
+    </Pressable>
+  );
+}
+
 function StatCard({
   label,
   value,
@@ -293,6 +386,85 @@ function StatCard({
     >
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
       <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{value}</Text>
+    </View>
+  );
+}
+
+function StepperCard({
+  label,
+  valueText,
+  canDecrement,
+  canIncrement,
+  busy,
+  theme,
+  onDecrement,
+  onIncrement,
+}: {
+  label: string;
+  valueText: string;
+  canDecrement: boolean;
+  canIncrement: boolean;
+  busy: boolean;
+  theme: PluginScreenProps["theme"];
+  onDecrement: () => void;
+  onIncrement: () => void;
+}) {
+  const colors = theme.colors;
+  return (
+    <View
+      style={{
+        minWidth: 155,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 8,
+        backgroundColor: colors.surface1,
+        borderWidth: 1,
+        borderColor: colors.border,
+        gap: 4,
+      }}
+    >
+      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy || !canDecrement}
+          onPress={onDecrement}
+          style={{
+            width: 26,
+            height: 24,
+            borderRadius: 6,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: colors.surface0,
+            borderWidth: 1,
+            borderColor: colors.border,
+            opacity: busy || !canDecrement ? 0.4 : 1,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>-</Text>
+        </Pressable>
+
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{valueText}</Text>
+
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy || !canIncrement}
+          onPress={onIncrement}
+          style={{
+            width: 26,
+            height: 24,
+            borderRadius: 6,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: colors.surface0,
+            borderWidth: 1,
+            borderColor: colors.border,
+            opacity: busy || !canIncrement ? 0.4 : 1,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>+</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -359,16 +531,19 @@ function TaskCard({
         {task.status === "Draft" ? (
           <ActionButton label="发布" disabled={busy} theme={theme} onPress={() => onAction("publish")} />
         ) : null}
-        {task.status === "PlanReview" ? (
+        {task.status === "PlanReady" ? (
           <ActionButton label="批准开工" disabled={busy} theme={theme} onPress={() => onAction("approve-plan")} />
         ) : null}
-        {task.status === "Failed" || task.status === "MergeConflict" ? (
+        {task.status === "Failed" ? (
           <ActionButton label="重试" disabled={busy} theme={theme} onPress={() => onAction("retry")} />
         ) : null}
-        {task.status === "Planning" || task.status === "Implementing" || task.status === "Ready" ? (
+        {task.status === "Planning" ||
+        task.status === "Running" ||
+        task.status === "Waiting" ||
+        task.status === "Queued" ? (
           <ActionButton label="取消" disabled={busy} theme={theme} onPress={() => onAction("cancel")} />
         ) : null}
-        {task.status === "Completed" || task.status === "Cancelled" ? (
+        {task.status === "Done" || task.status === "Cancelled" ? (
           <ActionButton label="归档" disabled={busy} theme={theme} onPress={() => onAction("archive")} />
         ) : null}
       </View>
