@@ -91,6 +91,50 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? filter = null,
         string? testTarget = null)
     {
+        (TaskItem task, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
+            PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget);
+        return EnqueuePreparedTestRun(task, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false);
+    }
+
+    public async Task<TestRunRecord> EnqueueTaskTestRunAsync(
+        long taskId,
+        string? verifyPreset = null,
+        string? filter = null,
+        string? testTarget = null,
+        CancellationToken cancellationToken = default)
+    {
+        (TaskItem task, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
+            PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget);
+
+        bool stepsExpanded = false;
+        if (kind == Enum_TestRunKind.Preset &&
+            steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
+        {
+            List<string> rawCommands = steps
+                .Select(s => s.ShellCommand ?? s.DisplayCommand)
+                .ToList();
+            List<ExpandedVerifyStep> expanded = await SmartTestStepExpander.ExpandAsync(
+                rawCommands,
+                task.WorktreePath!,
+                _boardService.Config,
+                _processRunner,
+                cancellationToken,
+                _boardService.Runtime.EffectiveTestMaxCpuCores).ConfigureAwait(false);
+            steps = expanded
+                .Select(TestRunStepSpec.FromExpandedVerifyStep)
+                .ToList();
+            stepsExpanded = true;
+        }
+
+        return EnqueuePreparedTestRun(task, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded);
+    }
+
+    private (TaskItem Task, string ResolvedPreset, string? NormalizedFilter, string? NormalizedTarget, Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) PrepareTaskTestRun(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget)
+    {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         TaskItem task = detail.Task;
@@ -104,17 +148,31 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? normalizedFilter = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
         string? normalizedTarget = string.IsNullOrWhiteSpace(testTarget) ? null : testTarget.Trim();
         (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget);
+        return (task, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps);
+    }
 
+    private TestRunRecord EnqueuePreparedTestRun(
+        TaskItem task,
+        string resolvedPreset,
+        string? normalizedFilter,
+        string? normalizedTarget,
+        Enum_TestRunKind kind,
+        List<TestRunStepSpec> steps,
+        bool stepsExpanded)
+    {
         string runId = BuildRunId(task.Id);
         int retryTotal = task.RetryCount + task.UpstreamConflictRetryCount;
         bool isMergeLockOwner = _boardService.Runtime.MergeLockTaskId == task.Id;
+        bool isFastLightweight = kind == Enum_TestRunKind.Preset && steps.Count > 0 && !ContainsHeavyBuildOrTestStep(steps);
         int effectivePriority = isMergeLockOwner
             ? BoardCoreConsts.TEST_PRIORITY_MERGE_LOCK_BOOST + task.Priority
             : retryTotal > 0
                 ? BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_BOOST
                   + (retryTotal * BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_STEP)
                   + task.Priority
-                : task.Priority;
+                : isFastLightweight
+                    ? BoardCoreConsts.TEST_PRIORITY_FAST_LIGHTWEIGHT_BOOST + task.Priority
+                    : task.Priority;
         DateTimeOffset enqueuedAtUtc = DateTimeOffset.UtcNow;
         TestQueueEntry entry = new(
             runId,
@@ -123,12 +181,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             kind,
             resolvedPreset,
             normalizedFilter,
-            task.WorktreePath,
+            task.WorktreePath!,
             effectivePriority,
             steps,
             enqueuedAtUtc,
             isExternalSlotLease: false,
-            testTarget: normalizedTarget);
+            testTarget: normalizedTarget,
+            stepsExpanded: stepsExpanded);
 
         TestRunRecord snapshot;
         List<TestQueueEntry> cancelledOld = [];
@@ -957,6 +1016,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 }
                 fullLog.AppendLine($"[SmartTest] 已按改动面展开为 {expandedSpecs.Count} 个步骤。");
             }
+            else if (entry.StepsExpanded)
+            {
+                fullLog.AppendLine($"[SmartTest] 已复用入队前按改动面展开的 {entry.Steps.Count} 个步骤。");
+            }
 
             entry.PreStateCaptured = true;
         }
@@ -1312,6 +1375,31 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         return text[^maxLength..];
+    }
+
+    private static bool ContainsHeavyBuildOrTestStep(IReadOnlyList<TestRunStepSpec> steps)
+    {
+        foreach (TestRunStepSpec step in steps)
+        {
+            if (string.Equals(step.Executable, DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase) &&
+                step.Arguments is { Count: > 0 } &&
+                (string.Equals(step.Arguments[0], "build", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(step.Arguments[0], "test", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            string commandText = !string.IsNullOrWhiteSpace(step.ShellCommand)
+                ? step.ShellCommand
+                : step.DisplayCommand;
+            if (commandText.Contains("dotnet build", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("dotnet test", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private (Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) BuildSteps(

@@ -76,7 +76,8 @@ internal sealed class TestQueueEntry
         IReadOnlyList<TestRunStepSpec> steps,
         DateTimeOffset enqueuedAtUtc,
         bool isExternalSlotLease = false,
-        string? testTarget = null)
+        string? testTarget = null,
+        bool stepsExpanded = false)
     {
         RunId = runId;
         SpanRunId = runId;
@@ -89,6 +90,7 @@ internal sealed class TestQueueEntry
         WorkingDirectory = workingDirectory;
         Priority = priority;
         Steps = steps;
+        StepsExpanded = stepsExpanded;
         TotalStepCount = steps.Count;
         EnqueuedAtUtc = enqueuedAtUtc;
         IsExternalSlotLease = isExternalSlotLease;

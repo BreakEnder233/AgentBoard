@@ -45,7 +45,9 @@ internal sealed class BoardMcpTestHandler
             }
         }
 
-        TestRunRecord record = queue.EnqueueTaskTestRun(taskId, preset, filter, testTarget);
+        TestRunRecord record = await queue
+            .EnqueueTaskTestRunAsync(taskId, preset, filter, testTarget, cancellationToken)
+            .ConfigureAwait(false);
         TestQueueSnapshot snapshot = queue.GetSnapshot();
         string waitTestCommand = BuildWaitTestCommand(record.RunId);
 

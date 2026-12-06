@@ -193,6 +193,50 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         Assert.Equal(["shard-1", "shard-2"], runner.ExecutedCommands);
     }
 
+    [Fact]
+    public async Task EnqueueTaskTestRunAsync_ExpandsDocsOnlyStepsAtEnqueue_AndPrioritizesOverHeavyTests()
+    {
+        (TaskBoardService board, _, TestExecutionQueueService queue, StepGateRunner runner) =
+            CreateTestHarness([
+                "dotnet build Engine/GalaxyBox.sln",
+                "dotnet build Godot/galaxy-box/GalaxyBox.csproj",
+                "@smart-dotnet-test",
+                "pwsh -File Tools/TestGuard/RunTestGuard.ps1 -CheckAll"
+            ]);
+
+        TaskItem runningTask = CreateRunningTaskWithWorktree(board, "占用槽位的重型单", priority: 50);
+        TaskItem heavyQueuedTask = CreateRunningTaskWithWorktree(board, "排队的重型代码单", priority: 50);
+        TaskItem docsTask = CreateRunningTaskWithWorktree(board, "纯文档收尾单", priority: 50);
+
+        string coreTestsProjPath = Path.Combine(docsTask.WorktreePath!, "Engine", "tests", "GalaxyBox.Core.Tests", "GalaxyBox.Core.Tests.csproj");
+        Directory.CreateDirectory(Path.GetDirectoryName(coreTestsProjPath)!);
+        File.WriteAllText(coreTestsProjPath, "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+        TestRunRecord runningRun = queue.EnqueueTaskTestRun(runningTask.Id);
+        await runner.WaitStepStartedAsync(1, TimeSpan.FromSeconds(5));
+
+        TestRunRecord heavyRun = queue.EnqueueTaskTestRun(heavyQueuedTask.Id);
+
+        runner.GitDiffOutput = "Docs/Core/Simulation/ItemsAndGameplay.md\n";
+        TestRunRecord docsRun = await queue.EnqueueTaskTestRunAsync(docsTask.Id);
+
+        Assert.Single(docsRun.PlannedSteps);
+        Assert.Equal("pwsh -File Tools/TestGuard/RunTestGuard.ps1 -CheckAll", docsRun.PlannedSteps[0].Command);
+        Assert.Equal(1, docsRun.QueuePosition);
+        Assert.Equal(2, queue.GetRun(heavyRun.RunId)!.QueuePosition);
+
+        runner.GitDiffOutput = string.Empty;
+        runner.ReleaseAll();
+
+        TestRunRecord runningDone = (await queue.WaitForCompletionAsync(runningRun.RunId, CancellationToken.None))!;
+        TestRunRecord docsDone = (await queue.WaitForCompletionAsync(docsRun.RunId, CancellationToken.None))!;
+        TestRunRecord heavyDone = (await queue.WaitForCompletionAsync(heavyRun.RunId, CancellationToken.None))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, runningDone.Status);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, docsDone.Status);
+        Assert.Equal(Enum_TestRunStatus.Succeeded, heavyDone.Status);
+        Assert.True(docsDone.StartedAtUtc <= heavyDone.StartedAtUtc);
+    }
+
     private (TaskBoardService Board, SqliteTaskTimelineRepository Timeline, TestExecutionQueueService Queue, StepGateRunner Runner)
         CreateTestHarness(IReadOnlyList<string> verifyCommands)
     {
@@ -242,6 +286,7 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         private readonly List<string> _executedCommands = [];
         private int _shellCount;
         private bool _releaseAll;
+        public string GitDiffOutput { get; set; } = string.Empty;
 
         public IReadOnlyList<string> ExecutedCommands
         {
@@ -284,7 +329,11 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
             TimeSpan timeout,
             CancellationToken cancellationToken)
         {
-            string output = arguments.Count > 0 && arguments[0] == "status" ? string.Empty : "mock-hash";
+            string output = arguments.Count > 0 && arguments[0] == "status"
+                ? string.Empty
+                : arguments.Count > 0 && arguments[0] == "diff"
+                    ? GitDiffOutput
+                    : "mock-hash";
             return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = output });
         }
 

@@ -165,7 +165,7 @@ public static class TaskPromptBuilder
             sb.AppendLine("1. 你所依赖的全部子工单均已终结（上方已汇总各子单的提交哈希与交付摘要）。");
             sb.AppendLine("2. 请根据本总单的任务目标与设计文档完成收尾工作（例如验收成果、产出汇总示意图/文档、或简明向用户汇报全部子单完成情况）。");
             sb.AppendLine($"3. 若无需改代码合入主分支，收尾完成后直接调用 `board_complete_task(taskId={task.Id}, summary=\"...\")` 结束父单。");
-            sb.AppendLine($"4. 若收尾需要修改仓库代码并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id})` 获取专属 Worktree 与分支，开发测试并提交 commit 后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 即可结束本轮（无需常驻等待合入）。");
+            sb.AppendLine($"4. 若收尾需要修改仓库代码或文档并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id})` 获取专属 Worktree 与分支；**若仅修改文档等非代码文件，提交 commit 后直接调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 即可（无需调用 `board_run_tests` 排队）**；若修改了代码，则在测试通过并提交后调用 `board_submit_for_merge` 结束本轮（无需常驻等待合入）。");
             return;
         }
 
@@ -188,7 +188,7 @@ public static class TaskPromptBuilder
         sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
         sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
         sb.AppendLine($"3. **同步定位并更新受影响的旧测试**：修改既有系统的接口、规则、默认值或状态机时，必须先检索引用了被改符号的测试文件与 `// 行为:` 标注，同步修复或更新受影响的旧测试（区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，严禁靠删除测试或放宽断言绕过）。");
-        sb.AppendLine($"4. 完成功能与旧测试更新并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})`（可先传 `verifyPreset=\"affected\"` 快速覆盖受影响测试目录，再跑默认预设全量验证）将构建、测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 抢占多核 CPU**；开发期间仅允许运行带精确 `--filter` 的快速定向单测，或传 `filter` 给 `board_run_tests`）。");
+        sb.AppendLine($"4. 完成功能与旧测试更新并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})`（可先传 `verifyPreset=\"affected\"` 快速覆盖受影响测试目录，再跑默认预设全量验证；**若本次改动全部为文档等非代码文件，可直接跳过 `board_run_tests` 并直接调用 `board_submit_for_merge`**）将构建、测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 抢占多核 CPU**；开发期间仅允许运行带精确 `--filter` 的快速定向单测，或传 `filter` 给 `board_run_tests`）。");
         if (task.AutoMerge)
         {
             if (config.RequireWaitMergeAfterSubmit)

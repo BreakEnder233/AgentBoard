@@ -11,15 +11,18 @@ public static class TestQueueApiEndpoints
         app.MapGet("/api/tests/queue", (TestExecutionQueueService testQueue) =>
             Results.Ok(testQueue.GetSnapshot()));
 
-        app.MapPost("/api/tests/run", (RunTestApiRequest request, TestExecutionQueueService testQueue) =>
+        app.MapPost("/api/tests/run", async (RunTestApiRequest request, TestExecutionQueueService testQueue, HttpContext httpContext) =>
         {
             try
             {
-                TestRunRecord record = testQueue.EnqueueTaskTestRun(
-                    request.TaskId,
-                    request.VerifyPreset,
-                    request.Filter,
-                    request.TestTarget);
+                TestRunRecord record = await testQueue
+                    .EnqueueTaskTestRunAsync(
+                        request.TaskId,
+                        request.VerifyPreset,
+                        request.Filter,
+                        request.TestTarget,
+                        httpContext.RequestAborted)
+                    .ConfigureAwait(false);
                 return Results.Ok(record);
             }
             catch (KeyNotFoundException ex)

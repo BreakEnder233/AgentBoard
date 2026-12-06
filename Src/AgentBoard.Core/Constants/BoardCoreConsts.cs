@@ -18,6 +18,7 @@ public static class BoardCoreConsts
     public const int MAX_CONCURRENT_TEST_RUNS = 16;
     public const int DEFAULT_TEST_MAX_CPU_CORES = 0;
     public const int DEFAULT_TEST_QUEUE_RECENT_HISTORY_LIMIT = 30;
+    public const int TEST_PRIORITY_FAST_LIGHTWEIGHT_BOOST = 1200;
     public const int TEST_PRIORITY_MERGE_RETRY_BOOST = 2000;
     public const int TEST_PRIORITY_MERGE_RETRY_STEP = 10;
     public const int TEST_PRIORITY_MERGE_LOCK_BOOST = 5000;
