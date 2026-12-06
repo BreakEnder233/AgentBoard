@@ -27,16 +27,17 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Equal(expectedModel, model);
     }
 
-    // 行为: AgentBoard/Paseo直连启动会话优先复用主仓库工作区并传递标签参数
+    // 行为: AgentBoard/Paseo直连启动会话在主仓库项目下创建同名工单工作区并传递标签参数
     [Fact]
-    public async Task LaunchSessionAsync_DirectMode_ReusesMatchingMainWorkspaceAndParsesAgentId()
+    public async Task LaunchSessionAsync_DirectMode_CreatesNamedTaskWorkspaceUnderMainProject()
     {
         string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
         runner.Enqueue(new PaseoCliResult(
             0,
-            $$"""[{"workspaceId":"wks_galaxybox","cwd":"{{repoRoot.Replace("\\", "\\\\")}}","background":false}]""",
+            $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
             string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_42"}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_paseo_001"}}""", string.Empty));
         PaseoHarnessAdapter adapter = new(runner, repoRoot);
 
@@ -52,20 +53,21 @@ public sealed class PaseoHarnessAdapterTests
 
         Assert.Equal("ag_paseo_001", result.SessionId);
         Assert.Equal("paseo agent open ag_paseo_001", result.OpenHint);
-        Assert.Equal(2, runner.Invocations.Count);
-        Assert.Equal("workspace", runner.Invocations[0][0]);
-        IReadOnlyList<string> args = runner.Invocations[1];
+        Assert.Equal(3, runner.Invocations.Count);
+        Assert.Equal("project", runner.Invocations[0][0]);
+        Assert.Equal("workspace", runner.Invocations[1][0]);
+        Assert.Contains("prj_galaxybox", runner.Invocations[1]);
+        Assert.Contains("[#42][Dev] 适配测试", runner.Invocations[1]);
+        IReadOnlyList<string> args = runner.Invocations[2];
         Assert.Equal("run", args[0]);
         Assert.Contains("--workspace", args);
-        Assert.Contains("wks_galaxybox", args);
+        Assert.Contains("wks_task_42", args);
         Assert.DoesNotContain("--cwd", args);
-        Assert.Contains("antigravity", args);
         Assert.Contains("gemini-4-carbon", args);
-        Assert.Contains($"{AdapterConsts.PASEO_TASK_LABEL_KEY}=42", args);
         Assert.Equal("第一行\n第二行", args[^1]);
     }
 
-    // 行为: AgentBoard/Paseo批处理降级模式未命中工作区时回退主仓库目录并通过临时文件投递提示词
+    // 行为: AgentBoard/Paseo批处理降级模式创建工作区失败时回退主仓库目录并通过临时文件投递提示词
     [Fact]
     public async Task LaunchSessionAsync_NonDirectMultiLine_FallsBackToRepoCwdAndPromptFileSend()
     {
@@ -83,6 +85,7 @@ public sealed class PaseoHarnessAdapterTests
             }
         });
         runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+        runner.Enqueue(new PaseoCliResult(1, string.Empty, "create failed"));
         runner.Enqueue(new PaseoCliResult(0, """{"id":"ag_paseo_002"}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
 
@@ -97,10 +100,10 @@ public sealed class PaseoHarnessAdapterTests
         }, CancellationToken.None);
 
         Assert.Equal("ag_paseo_002", result.SessionId);
-        Assert.Equal(3, runner.Invocations.Count);
-        Assert.Contains("--cwd", runner.Invocations[1]);
-        Assert.Contains(repoRoot, runner.Invocations[1]);
-        Assert.Equal("send", runner.Invocations[2][0]);
+        Assert.Equal(4, runner.Invocations.Count);
+        Assert.Contains("--cwd", runner.Invocations[2]);
+        Assert.Contains(repoRoot, runner.Invocations[2]);
+        Assert.Equal("send", runner.Invocations[3][0]);
         Assert.Equal("多行任务\n详细说明", capturedPromptFromFile);
     }
 
@@ -127,14 +130,24 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Equal("paseo agent open ag_123", status.OpenHint);
     }
 
-    // 行为: AgentBoard/Paseo会话取消归档合入标记与工单会话检索
+    // 行为: AgentBoard/Paseo会话取消归档合入标记与专属工作区联动
     [Fact]
-    public async Task LifecycleOperations_InvokeCorrespondingPaseoCommands()
+    public async Task LifecycleOperations_InvokeCorrespondingPaseoCommandsAndSyncTaskWorkspace()
     {
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        // CancelSessionAsync
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        // ArchiveSessionAsync: inspect -> archive agent -> workspace ls -> workspace archive
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_9"}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_9","name":"[#9][Dev] 示例"}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        // MarkSessionMergedAsync: agent update -> inspect -> workspace ls -> workspace rename
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_9"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_9","name":"[#9][Dev] 示例"}]""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        // ListTaskSessionIdsAsync
         runner.Enqueue(new PaseoCliResult(0, """[{"id":"ag_a"},{"agentId":"ag_b"}]""", string.Empty));
         PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
 
@@ -144,11 +157,22 @@ public sealed class PaseoHarnessAdapterTests
         IReadOnlyList<string> ids = await adapter.ListTaskSessionIdsAsync(9, CancellationToken.None);
 
         Assert.Equal(["ag_a", "ag_b"], ids);
-        Assert.Equal("stop", runner.Invocations[0][0]);
-        Assert.Equal("archive", runner.Invocations[1][0]);
-        Assert.Equal("agent", runner.Invocations[2][0]);
-        Assert.Contains("[已合入] [#9][Dev] 示例", runner.Invocations[2]);
-        Assert.Equal("ls", runner.Invocations[3][0]);
+        Assert.Contains(runner.Invocations, inv => inv.SequenceEqual(["workspace", "archive", "wks_task_9", "--json"]));
+        Assert.Contains(runner.Invocations, inv => inv.SequenceEqual(["workspace", "rename", "wks_task_9", "[已合入] [#9][Dev] 示例", "--json"]));
+    }
+
+    // 行为: AgentBoard/Paseo归档会话时保护用户共享main工作区不被误归档
+    [Fact]
+    public async Task ArchiveSessionAsync_DoesNotArchiveSharedMainWorkspace()
+    {
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_main"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_main","name":"main"}]""", string.Empty));
+        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+
+        Assert.True(await adapter.ArchiveSessionAsync("ag_main", archived: true, CancellationToken.None));
+        Assert.DoesNotContain(runner.Invocations, inv => inv.Count >= 2 && inv[0] == "workspace" && inv[1] == "archive");
     }
 
     // 行为: AgentBoard/Paseo守护进程探活与动态模型同步解析

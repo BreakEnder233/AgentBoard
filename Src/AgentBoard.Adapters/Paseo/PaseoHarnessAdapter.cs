@@ -12,6 +12,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
 {
     private readonly IPaseoCliRunner _cliRunner;
     private readonly PaseoModelResolver _modelResolver;
+    private readonly PaseoWorkspaceCoordinator _workspaceCoordinator;
     private readonly string _fallbackWorkingDir;
     private readonly object _probeLock = new();
     private DaemonProbeSnapshot? _cachedProbe;
@@ -20,6 +21,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
     {
         _cliRunner = cliRunner;
         _modelResolver = new PaseoModelResolver(cliRunner);
+        _workspaceCoordinator = new PaseoWorkspaceCoordinator(cliRunner);
         _fallbackWorkingDir = fallbackWorkingDir;
     }
 
@@ -62,9 +64,11 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
             throw new InvalidOperationException("未找到 paseo CLI，无法通过 Paseo 拉起会话。");
         }
 
-        // 统一归入主仓库对应的 Paseo 工作区/项目，避免每个 pool-* worktree 目录在 Paseo 中生成杂散项目。
+        // 在主仓库对应的 Paseo 项目下为每个工单创建同名工作区，使侧边栏直接展示工单名称且不产生杂散 pool-* 项目。
         string repoWorkingDir = _fallbackWorkingDir;
-        string? existingWorkspaceId = await TryResolveWorkspaceIdAsync(repoWorkingDir, cancellationToken).ConfigureAwait(false);
+        string? taskWorkspaceId = await _workspaceCoordinator
+            .CreateTaskWorkspaceAsync(repoWorkingDir, request.SessionTitle, cancellationToken)
+            .ConfigureAwait(false);
         (string provider, string model) = PaseoModelResolver.ResolveProviderAndModel(request.Task.Model);
 
         bool useDeferredPromptFile = !_cliRunner.SupportsDirectMultiLineArgs &&
@@ -87,10 +91,10 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
             "--title", request.SessionTitle
         ];
 
-        if (!string.IsNullOrWhiteSpace(existingWorkspaceId))
+        if (!string.IsNullOrWhiteSpace(taskWorkspaceId))
         {
             args.Add("--workspace");
-            args.Add(existingWorkspaceId);
+            args.Add(taskWorkspaceId);
         }
         else
         {
@@ -197,9 +201,21 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
             return false;
         }
 
+        string? workspaceId = await _workspaceCoordinator
+            .TryGetAgentWorkspaceIdAsync(sessionId, cancellationToken)
+            .ConfigureAwait(false);
+
         PaseoCliResult result = await _cliRunner
             .RunAsync(["archive", sessionId, "--force", "--json"], workingDirectory: null, cancellationToken)
             .ConfigureAwait(false);
+
+        if (result.IsSuccess)
+        {
+            await _workspaceCoordinator
+                .TryArchiveTaskWorkspaceIfOwnedAsync(workspaceId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         return result.IsSuccess;
     }
 
@@ -257,104 +273,19 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
                 workingDirectory: null,
                 cancellationToken)
             .ConfigureAwait(false);
+
+        if (result.IsSuccess)
+        {
+            await _workspaceCoordinator
+                .TryRenameTaskWorkspaceAsync(sessionId, mergedTitle, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         return result.IsSuccess;
     }
 
     public string BuildSessionOpenHint(string sessionId) =>
         string.IsNullOrWhiteSpace(sessionId) ? "paseo ls" : $"paseo agent open {sessionId}";
-
-    private async Task<string?> TryResolveWorkspaceIdAsync(string repoWorkingDir, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(repoWorkingDir))
-        {
-            return null;
-        }
-
-        try
-        {
-            PaseoCliResult result = await _cliRunner
-                .RunAsync(["workspace", "ls", "--json"], workingDirectory: null, cancellationToken)
-                .ConfigureAwait(false);
-            if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.StdOut))
-            {
-                return null;
-            }
-
-            return TryMatchWorkspaceIdByCwd(result.StdOut, repoWorkingDir);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    internal static string? TryMatchWorkspaceIdByCwd(string json, string targetPath)
-    {
-        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(targetPath))
-        {
-            return null;
-        }
-
-        string normalizedTarget = NormalizePathForCompare(targetPath);
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            JsonElement arrayEl = doc.RootElement;
-            if (arrayEl.ValueKind == JsonValueKind.Object &&
-                arrayEl.TryGetProperty("workspaces", out JsonElement nested))
-            {
-                arrayEl = nested;
-            }
-
-            if (arrayEl.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
-
-            foreach (JsonElement item in arrayEl.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                if (item.TryGetProperty("background", out JsonElement bgEl) && bgEl.ValueKind == JsonValueKind.True)
-                {
-                    continue;
-                }
-
-                string? cwd = TryGetString(item, "cwd") ?? TryGetString(item, "path");
-                string? workspaceId = TryGetString(item, "workspaceId") ?? TryGetString(item, "id");
-                if (string.IsNullOrWhiteSpace(cwd) || string.IsNullOrWhiteSpace(workspaceId))
-                {
-                    continue;
-                }
-
-                if (string.Equals(NormalizePathForCompare(cwd), normalizedTarget, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                {
-                    return workspaceId.Trim();
-                }
-            }
-        }
-        catch
-        {
-            // 忽略解析异常，回退 --cwd 启动。
-        }
-
-        return null;
-    }
-
-    private static string NormalizePathForCompare(string path)
-    {
-        try
-        {
-            return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        }
-        catch
-        {
-            return path.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        }
-    }
 
     private async Task SendPromptViaTempFileAsync(
         string agentId,
