@@ -20,6 +20,14 @@ export interface AdapterModelOption {
   sortOrder: number;
 }
 
+export interface AntigravityProbeResult {
+  connected: boolean;
+  lsAddress: string;
+  projectId: string;
+  statusSummary: string;
+  message: string;
+}
+
 export interface TaskStageSpan {
   id: number;
   taskId: number;

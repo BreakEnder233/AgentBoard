@@ -10,6 +10,8 @@ public static class ServerConsts
     public const string ROUTE_MCP = "/mcp";
     public const string ROUTE_SSE_EVENTS = "/api/events";
     public const string ROUTE_ANTIGRAVITY_HANDSHAKE = "/api/adapters/antigravity/handshake";
+    public const string ROUTE_ANTIGRAVITY_PROBE = "/api/adapters/antigravity/probe";
+    public const string ROUTE_ANTIGRAVITY_CONNECT = "/api/adapters/antigravity/connect";
     public const int SCHEDULER_POLL_SECONDS = 3;
     public const int MERGE_QUEUE_POLL_SECONDS = 2;
     public const int EXTERNAL_SESSION_POLL_SECONDS = 8;

@@ -125,6 +125,33 @@ export function mountBoardApp(transport: BoardTransport): void {
       } catch (err) {
         showToast(`更新运行配置失败：${(err as Error).message}`);
       }
+    },
+    onProbeAntigravity: async () => {
+      try {
+        const res = await transport.probeAntigravity();
+        showToast(res.message || (res.connected ? 'Antigravity 连接正常' : 'Antigravity 未连接'));
+        await refreshAll(false, true);
+        return res;
+      } catch (err) {
+        showToast(`检测 Antigravity 连接失败：${(err as Error).message}`);
+        return null;
+      }
+    },
+    onConnectAntigravity: async (payload: { lsAddress: string; csrfToken: string; projectId?: string }) => {
+      try {
+        const res = await transport.connectAntigravity(payload);
+        showToast(res.message || (res.connected ? 'Antigravity 已连接' : 'Antigravity 连接失败'));
+        if (res.connected) {
+          await refreshAll(false, true);
+        }
+        return res;
+      } catch (err) {
+        showToast(`连接 Antigravity 失败：${(err as Error).message}`);
+        return null;
+      }
+    },
+    onShowToast: (msg: string) => {
+      showToast(msg);
     }
   };
 

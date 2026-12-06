@@ -1,6 +1,8 @@
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -302,6 +304,47 @@ public static class BoardApiEndpoints
                 notifier.NotifyChanged("antigravity_handshake");
                 return Results.Ok(new { connected = true, lsAddress = request.LsAddress, projectId = request.ProjectId });
             }));
+
+        app.MapPost(ServerConsts.ROUTE_ANTIGRAVITY_PROBE, async (
+            HarnessAdapterRegistry adapterRegistry,
+            BoardChangeNotifier notifier,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                if (adapterRegistry.Resolve(AdapterConsts.ADAPTER_ANTIGRAVITY) is not AntigravityHarnessAdapter antigravityAdapter)
+                {
+                    return Results.NotFound(new { error = "未注册 Antigravity 适配器。" });
+                }
+
+                AntigravityProbeResult result = await antigravityAdapter.ProbeConnectionAsync(clearOnFailure: true, cancellationToken).ConfigureAwait(false);
+                notifier.NotifyChanged("antigravity_probe");
+                return Results.Ok(result);
+            }).ConfigureAwait(false));
+
+        app.MapPost(ServerConsts.ROUTE_ANTIGRAVITY_CONNECT, async (
+            AntigravityHandshakeRequest request,
+            HarnessAdapterRegistry adapterRegistry,
+            BoardChangeNotifier notifier,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                if (adapterRegistry.Resolve(AdapterConsts.ADAPTER_ANTIGRAVITY) is not AntigravityHarnessAdapter antigravityAdapter)
+                {
+                    return Results.NotFound(new { error = "未注册 Antigravity 适配器。" });
+                }
+
+                AntigravityProbeResult result = await antigravityAdapter.ConnectAndProbeAsync(
+                    request.LsAddress,
+                    request.CsrfToken,
+                    request.ProjectId,
+                    request.EnvironmentId,
+                    cancellationToken).ConfigureAwait(false);
+                if (result.Connected)
+                {
+                    notifier.NotifyChanged("antigravity_connect");
+                }
+                return Results.Ok(result);
+            }).ConfigureAwait(false));
 
         app.MapGet(ServerConsts.ROUTE_SSE_EVENTS, async (
             HttpContext httpContext,

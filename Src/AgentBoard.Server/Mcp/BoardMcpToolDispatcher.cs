@@ -1,6 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Antigravity;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -228,6 +231,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_requeue_task" => HandleRequeueTask(args),
                 "board_update_runtime" => _collabHandler.HandleUpdateRuntime(args),
                 "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_manage_antigravity" => await HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
                 "board_get_task" => await HandleGetTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_create_task" => HandleCreateTask(args),
@@ -803,6 +807,31 @@ public sealed class BoardMcpToolDispatcher
         string reason = McpJsonArgReader.RequireString(args, "reason");
         TaskItem updated = _boardService.MarkBlockedOrFailed(taskId, reason, isBlockedReport: true);
         return new { updated.Id, status = updated.Status.ToString(), updated.LastError };
+    }
+
+    private async Task<AntigravityProbeResult> HandleManageAntigravityAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        if (_adapterRegistry.Resolve(AdapterConsts.ADAPTER_ANTIGRAVITY) is not AntigravityHarnessAdapter antigravityAdapter)
+        {
+            throw new InvalidOperationException("未注册 Antigravity 适配器。");
+        }
+
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "probe").Trim().ToLowerInvariant();
+        if (action == "connect")
+        {
+            string lsAddress = McpJsonArgReader.RequireString(args, "lsAddress");
+            string csrfToken = McpJsonArgReader.RequireString(args, "csrfToken");
+            string? projectId = McpJsonArgReader.GetString(args, "projectId");
+            string? environmentId = McpJsonArgReader.GetString(args, "environmentId");
+            return await antigravityAdapter.ConnectAndProbeAsync(
+                lsAddress,
+                csrfToken,
+                projectId,
+                environmentId,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return await antigravityAdapter.ProbeConnectionAsync(clearOnFailure: true, cancellationToken).ConfigureAwait(false);
     }
 
     private static TaskFilterQuery? ParseFilterFromArgs(JsonElement args)

@@ -140,6 +140,24 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_manage_antigravity",
+                description = "探活重连或手动配置 Antigravity 连接信息（供看板界面调用）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "probe", "connect" } },
+                        lsAddress = new { type = "string" },
+                        csrfToken = new { type = "string" },
+                        projectId = new { type = "string" },
+                        environmentId = new { type = "string" }
+                    }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
                 name = "board_list_tasks",
                 description = "列出项目看板上的工单列表，支持按状态、时间范围、标签树、父工单与关键词筛选。",
                 inputSchema = new

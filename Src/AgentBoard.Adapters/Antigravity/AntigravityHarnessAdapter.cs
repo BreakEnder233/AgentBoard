@@ -444,6 +444,148 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
         return string.IsNullOrWhiteSpace(sessionId) ? string.Empty : $"conversation://{sessionId}";
     }
 
+    public async Task<AntigravityProbeResult> ProbeConnectionAsync(
+        bool clearOnFailure = true,
+        CancellationToken cancellationToken = default)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured)
+        {
+            _connectionStore.ReloadFromEnvironmentOrStorage();
+            info = _connectionStore.GetSnapshot();
+        }
+
+        if (!info.IsConfigured)
+        {
+            return new AntigravityProbeResult
+            {
+                Connected = false,
+                StatusSummary = StatusSummary,
+                Message = "当前未保存 Antigravity 连接信息，请在 Antigravity 终端执行 SyncAntigravity.ps1 或手动填入连接参数。"
+            };
+        }
+
+        (bool ok, string detail) = await CheckConnectivityAsync(info, cancellationToken).ConfigureAwait(false);
+        if (ok)
+        {
+            return new AntigravityProbeResult
+            {
+                Connected = true,
+                LsAddress = info.LsAddress,
+                ProjectId = info.ProjectId,
+                StatusSummary = StatusSummary,
+                Message = $"已连接 Antigravity（{info.LsAddress}）"
+            };
+        }
+
+        if (clearOnFailure)
+        {
+            _connectionStore.Clear(deletePersistedFile: true);
+        }
+
+        return new AntigravityProbeResult
+        {
+            Connected = false,
+            LsAddress = clearOnFailure ? string.Empty : info.LsAddress,
+            ProjectId = clearOnFailure ? string.Empty : info.ProjectId,
+            StatusSummary = StatusSummary,
+            Message = detail
+        };
+    }
+
+    public async Task<AntigravityProbeResult> ConnectAndProbeAsync(
+        string lsAddress,
+        string csrfToken,
+        string? projectId = null,
+        string? environmentId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(lsAddress) || string.IsNullOrWhiteSpace(csrfToken))
+        {
+            return new AntigravityProbeResult
+            {
+                Connected = false,
+                StatusSummary = StatusSummary,
+                Message = "服务地址（LsAddress）与 CSRF 令牌不能为空。"
+            };
+        }
+
+        AntigravityConnectionInfo candidate = new()
+        {
+            LsAddress = lsAddress.Trim()
+                .Replace("http://", string.Empty, StringComparison.OrdinalIgnoreCase)
+                .Replace("https://", string.Empty, StringComparison.OrdinalIgnoreCase)
+                .TrimEnd('/'),
+            CsrfToken = csrfToken.Trim(),
+            ProjectId = projectId?.Trim() ?? string.Empty,
+            EnvironmentId = environmentId?.Trim() ?? string.Empty,
+            UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
+
+        (bool ok, string detail) = await CheckConnectivityAsync(candidate, cancellationToken).ConfigureAwait(false);
+        if (!ok)
+        {
+            return new AntigravityProbeResult
+            {
+                Connected = false,
+                StatusSummary = StatusSummary,
+                Message = detail
+            };
+        }
+
+        _connectionStore.Update(candidate.LsAddress, candidate.CsrfToken, candidate.ProjectId, candidate.EnvironmentId);
+        return new AntigravityProbeResult
+        {
+            Connected = true,
+            LsAddress = candidate.LsAddress,
+            ProjectId = candidate.ProjectId,
+            StatusSummary = StatusSummary,
+            Message = $"已成功连接 Antigravity（{candidate.LsAddress}）"
+        };
+    }
+
+    private async Task<(bool Ok, string Message)> CheckConnectivityAsync(
+        AntigravityConnectionInfo info,
+        CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+
+        try
+        {
+            Dictionary<string, object?> payload = new()
+            {
+                ["pageSize"] = 1,
+                ["includeArchived"] = true
+            };
+            if (!string.IsNullOrWhiteSpace(info.ProjectId))
+            {
+                payload["projectId"] = info.ProjectId;
+            }
+
+            (System.Net.HttpStatusCode statusCode, string body) = await PostConnectRawAsync(
+                info,
+                AdapterConsts.PATH_LIST_CONVERSATIONS,
+                payload,
+                timeoutCts.Token).ConfigureAwait(false);
+
+            if ((int)statusCode >= 200 && (int)statusCode < 300)
+            {
+                return (true, "OK");
+            }
+
+            return (false, $"Antigravity 返回 HTTP {(int)statusCode}：{(string.IsNullOrWhiteSpace(body) ? "鉴权失败或接口不可用" : body)}");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return (false, $"连接 {info.LsAddress} 超时（3 秒内未响应），请确认 Antigravity 是否正在运行或端口已变更。");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"无法连接到 {info.LsAddress}：{ex.Message}");
+        }
+    }
+
     private async Task<JsonDocument> PostConnectAsync(
         AntigravityConnectionInfo info,
         string path,

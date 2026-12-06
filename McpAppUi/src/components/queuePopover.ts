@@ -1,6 +1,8 @@
-import type { BoardPayload } from '../types';
+import type { AntigravityProbeResult, BoardPayload } from '../types';
 import { confirmAction, esc, formatMsDuration } from '../utils';
 import { renderCardMergeProgress, renderCardTestProgress } from './testProgressBar';
+
+const SYNC_ANTIGRAVITY_CMD = 'pwsh -File Tools/AgentBoard/SyncAntigravity.ps1';
 
 export interface PopoverCallbacks {
   onSelectTask: (taskId: number) => void;
@@ -11,6 +13,9 @@ export interface PopoverCallbacks {
     testMaxCpuCores?: number,
     clearMergeLock?: boolean
   ) => Promise<void>;
+  onProbeAntigravity?: () => Promise<AntigravityProbeResult | null>;
+  onConnectAntigravity?: (payload: { lsAddress: string; csrfToken: string; projectId?: string }) => Promise<AntigravityProbeResult | null>;
+  onShowToast?: (message: string) => void;
 }
 
 /**
@@ -160,12 +165,19 @@ export function renderResourcePopoverContent(
   boardState: BoardPayload,
   callbacks: PopoverCallbacks
 ): void {
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (activeEl && panel.contains(activeEl) && activeEl.closest('#resAntigravityForm')) {
+    return;
+  }
+
   const { snapshot, adapters, testQueue } = boardState;
   const maxConc = snapshot.maxConcurrency;
   const testMax = testQueue?.maxConcurrentTestRuns ?? snapshot.maxConcurrentTestRuns ?? 1;
   const totalCores = Math.max(1, snapshot.totalLogicalProcessors ?? 16);
   const configuredCores = snapshot.testMaxCpuCores ?? 0;
   const coresLabel = configuredCores > 0 && configuredCores < totalCores ? `${configuredCores}/${totalCores}` : `不限(${totalCores})`;
+  const antigravity = adapters.find(a => a.name === 'antigravity');
+  const connectOpen = panel.dataset.antigravityConnectOpen === '1';
 
   const adaptersHtml = adapters.map(a => `
     <span class="tag ${a.isAvailable ? 'tag-hash' : 'tag-warn'}" title="${esc(a.statusSummary)}">
@@ -212,8 +224,33 @@ export function renderResourcePopoverContent(
       </div>
     </div>
     <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
-      <div class="text-muted" style="margin-bottom:5px;">运行环境状态</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+        <span class="text-muted">运行环境状态</span>
+        <div style="display:flex;gap:4px;">
+          <button type="button" class="btn btn-sm" id="resProbeAntigravityBtn" title="检测或从持久化缓存重连 Antigravity">重连检测</button>
+          <button type="button" class="btn btn-sm ${antigravity?.isAvailable ? '' : 'btn-primary'}" id="resToggleConnectBtn" title="手动连接或同步 Antigravity">
+            ${connectOpen ? '收起连接' : (antigravity?.isAvailable ? '更新连接' : '手动连接')}
+          </button>
+        </div>
+      </div>
       <div class="card-meta">${adaptersHtml}</div>
+      <div id="resAntigravityForm" class="${connectOpen ? '' : 'hidden'}" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2, rgba(255,255,255,0.03));">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+          <span style="font-size:11px;font-weight:600;">同步或手动连接 Antigravity</span>
+          <button type="button" class="btn btn-sm" id="resCopySyncCmdBtn" title="${esc(SYNC_ANTIGRAVITY_CMD)}">复制同步命令</button>
+        </div>
+        <div class="text-muted" style="font-size:11px;margin-bottom:6px;line-height:1.4;">
+          在 Antigravity 终端执行同步脚本，或直接粘贴地址与令牌：
+        </div>
+        <div style="display:flex;flex-direction:column;gap:5px;">
+          <input type="text" class="input input-sm" id="resAgAddress" placeholder="服务地址，例如 localhost:1653" style="width:100%;font-size:11px;padding:4px 6px;" />
+          <input type="password" class="input input-sm" id="resAgToken" placeholder="CSRF 令牌（ANTIGRAVITY_CSRF_TOKEN）" style="width:100%;font-size:11px;padding:4px 6px;" />
+          <div style="display:flex;gap:5px;align-items:center;">
+            <input type="text" class="input input-sm" id="resAgProjectId" placeholder="项目 ID（可选）" style="flex:1;font-size:11px;padding:4px 6px;" />
+            <button type="button" class="btn btn-sm btn-primary" id="resAgSubmitBtn">连接</button>
+          </div>
+        </div>
+      </div>
     </div>
   `;
 
@@ -239,4 +276,67 @@ export function renderResourcePopoverContent(
     const next = configuredCores + 1 >= totalCores ? 0 : configuredCores + 1;
     void callbacks.onUpdateRuntime(undefined, undefined, undefined, next);
   };
+
+  const probeBtn = panel.querySelector<HTMLButtonElement>('#resProbeAntigravityBtn');
+  if (probeBtn) {
+    probeBtn.onclick = () => {
+      if (!callbacks.onProbeAntigravity) return;
+      probeBtn.disabled = true;
+      probeBtn.textContent = '检测中...';
+      void callbacks.onProbeAntigravity().finally(() => {
+        probeBtn.disabled = false;
+        probeBtn.textContent = '重连检测';
+      });
+    };
+  }
+
+  const toggleBtn = panel.querySelector<HTMLButtonElement>('#resToggleConnectBtn');
+  const formEl = panel.querySelector<HTMLElement>('#resAntigravityForm');
+  if (toggleBtn && formEl) {
+    toggleBtn.onclick = () => {
+      const nextOpen = formEl.classList.contains('hidden');
+      panel.dataset.antigravityConnectOpen = nextOpen ? '1' : '0';
+      formEl.classList.toggle('hidden', !nextOpen);
+      toggleBtn.textContent = nextOpen ? '收起连接' : (antigravity?.isAvailable ? '更新连接' : '手动连接');
+    };
+  }
+
+  const copyBtn = panel.querySelector<HTMLButtonElement>('#resCopySyncCmdBtn');
+  if (copyBtn) {
+    copyBtn.onclick = () => {
+      void navigator.clipboard?.writeText(SYNC_ANTIGRAVITY_CMD).then(() => {
+        callbacks.onShowToast?.('已复制同步命令，请在 Antigravity 终端粘贴回车');
+      }).catch(() => {
+        callbacks.onShowToast?.(`请手动执行：${SYNC_ANTIGRAVITY_CMD}`);
+      });
+    };
+  }
+
+  const submitBtn = panel.querySelector<HTMLButtonElement>('#resAgSubmitBtn');
+  if (submitBtn) {
+    submitBtn.onclick = () => {
+      if (!callbacks.onConnectAntigravity) return;
+      const addr = panel.querySelector<HTMLInputElement>('#resAgAddress')?.value.trim() ?? '';
+      const token = panel.querySelector<HTMLInputElement>('#resAgToken')?.value.trim() ?? '';
+      const projectId = panel.querySelector<HTMLInputElement>('#resAgProjectId')?.value.trim() ?? '';
+      if (!addr || !token) {
+        callbacks.onShowToast?.('请填写服务地址和 CSRF 令牌');
+        return;
+      }
+      submitBtn.disabled = true;
+      submitBtn.textContent = '连接中...';
+      void callbacks.onConnectAntigravity({
+        lsAddress: addr,
+        csrfToken: token,
+        projectId: projectId || undefined
+      }).then((res) => {
+        if (res?.connected) {
+          panel.dataset.antigravityConnectOpen = '0';
+        }
+      }).finally(() => {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '连接';
+      });
+    };
+  }
 }

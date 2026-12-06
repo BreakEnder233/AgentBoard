@@ -154,7 +154,10 @@ builder.Services.AddSingleton<TestDurationStatsService>();
 builder.Services.AddSingleton<TestExecutionQueueService>();
 builder.Services.AddSingleton<ITestSlotCoordinator>(sp => sp.GetRequiredService<TestExecutionQueueService>());
 builder.Services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
-builder.Services.AddSingleton<AntigravityConnectionStore>();
+string antigravityConnectionPath = Path.Combine(
+    Path.GetDirectoryName(databasePath) ?? repoRoot,
+    "antigravity-connection.json");
+builder.Services.AddSingleton(_ => new AntigravityConnectionStore(antigravityConnectionPath));
 
 builder.Services.AddHttpClient(AdapterConsts.ADAPTER_ANTIGRAVITY, client =>
 {

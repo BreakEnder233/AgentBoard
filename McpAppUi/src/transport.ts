@@ -1,5 +1,6 @@
 import type {
   AdapterModelOption,
+  AntigravityProbeResult,
   ArchivedTasksPage,
   BoardPayload,
   OrphanWorktreeInfo,
@@ -56,6 +57,8 @@ export interface BoardTransport {
   toggleSchedule(scheduleId: number, enabled: boolean): Promise<ScheduledTaskItem>;
   triggerScheduleNow(scheduleId: number): Promise<ScheduleTriggerResult>;
   clearScheduleWarning(scheduleId: number): Promise<ScheduledTaskItem>;
+  probeAntigravity(): Promise<AntigravityProbeResult>;
+  connectAntigravity(payload: { lsAddress: string; csrfToken: string; projectId?: string }): Promise<AntigravityProbeResult>;
 }
 
 function toQueryString(params: Record<string, unknown>): string {
@@ -283,5 +286,16 @@ export class WebBoardTransport implements BoardTransport {
 
   clearScheduleWarning(scheduleId: number): Promise<ScheduledTaskItem> {
     return apiJson<ScheduledTaskItem>(`/api/schedules/${scheduleId}/clear-warning`, { method: 'POST' });
+  }
+
+  probeAntigravity(): Promise<AntigravityProbeResult> {
+    return apiJson<AntigravityProbeResult>('/api/adapters/antigravity/probe', { method: 'POST' });
+  }
+
+  connectAntigravity(payload: { lsAddress: string; csrfToken: string; projectId?: string }): Promise<AntigravityProbeResult> {
+    return apiJson<AntigravityProbeResult>('/api/adapters/antigravity/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
   }
 }

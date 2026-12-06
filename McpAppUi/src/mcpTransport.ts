@@ -6,6 +6,7 @@ import {
 import type { BoardTransport } from './transport';
 import type {
   AdapterModelOption,
+  AntigravityProbeResult,
   ArchivedTasksPage,
   BoardPayload,
   OrphanWorktreeInfo,
@@ -280,5 +281,18 @@ export class McpBoardTransport implements BoardTransport {
 
   clearScheduleWarning(scheduleId: number): Promise<ScheduledTaskItem> {
     return this.callTool<ScheduledTaskItem>('board_manage_schedules', { action: 'clear_warning', scheduleId });
+  }
+
+  probeAntigravity(): Promise<AntigravityProbeResult> {
+    return this.callTool<AntigravityProbeResult>('board_manage_antigravity', { action: 'probe' });
+  }
+
+  connectAntigravity(payload: { lsAddress: string; csrfToken: string; projectId?: string }): Promise<AntigravityProbeResult> {
+    return this.callTool<AntigravityProbeResult>('board_manage_antigravity', {
+      action: 'connect',
+      lsAddress: payload.lsAddress,
+      csrfToken: payload.csrfToken,
+      projectId: payload.projectId
+    });
   }
 }
