@@ -27,13 +27,18 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Equal(expectedModel, model);
     }
 
-    // 行为: AgentBoard/Paseo直连启动会话与标签参数构建
+    // 行为: AgentBoard/Paseo直连启动会话优先复用主仓库工作区并传递标签参数
     [Fact]
-    public async Task LaunchSessionAsync_DirectMode_PassesExpectedArgsAndParsesAgentId()
+    public async Task LaunchSessionAsync_DirectMode_ReusesMatchingMainWorkspaceAndParsesAgentId()
     {
+        string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(
+            0,
+            $$"""[{"workspaceId":"wks_galaxybox","cwd":"{{repoRoot.Replace("\\", "\\\\")}}","background":false}]""",
+            string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_paseo_001"}}""", string.Empty));
-        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+        PaseoHarnessAdapter adapter = new(runner, repoRoot);
 
         AdapterLaunchResult result = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
         {
@@ -41,27 +46,31 @@ public sealed class PaseoHarnessAdapterTests
             SessionTitle = "[#42][Dev] 适配测试",
             Prompt = "第一行\n第二行",
             ExecutionMode = Enum_ExecutionMode.AutoImplement,
-            WorktreePath = Path.GetTempPath(),
+            WorktreePath = Path.Combine(repoRoot, "pool-6"),
             Tags = ["agentboard", "auto-implement"]
         }, CancellationToken.None);
 
         Assert.Equal("ag_paseo_001", result.SessionId);
         Assert.Equal("paseo agent open ag_paseo_001", result.OpenHint);
-        Assert.Single(runner.Invocations);
-        IReadOnlyList<string> args = runner.Invocations[0];
+        Assert.Equal(2, runner.Invocations.Count);
+        Assert.Equal("workspace", runner.Invocations[0][0]);
+        IReadOnlyList<string> args = runner.Invocations[1];
         Assert.Equal("run", args[0]);
-        Assert.Contains("--no-wait", args);
+        Assert.Contains("--workspace", args);
+        Assert.Contains("wks_galaxybox", args);
+        Assert.DoesNotContain("--cwd", args);
         Assert.Contains("antigravity", args);
         Assert.Contains("gemini-4-carbon", args);
         Assert.Contains($"{AdapterConsts.PASEO_TASK_LABEL_KEY}=42", args);
         Assert.Equal("第一行\n第二行", args[^1]);
     }
 
-    // 行为: AgentBoard/Paseo批处理降级模式通过临时文件投递多行提示词
+    // 行为: AgentBoard/Paseo批处理降级模式未命中工作区时回退主仓库目录并通过临时文件投递提示词
     [Fact]
-    public async Task LaunchSessionAsync_NonDirectMultiLine_FallsBackToPromptFileSend()
+    public async Task LaunchSessionAsync_NonDirectMultiLine_FallsBackToRepoCwdAndPromptFileSend()
     {
         string? capturedPromptFromFile = null;
+        string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: false, onRun: args =>
         {
             if (args.Count > 0 && args[0] == "send")
@@ -73,21 +82,25 @@ public sealed class PaseoHarnessAdapterTests
                 }
             }
         });
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"id":"ag_paseo_002"}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
 
-        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+        PaseoHarnessAdapter adapter = new(runner, repoRoot);
         AdapterLaunchResult result = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
         {
             Task = new TaskItem { Id = 7, Title = "长提示词", Model = "pro" },
             SessionTitle = "[#7][Dev] 长提示词",
             Prompt = "多行任务\n详细说明",
-            ExecutionMode = Enum_ExecutionMode.AutoImplement
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            WorktreePath = Path.Combine(repoRoot, "pool-6")
         }, CancellationToken.None);
 
         Assert.Equal("ag_paseo_002", result.SessionId);
-        Assert.Equal(2, runner.Invocations.Count);
-        Assert.Equal("send", runner.Invocations[1][0]);
+        Assert.Equal(3, runner.Invocations.Count);
+        Assert.Contains("--cwd", runner.Invocations[1]);
+        Assert.Contains(repoRoot, runner.Invocations[1]);
+        Assert.Equal("send", runner.Invocations[2][0]);
         Assert.Equal("多行任务\n详细说明", capturedPromptFromFile);
     }
 
