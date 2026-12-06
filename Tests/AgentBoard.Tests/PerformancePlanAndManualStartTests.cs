@@ -4,7 +4,9 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using System.Text.Json;
 using Xunit;
 
 namespace AgentBoard.Tests;
@@ -198,6 +200,16 @@ public sealed class PerformancePlanAndManualStartTests : IDisposable
         // 此时槽位已满（1/1），再手动启动另一个排队工单必须被拦截
         InvalidOperationException slotFullEx = Assert.Throws<InvalidOperationException>(() => board.ClaimSpecificQueuedTask(independent.Id));
         Assert.Contains("槽位已满", slotFullEx.Message);
+    }
+
+    // 行为: AgentBoard/MCP 工具目录声明了性能计划、快进 main 与手动启动工单三个前端专用工具
+    [Fact]
+    public void McpToolCatalog_RegistersNewAppOnlyUiTools()
+    {
+        string json = JsonSerializer.Serialize(McpToolCatalog.BuildToolDefinitions());
+        Assert.Contains("\"board_start_task_now\"", json);
+        Assert.Contains("\"board_fast_forward_main\"", json);
+        Assert.Contains("\"board_manage_performance_plans\"", json);
     }
 
     private sealed class FakeCpuController : ISystemCpuPerformanceController

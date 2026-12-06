@@ -124,13 +124,71 @@ export function formatCountdown(deadlineIso?: string | null): string {
   return `剩余 ${formatDuration(diffSec)}`;
 }
 
-export function showToast(msg: string): void {
-  const el = document.getElementById('toast');
+interface ToastElement extends HTMLElement {
+  _t?: number;
+  _duration?: number;
+  _hovered?: boolean;
+  _wired?: boolean;
+}
+
+const TOAST_INFO_DURATION_MS = 4500;
+const TOAST_ERROR_DURATION_MS = 10000;
+
+function isLikelyErrorToast(msg: string): boolean {
+  return /(失败|错误|异常|无法|拒绝|denied|error|failed)/i.test(msg);
+}
+
+export function showToast(msg: string, options?: { isError?: boolean; durationMs?: number }): void {
+  const el = document.getElementById('toast') as ToastElement | null;
   if (!el) return;
-  el.textContent = msg;
+
+  const isError = options?.isError ?? isLikelyErrorToast(msg);
+  const durationMs = options?.durationMs ?? (isError ? TOAST_ERROR_DURATION_MS : TOAST_INFO_DURATION_MS);
+  el._duration = durationMs;
+
+  const clearTimer = () => {
+    window.clearTimeout(el._t);
+    el._t = undefined;
+  };
+
+  const scheduleHide = () => {
+    clearTimer();
+    el._t = window.setTimeout(() => {
+      if (!el._hovered) {
+        el.classList.add('hidden');
+      }
+    }, el._duration ?? TOAST_INFO_DURATION_MS);
+  };
+
+  if (!el._wired) {
+    el._wired = true;
+    el.addEventListener('mouseenter', () => {
+      el._hovered = true;
+      clearTimer();
+    });
+    el.addEventListener('mouseleave', () => {
+      el._hovered = false;
+      if (!el.classList.contains('hidden')) {
+        scheduleHide();
+      }
+    });
+  }
+
+  el.classList.toggle('toast-error', isError);
+  el.innerHTML = `<span class="toast-text">${esc(msg)}</span><button type="button" class="toast-close-btn" title="关闭提示" aria-label="关闭提示">✕</button>`;
+  const closeBtn = el.querySelector<HTMLButtonElement>('.toast-close-btn');
+  if (closeBtn) {
+    closeBtn.onclick = () => {
+      clearTimer();
+      el._hovered = false;
+      el.classList.add('hidden');
+    };
+  }
+
   el.classList.remove('hidden');
-  window.clearTimeout((el as unknown as { _t?: number })._t);
-  (el as unknown as { _t?: number })._t = window.setTimeout(() => el.classList.add('hidden'), 3200);
+  if (!el._hovered) {
+    scheduleHide();
+  }
 }
 
 export function copyTextWithToast(text: string, label = '已复制'): void {

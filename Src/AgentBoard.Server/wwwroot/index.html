@@ -1393,14 +1393,46 @@ body {
   position: fixed;
   bottom: 14px;
   right: 14px;
-  z-index: 90;
+  z-index: 1300;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: min(520px, calc(100vw - 28px));
   background: var(--surface-2);
   border: 1px solid var(--accent);
   color: var(--text);
-  padding: 8px 13px;
+  padding: 9px 12px;
   border-radius: var(--radius-md);
   font-size: 12px;
+  line-height: 1.45;
   box-shadow: var(--shadow-pop);
+  user-select: text;
+}
+
+.toast.toast-error {
+  border-color: var(--err, #ef4444);
+}
+
+.toast-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.toast-close-btn {
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.toast-close-btn:hover {
+  color: var(--text);
 }
 
 

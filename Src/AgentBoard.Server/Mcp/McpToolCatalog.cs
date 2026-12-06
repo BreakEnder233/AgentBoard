@@ -90,6 +90,18 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_start_task_now",
+                description = "手动开始执行满足前置条件且槽位未满的排队工单（忽略暂停派发开关；供看板界面调用）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new { taskId = new { type = "integer", description = "工单编号" } }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
                 name = "board_requeue_task",
                 description = "将异常无会话、远端会话已消失或持续僵死的执行中工单直接重置回排队重新派发（保留历史会话记录供一并归档；供看板界面调用）。",
                 inputSchema = new
@@ -134,6 +146,65 @@ public static class McpToolCatalog
                         action = new { type = "string", @enum = new[] { "list", "cleanup" } },
                         worktreePaths = new { type = "array", items = new { type = "string" } },
                         deleteBranches = new { type = "boolean" }
+                    }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
+                name = "board_fast_forward_main",
+                description = "抛弃主仓库所有本地改动，强制将本地 main 快进重置到远端最新提交（供看板界面调用）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        cleanUntracked = new { type = "boolean", description = "是否同时执行 git clean -fd 清理未跟踪文件" }
+                    }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
+                name = "board_manage_performance_plans",
+                description = "查询、配置、开关、手动应用性能预设与定时性能计划规则（供看板界面调用）。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new
+                        {
+                            type = "string",
+                            @enum = new[]
+                            {
+                                "get",
+                                "set_enabled",
+                                "save_preset",
+                                "delete_preset",
+                                "apply_preset",
+                                "save_rule",
+                                "delete_rule",
+                                "toggle_rule",
+                                "apply_template"
+                            }
+                        },
+                        enabled = new { type = "boolean" },
+                        id = new { type = "string" },
+                        presetId = new { type = "string" },
+                        ruleId = new { type = "string" },
+                        name = new { type = "string" },
+                        description = new { type = "string" },
+                        dispatchPaused = new { type = "boolean" },
+                        maxCpuPerformancePercent = new { type = "integer" },
+                        testMaxCpuCores = new { type = "integer" },
+                        maxConcurrency = new { type = "integer" },
+                        maxConcurrentTestRuns = new { type = "integer" },
+                        daysOfWeek = new { type = "array", items = new { type = "integer" } },
+                        timeOfDay = new { type = "string" },
+                        notifyOnTrigger = new { type = "boolean" },
+                        notify = new { type = "boolean" },
+                        replaceExisting = new { type = "boolean" }
                     }
                 },
                 _meta = appOnlyMeta
