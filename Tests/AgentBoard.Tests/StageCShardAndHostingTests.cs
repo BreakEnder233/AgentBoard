@@ -173,13 +173,13 @@ public sealed class StageCShardAndHostingTests
         DirectoryInfo? dir = new(AppContext.BaseDirectory);
         while (dir is not null)
         {
-            if (File.Exists(Path.Combine(dir.FullName, "Tools", "TestAffinity.json")))
+            if (File.Exists(Path.Combine(dir.FullName, "Tools", "Testing", "TestAffinity.json")))
             {
                 return dir.FullName;
             }
             dir = dir.Parent;
         }
 
-        throw new DirectoryNotFoundException("找不到包含 Tools/TestAffinity.json 的工作区根目录。");
+        throw new DirectoryNotFoundException("找不到包含 Tools/Testing/TestAffinity.json 的工作区根目录。");
     }
 }

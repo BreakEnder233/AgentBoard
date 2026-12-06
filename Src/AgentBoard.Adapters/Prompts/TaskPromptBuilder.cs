@@ -171,7 +171,7 @@ public static class TaskPromptBuilder
 
         sb.AppendLine("## 执行要求（仅制定方案模式）");
         sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行 git 提交。**");
-        sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（可通过符号引用检索、`Tools/TestAffinity.json` 与 `// 行为:` 索引定位，区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
+        sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（可通过符号引用检索、`Tools/Testing/TestAffinity.json` 与 `// 行为:` 索引定位，区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
         sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
         sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
         sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");

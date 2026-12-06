@@ -7,7 +7,7 @@ public static class SmartTestConsts
 {
     public const string CORE_TESTS_PROJECT_REL = "Engine/tests/GalaxyBox.Core.Tests/GalaxyBox.Core.Tests.csproj";
     public const string CORE_TESTS_ROOT_REL = "Engine/tests/GalaxyBox.Core.Tests";
-    public const string TEST_AFFINITY_REL = "Tools/TestAffinity.json";
+    public const string TEST_AFFINITY_REL = "Tools/Testing/TestAffinity.json";
     public const string AGENT_BOARD_SLN_REL = "Tools/AgentBoard/AgentBoard.sln";
     public const string TEST_GUARD_SLN_REL = "Tools/TestGuard/TestGuard.sln";
     public const string ENGINE_SLN_REL = "Engine/GalaxyBox.sln";
