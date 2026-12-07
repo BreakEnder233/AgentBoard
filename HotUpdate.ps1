@@ -333,9 +333,26 @@ if (-not $SkipRestart)
     Start-Sleep -Milliseconds 400
 
     # 启动新版前顺便清理一次可能被 McpStdioBridge --auto-start 抢先拉起但不确定版本的冗余 daemon，再以新版 DLL 启动
-    Start-Process -FilePath 'dotnet' `
-        -ArgumentList @("`"$serverDll`"", '--daemon', '--host', $listenHost, '--port', "$listenPort", '--repo', "`"$RepoRoot`"") `
-        -WindowStyle Hidden
+    # 启动 --daemon 时剥离当前终端可能携带的 Paseo 会话上下文，避免原会话归档后 daemon 继承失效的 Caller agent ID。
+    $savedPaseoContext = @{}
+    foreach ($varName in @('PASEO_AGENT_ID', 'PASEO_WORKSPACE_ID', 'PASEO_AGENT_CWD'))
+    {
+        $savedPaseoContext[$varName] = [Environment]::GetEnvironmentVariable($varName, 'Process')
+        [Environment]::SetEnvironmentVariable($varName, $null, 'Process')
+    }
+    try
+    {
+        Start-Process -FilePath 'dotnet' `
+            -ArgumentList @("`"$serverDll`"", '--daemon', '--host', $listenHost, '--port', "$listenPort", '--repo', "`"$RepoRoot`"") `
+            -WindowStyle Hidden
+    }
+    finally
+    {
+        foreach ($entry in $savedPaseoContext.GetEnumerator())
+        {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+        }
+    }
 
     Write-Host "[6/6] 健康检查、还原运行期配置并校验总单等待连接自动重连..." -ForegroundColor Cyan
     $ready = $false

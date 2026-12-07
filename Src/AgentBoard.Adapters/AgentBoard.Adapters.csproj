@@ -9,4 +9,8 @@
     <ProjectReference Include="..\AgentBoard.Core\AgentBoard.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AgentBoard.Tests" />
+  </ItemGroup>
+
 </Project>

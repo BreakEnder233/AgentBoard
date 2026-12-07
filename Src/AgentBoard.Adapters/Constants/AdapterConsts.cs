@@ -24,6 +24,9 @@ public static class AdapterConsts
     public const string ENV_ANTIGRAVITY_LS_ADDRESS = "ANTIGRAVITY_LS_ADDRESS";
     public const string ENV_ANTIGRAVITY_CSRF_TOKEN = "ANTIGRAVITY_CSRF_TOKEN";
     public const string ENV_ANTIGRAVITY_PROJECT_ID = "ANTIGRAVITY_PROJECT_ID";
+    public const string ENV_PASEO_AGENT_ID = "PASEO_AGENT_ID";
+    public const string ENV_PASEO_WORKSPACE_ID = "PASEO_WORKSPACE_ID";
+    public const string ENV_PASEO_AGENT_CWD = "PASEO_AGENT_CWD";
 
     public const string HEADER_CONNECT_PROTOCOL_VERSION = "Connect-Protocol-Version";
     public const string HEADER_CONNECT_PROTOCOL_VALUE = "1";

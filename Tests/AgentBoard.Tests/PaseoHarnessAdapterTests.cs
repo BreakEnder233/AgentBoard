@@ -206,6 +206,46 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Contains(models, m => m.ModelId == "gemini-4-neon" && m.Source == "paseo");
     }
 
+    // 行为: AgentBoard/Paseo子进程启动时剥离宿主临时会话上下文环境变量但保留配置目录
+    [Fact]
+    public void BuildStartInfo_StripsTransientPaseoContextEnvVarsWhileKeepingPaseoHome()
+    {
+        string tempCli = Path.Combine(Path.GetTempPath(), $"paseo-test-{Guid.NewGuid():N}.cmd");
+        File.WriteAllText(tempCli, "@echo off\r\n");
+
+        string? origAgentId = Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_ID);
+        string? origWorkspaceId = Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_WORKSPACE_ID);
+        string? origAgentCwd = Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_CWD);
+        string? origHome = Environment.GetEnvironmentVariable("PASEO_HOME");
+
+        try
+        {
+            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_ID, "caller-agent-123");
+            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_WORKSPACE_ID, "wks_caller_123");
+            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_CWD, Path.GetTempPath());
+            Environment.SetEnvironmentVariable("PASEO_HOME", @"C:\CustomPaseoHome");
+
+            PaseoCliRunner runner = new(tempCli);
+            System.Diagnostics.ProcessStartInfo startInfo = runner.BuildStartInfo(["run", "--json"], workingDirectory: null);
+
+            Assert.False(startInfo.Environment.ContainsKey(AdapterConsts.ENV_PASEO_AGENT_ID));
+            Assert.False(startInfo.Environment.ContainsKey(AdapterConsts.ENV_PASEO_WORKSPACE_ID));
+            Assert.False(startInfo.Environment.ContainsKey(AdapterConsts.ENV_PASEO_AGENT_CWD));
+            Assert.Equal(@"C:\CustomPaseoHome", startInfo.Environment["PASEO_HOME"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_ID, origAgentId);
+            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_WORKSPACE_ID, origWorkspaceId);
+            Environment.SetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_CWD, origAgentCwd);
+            Environment.SetEnvironmentVariable("PASEO_HOME", origHome);
+            if (File.Exists(tempCli))
+            {
+                File.Delete(tempCli);
+            }
+        }
+    }
+
     private sealed class FakePaseoCliRunner : IPaseoCliRunner
     {
         private readonly Queue<PaseoCliResult> _responses = new();

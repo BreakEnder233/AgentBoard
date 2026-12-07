@@ -6,6 +6,13 @@ namespace AgentBoard.Adapters.Paseo;
 
 public sealed class PaseoCliRunner : IPaseoCliRunner
 {
+    private static readonly string[] s_transientContextEnvVars =
+    [
+        AdapterConsts.ENV_PASEO_AGENT_ID,
+        AdapterConsts.ENV_PASEO_WORKSPACE_ID,
+        AdapterConsts.ENV_PASEO_AGENT_CWD
+    ];
+
     private readonly string? _resolvedCliPath;
     private readonly BundledElectronLaunchInfo? _bundledLaunchInfo;
 
@@ -13,6 +20,14 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
     {
         _resolvedCliPath = ResolveCliPath(explicitCliPath);
         _bundledLaunchInfo = TryResolveBundledElectronLaunch(_resolvedCliPath);
+    }
+
+    public static void ClearCurrentProcessTransientPaseoContextEnvVars()
+    {
+        foreach (string envName in s_transientContextEnvVars)
+        {
+            Environment.SetEnvironmentVariable(envName, null);
+        }
     }
 
     public bool IsCliInstalled => !string.IsNullOrWhiteSpace(_resolvedCliPath);
@@ -76,7 +91,7 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
         return new PaseoCliResult(process.ExitCode, stdOut.ToString().Trim(), stdErr.ToString().Trim());
     }
 
-    private ProcessStartInfo BuildStartInfo(IReadOnlyList<string> arguments, string? workingDirectory)
+    internal ProcessStartInfo BuildStartInfo(IReadOnlyList<string> arguments, string? workingDirectory)
     {
         ProcessStartInfo startInfo = new()
         {
@@ -87,6 +102,12 @@ public sealed class PaseoCliRunner : IPaseoCliRunner
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
+
+        // 剥离瞬态 Paseo 会话上下文，防止调用方会话归档后子进程携带已失效的 Caller agent ID。
+        foreach (string envName in s_transientContextEnvVars)
+        {
+            startInfo.Environment.Remove(envName);
+        }
 
         if (!string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory))
         {

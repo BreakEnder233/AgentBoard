@@ -101,6 +101,9 @@ string host = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
 int port = int.TryParse(ReadArgValue(args, "--port"), out int parsedPort) ? parsedPort : BoardCoreConsts.DEFAULT_PORT;
 bool isDaemon = args.Contains("--daemon", StringComparer.OrdinalIgnoreCase);
 
+// 防止从某个 Paseo 会话内拉起 --daemon 时继承其临时会话上下文；否则该会话归档后 Paseo 会拒绝创建新会话。
+PaseoCliRunner.ClearCurrentProcessTransientPaseoContextEnvVars();
+
 BoardProjectConfig projectConfig = BoardConfigLoader.Load(repoRoot, explicitConfigPath);
 string databasePath = projectConfig.ResolveDatabasePath();
 
