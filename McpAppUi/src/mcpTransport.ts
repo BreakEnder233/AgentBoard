@@ -19,6 +19,7 @@ import type {
   ScheduleTriggerResult,
   TagItem,
   TaskArchiveResult,
+  TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
   TimelineReport
@@ -45,6 +46,8 @@ function extractStructured<T>(result: ToolResultLike): T {
 export class McpBoardTransport implements BoardTransport {
   readonly mode = 'mcp' as const;
   private readonly app = new App({ name: 'AgentBoard', version: '0.2.0' }, {});
+  private readonly blobUrlCache = new Map<string, string>();
+  private readonly pendingBlobRequests = new Map<string, Promise<string>>();
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
     const result = await this.app.callServerTool({ name, arguments: args });
@@ -205,12 +208,82 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<TaskCommitInspection>('board_inspect_task_commits', { taskId, includeDiffStat: true });
   }
 
-  sendMessage(taskId: number, content: string, kind: string): Promise<unknown> {
-    return this.callTool('board_send_message', { targetTaskId: taskId, senderRole: 'User', kind, content });
+  sendMessage(taskId: number, content: string, kind: string, attachmentIds?: string[]): Promise<unknown> {
+    return this.callTool('board_send_message', {
+      targetTaskId: taskId,
+      senderRole: 'User',
+      kind,
+      content,
+      attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined
+    });
   }
 
   ackMessages(taskId: number): Promise<unknown> {
     return this.callTool('board_list_messages', { taskId, markRead: true, ackAll: true });
+  }
+
+  async uploadAttachment(file: File, options?: { taskId?: number; caption?: string }): Promise<TaskAttachment> {
+    const contentBase64 = await readFileAsBase64(file);
+    const res = await this.callTool<{ attachment: TaskAttachment }>('board_manage_attachments', {
+      action: 'upload_base64',
+      fileName: file.name || 'attachment',
+      mimeType: file.type || undefined,
+      contentBase64,
+      taskId: options?.taskId,
+      caption: options?.caption
+    });
+    const created = res.attachment;
+    if (created.isImage) {
+      const localUrl = URL.createObjectURL(file);
+      this.blobUrlCache.set(created.id, localUrl);
+    }
+    return created;
+  }
+
+  async deleteAttachment(attachmentId: string): Promise<unknown> {
+    const cached = this.blobUrlCache.get(attachmentId);
+    if (cached) {
+      URL.revokeObjectURL(cached);
+      this.blobUrlCache.delete(attachmentId);
+    }
+    return this.callTool('board_manage_attachments', { action: 'delete', attachmentId });
+  }
+
+  getCachedAttachmentPreviewUrl(attachment: TaskAttachment): string | null {
+    return this.blobUrlCache.get(attachment.id) ?? null;
+  }
+
+  async getAttachmentPreviewUrl(attachment: TaskAttachment): Promise<string> {
+    const cached = this.blobUrlCache.get(attachment.id);
+    if (cached) return cached;
+
+    const inFlight = this.pendingBlobRequests.get(attachment.id);
+    if (inFlight) return inFlight;
+
+    const req = this.callTool<{ attachment: TaskAttachment; dataBase64: string }>('board_manage_attachments', {
+      action: 'read_content',
+      attachmentId: attachment.id
+    }).then(res => {
+      const blob = base64ToBlob(res.dataBase64, res.attachment?.mimeType || attachment.mimeType);
+      const url = URL.createObjectURL(blob);
+      this.blobUrlCache.set(attachment.id, url);
+      return url;
+    }).finally(() => {
+      this.pendingBlobRequests.delete(attachment.id);
+    });
+
+    this.pendingBlobRequests.set(attachment.id, req);
+    return req;
+  }
+
+  async downloadAttachment(attachment: TaskAttachment): Promise<void> {
+    const url = await this.getAttachmentPreviewUrl(attachment);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = attachment.fileName || 'attachment';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }
 
   createTag(payload: Record<string, unknown>): Promise<TagItem> {
@@ -344,4 +417,27 @@ export class McpBoardTransport implements BoardTransport {
       projectId: payload.projectId
     });
   }
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`读取文件失败：${file.name || '未命名文件'}`));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
 }

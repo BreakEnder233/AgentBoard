@@ -18,5 +18,7 @@ public sealed class CreateTaskRequest
     public string? VerifyPreset { get; set; }
     public List<long> DependencyIds { get; set; } = [];
     public List<long> TagIds { get; set; } = [];
+    public List<string> AttachmentIds { get; set; } = [];
+    public List<string> AttachmentPaths { get; set; } = [];
     public bool PublishImmediately { get; set; } = true;
 }

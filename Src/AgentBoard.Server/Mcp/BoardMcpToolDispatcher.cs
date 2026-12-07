@@ -37,6 +37,7 @@ public sealed class BoardMcpToolDispatcher
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly BoardSnapshotPayloadBuilder _payloadBuilder;
     private readonly BoardMcpCollaborationHandler _collabHandler;
+    private readonly BoardMcpAttachmentHandler _attachmentHandler;
     private readonly BoardMcpTestHandler _testHandler;
     private readonly BoardMcpPerformanceHandler _performanceHandler;
     private readonly Lock _htmlCacheLock = new();
@@ -58,7 +59,8 @@ public sealed class BoardMcpToolDispatcher
         MergeWaitHub? mergeWaitHub = null,
         TestExecutionQueueService? testQueueService = null,
         MergeProgressTracker? mergeProgressTracker = null,
-        PerformancePlanService? performancePlanService = null)
+        PerformancePlanService? performancePlanService = null,
+        TaskAttachmentService? attachmentService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -89,6 +91,7 @@ public sealed class BoardMcpToolDispatcher
             collabWaitHub,
             scheduledTaskService,
             testQueueService);
+        _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService);
         _testHandler = new BoardMcpTestHandler(testQueueService);
         _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
     }
@@ -261,6 +264,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_inspect_task_commits" => await _collabHandler.HandleInspectTaskCommitsAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_send_message" => _collabHandler.HandleSendMessage(args),
                 "board_list_messages" => _collabHandler.HandleListMessages(args),
+                "board_manage_attachments" => _attachmentHandler.HandleManageAttachments(args),
                 "board_force_wake" => _collabHandler.HandleForceWake(args),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
@@ -513,7 +517,10 @@ public sealed class BoardMcpToolDispatcher
             Model = McpJsonArgReader.GetString(args, "model"),
             VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
             DependencyIds = McpJsonArgReader.HasProperty(args, "dependencyIds") ? McpJsonArgReader.GetLongList(args, "dependencyIds") : null,
-            TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null
+            TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
+            AttachmentIds = McpJsonArgReader.HasProperty(args, "attachmentIds") ? McpJsonArgReader.GetStringList(args, "attachmentIds") : null,
+            AddAttachmentPaths = McpJsonArgReader.HasProperty(args, "addAttachmentPaths") ? McpJsonArgReader.GetStringList(args, "addAttachmentPaths") : null,
+            RemoveAttachmentIds = McpJsonArgReader.HasProperty(args, "removeAttachmentIds") ? McpJsonArgReader.GetStringList(args, "removeAttachmentIds") : null
         };
 
         TaskItem updated = _boardService.UpdateTask(taskId, request);
@@ -565,6 +572,8 @@ public sealed class BoardMcpToolDispatcher
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             DependencyIds = McpJsonArgReader.GetLongList(args, "dependencyIds"),
             TagIds = McpJsonArgReader.GetLongList(args, "tagIds"),
+            AttachmentIds = McpJsonArgReader.GetStringList(args, "attachmentIds"),
+            AttachmentPaths = McpJsonArgReader.GetStringList(args, "attachmentPaths"),
             PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? false,
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),
@@ -611,6 +620,8 @@ public sealed class BoardMcpToolDispatcher
                 ExistingDependencyIds = McpJsonArgReader.GetLongList(itemEl, "existingDependencyIds"),
                 DependsOnTempKeys = McpJsonArgReader.GetStringList(itemEl, "dependsOnTempKeys"),
                 TagIds = McpJsonArgReader.GetLongList(itemEl, "tagIds"),
+                AttachmentIds = McpJsonArgReader.GetStringList(itemEl, "attachmentIds"),
+                AttachmentPaths = McpJsonArgReader.GetStringList(itemEl, "attachmentPaths"),
                 PublishImmediately = McpJsonArgReader.GetBool(itemEl, "publishImmediately") ?? false,
                 AdapterName = McpJsonArgReader.GetString(itemEl, "adapterName"),
                 Model = McpJsonArgReader.GetString(itemEl, "model"),

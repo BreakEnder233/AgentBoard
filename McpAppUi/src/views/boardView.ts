@@ -382,6 +382,7 @@ function renderCard(t: TaskItem, ctx: CardRenderContext): string {
   const isStale = ctx.staleSet.has(t.id);
   const sessionActivity = ctx.sessionActivities[String(t.id)];
   const unread = ctx.unreadCounts[String(t.id)] || 0;
+  const attachmentCount = ctx.boardState.snapshot.attachmentCounts?.[String(t.id)] || 0;
   const isMergeLocked = ctx.boardState.snapshot.mergeLockTaskId === t.id;
   const testRun = ctx.testRunByTaskMap.get(t.id);
 
@@ -430,6 +431,7 @@ function renderCard(t: TaskItem, ctx: CardRenderContext): string {
   const badges: string[] = [];
   if (t.parentTaskId) badges.push(`<span class="tag tag-parent">↑ #${t.parentTaskId}</span>`);
   if (unread > 0) badges.push(`<span class="tag tag-msg">✉ ${unread} 未读</span>`);
+  if (attachmentCount > 0) badges.push(`<span class="tag" title="包含 ${attachmentCount} 个图片或文件附件">📎 ${attachmentCount}</span>`);
   if (isMergeLocked) badges.push('<span class="tag tag-warn">🔒 合并独占</span>');
   const activityBadge = renderSessionActivityBadge(sessionActivity, isStale);
   if (activityBadge) badges.push(activityBadge);

@@ -675,7 +675,7 @@ export function mountBoardApp(transport: BoardTransport): void {
         {
           onRefresh: () => refreshAll(true, true),
           onSelectTask: (nextId) => { void openDetail(nextId, false); },
-          onEditTask: (task) => { if (boardState) taskModal.openEdit(boardState, task); },
+          onEditTask: (task, attachments) => { if (boardState) taskModal.openEdit(boardState, task, attachments); },
           onCreateSubtask: (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); },
           onCloseDrawer: closeDetailDrawer
         },

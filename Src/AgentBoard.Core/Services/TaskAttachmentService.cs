@@ -1,0 +1,806 @@
+using System.Security.Cryptography;
+using System.Text;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Storage;
+
+namespace AgentBoard.Core.Services;
+
+public sealed class TaskAttachmentService
+{
+    private static readonly Dictionary<string, string> ExtensionMimeMap = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".png"] = "image/png",
+        [".jpg"] = "image/jpeg",
+        [".jpeg"] = "image/jpeg",
+        [".gif"] = "image/gif",
+        [".webp"] = "image/webp",
+        [".bmp"] = "image/bmp",
+        [".ico"] = "image/x-icon",
+        [".svg"] = "image/svg+xml",
+        [".avif"] = "image/avif",
+        [".pdf"] = "application/pdf",
+        [".txt"] = "text/plain",
+        [".md"] = "text/markdown",
+        [".json"] = "application/json",
+        [".xml"] = "application/xml",
+        [".yaml"] = "application/yaml",
+        [".yml"] = "application/yaml",
+        [".csv"] = "text/csv",
+        [".html"] = "text/html",
+        [".htm"] = "text/html",
+        [".css"] = "text/css",
+        [".js"] = "text/javascript",
+        [".ts"] = "text/typescript",
+        [".cs"] = "text/plain",
+        [".gd"] = "text/plain",
+        [".gdshader"] = "text/plain",
+        [".zip"] = "application/zip",
+        [".gz"] = "application/gzip",
+        [".7z"] = "application/x-7z-compressed",
+        [".tar"] = "application/x-tar",
+        [".mp3"] = "audio/mpeg",
+        [".wav"] = "audio/wav",
+        [".ogg"] = "audio/ogg",
+        [".mp4"] = "video/mp4",
+        [".webm"] = "video/webm"
+    };
+
+    private static readonly Dictionary<string, string> MimeExtensionMap = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["image/png"] = ".png",
+        ["image/jpeg"] = ".jpg",
+        ["image/gif"] = ".gif",
+        ["image/webp"] = ".webp",
+        ["image/bmp"] = ".bmp",
+        ["image/svg+xml"] = ".svg",
+        ["image/avif"] = ".avif",
+        ["application/pdf"] = ".pdf",
+        ["text/plain"] = ".txt",
+        ["text/markdown"] = ".md",
+        ["application/json"] = ".json",
+        ["application/zip"] = ".zip"
+    };
+
+    private readonly ITaskAttachmentRepository _attachmentRepository;
+    private readonly ITaskRepository _taskRepository;
+    private readonly BoardProjectConfig _config;
+    private readonly BoardChangeNotifier _notifier;
+    private readonly string _attachmentsRoot;
+
+    public TaskAttachmentService(
+        ITaskAttachmentRepository attachmentRepository,
+        ITaskRepository taskRepository,
+        BoardProjectConfig config,
+        BoardChangeNotifier notifier)
+    {
+        _attachmentRepository = attachmentRepository;
+        _taskRepository = taskRepository;
+        _config = config;
+        _notifier = notifier;
+        _attachmentsRoot = config.ResolveAttachmentsRootPath();
+    }
+
+    public string AttachmentsRootPath => _attachmentsRoot;
+
+    public TaskAttachment UploadFromBytes(
+        string fileName,
+        string? mimeType,
+        byte[] data,
+        long? taskId = null,
+        long? messageId = null,
+        string? caption = null,
+        string? sourcePath = null)
+    {
+        if (data is null || data.Length == 0)
+        {
+            throw new ArgumentException("附件内容不能为空。", nameof(data));
+        }
+
+        if (data.LongLength > AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES)
+        {
+            long maxMb = AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES / (1024 * 1024);
+            throw new ArgumentException($"单个附件大小不能超过 {maxMb} MB。", nameof(data));
+        }
+
+        Enum_AttachmentOwnerKind ownerKind = ResolveOwnerKind(taskId, messageId);
+        ValidateTargetLimits(taskId, messageId, ownerKind, incomingCount: 1);
+
+        string displayFileName = NormalizeDisplayFileName(fileName, mimeType);
+        string resolvedMime = ResolveMimeType(displayFileName, mimeType);
+        bool isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string attachmentId = GenerateAttachmentId();
+        string monthDir = Path.Combine(_attachmentsRoot, now.ToString("yyyyMM"));
+        Directory.CreateDirectory(monthDir);
+
+        string storageFileName = BuildSafeStorageFileName(attachmentId, displayFileName, resolvedMime);
+        string fullStoragePath = Path.GetFullPath(Path.Combine(monthDir, storageFileName));
+        EnsurePathWithinAttachmentsRoot(fullStoragePath);
+
+        File.WriteAllBytes(fullStoragePath, data);
+
+        string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        string? normalizedCaption = NormalizeCaption(caption);
+
+        TaskAttachment attachment = new()
+        {
+            Id = attachmentId,
+            TaskId = taskId,
+            MessageId = messageId,
+            OwnerKind = ownerKind,
+            FileName = displayFileName,
+            MimeType = resolvedMime,
+            SizeBytes = data.LongLength,
+            IsImage = isImage,
+            StoragePath = fullStoragePath.Replace('\\', '/'),
+            SourcePath = string.IsNullOrWhiteSpace(sourcePath) ? null : sourcePath.Trim().Replace('\\', '/'),
+            Sha256 = sha256,
+            Caption = normalizedCaption,
+            CreatedAtUtc = now
+        };
+
+        try
+        {
+            _attachmentRepository.InsertAttachment(attachment);
+        }
+        catch
+        {
+            TryDeleteDiskFile(fullStoragePath);
+            throw;
+        }
+
+        if (taskId.HasValue)
+        {
+            _notifier.NotifyChanged($"task_attachment:{taskId.Value}");
+        }
+
+        return attachment;
+    }
+
+    public TaskAttachment UploadFromBase64(
+        string fileName,
+        string? mimeType,
+        string contentBase64,
+        long? taskId = null,
+        long? messageId = null,
+        string? caption = null)
+    {
+        if (string.IsNullOrWhiteSpace(contentBase64))
+        {
+            throw new ArgumentException("附件 Base64 内容不能为空。", nameof(contentBase64));
+        }
+
+        string normalized = contentBase64.Trim();
+        string? detectedMime = mimeType;
+        int commaIndex = normalized.IndexOf(',');
+        if (normalized.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && commaIndex > 0)
+        {
+            string header = normalized[5..commaIndex];
+            int semiIndex = header.IndexOf(';');
+            string headerMime = semiIndex >= 0 ? header[..semiIndex] : header;
+            if (string.IsNullOrWhiteSpace(detectedMime) && !string.IsNullOrWhiteSpace(headerMime))
+            {
+                detectedMime = headerMime;
+            }
+            normalized = normalized[(commaIndex + 1)..];
+        }
+
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(normalized);
+        }
+        catch (FormatException ex)
+        {
+            throw new ArgumentException("附件 Base64 数据格式无效。", nameof(contentBase64), ex);
+        }
+
+        return UploadFromBytes(fileName, detectedMime, bytes, taskId, messageId, caption);
+    }
+
+    public TaskAttachment ImportFromLocalPath(
+        string localPath,
+        long? taskId = null,
+        long? messageId = null,
+        string? caption = null)
+    {
+        if (string.IsNullOrWhiteSpace(localPath))
+        {
+            throw new ArgumentException("本地文件路径不能为空。", nameof(localPath));
+        }
+
+        string trimmed = localPath.Trim().Trim('"');
+        string fullSourcePath = Path.IsPathRooted(trimmed)
+            ? Path.GetFullPath(trimmed)
+            : Path.GetFullPath(Path.Combine(_config.RepositoryRoot, trimmed));
+
+        if (!File.Exists(fullSourcePath))
+        {
+            throw new FileNotFoundException($"找不到要附带的本地文件：{fullSourcePath}", fullSourcePath);
+        }
+
+        FileInfo fileInfo = new(fullSourcePath);
+        if (fileInfo.Length <= 0)
+        {
+            throw new ArgumentException($"附件文件为空：{fileInfo.Name}");
+        }
+
+        if (fileInfo.Length > AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES)
+        {
+            long maxMb = AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES / (1024 * 1024);
+            throw new ArgumentException($"文件 {fileInfo.Name} 超过单个附件 {maxMb} MB 上限。");
+        }
+
+        byte[] data = File.ReadAllBytes(fullSourcePath);
+        return UploadFromBytes(
+            fileInfo.Name,
+            mimeType: null,
+            data,
+            taskId: taskId,
+            messageId: messageId,
+            caption: caption,
+            sourcePath: fullSourcePath);
+    }
+
+    public IReadOnlyList<TaskAttachment> AttachToTask(
+        long taskId,
+        IReadOnlyList<string>? attachmentIds,
+        IReadOnlyList<string>? localPaths)
+    {
+        List<TaskAttachment> attached = [];
+        List<string> distinctIds = NormalizeIds(attachmentIds);
+        List<string> distinctPaths = NormalizePaths(localPaths);
+        if (distinctIds.Count == 0 && distinctPaths.Count == 0)
+        {
+            return attached;
+        }
+
+        EnsureTaskExists(taskId);
+        int existingCount = _attachmentRepository.GetTaskAttachments(taskId).Count;
+        int pendingNewCount = distinctPaths.Count + distinctIds.Count(id =>
+        {
+            TaskAttachment? att = _attachmentRepository.GetAttachment(id);
+            return att is null || att.OwnerKind != Enum_AttachmentOwnerKind.Task || att.TaskId != taskId;
+        });
+        if (existingCount + pendingNewCount > AttachmentConsts.MAX_ATTACHMENTS_PER_TASK)
+        {
+            throw new ArgumentException($"单个工单最多支持 {AttachmentConsts.MAX_ATTACHMENTS_PER_TASK} 个附件。");
+        }
+
+        foreach (string id in distinctIds)
+        {
+            TaskAttachment existing = _attachmentRepository.GetAttachment(id)
+                ?? throw new KeyNotFoundException($"找不到附件：{id}");
+            if (existing.OwnerKind == Enum_AttachmentOwnerKind.Task && existing.TaskId == taskId)
+            {
+                attached.Add(existing);
+                continue;
+            }
+            if (existing.OwnerKind != Enum_AttachmentOwnerKind.Unassigned)
+            {
+                throw new InvalidOperationException($"附件 {id} 已绑定到其他工单或消息，无法重复绑定。");
+            }
+
+            _attachmentRepository.UpdateOwner(id, taskId, null, Enum_AttachmentOwnerKind.Task);
+            existing.TaskId = taskId;
+            existing.MessageId = null;
+            existing.OwnerKind = Enum_AttachmentOwnerKind.Task;
+            attached.Add(existing);
+        }
+
+        foreach (string path in distinctPaths)
+        {
+            attached.Add(ImportFromLocalPath(path, taskId: taskId));
+        }
+
+        _notifier.NotifyChanged($"task_attachment:{taskId}");
+        return attached;
+    }
+
+    public IReadOnlyList<TaskAttachment> SyncTaskAttachments(long taskId, IReadOnlyList<string> targetAttachmentIds)
+    {
+        EnsureTaskExists(taskId);
+        List<string> distinctTargetIds = NormalizeIds(targetAttachmentIds);
+        if (distinctTargetIds.Count > AttachmentConsts.MAX_ATTACHMENTS_PER_TASK)
+        {
+            throw new ArgumentException($"单个工单最多支持 {AttachmentConsts.MAX_ATTACHMENTS_PER_TASK} 个附件。");
+        }
+
+        IReadOnlyList<TaskAttachment> current = _attachmentRepository.GetTaskAttachments(taskId);
+        HashSet<string> targetSet = new(distinctTargetIds, StringComparer.Ordinal);
+
+        // 先校验全部目标附件合法，再做删除和绑定。
+        foreach (string id in distinctTargetIds)
+        {
+            TaskAttachment existing = _attachmentRepository.GetAttachment(id)
+                ?? throw new KeyNotFoundException($"找不到附件：{id}");
+            bool ownedByCurrentTask = existing.OwnerKind == Enum_AttachmentOwnerKind.Task && existing.TaskId == taskId;
+            if (!ownedByCurrentTask && existing.OwnerKind != Enum_AttachmentOwnerKind.Unassigned)
+            {
+                throw new InvalidOperationException($"附件 {id} 已归属其他工单或消息，无法绑定到工单 #{taskId}。");
+            }
+        }
+
+        foreach (TaskAttachment item in current)
+        {
+            if (!targetSet.Contains(item.Id))
+            {
+                DeleteAttachmentInternal(item, notify: false);
+            }
+        }
+
+        foreach (string id in distinctTargetIds)
+        {
+            TaskAttachment? existing = _attachmentRepository.GetAttachment(id);
+            if (existing is not null && existing.OwnerKind == Enum_AttachmentOwnerKind.Unassigned)
+            {
+                _attachmentRepository.UpdateOwner(id, taskId, null, Enum_AttachmentOwnerKind.Task);
+            }
+        }
+
+        _notifier.NotifyChanged($"task_attachment:{taskId}");
+        return _attachmentRepository.GetTaskAttachments(taskId);
+    }
+
+    public IReadOnlyList<TaskAttachment> AttachToMessage(
+        long taskId,
+        long messageId,
+        IReadOnlyList<string>? attachmentIds,
+        IReadOnlyList<string>? localPaths)
+    {
+        List<TaskAttachment> attached = [];
+        List<string> distinctIds = NormalizeIds(attachmentIds);
+        List<string> distinctPaths = NormalizePaths(localPaths);
+        if (distinctIds.Count == 0 && distinctPaths.Count == 0)
+        {
+            return attached;
+        }
+
+        if (distinctIds.Count + distinctPaths.Count > AttachmentConsts.MAX_ATTACHMENTS_PER_MESSAGE)
+        {
+            throw new ArgumentException($"单条消息最多支持 {AttachmentConsts.MAX_ATTACHMENTS_PER_MESSAGE} 个附件。");
+        }
+
+        foreach (string id in distinctIds)
+        {
+            TaskAttachment existing = _attachmentRepository.GetAttachment(id)
+                ?? throw new KeyNotFoundException($"找不到附件：{id}");
+            if (existing.OwnerKind != Enum_AttachmentOwnerKind.Unassigned)
+            {
+                throw new InvalidOperationException($"附件 {id} 已被使用，无法绑定到消息。");
+            }
+
+            _attachmentRepository.UpdateOwner(id, taskId, messageId, Enum_AttachmentOwnerKind.Message);
+            existing.TaskId = taskId;
+            existing.MessageId = messageId;
+            existing.OwnerKind = Enum_AttachmentOwnerKind.Message;
+            attached.Add(existing);
+        }
+
+        foreach (string path in distinctPaths)
+        {
+            attached.Add(ImportFromLocalPath(path, taskId: taskId, messageId: messageId));
+        }
+
+        return attached;
+    }
+
+    public void ValidateBeforeTaskAttach(
+        long? taskId,
+        IReadOnlyList<string>? attachmentIds,
+        IReadOnlyList<string>? localPaths)
+    {
+        List<string> distinctIds = NormalizeIds(attachmentIds);
+        List<string> distinctPaths = NormalizePaths(localPaths);
+        if (distinctIds.Count == 0 && distinctPaths.Count == 0)
+        {
+            return;
+        }
+
+        int existingCount = taskId.HasValue ? _attachmentRepository.GetTaskAttachments(taskId.Value).Count : 0;
+        int incomingCount = distinctPaths.Count;
+
+        foreach (string id in distinctIds)
+        {
+            TaskAttachment existing = _attachmentRepository.GetAttachment(id)
+                ?? throw new KeyNotFoundException($"找不到附件：{id}");
+            bool ownedByCurrentTask = taskId.HasValue
+                && existing.OwnerKind == Enum_AttachmentOwnerKind.Task
+                && existing.TaskId == taskId.Value;
+            if (!ownedByCurrentTask && existing.OwnerKind != Enum_AttachmentOwnerKind.Unassigned)
+            {
+                throw new InvalidOperationException($"附件 {id} 已绑定到其他工单或消息，无法重复绑定。");
+            }
+            if (!ownedByCurrentTask)
+            {
+                incomingCount++;
+            }
+        }
+
+        if (existingCount + incomingCount > AttachmentConsts.MAX_ATTACHMENTS_PER_TASK)
+        {
+            throw new ArgumentException($"单个工单最多支持 {AttachmentConsts.MAX_ATTACHMENTS_PER_TASK} 个附件。");
+        }
+
+        foreach (string rawPath in distinctPaths)
+        {
+            string trimmed = rawPath.Trim().Trim('"');
+            string fullPath = Path.IsPathRooted(trimmed)
+                ? Path.GetFullPath(trimmed)
+                : Path.GetFullPath(Path.Combine(_config.RepositoryRoot, trimmed));
+            if (!File.Exists(fullPath))
+            {
+                throw new FileNotFoundException($"找不到要附带的本地文件：{fullPath}", fullPath);
+            }
+            FileInfo info = new(fullPath);
+            if (info.Length <= 0)
+            {
+                throw new ArgumentException($"附件文件为空：{info.Name}");
+            }
+            if (info.Length > AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES)
+            {
+                long maxMb = AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES / (1024 * 1024);
+                throw new ArgumentException($"文件 {info.Name} 超过单个附件 {maxMb} MB 上限。");
+            }
+        }
+    }
+
+    public void ValidateBeforeMessageSend(IReadOnlyList<string>? attachmentIds, IReadOnlyList<string>? localPaths)
+    {
+        List<string> distinctIds = NormalizeIds(attachmentIds);
+        List<string> distinctPaths = NormalizePaths(localPaths);
+        if (distinctIds.Count + distinctPaths.Count > AttachmentConsts.MAX_ATTACHMENTS_PER_MESSAGE)
+        {
+            throw new ArgumentException($"单条消息最多支持 {AttachmentConsts.MAX_ATTACHMENTS_PER_MESSAGE} 个附件。");
+        }
+
+        foreach (string id in distinctIds)
+        {
+            TaskAttachment existing = _attachmentRepository.GetAttachment(id)
+                ?? throw new KeyNotFoundException($"找不到附件：{id}");
+            if (existing.OwnerKind != Enum_AttachmentOwnerKind.Unassigned)
+            {
+                throw new InvalidOperationException($"附件 {id} 已被使用，请重新上传。");
+            }
+        }
+
+        foreach (string rawPath in distinctPaths)
+        {
+            string trimmed = rawPath.Trim().Trim('"');
+            string fullPath = Path.IsPathRooted(trimmed)
+                ? Path.GetFullPath(trimmed)
+                : Path.GetFullPath(Path.Combine(_config.RepositoryRoot, trimmed));
+            if (!File.Exists(fullPath))
+            {
+                throw new FileNotFoundException($"找不到要附带的本地文件：{fullPath}", fullPath);
+            }
+            FileInfo info = new(fullPath);
+            if (info.Length <= 0)
+            {
+                throw new ArgumentException($"附件文件为空：{info.Name}");
+            }
+            if (info.Length > AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES)
+            {
+                long maxMb = AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES / (1024 * 1024);
+                throw new ArgumentException($"文件 {info.Name} 超过单个附件 {maxMb} MB 上限。");
+            }
+        }
+    }
+
+    public TaskAttachment? GetAttachment(string attachmentId)
+    {
+        return string.IsNullOrWhiteSpace(attachmentId)
+            ? null
+            : _attachmentRepository.GetAttachment(attachmentId.Trim());
+    }
+
+    public IReadOnlyList<TaskAttachment> GetTaskAttachments(long taskId)
+    {
+        return _attachmentRepository.GetTaskAttachments(taskId);
+    }
+
+    public IReadOnlyDictionary<long, List<TaskAttachment>> GetMessageAttachmentsGroupedByMessageId(long taskId)
+    {
+        IReadOnlyList<TaskAttachment> list = _attachmentRepository.GetMessageAttachmentsByTask(taskId);
+        Dictionary<long, List<TaskAttachment>> grouped = [];
+        foreach (TaskAttachment item in list)
+        {
+            if (!item.MessageId.HasValue)
+            {
+                continue;
+            }
+            if (!grouped.TryGetValue(item.MessageId.Value, out List<TaskAttachment>? bucket))
+            {
+                bucket = [];
+                grouped[item.MessageId.Value] = bucket;
+            }
+            bucket.Add(item);
+        }
+        return grouped;
+    }
+
+    public IReadOnlyDictionary<long, int> GetAttachmentCountsByTask()
+    {
+        return _attachmentRepository.GetAttachmentCountsByTask();
+    }
+
+    public (TaskAttachment Metadata, byte[] Bytes) ReadAttachmentBytes(string attachmentId)
+    {
+        TaskAttachment attachment = GetAttachment(attachmentId)
+            ?? throw new KeyNotFoundException($"找不到附件：{attachmentId}");
+
+        string fullPath = Path.GetFullPath(attachment.StoragePath);
+        EnsurePathWithinAttachmentsRoot(fullPath);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"附件磁盘文件已缺失：{attachment.FileName}", fullPath);
+        }
+
+        byte[] bytes = File.ReadAllBytes(fullPath);
+        return (attachment, bytes);
+    }
+
+    public bool DeleteAttachment(string attachmentId)
+    {
+        TaskAttachment? existing = GetAttachment(attachmentId);
+        if (existing is null)
+        {
+            return false;
+        }
+
+        return DeleteAttachmentInternal(existing, notify: true);
+    }
+
+    private bool DeleteAttachmentInternal(TaskAttachment existing, bool notify)
+    {
+        bool removed = _attachmentRepository.DeleteAttachment(existing.Id);
+        if (!removed)
+        {
+            return false;
+        }
+
+        TryDeleteDiskFile(existing.StoragePath);
+
+        if (notify && existing.TaskId.HasValue)
+        {
+            _notifier.NotifyChanged($"task_attachment_deleted:{existing.TaskId.Value}");
+        }
+
+        return true;
+    }
+
+    private Enum_AttachmentOwnerKind ResolveOwnerKind(long? taskId, long? messageId)
+    {
+        if (messageId.HasValue)
+        {
+            if (!taskId.HasValue)
+            {
+                throw new ArgumentException("绑定消息附件时必须同时指定工单编号。");
+            }
+            EnsureTaskExists(taskId.Value);
+            return Enum_AttachmentOwnerKind.Message;
+        }
+
+        if (taskId.HasValue)
+        {
+            EnsureTaskExists(taskId.Value);
+            return Enum_AttachmentOwnerKind.Task;
+        }
+
+        return Enum_AttachmentOwnerKind.Unassigned;
+    }
+
+    private void ValidateTargetLimits(long? taskId, long? messageId, Enum_AttachmentOwnerKind ownerKind, int incomingCount)
+    {
+        if (ownerKind == Enum_AttachmentOwnerKind.Task && taskId.HasValue)
+        {
+            int count = _attachmentRepository.GetTaskAttachments(taskId.Value).Count;
+            if (count + incomingCount > AttachmentConsts.MAX_ATTACHMENTS_PER_TASK)
+            {
+                throw new ArgumentException($"单个工单最多支持 {AttachmentConsts.MAX_ATTACHMENTS_PER_TASK} 个附件。");
+            }
+        }
+        else if (ownerKind == Enum_AttachmentOwnerKind.Message && messageId.HasValue)
+        {
+            int count = _attachmentRepository.GetMessageAttachments(messageId.Value).Count;
+            if (count + incomingCount > AttachmentConsts.MAX_ATTACHMENTS_PER_MESSAGE)
+            {
+                throw new ArgumentException($"单条消息最多支持 {AttachmentConsts.MAX_ATTACHMENTS_PER_MESSAGE} 个附件。");
+            }
+        }
+    }
+
+    private void EnsureTaskExists(long taskId)
+    {
+        if (_taskRepository.GetTask(taskId) is null)
+        {
+            throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        }
+    }
+
+    private void EnsurePathWithinAttachmentsRoot(string fullPath)
+    {
+        string normalizedRoot = Path.GetFullPath(_attachmentsRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string normalizedPath = Path.GetFullPath(fullPath);
+        if (!normalizedPath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnauthorizedAccessException("拒绝访问受管附件目录之外的路径。");
+        }
+    }
+
+    private void TryDeleteDiskFile(string storagePath)
+    {
+        try
+        {
+            string fullPath = Path.GetFullPath(storagePath);
+            EnsurePathWithinAttachmentsRoot(fullPath);
+            if (File.Exists(fullPath))
+            {
+                File.Delete(fullPath);
+            }
+        }
+        catch
+        {
+            // 磁盘清理失败不影响主流程。
+        }
+    }
+
+    private static string GenerateAttachmentId()
+    {
+        return $"{AttachmentConsts.ATTACHMENT_ID_PREFIX}{Guid.NewGuid():N}"[..(AttachmentConsts.ATTACHMENT_ID_PREFIX.Length + 12)];
+    }
+
+    private static string NormalizeDisplayFileName(string? rawFileName, string? mimeType)
+    {
+        string baseName = string.IsNullOrWhiteSpace(rawFileName)
+            ? "attachment"
+            : Path.GetFileName(rawFileName.Trim());
+        if (string.IsNullOrWhiteSpace(baseName))
+        {
+            baseName = "attachment";
+        }
+
+        if (string.IsNullOrEmpty(Path.GetExtension(baseName)) &&
+            !string.IsNullOrWhiteSpace(mimeType) &&
+            MimeExtensionMap.TryGetValue(mimeType.Trim(), out string? inferredExt))
+        {
+            baseName += inferredExt;
+        }
+
+        if (baseName.Length > AttachmentConsts.MAX_FILE_NAME_LENGTH)
+        {
+            string ext = Path.GetExtension(baseName);
+            int maxStemLen = Math.Max(8, AttachmentConsts.MAX_FILE_NAME_LENGTH - ext.Length);
+            string stem = Path.GetFileNameWithoutExtension(baseName);
+            baseName = stem[..Math.Min(stem.Length, maxStemLen)] + ext;
+        }
+
+        return baseName;
+    }
+
+    private static string ResolveMimeType(string fileName, string? rawMimeType)
+    {
+        string? trimmed = string.IsNullOrWhiteSpace(rawMimeType) ? null : rawMimeType.Trim().Split(';')[0].Trim();
+        if (!string.IsNullOrWhiteSpace(trimmed) &&
+            !string.Equals(trimmed, AttachmentConsts.DEFAULT_MIME_TYPE, StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        string ext = Path.GetExtension(fileName);
+        if (!string.IsNullOrWhiteSpace(ext) && ExtensionMimeMap.TryGetValue(ext, out string? mapped))
+        {
+            return mapped;
+        }
+
+        return trimmed ?? AttachmentConsts.DEFAULT_MIME_TYPE;
+    }
+
+    private static string BuildSafeStorageFileName(string attachmentId, string displayFileName, string mimeType)
+    {
+        string ext = Path.GetExtension(displayFileName);
+        if (string.IsNullOrWhiteSpace(ext) && MimeExtensionMap.TryGetValue(mimeType, out string? mappedExt))
+        {
+            ext = mappedExt;
+        }
+
+        string safeExt = SanitizeSegment(ext, allowDot: true);
+        if (safeExt.Length > 16)
+        {
+            safeExt = safeExt[..16];
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(displayFileName);
+        string safeStem = SanitizeSegment(stem, allowDot: false);
+        if (string.IsNullOrWhiteSpace(safeStem))
+        {
+            safeStem = "file";
+        }
+
+        if (safeStem.Length > AttachmentConsts.MAX_STORAGE_NAME_BASE_LENGTH)
+        {
+            safeStem = safeStem[..AttachmentConsts.MAX_STORAGE_NAME_BASE_LENGTH];
+        }
+
+        return $"{attachmentId}_{safeStem}{safeExt}";
+    }
+
+    private static string SanitizeSegment(string input, bool allowDot)
+    {
+        if (string.IsNullOrEmpty(input))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new(input.Length);
+        char[] invalidChars = Path.GetInvalidFileNameChars();
+        foreach (char ch in input)
+        {
+            if (char.IsControl(ch) || invalidChars.Contains(ch) || ch is '/' or '\\' or ':' or '*' or '?' or '"' or '<' or '>' or '|')
+            {
+                sb.Append('_');
+                continue;
+            }
+            if (!allowDot && ch == '.')
+            {
+                sb.Append('_');
+                continue;
+            }
+            if (char.IsWhiteSpace(ch))
+            {
+                sb.Append('_');
+                continue;
+            }
+            sb.Append(ch);
+        }
+
+        return sb.ToString().Trim('_');
+    }
+
+    private static string? NormalizeCaption(string? caption)
+    {
+        if (string.IsNullOrWhiteSpace(caption))
+        {
+            return null;
+        }
+
+        string trimmed = caption.Trim();
+        return trimmed.Length > AttachmentConsts.MAX_CAPTION_LENGTH
+            ? trimmed[..AttachmentConsts.MAX_CAPTION_LENGTH]
+            : trimmed;
+    }
+
+    private static List<string> NormalizeIds(IReadOnlyList<string>? ids)
+    {
+        if (ids is null || ids.Count == 0)
+        {
+            return [];
+        }
+
+        return ids
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static List<string> NormalizePaths(IReadOnlyList<string>? paths)
+    {
+        if (paths is null || paths.Count == 0)
+        {
+            return [];
+        }
+
+        return paths
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+}

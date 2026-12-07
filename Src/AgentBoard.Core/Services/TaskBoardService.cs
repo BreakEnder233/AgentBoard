@@ -15,6 +15,7 @@ public sealed class TaskBoardService
     private readonly ITaskTimelineRepository? _timelineRepository;
     private readonly TaskMessageService? _messageService;
     private readonly IScheduledTaskRepository? _scheduledTaskRepository;
+    private readonly TaskAttachmentService? _attachmentService;
     private readonly BoardRuntimeController _runtimeController;
     private readonly Lock _mutationLock = new();
 
@@ -26,7 +27,8 @@ public sealed class TaskBoardService
         ITaskTimelineRepository? timelineRepository = null,
         TaskMessageService? messageService = null,
         BoardRuntimeController? runtimeController = null,
-        IScheduledTaskRepository? scheduledTaskRepository = null)
+        IScheduledTaskRepository? scheduledTaskRepository = null,
+        TaskAttachmentService? attachmentService = null)
     {
         _repository = repository;
         _config = config;
@@ -35,6 +37,7 @@ public sealed class TaskBoardService
         _timelineRepository = timelineRepository;
         _messageService = messageService;
         _scheduledTaskRepository = scheduledTaskRepository;
+        _attachmentService = attachmentService;
         _runtimeController = runtimeController ?? new BoardRuntimeController(config, notifier);
     }
 
@@ -51,6 +54,7 @@ public sealed class TaskBoardService
         IReadOnlyList<TagItem> tags = _tagService?.GetAllTags() ?? [];
         IReadOnlyList<ScheduledTaskItem> schedules = LoadEnrichedSchedules(allTasks);
         IReadOnlyDictionary<long, int> unreadCounts = _messageService?.GetUnreadCountsByTask() ?? new Dictionary<long, int>();
+        IReadOnlyDictionary<long, int> attachmentCounts = _attachmentService?.GetAttachmentCountsByTask() ?? new Dictionary<long, int>();
         IReadOnlyDictionary<long, SubtaskProgressSummary> subtaskProgressByTaskId = SubtaskProgressCalculator.BuildByParentTaskId(allTasks);
 
         return new BoardSnapshot
@@ -74,6 +78,7 @@ public sealed class TaskBoardService
             Tags = tags,
             ScheduledTasks = schedules,
             UnreadMessageCounts = unreadCounts,
+            AttachmentCounts = attachmentCounts,
             SubtaskProgressByTaskId = subtaskProgressByTaskId,
             StaleSessionTaskIds = _runtimeController.GetStaleSessionTaskIds(),
             SessionActivities = _runtimeController.GetSessionActivities(),
@@ -179,6 +184,7 @@ public sealed class TaskBoardService
         IReadOnlyList<TaskEvent> events = _repository.GetTaskEvents(taskId, BoardCoreConsts.DEFAULT_EVENT_LIMIT);
         IReadOnlyList<TaskStageSpan> stageSpans = _timelineRepository?.GetSpansForTask(taskId) ?? [];
         IReadOnlyList<TaskMessage> messages = _messageService?.GetMessages(taskId) ?? [];
+        IReadOnlyList<TaskAttachment> attachments = _attachmentService?.GetTaskAttachments(taskId) ?? [];
         int unreadCount = messages.Count(m => m.ReadAtUtc is null);
 
         return new TaskDetailSnapshot
@@ -193,6 +199,7 @@ public sealed class TaskBoardService
             Events = events,
             StageSpans = stageSpans,
             Messages = messages,
+            Attachments = attachments,
             UnreadMessageCount = unreadCount
         };
     }
@@ -200,11 +207,25 @@ public sealed class TaskBoardService
     public TaskItem CreateTask(CreateTaskRequest request)
     {
         ValidateTitleAndPriority(request.Title, request.Priority);
+        bool hasAttachments = request.AttachmentIds.Count > 0 || request.AttachmentPaths.Count > 0;
+        if (hasAttachments)
+        {
+            if (_attachmentService is null)
+            {
+                throw new InvalidOperationException("附件服务未启用，无法为工单添加附件。");
+            }
+            _attachmentService.ValidateBeforeTaskAttach(null, request.AttachmentIds, request.AttachmentPaths);
+        }
 
         TaskItem created;
         lock (_mutationLock)
         {
             created = CreateTaskUnderLock(request);
+        }
+
+        if (hasAttachments)
+        {
+            _attachmentService!.AttachToTask(created.Id, request.AttachmentIds, request.AttachmentPaths);
         }
 
         _notifier.NotifyChanged($"task_created:{created.Id}");
@@ -217,8 +238,18 @@ public sealed class TaskBoardService
         foreach (BatchTaskSpec spec in orderedSpecs)
         {
             ValidateTitleAndPriority(spec.Title, spec.Priority);
+            bool hasSpecAttachments = spec.AttachmentIds.Count > 0 || spec.AttachmentPaths.Count > 0;
+            if (hasSpecAttachments)
+            {
+                if (_attachmentService is null)
+                {
+                    throw new InvalidOperationException("附件服务未启用，无法为批量工单添加附件。");
+                }
+                _attachmentService.ValidateBeforeTaskAttach(null, spec.AttachmentIds, spec.AttachmentPaths);
+            }
         }
 
+        List<(TaskItem Task, BatchTaskSpec Spec)> createdPairs = [];
         List<TaskItem> createdItems = [];
         lock (_mutationLock)
         {
@@ -257,8 +288,20 @@ public sealed class TaskBoardService
 
                     createdIdsByKey[spec.TempKey] = created.Id;
                     createdItems.Add(created);
+                    createdPairs.Add((created, spec));
                 }
             });
+        }
+
+        if (_attachmentService is not null)
+        {
+            foreach ((TaskItem task, BatchTaskSpec spec) in createdPairs)
+            {
+                if (spec.AttachmentIds.Count > 0 || spec.AttachmentPaths.Count > 0)
+                {
+                    _attachmentService.AttachToTask(task.Id, spec.AttachmentIds, spec.AttachmentPaths);
+                }
+            }
         }
 
         _notifier.NotifyChanged($"task_batch_created:{createdItems.Count}");
@@ -416,8 +459,52 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        ApplyTaskAttachmentUpdates(taskId, request);
+
         _notifier.NotifyChanged($"task_updated:{updated.Id}");
         return updated;
+    }
+
+    private void ApplyTaskAttachmentUpdates(long taskId, UpdateTaskRequest request)
+    {
+        bool hasSync = request.AttachmentIds is not null;
+        bool hasAddPaths = request.AddAttachmentPaths is { Count: > 0 };
+        bool hasRemoveIds = request.RemoveAttachmentIds is { Count: > 0 };
+        if (!hasSync && !hasAddPaths && !hasRemoveIds)
+        {
+            return;
+        }
+
+        if (_attachmentService is null)
+        {
+            throw new InvalidOperationException("附件服务未启用，无法更新工单附件。");
+        }
+
+        if (hasSync)
+        {
+            _attachmentService.SyncTaskAttachments(taskId, request.AttachmentIds!);
+        }
+
+        if (hasRemoveIds)
+        {
+            foreach (string removeId in request.RemoveAttachmentIds!)
+            {
+                if (string.IsNullOrWhiteSpace(removeId))
+                {
+                    continue;
+                }
+                TaskAttachment? existing = _attachmentService.GetAttachment(removeId);
+                if (existing is not null && existing.TaskId == taskId && existing.OwnerKind == Enum_AttachmentOwnerKind.Task)
+                {
+                    _attachmentService.DeleteAttachment(existing.Id);
+                }
+            }
+        }
+
+        if (hasAddPaths)
+        {
+            _attachmentService.AttachToTask(taskId, attachmentIds: null, request.AddAttachmentPaths);
+        }
     }
 
     public IReadOnlyList<TaskItem> CancelTask(long taskId, Enum_CancelCascadePolicy cascadePolicy, string? reason = null)

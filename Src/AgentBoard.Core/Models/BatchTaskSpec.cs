@@ -19,5 +19,7 @@ public sealed class BatchTaskSpec
     public List<long> ExistingDependencyIds { get; set; } = [];
     public List<string> DependsOnTempKeys { get; set; } = [];
     public List<long> TagIds { get; set; } = [];
+    public List<string> AttachmentIds { get; set; } = [];
+    public List<string> AttachmentPaths { get; set; } = [];
     public bool PublishImmediately { get; set; }
 }

@@ -38,6 +38,23 @@ export interface TaskStageSpan {
   note?: string | null;
 }
 
+export interface TaskAttachment {
+  id: string;
+  taskId?: number | null;
+  messageId?: number | null;
+  ownerKind: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  isImage: boolean;
+  storagePath: string;
+  sourcePath?: string | null;
+  sha256?: string | null;
+  caption?: string | null;
+  createdAtUtc: string;
+  downloadUrl: string;
+}
+
 export interface TaskMessage {
   id: number;
   taskId: number;
@@ -46,6 +63,7 @@ export interface TaskMessage {
   senderRole: string;
   kind: string;
   content: string;
+  attachments?: TaskAttachment[];
   createdAtUtc: string;
   readAtUtc?: string | null;
   ackedAtUtc?: string | null;
@@ -308,6 +326,7 @@ export interface BoardPayload {
     tags: TagItem[];
     scheduledTasks: ScheduledTaskItem[];
     unreadMessageCounts: Record<string, number>;
+    attachmentCounts?: Record<string, number>;
     subtaskProgressByTaskId?: Record<string, SubtaskProgressSummary>;
     staleSessionTaskIds: number[];
     sessionActivities?: Record<string, SessionActivityStatus>;
@@ -346,6 +365,7 @@ export interface TaskDetailPayload {
     events: Array<{ kind: string; message: string; detail?: string | null; createdAtUtc: string }>;
     stageSpans: TaskStageSpan[];
     messages: TaskMessage[];
+    attachments?: TaskAttachment[];
     unreadMessageCount: number;
   };
   sessionOpenHint: string;

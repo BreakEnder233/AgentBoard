@@ -76,6 +76,8 @@ pwsh -File Tools/AgentBoard/HotUpdate.ps1
    - 在后台运行返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）并结束本轮进入零消耗休眠。
    - 当目标完成/失败、收到紧急消息、用户在看板点击“强制唤醒会话”或达到超时上限时，后台进程会立即退出唤醒当前会话，并**固定吐出该工单信箱中所有未读消息**。
 3. **检查子单提交**：调用 `board_inspect_task_commits(taskId)` 查看目标工单的分支提交列表、领先/落后主干数、工作区未提交文件与改动统计。
-4. **工单持久化信箱（紧急避险）**：
-   - 如发现策划歧义、接口未约定耦合等紧急情况，调用 `board_send_message(targetTaskId, content, fromTaskId, kind="Instruction"|"Question"|"Reply"|"Notice")` 写入对方信箱。
-   - 自己可随时调用 `board_list_messages(taskId)` 查阅消息；若信箱中存在未确认的 `Instruction`，调用 `board_submit_for_merge` 会先拦截提醒，查阅处理后带 `acknowledgeMessages=true` 即可放行。
+4. **工单持久化信箱与图片/文件附件（参考图传递与紧急避险）**：
+   - 建单（`board_create_task` / `board_create_task_batch`）、更新工单（`board_update_task`）或发送工单消息（`board_send_message`）时，均可传入 `attachmentPaths`（本机绝对路径或相对仓库路径列表），自动复制入库到看板受管附件目录。也可调用 `board_manage_attachments(action="list"|"import_path"|"delete", ...)` 单独管理附件。
+   - 子会话启动时会自动在提示词的“工单附件与参考图”及未读消息列表中收到每个附件的本地绝对路径 `storagePath`，直接使用 `read_file` 打开即可查看参考图或文件内容。
+   - 如发现策划歧义、接口未约定耦合或需要向运行中子单补充参考图，调用 `board_send_message(targetTaskId, content, attachmentPaths=[...], fromTaskId, kind="Instruction"|"Question"|"Reply"|"Notice")` 写入对方信箱（仅发图片/文件时 `content` 可省略）。
+   - 自己可随时调用 `board_list_messages(taskId)` 查阅消息与消息附件；若信箱中存在未确认的 `Instruction`，调用 `board_submit_for_merge` 会先拦截提醒，查阅处理后带 `acknowledgeMessages=true` 即可放行。

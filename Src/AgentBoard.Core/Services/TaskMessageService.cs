@@ -10,26 +10,41 @@ public sealed class TaskMessageService
     private readonly ITaskRepository _taskRepository;
     private readonly ITaskMessageRepository _messageRepository;
     private readonly BoardChangeNotifier _notifier;
+    private readonly TaskAttachmentService? _attachmentService;
 
     public TaskMessageService(
         ITaskRepository taskRepository,
         ITaskMessageRepository messageRepository,
-        BoardChangeNotifier notifier)
+        BoardChangeNotifier notifier,
+        TaskAttachmentService? attachmentService = null)
     {
         _taskRepository = taskRepository;
         _messageRepository = messageRepository;
         _notifier = notifier;
+        _attachmentService = attachmentService;
     }
 
     public TaskMessage SendMessage(long targetTaskId, SendTaskMessageRequest request)
     {
-        if (string.IsNullOrWhiteSpace(request.Content))
+        bool hasContent = !string.IsNullOrWhiteSpace(request.Content);
+        bool hasAttachments = (request.AttachmentIds is { Count: > 0 }) || (request.AttachmentPaths is { Count: > 0 });
+        if (!hasContent && !hasAttachments)
         {
-            throw new ArgumentException("消息内容不能为空。", nameof(request));
+            throw new ArgumentException("消息内容和附件不能同时为空。", nameof(request));
+        }
+
+        if (hasAttachments && _attachmentService is null)
+        {
+            throw new InvalidOperationException("附件服务未启用，无法发送带附件的消息。");
         }
 
         TaskItem target = _taskRepository.GetTask(targetTaskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{targetTaskId}。");
+
+        if (hasAttachments)
+        {
+            _attachmentService!.ValidateBeforeMessageSend(request.AttachmentIds, request.AttachmentPaths);
+        }
 
         TaskMessage message = new()
         {
@@ -38,16 +53,26 @@ public sealed class TaskMessageService
             FromSessionId = string.IsNullOrWhiteSpace(request.FromSessionId) ? null : request.FromSessionId.Trim(),
             SenderRole = request.SenderRole,
             Kind = request.Kind,
-            Content = request.Content.Trim(),
+            Content = hasContent ? request.Content.Trim() : string.Empty,
             CreatedAtUtc = DateTimeOffset.UtcNow
         };
 
         _messageRepository.InsertMessage(message);
 
+        if (hasAttachments)
+        {
+            IReadOnlyList<TaskAttachment> attached = _attachmentService!.AttachToMessage(
+                target.Id,
+                message.Id,
+                request.AttachmentIds,
+                request.AttachmentPaths);
+            message.Attachments = [.. attached];
+        }
+
         string senderLabel = request.SenderRole == Enum_MessageSenderRole.User
             ? "用户"
             : request.FromTaskId.HasValue ? $"工单 #{request.FromTaskId.Value}" : "Agent";
-        string preview = message.Content.Length > 120 ? message.Content[..120] + "..." : message.Content;
+        string preview = BuildEventPreview(message);
         _taskRepository.AppendEvent(
             target.Id,
             Enum_EventKind.MessageSent,
@@ -60,7 +85,9 @@ public sealed class TaskMessageService
 
     public IReadOnlyList<TaskMessage> GetMessages(long taskId, bool unreadOnly = false, int limit = BoardCoreConsts.DEFAULT_MESSAGE_LIMIT)
     {
-        return _messageRepository.GetMessages(taskId, unreadOnly, limit);
+        IReadOnlyList<TaskMessage> messages = _messageRepository.GetMessages(taskId, unreadOnly, limit);
+        PopulateMessageAttachments(taskId, messages);
+        return messages;
     }
 
     public IReadOnlyDictionary<long, int> GetUnreadCountsByTask()
@@ -75,6 +102,8 @@ public sealed class TaskMessageService
         {
             return unread;
         }
+
+        PopulateMessageAttachments(taskId, unread);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         List<long> ids = unread.Select(m => m.Id).ToList();
@@ -103,6 +132,47 @@ public sealed class TaskMessageService
 
     public IReadOnlyList<TaskMessage> GetUnackedInstructions(long taskId)
     {
-        return _messageRepository.GetUnreadByKind(taskId, Enum_MessageKind.Instruction);
+        IReadOnlyList<TaskMessage> instructions = _messageRepository.GetUnreadByKind(taskId, Enum_MessageKind.Instruction);
+        PopulateMessageAttachments(taskId, instructions);
+        return instructions;
+    }
+
+    private void PopulateMessageAttachments(long taskId, IReadOnlyList<TaskMessage> messages)
+    {
+        if (_attachmentService is null || messages.Count == 0)
+        {
+            return;
+        }
+
+        IReadOnlyDictionary<long, List<TaskAttachment>> grouped = _attachmentService.GetMessageAttachmentsGroupedByMessageId(taskId);
+        if (grouped.Count == 0)
+        {
+            return;
+        }
+
+        foreach (TaskMessage msg in messages)
+        {
+            if (grouped.TryGetValue(msg.Id, out List<TaskAttachment>? list))
+            {
+                msg.Attachments = [.. list];
+            }
+        }
+    }
+
+    private static string BuildEventPreview(TaskMessage message)
+    {
+        string textPart = message.Content.Length > 120 ? message.Content[..120] + "..." : message.Content;
+        if (message.Attachments.Count == 0)
+        {
+            return textPart;
+        }
+
+        string names = string.Join("、", message.Attachments.Take(3).Select(a => a.FileName));
+        if (message.Attachments.Count > 3)
+        {
+            names += $" 等 {message.Attachments.Count} 个文件";
+        }
+        string attSummary = $"[附件×{message.Attachments.Count}: {names}]";
+        return string.IsNullOrWhiteSpace(textPart) ? attSummary : $"{textPart} {attSummary}";
     }
 }

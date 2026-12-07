@@ -151,7 +151,9 @@ internal sealed class BoardMcpCollaborationHandler
             FromSessionId = McpJsonArgReader.GetString(args, "fromSessionId"),
             SenderRole = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "senderRole"), Enum_MessageSenderRole.Agent),
             Kind = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "kind"), Enum_MessageKind.Instruction),
-            Content = McpJsonArgReader.RequireString(args, "content")
+            Content = McpJsonArgReader.GetString(args, "content") ?? string.Empty,
+            AttachmentIds = McpJsonArgReader.GetStringList(args, "attachmentIds"),
+            AttachmentPaths = McpJsonArgReader.GetStringList(args, "attachmentPaths")
         };
 
         TaskMessage created = messageService.SendMessage(targetTaskId, request);

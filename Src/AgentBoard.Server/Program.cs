@@ -116,6 +116,14 @@ if (isDaemon)
     builder.Logging.ClearProviders();
 }
 builder.WebHost.UseUrls($"http://{host}:{port}");
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = 42L * 1024 * 1024;
+});
+builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
+{
+    options.MultipartBodyLengthLimit = 42L * 1024 * 1024;
+});
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
@@ -133,6 +141,7 @@ builder.Services.AddSingleton<ITaskRepository>(_ =>
 builder.Services.AddSingleton<ITagRepository>(_ => new SqliteTagRepository(databasePath));
 builder.Services.AddSingleton<ITaskTimelineRepository>(_ => new SqliteTaskTimelineRepository(databasePath));
 builder.Services.AddSingleton<ITaskMessageRepository>(_ => new SqliteTaskMessageRepository(databasePath));
+builder.Services.AddSingleton<ITaskAttachmentRepository>(_ => new SqliteTaskAttachmentRepository(databasePath));
 builder.Services.AddSingleton<IAdapterModelRepository>(_ => new SqliteAdapterModelRepository(databasePath));
 builder.Services.AddSingleton<IScheduledTaskRepository>(_ => new SqliteScheduledTaskRepository(databasePath));
 builder.Services.AddSingleton<ITestQueueStateRepository>(_ =>
@@ -143,6 +152,7 @@ builder.Services.AddSingleton<ITestQueueStateRepository>(_ =>
 });
 
 builder.Services.AddSingleton<TagService>();
+builder.Services.AddSingleton<TaskAttachmentService>();
 builder.Services.AddSingleton<TaskMessageService>();
 builder.Services.AddSingleton<TimelineAnalyticsService>();
 builder.Services.AddSingleton<TaskBoardService>();
@@ -230,6 +240,7 @@ app.MapTagAndModelApi();
 app.MapScheduledTaskApi();
 app.MapPerformancePlanApi();
 app.MapCollaborationApi();
+app.MapAttachmentApi();
 app.MapTestQueueApi();
 app.MapMcpEndpoints();
 

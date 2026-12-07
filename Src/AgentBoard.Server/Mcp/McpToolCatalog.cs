@@ -278,6 +278,8 @@ public static class McpToolCatalog
                         autoMerge = new { type = "boolean", description = "true=验证并合入主分支；false=保留在任务分支待母单或人工验收" },
                         dependencyIds = new { type = "array", items = new { type = "integer" }, description = "前置工单编号列表（建单前先核对现有未完成工单，将存在强依赖或同一模块冲突风险的工单加入此处）" },
                         tagIds = new { type = "array", items = new { type = "integer" }, description = "工单类型标签 ID 列表" },
+                        attachmentIds = new { type = "array", items = new { type = "string" }, description = "已上传的附件 ID 列表" },
+                        attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本机图片或文件附件路径列表（支持绝对路径或相对仓库路径，自动复制入库并在子会话启动提示词中注入本地路径供 read_file 读取）" },
                         publishImmediately = new { type = "boolean", description = "true=立即发布进入调度；false=先存草稿用于设置依赖，依赖配置完毕后默认应调用 board_publish_task 正式派发（除非用户明确要求保留草稿）" },
                         adapterName = new { type = "string", description = "可选运行环境名（默认 antigravity）" },
                         model = new { type = "string", description = "可选模型档位或 ID（如 pro/flash/flash_lite）" },
@@ -315,6 +317,8 @@ public static class McpToolCatalog
                                     existingDependencyIds = new { type = "array", items = new { type = "integer" }, description = "依赖的现有未完成工单编号列表（避免与既有进行中/排队中工单直接并行冲突）" },
                                     dependsOnTempKeys = new { type = "array", items = new { type = "string" } },
                                     tagIds = new { type = "array", items = new { type = "integer" } },
+                                    attachmentIds = new { type = "array", items = new { type = "string" }, description = "已上传附件 ID 列表" },
+                                    attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本机图片或文件附件路径列表（自动复制入库并注入给子会话）" },
                                     publishImmediately = new { type = "boolean", description = "false=先存草稿设好依赖后统一调用 board_publish_task 派发（推荐）；true=创建时直接发布" },
                                     adapterName = new { type = "string" },
                                     model = new { type = "string" },
@@ -366,7 +370,10 @@ public static class McpToolCatalog
                         model = new { type = "string" },
                         verifyPreset = new { type = "string" },
                         dependencyIds = new { type = "array", items = new { type = "integer" } },
-                        tagIds = new { type = "array", items = new { type = "integer" } }
+                        tagIds = new { type = "array", items = new { type = "integer" } },
+                        attachmentIds = new { type = "array", items = new { type = "string" }, description = "可选：全量同步工单附件 ID 列表（替换当前附件集合）" },
+                        addAttachmentPaths = new { type = "array", items = new { type = "string" }, description = "可选：增量追加本机图片或文件路径到工单附件" },
+                        removeAttachmentIds = new { type = "array", items = new { type = "string" }, description = "可选：要移除的工单附件 ID 列表" }
                     }
                 }
             },
@@ -600,19 +607,48 @@ public static class McpToolCatalog
             new
             {
                 name = "board_send_message",
-                description = "通过工单持久化信箱向目标工单发送紧急协调消息（需求澄清、耦合预警、纠偏指令或回复）。目标若正在等待会实时唤醒，否则在调用工具/交卷前/超时唤醒时收到。",
+                description = "通过工单持久化信箱向目标工单发送紧急协调消息、参考图或文件附件（支持纯文字、纯附件或文字+附件）。目标若正在等待会实时唤醒，否则在调用工具/交卷前/超时唤醒时收到。",
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "targetTaskId", "content" },
+                    required = new[] { "targetTaskId" },
                     properties = new
                     {
                         targetTaskId = new { type = "integer", description = "接收消息的目标工单编号" },
-                        content = new { type = "string", description = "消息正文" },
+                        content = new { type = "string", description = "消息正文（当附带附件时可省略）" },
+                        attachmentIds = new { type = "array", items = new { type = "string" }, description = "已上传的附件 ID 列表" },
+                        attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本机图片或文件附件路径列表（自动复制入库，接收方可直接用 read_file 读取返回的 storagePath）" },
                         fromTaskId = new { type = "integer", description = "发送方工单编号（可选）" },
                         fromSessionId = new { type = "string", description = "发送方会话 ID（可选）" },
                         senderRole = new { type = "string", @enum = new[] { "User", "Agent", "System" } },
                         kind = new { type = "string", @enum = new[] { "Instruction", "Question", "Reply", "Notice" } }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_manage_attachments",
+                description = "管理工单与消息的图片及文件附件：列出附件、从本机路径导入附件到工单、通过 Base64 上传附件、读取附件内容或删除附件。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new
+                        {
+                            type = "string",
+                            @enum = new[] { "list", "import_path", "upload_base64", "read_content", "delete" },
+                            description = "操作类型"
+                        },
+                        taskId = new { type = "integer", description = "工单编号（list 必填；import_path / upload_base64 可选直接绑定到工单）" },
+                        messageId = new { type = "integer", description = "可选消息编号" },
+                        includeMessages = new { type = "boolean", description = "list 时是否同时返回消息栏附件（默认 true）" },
+                        localPath = new { type = "string", description = "import_path 必填：本机文件绝对路径或相对仓库路径" },
+                        fileName = new { type = "string", description = "upload_base64 必填：文件名" },
+                        mimeType = new { type = "string", description = "upload_base64 可选：MIME 类型" },
+                        contentBase64 = new { type = "string", description = "upload_base64 必填：文件内容 Base64 或 Data URL" },
+                        caption = new { type = "string", description = "可选：图片或文件简短说明" },
+                        attachmentId = new { type = "string", description = "read_content / delete 必填：附件 ID" }
                     }
                 }
             },

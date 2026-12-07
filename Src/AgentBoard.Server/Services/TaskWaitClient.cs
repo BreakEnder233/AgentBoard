@@ -161,7 +161,19 @@ public static class TaskWaitClient
                         string fromTask = msg.TryGetProperty("fromTaskId", out JsonElement ftEl) && ftEl.ValueKind == JsonValueKind.Number
                             ? $"来自工单 #{ftEl.GetInt64()}"
                             : role;
-                        Console.WriteLine($"- [消息#{msgId}][{kind}][{fromTask}] {content}");
+                        string displayContent = string.IsNullOrWhiteSpace(content) ? "（附带文件/图片）" : content;
+                        Console.WriteLine($"- [消息#{msgId}][{kind}][{fromTask}] {displayContent}");
+                        if (msg.TryGetProperty("attachments", out JsonElement attsEl) && attsEl.ValueKind == JsonValueKind.Array && attsEl.GetArrayLength() > 0)
+                        {
+                            foreach (JsonElement att in attsEl.EnumerateArray())
+                            {
+                                string fileName = att.TryGetProperty("fileName", out JsonElement fnEl) ? (fnEl.GetString() ?? "attachment") : "attachment";
+                                string storagePath = att.TryGetProperty("storagePath", out JsonElement spEl) ? (spEl.GetString() ?? string.Empty) : string.Empty;
+                                bool isImg = att.TryGetProperty("isImage", out JsonElement imgEl) && imgEl.ValueKind == JsonValueKind.True;
+                                string kindLabel = isImg ? "图片" : "文件";
+                                Console.WriteLine($"  - 附件[{kindLabel}] {fileName} -> {storagePath}（可直接用 read_file 查看）");
+                            }
+                        }
                     }
                 }
 

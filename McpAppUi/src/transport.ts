@@ -13,6 +13,7 @@ import type {
   ScheduleTriggerResult,
   TagItem,
   TaskArchiveResult,
+  TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
   TimelineReport
@@ -41,8 +42,13 @@ export interface BoardTransport {
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
   inspectCommits(taskId: number): Promise<TaskCommitInspection>;
-  sendMessage(taskId: number, content: string, kind: string): Promise<unknown>;
+  sendMessage(taskId: number, content: string, kind: string, attachmentIds?: string[]): Promise<unknown>;
   ackMessages(taskId: number): Promise<unknown>;
+  uploadAttachment(file: File, options?: { taskId?: number; caption?: string }): Promise<TaskAttachment>;
+  deleteAttachment(attachmentId: string): Promise<unknown>;
+  getCachedAttachmentPreviewUrl(attachment: TaskAttachment): string | null;
+  getAttachmentPreviewUrl(attachment: TaskAttachment): Promise<string>;
+  downloadAttachment(attachment: TaskAttachment): Promise<void>;
   createTag(payload: Record<string, unknown>): Promise<TagItem>;
   updateTag(tagId: number, payload: Record<string, unknown>): Promise<TagItem>;
   deleteTag(tagId: number, policy: string): Promise<unknown>;
@@ -223,15 +229,65 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<TaskCommitInspection>(`/api/tasks/${taskId}/commits`);
   }
 
-  sendMessage(taskId: number, content: string, kind: string): Promise<unknown> {
+  sendMessage(taskId: number, content: string, kind: string, attachmentIds?: string[]): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ senderRole: 'User', kind, content })
+      body: JSON.stringify({
+        senderRole: 'User',
+        kind,
+        content,
+        attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : []
+      })
     });
   }
 
   ackMessages(taskId: number): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/messages/ack`, { method: 'POST', body: '{}' });
+  }
+
+  async uploadAttachment(file: File, options?: { taskId?: number; caption?: string }): Promise<TaskAttachment> {
+    const formData = new FormData();
+    formData.append('file', file, file.name || 'attachment');
+    if (options?.taskId !== undefined) {
+      formData.append('taskId', String(options.taskId));
+    }
+    if (options?.caption) {
+      formData.append('caption', options.caption);
+    }
+
+    const response = await fetch('/api/attachments', {
+      method: 'POST',
+      body: formData
+    });
+    const text = await response.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!response.ok) {
+      throw new Error(data.error || `上传附件失败（HTTP ${response.status}）`);
+    }
+    return data as TaskAttachment;
+  }
+
+  deleteAttachment(attachmentId: string): Promise<unknown> {
+    return apiJson(`/api/attachments/${encodeURIComponent(attachmentId)}`, { method: 'DELETE' });
+  }
+
+  getCachedAttachmentPreviewUrl(attachment: TaskAttachment): string | null {
+    return attachment.downloadUrl || `/api/attachments/${encodeURIComponent(attachment.id)}`;
+  }
+
+  async getAttachmentPreviewUrl(attachment: TaskAttachment): Promise<string> {
+    return this.getCachedAttachmentPreviewUrl(attachment) || `/api/attachments/${encodeURIComponent(attachment.id)}`;
+  }
+
+  async downloadAttachment(attachment: TaskAttachment): Promise<void> {
+    const baseUrl = attachment.downloadUrl || `/api/attachments/${encodeURIComponent(attachment.id)}`;
+    const link = document.createElement('a');
+    link.href = `${baseUrl}?download=1`;
+    link.download = attachment.fileName || 'attachment';
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }
 
   createTag(payload: Record<string, unknown>): Promise<TagItem> {

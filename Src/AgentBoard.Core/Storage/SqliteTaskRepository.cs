@@ -203,6 +203,24 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     Status INTEGER NOT NULL DEFAULT 1
                 );
 
+                CREATE TABLE IF NOT EXISTS TaskAttachments (
+                    Id TEXT PRIMARY KEY,
+                    TaskId INTEGER NULL,
+                    MessageId INTEGER NULL,
+                    OwnerKind INTEGER NOT NULL DEFAULT 0,
+                    FileName TEXT NOT NULL,
+                    MimeType TEXT NOT NULL,
+                    SizeBytes INTEGER NOT NULL,
+                    IsImage INTEGER NOT NULL DEFAULT 0,
+                    StoragePath TEXT NOT NULL,
+                    SourcePath TEXT NULL,
+                    Sha256 TEXT NULL,
+                    Caption TEXT NULL,
+                    CreatedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE,
+                    FOREIGN KEY (MessageId) REFERENCES TaskMessages(Id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskEvents_TaskId_Id ON TaskEvents(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskDependencies_DependsOn ON TaskDependencies(DependsOnTaskId);
                 CREATE INDEX IF NOT EXISTS IX_TaskTags_TagId ON TaskTags(TagId);
@@ -212,6 +230,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 CREATE INDEX IF NOT EXISTS IX_TestRunSpans_TaskId ON TestRunSpans(TaskId, StartedAtUtc ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskMessages_TaskId_Id ON TaskMessages(TaskId, Id ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskMessages_Unread ON TaskMessages(TaskId, ReadAtUtc);
+                CREATE INDEX IF NOT EXISTS IX_TaskAttachments_TaskId ON TaskAttachments(TaskId, OwnerKind, CreatedAtUtc ASC);
+                CREATE INDEX IF NOT EXISTS IX_TaskAttachments_MessageId ON TaskAttachments(MessageId, CreatedAtUtc ASC);
                 """;
             command.ExecuteNonQuery();
 

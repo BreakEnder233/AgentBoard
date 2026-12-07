@@ -4,6 +4,7 @@ import type {
   MergeQueueEntrySnapshot,
   ScheduledTaskItem,
   SessionActivityStatus,
+  TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
   TaskItem
@@ -22,13 +23,21 @@ import {
   showToast
 } from '../utils';
 import { topoSortSiblings } from '../utils/topoSort';
+import {
+  bindAttachmentInteractions,
+  extractFilesFromClipboard,
+  renderAttachmentGalleryHtml,
+  renderPendingAttachmentStripHtml,
+  uploadFilesBatch,
+  wireDropZone
+} from './attachmentWidgets';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
 import { renderDetailMergeProgressSection, renderDetailTestProgressSection } from './testProgressBar';
 
 export interface DetailDrawerCallbacks {
   onRefresh: () => Promise<void>;
   onSelectTask: (taskId: number) => void;
-  onEditTask: (task: TaskItem) => void;
+  onEditTask: (task: TaskItem, attachments?: TaskAttachment[]) => void;
   onCreateSubtask: (parentTaskId: number) => void;
   onCloseDrawer: () => void;
 }
@@ -40,13 +49,16 @@ export interface DetailDrawerContext {
   mergeQueueEntry?: MergeQueueEntrySnapshot;
 }
 
-// 缓存同一工单的提交检查结果与折叠状态，避免 4 秒轮询把用户刚点开的 diff 刷没。
+// 缓存同一工单的提交检查结果、折叠状态与消息待发附件队列，避免 4 秒轮询刷没用户输入。
 let mountedTaskId: number | null = null;
 const commitInspectCache = new Map<number, TaskCommitInspection>();
 const archivedSubtasksExpandedByParent = new Set<number>();
+const pendingMsgAttachmentsByTask = new Map<number, TaskAttachment[]>();
+let msgUploadingCount = 0;
 
 export function resetDetailDrawerState(): void {
   mountedTaskId = null;
+  msgUploadingCount = 0;
 }
 
 export function renderDetailDrawer(
@@ -90,16 +102,23 @@ export function renderDetailDrawer(
           <span id="detailMsgAckWrap"></span>
         </div>
         <div id="detailMsgList" class="msg-list"></div>
-        <form id="sendMsgForm" class="msg-form">
-          <select id="msgKind" class="inline-select">
-            <option value="Instruction">紧急指令（合入前拦截提醒）</option>
-            <option value="Question">提问确认</option>
-            <option value="Reply">回复说明</option>
-            <option value="Notice">普通提醒</option>
-          </select>
-          <input id="msgContent" type="text" placeholder="向该工单信箱发送协调消息（等待中实时唤醒，超时也会自动吐出）..." required />
-          <button type="submit" class="btn btn-primary btn-sm">发送</button>
-        </form>
+        <div id="msgComposerWrap" class="msg-composer-wrap">
+          <div id="msgPendingAtts" class="att-pending-strip hidden"></div>
+          <form id="sendMsgForm" class="msg-form">
+            <select id="msgKind" class="inline-select">
+              <option value="Instruction">紧急指令（合入前拦截提醒）</option>
+              <option value="Question">提问确认</option>
+              <option value="Reply">回复说明</option>
+              <option value="Notice">普通提醒</option>
+            </select>
+            <input id="msgContent" type="text" placeholder="发送消息、Ctrl+V 粘贴参考图或拖拽图片/文件到此处..." />
+            <button type="button" class="btn btn-sm" id="msgAddImgBtn" title="添加参考图 / 图片">🖼</button>
+            <button type="button" class="btn btn-sm" id="msgAddFileBtn" title="添加文件附件">📎</button>
+            <input id="msgAttImageInput" type="file" accept="image/*" multiple class="hidden" />
+            <input id="msgAttFileInput" type="file" multiple class="hidden" />
+            <button type="submit" class="btn btn-primary btn-sm" id="msgSendBtn">发送</button>
+          </form>
+        </div>
       </div>
       <div id="detailSlotRelations" class="stack-sm"></div>
       <div id="detailSlotCancel"></div>
@@ -281,11 +300,30 @@ function updateDynamicSlots(
     : '';
 
   const spansHtml = renderStageSpansSection(detail.stageSpans || []);
+  const taskAttachments = detail.attachments || [];
+  const isTerminal = ['Done', 'Cancelled'].includes(t.status);
+  const taskAttGalleryHtml = taskAttachments.length > 0
+    ? renderAttachmentGalleryHtml(taskAttachments, transport, { canDelete: !isTerminal })
+    : `<div class="text-muted" style="font-size:12px;">${isTerminal ? '该工单未附带图片或文件附件' : '暂无参考图或附件，可点击右上角按钮或直接拖拽图片/文件到此处添加'}</div>`;
 
   document.getElementById('detailSlotInfo')!.innerHTML = `
     <div class="section">
       <h3>需求描述</h3>
       <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
+    </div>
+    <div class="section" id="detailTaskAttSection">
+      <div class="section-head">
+        <h3>参考图与文件附件（${taskAttachments.length}）</h3>
+        ${!isTerminal ? `
+          <div class="action-bar">
+            <button type="button" class="btn btn-xs" id="detailAddImgBtn">🖼 添加图片</button>
+            <button type="button" class="btn btn-xs" id="detailAddFileBtn">📎 添加文件</button>
+            <input id="detailAttImgInput" type="file" accept="image/*" multiple class="hidden" />
+            <input id="detailAttFileInput" type="file" multiple class="hidden" />
+          </div>
+        ` : ''}
+      </div>
+      <div id="detailTaskAttGallery">${taskAttGalleryHtml}</div>
     </div>
     <div class="section">
       <h3>执行与 Git 信息</h3>
@@ -324,7 +362,9 @@ function updateDynamicSlots(
     ? '<button type="button" class="btn btn-sm" id="actAckMsgs">全部标为已确认</button>'
     : '';
 
-  document.getElementById('detailMsgList')!.innerHTML = (detail.messages || []).length > 0
+  const msgListEl = document.getElementById('detailMsgList')!;
+  const allMsgAttachments: TaskAttachment[] = [];
+  msgListEl.innerHTML = (detail.messages || []).length > 0
     ? detail.messages.map(m => {
         const sender = m.senderRole === 'User'
           ? '用户'
@@ -334,17 +374,32 @@ function updateDynamicSlots(
           : m.readAtUtc
             ? '<span class="tag">已送达</span>'
             : '<span class="tag tag-warn">未读</span>';
+        const msgAtts = m.attachments || [];
+        if (msgAtts.length > 0) {
+          allMsgAttachments.push(...msgAtts);
+        }
+        const msgAttHtml = msgAtts.length > 0
+          ? `<div class="msg-attachments">${renderAttachmentGalleryHtml(msgAtts, transport, { canDelete: false, compact: true })}</div>`
+          : '';
+        const bodyHtml = m.content
+          ? `<div class="msg-body">${esc(m.content)}</div>`
+          : (msgAtts.length > 0 ? '' : '<div class="msg-body text-muted">（空消息）</div>');
         return `
           <div class="msg-item ${m.readAtUtc ? '' : 'msg-unread'}">
             <div class="msg-head">
               <span><strong>${esc(sender)}</strong> · <span class="tag">${esc(MESSAGE_KIND_LABELS[m.kind] || m.kind)}</span> ${readTag}</span>
               <span class="text-muted">${formatTime(m.createdAtUtc)}</span>
             </div>
-            <div class="msg-body">${esc(m.content)}</div>
+            ${bodyHtml}
+            ${msgAttHtml}
           </div>
         `;
       }).join('')
     : '<div class="text-muted">暂无工单信箱消息</div>';
+
+  if (allMsgAttachments.length > 0) {
+    bindAttachmentInteractions(msgListEl, allMsgAttachments, transport);
+  }
 
   // 子单（拓扑分层 + 已归档子单折叠）与前置/下游关系槽
   const lookupMap = new Map<number, TaskItem>(ctx.allTasksById);
@@ -576,18 +631,106 @@ function bindStaticShellEvents(
   }
 
   const msgForm = document.getElementById('sendMsgForm') as HTMLFormElement | null;
+  const msgComposerWrap = document.getElementById('msgComposerWrap');
+  const msgPendingAttsEl = document.getElementById('msgPendingAtts');
+  const msgContentInput = document.getElementById('msgContent') as HTMLInputElement | null;
+  const msgAddImgBtn = document.getElementById('msgAddImgBtn');
+  const msgAddFileBtn = document.getElementById('msgAddFileBtn');
+  const msgImgInput = document.getElementById('msgAttImageInput') as HTMLInputElement | null;
+  const msgFileInput = document.getElementById('msgAttFileInput') as HTMLInputElement | null;
+
+  const getPendingList = () => pendingMsgAttachmentsByTask.get(taskId) || [];
+  const renderPendingMsgAtts = () => {
+    if (!msgPendingAttsEl) return;
+    const list = getPendingList();
+    msgPendingAttsEl.classList.toggle('hidden', list.length === 0 && msgUploadingCount === 0);
+    const uploadingBadge = msgUploadingCount > 0
+      ? `<span class="tag tag-wait">⏳ 正在上传 ${msgUploadingCount} 个附件...</span>`
+      : '';
+    msgPendingAttsEl.innerHTML = renderPendingAttachmentStripHtml(list, transport) + uploadingBadge;
+    bindAttachmentInteractions(msgPendingAttsEl, list, transport, {
+      onRemovePending: async (att) => {
+        const next = getPendingList().filter(a => a.id !== att.id);
+        pendingMsgAttachmentsByTask.set(taskId, next);
+        renderPendingMsgAtts();
+        await transport.deleteAttachment(att.id).catch(() => {});
+      }
+    });
+  };
+
+  const uploadMsgFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    msgUploadingCount += files.length;
+    renderPendingMsgAtts();
+    try {
+      const current = getPendingList();
+      const uploaded = await uploadFilesBatch(files, transport, {
+        maxCount: 10,
+        currentCount: current.length
+      });
+      if (uploaded.length > 0) {
+        pendingMsgAttachmentsByTask.set(taskId, [...current, ...uploaded]);
+        showToast(`已附加 ${uploaded.length} 个文件，点击发送即可发出`);
+      }
+    } catch (err) {
+      showToast(`附件上传失败：${(err as Error).message}`);
+    } finally {
+      msgUploadingCount = Math.max(0, msgUploadingCount - files.length);
+      renderPendingMsgAtts();
+    }
+  };
+
+  renderPendingMsgAtts();
+
+  if (msgAddImgBtn && msgImgInput) {
+    msgAddImgBtn.onclick = () => { msgImgInput.value = ''; msgImgInput.click(); };
+    msgImgInput.onchange = () => {
+      const files = msgImgInput.files ? Array.from(msgImgInput.files) : [];
+      if (files.length > 0) void uploadMsgFiles(files);
+    };
+  }
+  if (msgAddFileBtn && msgFileInput) {
+    msgAddFileBtn.onclick = () => { msgFileInput.value = ''; msgFileInput.click(); };
+    msgFileInput.onchange = () => {
+      const files = msgFileInput.files ? Array.from(msgFileInput.files) : [];
+      if (files.length > 0) void uploadMsgFiles(files);
+    };
+  }
+  if (msgComposerWrap) {
+    wireDropZone(msgComposerWrap, (files) => { void uploadMsgFiles(files); });
+  }
+  if (msgContentInput) {
+    msgContentInput.addEventListener('paste', (ev) => {
+      const pasted = extractFilesFromClipboard(ev.clipboardData);
+      if (pasted.length > 0) {
+        ev.preventDefault();
+        void uploadMsgFiles(pasted);
+      }
+    });
+  }
+
   if (msgForm) {
     msgForm.onsubmit = (ev) => {
       ev.preventDefault();
       void (async () => {
         try {
+          if (msgUploadingCount > 0) {
+            showToast('请等待附件上传完成后再发送');
+            return;
+          }
           const kind = (document.getElementById('msgKind') as HTMLSelectElement).value;
           const input = document.getElementById('msgContent') as HTMLInputElement;
           const content = input.value.trim();
-          if (!content) return;
-          await transport.sendMessage(taskId, content, kind);
+          const pending = getPendingList();
+          if (!content && pending.length === 0) {
+            showToast('请输入消息内容或添加图片/文件附件');
+            return;
+          }
+          await transport.sendMessage(taskId, content, kind, pending.map(a => a.id));
           input.value = '';
-          showToast('已写入工单信箱');
+          pendingMsgAttachmentsByTask.delete(taskId);
+          renderPendingMsgAtts();
+          showToast(pending.length > 0 ? `已发送消息（含 ${pending.length} 个附件）` : '已写入工单信箱');
           await callbacks.onRefresh();
         } catch (err) {
           showToast(`发送失败：${(err as Error).message}`);
@@ -611,7 +754,61 @@ function bindDynamicSlotEvents(
   };
 
   const editBtn = document.getElementById('actEdit');
-  if (editBtn) editBtn.onclick = () => callbacks.onEditTask(task);
+  if (editBtn) editBtn.onclick = () => callbacks.onEditTask(task, payload.detail.attachments || []);
+
+  const taskAttSection = document.getElementById('detailTaskAttSection');
+  const taskAttGallery = document.getElementById('detailTaskAttGallery');
+  const taskAttachments = payload.detail.attachments || [];
+  if (taskAttGallery && taskAttachments.length > 0) {
+    bindAttachmentInteractions(taskAttGallery, taskAttachments, transport, {
+      onDelete: async (att) => {
+        await transport.deleteAttachment(att.id);
+        showToast(`已移除附件：${att.fileName}`);
+        await callbacks.onRefresh();
+      }
+    });
+  }
+
+  const isTerminal = ['Done', 'Cancelled'].includes(task.status);
+  if (!isTerminal && taskAttSection) {
+    const uploadToTask = async (files: File[]) => {
+      if (files.length === 0) return;
+      try {
+        const uploaded = await uploadFilesBatch(files, transport, {
+          taskId: task.id,
+          maxCount: 50,
+          currentCount: taskAttachments.length
+        });
+        if (uploaded.length > 0) {
+          showToast(`已为工单 #${task.id} 添加 ${uploaded.length} 个附件`);
+          await callbacks.onRefresh();
+        }
+      } catch (err) {
+        showToast(`上传附件失败：${(err as Error).message}`);
+      }
+    };
+
+    wireDropZone(taskAttSection, (files) => { void uploadToTask(files); });
+
+    const addImgBtn = document.getElementById('detailAddImgBtn');
+    const addFileBtn = document.getElementById('detailAddFileBtn');
+    const imgInput = document.getElementById('detailAttImgInput') as HTMLInputElement | null;
+    const fileInput = document.getElementById('detailAttFileInput') as HTMLInputElement | null;
+    if (addImgBtn && imgInput) {
+      addImgBtn.onclick = () => { imgInput.value = ''; imgInput.click(); };
+      imgInput.onchange = () => {
+        const files = imgInput.files ? Array.from(imgInput.files) : [];
+        if (files.length > 0) void uploadToTask(files);
+      };
+    }
+    if (addFileBtn && fileInput) {
+      addFileBtn.onclick = () => { fileInput.value = ''; fileInput.click(); };
+      fileInput.onchange = () => {
+        const files = fileInput.files ? Array.from(fileInput.files) : [];
+        if (files.length > 0) void uploadToTask(files);
+      };
+    }
+  }
 
   const subBtn = document.getElementById('actCreateSub');
   if (subBtn) subBtn.onclick = () => callbacks.onCreateSubtask(task.id);

@@ -16,4 +16,7 @@ public sealed class UpdateTaskRequest
     public string? VerifyPreset { get; set; }
     public List<long>? DependencyIds { get; set; }
     public List<long>? TagIds { get; set; }
+    public List<string>? AttachmentIds { get; set; }
+    public List<string>? AddAttachmentPaths { get; set; }
+    public List<string>? RemoveAttachmentIds { get; set; }
 }

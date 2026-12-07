@@ -65,6 +65,16 @@ public sealed class BoardProjectConfig
         return Path.Combine(fullDir, BoardCoreConsts.DEFAULT_DATABASE_FILE_NAME);
     }
 
+    public string ResolveAttachmentsRootPath()
+    {
+        string baseDataDir = Path.IsPathRooted(DataDirectory)
+            ? DataDirectory
+            : Path.Combine(RepositoryRoot, DataDirectory);
+        string fullDir = Path.GetFullPath(Path.Combine(baseDataDir, AttachmentConsts.DEFAULT_ATTACHMENTS_SUBDIR));
+        Directory.CreateDirectory(fullDir);
+        return fullDir;
+    }
+
     public IReadOnlyList<string> ResolveVerifyCommands(string? verifyPreset)
     {
         if (string.Equals(verifyPreset, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))

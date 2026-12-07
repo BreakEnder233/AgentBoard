@@ -285,7 +285,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), resp);
     }
 
-    private sealed class FakeGitWorkspaceManager : IGitWorkspaceManager
+    internal sealed class FakeGitWorkspaceManager : IGitWorkspaceManager
     {
         public string? BaseHeadHash { get; set; } = "base0000000";
 
@@ -351,7 +351,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         }
     }
 
-    private sealed class FakeHarnessAdapter(string name) : IHarnessAdapter
+    internal sealed class FakeHarnessAdapter(string name) : IHarnessAdapter
     {
         public List<AdapterLaunchRequest> LaunchRequests { get; } = [];
         public string? SessionTitle { get; set; }

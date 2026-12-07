@@ -21,6 +21,7 @@ public sealed class BoardSnapshot
     public IReadOnlyList<TagItem> Tags { get; init; } = [];
     public IReadOnlyList<ScheduledTaskItem> ScheduledTasks { get; init; } = [];
     public IReadOnlyDictionary<long, int> UnreadMessageCounts { get; init; } = new Dictionary<long, int>();
+    public IReadOnlyDictionary<long, int> AttachmentCounts { get; init; } = new Dictionary<long, int>();
     public IReadOnlyDictionary<long, SubtaskProgressSummary> SubtaskProgressByTaskId { get; init; } = new Dictionary<long, SubtaskProgressSummary>();
     public IReadOnlyList<long> StaleSessionTaskIds { get; init; } = [];
     public IReadOnlyDictionary<long, SessionActivityStatus> SessionActivities { get; init; } = new Dictionary<long, SessionActivityStatus>();

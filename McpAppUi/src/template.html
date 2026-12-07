@@ -151,8 +151,23 @@
         </label>
         <label class="field">
           <span>需求说明与验收标准</span>
-          <textarea id="inDesc" rows="4" placeholder="写明目标、范围边界、涉及模块与验收标准"></textarea>
+          <textarea id="inDesc" rows="4" placeholder="写明目标、范围边界、涉及模块与验收标准（支持 Ctrl+V 直接粘贴参考图）"></textarea>
         </label>
+        <div class="field">
+          <div class="att-field-head">
+            <span>参考图与文件附件（子会话启动时自动获得本地路径，可用 read_file 读取）</span>
+            <div class="action-bar">
+              <button type="button" id="taskAddImgBtn" class="btn btn-xs">🖼 添加图片</button>
+              <button type="button" id="taskAddFileBtn" class="btn btn-xs">📎 添加文件</button>
+              <input id="taskAttImageInput" type="file" accept="image/*" multiple class="hidden" />
+              <input id="taskAttFileInput" type="file" multiple class="hidden" />
+            </div>
+          </div>
+          <div id="taskAttDropZone" class="att-drop-zone">
+            <div id="taskAttEmptyHint" class="text-muted" style="font-size:11.5px;">支持点击上方按钮、拖拽图片/文件到此处，或在需求框中 Ctrl+V 粘贴截图（单文件上限 25 MB）</div>
+            <div id="taskAttList" class="att-pending-strip"></div>
+          </div>
+        </div>
         <div class="field-row">
           <label class="field">
             <span>优先级 (0-1000)</span>
@@ -565,6 +580,26 @@
           <button type="button" id="confirmModalCancelBtn" class="btn btn-sm">取消</button>
           <button type="button" id="confirmModalOkBtn" class="btn btn-primary btn-sm">确定</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 图片灯箱预览弹层 -->
+  <div id="imageLightbox" class="overlay hidden" style="z-index:1250;">
+    <div class="lightbox-card">
+      <div class="panel-header">
+        <div style="min-width:0;flex:1;">
+          <h2 id="lightboxTitle" style="margin:0;font-size:14px;">图片预览</h2>
+          <div id="lightboxPath" class="mono text-muted" style="font-size:11px;margin-top:3px;word-break:break-all;"></div>
+        </div>
+        <div class="action-bar" style="flex-shrink:0;">
+          <button type="button" id="lightboxCopyPathBtn" class="btn btn-sm">📋 复制路径</button>
+          <button type="button" id="lightboxDownloadBtn" class="btn btn-sm">⬇ 下载原图</button>
+          <button type="button" id="closeLightboxBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightboxImage" class="lightbox-img" alt="图片预览" />
       </div>
     </div>
   </div>

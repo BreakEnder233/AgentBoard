@@ -1,10 +1,17 @@
 import type { BoardTransport } from '../transport';
-import type { BoardPayload, TagItem, TaskItem } from '../types';
+import type { BoardPayload, TagItem, TaskAttachment, TaskItem } from '../types';
 import { STATUS_LABELS, buildFlatTagTree, esc, showToast } from '../utils';
+import {
+  bindAttachmentInteractions,
+  extractFilesFromClipboard,
+  renderPendingAttachmentStripHtml,
+  uploadFilesBatch,
+  wireDropZone
+} from './attachmentWidgets';
 
 export interface TaskModalController {
   openCreate(boardState: BoardPayload, presetParentId?: number | null): void;
-  openEdit(boardState: BoardPayload, task: TaskItem): void;
+  openEdit(boardState: BoardPayload, task: TaskItem, initialAttachments?: TaskAttachment[]): void;
   close(): void;
 }
 
@@ -35,13 +42,85 @@ export function createTaskModal(
   const depSelectedChips = document.getElementById('depSelectedChips')!;
   const depPicker = document.getElementById('depPicker')!;
   const submitBtn = document.getElementById('submitTaskBtn')!;
+  const addImgBtn = document.getElementById('taskAddImgBtn')!;
+  const addFileBtn = document.getElementById('taskAddFileBtn')!;
+  const imgInput = document.getElementById('taskAttImageInput') as HTMLInputElement;
+  const fileInput = document.getElementById('taskAttFileInput') as HTMLInputElement;
+  const dropZone = document.getElementById('taskAttDropZone')!;
+  const attEmptyHint = document.getElementById('taskAttEmptyHint')!;
+  const attListEl = document.getElementById('taskAttList')!;
 
   let currentBoard: BoardPayload | null = null;
   let editingTask: TaskItem | null = null;
   let selectedDepIds = new Set<number>();
   let selectedTagIds = new Set<number>();
+  let draftAttachments: TaskAttachment[] = [];
+  let newlyUploadedIds = new Set<string>();
+  let uploadingCount = 0;
   let userTouchedModel = false;
   let userTouchedPreset = false;
+
+  const renderTaskAttachments = () => {
+    attEmptyHint.classList.toggle('hidden', draftAttachments.length > 0 || uploadingCount > 0);
+    const uploadingBadge = uploadingCount > 0
+      ? `<span class="tag tag-wait">⏳ 正在上传 ${uploadingCount} 个附件...</span>`
+      : '';
+    attListEl.innerHTML = renderPendingAttachmentStripHtml(draftAttachments, transport) + uploadingBadge;
+    bindAttachmentInteractions(attListEl, draftAttachments, transport, {
+      onRemovePending: async (att) => {
+        draftAttachments = draftAttachments.filter(a => a.id !== att.id);
+        renderTaskAttachments();
+        if (newlyUploadedIds.has(att.id)) {
+          newlyUploadedIds.delete(att.id);
+          await transport.deleteAttachment(att.id).catch(() => {});
+        }
+      }
+    });
+  };
+
+  const handleUploadFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    uploadingCount += files.length;
+    renderTaskAttachments();
+    try {
+      const uploaded = await uploadFilesBatch(files, transport, {
+        maxCount: 50,
+        currentCount: draftAttachments.length
+      });
+      for (const att of uploaded) {
+        draftAttachments.push(att);
+        newlyUploadedIds.add(att.id);
+      }
+      if (uploaded.length > 0) {
+        showToast(`已添加 ${uploaded.length} 个附件`);
+      }
+    } catch (err) {
+      showToast(`上传附件失败：${(err as Error).message}`);
+    } finally {
+      uploadingCount = Math.max(0, uploadingCount - files.length);
+      renderTaskAttachments();
+    }
+  };
+
+  addImgBtn.onclick = () => { imgInput.value = ''; imgInput.click(); };
+  addFileBtn.onclick = () => { fileInput.value = ''; fileInput.click(); };
+  imgInput.onchange = () => {
+    const files = imgInput.files ? Array.from(imgInput.files) : [];
+    if (files.length > 0) void handleUploadFiles(files);
+  };
+  fileInput.onchange = () => {
+    const files = fileInput.files ? Array.from(fileInput.files) : [];
+    if (files.length > 0) void handleUploadFiles(files);
+  };
+  wireDropZone(dropZone, (files) => { void handleUploadFiles(files); });
+  wireDropZone(inDesc, (files) => { void handleUploadFiles(files); });
+  inDesc.addEventListener('paste', (ev) => {
+    const pastedFiles = extractFilesFromClipboard(ev.clipboardData);
+    if (pastedFiles.length > 0) {
+      ev.preventDefault();
+      void handleUploadFiles(pastedFiles);
+    }
+  });
 
   const populateModelSelect = (adapterName: string, targetModel: string) => {
     if (!currentBoard) return;
@@ -253,6 +332,9 @@ export function createTaskModal(
     userTouchedPreset = false;
     selectedDepIds = new Set();
     selectedTagIds = new Set();
+    draftAttachments = [];
+    newlyUploadedIds = new Set();
+    uploadingCount = 0;
 
     titleEl.textContent = presetParentId ? `派发子工单（父工单 #${presetParentId}）` : '新建工单';
     submitBtn.textContent = '创建工单';
@@ -272,16 +354,20 @@ export function createTaskModal(
       boardState.config.defaultModel || 'pro',
       'default'
     );
+    renderTaskAttachments();
     modal.classList.remove('hidden');
     inTitle.focus();
   };
 
-  const openEdit = (boardState: BoardPayload, task: TaskItem) => {
+  const openEdit = (boardState: BoardPayload, task: TaskItem, initialAttachments?: TaskAttachment[]) => {
     editingTask = task;
     userTouchedModel = true;
     userTouchedPreset = true;
     selectedDepIds = new Set(task.dependencyIds || []);
     selectedTagIds = new Set(task.tagIds || []);
+    draftAttachments = initialAttachments ? [...initialAttachments] : [];
+    newlyUploadedIds = new Set();
+    uploadingCount = 0;
 
     titleEl.textContent = `编辑工单 #${task.id}`;
     submitBtn.textContent = '保存修改';
@@ -301,12 +387,34 @@ export function createTaskModal(
       task.model,
       task.verifyPreset
     );
+    renderTaskAttachments();
     modal.classList.remove('hidden');
+
+    if (!initialAttachments) {
+      const targetId = task.id;
+      void transport.getTask(targetId).then(res => {
+        if (editingTask?.id === targetId && res.detail.attachments) {
+          const addedByUser = draftAttachments.filter(a => newlyUploadedIds.has(a.id));
+          draftAttachments = [...res.detail.attachments, ...addedByUser];
+          renderTaskAttachments();
+        }
+      }).catch(() => {});
+    }
+  };
+
+  const cleanupUnsavedUploads = () => {
+    const ids = [...newlyUploadedIds];
+    newlyUploadedIds.clear();
+    for (const id of ids) {
+      void transport.deleteAttachment(id).catch(() => {});
+    }
   };
 
   const close = () => {
+    cleanupUnsavedUploads();
     modal.classList.add('hidden');
     editingTask = null;
+    draftAttachments = [];
   };
 
   document.getElementById('closeTaskModalBtn')!.onclick = close;
@@ -328,8 +436,14 @@ export function createTaskModal(
           await transport.saveModel(adapterName, resolvedModel, resolvedModel, '开单时保存的自定义模型');
         }
 
+        if (uploadingCount > 0) {
+          showToast('请等待附件上传完成后再提交');
+          return;
+        }
+
         const parentRaw = inParent.value;
         const parentTaskId = parentRaw ? Number(parentRaw) : undefined;
+        const attachmentIds = draftAttachments.map(a => a.id);
         const payload: Record<string, unknown> = {
           title: inTitle.value.trim(),
           description: inDesc.value.trim(),
@@ -340,7 +454,8 @@ export function createTaskModal(
           model: resolvedModel,
           verifyPreset: inPreset.value,
           dependencyIds: [...selectedDepIds],
-          tagIds: [...selectedTagIds]
+          tagIds: [...selectedTagIds],
+          attachmentIds
         };
 
         if (editingTask) {
@@ -354,11 +469,13 @@ export function createTaskModal(
             delete payload.dependencyIds;
           }
           await transport.updateTask(editingTask.id, payload);
+          newlyUploadedIds.clear();
           showToast(`工单 #${editingTask.id} 已保存修改`);
         } else {
           if (parentTaskId) payload.parentTaskId = parentTaskId;
           payload.publishImmediately = inPublish.checked;
           const created = await transport.createTask(payload);
+          newlyUploadedIds.clear();
           showToast(`已创建工单 #${created.id}`);
         }
 

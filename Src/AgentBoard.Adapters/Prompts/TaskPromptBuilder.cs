@@ -54,6 +54,40 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 任务需求");
         sb.AppendLine(string.IsNullOrWhiteSpace(task.Description) ? "（无额外描述，请按标题与代码上下文处理）" : task.Description);
 
+        if (detail.Attachments.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单附件与参考图");
+            sb.AppendLine("- 以下附件由工单创建者或设计师附带；如需查看参考图或文件内容，请直接使用文件读取工具（如 `read_file`）打开对应的本地绝对路径：");
+            foreach (TaskAttachment att in detail.Attachments)
+            {
+                string kindTag = att.IsImage ? "图片" : "文件";
+                string sizeText = FormatFileSize(att.SizeBytes);
+                string captionPart = string.IsNullOrWhiteSpace(att.Caption) ? string.Empty : $"（说明：{att.Caption}）";
+                sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{sizeText}，{att.MimeType}）{captionPart} — 路径：`{att.StoragePath}`");
+            }
+        }
+
+        List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();
+        if (unreadMessages.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单信箱未读消息（启动时已附带）");
+            foreach (TaskMessage msg in unreadMessages)
+            {
+                string sender = msg.SenderRole == Enum_MessageSenderRole.User
+                    ? "用户"
+                    : msg.FromTaskId.HasValue ? $"工单 #{msg.FromTaskId.Value}" : msg.SenderRole.ToString();
+                string contentText = string.IsNullOrWhiteSpace(msg.Content) ? "（仅附带附件）" : msg.Content;
+                sb.AppendLine($"- [消息#{msg.Id}][{msg.Kind}][{sender}] {contentText}");
+                foreach (TaskAttachment att in msg.Attachments)
+                {
+                    string kindTag = att.IsImage ? "图片" : "文件";
+                    sb.AppendLine($"  - 附件[{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}）— 路径：`{att.StoragePath}`（可直接用 `read_file` 读取）");
+                }
+            }
+        }
+
         if (tagPromptHints is not null && tagPromptHints.Count > 0)
         {
             sb.AppendLine();
@@ -217,6 +251,19 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 跨工单协同能力（按需使用）");
         sb.AppendLine($"- 如需拆分独立子任务（例如美术资源生成、独立前置模块），派发前先调用 `board_list_tasks(activeOnly=true)` 排查是否有改动同一模块的未完成工单（必要时填入 `dependencyIds` 避免并行冲突），再调用 `board_create_task(parentTaskId={task.Id}, publishImmediately=true, ...)` 派发子单，并调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[...], timeoutSeconds=300)` 进入限时等待（会临时释放执行槽，避免死锁）。");
         sb.AppendLine("- 可调用 `board_inspect_task_commits(taskId=...)` 检查相关工单的提交列表与改动文件。");
-        sb.AppendLine($"- 如发现未预期的需求歧义或耦合需紧急通知相关工单，可调用 `board_send_message(targetTaskId=..., fromTaskId={task.Id}, content=...)` 写入对方工单信箱；也可用 `board_list_messages(taskId={task.Id})` 查阅发给本工单的消息。");
+        sb.AppendLine($"- 如发现未预期的需求歧义或耦合需紧急通知相关工单，可调用 `board_send_message(targetTaskId=..., fromTaskId={task.Id}, content=..., attachmentPaths=[...])` 写入对方工单信箱（支持附带参考图或文件）；也可用 `board_list_messages(taskId={task.Id})` 查阅发给本工单的消息，若消息附带 `attachments` 可直接用 `read_file` 读取 `storagePath`。");
+    }
+
+    private static string FormatFileSize(long sizeBytes)
+    {
+        if (sizeBytes < 1024)
+        {
+            return $"{sizeBytes} B";
+        }
+        if (sizeBytes < 1024 * 1024)
+        {
+            return $"{sizeBytes / 1024.0:F1} KB";
+        }
+        return $"{sizeBytes / (1024.0 * 1024.0):F2} MB";
     }
 }

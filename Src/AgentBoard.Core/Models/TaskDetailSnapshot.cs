@@ -12,5 +12,6 @@ public sealed class TaskDetailSnapshot
     public required IReadOnlyList<TaskEvent> Events { get; init; }
     public IReadOnlyList<TaskStageSpan> StageSpans { get; init; } = [];
     public IReadOnlyList<TaskMessage> Messages { get; init; } = [];
+    public IReadOnlyList<TaskAttachment> Attachments { get; init; } = [];
     public int UnreadMessageCount { get; init; }
 }
