@@ -7,6 +7,7 @@ import {
   getBoardSnapshotRpc,
   runBoardActionRpc,
 } from "../shared/board";
+import { CreateTaskPanel } from "./create-task-panel";
 import { PerformancePlanPanel } from "./performance-panel";
 import { openExternal } from "./web";
 
@@ -50,6 +51,9 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
   const executeAction = useRpc(runBoardActionRpc);
   const [filter, setFilter] = useState<FilterKey>("all");
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const [createTaskOpen, setCreateTaskOpen] = useState(false);
+  const [archiveAllConfirmOpen, setArchiveAllConfirmOpen] = useState(false);
+  const [archiveIncludeCancelled, setArchiveIncludeCancelled] = useState(true);
   const [perfPanelOpen, setPerfPanelOpen] = useState(false);
   const [ffConfirmOpen, setFfConfirmOpen] = useState(false);
   const [ffCleanUntracked, setFfCleanUntracked] = useState(false);
@@ -64,8 +68,14 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
 
   const actionMutation = useMutation({
     mutationFn: executeAction,
-    onSuccess: (res) => {
+    onSuccess: (res, variables) => {
       setFeedback({ text: res.message, isError: !res.ok });
+      if (res.ok && variables.action === "create-task") {
+        setCreateTaskOpen(false);
+      }
+      if (res.ok && variables.action === "archive-batch") {
+        setArchiveAllConfirmOpen(false);
+      }
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "snapshot"] });
     },
     onError: (err) => {
@@ -122,6 +132,23 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
     [allTasks, filter],
   );
 
+  const doneTaskIds = useMemo(
+    () => allTasks.filter((t) => t.status === "Done").map((t) => t.id),
+    [allTasks],
+  );
+  const cancelledTaskIds = useMemo(
+    () => allTasks.filter((t) => t.status === "Cancelled").map((t) => t.id),
+    [allTasks],
+  );
+  const allArchivableTaskIds = useMemo(
+    () => [...doneTaskIds, ...cancelledTaskIds],
+    [doneTaskIds, cancelledTaskIds],
+  );
+  const pendingArchiveIds = useMemo(
+    () => (archiveIncludeCancelled || doneTaskIds.length === 0 ? allArchivableTaskIds : doneTaskIds),
+    [archiveIncludeCancelled, doneTaskIds, allArchivableTaskIds],
+  );
+
   const colors = theme.colors;
   const pad = layout.compact ? 12 : 20;
   const maxCpu = Math.max(1, data?.totalLogicalProcessors ?? 16);
@@ -155,6 +182,20 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
 
           {data?.online ? (
             <>
+              <SmallButton
+                label={createTaskOpen ? "收起新建" : "+ 新建工单"}
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() => setCreateTaskOpen((v) => !v)}
+              />
+              {allArchivableTaskIds.length > 0 ? (
+                <SmallButton
+                  label={`全部归档 (${allArchivableTaskIds.length})`}
+                  disabled={actionMutation.isPending}
+                  theme={theme}
+                  onPress={() => setArchiveAllConfirmOpen((v) => !v)}
+                />
+              ) : null}
               <SmallButton
                 label={data.dispatchPaused ? "恢复派发" : "暂停派发"}
                 disabled={actionMutation.isPending}
@@ -300,6 +341,68 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
               })
             }
           />
+        </View>
+      ) : null}
+
+      {data?.online && createTaskOpen ? (
+        <CreateTaskPanel
+          snapshot={data}
+          theme={theme}
+          compact={layout.compact}
+          busy={actionMutation.isPending}
+          onCancel={() => setCreateTaskOpen(false)}
+          onSubmit={(createTask) =>
+            actionMutation.mutate({
+              action: "create-task",
+              createTask,
+            })
+          }
+        />
+      ) : null}
+
+      {data?.online && archiveAllConfirmOpen && allArchivableTaskIds.length > 0 ? (
+        <View
+          style={{
+            padding: 12,
+            borderRadius: 8,
+            backgroundColor: colors.surface1,
+            borderWidth: 1,
+            borderColor: colors.foreground,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+            确认全部归档 {pendingArchiveIds.length} 条已结束工单？
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            将把所选工单（含关联子单与会话）移入归档箱，当前共有已完成 {doneTaskIds.length} 条、已撤销 {cancelledTaskIds.length} 条。
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            {doneTaskIds.length > 0 && cancelledTaskIds.length > 0 ? (
+              <SmallButton
+                label={archiveIncludeCancelled ? `☑ 同时归档已撤销工单 (${cancelledTaskIds.length})` : `☐ 同时归档已撤销工单 (${cancelledTaskIds.length})`}
+                theme={theme}
+                onPress={() => setArchiveIncludeCancelled((v) => !v)}
+              />
+            ) : (
+              <View />
+            )}
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <SmallButton label="取消" theme={theme} onPress={() => setArchiveAllConfirmOpen(false)} />
+              <SmallButton
+                label={`确认归档 (${pendingArchiveIds.length})`}
+                disabled={actionMutation.isPending || pendingArchiveIds.length === 0}
+                theme={theme}
+                onPress={() =>
+                  actionMutation.mutate({
+                    action: "archive-batch",
+                    taskIds: pendingArchiveIds,
+                    archived: true,
+                  })
+                }
+              />
+            </View>
+          </View>
         </View>
       ) : null}
 

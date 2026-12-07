@@ -80,6 +80,36 @@ export const performancePlanSnapshotSchema = z.object({
 
 export type PerformancePlanSnapshot = z.infer<typeof performancePlanSnapshotSchema>;
 
+export const boardAdapterSchema = z.object({
+  name: z.string(),
+  isAvailable: z.boolean(),
+});
+
+export type BoardAdapter = z.infer<typeof boardAdapterSchema>;
+
+export const boardModelOptionSchema = z.object({
+  modelId: z.string(),
+  displayName: z.string(),
+});
+
+export type BoardModelOption = z.infer<typeof boardModelOptionSchema>;
+
+export const createTaskInputSchema = z.object({
+  title: z.string(),
+  description: z.string(),
+  executionMode: z.enum(["AutoImplement", "PlanOnly"]),
+  priority: z.number(),
+  autoMerge: z.boolean(),
+  adapterName: z.string(),
+  model: z.string(),
+  verifyPreset: z.string().optional(),
+  parentTaskId: z.number().nullable().optional(),
+  dependencyIds: z.array(z.number()).optional(),
+  publishImmediately: z.boolean(),
+});
+
+export type CreateTaskInput = z.infer<typeof createTaskInputSchema>;
+
 export const boardSnapshotOutputSchema = z.object({
   online: z.boolean(),
   serverUrl: z.string(),
@@ -102,6 +132,10 @@ export const boardSnapshotOutputSchema = z.object({
   testQueuedCount: z.number(),
   defaultAdapter: z.string(),
   defaultModel: z.string(),
+  autoMergeByDefault: z.boolean(),
+  verifyPresets: z.array(z.string()),
+  adapters: z.array(boardAdapterSchema),
+  modelsByAdapter: z.record(z.string(), z.array(boardModelOptionSchema)),
   tasks: z.array(boardTaskSchema),
   performancePlan: performancePlanSnapshotSchema.nullable(),
 });
@@ -118,6 +152,8 @@ export const runBoardActionRpc = defineRpc({
   name: "board.action",
   input: z.object({
     action: z.enum([
+      "create-task",
+      "archive-batch",
       "publish",
       "approve-plan",
       "retry",
@@ -137,6 +173,9 @@ export const runBoardActionRpc = defineRpc({
       "perf-apply-template",
     ]),
     taskId: z.number().optional(),
+    taskIds: z.array(z.number()).optional(),
+    archived: z.boolean().optional(),
+    createTask: createTaskInputSchema.optional(),
     dispatchPaused: z.boolean().optional(),
     queuesPaused: z.boolean().optional(),
     maxConcurrency: z.number().optional(),

@@ -1,5 +1,7 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type {
+  BoardAdapter,
+  BoardModelOption,
   BoardSnapshotOutput,
   BoardTask,
   PerformancePlanEvent,
@@ -57,6 +59,49 @@ function asNumberArray(value: unknown): number[] {
     return [];
   }
   return value.filter((item): item is number => typeof item === "number" && Number.isFinite(item));
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+function parseAdapters(raw: unknown): BoardAdapter[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => ({
+      name: asString(item.name),
+      isAvailable: asBoolean(item.isAvailable, true),
+    }))
+    .filter((item) => item.name.length > 0);
+}
+
+function parseModelsByAdapter(raw: unknown): Record<string, BoardModelOption[]> {
+  if (!raw || typeof raw !== "object") {
+    return {};
+  }
+  const result: Record<string, BoardModelOption[]> = {};
+  for (const [adapterName, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) {
+      continue;
+    }
+    result[adapterName] = list
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map((item) => {
+        const modelId = asString(item.modelId);
+        return {
+          modelId,
+          displayName: asString(item.displayName, modelId),
+        };
+      })
+      .filter((item) => item.modelId.length > 0);
+  }
+  return result;
 }
 
 function parseTask(raw: unknown): BoardTask | null {
@@ -217,6 +262,10 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
       testQueuedCount: testQueued,
       defaultAdapter: asString(config.defaultAdapter, "paseo"),
       defaultModel: asString(config.defaultModel, "pro"),
+      autoMergeByDefault: asBoolean(config.autoMergeByDefault, true),
+      verifyPresets: asStringArray(config.verifyPresets),
+      adapters: parseAdapters(data.adapters),
+      modelsByAdapter: parseModelsByAdapter(data.modelsByAdapter),
       tasks,
       performancePlan: parsePerformancePlan(data.performancePlan),
     };
@@ -236,6 +285,57 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     let defaultOkMessage = "操作已执行。";
 
     switch (input.action) {
+      case "create-task": {
+        const req = input.createTask;
+        const title = req?.title.trim() ?? "";
+        if (!req || title.length === 0) {
+          return { ok: false, message: "请输入工单标题。" };
+        }
+        const model = req.model.trim();
+        if (model.length === 0) {
+          return { ok: false, message: "请输入或选择有效的模型 ID。" };
+        }
+        url = `${serverUrl}/api/tasks`;
+        method = "POST";
+        const payload: Record<string, unknown> = {
+          title,
+          description: req.description.trim(),
+          executionMode: req.executionMode,
+          priority: Math.round(req.priority),
+          autoMerge: req.autoMerge,
+          adapterName: req.adapterName.trim(),
+          model,
+          publishImmediately: req.publishImmediately,
+          dependencyIds: req.dependencyIds ?? [],
+          tagIds: [],
+        };
+        if (req.verifyPreset && req.verifyPreset.trim().length > 0) {
+          payload.verifyPreset = req.verifyPreset.trim();
+        }
+        if (typeof req.parentTaskId === "number" && req.parentTaskId > 0) {
+          payload.parentTaskId = Math.round(req.parentTaskId);
+        }
+        body = JSON.stringify(payload);
+        defaultOkMessage = "已创建工单。";
+        break;
+      }
+
+      case "archive-batch": {
+        const taskIds = (input.taskIds ?? []).filter((id) => Number.isFinite(id) && id > 0);
+        if (taskIds.length === 0) {
+          return { ok: false, message: "没有可归档的工单。" };
+        }
+        url = `${serverUrl}/api/tasks/archive-batch`;
+        method = "POST";
+        body = JSON.stringify({
+          taskIds,
+          archived: input.archived ?? true,
+        });
+        timeoutMs = 15000;
+        defaultOkMessage = `已归档 ${taskIds.length} 条工单。`;
+        break;
+      }
+
       case "toggle-dispatch":
       case "update-runtime": {
         url = `${serverUrl}/api/runtime`;
@@ -362,6 +462,12 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     if (parsed && typeof parsed.message === "string" && parsed.message.trim().length > 0) {
       return { ok: true, message: parsed.message };
     }
+    if (input.action === "create-task" && parsed && typeof parsed.id === "number" && parsed.id > 0) {
+      return { ok: true, message: `已创建工单 #${parsed.id}。` };
+    }
+    if (input.action === "archive-batch" && parsed && typeof parsed.archivedTaskCount === "number") {
+      return { ok: true, message: `已归档 ${parsed.archivedTaskCount} 条工单。` };
+    }
     if (parsed && parsed.record && typeof parsed.record === "object") {
       const rec = parsed.record as Record<string, unknown>;
       const presetName = asString(rec.presetName);
@@ -405,6 +511,10 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     testQueuedCount: 0,
     defaultAdapter: "paseo",
     defaultModel: "pro",
+    autoMergeByDefault: true,
+    verifyPresets: [],
+    adapters: [],
+    modelsByAdapter: {},
     tasks: [],
     performancePlan: null,
   };
