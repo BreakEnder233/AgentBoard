@@ -13,8 +13,69 @@ import type {
 } from "../shared/board";
 
 const DEFAULT_AGENTBOARD_URL = "http://127.0.0.1:18490";
+const AGENTBOARD_MCP_SERVER_NAME = "agent-board";
+const SUPPORTED_MCP_PROVIDER_PREFIXES = ["antigravity", "claude", "codex", "opencode", "omp"];
 
 declare const process: { env: Record<string, string | undefined> };
+
+export interface AgentOpenHookRequest {
+  provider: string;
+  background?: boolean;
+  purpose?: string;
+  mcpServers?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+function isSupportedMcpProvider(provider: string): boolean {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  return SUPPORTED_MCP_PROVIDER_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}-`) || normalized.startsWith(`${prefix}:`),
+  );
+}
+
+export async function injectAgentBoardMcp({ request }: { request: AgentOpenHookRequest }) {
+  if (request.purpose === "history" || request.background) {
+    return;
+  }
+  if (!isSupportedMcpProvider(request.provider)) {
+    return;
+  }
+  const existingServers = request.mcpServers ?? {};
+  if (Object.prototype.hasOwnProperty.call(existingServers, AGENTBOARD_MCP_SERVER_NAME)) {
+    return;
+  }
+
+  const serverUrl = getServerUrl();
+  try {
+    const probe = await fetchWithTimeout(
+      `${serverUrl}/api/board`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      },
+      800,
+    );
+    if (!probe.ok) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  return {
+    ...request,
+    mcpServers: {
+      ...existingServers,
+      [AGENTBOARD_MCP_SERVER_NAME]: {
+        type: "http",
+        url: `${serverUrl}/mcp`,
+      },
+    },
+  };
+}
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
   const controller = new AbortController();

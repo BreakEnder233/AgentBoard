@@ -154,6 +154,54 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.False(capsEl.GetProperty("supportsDynamicModelSync").GetBoolean());
     }
 
+    // 行为: AgentBoard/Antigravity MCP 插件配置应为所有对模型可见的工具显式开启 eager 直载，避免懒加载导致 AI 漏感知
+    [Fact]
+    public void AntigravityMcpConfig_MarksAllModelVisibleToolsEager_AndExcludesAppOnlyTools()
+    {
+        IReadOnlyList<string> modelVisibleTools = McpToolCatalog.GetModelVisibleToolNames();
+        Assert.Contains("open_agent_board", modelVisibleTools);
+        Assert.Contains("board_list_tasks", modelVisibleTools);
+        Assert.Contains("board_create_task", modelVisibleTools);
+        Assert.Contains("board_run_tests", modelVisibleTools);
+        Assert.DoesNotContain("board_get_snapshot", modelVisibleTools);
+        Assert.DoesNotContain("board_approve_plan", modelVisibleTools);
+
+        string repoRoot = ResolveRepoRoot();
+        string templatePath = Path.Combine(repoRoot, "plugin", "mcp_config.template.json");
+        Assert.True(File.Exists(templatePath), $"找不到模板文件：{templatePath}");
+
+        using JsonDocument templateDoc = JsonDocument.Parse(File.ReadAllText(templatePath));
+        JsonElement toolsObj = templateDoc.RootElement
+            .GetProperty("mcpServers")
+            .GetProperty("agent-board")
+            .GetProperty("tools");
+
+        foreach (string toolName in modelVisibleTools)
+        {
+            Assert.True(toolsObj.TryGetProperty(toolName, out JsonElement toolCfg), $"mcp_config.template.json 缺少 tools.{toolName}");
+            Assert.True(toolCfg.TryGetProperty("eager", out JsonElement eagerEl) && eagerEl.GetBoolean(), $"mcp_config.template.json 中 tools.{toolName}.eager 必须为 true");
+        }
+
+        string installScriptPath = Path.Combine(repoRoot, "Install.ps1");
+        string installScript = File.ReadAllText(installScriptPath);
+        Assert.Contains("--print-mcp-tools", installScript, StringComparison.Ordinal);
+        Assert.Contains("eager = $true", installScript, StringComparison.Ordinal);
+    }
+
+    private static string ResolveRepoRoot()
+    {
+        DirectoryInfo? dir = new(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "AgentBoard.sln")))
+            {
+                return dir.FullName;
+            }
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("无法从测试输出目录定位 AgentBoard 仓库根目录。");
+    }
+
     private static JsonElement ParseJson(string json)
     {
         using JsonDocument doc = JsonDocument.Parse(json);

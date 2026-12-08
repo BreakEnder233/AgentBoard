@@ -19,6 +19,51 @@ public static class McpToolCatalog
         return AttachRepoIdSchemaProperty(BuildRawToolDefinitions());
     }
 
+    /// <summary>
+    /// 返回所有对 AI 模型可见（非 app-only）的 MCP 工具名称列表，供 Antigravity mcp_config.json 配置 eager=true 使用。
+    /// </summary>
+    public static IReadOnlyList<string> GetModelVisibleToolNames()
+    {
+        IReadOnlyList<object> rawTools = BuildRawToolDefinitions();
+        List<string> names = new(rawTools.Count);
+        foreach (object tool in rawTools)
+        {
+            JsonNode? node = JsonSerializer.SerializeToNode(tool);
+            if (node is not JsonObject obj)
+            {
+                continue;
+            }
+
+            string? name = obj["name"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(name) || IsAppOnlyTool(obj))
+            {
+                continue;
+            }
+
+            names.Add(name);
+        }
+
+        return names;
+    }
+
+    private static bool IsAppOnlyTool(JsonObject toolObject)
+    {
+        if (toolObject["_meta"]?["ui"]?["visibility"] is not JsonArray visibility)
+        {
+            return false;
+        }
+
+        foreach (JsonNode? entry in visibility)
+        {
+            if (string.Equals(entry?.GetValue<string>(), "app", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static IReadOnlyList<object> AttachRepoIdSchemaProperty(IReadOnlyList<object> rawTools)
     {
         List<object> enriched = new(rawTools.Count);

@@ -166,6 +166,92 @@ function Stop-AgentBoardDaemons {
     }
 }
 
+function Resolve-PaseoCommandPath {
+    $paseoCmd = Get-Command 'paseo' -ErrorAction SilentlyContinue
+    if ($null -ne $paseoCmd -and -not [string]::IsNullOrWhiteSpace($paseoCmd.Source))
+    {
+        return $paseoCmd.Source
+    }
+
+    $paseoAppLocal = Join-Path $env:LOCALAPPDATA 'Programs\Paseo\resources\bin\paseo.cmd'
+    if (Test-Path -LiteralPath $paseoAppLocal)
+    {
+        return $paseoAppLocal
+    }
+
+    return $null
+}
+
+function Get-AntigravityEagerMcpTools {
+    param([string]$ServerDllPath)
+
+    $toolNames = @()
+    if (-not [string]::IsNullOrWhiteSpace($ServerDllPath) -and (Test-Path -LiteralPath $ServerDllPath -PathType Leaf))
+    {
+        try
+        {
+            $rawJson = (& dotnet $ServerDllPath --print-mcp-tools 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($rawJson))
+            {
+                $parsed = $rawJson | ConvertFrom-Json
+                if ($null -ne $parsed)
+                {
+                    $toolNames = @($parsed | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                }
+            }
+        }
+        catch
+        {
+            $toolNames = @()
+        }
+    }
+
+    if ($toolNames.Count -eq 0)
+    {
+        $toolNames = @(
+            'open_agent_board',
+            'board_manage_adapter',
+            'board_list_tasks',
+            'board_get_task',
+            'board_create_task',
+            'board_create_task_batch',
+            'board_attach_session',
+            'board_update_task',
+            'board_complete_task',
+            'board_bind_wait_session',
+            'board_switch_to_new_session',
+            'board_publish_task',
+            'board_cancel_task',
+            'board_submit_plan',
+            'board_start_implementation',
+            'board_submit_for_merge',
+            'board_archive_task',
+            'board_report_blocked',
+            'board_manage_tags',
+            'board_list_models',
+            'board_wait_tasks',
+            'board_inspect_task_commits',
+            'board_send_message',
+            'board_manage_attachments',
+            'board_list_messages',
+            'board_force_wake',
+            'board_get_timeline',
+            'board_manage_schedules',
+            'board_run_tests',
+            'board_get_test_queue',
+            'board_get_logs',
+            'board_manage_repositories'
+        )
+    }
+
+    $toolsMap = [ordered]@{}
+    foreach ($toolName in $toolNames)
+    {
+        $toolsMap[$toolName] = [ordered]@{ eager = $true }
+    }
+    return $toolsMap
+}
+
 function Resolve-TargetHarnesses {
     param([string]$HarnessSpec, [string]$AgPluginDir, [string]$DshDir)
     $spec = if ([string]::IsNullOrWhiteSpace($HarnessSpec)) { 'auto' } else { $HarnessSpec.Trim().ToLowerInvariant() }
@@ -198,9 +284,7 @@ function Resolve-TargetHarnesses {
         $detected += 'dsh'
     }
 
-    $paseoCmd = Get-Command 'paseo' -ErrorAction SilentlyContinue
-    $paseoAppLocal = Join-Path $env:LOCALAPPDATA 'Programs\Paseo\resources\bin\paseo.cmd'
-    if (($null -ne $paseoCmd) -or (Test-Path -LiteralPath $paseoAppLocal) -or (Test-Path -LiteralPath (Join-Path $HOME '.paseo')))
+    if ($null -ne (Resolve-PaseoCommandPath) -or (Test-Path -LiteralPath (Join-Path $HOME '.paseo')))
     {
         $detected += 'paseo'
     }
@@ -565,16 +649,18 @@ try
                     Copy-Item -Path $item.FullName -Destination (Join-Path $AntigravityPluginDir $item.Name) -Recurse -Force
                 }
 
+                $eagerTools = Get-AntigravityEagerMcpTools -ServerDllPath $serverDll
                 $agMcpObj = [ordered]@{
                     mcpServers = [ordered]@{
                         'agent-board' = [ordered]@{
                             command = 'dotnet'
                             args = $stdioArgs
+                            tools = $eagerTools
                         }
                     }
                 }
                 Write-Utf8NoBomFile -Path (Join-Path $AntigravityPluginDir 'mcp_config.json') -Content (($agMcpObj | ConvertTo-Json -Depth 10) + "`n")
-                Write-Host "  [Antigravity] 已同步插件并生成本机 mcp_config.json => $AntigravityPluginDir" -ForegroundColor Green
+                Write-Host "  [Antigravity] 已同步插件并生成本机 mcp_config.json（已启用 $($eagerTools.Count) 个工具 Eager 直载）=> $AntigravityPluginDir" -ForegroundColor Green
             }
             'dsh' {
                 $dshInstallScript = Join-Path $agentBoardRoot 'dsh-agent-board\InstallLocal.ps1'
@@ -590,7 +676,35 @@ try
             }
             'paseo' {
                 $paseoPluginDir = Join-Path $agentBoardRoot 'paseo-agent-board'
-                Write-Host "  [Paseo] 插件目录已就绪：$paseoPluginDir（在 Paseo 插件设置中添加该本地目录即可；自定义端口时配置 AGENTBOARD_SERVER_URL=$normalizedUrl）。" -ForegroundColor Green
+                $paseoExe = Resolve-PaseoCommandPath
+                $reloadedPaseoPlugin = $false
+                if (-not [string]::IsNullOrWhiteSpace($paseoExe))
+                {
+                    try
+                    {
+                        $pluginListOut = (& $paseoExe plugin ls 2>$null | Out-String)
+                        if ($LASTEXITCODE -eq 0 -and $pluginListOut -match '\bpaseo-agent-board\b')
+                        {
+                            & $paseoExe plugin reload paseo-agent-board 2>$null | Out-Null
+                            if ($LASTEXITCODE -eq 0)
+                            {
+                                $reloadedPaseoPlugin = $true
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        $reloadedPaseoPlugin = $false
+                    }
+                }
+                if ($reloadedPaseoPlugin)
+                {
+                    Write-Host "  [Paseo] 插件目录已就绪并已热重载 paseo-agent-board：$paseoPluginDir" -ForegroundColor Green
+                }
+                else
+                {
+                    Write-Host "  [Paseo] 插件目录已就绪：$paseoPluginDir（在 Paseo 插件设置中添加该本地目录即可；自定义端口时配置 AGENTBOARD_SERVER_URL=$normalizedUrl）。" -ForegroundColor Green
+                }
             }
             'claude-code' {
                 if ($null -ne (Get-Command 'claude' -ErrorAction SilentlyContinue))

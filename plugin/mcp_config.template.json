@@ -8,7 +8,105 @@
         "--auto-start",
         "--server-url",
         "{{SERVER_URL}}"
-      ]
+      ],
+      "tools": {
+        "open_agent_board": {
+          "eager": true
+        },
+        "board_manage_adapter": {
+          "eager": true
+        },
+        "board_list_tasks": {
+          "eager": true
+        },
+        "board_get_task": {
+          "eager": true
+        },
+        "board_create_task": {
+          "eager": true
+        },
+        "board_create_task_batch": {
+          "eager": true
+        },
+        "board_attach_session": {
+          "eager": true
+        },
+        "board_update_task": {
+          "eager": true
+        },
+        "board_complete_task": {
+          "eager": true
+        },
+        "board_bind_wait_session": {
+          "eager": true
+        },
+        "board_switch_to_new_session": {
+          "eager": true
+        },
+        "board_publish_task": {
+          "eager": true
+        },
+        "board_cancel_task": {
+          "eager": true
+        },
+        "board_submit_plan": {
+          "eager": true
+        },
+        "board_start_implementation": {
+          "eager": true
+        },
+        "board_submit_for_merge": {
+          "eager": true
+        },
+        "board_archive_task": {
+          "eager": true
+        },
+        "board_report_blocked": {
+          "eager": true
+        },
+        "board_manage_tags": {
+          "eager": true
+        },
+        "board_list_models": {
+          "eager": true
+        },
+        "board_wait_tasks": {
+          "eager": true
+        },
+        "board_inspect_task_commits": {
+          "eager": true
+        },
+        "board_send_message": {
+          "eager": true
+        },
+        "board_manage_attachments": {
+          "eager": true
+        },
+        "board_list_messages": {
+          "eager": true
+        },
+        "board_force_wake": {
+          "eager": true
+        },
+        "board_get_timeline": {
+          "eager": true
+        },
+        "board_manage_schedules": {
+          "eager": true
+        },
+        "board_run_tests": {
+          "eager": true
+        },
+        "board_get_test_queue": {
+          "eager": true
+        },
+        "board_get_logs": {
+          "eager": true
+        },
+        "board_manage_repositories": {
+          "eager": true
+        }
+      }
     }
   }
 }

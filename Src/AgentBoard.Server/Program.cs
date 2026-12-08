@@ -14,6 +14,13 @@ using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 
+if (args.Contains("--print-mcp-tools", StringComparer.OrdinalIgnoreCase))
+{
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(McpToolCatalog.GetModelVisibleToolNames()));
+    Environment.Exit(0);
+    return;
+}
+
 if (args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase))
 {
     string serverUrl = ResolveCliServerUrl(args);
