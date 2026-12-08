@@ -1,3 +1,11 @@
 - insert:
     - id: dsh-agent-board
       name: 'dsh-agent-board'
+    - id: mcp-agent-board
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: agent-board
+        transport: streamable-http
+        url: 'http://127.0.0.1:18490/mcp'
+        toolCallTimeoutMs: 600000
+        failOnStartupError: false

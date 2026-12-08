@@ -1,10 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { createDshBridge } from '../lib/dsh-bridge.js';
 import { createBridgeRouteHandler, createControlRouteHandlers } from '../lib/bridge-routes.js';
 import { createBoardRegistrar } from '../lib/board-registrar.js';
+import { createMcpStatusTracker } from '../lib/mcp-status.js';
 import { createUiProxyHandler, rewriteIndexHtml } from '../lib/ui-proxy.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
 
 /**
  * 启动临时 HTTP 服务器并自动监听本机随机端口。
@@ -411,15 +419,20 @@ test('ui-proxy: 重写 index.html 路径、透明转发 SSE 并在上游离线�
   }
 });
 
-test('index: apply(ctx) 仅顶层注入 webServer、注册路由与子作用域 MCP 且卸载自动清理', async () => {
+test('index: 路由遵循 DSH 无尾斜杠 prefix 匹配规则且卸载自动清理', async () => {
   const plugin = await import('../lib/index.js');
   assert.equal(plugin.name, 'dsh-agent-board');
   assert.deepEqual(plugin.inject, ['webServer']);
 
   const registeredRoutes = [];
   let disposedRouteCount = 0;
-  const mcpCalls = [];
   const cleanups = [];
+
+  // 模拟 DSH webServer 真实路由匹配逻辑：prefix 为 pathname === p || pathname.startsWith(p + '/')
+  const matchDshRoute = (pathname) => registeredRoutes.find((route) => {
+    if (route.kind === 'exact') return pathname === route.path;
+    return pathname === route.path || pathname.startsWith(`${route.path}/`);
+  });
 
   const mockCtx = {
     webServer: {
@@ -437,32 +450,183 @@ test('index: apply(ctx) 仅顶层注入 webServer、注册路由与子作用域 
       const dispose = fn();
       if (typeof dispose === 'function') cleanups.push(dispose);
     },
-    inject(deps, cb) {
-      if (Array.isArray(deps) && deps.includes('mcpManager')) {
-        cb({
-          mcpManager: {
-            register(name, opts) {
-              mcpCalls.push({ name, opts });
-              return () => {};
-            },
-          },
-          effect(fn) {
-            const dispose = fn();
-            if (typeof dispose === 'function') cleanups.push(dispose);
-          },
-        });
-      }
-    },
   };
 
   plugin.apply(mockCtx);
-  assert.equal(registeredRoutes.length, 5);
-  assert.equal(mcpCalls.length, 1);
-  assert.equal(mcpCalls[0].name, 'agent-board');
-  assert.equal(mcpCalls[0].opts.transport, 'streamable-http');
-  assert.match(mcpCalls[0].opts.url, /\/mcp$/);
+  assert.equal(registeredRoutes.length, 4);
+
+  // 所有 prefix 路由严禁以斜杠结尾，避免 DSH 拼出 "...//" 导致子资源 401
+  for (const route of registeredRoutes.filter((r) => r.kind === 'prefix')) {
+    assert.ok(!route.path.endsWith('/'), `prefix 路由不应带尾斜杠：${route.path}`);
+  }
+
+  for (const targetPath of [
+    '/api/agent-board/ui',
+    '/api/agent-board/ui/',
+    '/api/agent-board/ui/app.js',
+    '/api/agent-board/ui/api/board',
+    '/api/agent-board/ui/api/events',
+    '/api/agent-board/bridge/health',
+    '/api/agent-board/status',
+    '/api/agent-board/reconnect',
+  ]) {
+    assert.ok(matchDshRoute(targetPath), `路径应命中插件路由：${targetPath}`);
+  }
 
   for (const fn of cleanups) fn();
-  assert.equal(disposedRouteCount, 5);
+  assert.equal(disposedRouteCount, 4);
+});
+
+test('mcp-status: 识别 dsh-mcp-client、失败诊断与无 mcpManager 时显式报错不静默', () => {
+  const cfg = { serverUrl: 'http://127.0.0.1:18490' };
+
+  // 1. 宿主既无 dsh-mcp-client 也无 mcpManager：不得静默返回 error=null
+  const missingCtx = {
+    get: () => null,
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const missingTracker = createMcpStatusTracker(missingCtx, cfg);
+  missingTracker.start();
+  const missingStatus = missingTracker.getStatus();
+  assert.equal(missingStatus.registered, false);
+  assert.equal(missingStatus.state, 'unmounted');
+  assert.ok(typeof missingStatus.error === 'string' && missingStatus.error.includes('mcp-agent-board'));
+
+  // 2. 通过 cordis.patch.yml 挂载 @deepseek-ai/dsh-mcp-client 且活跃
+  const activeCtx = {
+    get: (key) => (key === 'loader'
+      ? {
+          entries: new Map([
+            ['mcp-agent-board', {
+              id: 'mcp-agent-board',
+              options: {
+                name: '@deepseek-ai/dsh-mcp-client',
+                config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
+              },
+              fork: { status: 2, active: true },
+            }],
+          ]),
+        }
+      : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const activeTracker = createMcpStatusTracker(activeCtx, cfg);
+  activeTracker.start();
+  const activeStatus = activeTracker.getStatus();
+  assert.equal(activeStatus.registered, true);
+  assert.equal(activeStatus.state, 'connected');
+  assert.equal(activeStatus.mode, 'dsh-mcp-client');
+  assert.equal(activeStatus.error, null);
+
+  // 3. dsh-mcp-client 启动失败时清晰暴露失败状态与原因
+  const failedCtx = {
+    root: {
+      registry: new Map([
+        [{}, {
+          children: [
+            {
+              id: 'mcp-agent-board',
+              config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
+              status: 3,
+              error: new Error('ECONNREFUSED'),
+            },
+          ],
+        }],
+      ]),
+    },
+    get: () => null,
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const failedTracker = createMcpStatusTracker(failedCtx, cfg);
+  const failedStatus = failedTracker.getStatus();
+  assert.equal(failedStatus.registered, false);
+  assert.equal(failedStatus.state, 'failed');
+  assert.match(failedStatus.error || '', /ECONNREFUSED/);
+
+  // 4. 仅在同步存在 mcpManager 时才回退注册并支持卸载清理
+  let unregistered = false;
+  const legacyCalls = [];
+  const legacyCtx = {
+    get: (key) => (key === 'mcpManager'
+      ? {
+          register(serverName, opts) {
+            legacyCalls.push({ serverName, opts });
+            return () => { unregistered = true; };
+          },
+        }
+      : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const legacyTracker = createMcpStatusTracker(legacyCtx, cfg);
+  legacyTracker.start();
+  assert.equal(legacyCalls.length, 1);
+  assert.equal(legacyTracker.getStatus().registered, true);
+  assert.equal(legacyTracker.getStatus().mode, 'mcp-manager');
+  legacyTracker.stop();
+  assert.equal(unregistered, true);
+});
+
+test('cordis.patch.yml 与 client.js: 声明 dsh-mcp-client 且 sidebar.panellist 仅注册纯 16px SVG 图标', () => {
+  const patchText = fs.readFileSync(path.join(PLUGIN_ROOT, 'cordis.patch.yml'), 'utf8');
+  assert.match(patchText, /id:\s*mcp-agent-board/);
+  assert.match(patchText, /name:\s*['"]@deepseek-ai\/dsh-mcp-client['"]/);
+  assert.match(patchText, /serverName:\s*agent-board/);
+  assert.match(patchText, /transport:\s*streamable-http/);
+  assert.match(patchText, /url:\s*['"]http:\/\/127\.0\.0\.1:18490\/mcp['"]/);
+  assert.match(patchText, /failOnStartupError:\s*false/);
+
+  // 在隔离 VM 中加载 lib/client.js，校验 sidebar.panellist 契约（纯 SVG 图标、无嵌套 button、无重复文字）
+  const clientCode = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'client.js'), 'utf8');
+  let loadedModule = null;
+  const fakeReact = {
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children };
+    },
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useState: (init) => [init, () => {}],
+  };
+
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(spec) {
+          loadedModule = spec.factory((id) => {
+            if (id === 'react') return fakeReact;
+            throw new Error(`unexpected require: ${id}`);
+          });
+        },
+      },
+      setInterval: () => 0,
+      clearInterval: () => {},
+    },
+    document: undefined,
+    URL,
+  };
+
+  vm.runInNewContext(clientCode, sandbox);
+  assert.ok(loadedModule && typeof loadedModule.apply === 'function');
+
+  const registrations = [];
+  loadedModule.apply({
+    slots: {
+      inject(_name, fn) { fn(); },
+      register(meta, Component) {
+        registrations.push({ meta, Component });
+      },
+    },
+  });
+
+  const sidebarReg = registrations.find((r) => r.meta?.name === 'sidebar.panellist');
+  assert.ok(sidebarReg, '应注册 sidebar.panellist 插槽');
+  assert.equal(sidebarReg.meta.label, 'AgentBoard');
+  assert.equal(sidebarReg.meta.icon, sidebarReg.Component);
+
+  const renderedIcon = sidebarReg.Component();
+  assert.equal(renderedIcon.type, 'svg', 'sidebar.panellist 组件必须为纯 svg 图标而非 button');
+  assert.equal(renderedIcon.props.width, 16);
+  assert.equal(renderedIcon.props.height, 16);
+  assert.equal(renderedIcon.props.stroke, 'currentColor');
+  assert.ok(!JSON.stringify(renderedIcon).includes('AgentBoard'), '图标组件内部不得重复绘制 AgentBoard 文字');
 });
 

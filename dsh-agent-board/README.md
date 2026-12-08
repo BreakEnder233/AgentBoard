@@ -1,11 +1,13 @@
 # dsh-agent-board
 
-DeepSeek Harness Desktop（`0.2.2-rc.5` 及以上）插件，用于无缝对接本地 **AgentBoard** 任务编排看板：
+DeepSeek Harness Desktop（`0.2.1-rc.5` 及以上）插件，用于无缝对接本地 **AgentBoard** 任务编排看板：
 
 1. **远程桥接适配器（`deepseek-harness`）**：插件启动后自动向本地 `AgentBoard.Server` 注册并保活，承接 AgentBoard 派发的会话启动、会话专属模型切换、状态查询、取消、归档、按工单反查与合入标记。
-2. **自动挂载 MCP**：通过子作用域向 DSH 自动注册 `agent-board`（Streamable HTTP，`${AGENTBOARD_SERVER_URL}/mcp`），让 DSH 内的 Agent 开箱即用全部 `board_*` 工具。
-3. **内置 AgentBoard 看板面板**：在 DSH 左侧边栏挂载 **AgentBoard** 入口与主视图区，通过同源反向代理绕过 `dsh-app://app/` 混合内容限制，完整支持实时 SSE 刷新，并在顶部提供桥接状态条与一键重连/刷新模型按钮。
+2. **自动挂载 MCP**：通过插件 bundle 的 `cordis.patch.yml` 自动插入 `@deepseek-ai/dsh-mcp-client`（`id: mcp-agent-board`，Streamable HTTP，默认地址 `http://127.0.0.1:18490/mcp`），让 DSH 内的 Agent 开箱即用全部 `board_*` 工具；状态接口与顶栏会区分显示“MCP 已挂载 / MCP 未挂载 / MCP 挂载失败”并附带具体排查原因。
+3. **内置 AgentBoard 看板面板**：在 DSH 左侧边栏挂载 **AgentBoard** 图标入口与主视图区，通过同源反向代理绕过 `dsh-app://app/` 混合内容限制，完整支持实时 SSE 刷新，并在顶部提供桥接状态条与一键重连/刷新模型按钮。
 4. **零第三方 npm 运行时依赖**：全部基于 DSH 内置 Node 24 标准库编写，无需 `npm install`。
+
+> 版本兼容说明：`package.json` 的 `engines.dsh` 已收紧为 `>=0.2.1-rc.5`（已在 DSH Desktop `0.2.1-rc.5` 实测通过）。低于 `0.2.1-rc.5` 的版本未经验证，可能存在 `webServer` 前缀匹配、`sidebar.panellist` 插槽契约或 `@deepseek-ai/dsh-mcp-client` 插件差异。
 
 ## 安装与卸载
 
@@ -34,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File .\InstallLocal.ps1 -Action install -Pro
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `AGENTBOARD_SERVER_URL` | `http://127.0.0.1:18490` | 本地 `AgentBoard.Server` 监听地址 |
+| `AGENTBOARD_SERVER_URL` | `http://127.0.0.1:18490` | 本地 `AgentBoard.Server` 监听地址（若改为非默认端口，请同步在你的 DSH Profile `cordis.patch.yml` 中覆盖 `mcp-agent-board` 的 `config.url`） |
 | `AGENTBOARD_ADAPTER_NAME` | `deepseek-harness` | 向 AgentBoard 注册的适配器标识名 |
 | `AGENTBOARD_DISPLAY_NAME` | `DeepSeek Harness` | 在 AgentBoard 看板中显示的适配器名称 |
 | `AGENTBOARD_REGISTER_INTERVAL_MS` | `30000` | 自动重连与保活间隔（毫秒，最小 5000） |
@@ -57,5 +59,6 @@ node --test test/*.test.mjs
 ## 常见问题
 
 - **侧边栏没有出现 AgentBoard 入口**：请确认已彻底退出（含系统托盘）并重新启动 DeepSeek Harness Desktop，运行 `InstallLocal.ps1 -Action status` 确认三项均为 `True`。
+- **顶栏显示“MCP 未挂载”或“MCP 挂载失败”**：将鼠标悬停在顶栏的 MCP 状态徽章上可查看详细原因（或访问 `/api/agent-board/status` 查看 `mcpError`）；默认由 `cordis.patch.yml` 自动插入 `@deepseek-ai/dsh-mcp-client`（`id: mcp-agent-board`），请确认已重启 DSH 且插件未被禁用。
 - **面板显示“无法连接到本地 AgentBoard 服务”**：确认 `AgentBoard.Server` 已启动且端口与 `AGENTBOARD_SERVER_URL` 一致，然后点击页面中的“立即重试”或顶栏“刷新看板”。
 - **派发任务时未切到指定模型**：插件会优先按 `provider/model` 或裸 `modelId` 匹配 DSH 模型目录；若当前 DSH 未配置对应模型，会自动记录告警日志并安全降级为当前默认模型，不会中断任务启动。

@@ -1,6 +1,6 @@
 /**
  * DeepSeek Harness Desktop Client 侧插件（纯无 JSX，使用 React.createElement）。
- * 负责在左侧边栏注册 AgentBoard 面板入口，并在主视图区渲染桥接状态条与同源反向代理内嵌看板。
+ * 负责在左侧边栏注册 AgentBoard 面板图标入口，并在主视图区渲染桥接状态条与同源反向代理内嵌看板。
  */
 (function () {
   if (typeof window === 'undefined' || !window.__ModuleLoader__ || typeof window.__ModuleLoader__.load !== 'function') {
@@ -18,11 +18,6 @@
       const POLL_INTERVAL_MS = 15000;
 
       const CSS = `
-.dab_navBtn{width:100%;display:flex;align-items:center;gap:8px;padding:7px 10px;border:none;border-radius:var(--dsw-radius-md,8px);background:transparent;color:var(--dsw-alias-label-secondary,#9aa4b8);font:inherit;font-size:13px;font-weight:500;line-height:18px;cursor:pointer;text-align:left;transition:background .12s ease,color .12s ease}
-.dab_navBtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));color:var(--dsw-alias-label-primary,#eef1f7)}
-.dab_navBtn[data-active="true"]{background:var(--dsw-alias-interactive-bg-active,rgba(94,139,255,.16));color:var(--dsw-alias-label-primary,#eef1f7)}
-.dab_navIcon{flex:none;width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center}
-.dab_navText{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dab_root{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;background:var(--dsw-alias-bg-layer-1,#0f1218);color:var(--dsw-alias-label-primary,#eef1f7)}
 .dab_bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 12px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(229,235,248,.12));background:var(--dsw-alias-bg-layer-2,#161a23);font-size:12px;line-height:18px}
 .dab_statusGroup{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
@@ -32,6 +27,9 @@
 .dab_title{font-weight:600;color:var(--dsw-alias-label-primary,#eef1f7)}
 .dab_meta{color:var(--dsw-alias-label-tertiary,#8c97ad);font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dab_badge{padding:1px 6px;border-radius:999px;font-size:11px;border:1px solid var(--dsw-alias-border-l3,rgba(229,235,248,.16));color:var(--dsw-alias-label-secondary,#b5bfd3)}
+.dab_badge[data-state="ok"]{border-color:rgba(48,196,141,.42);color:var(--dsw-alias-state-success-primary,#30c48d)}
+.dab_badge[data-state="warn"]{border-color:rgba(245,180,65,.45);color:#f5b441}
+.dab_badge[data-state="err"]{border-color:rgba(242,104,116,.48);color:var(--dsw-alias-state-error-primary,#f26874)}
 .dab_actions{display:flex;align-items:center;gap:6px;flex:none}
 .dab_btn{padding:4px 10px;border-radius:var(--dsw-radius-sm,6px);border:1px solid var(--dsw-alias-border-l3,rgba(229,235,248,.18));background:transparent;color:var(--dsw-alias-label-primary,#eef1f7);font:inherit;font-size:12px;line-height:16px;cursor:pointer;white-space:nowrap}
 .dab_btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08))}
@@ -57,6 +55,10 @@
         }
       }
 
+      /**
+       * 纯 16px SVG 图标组件：契合 DSH sidebar.panellist 插槽约定，
+       * 外层按钮与文字 label 由 DSH 侧边栏统一绘制，避免重复文字和嵌套 button。
+       */
       function BoardIcon() {
         return h(
           'svg',
@@ -80,62 +82,31 @@
         );
       }
 
-      function getLayoutSafe(ctx) {
-        try {
-          return typeof ctx?.get === 'function' ? ctx.get('layout') ?? null : null;
-        } catch {
-          return null;
+      function resolveMcpBadge(status) {
+        if (status === null) return null;
+        if (status.mcpRegistered) {
+          const detail = status.mcpUrl ? `MCP 已挂载（${status.mcpUrl}）` : 'MCP 已挂载';
+          return { text: 'MCP 已挂载', state: 'ok', title: detail };
         }
-      }
-
-      function AgentBoardSidebarEntry({ ctx }) {
-        const [active, setActive] = useState(false);
-
-        useEffect(() => {
-          const layout = getLayoutSafe(ctx);
-          const readActive = () => {
-            try {
-              const current = layout?.activePanel ?? layout?.panel ?? layout?.state?.activePanel;
-              setActive(current === PANEL_ID);
-            } catch {
-              setActive(false);
-            }
+        if (status.mcpState === 'pending') {
+          return {
+            text: 'MCP 启动中',
+            state: 'warn',
+            title: status.mcpError || 'MCP 客户端插件正在初始化',
           };
-          readActive();
-          if (layout && typeof layout.subscribe === 'function') {
-            try {
-              const off = layout.subscribe(readActive);
-              return () => { if (typeof off === 'function') off(); };
-            } catch {
-              return undefined;
-            }
-          }
-          return undefined;
-        }, [ctx]);
-
-        const onClick = useCallback(() => {
-          try {
-            const layout = getLayoutSafe(ctx);
-            if (layout && typeof layout.selectPanel === 'function') {
-              layout.selectPanel(PANEL_ID);
-            }
-          } catch {
-            // 忽略宿主布局切换异常
-          }
-        }, [ctx]);
-
-        return h(
-          'button',
-          {
-            type: 'button',
-            className: 'dab_navBtn',
-            'data-active': active ? 'true' : 'false',
-            title: 'AgentBoard 任务编排看板',
-            onClick,
-          },
-          h('span', { className: 'dab_navIcon' }, h(BoardIcon)),
-          h('span', { className: 'dab_navText' }, 'AgentBoard'),
-        );
+        }
+        if (status.mcpState === 'failed') {
+          return {
+            text: 'MCP 挂载失败',
+            state: 'err',
+            title: status.mcpError || 'MCP 客户端挂载失败',
+          };
+        }
+        return {
+          text: 'MCP 未挂载',
+          state: 'warn',
+          title: status.mcpError || '未检测到 AgentBoard MCP 客户端挂载，请检查 cordis.patch.yml 并重启 DSH',
+        };
       }
 
       function AgentBoardMainView() {
@@ -200,6 +171,7 @@
           : isConnected
             ? '桥接已连接'
             : '未连接 AgentBoard';
+        const mcpBadge = resolveMcpBadge(status);
 
         const baseUiUrl = resolveDocUrl('api/agent-board/ui/');
         const iframeSrc = frameSeq > 0 ? `${baseUiUrl}?_r=${frameSeq}` : baseUiUrl;
@@ -220,8 +192,8 @@
               typeof status?.modelCount === 'number'
                 ? h('span', { className: 'dab_badge' }, `模型 ${status.modelCount}`)
                 : null,
-              status?.mcpRegistered
-                ? h('span', { className: 'dab_badge' }, 'MCP 已挂载')
+              mcpBadge
+                ? h('span', { className: 'dab_badge', 'data-state': mcpBadge.state, title: mcpBadge.title }, mcpBadge.text)
                 : null,
               !isConnected && status?.lastError
                 ? h('span', { className: 'dab_meta', title: status.lastError }, status.lastError)
@@ -283,7 +255,7 @@
                 icon: BoardIcon,
                 inject: () => ({ ctx }),
               },
-              AgentBoardSidebarEntry,
+              BoardIcon,
             ));
           } catch {
             // 防御性兜底：不因侧边栏插槽差异中断主界面

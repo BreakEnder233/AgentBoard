@@ -5,7 +5,7 @@
   "type": "module",
   "main": "lib/index.js",
   "engines": {
-    "dsh": ">=0.2.0-0"
+    "dsh": ">=0.2.1-rc.5"
   },
   "exports": {
     ".": "./lib/index.js",

@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import {
   BRIDGE_PREFIX,
-  MCP_SERVER_NAME,
   PLUGIN_NAME,
   RECONNECT_PATH,
   STATUS_PATH,
@@ -12,6 +11,7 @@ import { createBoardRegistrar } from './board-registrar.js';
 import { createBridgeRouteHandler, createControlRouteHandlers } from './bridge-routes.js';
 import { createDshBridge } from './dsh-bridge.js';
 import { resolveWebServerOrigin } from './http-utils.js';
+import { createMcpStatusTracker } from './mcp-status.js';
 import { createUiProxyHandler } from './ui-proxy.js';
 
 export const name = PLUGIN_NAME;
@@ -38,10 +38,7 @@ export function apply(ctx) {
   const getOrigin = () => resolveWebServerOrigin(ctx.webServer);
   const getBridgeBaseUrl = () => `${getOrigin()}${BRIDGE_PREFIX}`;
 
-  const mcpStatus = {
-    registered: false,
-    error: null,
-  };
+  const mcpTracker = createMcpStatusTracker(ctx, config);
 
   const bridge = createDshBridge(ctx, {
     openHintTemplate: config.openHintTemplate,
@@ -68,7 +65,7 @@ export function apply(ctx) {
 
   const { handleStatus, handleReconnect } = createControlRouteHandlers({
     registrar,
-    getMcpStatus: () => ({ ...mcpStatus }),
+    getMcpStatus: () => mcpTracker.getStatus(),
   });
 
   const handleUiProxy = createUiProxyHandler({
@@ -76,7 +73,7 @@ export function apply(ctx) {
     proxyPrefix: UI_PROXY_PREFIX,
   });
 
-  // 1. 注册全部 HTTP 路由并启动定时注册保活，插件卸载/热重载时自动清理
+  // 注册全部 HTTP 路由、启动定时注册保活与 MCP 挂载状态追踪，插件卸载/热重载时自动清理
   ctx.effect(() => {
     const disposers = [];
     const registerRoute = (route) => {
@@ -86,13 +83,15 @@ export function apply(ctx) {
       }
     };
 
+    // 注意：DSH webServer 的 prefix 匹配规则为 pathname === p || pathname.startsWith(p + '/')，
+    // 因此 prefix 路径严禁带尾斜杠，否则会拼成 "...//" 导致子资源全部 401。
     registerRoute({ kind: 'prefix', path: BRIDGE_PREFIX, handler: handleBridge });
     registerRoute({ kind: 'exact', path: STATUS_PATH, handler: handleStatus });
     registerRoute({ kind: 'exact', path: RECONNECT_PATH, handler: handleReconnect });
-    registerRoute({ kind: 'exact', path: UI_PROXY_PREFIX, handler: handleUiProxy });
-    registerRoute({ kind: 'prefix', path: `${UI_PROXY_PREFIX}/`, handler: handleUiProxy });
+    registerRoute({ kind: 'prefix', path: UI_PROXY_PREFIX, handler: handleUiProxy });
 
     registrar.start();
+    mcpTracker.start();
     logMessage(
       ctx,
       'info',
@@ -100,6 +99,7 @@ export function apply(ctx) {
     );
 
     return () => {
+      mcpTracker.stop();
       registrar.stop();
       for (const dispose of disposers) {
         try {
@@ -110,40 +110,4 @@ export function apply(ctx) {
       }
     };
   }, `${PLUGIN_NAME}: web routes and board registrar`);
-
-  // 2. 通过子作用域自动注册 AgentBoard Streamable HTTP MCP，不阻塞主插件初始化
-  if (typeof ctx.inject === 'function') {
-    ctx.inject(['mcpManager'], (scoped) => {
-      try {
-        const mcpUrl = `${config.serverUrl}/mcp`;
-        const unregister = scoped.mcpManager.register(MCP_SERVER_NAME, {
-          transport: 'streamable-http',
-          url: mcpUrl,
-          headers: {},
-          enabled: true,
-          toolCallTimeoutMs: 30000,
-          startupTimeoutMs: 30000,
-          closeTimeoutMs: 5000,
-        });
-        mcpStatus.registered = true;
-        mcpStatus.error = null;
-        logMessage(ctx, 'info', `[${PLUGIN_NAME}] 已自动注册 MCP 服务 "${MCP_SERVER_NAME}"（${mcpUrl}）`);
-
-        if (typeof unregister === 'function' && typeof scoped.effect === 'function') {
-          scoped.effect(() => () => {
-            mcpStatus.registered = false;
-            try {
-              unregister();
-            } catch {
-              // 忽略 MCP 卸载异常
-            }
-          }, `${PLUGIN_NAME}: mcp cleanup`);
-        }
-      } catch (err) {
-        mcpStatus.registered = false;
-        mcpStatus.error = String(err?.message || err);
-        logMessage(ctx, 'warn', `[${PLUGIN_NAME}] 自动注册 MCP 失败（不影响桥接与看板面板）：${mcpStatus.error}`);
-      }
-    });
-  }
 }

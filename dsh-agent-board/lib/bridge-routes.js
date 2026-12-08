@@ -131,7 +131,7 @@ export function createBridgeRouteHandler(options) {
 
 /**
  * 创建 /api/agent-board/status 与 /api/agent-board/reconnect 处理器。
- * @param {{ registrar: any, getMcpStatus: () => { registered: boolean, error: string | null } }} options
+ * @param {{ registrar: any, getMcpStatus: () => { registered: boolean, state?: string, mode?: string, url?: string, error: string | null } }} options
  */
 export function createControlRouteHandlers({ registrar, getMcpStatus }) {
   function buildSnapshot() {
@@ -139,8 +139,11 @@ export function createControlRouteHandlers({ registrar, getMcpStatus }) {
     const mcp = getMcpStatus();
     return {
       ...reg,
-      mcpRegistered: mcp.registered,
-      mcpError: mcp.error,
+      mcpRegistered: Boolean(mcp?.registered),
+      mcpState: mcp?.state || (mcp?.registered ? 'connected' : 'unmounted'),
+      mcpMode: mcp?.mode || 'none',
+      mcpUrl: mcp?.url || null,
+      mcpError: mcp?.error ?? null,
     };
   }
 
