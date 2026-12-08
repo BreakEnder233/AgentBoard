@@ -3,7 +3,6 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
-using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
@@ -18,19 +17,21 @@ public static class BoardApiEndpoints
     {
         app.MapGet("/api/board", (
             HttpContext httpContext,
-            BoardSnapshotPayloadBuilder payloadBuilder) =>
+            BoardRepositoryManager repoManager) =>
         {
             TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
-            return Results.Ok(payloadBuilder.Build(filter));
+            string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+            return Results.Ok(repoManager.BuildBoardPayload(filter, repoSelector));
         });
 
         app.MapPut("/api/runtime", (
             RuntimeSettingsApiRequest request,
-            TaskBoardService boardService,
-            TestExecutionQueueService testQueueService) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             ExecuteSafe(() =>
             {
-                boardService.Runtime.UpdateRuntimeSettings(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                ctx.BoardService.Runtime.UpdateRuntimeSettings(
                     request.DispatchPaused,
                     request.MaxConcurrency,
                     request.MaxConcurrentTestRuns,
@@ -40,91 +41,101 @@ public static class BoardApiEndpoints
                     request.MergeLockTaskId);
                 if (request.MaxConcurrentTestRuns.HasValue || request.QueuesPaused == false)
                 {
-                    testQueueService.NotifyConcurrencyLimitChanged();
+                    ctx.TestQueueService.NotifyConcurrencyLimitChanged();
                 }
 
                 return Results.Ok(new
                 {
-                    dispatchPaused = boardService.Runtime.DispatchPaused,
-                    queuesPaused = boardService.Runtime.QueuesPaused,
-                    activeMergeTaskId = boardService.Runtime.ActiveMergeTaskId,
-                    mergeLockTaskId = boardService.Runtime.MergeLockTaskId,
-                    maxConcurrency = boardService.Runtime.EffectiveMaxConcurrency,
-                    maxConcurrentTestRuns = boardService.Runtime.EffectiveMaxConcurrentTestRuns,
-                    testMaxCpuCores = boardService.Runtime.EffectiveTestMaxCpuCores,
-                    totalLogicalProcessors = boardService.Runtime.TotalLogicalProcessors
+                    dispatchPaused = ctx.BoardService.Runtime.DispatchPaused,
+                    queuesPaused = ctx.BoardService.Runtime.QueuesPaused,
+                    activeMergeTaskId = ctx.BoardService.Runtime.ActiveMergeTaskId,
+                    mergeLockTaskId = ctx.BoardService.Runtime.MergeLockTaskId,
+                    maxConcurrency = ctx.BoardService.Runtime.EffectiveMaxConcurrency,
+                    maxConcurrentTestRuns = ctx.BoardService.Runtime.EffectiveMaxConcurrentTestRuns,
+                    testMaxCpuCores = ctx.BoardService.Runtime.EffectiveTestMaxCpuCores,
+                    totalLogicalProcessors = ctx.BoardService.Runtime.TotalLogicalProcessors
                 });
             }));
 
-        app.MapGet("/api/tasks", (HttpContext httpContext, TaskBoardService boardService) =>
-            Results.Ok(boardService.ListTasks(ParseFilterQuery(httpContext.Request.Query))));
+        app.MapGet("/api/tasks", (HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.ListTasks(ParseFilterQuery(httpContext.Request.Query)));
+            }));
 
-        app.MapGet("/api/tasks/archived", (HttpContext httpContext, TaskBoardService boardService) =>
-        {
-            TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
-            filter.ArchivedOnly = true;
-            filter.IncludeArchived = true;
-            filter.Limit = Math.Clamp(filter.Limit ?? AgentBoard.Core.Constants.BoardCoreConsts.DEFAULT_ARCHIVED_PAGE_SIZE, 1, AgentBoard.Core.Constants.BoardCoreConsts.MAX_ARCHIVED_PAGE_SIZE);
-            filter.Offset = Math.Max(0, filter.Offset ?? 0);
-            int totalCount = boardService.CountMatchingTasks(filter);
-            IReadOnlyList<TaskItem> tasks = boardService.ListTasks(filter);
-            return Results.Ok(new { totalCount, offset = filter.Offset.Value, limit = filter.Limit.Value, tasks });
-        });
+        app.MapGet("/api/tasks/archived", (HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskFilterQuery filter = ParseFilterQuery(httpContext.Request.Query);
+                filter.ArchivedOnly = true;
+                filter.IncludeArchived = true;
+                filter.Limit = Math.Clamp(filter.Limit ?? AgentBoard.Core.Constants.BoardCoreConsts.DEFAULT_ARCHIVED_PAGE_SIZE, 1, AgentBoard.Core.Constants.BoardCoreConsts.MAX_ARCHIVED_PAGE_SIZE);
+                filter.Offset = Math.Max(0, filter.Offset ?? 0);
+                int totalCount = ctx.BoardService.CountMatchingTasks(filter);
+                IReadOnlyList<TaskItem> tasks = ctx.BoardService.ListTasks(filter);
+                return Results.Ok(new { totalCount, offset = filter.Offset.Value, limit = filter.Limit.Value, tasks });
+            }));
 
         app.MapGet("/api/tasks/{taskId:long}", async (
             long taskId,
-            TaskBoardService boardService,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             HarnessAdapterRegistry adapterRegistry,
-            TaskExecutionCoordinator coordinator,
-            SessionWakeHub wakeHub,
-            CollaborationWaitHub collabWakeHub,
-            MergeWaitHub mergeWaitHub,
-            TestExecutionQueueService testQueueService,
             CancellationToken cancellationToken) =>
-        {
-            TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
-            if (detail is null)
+            await ExecuteSafeAsync(async () =>
             {
-                return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
-            }
-
-            string openHint = string.Empty;
-            if (!string.IsNullOrWhiteSpace(detail.Task.SessionId))
-            {
-                try
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskDetailSnapshot? detail = ctx.BoardService.GetTaskDetail(taskId);
+                if (detail is null)
                 {
-                    openHint = adapterRegistry.Resolve(detail.Task.AdapterName).BuildSessionOpenHint(detail.Task.SessionId);
+                    return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
                 }
-                catch
-                {
-                    openHint = detail.Task.SessionId;
-                }
-            }
 
-            var liveStatus = await coordinator.TryGetLiveSessionStatusAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-            return Results.Ok(new
-            {
-                detail,
-                sessionOpenHint = openHint,
-                liveSessionState = liveStatus?.RunState.ToString(),
-                waiterConnected = wakeHub.HasActiveWaiter(taskId),
-                collabWaiterConnected = collabWakeHub.HasActiveWaiter(taskId),
-                mergeWaiterConnected = mergeWaitHub.HasActiveWaiter(taskId),
-                pendingMergeRetry = mergeWaitHub.HasPendingRetry(taskId),
-                isStaleSession = boardService.Runtime.IsStaleSession(taskId),
-                sessionActivity = boardService.Runtime.GetSessionActivity(taskId),
-                latestTestRun = testQueueService.GetLatestRunForTask(taskId)
-            });
-        });
+                string openHint = string.Empty;
+                if (!string.IsNullOrWhiteSpace(detail.Task.SessionId))
+                {
+                    try
+                    {
+                        openHint = adapterRegistry.Resolve(detail.Task.AdapterName).BuildSessionOpenHint(detail.Task.SessionId);
+                    }
+                    catch
+                    {
+                        openHint = detail.Task.SessionId;
+                    }
+                }
+
+                var liveStatus = await ctx.Coordinator.TryGetLiveSessionStatusAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                return Results.Ok(new
+                {
+                    detail,
+                    sessionOpenHint = openHint,
+                    liveSessionState = liveStatus?.RunState.ToString(),
+                    waiterConnected = ctx.WakeHub.HasActiveWaiter(taskId),
+                    collabWaiterConnected = ctx.CollaborationWaitHub.HasActiveWaiter(taskId),
+                    mergeWaiterConnected = ctx.MergeWaitHub.HasActiveWaiter(taskId),
+                    pendingMergeRetry = ctx.MergeWaitHub.HasPendingRetry(taskId),
+                    isStaleSession = ctx.BoardService.Runtime.IsStaleSession(taskId),
+                    sessionActivity = ctx.BoardService.Runtime.GetSessionActivity(taskId),
+                    latestTestRun = ctx.TestQueueService.GetLatestRunForTask(taskId)
+                });
+            }).ConfigureAwait(false));
 
         app.MapGet("/api/tasks/{taskId:long}/wait-merge", async (
             long taskId,
-            MergeWaitHub mergeWaitHub,
-            HttpContext httpContext) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
         {
+            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            if (ctx is null)
+            {
+                return Results.Conflict(new { error = "当前未选择任何 Git 仓库。", code = "NO_ACTIVE_REPOSITORY" });
+            }
+
             try
             {
-                MergeOutcomeSignal signal = await mergeWaitHub.WaitForMergeOutcomeAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
+                MergeOutcomeSignal signal = await ctx.MergeWaitHub.WaitForMergeOutcomeAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
                 return Results.Ok(signal);
             }
             catch (OperationCanceledException)
@@ -135,14 +146,16 @@ public static class BoardApiEndpoints
 
         app.MapPost("/api/tasks/archive-batch", async (
             ArchiveTasksBatchApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 IReadOnlyList<long> taskIds = request?.TaskIds ?? [];
                 bool archived = request?.Archived ?? true;
                 bool syncInBackground = !(request?.WaitForSessionSync ?? false);
-                TaskArchiveResult result = await coordinator
+                TaskArchiveResult result = await ctx.Coordinator
                     .ArchiveTasksBatchAsync(taskIds, archived, cancellationToken, syncInBackground)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
@@ -151,14 +164,16 @@ public static class BoardApiEndpoints
         app.MapPost("/api/tasks/{taskId:long}/archive", async (
             long taskId,
             ArchiveTaskApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 bool archived = request?.Archived ?? true;
                 bool includeSubtasks = request?.IncludeSubtasks ?? false;
                 bool syncInBackground = !(request?.WaitForSessionSync ?? false);
-                TaskArchiveResult result = await coordinator
+                TaskArchiveResult result = await ctx.Coordinator
                     .ArchiveTaskAsync(taskId, archived, includeSubtasks, cancellationToken, syncInBackground)
                     .ConfigureAwait(false);
                 return Results.Ok(result);
@@ -166,11 +181,16 @@ public static class BoardApiEndpoints
 
         app.MapGet("/api/tasks/{taskId:long}/wait-dispatch", async (
             long taskId,
-            TaskBoardService boardService,
-            SessionWakeHub wakeHub,
-            HttpContext httpContext) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
         {
-            TaskDetailSnapshot? detail = boardService.GetTaskDetail(taskId);
+            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            if (ctx is null)
+            {
+                return Results.Conflict(new { error = "当前未选择任何 Git 仓库。", code = "NO_ACTIVE_REPOSITORY" });
+            }
+
+            TaskDetailSnapshot? detail = ctx.BoardService.GetTaskDetail(taskId);
             if (detail is null)
             {
                 return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
@@ -188,7 +208,7 @@ public static class BoardApiEndpoints
 
             try
             {
-                SessionWakeSignal signal = await wakeHub.WaitForDispatchAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
+                SessionWakeSignal signal = await ctx.WakeHub.WaitForDispatchAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
                 return Results.Ok(signal);
             }
             catch (OperationCanceledException)
@@ -200,44 +220,74 @@ public static class BoardApiEndpoints
         app.MapPost("/api/tasks/{taskId:long}/bind-wait-session", (
             long taskId,
             BindWaitSessionApiRequest request,
-            TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.BindWaitingSession(taskId, request.SessionId, request.SessionTitle))));
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.BindWaitingSession(taskId, request.SessionId, request.SessionTitle));
+            }));
 
         app.MapPost("/api/tasks/{taskId:long}/switch-new-session", (
             long taskId,
-            TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.SwitchDispatchToNewSession(taskId))));
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.SwitchDispatchToNewSession(taskId));
+            }));
 
-        app.MapPost("/api/tasks", (CreateTaskRequest request, TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Created($"/api/tasks/0", boardService.CreateTask(request))));
+        app.MapPost("/api/tasks", (CreateTaskRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Created("/api/tasks/0", ctx.BoardService.CreateTask(request));
+            }));
 
         app.MapPost("/api/tasks/attach-session", async (
             AttachSessionTaskRequest request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
-                TaskItem created = await coordinator.AttachExistingSessionAsync(request, cancellationToken).ConfigureAwait(false);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskItem created = await ctx.Coordinator.AttachExistingSessionAsync(request, cancellationToken).ConfigureAwait(false);
                 return Results.Created($"/api/tasks/{created.Id}", created);
             }).ConfigureAwait(false));
 
-        app.MapPost("/api/tasks/batch", (CreateTaskBatchApiRequest request, TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.CreateTaskBatch(request.Tasks))));
+        app.MapPost("/api/tasks/batch", (CreateTaskBatchApiRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.CreateTaskBatch(request.Tasks));
+            }));
 
-        app.MapPut("/api/tasks/{taskId:long}", (long taskId, UpdateTaskRequest request, TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.UpdateTask(taskId, request))));
+        app.MapPut("/api/tasks/{taskId:long}", (long taskId, UpdateTaskRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.UpdateTask(taskId, request));
+            }));
 
-        app.MapPost("/api/tasks/{taskId:long}/publish", (long taskId, TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.PublishTask(taskId))));
+        app.MapPost("/api/tasks/{taskId:long}/publish", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.PublishTask(taskId));
+            }));
 
         app.MapPost("/api/tasks/{taskId:long}/complete", async (
             long taskId,
             CompleteTaskApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
-                TaskItem updated = await coordinator.CompleteTaskManuallyAsync(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskItem updated = await ctx.Coordinator.CompleteTaskManuallyAsync(
                     taskId,
                     request?.CommitHash,
                     request?.CompletionSummary,
@@ -251,11 +301,13 @@ public static class BoardApiEndpoints
         app.MapPost("/api/tasks/{taskId:long}/approve-plan", async (
             long taskId,
             ApprovePlanApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
-                TaskItem updated = await coordinator.StartImplementationAsync(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskItem updated = await ctx.Coordinator.StartImplementationAsync(
                     taskId,
                     request?.LaunchNewSession ?? true,
                     cancellationToken).ConfigureAwait(false);
@@ -265,37 +317,56 @@ public static class BoardApiEndpoints
         app.MapPost("/api/tasks/{taskId:long}/submit-merge", async (
             long taskId,
             SubmitMergeApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
-                Results.Ok(await coordinator.SubmitTaskDeliverableAsync(
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(await ctx.Coordinator.SubmitTaskDeliverableAsync(
                     taskId,
                     request?.CompletionSummary,
                     cancellationToken,
                     request?.WalkthroughDocPath,
-                    request?.WalkthroughContent).ConfigureAwait(false))).ConfigureAwait(false));
+                    request?.WalkthroughContent).ConfigureAwait(false));
+            }).ConfigureAwait(false));
 
-        app.MapPost("/api/tasks/{taskId:long}/retry", (long taskId, TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.RetryTask(taskId))));
+        app.MapPost("/api/tasks/{taskId:long}/retry", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.RetryTask(taskId));
+            }));
 
-        app.MapPost("/api/tasks/{taskId:long}/start-now", (long taskId, TaskExecutionCoordinator coordinator) =>
-            ExecuteSafe(() => Results.Ok(coordinator.ManualStartQueuedTask(taskId))));
+        app.MapPost("/api/tasks/{taskId:long}/start-now", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.Coordinator.ManualStartQueuedTask(taskId));
+            }));
 
         app.MapPost("/api/tasks/{taskId:long}/requeue", (
             long taskId,
             RequeueTaskApiRequest? request,
-            TaskBoardService boardService) =>
-            ExecuteSafe(() => Results.Ok(boardService.RequeueActiveOrStaleTask(taskId, request?.Reason))));
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.RequeueActiveOrStaleTask(taskId, request?.Reason));
+            }));
 
         app.MapPost("/api/tasks/{taskId:long}/cancel", async (
             long taskId,
             CancelTaskApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
             {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 CancelTaskApiRequest payload = request ?? new CancelTaskApiRequest();
-                IReadOnlyList<TaskItem> cancelled = await coordinator.CancelTaskAsync(
+                IReadOnlyList<TaskItem> cancelled = await ctx.Coordinator.CancelTaskAsync(
                     taskId,
                     payload.CascadePolicy,
                     payload.CleanupWorktree,
@@ -467,6 +538,14 @@ public static class BoardApiEndpoints
         {
             return action();
         }
+        catch (NoActiveRepositoryException ex)
+        {
+            return Results.Conflict(new { error = ex.Message, code = "NO_ACTIVE_REPOSITORY" });
+        }
+        catch (DirectoryNotFoundException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
         catch (KeyNotFoundException ex)
         {
             return Results.NotFound(new { error = ex.Message });
@@ -482,6 +561,14 @@ public static class BoardApiEndpoints
         try
         {
             return await action().ConfigureAwait(false);
+        }
+        catch (NoActiveRepositoryException ex)
+        {
+            return Results.Conflict(new { error = ex.Message, code = "NO_ACTIVE_REPOSITORY" });
+        }
+        catch (DirectoryNotFoundException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
         }
         catch (KeyNotFoundException ex)
         {

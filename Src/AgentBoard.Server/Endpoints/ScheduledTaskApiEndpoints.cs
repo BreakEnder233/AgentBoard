@@ -1,6 +1,6 @@
 using AgentBoard.Core.Models;
-using AgentBoard.Core.Services;
 using AgentBoard.Server.Endpoints.Requests;
+using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Endpoints;
 
@@ -8,46 +8,69 @@ public static class ScheduledTaskApiEndpoints
 {
     public static void MapScheduledTaskApi(this WebApplication app)
     {
-        app.MapGet("/api/schedules", (ScheduledTaskService scheduleService) =>
-            Results.Ok(scheduleService.GetAllSchedules()));
-
-        app.MapGet("/api/schedules/{scheduleId:long}", (long scheduleId, ScheduledTaskService scheduleService) =>
-        {
-            ScheduledTaskItem? item = scheduleService.GetSchedule(scheduleId);
-            return item is null
-                ? Results.NotFound(new { error = $"找不到定时任务 #{scheduleId}。" })
-                : Results.Ok(item);
-        });
-
-        app.MapPost("/api/schedules", (CreateScheduledTaskRequest request, ScheduledTaskService scheduleService) =>
+        app.MapGet("/api/schedules", (HttpContext httpContext, BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                ScheduledTaskItem created = scheduleService.CreateSchedule(request);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.ScheduledTaskService.GetAllSchedules());
+            }));
+
+        app.MapGet("/api/schedules/{scheduleId:long}", (long scheduleId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                ScheduledTaskItem? item = ctx.ScheduledTaskService.GetSchedule(scheduleId);
+                return item is null
+                    ? Results.NotFound(new { error = $"找不到定时任务 #{scheduleId}。" })
+                    : Results.Ok(item);
+            }));
+
+        app.MapPost("/api/schedules", (CreateScheduledTaskRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                ScheduledTaskItem created = ctx.ScheduledTaskService.CreateSchedule(request);
                 return Results.Created($"/api/schedules/{created.Id}", created);
             }));
 
-        app.MapPut("/api/schedules/{scheduleId:long}", (long scheduleId, UpdateScheduledTaskRequest request, ScheduledTaskService scheduleService) =>
-            BoardApiEndpoints.ExecuteSafe(() => Results.Ok(scheduleService.UpdateSchedule(scheduleId, request))));
-
-        app.MapDelete("/api/schedules/{scheduleId:long}", (long scheduleId, ScheduledTaskService scheduleService) =>
+        app.MapPut("/api/schedules/{scheduleId:long}", (long scheduleId, UpdateScheduledTaskRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                bool deleted = scheduleService.DeleteSchedule(scheduleId);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.ScheduledTaskService.UpdateSchedule(scheduleId, request));
+            }));
+
+        app.MapDelete("/api/schedules/{scheduleId:long}", (long scheduleId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                bool deleted = ctx.ScheduledTaskService.DeleteSchedule(scheduleId);
                 return Results.Ok(new { deleted, scheduleId });
             }));
 
-        app.MapPost("/api/schedules/{scheduleId:long}/toggle", (long scheduleId, ToggleScheduleApiRequest request, ScheduledTaskService scheduleService) =>
-            BoardApiEndpoints.ExecuteSafe(() => Results.Ok(scheduleService.SetEnabled(scheduleId, request.Enabled))));
+        app.MapPost("/api/schedules/{scheduleId:long}/toggle", (long scheduleId, ToggleScheduleApiRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.ScheduledTaskService.SetEnabled(scheduleId, request.Enabled));
+            }));
 
         app.MapPost("/api/schedules/{scheduleId:long}/trigger", async (
             long scheduleId,
-            ScheduledTaskService scheduleService,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
-                Results.Ok(await scheduleService.TriggerNowAsync(scheduleId, cancellationToken: cancellationToken).ConfigureAwait(false)))
-            .ConfigureAwait(false));
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(await ctx.ScheduledTaskService.TriggerNowAsync(scheduleId, cancellationToken: cancellationToken).ConfigureAwait(false));
+            }).ConfigureAwait(false));
 
-        app.MapPost("/api/schedules/{scheduleId:long}/clear-warning", (long scheduleId, ScheduledTaskService scheduleService) =>
-            BoardApiEndpoints.ExecuteSafe(() => Results.Ok(scheduleService.ClearOverlapWarning(scheduleId))));
+        app.MapPost("/api/schedules/{scheduleId:long}/clear-warning", (long scheduleId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.ScheduledTaskService.ClearOverlapWarning(scheduleId));
+            }));
     }
 }

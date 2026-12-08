@@ -1,0 +1,113 @@
+using AgentBoard.Server.Endpoints.Requests;
+using AgentBoard.Server.Services;
+
+namespace AgentBoard.Server.Endpoints;
+
+/// <summary>
+/// 多 Git 仓库注册、新建、切换、移除以及逐用户配置的 HTTP 接口。
+/// </summary>
+public static class RepositoryApiEndpoints
+{
+    public static void MapRepositoryApi(this WebApplication app)
+    {
+        app.MapGet("/api/repos", (BoardRepositoryManager manager) =>
+            Results.Ok(new
+            {
+                activeRepositoryId = manager.GetActiveRepositoryId(),
+                repositories = manager.ListRepositories(),
+                userConfig = manager.BuildUserConfigPayload()
+            }));
+
+        app.MapPost("/api/repos", async (
+            AddRepositoryApiRequest request,
+            BoardRepositoryManager manager,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                BoardRepositorySummary summary = await manager.AddOrCreateRepositoryAsync(
+                    path: request.Path,
+                    name: request.Name,
+                    baseBranch: request.BaseBranch,
+                    createDirectory: request.CreateDirectory,
+                    initializeGit: request.InitializeGit,
+                    createInitialCommit: request.CreateInitialCommit,
+                    activate: request.Activate,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                return Results.Created($"/api/repos/{summary.Id}", new
+                {
+                    repository = summary,
+                    activeRepositoryId = manager.GetActiveRepositoryId(),
+                    repositories = manager.ListRepositories()
+                });
+            }).ConfigureAwait(false));
+
+        app.MapPost("/api/repos/{repoId}/activate", (
+            string repoId,
+            BoardRepositoryManager manager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositorySummary active = manager.SwitchActiveRepository(repoId);
+                return Results.Ok(new
+                {
+                    repository = active,
+                    activeRepositoryId = manager.GetActiveRepositoryId(),
+                    repositories = manager.ListRepositories()
+                });
+            }));
+
+        app.MapPut("/api/repos/active", (
+            SwitchActiveRepositoryApiRequest request,
+            BoardRepositoryManager manager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositorySummary active = manager.SwitchActiveRepository(request.RepoId);
+                return Results.Ok(new
+                {
+                    repository = active,
+                    activeRepositoryId = manager.GetActiveRepositoryId(),
+                    repositories = manager.ListRepositories()
+                });
+            }));
+
+        app.MapDelete("/api/repos/{repoId}", async (
+            string repoId,
+            bool? force,
+            BoardRepositoryManager manager,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                bool removed = await manager
+                    .RemoveRepositoryAsync(repoId, force ?? false, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!removed)
+                {
+                    return Results.NotFound(new { error = $"找不到已登记的仓库：{repoId}" });
+                }
+
+                return Results.Ok(new
+                {
+                    removed = true,
+                    repoId,
+                    activeRepositoryId = manager.GetActiveRepositoryId(),
+                    repositories = manager.ListRepositories()
+                });
+            }).ConfigureAwait(false));
+
+        app.MapGet("/api/user-config", (BoardRepositoryManager manager) =>
+            Results.Ok(manager.BuildUserConfigPayload()));
+
+        app.MapPut("/api/user-config", (
+            UpdateUserConfigApiRequest request,
+            BoardRepositoryManager manager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                manager.UpdateUserPreferences(
+                    request.DefaultAdapter,
+                    request.DefaultModel,
+                    request.DefaultWorktreeRoot,
+                    request.ServerHost,
+                    request.ServerPort);
+                return Results.Ok(manager.BuildUserConfigPayload());
+            }));
+    }
+}

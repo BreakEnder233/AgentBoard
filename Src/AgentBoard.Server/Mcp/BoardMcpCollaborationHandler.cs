@@ -124,8 +124,12 @@ internal sealed class BoardMcpCollaborationHandler
 
         TaskItem updated = _boardService.BeginWaitingForTasks(callerTaskId, targetTaskIds, mode, timeoutSeconds, reason);
         string dllPath = typeof(BoardMcpCollaborationHandler).Assembly.Location.Replace('\\', '/');
-        string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        string waitCommand = $"dotnet \"{dllPath}\" --wait-collab {updated.Id} --server-url {serverUrl}";
+        string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
+            ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+        string repoSuffix = string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
+            ? string.Empty
+            : $" --repo-id {_boardService.Config.RepositoryId}";
+        string waitCommand = $"dotnet \"{dllPath}\" --wait-collab {updated.Id} --server-url {serverUrl}{repoSuffix}";
         HarnessPromptProfile profile = _promptProfileResolver?.ResolveForAdapter(updated.AdapterName) ?? HarnessPromptProfile.Generic;
         string instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
             profile,

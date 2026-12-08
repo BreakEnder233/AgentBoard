@@ -1,5 +1,6 @@
 using AgentBoard.Core.Constants;
 using AgentBoard.Server.Logging;
+using AgentBoard.Server.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
@@ -12,6 +13,12 @@ public static class LogApiEndpoints
     {
         RouteGroupBuilder api = endpoints.MapGroup("/api");
 
+        static BoardLogStore ResolveLogStore(HttpContext httpContext, BoardRepositoryManager repoManager)
+        {
+            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            return ctx?.LogStore ?? repoManager.GlobalLogStore;
+        }
+
         api.MapGet("/logs", (
             string? level,
             string? category,
@@ -19,8 +26,10 @@ public static class LogApiEndpoints
             long? taskId,
             int? limit,
             long? afterId,
-            BoardLogStore logStore) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
         {
+            BoardLogStore logStore = ResolveLogStore(httpContext, repoManager);
             IReadOnlyList<BoardLogEntry> entries = logStore.QueryEntries(
                 minLevel: level,
                 category: category,
@@ -38,8 +47,9 @@ public static class LogApiEndpoints
             });
         });
 
-        api.MapGet("/logs/files", (string? kind, BoardLogStore logStore) =>
+        api.MapGet("/logs/files", (string? kind, HttpContext httpContext, BoardRepositoryManager repoManager) =>
         {
+            BoardLogStore logStore = ResolveLogStore(httpContext, repoManager);
             IReadOnlyList<BoardLogFileInfo> files = logStore.ListLogFiles(kind);
             return Results.Ok(new
             {
@@ -53,8 +63,10 @@ public static class LogApiEndpoints
             string? kind,
             string file,
             int? tailLines,
-            BoardLogStore logStore) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
         {
+            BoardLogStore logStore = ResolveLogStore(httpContext, repoManager);
             try
             {
                 (BoardLogFileInfo fileInfo, string content, int totalLines, bool truncated) = logStore.ReadLogFileTail(
@@ -84,13 +96,14 @@ public static class LogApiEndpoints
             }
         });
 
-        api.MapGet("/tests/{runId}/log", (string runId, int? tailLines, BoardLogStore logStore) =>
+        api.MapGet("/tests/{runId}/log", (string runId, int? tailLines, HttpContext httpContext, BoardRepositoryManager repoManager) =>
         {
             if (string.IsNullOrWhiteSpace(runId))
             {
                 return Results.BadRequest(new { error = "缺少测试运行编号。" });
             }
 
+            BoardLogStore logStore = ResolveLogStore(httpContext, repoManager);
             string normalized = runId.Trim();
             string fileName = normalized.StartsWith("run-", StringComparison.OrdinalIgnoreCase)
                 ? (normalized.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ? normalized : $"{normalized}.log")

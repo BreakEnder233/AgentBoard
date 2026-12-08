@@ -7,6 +7,7 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Endpoints.Requests;
+using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Endpoints;
 
@@ -178,8 +179,9 @@ public static class AdapterApiEndpoints
 
         app.MapPost(ServerConsts.ROUTE_ADAPTER_MODELS_REFRESH, async (
             string name,
+            HttpContext httpContext,
             HarnessAdapterRegistry adapterRegistry,
-            ModelCatalogService modelCatalog,
+            BoardRepositoryManager repoManager,
             BoardChangeNotifier notifier,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
@@ -195,7 +197,10 @@ public static class AdapterApiEndpoints
                     notifier.NotifyChanged($"adapter_models_refreshed:{adapter.Name}");
                 }
 
-                IReadOnlyList<AdapterModelOption> models = modelCatalog.GetModelsForAdapter(adapter.Name);
+                BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+                IReadOnlyList<AdapterModelOption> models = ctx is not null
+                    ? ctx.ModelCatalog.GetModelsForAdapter(adapter.Name)
+                    : adapter.GetBuiltInModels();
                 return Results.Ok(new { adapterName = adapter.Name, models });
             }).ConfigureAwait(false));
     }

@@ -9,6 +9,7 @@ public sealed class AdapterLaunchRequest
     public required string SessionTitle { get; init; }
     public required string Prompt { get; init; }
     public required Enum_ExecutionMode ExecutionMode { get; init; }
+    public string? RepositoryRoot { get; init; }
     public string? WorktreePath { get; init; }
     public IReadOnlyList<string> Tags { get; init; } = [];
 }

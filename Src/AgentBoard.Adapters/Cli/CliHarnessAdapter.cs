@@ -11,7 +11,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
     private readonly string _fallbackWorkingDir;
 
-    public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir)
+    public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir = "")
     {
         _profile = profile;
         _fallbackWorkingDir = fallbackWorkingDir;
@@ -51,7 +51,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
         string sessionId = $"{_profile.Name}-{request.Task.Id}-{Guid.NewGuid():N}"[..Math.Min(36, _profile.Name.Length + 20)];
         string workingDir = !string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
             ? request.WorktreePath
-            : _fallbackWorkingDir;
+            : (!string.IsNullOrWhiteSpace(request.RepositoryRoot) && Directory.Exists(request.RepositoryRoot)
+                ? request.RepositoryRoot
+                : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory()));
 
         ProcessStartInfo startInfo = new()
         {

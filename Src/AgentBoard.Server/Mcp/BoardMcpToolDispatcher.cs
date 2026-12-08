@@ -105,7 +105,7 @@ public sealed class BoardMcpToolDispatcher
             testQueueService,
             _promptProfileResolver);
         _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService, boardService);
-        _testHandler = new BoardMcpTestHandler(testQueueService, _promptProfileResolver);
+        _testHandler = new BoardMcpTestHandler(testQueueService, _promptProfileResolver, boardService.Config.RepositoryId);
         _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
         _adapterHandler = adapterHandler ?? new BoardMcpAdapterHandler(adapterRegistry, modelCatalog);
         _logStore = logStore;
@@ -523,8 +523,12 @@ public sealed class BoardMcpToolDispatcher
 
         TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle);
         string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
-        string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        string waitCommand = $"dotnet \"{dllPath}\" --wait-task {updated.Id} --server-url {serverUrl}";
+        string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
+            ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+        string repoSuffix = string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
+            ? string.Empty
+            : $" --repo-id {_boardService.Config.RepositoryId}";
+        string waitCommand = $"dotnet \"{dllPath}\" --wait-task {updated.Id} --server-url {serverUrl}{repoSuffix}";
         HarnessPromptProfile waitProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
 
         return new
@@ -867,8 +871,12 @@ public sealed class BoardMcpToolDispatcher
             if (_boardService.Config.RequireWaitMergeAfterSubmit)
             {
                 string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
-                string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-                waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}";
+                string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
+                    ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+                string repoSuffix = string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
+                    ? string.Empty
+                    : $" --repo-id {_boardService.Config.RepositoryId}";
+                waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}{repoSuffix}";
                 HarnessPromptProfile mergeProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
                 instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
                     mergeProfile,

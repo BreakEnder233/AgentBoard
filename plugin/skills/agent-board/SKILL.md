@@ -5,29 +5,20 @@ description: 使用 AgentBoard 看板 MCP 工具管理开发工单：和用户�
 
 # AgentBoard 协作规范
 
-## 连接检查、本地更新与运行日志排查
+## 连接检查、多仓库管理、本地更新与运行日志排查
 
-如果发现看板中的 `antigravity` 运行环境显示“未连接 / 未就绪”，注意 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 仅存在于 Antigravity 对话 Agent 的执行环境中（外部系统终端无法获取）。请在当前 Antigravity 对话中以**绝对路径**执行同步脚本（若本机未安装 `pwsh`，改用 `powershell -File`）：
-
-```powershell
-pwsh -File "<仓库绝对路径>/Tools/AgentBoard/SyncAntigravity.ps1"
-```
-
-执行后可调用 `POST http://127.0.0.1:18490/api/adapters/antigravity/probe` 验证探活返回 `connected: true`。
-
-修改 `Tools/AgentBoard` 代码后，可执行一键零中断热更新脚本构建前端与 Release 服务端、同步插件并平滑切换后台 `--daemon`（自动等待合并/测试队列排空、保留所有总单 `--wait-task` 与 `--mcp-stdio` 进程不断线、还原运行期配置并校验自动重连；如需强杀全部旧进程可加 `-ForceRestartAll`）：
+- **多仓库与用户配置**：AgentBoard 将个人配置保存在 `~/.agentboard/user-config.json`（不污染 Git 仓库），支持无仓库启动及多仓库隔离切换。可通过看板左上角仓库切换器或 MCP 工具 `board_manage_repositories`（`list`/`add`/`create`/`switch`/`remove`/`get_user_config`/`update_user_config`）管理本地 Git 仓库与默认 Harness（默认 `auto` 自动择优，不绑定 Antigravity）。
+- **Antigravity 连接同步（仅当使用 Antigravity Harness 时需要）**：如果 `antigravity` 运行环境显示“未连接 / 未就绪”，`ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 仅存在于 Antigravity 对话 Agent 的执行环境中（外部系统终端无法获取），可在当前 Antigravity 对话中以绝对路径执行 `SyncAntigravity.ps1`（安装后位于 `~/.agentboard/SyncAntigravity.ps1` 或本插件源码目录），然后探活确认。
+- **一键安装 / 热更新**：修改 `Tools/AgentBoard` 代码或首次分享部署时，统一运行单个脚本 `Install.ps1`（`HotUpdate.ps1` 为兼容转发入口）：
 
 ```powershell
-pwsh -File Tools/AgentBoard/HotUpdate.ps1
+pwsh -File Tools/AgentBoard/Install.ps1
 ```
 
-**调查运行问题与日志查询**：
-- 服务端（包括 `--daemon` 后台守护模式）持续写入按日/按大小自动滚动的日志文件到 `local/agent-board/logs/agentboard-yyyyMMdd.log`（托管测试日志在 `local/agent-board/test-logs/run-*.log`）。
-- AI 排查看板调度、合并、Adapter 通信或测试失败问题时，可直接调用 MCP 工具 `board_get_logs`：
-  - `board_get_logs(action="recent", level="Warning", taskId=..., search=...)`：查询内存最近结构化运行日志（含异常堆栈与自动提取的工单号）；
-  - `board_get_logs(action="files", kind="all"|"server"|"test")`：列出服务端与托管测试日志文件；
-  - `board_get_logs(action="read_file", kind="server"|"test", file="...", tailLines=400)`：读取指定日志文件末尾内容。
-- 看板界面右上角「更多 → 📋 运行日志」、工单详情「📋 查运行日志」及托管测试进度条「📋 查看测试日志」均可一键查看。
+- **调查运行问题与日志查询**：
+  - 服务端持续写入滚动日志到当前仓库隔离数据目录的 `logs/agentboard-yyyyMMdd.log`（无仓库模式写入 `~/.agentboard/logs/`，托管测试日志位于 `test-logs/run-*.log`）。
+  - AI 排查看板调度、合并、Adapter 通信或测试失败问题时，可直接调用 MCP 工具 `board_get_logs`（`recent` / `files` / `read_file`）。
+  - 看板界面右上角「更多 → 📋 运行日志」、工单详情「📋 查运行日志」及托管测试进度条「📋 查看测试日志」均可一键查看。
 
 ## 一、讨论完需求后替用户新建工单
 

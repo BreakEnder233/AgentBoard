@@ -1,0 +1,633 @@
+﻿<#
+.SYNOPSIS
+    AgentBoard 一站式安装、配置与零中断热更新脚本（单脚本完成前端/服务端构建、逐用户配置初始化、多 Harness 按需接入与后台服务启停）。
+.DESCRIPTION
+    1. 所有逐用户配置与多仓库隔离数据默认存放在 ~/.agentboard/（不修改也不污染任何 Git 仓库）。
+    2. 支持无仓库启动（不传 -RepoRoot 时复用已有用户配置，或以无仓库模式启动，随后在看板界面中添加或新建任意本地 Git 仓库）。
+    3. 不绑定 Antigravity：-Harness auto 会自动探测本机已安装的 Harness（Antigravity / DeepSeek Harness / Paseo / Claude Code / Codex）并仅接入已安装环境，同时生成通用 MCP 配置片段供任意客户端使用。
+    4. 若后台服务已在线，自动执行局部排空与无锁腾挪，实现 0 秒停机热更新。
+.EXAMPLE
+    pwsh -File Tools/AgentBoard/Install.ps1
+.EXAMPLE
+    pwsh -File Tools/AgentBoard/Install.ps1 -Harness dsh,claude-code -DefaultAdapter deepseek-harness
+.EXAMPLE
+    pwsh -File Tools/AgentBoard/Install.ps1 -RepoRoot D:\Workspace\MyRepo
+.EXAMPLE
+    pwsh -File Tools/AgentBoard/Install.ps1 -Uninstall
+#>
+[CmdletBinding()]
+param(
+    [string]$Harness = 'auto',
+    [string]$RepoRoot = '',
+    [string]$UserHome = '',
+    [string]$ServerUrl = '',
+    [string]$DefaultAdapter = '',
+    [string]$AntigravityPluginDir = (Join-Path $HOME '.gemini/config/plugins/agent-board'),
+    [string]$DshProfileDir = (Join-Path $HOME '.dsh/profiles/desktop'),
+    [switch]$SkipUiBuild,
+    [switch]$SkipRestart,
+    [switch]$ForceDuringMerge,
+    [int]$MergeDrainTimeoutSeconds = 600,
+    [switch]$ForceRestartAll,
+    [int]$ReconnectWaitSeconds = 15,
+    [switch]$Uninstall
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$agentBoardRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($UserHome))
+{
+    if (-not [string]::IsNullOrWhiteSpace($env:AGENTBOARD_HOME))
+    {
+        $UserHome = $env:AGENTBOARD_HOME
+    }
+    else
+    {
+        $UserHome = Join-Path $HOME '.agentboard'
+    }
+}
+$UserHome = [System.IO.Path]::GetFullPath($UserHome)
+$userConfigPath = Join-Path $UserHome 'user-config.json'
+
+function Write-Utf8NoBomFile {
+    param([string]$Path, [string]$Content)
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent))
+    {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+function Read-OrInitUserConfig {
+    param([string]$ConfigPath)
+    if (Test-Path -LiteralPath $ConfigPath -PathType Leaf)
+    {
+        try
+        {
+            $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+            $parsed = $raw | ConvertFrom-Json
+            if ($null -ne $parsed) { return $parsed }
+        }
+        catch
+        {
+            Write-Warning "读取 $ConfigPath 失败，将使用默认用户配置重建：$($_.Exception.Message)"
+        }
+    }
+
+    return [PSCustomObject]@{
+        version = 1
+        activeRepositoryId = $null
+        defaultAdapter = 'auto'
+        defaultModel = ''
+        defaultWorktreeRoot = ''
+        serverHost = '127.0.0.1'
+        serverPort = 18490
+        repositories = @()
+    }
+}
+
+function Try-GetBoardSnapshot {
+    param([string]$BaseUrl)
+    try
+    {
+        return Invoke-RestMethod -Uri "$BaseUrl/api/board" -TimeoutSec 3
+    }
+    catch
+    {
+        return $null
+    }
+}
+
+function Cleanup-UnlockedOldRuntimes {
+    param([string]$OldRuntimeRoot)
+    if (-not (Test-Path -LiteralPath $OldRuntimeRoot)) { return }
+    foreach ($dir in (Get-ChildItem -Path $OldRuntimeRoot -Directory -ErrorAction SilentlyContinue))
+    {
+        try
+        {
+            Remove-Item -Path $dir.FullName -Recurse -Force -ErrorAction Stop
+        }
+        catch
+        {
+            # 旧进程仍在占用时静默跳过，留待下次清理。
+        }
+    }
+}
+
+function Stop-AgentBoardDaemons {
+    param([switch]$IncludeHelpers)
+    $running = Get-CimInstance Win32_Process -Filter "Name = 'dotnet.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.CommandLine -and
+            $_.CommandLine -like '*AgentBoard.Server.dll*' -and
+            ($IncludeHelpers -or $_.CommandLine -like '*--daemon*')
+        }
+    foreach ($proc in $running)
+    {
+        Write-Host "  停止 AgentBoard 进程 PID=$($proc.ProcessId)..." -ForegroundColor Yellow
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Resolve-TargetHarnesses {
+    param([string]$HarnessSpec, [string]$AgPluginDir, [string]$DshDir)
+    $spec = if ([string]::IsNullOrWhiteSpace($HarnessSpec)) { 'auto' } else { $HarnessSpec.Trim().ToLowerInvariant() }
+    if ($spec -eq 'none')
+    {
+        return @()
+    }
+
+    if ($spec -eq 'all')
+    {
+        return @('antigravity', 'dsh', 'paseo', 'claude-code', 'codex')
+    }
+
+    if ($spec -ne 'auto')
+    {
+        $items = @($spec.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        return $items
+    }
+
+    # auto 模式：仅探测本机实际已安装的 Harness，绝不强行绑定 Antigravity。
+    $detected = @()
+    $geminiRoot = Join-Path $HOME '.gemini'
+    if ((Test-Path -LiteralPath $geminiRoot) -or (Test-Path -LiteralPath $AgPluginDir))
+    {
+        $detected += 'antigravity'
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $DshDir 'package.json'))
+    {
+        $detected += 'dsh'
+    }
+
+    $paseoCmd = Get-Command 'paseo' -ErrorAction SilentlyContinue
+    $paseoAppLocal = Join-Path $env:LOCALAPPDATA 'Programs\Paseo\resources\bin\paseo.cmd'
+    if (($null -ne $paseoCmd) -or (Test-Path -LiteralPath $paseoAppLocal) -or (Test-Path -LiteralPath (Join-Path $HOME '.paseo')))
+    {
+        $detected += 'paseo'
+    }
+
+    if ($null -ne (Get-Command 'claude' -ErrorAction SilentlyContinue))
+    {
+        $detected += 'claude-code'
+    }
+
+    if ($null -ne (Get-Command 'codex' -ErrorAction SilentlyContinue))
+    {
+        $detected += 'codex'
+    }
+
+    return $detected
+}
+
+# --- 卸载模式 ---
+if ($Uninstall)
+{
+    Write-Host "正在卸载本地 AgentBoard 插件接入（保留 $UserHome 下的历史工单数据）..." -ForegroundColor Yellow
+    Stop-AgentBoardDaemons -IncludeHelpers
+
+    if (Test-Path -LiteralPath $AntigravityPluginDir)
+    {
+        Remove-Item -LiteralPath $AntigravityPluginDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "  已移除 Antigravity 插件目录：$AntigravityPluginDir" -ForegroundColor Green
+    }
+
+    $dshInstallScript = Join-Path $agentBoardRoot 'dsh-agent-board\InstallLocal.ps1'
+    if ((Test-Path -LiteralPath $dshInstallScript) -and (Test-Path -LiteralPath (Join-Path $DshProfileDir 'package.json')))
+    {
+        & $dshInstallScript -Action uninstall -ProfileDir $DshProfileDir
+    }
+
+    Write-Host "卸载完成。如需彻底删除逐用户配置与数据库，可手动删除：$UserHome" -ForegroundColor Green
+    exit 0
+}
+
+# --- 前置环境检查 ---
+if ($null -eq (Get-Command 'dotnet' -ErrorAction SilentlyContinue))
+{
+    throw "未检测到 dotnet CLI，请先安装 .NET 10 SDK 后再运行 Install.ps1。"
+}
+if (-not $SkipUiBuild -and $null -eq (Get-Command 'npm' -ErrorAction SilentlyContinue))
+{
+    throw "未检测到 npm，请先安装 Node.js（或传 -SkipUiBuild 跳过前端构建）。"
+}
+
+# --- 初始化逐用户配置（~/.agentboard/user-config.json） ---
+New-Item -ItemType Directory -Force -Path $UserHome | Out-Null
+$userCfg = Read-OrInitUserConfig -ConfigPath $userConfigPath
+$cfgDirty = -not (Test-Path -LiteralPath $userConfigPath -PathType Leaf)
+
+if ([string]::IsNullOrWhiteSpace($ServerUrl))
+{
+    $cfgHost = if ($userCfg.PSObject.Properties['serverHost'] -and -not [string]::IsNullOrWhiteSpace($userCfg.serverHost)) { $userCfg.serverHost } else { '127.0.0.1' }
+    $cfgPort = if ($userCfg.PSObject.Properties['serverPort'] -and [int]$userCfg.serverPort -ge 1024) { [int]$userCfg.serverPort } else { 18490 }
+    $ServerUrl = "http://${cfgHost}:${cfgPort}"
+}
+
+$normalizedUrl = $ServerUrl.TrimEnd('/')
+$parsedUri = [Uri]$normalizedUrl
+$listenHost = if ([string]::IsNullOrWhiteSpace($parsedUri.Host)) { '127.0.0.1' } else { $parsedUri.Host }
+$listenPort = if ($parsedUri.Port -gt 0) { $parsedUri.Port } else { 18490 }
+
+if ($userCfg.serverHost -ne $listenHost) { $userCfg.serverHost = $listenHost; $cfgDirty = $true }
+if ([int]$userCfg.serverPort -ne $listenPort) { $userCfg.serverPort = $listenPort; $cfgDirty = $true }
+if (-not [string]::IsNullOrWhiteSpace($DefaultAdapter))
+{
+    $userCfg.defaultAdapter = $DefaultAdapter.Trim()
+    $cfgDirty = $true
+}
+
+if ($cfgDirty)
+{
+    Write-Utf8NoBomFile -Path $userConfigPath -Content (($userCfg | ConvertTo-Json -Depth 12) + "`n")
+}
+
+$syncScriptSource = Join-Path $agentBoardRoot 'SyncAntigravity.ps1'
+if (Test-Path -LiteralPath $syncScriptSource -PathType Leaf)
+{
+    Copy-Item -LiteralPath $syncScriptSource -Destination (Join-Path $UserHome 'SyncAntigravity.ps1') -Force
+}
+
+# 规范化可选 -RepoRoot（不传则不强绑任何仓库，允许无仓库启动）
+$normalizedRepoRoot = ''
+if (-not [string]::IsNullOrWhiteSpace($RepoRoot))
+{
+    $normalizedRepoRoot = [System.IO.Path]::GetFullPath($RepoRoot.Trim())
+    if (-not (Test-Path -LiteralPath $normalizedRepoRoot -PathType Container))
+    {
+        throw "指定的仓库目录不存在：$normalizedRepoRoot"
+    }
+}
+
+Write-Host "[1/6] 构建统一前端（Web + MCP App，0 秒停机）..." -ForegroundColor Cyan
+if (-not $SkipUiBuild)
+{
+    Push-Location (Join-Path $agentBoardRoot 'McpAppUi')
+    try
+    {
+        if (-not (Test-Path 'node_modules'))
+        {
+            npm ci --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "npm ci 失败（exit=$LASTEXITCODE）" }
+        }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "前端构建失败（exit=$LASTEXITCODE）" }
+    }
+    finally
+    {
+        Pop-Location
+    }
+}
+
+$prevBoard = $null
+$prevWaiterIds = @()
+$prevMergeWaiterIds = @()
+$prevRuntime = $null
+$queuesPausedByScript = $false
+
+try
+{
+    if (-not $SkipRestart)
+    {
+        Write-Host "[2/6] 检查现有后台服务并按需排空在途合并/测试..." -ForegroundColor Cyan
+        $prevBoard = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
+        if ($null -ne $prevBoard -and $null -ne $prevBoard.snapshot)
+        {
+            if ($prevBoard.PSObject.Properties['connectedWaiterTaskIds'] -and $null -ne $prevBoard.connectedWaiterTaskIds)
+            {
+                $prevWaiterIds = @($prevBoard.connectedWaiterTaskIds | ForEach-Object { [long]$_ })
+            }
+            if ($prevBoard.PSObject.Properties['connectedMergeWaiterTaskIds'] -and $null -ne $prevBoard.connectedMergeWaiterTaskIds)
+            {
+                $prevMergeWaiterIds = @($prevBoard.connectedMergeWaiterTaskIds | ForEach-Object { [long]$_ })
+            }
+
+            $prevRuntime = @{
+                dispatchPaused = [bool]$prevBoard.snapshot.dispatchPaused
+                maxConcurrency = [int]$prevBoard.snapshot.maxConcurrency
+                queuesPaused = $false
+            }
+            if ($prevBoard.snapshot.PSObject.Properties['maxConcurrentTestRuns'] -and $null -ne $prevBoard.snapshot.maxConcurrentTestRuns)
+            {
+                $prevRuntime.maxConcurrentTestRuns = [int]$prevBoard.snapshot.maxConcurrentTestRuns
+            }
+            if ($prevBoard.snapshot.PSObject.Properties['testMaxCpuCores'] -and $null -ne $prevBoard.snapshot.testMaxCpuCores)
+            {
+                $prevRuntime.testMaxCpuCores = [int]$prevBoard.snapshot.testMaxCpuCores
+            }
+            if ($prevBoard.snapshot.PSObject.Properties['mergeLockTaskId'] -and $null -ne $prevBoard.snapshot.mergeLockTaskId)
+            {
+                $prevRuntime.mergeLockTaskId = [long]$prevBoard.snapshot.mergeLockTaskId
+            }
+
+            if (-not $ForceDuringMerge)
+            {
+                $supportsPartialDrain =
+                    $null -ne $prevBoard.snapshot.PSObject.Properties['queuesPaused'] -and
+                    $null -ne $prevBoard.snapshot.PSObject.Properties['activeMergeTaskId']
+
+                if ($supportsPartialDrain)
+                {
+                    Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":true}' -TimeoutSec 5 | Out-Null
+                    $queuesPausedByScript = $true
+                    Write-Host "  已暂停接取新合并与测试，等待当前在途验证完成后切换..." -ForegroundColor Cyan
+                }
+
+                $deadline = (Get-Date).AddSeconds([Math]::Max(0, $MergeDrainTimeoutSeconds))
+                while ($true)
+                {
+                    $cur = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
+                    if ($null -eq $cur -or $null -eq $cur.snapshot) { break }
+
+                    $activeTests = if ($cur.PSObject.Properties['testQueue'] -and $null -ne $cur.testQueue) { [int]$cur.testQueue.activeCount } else { 0 }
+                    $activeMergeId = $cur.snapshot.activeMergeTaskId
+                    if ($null -eq $activeMergeId -and $activeTests -eq 0)
+                    {
+                        break
+                    }
+
+                    if ((Get-Date) -ge $deadline)
+                    {
+                        throw "等待在途合并/测试排空超时（当前合并：$activeMergeId；运行测试：$activeTests）。如确认强制切换请加 -ForceDuringMerge。"
+                    }
+
+                    Write-Host "  等待当前任务排空（合并=$activeMergeId，测试=$activeTests）..." -ForegroundColor Yellow
+                    Start-Sleep -Seconds 5
+                }
+            }
+        }
+    }
+
+    $targetDir = Join-Path $agentBoardRoot 'Src\AgentBoard.Server\bin\Release\net10.0'
+    $oldRuntimeRoot = Join-Path $UserHome 'old-runtime'
+    Cleanup-UnlockedOldRuntimes -OldRuntimeRoot $oldRuntimeRoot
+
+    if (-not $SkipRestart -and $ForceRestartAll)
+    {
+        Write-Host "[3/6] 强制冷重启：停止全部 AgentBoard 进程..." -ForegroundColor Yellow
+        Stop-AgentBoardDaemons -IncludeHelpers
+        Start-Sleep -Milliseconds 600
+    }
+    elseif (Test-Path -LiteralPath $targetDir)
+    {
+        Write-Host "[3/6] 零中断准备：无锁腾挪旧版 Release 文件至 $oldRuntimeRoot ..." -ForegroundColor Cyan
+        $backupDir = Join-Path $oldRuntimeRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
+        $movedCount = 0
+        foreach ($file in (Get-ChildItem -Path $targetDir -File -ErrorAction SilentlyContinue))
+        {
+            try
+            {
+                Remove-Item -Path $file.FullName -Force -ErrorAction Stop
+            }
+            catch
+            {
+                if (-not (Test-Path -LiteralPath $backupDir))
+                {
+                    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+                }
+                Move-Item -Path $file.FullName -Destination (Join-Path $backupDir $file.Name) -Force
+                $movedCount++
+            }
+        }
+        if ($movedCount -gt 0)
+        {
+            Write-Host "  已腾挪 $movedCount 个被旧进程占用的文件。" -ForegroundColor DarkGray
+        }
+    }
+
+    Write-Host "[4/6] 编译最新版 AgentBoard.sln (Release) 并按需接入本机 Harness..." -ForegroundColor Cyan
+    dotnet build (Join-Path $agentBoardRoot 'AgentBoard.sln') -c Release
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build -c Release 失败（exit=$LASTEXITCODE）" }
+
+    $serverDll = [System.IO.Path]::GetFullPath((Join-Path $targetDir 'AgentBoard.Server.dll'))
+    $serverDllSlash = $serverDll -replace '\\', '/'
+
+    # 可选项目钩子：仅当显式传入 -RepoRoot 且该仓库内自带 Tools/TestGuard 时刷新缓存，不影响其他仓库。
+    if (-not [string]::IsNullOrWhiteSpace($normalizedRepoRoot))
+    {
+        $testGuardCsproj = Join-Path $normalizedRepoRoot 'Tools\TestGuard\TestGuard.csproj'
+        $runTestGuardScript = Join-Path $normalizedRepoRoot 'Tools\TestGuard\RunTestGuard.ps1'
+        if ((Test-Path -LiteralPath $testGuardCsproj -PathType Leaf) -and (Test-Path -LiteralPath $runTestGuardScript -PathType Leaf))
+        {
+            $testGuardHash = (& pwsh -NoProfile -File $runTestGuardScript -RepoRoot $normalizedRepoRoot -PrintHash 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($testGuardHash))
+            {
+                $testGuardCacheRoot = Join-Path $normalizedRepoRoot 'local\agent-board\testguard-cache'
+                $testGuardTargetDir = Join-Path $testGuardCacheRoot $testGuardHash
+                $testGuardTargetDll = Join-Path $testGuardTargetDir 'TestGuard.dll'
+                if (-not (Test-Path -LiteralPath $testGuardTargetDll -PathType Leaf))
+                {
+                    Write-Host "  检测到项目自带 Tools/TestGuard，发布零编译缓存（$testGuardHash）..." -ForegroundColor DarkGray
+                    New-Item -ItemType Directory -Force -Path $testGuardCacheRoot | Out-Null
+                    $stageDir = Join-Path $testGuardCacheRoot ("_stage_" + $testGuardHash + "_" + [guid]::NewGuid().ToString('N'))
+                    try
+                    {
+                        dotnet build $testGuardCsproj -c Release -o $stageDir --nologo | Out-Null
+                        if ($LASTEXITCODE -eq 0 -and -not (Test-Path -LiteralPath $testGuardTargetDir))
+                        {
+                            Move-Item -Path $stageDir -Destination $testGuardTargetDir -Force
+                        }
+                    }
+                    finally
+                    {
+                        if (Test-Path -LiteralPath $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+                    }
+                }
+            }
+        }
+    }
+
+    # 生成通用 MCP 配置片段到用户目录（适用于 Claude Code / Codex / Cursor / 任意标准 MCP 客户端）
+    $mcpSnippetPath = Join-Path $UserHome 'mcp-snippet.json'
+    $mcpSnippetObj = [ordered]@{
+        mcpServers = [ordered]@{
+            'agent-board-http' = [ordered]@{
+                type = 'http'
+                url = "$normalizedUrl/mcp"
+            }
+            'agent-board-stdio' = [ordered]@{
+                command = 'dotnet'
+                args = @(
+                    $serverDllSlash,
+                    '--mcp-stdio',
+                    '--auto-start',
+                    '--server-url',
+                    $normalizedUrl
+                )
+            }
+        }
+    }
+    Write-Utf8NoBomFile -Path $mcpSnippetPath -Content (($mcpSnippetObj | ConvertTo-Json -Depth 10) + "`n")
+
+    # 按探测结果或显式参数接入各 Harness（绝不强装 Antigravity）
+    $targetHarnesses = @(Resolve-TargetHarnesses -HarnessSpec $Harness -AgPluginDir $AntigravityPluginDir -DshDir $DshProfileDir)
+    Write-Host "  目标 Harness 接入列表：$(if ($targetHarnesses.Count -gt 0) { $targetHarnesses -join ', ' } else { '仅核心服务（通用 Web + MCP）' })" -ForegroundColor DarkGray
+
+    foreach ($h in $targetHarnesses)
+    {
+        switch ($h)
+        {
+            'antigravity' {
+                $pluginSource = Join-Path $agentBoardRoot 'plugin'
+                New-Item -ItemType Directory -Force -Path $AntigravityPluginDir | Out-Null
+                foreach ($item in (Get-ChildItem -Path $pluginSource))
+                {
+                    if ($item.Name -eq 'mcp_config.template.json' -or $item.Name -eq 'mcp_config.json') { continue }
+                    Copy-Item -Path $item.FullName -Destination (Join-Path $AntigravityPluginDir $item.Name) -Recurse -Force
+                }
+
+                $templatePath = Join-Path $pluginSource 'mcp_config.template.json'
+                if (Test-Path -LiteralPath $templatePath -PathType Leaf)
+                {
+                    $renderedMcp = [System.IO.File]::ReadAllText($templatePath, [System.Text.Encoding]::UTF8)
+                    $renderedMcp = $renderedMcp.Replace('{{SERVER_DLL}}', $serverDllSlash).Replace('{{SERVER_URL}}', $normalizedUrl)
+                    Write-Utf8NoBomFile -Path (Join-Path $AntigravityPluginDir 'mcp_config.json') -Content $renderedMcp
+                }
+                Write-Host "  [Antigravity] 已同步插件并生成本机 mcp_config.json => $AntigravityPluginDir" -ForegroundColor Green
+            }
+            'dsh' {
+                $dshInstallScript = Join-Path $agentBoardRoot 'dsh-agent-board\InstallLocal.ps1'
+                if ((Test-Path -LiteralPath $dshInstallScript) -and (Test-Path -LiteralPath (Join-Path $DshProfileDir 'package.json')))
+                {
+                    & $dshInstallScript -Action install -ProfileDir $DshProfileDir
+                    Write-Host "  [DeepSeek Harness] 已完成本地插件接入 => $DshProfileDir" -ForegroundColor Green
+                }
+                else
+                {
+                    Write-Host "  [DeepSeek Harness] 未找到 $DshProfileDir\package.json，已跳过自动注册。" -ForegroundColor Yellow
+                }
+            }
+            'paseo' {
+                $paseoPluginDir = Join-Path $agentBoardRoot 'paseo-agent-board'
+                Write-Host "  [Paseo] 已就绪：可在 Paseo 中加载插件目录 $paseoPluginDir（AGENTBOARD_SERVER_URL=$normalizedUrl）。" -ForegroundColor Green
+            }
+            'claude-code' {
+                Write-Host "  [Claude Code] 可运行以下命令接入 MCP：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Green
+            }
+            'codex' {
+                Write-Host "  [Codex] 可参考 $mcpSnippetPath 或运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor Green
+            }
+            default {
+                Write-Warning "  未知 Harness 名称 '$h'，已跳过（支持：antigravity, dsh, paseo, claude-code, codex）。"
+            }
+        }
+    }
+
+    if (-not $SkipRestart)
+    {
+        Write-Host "[5/6] 启动 / 热切换 AgentBoard 后台服务（--daemon）..." -ForegroundColor Cyan
+        Stop-AgentBoardDaemons
+        Start-Sleep -Milliseconds 400
+
+        $savedPaseoContext = @{}
+        foreach ($varName in @('PASEO_AGENT_ID', 'PASEO_WORKSPACE_ID', 'PASEO_AGENT_CWD'))
+        {
+            $savedPaseoContext[$varName] = [Environment]::GetEnvironmentVariable($varName, 'Process')
+            [Environment]::SetEnvironmentVariable($varName, $null, 'Process')
+        }
+        try
+        {
+            $daemonArgs = @("`"$serverDll`"", '--daemon', '--host', $listenHost, '--port', "$listenPort", '--user-home', "`"$UserHome`"")
+            if (-not [string]::IsNullOrWhiteSpace($normalizedRepoRoot))
+            {
+                $daemonArgs += @('--repo', "`"$normalizedRepoRoot`"")
+            }
+            Start-Process -FilePath 'dotnet' -ArgumentList $daemonArgs -WindowStyle Hidden
+        }
+        finally
+        {
+            foreach ($entry in $savedPaseoContext.GetEnumerator())
+            {
+                [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
+            }
+        }
+
+        Write-Host "[6/6] 健康检查与状态还原..." -ForegroundColor Cyan
+        $readyPayload = $null
+        for ($i = 0; $i -lt 24; $i++)
+        {
+            Start-Sleep -Milliseconds 500
+            $readyPayload = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
+            if ($null -ne $readyPayload) { break }
+        }
+        if ($null -eq $readyPayload)
+        {
+            throw "新版 AgentBoard.Server 在 12 秒内未响应 $normalizedUrl/api/board"
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_LS_ADDRESS) -and -not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CSRF_TOKEN))
+        {
+            & (Join-Path $agentBoardRoot 'SyncAntigravity.ps1') -ServerUrl $normalizedUrl
+        }
+
+        if ($null -ne $prevRuntime -and $readyPayload.hasActiveRepository)
+        {
+            try
+            {
+                $runtimeJson = $prevRuntime | ConvertTo-Json -Compress
+                Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body $runtimeJson -TimeoutSec 5 | Out-Null
+                $queuesPausedByScript = $false
+            }
+            catch
+            {
+                Write-Warning "还原运行期配置失败：$($_.Exception.Message)"
+            }
+        }
+
+        if ($prevWaiterIds.Count -gt 0 -and -not $ForceRestartAll -and $readyPayload.hasActiveRepository)
+        {
+            $reconnectDeadline = (Get-Date).AddSeconds([Math]::Max(3, $ReconnectWaitSeconds))
+            $missingIds = @($prevWaiterIds)
+            while ((Get-Date) -lt $reconnectDeadline)
+            {
+                $cur = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
+                $connectedNow = if ($null -ne $cur -and $cur.PSObject.Properties['connectedWaiterTaskIds'] -and $null -ne $cur.connectedWaiterTaskIds) {
+                    @($cur.connectedWaiterTaskIds | ForEach-Object { [long]$_ })
+                } else { @() }
+                $missingIds = @($prevWaiterIds | Where-Object { $_ -notin $connectedNow })
+                if ($missingIds.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 800
+            }
+            if ($missingIds.Count -eq 0)
+            {
+                Write-Host "  已自动重连全部 $($prevWaiterIds.Count) 个等待进程。" -ForegroundColor Green
+            }
+        }
+
+        $readyAdapters = @($readyPayload.adapters | Where-Object { $_.isAvailable } | ForEach-Object { $_.displayName })
+        $repoCount = if ($readyPayload.PSObject.Properties['repositories'] -and $null -ne $readyPayload.repositories) { @($readyPayload.repositories).Count } else { 0 }
+        $repoSummary = if ($readyPayload.hasActiveRepository -and $null -ne $readyPayload.snapshot) {
+            "$($readyPayload.snapshot.repositoryName)（共 $repoCount 个已登记仓库）"
+        } else {
+            "无仓库模式（打开浏览器后可直接添加或新建 Git 仓库）"
+        }
+
+        Write-Host ""
+        Write-Host "AgentBoard 安装 / 更新完成！" -ForegroundColor Green
+        Write-Host "  浏览器看板  : $normalizedUrl" -ForegroundColor Cyan
+        Write-Host "  MCP HTTP    : $normalizedUrl/mcp" -ForegroundColor Cyan
+        Write-Host "  用户配置    : $userConfigPath" -ForegroundColor DarkGray
+        Write-Host "  MCP 配置片段: $mcpSnippetPath" -ForegroundColor DarkGray
+        Write-Host "  当前仓库    : $repoSummary" -ForegroundColor DarkGray
+        Write-Host "  就绪环境    : $(if ($readyAdapters.Count -gt 0) { $readyAdapters -join ', ' } else { '暂无（可在看板右上角配置或启动对应 Harness）' })" -ForegroundColor DarkGray
+    }
+}
+finally
+{
+    if ($queuesPausedByScript)
+    {
+        try
+        {
+            Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":false}' -TimeoutSec 5 | Out-Null
+        }
+        catch
+        {
+            # 忽略切换瞬间的连接失败。
+        }
+    }
+}

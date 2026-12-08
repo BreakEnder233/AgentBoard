@@ -396,7 +396,49 @@ export interface SessionActivityStatus {
   detail?: string | null;
 }
 
+export interface BoardRepositorySummary {
+  id: string;
+  name: string;
+  path: string;
+  baseBranch: string;
+  dataDirectory: string;
+  worktreeRoot: string;
+  exists: boolean;
+  isGitRepository: boolean;
+  isLoaded: boolean;
+  isActive: boolean;
+  loadError?: string | null;
+  activeTaskCount: number;
+  runningTaskCount: number;
+  mergeQueuedCount: number;
+  addedAtUtc: string;
+  lastOpenedAtUtc?: string | null;
+}
+
+export interface UserBoardConfigPayload {
+  userHomeDirectory: string;
+  configFilePath: string;
+  activeRepositoryId?: string | null;
+  defaultAdapter: string;
+  effectiveDefaultAdapter: string;
+  defaultModel: string;
+  effectiveDefaultModel: string;
+  defaultWorktreeRoot: string;
+  serverHost: string;
+  serverPort: number;
+}
+
+export interface RepositoriesListResponse {
+  activeRepositoryId?: string | null;
+  repositories: BoardRepositorySummary[];
+  userConfig?: UserBoardConfigPayload | null;
+}
+
 export interface BoardPayload {
+  hasActiveRepository?: boolean;
+  activeRepositoryId?: string | null;
+  repositories?: BoardRepositorySummary[];
+  userConfig?: UserBoardConfigPayload | null;
   snapshot: {
     repositoryName: string;
     repositoryRoot: string;

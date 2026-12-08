@@ -1,0 +1,799 @@
+using System.Text;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Git.Models;
+using AgentBoard.Git.Services;
+using AgentBoard.Server.Logging;
+
+namespace AgentBoard.Server.Services;
+
+/// <summary>
+/// 多 Git 仓库托管管理器：负责逐用户配置加载、多仓数据隔离、无仓库启动、运行时切仓/建仓/移除与全仓后台 worker 生命周期管理。
+/// </summary>
+public sealed class BoardRepositoryManager : IHostedService
+{
+    private static readonly string[] PreferredAdapterOrder =
+    [
+        AdapterConsts.ADAPTER_PASEO,
+        AdapterConsts.ADAPTER_CLAUDE_CODE,
+        AdapterConsts.ADAPTER_CODEX,
+        AdapterConsts.ADAPTER_ANTIGRAVITY
+    ];
+
+    private readonly UserBoardConfigStore _userConfigStore;
+    private readonly BoardChangeNotifier _notifier;
+    private readonly HarnessAdapterRegistry _adapterRegistry;
+    private readonly IProcessRunner _processRunner;
+    private readonly BoardLogStore _globalLogStore;
+    private readonly ILoggerFactory _loggerFactory;
+    private readonly ILogger<BoardRepositoryManager> _logger;
+    private readonly Lock _syncRoot = new();
+    private readonly Dictionary<string, BoardRepositoryContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _loadErrors = new(StringComparer.OrdinalIgnoreCase);
+    private PerformancePlanService? _performancePlanService;
+    private bool _hostStarted;
+    private string? _startupExplicitConfigPath;
+    private string? _startupExplicitRepoId;
+
+    public BoardRepositoryManager(
+        UserBoardConfigStore userConfigStore,
+        BoardChangeNotifier notifier,
+        HarnessAdapterRegistry adapterRegistry,
+        IProcessRunner processRunner,
+        BoardLogStore globalLogStore,
+        ILoggerFactory loggerFactory)
+    {
+        _userConfigStore = userConfigStore;
+        _notifier = notifier;
+        _adapterRegistry = adapterRegistry;
+        _processRunner = processRunner;
+        _globalLogStore = globalLogStore;
+        _loggerFactory = loggerFactory;
+        _logger = loggerFactory.CreateLogger<BoardRepositoryManager>();
+    }
+
+    public UserBoardConfigStore UserConfigStore => _userConfigStore;
+    public BoardChangeNotifier Notifier => _notifier;
+    public HarnessAdapterRegistry AdapterRegistry => _adapterRegistry;
+    public BoardLogStore GlobalLogStore => _globalLogStore;
+    public PerformancePlanService? PerformancePlanService => _performancePlanService;
+
+    public void AttachPerformancePlanService(PerformancePlanService performancePlanService)
+    {
+        _performancePlanService = performancePlanService;
+    }
+
+    /// <summary>
+    /// 启动期初始化：若传入显式 --repo 则登记并激活；否则加载用户配置中的所有仓库（若为空则干净进入无仓库模式）。
+    /// </summary>
+    public void InitializeFromStartup(string? explicitRepoPath, string? explicitConfigPath = null)
+    {
+        _startupExplicitConfigPath = explicitConfigPath;
+        if (!string.IsNullOrWhiteSpace(explicitRepoPath))
+        {
+            string fullRepo = UserBoardConfigStore.NormalizeRepositoryPath(explicitRepoPath);
+            if (!Directory.Exists(fullRepo))
+            {
+                throw new DirectoryNotFoundException($"指定的仓库目录不存在：{fullRepo}");
+            }
+
+            RegisteredRepositoryEntry entry = _userConfigStore.UpsertRepository(fullRepo, setActive: true);
+            _startupExplicitRepoId = entry.Id;
+        }
+
+        UserBoardConfig userConfig = _userConfigStore.Load();
+        foreach (RegisteredRepositoryEntry entry in userConfig.Repositories)
+        {
+            string? configOverride = string.Equals(entry.Id, _startupExplicitRepoId, StringComparison.OrdinalIgnoreCase)
+                ? _startupExplicitConfigPath
+                : null;
+            TryLoadRepositoryLockedSafe(entry, userConfig, configOverride);
+        }
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        List<BoardRepositoryContext> toStart;
+        lock (_syncRoot)
+        {
+            _hostStarted = true;
+            toStart = _contexts.Values.ToList();
+        }
+
+        foreach (BoardRepositoryContext context in toStart)
+        {
+            await context.StartWorkersAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        List<BoardRepositoryContext> toStop;
+        lock (_syncRoot)
+        {
+            _hostStarted = false;
+            toStop = _contexts.Values.ToList();
+        }
+
+        foreach (BoardRepositoryContext context in toStop)
+        {
+            await context.StopWorkersAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public IReadOnlyList<BoardRepositoryContext> GetAllLoadedContexts()
+    {
+        lock (_syncRoot)
+        {
+            return _contexts.Values.ToList();
+        }
+    }
+
+    public IEnumerable<BoardRuntimeController> GetAllRuntimeControllers()
+    {
+        return GetAllLoadedContexts().Select(c => c.RuntimeController);
+    }
+
+    public void NotifyAllTestQueuesConcurrencyChanged()
+    {
+        foreach (BoardRepositoryContext context in GetAllLoadedContexts())
+        {
+            context.TestQueueService.NotifyConcurrencyLimitChanged();
+        }
+    }
+
+    public string? GetActiveRepositoryId()
+    {
+        return _userConfigStore.Load().ActiveRepositoryId;
+    }
+
+    public BoardRepositoryContext? GetActiveContext()
+    {
+        string? activeId = GetActiveRepositoryId();
+        lock (_syncRoot)
+        {
+            if (!string.IsNullOrWhiteSpace(activeId) && _contexts.TryGetValue(activeId, out BoardRepositoryContext? active))
+            {
+                return active;
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 按 repoId、仓库绝对路径或子路径（含 Worktree 路径）解析仓库上下文；未指定时回落至当前活跃仓库。
+    /// </summary>
+    public BoardRepositoryContext? TryGetContext(string? repoSelector = null)
+    {
+        if (string.IsNullOrWhiteSpace(repoSelector))
+        {
+            return GetActiveContext();
+        }
+
+        string trimmed = repoSelector.Trim();
+        lock (_syncRoot)
+        {
+            if (_contexts.TryGetValue(trimmed, out BoardRepositoryContext? byId))
+            {
+                return byId;
+            }
+
+            // 尝试按路径匹配（支持仓库根目录、仓库内子目录或仓库所属 Worktree 目录）。
+            string? normalizedPath = TryNormalizePath(trimmed);
+            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            {
+                StringComparison comparison = OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+
+                foreach (BoardRepositoryContext ctx in _contexts.Values)
+                {
+                    if (UserBoardConfigStore.PathsEqual(ctx.Config.RepositoryRoot, normalizedPath))
+                    {
+                        return ctx;
+                    }
+
+                    string repoPrefix = ctx.Config.RepositoryRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        + Path.DirectorySeparatorChar;
+                    if (normalizedPath.StartsWith(repoPrefix, comparison))
+                    {
+                        return ctx;
+                    }
+
+                    string wtRoot = ctx.Config.ResolveWorktreeRootPath();
+                    string wtPrefix = wtRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        + Path.DirectorySeparatorChar;
+                    if (UserBoardConfigStore.PathsEqual(wtRoot, normalizedPath) ||
+                        normalizedPath.StartsWith(wtPrefix, comparison))
+                    {
+                        return ctx;
+                    }
+                }
+            }
+
+            return null;
+        }
+    }
+
+    public BoardRepositoryContext ResolveRequiredContext(string? repoSelector = null)
+    {
+        BoardRepositoryContext? context = TryGetContext(repoSelector);
+        if (context is not null)
+        {
+            return context;
+        }
+
+        if (!string.IsNullOrWhiteSpace(repoSelector))
+        {
+            throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
+        }
+
+        throw new NoActiveRepositoryException("当前未选择任何 Git 仓库，请先在看板中添加已有仓库或新建一个仓库。");
+    }
+
+    public IReadOnlyList<BoardRepositorySummary> ListRepositories()
+    {
+        UserBoardConfig userConfig = _userConfigStore.Load();
+        List<BoardRepositorySummary> result = [];
+
+        lock (_syncRoot)
+        {
+            foreach (RegisteredRepositoryEntry entry in userConfig.Repositories)
+            {
+                bool exists = Directory.Exists(entry.Path);
+                bool isGit = exists && IsGitRepositoryDirectory(entry.Path);
+                bool isLoaded = _contexts.TryGetValue(entry.Id, out BoardRepositoryContext? ctx);
+                _loadErrors.TryGetValue(entry.Id, out string? loadError);
+
+                int activeCount = 0;
+                int runningCount = 0;
+                int mergeQueuedCount = 0;
+                string baseBranch = entry.BaseBranch ?? BoardCoreConsts.DEFAULT_BASE_BRANCH;
+                string dataDir = string.Empty;
+                string worktreeRoot = string.Empty;
+
+                if (ctx is not null)
+                {
+                    baseBranch = ctx.Config.BaseBranch;
+                    dataDir = ctx.Config.ResolveDataDirectoryPath();
+                    worktreeRoot = ctx.Config.ResolveWorktreeRootPath();
+                    IReadOnlyList<TaskItem> activeTasks = ctx.BoardService.ListTasks(new TaskFilterQuery { IncludeArchived = false });
+                    activeCount = activeTasks.Count;
+                    runningCount = activeTasks.Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Waiting or Enum_TaskStatus.Planning or Enum_TaskStatus.PlanReady);
+                    mergeQueuedCount = activeTasks.Count(t => t.Status == Enum_TaskStatus.MergeQueued);
+                }
+                else
+                {
+                    dataDir = _userConfigStore.ResolveIsolatedRepositoryDataDirectory(entry.Id);
+                }
+
+                result.Add(new BoardRepositorySummary
+                {
+                    Id = entry.Id,
+                    Name = ctx?.Config.RepositoryName ?? entry.Name,
+                    Path = entry.Path,
+                    BaseBranch = baseBranch,
+                    DataDirectory = dataDir,
+                    WorktreeRoot = worktreeRoot,
+                    Exists = exists,
+                    IsGitRepository = isGit,
+                    IsLoaded = isLoaded,
+                    IsActive = string.Equals(userConfig.ActiveRepositoryId, entry.Id, StringComparison.OrdinalIgnoreCase),
+                    LoadError = loadError,
+                    ActiveTaskCount = activeCount,
+                    RunningTaskCount = runningCount,
+                    MergeQueuedCount = mergeQueuedCount,
+                    AddedAtUtc = entry.AddedAtUtc,
+                    LastOpenedAtUtc = entry.LastOpenedAtUtc
+                });
+            }
+        }
+
+        return result;
+    }
+
+    public async Task<BoardRepositorySummary> AddOrCreateRepositoryAsync(
+        string path,
+        string? name = null,
+        string? baseBranch = null,
+        bool createDirectory = false,
+        bool initializeGit = false,
+        bool createInitialCommit = true,
+        bool activate = true,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new ArgumentException("请提供本地仓库目录路径。");
+        }
+
+        string fullPath = UserBoardConfigStore.NormalizeRepositoryPath(path);
+        bool dirExists = Directory.Exists(fullPath);
+
+        if (!dirExists)
+        {
+            if (!createDirectory)
+            {
+                throw new DirectoryNotFoundException($"目录不存在：{fullPath}。如需自动新建目录并初始化 Git 仓库，请使用「新建仓库」模式。");
+            }
+
+            Directory.CreateDirectory(fullPath);
+            initializeGit = true;
+        }
+
+        string desiredBranch = string.IsNullOrWhiteSpace(baseBranch)
+            ? BoardCoreConsts.DEFAULT_BASE_BRANCH
+            : baseBranch.Trim();
+
+        bool isGitRepo = IsGitRepositoryDirectory(fullPath);
+        if (!isGitRepo)
+        {
+            if (!initializeGit)
+            {
+                throw new InvalidOperationException($"目录 {fullPath} 尚不是 Git 仓库（缺少 .git）。请勾选「自动初始化 Git 仓库」后重试。");
+            }
+
+            await InitializeGitRepositoryAsync(fullPath, desiredBranch, createInitialCommit, cancellationToken).ConfigureAwait(false);
+        }
+
+        string? detectedBranch = string.IsNullOrWhiteSpace(baseBranch)
+            ? await TryDetectDefaultBranchAsync(fullPath, cancellationToken).ConfigureAwait(false)
+            : desiredBranch;
+
+        RegisteredRepositoryEntry entry = _userConfigStore.UpsertRepository(
+            fullPath,
+            displayName: name,
+            baseBranch: detectedBranch ?? desiredBranch,
+            setActive: activate);
+
+        UserBoardConfig userConfig = _userConfigStore.Load();
+        BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
+        if (loadedContext is null)
+        {
+            string err = _loadErrors.TryGetValue(entry.Id, out string? message) ? message : "加载仓库失败。";
+            throw new InvalidOperationException(err);
+        }
+
+        bool shouldStartWorkers;
+        lock (_syncRoot)
+        {
+            shouldStartWorkers = _hostStarted;
+        }
+
+        if (shouldStartWorkers)
+        {
+            await loadedContext.StartWorkersAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        _notifier.NotifyChanged($"repositories_changed:{entry.Id}");
+        _logger.LogInformation("已登记并加载仓库 {RepoName}（{RepoId}）=> {RepoPath}", loadedContext.Config.RepositoryName, entry.Id, fullPath);
+
+        return ListRepositories().First(r => string.Equals(r.Id, entry.Id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public BoardRepositorySummary SwitchActiveRepository(string repoId)
+    {
+        if (string.IsNullOrWhiteSpace(repoId))
+        {
+            throw new ArgumentException("请提供要切换的仓库 ID。");
+        }
+
+        UserBoardConfig updated = _userConfigStore.SetActiveRepository(repoId.Trim());
+        RegisteredRepositoryEntry target = updated.Repositories.First(r =>
+            string.Equals(r.Id, updated.ActiveRepositoryId, StringComparison.OrdinalIgnoreCase));
+
+        bool needsLoad;
+        bool shouldStartWorkers;
+        lock (_syncRoot)
+        {
+            needsLoad = !_contexts.ContainsKey(target.Id);
+            shouldStartWorkers = _hostStarted;
+        }
+
+        if (needsLoad && Directory.Exists(target.Path))
+        {
+            BoardRepositoryContext? loaded = TryLoadRepositoryLockedSafe(target, updated, explicitConfigPath: null);
+            if (loaded is not null && shouldStartWorkers)
+            {
+                _ = loaded.StartWorkersAsync(CancellationToken.None);
+            }
+        }
+
+        _notifier.NotifyChanged($"active_repo_changed:{target.Id}");
+        _logger.LogInformation("已切换当前活跃仓库：{RepoName}（{RepoId}）", target.Name, target.Id);
+        return ListRepositories().First(r => string.Equals(r.Id, target.Id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public async Task<bool> RemoveRepositoryAsync(string repoId, bool force = false, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(repoId))
+        {
+            throw new ArgumentException("请提供要移除的仓库 ID。");
+        }
+
+        string trimmedId = repoId.Trim();
+        BoardRepositoryContext? existing;
+        lock (_syncRoot)
+        {
+            _contexts.TryGetValue(trimmedId, out existing);
+        }
+
+        if (existing is not null && !force)
+        {
+            IReadOnlyList<TaskItem> activeTasks = existing.BoardService.ListTasks(new TaskFilterQuery { IncludeArchived = false });
+            int busyCount = activeTasks.Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued);
+            if (busyCount > 0)
+            {
+                throw new InvalidOperationException(
+                    $"仓库 {existing.Config.RepositoryName} 仍有 {busyCount} 个正在执行或合并中的工单。请先等待完成，或传 force=true 强制移除。");
+            }
+        }
+
+        if (!_userConfigStore.RemoveRepository(trimmedId, out _))
+        {
+            return false;
+        }
+
+        lock (_syncRoot)
+        {
+            _contexts.Remove(trimmedId);
+            _loadErrors.Remove(trimmedId);
+        }
+
+        if (existing is not null)
+        {
+            await existing.DisposeAsync().ConfigureAwait(false);
+        }
+
+        _notifier.NotifyChanged($"repository_removed:{trimmedId}");
+        _logger.LogInformation("已从看板移除仓库 {RepoId}（磁盘代码目录未删除）", trimmedId);
+        return true;
+    }
+
+    public UserBoardConfig UpdateUserPreferences(
+        string? defaultAdapter = null,
+        string? defaultModel = null,
+        string? defaultWorktreeRoot = null,
+        string? serverHost = null,
+        int? serverPort = null)
+    {
+        UserBoardConfig updated = _userConfigStore.UpdatePreferences(
+            defaultAdapter,
+            defaultModel,
+            defaultWorktreeRoot,
+            serverHost,
+            serverPort);
+
+        foreach (BoardRepositoryContext ctx in GetAllLoadedContexts())
+        {
+            ApplyUserDefaultsToProjectConfig(ctx.Config, updated);
+        }
+
+        _notifier.NotifyChanged("user_config_updated");
+        return updated;
+    }
+
+    public object BuildUserConfigPayload()
+    {
+        UserBoardConfig userConfig = _userConfigStore.Load();
+        string effectiveDefaultAdapter = ResolveEffectiveDefaultAdapter(null, userConfig);
+        string effectiveDefaultModel = ResolveEffectiveDefaultModel(null, userConfig);
+        return new
+        {
+            userHomeDirectory = _userConfigStore.UserHomeDirectory,
+            configFilePath = _userConfigStore.ConfigFilePath,
+            activeRepositoryId = userConfig.ActiveRepositoryId,
+            defaultAdapter = userConfig.DefaultAdapter,
+            effectiveDefaultAdapter,
+            defaultModel = userConfig.DefaultModel,
+            effectiveDefaultModel,
+            defaultWorktreeRoot = userConfig.DefaultWorktreeRoot,
+            serverHost = userConfig.ServerHost,
+            serverPort = userConfig.ServerPort
+        };
+    }
+
+    public object BuildBoardPayload(TaskFilterQuery? filter, string? repoSelector = null)
+    {
+        IReadOnlyList<BoardRepositorySummary> repositories = ListRepositories();
+        UserBoardConfig userConfig = _userConfigStore.Load();
+        object userConfigPayload = BuildUserConfigPayload();
+
+        BoardRepositoryContext? target = TryGetContext(repoSelector);
+        if (target is null)
+        {
+            return BoardSnapshotPayloadBuilder.BuildZeroRepoPayload(
+                _adapterRegistry,
+                repositories,
+                userConfigPayload,
+                ResolveEffectiveDefaultAdapter(null, userConfig),
+                ResolveEffectiveDefaultModel(null, userConfig),
+                _performancePlanService);
+        }
+
+        // 确保未显式配置 defaultAdapter 的仓库动态感知最新可用适配器（不锁死 Antigravity）。
+        ApplyUserDefaultsToProjectConfig(target.Config, userConfig);
+        return target.SnapshotPayloadBuilder.Build(
+            filter,
+            repositories,
+            target.RepoId,
+            userConfigPayload);
+    }
+
+    public string ResolveEffectiveDefaultAdapter(BoardProjectConfig? projectConfig, UserBoardConfig? userConfig = null)
+    {
+        UserBoardConfig effectiveUser = userConfig ?? _userConfigStore.Load();
+        if (projectConfig is not null &&
+            projectConfig.HasExplicitDefaultAdapter &&
+            !string.IsNullOrWhiteSpace(projectConfig.DefaultAdapter) &&
+            !string.Equals(projectConfig.DefaultAdapter, UserConfigConsts.ADAPTER_AUTO, StringComparison.OrdinalIgnoreCase))
+        {
+            return projectConfig.DefaultAdapter;
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveUser.DefaultAdapter) &&
+            !string.Equals(effectiveUser.DefaultAdapter, UserConfigConsts.ADAPTER_AUTO, StringComparison.OrdinalIgnoreCase) &&
+            _adapterRegistry.TryResolve(effectiveUser.DefaultAdapter, out IHarnessAdapter? explicitAdapter) &&
+            explicitAdapter is not null)
+        {
+            return explicitAdapter.Name;
+        }
+
+        // auto 模式：优先选择当前已连接/可用的动态远程桥接（如 DeepSeek Harness）或按优先序挑选本机已安装的 Harness，不绑死 Antigravity。
+        IReadOnlyList<IHarnessAdapter> allAdapters = _adapterRegistry.GetAll();
+        IHarnessAdapter? availableDynamic = allAdapters.FirstOrDefault(a =>
+            !_adapterRegistry.IsBuiltIn(a.Name) && a.IsAvailable);
+        if (availableDynamic is not null)
+        {
+            return availableDynamic.Name;
+        }
+
+        foreach (string preferredName in PreferredAdapterOrder)
+        {
+            if (_adapterRegistry.TryResolve(preferredName, out IHarnessAdapter? candidate) &&
+                candidate is not null &&
+                candidate.IsAvailable)
+            {
+                return candidate.Name;
+            }
+        }
+
+        IHarnessAdapter? anyAvailable = allAdapters.FirstOrDefault(a => a.IsAvailable);
+        if (anyAvailable is not null)
+        {
+            return anyAvailable.Name;
+        }
+
+        return allAdapters.FirstOrDefault()?.Name ?? AdapterConsts.ADAPTER_PASEO;
+    }
+
+    public string ResolveEffectiveDefaultModel(BoardProjectConfig? projectConfig, UserBoardConfig? userConfig = null)
+    {
+        UserBoardConfig effectiveUser = userConfig ?? _userConfigStore.Load();
+        if (projectConfig is not null && projectConfig.HasExplicitDefaultModel && !string.IsNullOrWhiteSpace(projectConfig.DefaultModel))
+        {
+            return projectConfig.DefaultModel;
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveUser.DefaultModel))
+        {
+            return effectiveUser.DefaultModel;
+        }
+
+        return BoardCoreConsts.DEFAULT_MODEL_NAME;
+    }
+
+    private BoardRepositoryContext? TryLoadRepositoryLockedSafe(
+        RegisteredRepositoryEntry entry,
+        UserBoardConfig userConfig,
+        string? explicitConfigPath)
+    {
+        lock (_syncRoot)
+        {
+            if (_contexts.TryGetValue(entry.Id, out BoardRepositoryContext? existing))
+            {
+                existing.UpdateRegistrationMetadata(entry);
+                ApplyUserDefaultsToProjectConfig(existing.Config, userConfig);
+                return existing;
+            }
+        }
+
+        if (!Directory.Exists(entry.Path))
+        {
+            lock (_syncRoot)
+            {
+                _loadErrors[entry.Id] = $"仓库目录不存在：{entry.Path}";
+            }
+            _logger.LogWarning("跳过加载不存在的仓库 {RepoId}：{RepoPath}", entry.Id, entry.Path);
+            return null;
+        }
+
+        try
+        {
+            BoardProjectConfig projectConfig = BoardConfigLoader.Load(entry.Path, explicitConfigPath);
+            projectConfig.RepositoryId = entry.Id;
+            if (!string.IsNullOrWhiteSpace(entry.Name) && string.IsNullOrWhiteSpace(projectConfig.RepositoryName))
+            {
+                projectConfig.RepositoryName = entry.Name;
+            }
+            else if (!string.IsNullOrWhiteSpace(entry.Name))
+            {
+                projectConfig.RepositoryName = entry.Name;
+            }
+
+            if (!projectConfig.HasExplicitBaseBranch && !string.IsNullOrWhiteSpace(entry.BaseBranch))
+            {
+                projectConfig.BaseBranch = entry.BaseBranch;
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.WorktreeRootOverride))
+            {
+                projectConfig.WorktreeRoot = entry.WorktreeRootOverride;
+                projectConfig.HasExplicitWorktreeRoot = true;
+            }
+
+            // 隔离数据目录解析：项目显式配置 / 兼容旧 local/agent-board / 默认 ~/.agentboard/repos/<repoId>/
+            string effectiveDataDir = _userConfigStore.ResolveEffectiveRepositoryDataDirectory(entry, projectConfig);
+            projectConfig.DataDirectory = effectiveDataDir;
+
+            ApplyUserDefaultsToProjectConfig(projectConfig, userConfig);
+
+            BoardRepositoryContext context = new(
+                entry,
+                projectConfig,
+                _notifier,
+                _adapterRegistry,
+                _processRunner,
+                _performancePlanService,
+                _loggerFactory);
+
+            lock (_syncRoot)
+            {
+                _contexts[entry.Id] = context;
+                _loadErrors.Remove(entry.Id);
+            }
+
+            return context;
+        }
+        catch (Exception ex)
+        {
+            lock (_syncRoot)
+            {
+                _loadErrors[entry.Id] = $"加载仓库失败：{ex.Message}";
+            }
+            _logger.LogError(ex, "加载仓库 {RepoId}（{RepoPath}）失败。", entry.Id, entry.Path);
+            return null;
+        }
+    }
+
+    private void ApplyUserDefaultsToProjectConfig(BoardProjectConfig projectConfig, UserBoardConfig userConfig)
+    {
+        if (!projectConfig.HasExplicitDefaultAdapter)
+        {
+            projectConfig.DefaultAdapter = ResolveEffectiveDefaultAdapter(projectConfig, userConfig);
+        }
+
+        if (!projectConfig.HasExplicitDefaultModel)
+        {
+            projectConfig.DefaultModel = ResolveEffectiveDefaultModel(projectConfig, userConfig);
+        }
+
+        if (!projectConfig.HasExplicitWorktreeRoot && !string.IsNullOrWhiteSpace(userConfig.DefaultWorktreeRoot))
+        {
+            string baseRoot = Path.IsPathRooted(userConfig.DefaultWorktreeRoot)
+                ? userConfig.DefaultWorktreeRoot
+                : Path.Combine(projectConfig.RepositoryRoot, userConfig.DefaultWorktreeRoot);
+            projectConfig.WorktreeRoot = Path.GetFullPath(Path.Combine(baseRoot, projectConfig.RepositoryId));
+        }
+    }
+
+    private async Task InitializeGitRepositoryAsync(
+        string fullPath,
+        string baseBranch,
+        bool createInitialCommit,
+        CancellationToken cancellationToken)
+    {
+        TimeSpan gitTimeout = TimeSpan.FromSeconds(30);
+        CommandExecutionResult initResult = await _processRunner
+            .RunAsync("git", ["init", "-b", baseBranch], fullPath, gitTimeout, cancellationToken)
+            .ConfigureAwait(false);
+        if (initResult.ExitCode != 0)
+        {
+            // 兼容较老版本的 git（不支持 -b）
+            CommandExecutionResult fallbackInit = await _processRunner
+                .RunAsync("git", ["init"], fullPath, gitTimeout, cancellationToken)
+                .ConfigureAwait(false);
+            if (fallbackInit.ExitCode != 0)
+            {
+                throw new InvalidOperationException($"git init 失败：{fallbackInit.StandardError} {fallbackInit.StandardOutput}".Trim());
+            }
+
+            await _processRunner
+                .RunAsync("git", ["symbolic-ref", "HEAD", $"refs/heads/{baseBranch}"], fullPath, gitTimeout, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (!createInitialCommit)
+        {
+            return;
+        }
+
+        // 若目录内尚无任何非 .git 文件，生成一个精简 README.md 以便立即创建初始提交（git worktree 要求至少存在 1 个提交）。
+        bool hasAnyNonGitEntry = Directory.EnumerateFileSystemEntries(fullPath)
+            .Any(entry => !string.Equals(Path.GetFileName(entry), ".git", StringComparison.OrdinalIgnoreCase));
+        if (!hasAnyNonGitEntry)
+        {
+            string repoName = new DirectoryInfo(fullPath).Name;
+            string readmePath = Path.Combine(fullPath, "README.md");
+            await File.WriteAllTextAsync(
+                readmePath,
+                $"# {repoName}\n",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        await _processRunner.RunAsync("git", ["add", "-A"], fullPath, gitTimeout, cancellationToken).ConfigureAwait(false);
+
+        // 若未配置 git user.name / user.email，仅在本次 commit 命令中注入临时参数，不改写用户全局 git 配置。
+        CommandExecutionResult commitResult = await _processRunner
+            .RunAsync(
+                "git",
+                ["-c", "user.name=AgentBoard", "-c", "user.email=agentboard@local", "commit", "--allow-empty", "-m", "chore: initial commit"],
+                fullPath,
+                gitTimeout,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (commitResult.ExitCode != 0)
+        {
+            _logger.LogWarning("自动创建初始提交未成功（不影响已初始化的仓库）：{Error}", commitResult.StandardError);
+        }
+    }
+
+    private async Task<string?> TryDetectDefaultBranchAsync(string fullPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            CommandExecutionResult result = await _processRunner
+                .RunAsync("git", ["symbolic-ref", "--short", "HEAD"], fullPath, TimeSpan.FromSeconds(15), cancellationToken)
+                .ConfigureAwait(false);
+            if (result.ExitCode == 0 && !string.IsNullOrWhiteSpace(result.StandardOutput))
+            {
+                return result.StandardOutput.Trim();
+            }
+        }
+        catch
+        {
+            // 探测失败回退默认主分支名。
+        }
+
+        return null;
+    }
+
+    public static bool IsGitRepositoryDirectory(string path)
+    {
+        return Directory.Exists(Path.Combine(path, ".git")) || File.Exists(Path.Combine(path, ".git"));
+    }
+
+    private static string? TryNormalizePath(string raw)
+    {
+        try
+        {
+            if (raw.IndexOfAny(['/', '\\', ':']) < 0)
+            {
+                return null;
+            }
+
+            return UserBoardConfigStore.NormalizeRepositoryPath(raw);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}

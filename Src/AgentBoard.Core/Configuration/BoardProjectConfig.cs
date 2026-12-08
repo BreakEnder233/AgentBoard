@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
 
 namespace AgentBoard.Core.Configuration;
@@ -6,6 +7,18 @@ public sealed class BoardProjectConfig
 {
     public string RepositoryName { get; set; } = string.Empty;
     public string RepositoryRoot { get; set; } = string.Empty;
+    [JsonIgnore]
+    public string RepositoryId { get; set; } = string.Empty;
+    [JsonIgnore]
+    public bool HasExplicitBaseBranch { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitDataDirectory { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitWorktreeRoot { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitDefaultAdapter { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitDefaultModel { get; set; }
     public string BaseBranch { get; set; } = BoardCoreConsts.DEFAULT_BASE_BRANCH;
     public string RemoteName { get; set; } = BoardCoreConsts.DEFAULT_REMOTE_NAME;
     public bool AutoPush { get; set; } = true;
@@ -40,6 +53,7 @@ public sealed class BoardProjectConfig
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;
     public string DefaultAdapter { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
     public string DefaultModel { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;
+    public string DefaultTestTarget { get; set; } = string.Empty;
     public List<string> SetupCommands { get; set; } = [];
     public List<string> VerifyCommands { get; set; } = [];
     public Dictionary<string, List<string>> VerifyPresets { get; set; } = new(StringComparer.OrdinalIgnoreCase);

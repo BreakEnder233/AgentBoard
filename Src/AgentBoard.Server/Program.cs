@@ -5,11 +5,9 @@ using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Paseo;
 using AgentBoard.Adapters.RemoteBridge;
-using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Services;
-using AgentBoard.Core.Storage;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
@@ -18,8 +16,7 @@ using AgentBoard.Server.Services;
 
 if (args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase))
 {
-    string serverUrl = ReadArgValue(args, "--server-url")
-        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    string serverUrl = ResolveCliServerUrl(args);
     bool autoStart = args.Contains("--auto-start", StringComparer.OrdinalIgnoreCase);
     string? autoStartRepo = ReadArgValue(args, "--repo");
     using CancellationTokenSource cts = new();
@@ -33,18 +30,19 @@ if (args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+string? waitRepoId = ReadArgValue(args, "--repo-id");
+
 string? waitTaskRaw = ReadArgValue(args, "--wait-task");
 if (!string.IsNullOrWhiteSpace(waitTaskRaw) && long.TryParse(waitTaskRaw, out long waitTaskId))
 {
-    string serverUrl = ReadArgValue(args, "--server-url")
-        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    string serverUrl = ResolveCliServerUrl(args);
     using CancellationTokenSource cts = new();
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         cts.Cancel();
     };
-    int exitCode = await TaskWaitClient.RunAsync(serverUrl, waitTaskId, cts.Token).ConfigureAwait(false);
+    int exitCode = await TaskWaitClient.RunAsync(serverUrl, waitTaskId, cts.Token, waitRepoId).ConfigureAwait(false);
     Environment.Exit(exitCode);
     return;
 }
@@ -52,15 +50,14 @@ if (!string.IsNullOrWhiteSpace(waitTaskRaw) && long.TryParse(waitTaskRaw, out lo
 string? waitCollabRaw = ReadArgValue(args, "--wait-collab");
 if (!string.IsNullOrWhiteSpace(waitCollabRaw) && long.TryParse(waitCollabRaw, out long waitCollabTaskId))
 {
-    string serverUrl = ReadArgValue(args, "--server-url")
-        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    string serverUrl = ResolveCliServerUrl(args);
     using CancellationTokenSource cts = new();
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         cts.Cancel();
     };
-    int exitCode = await TaskWaitClient.RunCollaborationWaitAsync(serverUrl, waitCollabTaskId, cts.Token).ConfigureAwait(false);
+    int exitCode = await TaskWaitClient.RunCollaborationWaitAsync(serverUrl, waitCollabTaskId, cts.Token, waitRepoId).ConfigureAwait(false);
     Environment.Exit(exitCode);
     return;
 }
@@ -68,15 +65,14 @@ if (!string.IsNullOrWhiteSpace(waitCollabRaw) && long.TryParse(waitCollabRaw, ou
 string? waitMergeRaw = ReadArgValue(args, "--wait-merge");
 if (!string.IsNullOrWhiteSpace(waitMergeRaw) && long.TryParse(waitMergeRaw, out long waitMergeTaskId))
 {
-    string serverUrl = ReadArgValue(args, "--server-url")
-        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    string serverUrl = ResolveCliServerUrl(args);
     using CancellationTokenSource cts = new();
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         cts.Cancel();
     };
-    int exitCode = await TaskWaitClient.RunMergeWaitAsync(serverUrl, waitMergeTaskId, cts.Token).ConfigureAwait(false);
+    int exitCode = await TaskWaitClient.RunMergeWaitAsync(serverUrl, waitMergeTaskId, cts.Token, waitRepoId).ConfigureAwait(false);
     Environment.Exit(exitCode);
     return;
 }
@@ -84,41 +80,48 @@ if (!string.IsNullOrWhiteSpace(waitMergeRaw) && long.TryParse(waitMergeRaw, out 
 string? waitTestRunId = ReadArgValue(args, "--wait-test");
 if (!string.IsNullOrWhiteSpace(waitTestRunId))
 {
-    string serverUrl = ReadArgValue(args, "--server-url")
-        ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    string serverUrl = ResolveCliServerUrl(args);
     using CancellationTokenSource cts = new();
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         cts.Cancel();
     };
-    int exitCode = await TaskWaitClient.RunTestWaitAsync(serverUrl, waitTestRunId.Trim(), cts.Token).ConfigureAwait(false);
+    int exitCode = await TaskWaitClient.RunTestWaitAsync(serverUrl, waitTestRunId.Trim(), cts.Token, waitRepoId).ConfigureAwait(false);
     Environment.Exit(exitCode);
     return;
 }
 
-string repoRoot = ResolveRepositoryRoot(ReadArgValue(args, "--repo"));
-string? explicitConfigPath = ReadArgValue(args, "--config");
-string host = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
-int port = int.TryParse(ReadArgValue(args, "--port"), out int parsedPort) ? parsedPort : BoardCoreConsts.DEFAULT_PORT;
-bool isDaemon = args.Contains("--daemon", StringComparer.OrdinalIgnoreCase);
-
 // 防止从某个 Paseo 会话内拉起 --daemon 时继承其临时会话上下文；否则该会话归档后 Paseo 会拒绝创建新会话。
 PaseoCliRunner.ClearCurrentProcessTransientPaseoContextEnvVars();
 
-BoardProjectConfig projectConfig = BoardConfigLoader.Load(repoRoot, explicitConfigPath);
-string databasePath = projectConfig.ResolveDatabasePath();
-BoardLogStore logStore = new(
-    projectConfig.ResolveLogsRootPath(),
-    projectConfig.ResolveTestLogsRootPath(),
-    projectConfig.LogRetentionDays,
-    projectConfig.LogMaxFileSizeMb);
-LogLevel configuredLogLevel = BoardLogStore.ParseMinLevel(projectConfig.LogMinLevel, LogLevel.Information);
+string? explicitUserHome = ReadArgValue(args, "--user-home");
+UserBoardConfigStore userConfigStore = new(explicitUserHome);
+UserBoardConfig initialUserConfig = userConfigStore.Load();
+
+string? explicitRepoArg = ReadArgValue(args, "--repo");
+string? explicitConfigPath = ReadArgValue(args, "--config");
+string host = ReadArgValue(args, "--host") ?? initialUserConfig.ServerHost;
+int port = int.TryParse(ReadArgValue(args, "--port"), out int parsedPort) ? parsedPort : initialUserConfig.ServerPort;
+bool isDaemon = args.Contains("--daemon", StringComparer.OrdinalIgnoreCase);
+
+// 将当前实际监听地址注入本进程环境变量，确保生成的 --wait-* 命令与实际端口一致。
+if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")))
+{
+    Environment.SetEnvironmentVariable("AGENTBOARD_SERVER_URL", $"http://{host}:{port}");
+}
+
+BoardLogStore globalLogStore = new(
+    userConfigStore.ResolveGlobalLogsRootPath(),
+    userConfigStore.ResolveGlobalTestLogsRootPath(),
+    BoardCoreConsts.DEFAULT_LOG_RETENTION_DAYS,
+    BoardCoreConsts.DEFAULT_LOG_MAX_FILE_SIZE_MB);
+LogLevel configuredLogLevel = BoardLogStore.ParseMinLevel(BoardCoreConsts.DEFAULT_LOG_MIN_LEVEL, LogLevel.Information);
 
 AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
 {
     Exception? ex = eventArgs.ExceptionObject as Exception;
-    logStore.Append(
+    globalLogStore.Append(
         LogLevel.Critical,
         "AgentBoard.AppDomain",
         0,
@@ -127,13 +130,25 @@ AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
 };
 TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
 {
-    logStore.Append(
+    globalLogStore.Append(
         LogLevel.Error,
         "AgentBoard.TaskScheduler",
         0,
         $"捕获到未观察的后台任务异常：{eventArgs.Exception.Message}",
         eventArgs.Exception);
 };
+
+// 兼容升级迁移：若首次从旧单仓 local/agent-board 升级到 ~/.agentboard，自动复制一次历史连接与性能计划文件。
+List<string> legacyCandidateDirs = BuildLegacySeedDirectories(explicitRepoArg, initialUserConfig);
+string performancePlanPath = userConfigStore.ResolveGlobalFileWithLegacySeed(
+    PerformancePlanConsts.STORE_FILE_NAME,
+    legacyCandidateDirs);
+string antigravityConnectionPath = userConfigStore.ResolveGlobalFileWithLegacySeed(
+    "antigravity-connection.json",
+    legacyCandidateDirs);
+string remoteBridgeStorePath = userConfigStore.ResolveGlobalFileWithLegacySeed(
+    AdapterConsts.REMOTE_BRIDGE_STORE_FILE_NAME,
+    legacyCandidateDirs);
 
 string webRootPath = ResolveWebRootPath();
 WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -147,8 +162,9 @@ if (isDaemon)
     builder.Logging.ClearProviders();
 }
 builder.Logging.SetMinimumLevel(configuredLogLevel);
-builder.Logging.AddProvider(new BoardFileLoggerProvider(logStore, configuredLogLevel));
-builder.Services.AddSingleton(logStore);
+builder.Logging.AddProvider(new BoardFileLoggerProvider(globalLogStore, configuredLogLevel));
+builder.Services.AddSingleton(userConfigStore);
+builder.Services.AddSingleton(globalLogStore);
 builder.WebHost.UseUrls($"http://{host}:{port}");
 builder.WebHost.ConfigureKestrel(options =>
 {
@@ -163,59 +179,12 @@ builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
 });
 
-builder.Services.AddSingleton(projectConfig);
 builder.Services.AddSingleton<BoardChangeNotifier>();
-builder.Services.AddSingleton<BoardRuntimeController>();
-builder.Services.AddSingleton<ITaskRepository>(_ =>
-{
-    SqliteTaskRepository repo = new(databasePath);
-    repo.Initialize();
-    return repo;
-});
-builder.Services.AddSingleton<ITagRepository>(_ => new SqliteTagRepository(databasePath));
-builder.Services.AddSingleton<ITaskTimelineRepository>(_ => new SqliteTaskTimelineRepository(databasePath));
-builder.Services.AddSingleton<ITaskMessageRepository>(_ => new SqliteTaskMessageRepository(databasePath));
-builder.Services.AddSingleton<ITaskAttachmentRepository>(_ => new SqliteTaskAttachmentRepository(databasePath));
-builder.Services.AddSingleton<IAdapterModelRepository>(_ => new SqliteAdapterModelRepository(databasePath));
-builder.Services.AddSingleton<IScheduledTaskRepository>(_ => new SqliteScheduledTaskRepository(databasePath));
-builder.Services.AddSingleton<ITestQueueStateRepository>(_ =>
-{
-    SqliteTestQueueStateRepository repo = new(databasePath);
-    repo.Initialize();
-    return repo;
-});
-
-builder.Services.AddSingleton<TagService>();
-builder.Services.AddSingleton<TaskAttachmentService>();
-builder.Services.AddSingleton<TaskStorageService>();
-builder.Services.AddSingleton<TaskMessageService>();
-builder.Services.AddSingleton<TimelineAnalyticsService>();
-builder.Services.AddSingleton<TaskBoardService>();
 builder.Services.AddSingleton<IProcessRunner, ProcessRunner>();
-builder.Services.AddSingleton<IScheduledPrecheckRunner, ProcessScheduledPrecheckRunner>();
-builder.Services.AddSingleton<ScheduledTaskService>();
-builder.Services.AddSingleton<MergeProgressTracker>();
-builder.Services.AddSingleton<IMergeProgressObserver>(sp => sp.GetRequiredService<MergeProgressTracker>());
-builder.Services.AddSingleton<TestDurationStatsService>();
-builder.Services.AddSingleton<TestExecutionQueueService>();
-builder.Services.AddSingleton<ITestSlotCoordinator>(sp => sp.GetRequiredService<TestExecutionQueueService>());
 builder.Services.AddSingleton<ISystemCpuPerformanceController, WindowsCpuPerformanceController>();
 builder.Services.AddSingleton<ISystemNotificationSender, WindowsSystemNotificationSender>();
-string performancePlanPath = Path.Combine(
-    Path.GetDirectoryName(databasePath) ?? repoRoot,
-    AgentBoard.Core.Constants.PerformancePlanConsts.STORE_FILE_NAME);
-builder.Services.AddSingleton(sp => new PerformancePlanService(
-    performancePlanPath,
-    sp.GetRequiredService<BoardRuntimeController>(),
-    sp.GetRequiredService<BoardChangeNotifier>(),
-    sp.GetRequiredService<ISystemCpuPerformanceController>(),
-    sp.GetRequiredService<ISystemNotificationSender>(),
-    onTestConcurrencyChanged: () => sp.GetRequiredService<TestExecutionQueueService>().NotifyConcurrencyLimitChanged()));
-builder.Services.AddSingleton<IGitWorkspaceManager, GitWorkspaceManager>();
-string antigravityConnectionPath = Path.Combine(
-    Path.GetDirectoryName(databasePath) ?? repoRoot,
-    "antigravity-connection.json");
 builder.Services.AddSingleton(_ => new AntigravityConnectionStore(antigravityConnectionPath));
+builder.Services.AddSingleton(_ => new RemoteBridgeConnectionStore(remoteBridgeStorePath));
 
 builder.Services.AddHttpClient(AdapterConsts.ADAPTER_ANTIGRAVITY, client =>
 {
@@ -227,11 +196,6 @@ builder.Services.AddHttpClient(AdapterConsts.REMOTE_BRIDGE_HTTP_CLIENT_NAME, cli
     client.Timeout = TimeSpan.FromSeconds(AdapterConsts.HTTP_TIMEOUT_SECONDS);
 });
 
-string remoteBridgeStorePath = Path.Combine(
-    Path.GetDirectoryName(databasePath) ?? repoRoot,
-    AdapterConsts.REMOTE_BRIDGE_STORE_FILE_NAME);
-builder.Services.AddSingleton(_ => new RemoteBridgeConnectionStore(remoteBridgeStorePath));
-
 builder.Services.AddSingleton<IHarnessAdapter>(sp =>
 {
     IHttpClientFactory factory = sp.GetRequiredService<IHttpClientFactory>();
@@ -241,7 +205,7 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp =>
 
 builder.Services.AddSingleton<IPaseoCliRunner>(_ => new PaseoCliRunner());
 builder.Services.AddSingleton<IHarnessAdapter>(sp =>
-    new PaseoHarnessAdapter(sp.GetRequiredService<IPaseoCliRunner>(), projectConfig.RepositoryRoot));
+    new PaseoHarnessAdapter(sp.GetRequiredService<IPaseoCliRunner>()));
 
 builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     new CliHarnessProfile
@@ -250,8 +214,7 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         Executable = "claude",
         ArgumentTemplates = ["-p", "{prompt}"],
         OpenHintTemplate = "claude --resume {sessionId}"
-    },
-    projectConfig.RepositoryRoot));
+    }));
 
 builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     new CliHarnessProfile
@@ -260,29 +223,39 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         Executable = "codex",
         ArgumentTemplates = ["exec", "{prompt}"],
         OpenHintTemplate = "codex resume {sessionId}"
-    },
-    projectConfig.RepositoryRoot));
+    }));
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
-builder.Services.AddSingleton<ModelCatalogService>();
-builder.Services.AddSingleton<AdapterPromptProfileResolver>();
-builder.Services.AddSingleton<BoardMcpAdapterHandler>();
-builder.Services.AddSingleton<SessionWakeHub>();
-builder.Services.AddSingleton<CollaborationWaitHub>();
-builder.Services.AddSingleton<MergeWaitHub>();
-builder.Services.AddSingleton<BoardSnapshotPayloadBuilder>();
-builder.Services.AddSingleton<TaskExecutionCoordinator>();
-builder.Services.AddSingleton<BoardMcpToolDispatcher>();
-builder.Services.AddHostedService<TaskSchedulerBackgroundService>();
-builder.Services.AddHostedService<ScheduledTaskBackgroundService>();
+builder.Services.AddSingleton<BoardRepositoryManager>();
+builder.Services.AddSingleton(sp =>
+{
+    BoardRepositoryManager repoManager = sp.GetRequiredService<BoardRepositoryManager>();
+    PerformancePlanService service = new(
+        performancePlanPath,
+        runtime: null,
+        sp.GetRequiredService<BoardChangeNotifier>(),
+        sp.GetRequiredService<ISystemCpuPerformanceController>(),
+        sp.GetRequiredService<ISystemNotificationSender>(),
+        onTestConcurrencyChanged: () => repoManager.NotifyAllTestQueuesConcurrencyChanged(),
+        runtimeControllersProvider: () => repoManager.GetAllRuntimeControllers());
+    repoManager.AttachPerformancePlanService(service);
+    return service;
+});
+builder.Services.AddSingleton<MultiRepoMcpDispatcher>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<BoardRepositoryManager>());
 builder.Services.AddHostedService<PerformancePlanBackgroundService>();
-builder.Services.AddHostedService<MergeQueueBackgroundService>();
-builder.Services.AddHostedService<ExternalSessionMonitorBackgroundService>();
 
 WebApplication app = builder.Build();
+
+// 先激活性能计划服务关联到多仓库管理器，再初始化已登记或启动参数传入的仓库（无仓库时优雅进入无仓库模式）。
+_ = app.Services.GetRequiredService<PerformancePlanService>();
+BoardRepositoryManager repositoryManager = app.Services.GetRequiredService<BoardRepositoryManager>();
+repositoryManager.InitializeFromStartup(explicitRepoArg, explicitConfigPath);
+
 app.UseMiddleware<BoardRequestAuditMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
+app.MapRepositoryApi();
 app.MapBoardApi();
 app.MapAdapterApi();
 app.MapTagAndModelApi();
@@ -303,21 +276,79 @@ RestoreRemoteBridgeAdapters(
     app.Logger,
     app.Lifetime.ApplicationStopping);
 
-// 尽早激活托管测试队列服务，使热更新前持久化的排队测试与代码树复用缓存立即恢复执行。
-_ = app.Services.GetRequiredService<TestExecutionQueueService>();
-
+BoardRepositoryContext? activeContext = repositoryManager.GetActiveContext();
 app.Logger.LogInformation(
-    "AgentBoard 已启动：http://{Host}:{Port} | 模式：{Mode} | 仓库：{RepoRoot} | 主分支：{BaseBranch} | 并发上限：{MaxConcurrency} | 测试并发上限：{MaxConcurrentTestRuns} | 日志目录：{LogsDir}",
+    "AgentBoard 已启动：http://{Host}:{Port} | 模式：{Mode} | 用户配置目录：{UserHome} | 已加载仓库：{RepoCount} | 当前活跃仓库：{ActiveRepo} | 全局日志目录：{LogsDir}",
     host,
     port,
     isDaemon ? "daemon" : "foreground",
-    projectConfig.RepositoryRoot,
-    projectConfig.BaseBranch,
-    projectConfig.MaxConcurrency,
-    projectConfig.MaxConcurrentTestRuns,
-    logStore.LogsRootPath);
+    userConfigStore.UserHomeDirectory,
+    repositoryManager.GetAllLoadedContexts().Count,
+    activeContext is null ? "（无仓库模式，可在界面中添加或新建）" : $"{activeContext.Config.RepositoryName} ({activeContext.Config.RepositoryRoot})",
+    globalLogStore.LogsRootPath);
 
 app.Run();
+
+static string ResolveCliServerUrl(string[] cliArgs)
+{
+    string? explicitUrl = ReadArgValue(cliArgs, "--server-url");
+    if (!string.IsNullOrWhiteSpace(explicitUrl))
+    {
+        return explicitUrl;
+    }
+
+    string? envUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL");
+    if (!string.IsNullOrWhiteSpace(envUrl))
+    {
+        return envUrl;
+    }
+
+    try
+    {
+        UserBoardConfigStore store = new(ReadArgValue(cliArgs, "--user-home"));
+        UserBoardConfig cfg = store.Load();
+        return $"http://{cfg.ServerHost}:{cfg.ServerPort}";
+    }
+    catch
+    {
+        return $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    }
+}
+
+static List<string> BuildLegacySeedDirectories(string? explicitRepoArg, UserBoardConfig userConfig)
+{
+    List<string> dirs = [];
+    if (!string.IsNullOrWhiteSpace(explicitRepoArg))
+    {
+        try
+        {
+            dirs.Add(Path.GetFullPath(Path.Combine(explicitRepoArg, BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR)));
+        }
+        catch
+        {
+            // 忽略非法路径。
+        }
+    }
+
+    foreach (RegisteredRepositoryEntry entry in userConfig.Repositories)
+    {
+        if (string.IsNullOrWhiteSpace(entry.Path))
+        {
+            continue;
+        }
+
+        try
+        {
+            dirs.Add(Path.GetFullPath(Path.Combine(entry.Path, BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR)));
+        }
+        catch
+        {
+            // 忽略非法路径。
+        }
+    }
+
+    return dirs;
+}
 
 static string? ReadArgValue(string[] cliArgs, string flag)
 {
@@ -329,26 +360,6 @@ static string? ReadArgValue(string[] cliArgs, string flag)
         }
     }
     return null;
-}
-
-static string ResolveRepositoryRoot(string? explicitRepo)
-{
-    if (!string.IsNullOrWhiteSpace(explicitRepo))
-    {
-        return Path.GetFullPath(explicitRepo);
-    }
-
-    DirectoryInfo? current = new(Directory.GetCurrentDirectory());
-    while (current is not null)
-    {
-        if (Directory.Exists(Path.Combine(current.FullName, ".git")) || File.Exists(Path.Combine(current.FullName, ".git")))
-        {
-            return current.FullName;
-        }
-        current = current.Parent;
-    }
-
-    return Directory.GetCurrentDirectory();
 }
 
 static string ResolveWebRootPath()

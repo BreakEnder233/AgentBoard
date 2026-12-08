@@ -793,7 +793,7 @@ public static class McpToolCatalog
                         taskId = new { type = "integer", description = "工单编号" },
                         verifyPreset = new { type = "string", description = "可选验证预设名（默认使用工单配置的 verifyPreset，如 default / affected / fast / docs-only）" },
                         filter = new { type = "string", description = "可选定向测试过滤表达式（传入后执行 dotnet build + dotnet test --filter，仅用于开发期快速回归）" },
-                        testTarget = new { type = "string", description = "可选测试解决方案或项目路径（仅配合 filter 使用，默认 Engine/GalaxyBox.sln）" },
+                        testTarget = new { type = "string", description = "可选测试解决方案或项目路径（仅配合 filter 使用，省略时优先使用项目配置的 defaultTestTarget 或自动探测根目录解决方案）" },
                         skipConflictPrecheck = new { type = "boolean", description = "可选：是否跳过测试前的无损合并冲突预检（默认 false；检测到与基线存在冲突时会提前拦截并提示先 rebase）" }
                     }
                 }
@@ -830,6 +830,33 @@ public static class McpToolCatalog
                         kind = new { type = "string", @enum = new[] { "all", "server", "test" }, description = "files / read_file 可选：日志类型（server=服务端日志，test=托管测试日志）" },
                         file = new { type = "string", description = "read_file 必填：日志文件名（例如 agentboard-20261208.log 或 run-xxx.log）" },
                         tailLines = new { type = "integer", description = "read_file 可选：读取尾部行数（默认 400，最大 5000）" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_manage_repositories",
+                description = "管理 AgentBoard 登记的多个本地 Git 仓库与逐用户配置（~/.agentboard/user-config.json）：支持列出仓库、添加已有本地仓库、创建并初始化新 Git 仓库、切换当前活跃仓库、移除仓库及修改用户默认 Harness 适配器/模型。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "list", "add", "create", "switch", "remove", "get_user_config", "update_user_config" }, description = "操作类型（默认 list）" },
+                        repoId = new { type = "string", description = "switch / remove 必填：目标仓库 ID" },
+                        path = new { type = "string", description = "add / create 必填：本地仓库目录绝对路径" },
+                        name = new { type = "string", description = "add / create 可选：仓库显示名称" },
+                        baseBranch = new { type = "string", description = "add / create 可选：默认主分支名（如 main）" },
+                        createDirectory = new { type = "boolean", description = "add 可选：目录不存在时是否自动创建（create 模式默认 true）" },
+                        initializeGit = new { type = "boolean", description = "add 可选：若非 Git 目录是否自动执行 git init（create 模式默认 true）" },
+                        createInitialCommit = new { type = "boolean", description = "create 可选：初始化空仓时是否自动创建首个提交以立即支持 worktree（默认 true）" },
+                        activate = new { type = "boolean", description = "add / create 可选：登记后是否立即切换为当前活跃仓库（默认 true）" },
+                        force = new { type = "boolean", description = "remove 可选：仓库仍有执行中任务时是否强制从看板移除（不删除磁盘代码）" },
+                        defaultAdapter = new { type = "string", description = "update_user_config 可选：用户默认执行环境（auto / paseo / deepseek-harness / claude-code / codex / antigravity 等）" },
+                        defaultModel = new { type = "string", description = "update_user_config 可选：用户默认模型名" },
+                        defaultWorktreeRoot = new { type = "string", description = "update_user_config 可选：用户默认 Worktree 根目录" },
+                        serverHost = new { type = "string", description = "update_user_config 可选：默认监听主机" },
+                        serverPort = new { type = "integer", description = "update_user_config 可选：默认监听端口" }
                     }
                 }
             }

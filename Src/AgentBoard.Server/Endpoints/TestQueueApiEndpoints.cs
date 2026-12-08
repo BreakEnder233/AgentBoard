@@ -8,14 +8,30 @@ public static class TestQueueApiEndpoints
 {
     public static void MapTestQueueApi(this WebApplication app)
     {
-        app.MapGet("/api/tests/queue", (TestExecutionQueueService testQueue) =>
-            Results.Ok(testQueue.GetSnapshot()));
-
-        app.MapPost("/api/tests/run", async (RunTestApiRequest request, TestExecutionQueueService testQueue, HttpContext httpContext) =>
+        app.MapGet("/api/tests/queue", (HttpContext httpContext, BoardRepositoryManager repoManager) =>
         {
-            try
+            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            if (ctx is null)
             {
-                TestRunRecord record = await testQueue
+                return Results.Ok(new TestQueueSnapshot
+                {
+                    MaxConcurrentTestRuns = Core.Constants.BoardCoreConsts.DEFAULT_MAX_CONCURRENT_TEST_RUNS,
+                    ActiveCount = 0,
+                    QueuedCount = 0,
+                    Running = [],
+                    Queued = [],
+                    RecentCompleted = []
+                });
+            }
+
+            return Results.Ok(ctx.TestQueueService.GetSnapshot());
+        });
+
+        app.MapPost("/api/tests/run", async (RunTestApiRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TestRunRecord record = await ctx.TestQueueService
                     .EnqueueTaskTestRunAsync(
                         request.TaskId,
                         request.VerifyPreset,
@@ -24,33 +40,32 @@ public static class TestQueueApiEndpoints
                         httpContext.RequestAborted)
                     .ConfigureAwait(false);
                 return Results.Ok(record);
-            }
-            catch (KeyNotFoundException ex)
-            {
-                return Results.NotFound(new { error = ex.Message });
-            }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        });
+            }).ConfigureAwait(false));
 
-        app.MapGet("/api/tests/{runId}", (string runId, TestExecutionQueueService testQueue) =>
-        {
-            TestRunRecord? record = testQueue.GetRun(runId);
-            return record is null
-                ? Results.NotFound(new { error = $"找不到测试运行记录：{runId}" })
-                : Results.Ok(record);
-        });
+        app.MapGet("/api/tests/{runId}", (string runId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TestRunRecord? record = ctx.TestQueueService.GetRun(runId);
+                return record is null
+                    ? Results.NotFound(new { error = $"找不到测试运行记录：{runId}" })
+                    : Results.Ok(record);
+            }));
 
         app.MapGet("/api/tests/{runId}/wait", async (
             string runId,
-            TestExecutionQueueService testQueue,
-            HttpContext httpContext) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
         {
+            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            if (ctx is null)
+            {
+                return Results.Conflict(new { error = "当前未选择任何 Git 仓库。", code = "NO_ACTIVE_REPOSITORY" });
+            }
+
             try
             {
-                TestRunRecord? record = await testQueue.WaitForCompletionAsync(runId, httpContext.RequestAborted).ConfigureAwait(false);
+                TestRunRecord? record = await ctx.TestQueueService.WaitForCompletionAsync(runId, httpContext.RequestAborted).ConfigureAwait(false);
                 return record is null
                     ? Results.NotFound(new { error = $"找不到测试运行记录：{runId}" })
                     : Results.Ok(record);
@@ -61,12 +76,14 @@ public static class TestQueueApiEndpoints
             }
         });
 
-        app.MapPost("/api/tests/{runId}/cancel", (string runId, TestExecutionQueueService testQueue) =>
-        {
-            bool cancelled = testQueue.CancelQueuedRun(runId);
-            return cancelled
-                ? Results.Ok(new { cancelled = true, runId })
-                : Results.BadRequest(new { error = $"测试 {runId} 不在排队中（不允许取消已开始运行的测试任务）。" });
-        });
+        app.MapPost("/api/tests/{runId}/cancel", (string runId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                bool cancelled = ctx.TestQueueService.CancelQueuedRun(runId);
+                return cancelled
+                    ? Results.Ok(new { cancelled = true, runId })
+                    : Results.BadRequest(new { error = $"测试 {runId} 不在排队中（不允许取消已开始运行的测试任务）。" });
+            }));
     }
 }

@@ -11,13 +11,16 @@ internal sealed class BoardMcpTestHandler
 {
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly AdapterPromptProfileResolver? _promptProfileResolver;
+    private readonly string? _repoId;
 
     public BoardMcpTestHandler(
         TestExecutionQueueService? testQueueService,
-        AdapterPromptProfileResolver? promptProfileResolver = null)
+        AdapterPromptProfileResolver? promptProfileResolver = null,
+        string? repoId = null)
     {
         _testQueueService = testQueueService;
         _promptProfileResolver = promptProfileResolver;
+        _repoId = repoId;
     }
 
     public async Task<object> HandleRunTestsAsync(JsonElement args, CancellationToken cancellationToken)
@@ -54,7 +57,7 @@ internal sealed class BoardMcpTestHandler
             .EnqueueTaskTestRunAsync(taskId, preset, filter, testTarget, cancellationToken)
             .ConfigureAwait(false);
         TestQueueSnapshot snapshot = queue.GetSnapshot();
-        string waitTestCommand = BuildWaitTestCommand(record.RunId);
+        string waitTestCommand = BuildWaitTestCommand(record.RunId, _repoId);
         HarnessPromptProfile profile = _promptProfileResolver?.ResolveForTask(record.TaskId) ?? HarnessPromptProfile.Generic;
         string instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
             profile,
@@ -92,11 +95,12 @@ internal sealed class BoardMcpTestHandler
         return queue.GetSnapshot();
     }
 
-    private static string BuildWaitTestCommand(string runId)
+    private static string BuildWaitTestCommand(string runId, string? repoId)
     {
         string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
             ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
         string assemblyPath = typeof(BoardMcpTestHandler).Assembly.Location.Replace('\\', '/');
-        return $"dotnet \"{assemblyPath}\" --wait-test {runId} --server-url {serverUrl}";
+        string repoSuffix = string.IsNullOrWhiteSpace(repoId) ? string.Empty : $" --repo-id {repoId}";
+        return $"dotnet \"{assemblyPath}\" --wait-test {runId} --server-url {serverUrl}{repoSuffix}";
     }
 }

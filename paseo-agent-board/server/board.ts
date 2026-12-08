@@ -2,6 +2,7 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type {
   BoardAdapter,
   BoardModelOption,
+  BoardRepositorySummary,
   BoardSnapshotOutput,
   BoardTask,
   PerformancePlanEvent,
@@ -222,10 +223,26 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
     }
 
     const data = (await response.json()) as Record<string, unknown>;
-    const snapshot = (data.snapshot ?? {}) as Record<string, unknown>;
+    const hasActiveRepository = data.hasActiveRepository !== false && Boolean(data.snapshot && typeof data.snapshot === "object");
+    const activeRepositoryId = asNullableString(data.activeRepositoryId);
+    const repositories: BoardRepositorySummary[] = Array.isArray(data.repositories)
+      ? data.repositories
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item) => ({
+            id: asString(item.id),
+            name: asString(item.name),
+            path: asString(item.path),
+            baseBranch: asString(item.baseBranch, "main"),
+            isActive: asBoolean(item.isActive, false),
+            activeTaskCount: asNumber(item.activeTaskCount, 0),
+            runningTaskCount: asNumber(item.runningTaskCount, 0),
+          }))
+          .filter((item) => item.id.length > 0)
+      : [];
+    const snapshot = (data.snapshot && typeof data.snapshot === "object" ? data.snapshot : {}) as Record<string, unknown>;
     const config = (data.config ?? {}) as Record<string, unknown>;
-    const mergeQueue = (data.mergeQueue ?? {}) as Record<string, unknown>;
-    const testQueue = (data.testQueue ?? {}) as Record<string, unknown>;
+    const mergeQueue = (data.mergeQueue && typeof data.mergeQueue === "object" ? data.mergeQueue : {}) as Record<string, unknown>;
+    const testQueue = (data.testQueue && typeof data.testQueue === "object" ? data.testQueue : {}) as Record<string, unknown>;
 
     const rawTasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
     const tasks = rawTasks.map(parseTask).filter((item): item is BoardTask => item !== null);
@@ -242,9 +259,12 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
 
     return {
       online: true,
+      hasActiveRepository,
+      activeRepositoryId,
+      repositories,
       serverUrl,
       error: null,
-      repositoryName: asString(snapshot.repositoryName, "AgentBoard"),
+      repositoryName: hasActiveRepository ? asString(snapshot.repositoryName, "AgentBoard") : "未选择仓库",
       baseBranch: asString(snapshot.baseBranch, "main"),
       activeSlotCount: asNumber(snapshot.activeSlotCount, 0),
       maxConcurrency: asNumber(snapshot.maxConcurrency, 1),
@@ -285,6 +305,17 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     let defaultOkMessage = "操作已执行。";
 
     switch (input.action) {
+      case "switch-repo": {
+        const repoId = input.repoId?.trim() ?? "";
+        if (!repoId) {
+          return { ok: false, message: "缺少目标仓库 ID。" };
+        }
+        url = `${serverUrl}/api/repos/${encodeURIComponent(repoId)}/activate`;
+        method = "POST";
+        defaultOkMessage = "已切换当前仓库。";
+        break;
+      }
+
       case "create-task": {
         const req = input.createTask;
         const title = req?.title.trim() ?? "";
@@ -491,6 +522,9 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
 function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOutput {
   return {
     online: false,
+    hasActiveRepository: false,
+    activeRepositoryId: null,
+    repositories: [],
     serverUrl,
     error,
     repositoryName: "AgentBoard",

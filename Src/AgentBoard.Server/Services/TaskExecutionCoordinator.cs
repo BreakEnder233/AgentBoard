@@ -202,6 +202,7 @@ public sealed class TaskExecutionCoordinator
                     SessionTitle = sessionTitle,
                     Prompt = prompt,
                     ExecutionMode = task.ExecutionMode,
+                    RepositoryRoot = _boardService.Config.RepositoryRoot,
                     WorktreePath = worktreePath,
                     Tags = tags
                 }, launchCts.Token).ConfigureAwait(false);
@@ -450,6 +451,7 @@ public sealed class TaskExecutionCoordinator
                 SessionTitle = sessionTitle,
                 Prompt = fullPrompt,
                 ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = lease.WorktreePath,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
             }, cancellationToken).ConfigureAwait(false);

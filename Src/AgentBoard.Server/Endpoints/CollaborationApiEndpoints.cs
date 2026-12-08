@@ -1,7 +1,5 @@
 using AgentBoard.Core.Constants;
-using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
-using AgentBoard.Core.Services;
 using AgentBoard.Git.Models;
 using AgentBoard.Server.Endpoints.Requests;
 using AgentBoard.Server.Services;
@@ -12,27 +10,31 @@ public static class CollaborationApiEndpoints
 {
     public static void MapCollaborationApi(this WebApplication app)
     {
-        app.MapGet("/api/analytics/timeline", (HttpContext httpContext, TimelineAnalyticsService analyticsService) =>
-        {
-            TaskFilterQuery filter = BoardApiEndpoints.ParseFilterQuery(httpContext.Request.Query);
-            TimelineReport report = analyticsService.BuildReport(
-                filter.FromUtc,
-                filter.ToUtc,
-                filter.TagIds,
-                filter.IncludeChildTags,
-                filter.IncludeArchived);
-            return Results.Ok(report);
-        });
+        app.MapGet("/api/analytics/timeline", (HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskFilterQuery filter = BoardApiEndpoints.ParseFilterQuery(httpContext.Request.Query);
+                TimelineReport report = ctx.TimelineService.BuildReport(
+                    filter.FromUtc,
+                    filter.ToUtc,
+                    filter.TagIds,
+                    filter.IncludeChildTags,
+                    filter.IncludeArchived);
+                return Results.Ok(report);
+            }));
 
         app.MapGet("/api/tasks/{taskId:long}/commits", async (
             long taskId,
             int? maxCommits,
             bool? includeDiffStat,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                TaskCommitInspection inspection = await coordinator.InspectTaskCommitsAsync(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskCommitInspection inspection = await ctx.Coordinator.InspectTaskCommitsAsync(
                     taskId,
                     maxCommits ?? BoardCoreConsts.DEFAULT_COMMIT_INSPECT_LIMIT,
                     includeDiffStat ?? true,
@@ -43,36 +45,47 @@ public static class CollaborationApiEndpoints
         app.MapGet("/api/tasks/{taskId:long}/messages", (
             long taskId,
             bool? unreadOnly,
-            TaskMessageService messageService) =>
-            Results.Ok(messageService.GetMessages(taskId, unreadOnly ?? false)));
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.MessageService.GetMessages(taskId, unreadOnly ?? false));
+            }));
 
         app.MapPost("/api/tasks/{taskId:long}/messages", (
             long taskId,
             SendTaskMessageRequest request,
-            TaskMessageService messageService) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                TaskMessage created = messageService.SendMessage(taskId, request);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskMessage created = ctx.MessageService.SendMessage(taskId, request);
                 return Results.Created($"/api/tasks/{taskId}/messages/{created.Id}", created);
             }));
 
         app.MapPost("/api/tasks/{taskId:long}/messages/ack", (
             long taskId,
             AckMessagesApiRequest? request,
-            TaskMessageService messageService) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                int acked = messageService.AcknowledgeMessages(taskId, request?.MessageIds);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                int acked = ctx.MessageService.AcknowledgeMessages(taskId, request?.MessageIds);
                 return Results.Ok(new { taskId, acked });
             }));
 
         app.MapPost("/api/tasks/{taskId:long}/start-wait", (
             long taskId,
             StartWaitApiRequest request,
-            TaskBoardService boardService) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                TaskItem updated = boardService.BeginWaitingForTasks(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskItem updated = ctx.BoardService.BeginWaitingForTasks(
                     taskId,
                     request.TargetTaskIds,
                     request.Mode,
@@ -83,12 +96,18 @@ public static class CollaborationApiEndpoints
 
         app.MapGet("/api/tasks/{taskId:long}/wait-collaboration", async (
             long taskId,
-            CollaborationWaitHub collabWakeHub,
-            HttpContext httpContext) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
         {
+            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            if (ctx is null)
+            {
+                return Results.Conflict(new { error = "当前未选择任何 Git 仓库。", code = "NO_ACTIVE_REPOSITORY" });
+            }
+
             try
             {
-                CollaborationWakeSignal signal = await collabWakeHub.WaitAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
+                CollaborationWakeSignal signal = await ctx.CollaborationWaitHub.WaitAsync(taskId, httpContext.RequestAborted).ConfigureAwait(false);
                 return Results.Ok(signal);
             }
             catch (OperationCanceledException)
@@ -100,10 +119,12 @@ public static class CollaborationApiEndpoints
         app.MapPost("/api/tasks/{taskId:long}/force-wake", (
             long taskId,
             ForceWakeApiRequest? request,
-            CollaborationWaitHub collabWakeHub) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                bool woke = collabWakeHub.ForceWake(taskId, request?.Reason);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                bool woke = ctx.CollaborationWaitHub.ForceWake(taskId, request?.Reason);
                 if (!woke)
                 {
                     return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
@@ -112,21 +133,25 @@ public static class CollaborationApiEndpoints
             }));
 
         app.MapGet("/api/maintenance/worktrees", async (
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                IReadOnlyList<OrphanWorktreeInfo> orphans = await coordinator.ListOrphanWorktreesAsync(cancellationToken).ConfigureAwait(false);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                IReadOnlyList<OrphanWorktreeInfo> orphans = await ctx.Coordinator.ListOrphanWorktreesAsync(cancellationToken).ConfigureAwait(false);
                 return Results.Ok(orphans);
             }).ConfigureAwait(false));
 
         app.MapPost("/api/maintenance/worktrees/cleanup", async (
             CleanupWorktreesApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                int cleaned = await coordinator.CleanupOrphanWorktreesAsync(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                int cleaned = await ctx.Coordinator.CleanupOrphanWorktreesAsync(
                     request?.WorktreePaths,
                     request?.DeleteBranches ?? false,
                     cancellationToken).ConfigureAwait(false);
@@ -135,11 +160,13 @@ public static class CollaborationApiEndpoints
 
         app.MapPost("/api/maintenance/fast-forward-main", async (
             FastForwardMainApiRequest? request,
-            TaskExecutionCoordinator coordinator,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                FastForwardMainResult result = await coordinator.ForceFastForwardLocalMainAsync(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                FastForwardMainResult result = await ctx.Coordinator.ForceFastForwardLocalMainAsync(
                     request?.CleanUntracked ?? false,
                     cancellationToken).ConfigureAwait(false);
                 return result.Succeeded

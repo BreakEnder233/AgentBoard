@@ -45,34 +45,24 @@ public sealed class BoardSnapshotPayloadBuilder
         _performancePlanService = performancePlanService;
     }
 
-    public object Build(TaskFilterQuery? filter)
+    public object Build(
+        TaskFilterQuery? filter,
+        IReadOnlyList<BoardRepositorySummary>? repositories = null,
+        string? activeRepositoryId = null,
+        object? userConfig = null)
     {
         BoardSnapshot snapshot = _boardService.GetBoardSnapshot(filter);
         TestQueueSnapshot? testQueue = _testQueueService?.GetSnapshot();
         MergeQueueSnapshot mergeQueue = BuildMergeQueueSnapshot(testQueue);
         PerformancePlanSnapshot? performancePlan = _performancePlanService?.GetSnapshot();
-
-        var adapters = _adapterRegistry.GetAll().Select(adapter =>
-        {
-            Adapters.Models.HarnessCapabilities caps = adapter.Capabilities;
-            return new
-            {
-                name = adapter.Name,
-                displayName = string.IsNullOrWhiteSpace(caps.DisplayName) ? adapter.Name : caps.DisplayName,
-                transportKind = caps.TransportKind.ToString(),
-                isAvailable = adapter.IsAvailable,
-                statusSummary = adapter.StatusSummary,
-                capabilities = new
-                {
-                    supportsLiveProbe = caps.SupportsLiveProbe,
-                    supportsConnectionConfig = caps.SupportsConnectionConfig,
-                    supportsDynamicModelSync = caps.SupportsDynamicModelSync
-                }
-            };
-        }).ToList();
+        List<object> adapters = BuildAdaptersPayload(_adapterRegistry);
 
         return new
         {
+            hasActiveRepository = true,
+            activeRepositoryId = activeRepositoryId ?? (string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId) ? null : _boardService.Config.RepositoryId),
+            repositories = repositories ?? [],
+            userConfig,
             snapshot,
             adapters,
             modelsByAdapter = _modelCatalog?.GetAllModelsByAdapter() ?? new Dictionary<string, IReadOnlyList<AdapterModelOption>>(),
@@ -95,6 +85,80 @@ public sealed class BoardSnapshotPayloadBuilder
                 antigravitySyncScriptPath = ResolveAntigravitySyncScriptPath(snapshot.RepositoryRoot)
             }
         };
+    }
+
+    public static object BuildZeroRepoPayload(
+        HarnessAdapterRegistry adapterRegistry,
+        IReadOnlyList<BoardRepositorySummary> repositories,
+        object userConfig,
+        string effectiveDefaultAdapter,
+        string effectiveDefaultModel,
+        PerformancePlanService? performancePlanService = null)
+    {
+        List<object> adapters = BuildAdaptersPayload(adapterRegistry);
+        Dictionary<string, IReadOnlyList<AdapterModelOption>> modelsByAdapter = BuildGlobalModelsByAdapter(adapterRegistry);
+        PerformancePlanSnapshot? performancePlan = performancePlanService?.GetSnapshot();
+
+        return new
+        {
+            hasActiveRepository = false,
+            activeRepositoryId = (string?)null,
+            repositories,
+            userConfig,
+            snapshot = (BoardSnapshot?)null,
+            adapters,
+            modelsByAdapter,
+            connectedWaiterTaskIds = Array.Empty<long>(),
+            connectedCollabWaiterTaskIds = Array.Empty<long>(),
+            connectedMergeWaiterTaskIds = Array.Empty<long>(),
+            pendingMergeRetryTaskIds = Array.Empty<long>(),
+            testQueue = (TestQueueSnapshot?)null,
+            mergeQueue = (MergeQueueSnapshot?)null,
+            performancePlan,
+            config = new
+            {
+                defaultAdapter = effectiveDefaultAdapter,
+                defaultModel = effectiveDefaultModel,
+                autoMergeByDefault = true,
+                autoPush = true,
+                defaultWaitTimeoutSeconds = Core.Constants.BoardCoreConsts.DEFAULT_WAIT_TIMEOUT_SECONDS,
+                maxWaitTimeoutSeconds = Core.Constants.BoardCoreConsts.MAX_WAIT_TIMEOUT_SECONDS,
+                verifyPresets = Array.Empty<string>(),
+                antigravitySyncScriptPath = ResolveAntigravitySyncScriptPath(null)
+            }
+        };
+    }
+
+    public static List<object> BuildAdaptersPayload(HarnessAdapterRegistry adapterRegistry)
+    {
+        return adapterRegistry.GetAll().Select(adapter =>
+        {
+            Adapters.Models.HarnessCapabilities caps = adapter.Capabilities;
+            return (object)new
+            {
+                name = adapter.Name,
+                displayName = string.IsNullOrWhiteSpace(caps.DisplayName) ? adapter.Name : caps.DisplayName,
+                transportKind = caps.TransportKind.ToString(),
+                isAvailable = adapter.IsAvailable,
+                statusSummary = adapter.StatusSummary,
+                capabilities = new
+                {
+                    supportsLiveProbe = caps.SupportsLiveProbe,
+                    supportsConnectionConfig = caps.SupportsConnectionConfig,
+                    supportsDynamicModelSync = caps.SupportsDynamicModelSync
+                }
+            };
+        }).ToList();
+    }
+
+    public static Dictionary<string, IReadOnlyList<AdapterModelOption>> BuildGlobalModelsByAdapter(HarnessAdapterRegistry adapterRegistry)
+    {
+        Dictionary<string, IReadOnlyList<AdapterModelOption>> result = new(StringComparer.OrdinalIgnoreCase);
+        foreach (IHarnessAdapter adapter in adapterRegistry.GetAll())
+        {
+            result[adapter.Name] = adapter.GetBuiltInModels();
+        }
+        return result;
     }
 
     public static string ResolveAntigravitySyncScriptPath(string? repositoryRoot, string? appBaseDirectory = null)

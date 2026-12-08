@@ -9,7 +9,7 @@ public static class McpHttpEndpoints
     {
         app.MapPost(ServerConsts.ROUTE_MCP, async (
             HttpContext httpContext,
-            BoardMcpToolDispatcher dispatcher,
+            MultiRepoMcpDispatcher dispatcher,
             CancellationToken cancellationToken) =>
         {
             using StreamReader reader = new(httpContext.Request.Body, Encoding.UTF8);

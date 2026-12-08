@@ -110,8 +110,23 @@ export const createTaskInputSchema = z.object({
 
 export type CreateTaskInput = z.infer<typeof createTaskInputSchema>;
 
+export const boardRepositorySummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  path: z.string(),
+  baseBranch: z.string(),
+  isActive: z.boolean(),
+  activeTaskCount: z.number(),
+  runningTaskCount: z.number(),
+});
+
+export type BoardRepositorySummary = z.infer<typeof boardRepositorySummarySchema>;
+
 export const boardSnapshotOutputSchema = z.object({
   online: z.boolean(),
+  hasActiveRepository: z.boolean(),
+  activeRepositoryId: z.string().nullable(),
+  repositories: z.array(boardRepositorySummarySchema),
   serverUrl: z.string(),
   error: z.string().nullable(),
   repositoryName: z.string(),
@@ -171,7 +186,9 @@ export const runBoardActionRpc = defineRpc({
       "perf-delete-rule",
       "perf-toggle-rule",
       "perf-apply-template",
+      "switch-repo",
     ]),
+    repoId: z.string().optional(),
     taskId: z.number().optional(),
     taskIds: z.array(z.number()).optional(),
     archived: z.boolean().optional(),

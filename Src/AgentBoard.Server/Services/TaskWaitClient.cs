@@ -4,10 +4,10 @@ namespace AgentBoard.Server.Services;
 
 public static class TaskWaitClient
 {
-    public static async Task<int> RunAsync(string serverBaseUrl, long taskId, CancellationToken cancellationToken)
+    public static async Task<int> RunAsync(string serverBaseUrl, long taskId, CancellationToken cancellationToken, string? repoId = null)
     {
         string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
-        string endpoint = $"{normalizedBaseUrl}/api/tasks/{taskId}/wait-dispatch";
+        string endpoint = AppendRepoQuery($"{normalizedBaseUrl}/api/tasks/{taskId}/wait-dispatch", repoId);
         using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
 
         while (!cancellationToken.IsCancellationRequested)
@@ -84,10 +84,10 @@ public static class TaskWaitClient
         return 0;
     }
 
-    public static async Task<int> RunCollaborationWaitAsync(string serverBaseUrl, long callerTaskId, CancellationToken cancellationToken)
+    public static async Task<int> RunCollaborationWaitAsync(string serverBaseUrl, long callerTaskId, CancellationToken cancellationToken, string? repoId = null)
     {
         string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
-        string endpoint = $"{normalizedBaseUrl}/api/tasks/{callerTaskId}/wait-collaboration";
+        string endpoint = AppendRepoQuery($"{normalizedBaseUrl}/api/tasks/{callerTaskId}/wait-collaboration", repoId);
         using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
 
         while (!cancellationToken.IsCancellationRequested)
@@ -199,10 +199,10 @@ public static class TaskWaitClient
         return 0;
     }
 
-    public static async Task<int> RunMergeWaitAsync(string serverBaseUrl, long taskId, CancellationToken cancellationToken)
+    public static async Task<int> RunMergeWaitAsync(string serverBaseUrl, long taskId, CancellationToken cancellationToken, string? repoId = null)
     {
         string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
-        string endpoint = $"{normalizedBaseUrl}/api/tasks/{taskId}/wait-merge";
+        string endpoint = AppendRepoQuery($"{normalizedBaseUrl}/api/tasks/{taskId}/wait-merge", repoId);
         using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
 
         while (!cancellationToken.IsCancellationRequested)
@@ -275,10 +275,10 @@ public static class TaskWaitClient
         return 0;
     }
 
-    public static async Task<int> RunTestWaitAsync(string serverBaseUrl, string runId, CancellationToken cancellationToken)
+    public static async Task<int> RunTestWaitAsync(string serverBaseUrl, string runId, CancellationToken cancellationToken, string? repoId = null)
     {
         string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
-        string endpoint = $"{normalizedBaseUrl}/api/tests/{Uri.EscapeDataString(runId)}/wait";
+        string endpoint = AppendRepoQuery($"{normalizedBaseUrl}/api/tests/{Uri.EscapeDataString(runId)}/wait", repoId);
         using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
 
         while (!cancellationToken.IsCancellationRequested)
@@ -373,5 +373,16 @@ public static class TaskWaitClient
         }
 
         return 0;
+    }
+
+    private static string AppendRepoQuery(string endpoint, string? repoId)
+    {
+        if (string.IsNullOrWhiteSpace(repoId))
+        {
+            return endpoint;
+        }
+
+        string separator = endpoint.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+        return $"{endpoint}{separator}repo={Uri.EscapeDataString(repoId.Trim())}";
     }
 }

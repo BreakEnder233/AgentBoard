@@ -1,0 +1,512 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using AgentBoard.Core.Models;
+using AgentBoard.Server.Constants;
+using AgentBoard.Server.Logging;
+using AgentBoard.Server.Services;
+
+namespace AgentBoard.Server.Mcp;
+
+/// <summary>
+/// 多仓库与无仓库模式兼容的顶层 MCP JSON-RPC 分发器：
+/// 负责处理全局工具（仓库管理、用户配置、适配器、性能计划、空仓看板快照与 UI 资源），
+/// 并将单仓工单工具精准路由到目标仓库对应的 BoardMcpToolDispatcher。
+/// </summary>
+public sealed class MultiRepoMcpDispatcher
+{
+    private const string ENV_APP_HTML_PATH = "AGENTBOARD_APP_HTML";
+    private const string DEFAULT_APP_HTML_RELATIVE = "wwwroot/mcp-app.html";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = false,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly BoardRepositoryManager _repoManager;
+    private readonly BoardMcpAdapterHandler _globalAdapterHandler;
+    private readonly BoardMcpPerformanceHandler _globalPerformanceHandler;
+    private readonly ILogger<MultiRepoMcpDispatcher> _logger;
+    private readonly Lock _htmlCacheLock = new();
+    private string? _cachedHtmlPath;
+    private DateTime _cachedHtmlWriteUtc;
+    private string? _cachedHtmlContent;
+
+    public MultiRepoMcpDispatcher(
+        BoardRepositoryManager repoManager,
+        ILogger<MultiRepoMcpDispatcher> logger)
+    {
+        _repoManager = repoManager;
+        _logger = logger;
+        _globalAdapterHandler = new BoardMcpAdapterHandler(
+            repoManager.AdapterRegistry,
+            modelCatalog: null,
+            notifier: repoManager.Notifier);
+        _globalPerformanceHandler = new BoardMcpPerformanceHandler(
+            performancePlanService: repoManager.PerformancePlanService,
+            coordinator: null);
+    }
+
+    public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
+    {
+        using JsonDocument doc = JsonDocument.Parse(requestBody);
+        JsonElement root = doc.RootElement;
+
+        bool hasId = root.TryGetProperty("id", out JsonElement idElement);
+        object? id = hasId ? ExtractJsonValue(idElement) : null;
+        string method = root.TryGetProperty("method", out JsonElement mEl) ? (mEl.GetString() ?? string.Empty) : string.Empty;
+
+        if (!hasId && method.StartsWith("notifications/", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            object result = method switch
+            {
+                "initialize" => HandleInitialize(root),
+                "ping" => new { },
+                "tools/list" => new { tools = McpToolCatalog.BuildToolDefinitions() },
+                "resources/list" => HandleResourcesList(),
+                "resources/read" => HandleResourcesRead(root),
+                "tools/call" => await HandleToolCallAsync(root, cancellationToken).ConfigureAwait(false),
+                _ => throw new NotSupportedException($"不支持的 MCP 方法：{method}")
+            };
+
+            return JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id,
+                result
+            }, JsonOptions);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "处理 MCP 方法 {Method} 时返回错误", method);
+            return JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id,
+                error = new
+                {
+                    code = -32603,
+                    message = ex.Message
+                }
+            }, JsonOptions);
+        }
+    }
+
+    private async Task<object> HandleToolCallAsync(JsonElement root, CancellationToken cancellationToken)
+    {
+        if (!root.TryGetProperty("params", out JsonElement paramsEl) ||
+            !paramsEl.TryGetProperty("name", out JsonElement nameEl))
+        {
+            throw new ArgumentException("tools/call 缺少 params.name。");
+        }
+
+        string toolName = nameEl.GetString() ?? string.Empty;
+        JsonElement args = paramsEl.TryGetProperty("arguments", out JsonElement argsEl) && argsEl.ValueKind == JsonValueKind.Object
+            ? argsEl
+            : default;
+
+        try
+        {
+            string? repoSelector = ExtractRepoSelector(args);
+
+            // 1. 仓库与用户配置管理工具（始终全局可用，包括无仓库模式）。
+            if (string.Equals(toolName, "board_manage_repositories", StringComparison.Ordinal))
+            {
+                object payload = await HandleManageRepositoriesAsync(args, cancellationToken).ConfigureAwait(false);
+                return WrapToolSuccess(payload);
+            }
+
+            // 2. 看板入口与快照（无仓库模式也必须正常返回，用于展示引导页和切仓器）。
+            if (string.Equals(toolName, "open_agent_board", StringComparison.Ordinal) ||
+                string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal))
+            {
+                TaskFilterQuery? filter = string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal)
+                    ? ParseMcpFilter(args)
+                    : null;
+                object payload = _repoManager.BuildBoardPayload(filter, repoSelector);
+                return WrapToolSuccess(payload);
+            }
+
+            // 3. 适配器管理与性能计划（无仓库模式下亦可全局操作）。
+            if (string.Equals(toolName, "board_manage_adapter", StringComparison.Ordinal))
+            {
+                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
+                object payload = await handler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false);
+                return WrapToolSuccess(payload);
+            }
+
+            if (string.Equals(toolName, "board_manage_antigravity", StringComparison.Ordinal))
+            {
+                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
+                object payload = await handler.HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false);
+                return WrapToolSuccess(payload);
+            }
+
+            if (string.Equals(toolName, "board_manage_performance_plans", StringComparison.Ordinal))
+            {
+                object payload = await _globalPerformanceHandler.HandleManagePerformancePlansAsync(args, cancellationToken).ConfigureAwait(false);
+                return WrapToolSuccess(payload);
+            }
+
+            if (string.Equals(toolName, "board_list_models", StringComparison.Ordinal))
+            {
+                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                if (ctx is null)
+                {
+                    string? adapterName = McpJsonArgReader.GetString(args, "adapterName");
+                    var allModels = BoardSnapshotPayloadBuilder.BuildGlobalModelsByAdapter(_repoManager.AdapterRegistry);
+                    object payload = !string.IsNullOrWhiteSpace(adapterName) && allModels.TryGetValue(adapterName.Trim(), out var one)
+                        ? (object)one
+                        : allModels;
+                    return WrapToolSuccess(payload);
+                }
+            }
+
+            if (string.Equals(toolName, "board_get_logs", StringComparison.Ordinal))
+            {
+                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                if (ctx is null)
+                {
+                    IReadOnlyList<BoardLogEntry> entries = _repoManager.GlobalLogStore.QueryEntries(
+                        minLevel: McpJsonArgReader.GetString(args, "level"),
+                        category: McpJsonArgReader.GetString(args, "category"),
+                        search: McpJsonArgReader.GetString(args, "search"),
+                        taskId: McpJsonArgReader.GetLong(args, "taskId"),
+                        limit: McpJsonArgReader.GetInt(args, "limit") ?? 200);
+                    return WrapToolSuccess(new
+                    {
+                        logsDirectory = _repoManager.GlobalLogStore.LogsRootPath.Replace('\\', '/'),
+                        count = entries.Count,
+                        entries
+                    });
+                }
+            }
+
+            // 4. 其余工具全部路由到目标仓库隔离实例的 BoardMcpToolDispatcher。
+            BoardRepositoryContext targetContext = _repoManager.ResolveRequiredContext(repoSelector);
+            string? delegatedJson = await targetContext.McpDispatcher
+                .HandleJsonRpcAsync(root.GetRawText(), cancellationToken)
+                .ConfigureAwait(false);
+
+            if (string.IsNullOrWhiteSpace(delegatedJson))
+            {
+                return WrapToolSuccess(new { ok = true });
+            }
+
+            using JsonDocument delegatedDoc = JsonDocument.Parse(delegatedJson);
+            if (delegatedDoc.RootElement.TryGetProperty("result", out JsonElement delegatedResult))
+            {
+                return JsonSerializer.Deserialize<JsonElement>(delegatedResult.GetRawText());
+            }
+
+            if (delegatedDoc.RootElement.TryGetProperty("error", out JsonElement delegatedError))
+            {
+                string errMsg = delegatedError.TryGetProperty("message", out JsonElement msgEl)
+                    ? (msgEl.GetString() ?? "工具执行失败")
+                    : "工具执行失败";
+                return WrapToolError(errMsg);
+            }
+
+            return WrapToolSuccess(new { ok = true });
+        }
+        catch (Exception ex)
+        {
+            return WrapToolError(ex.Message);
+        }
+    }
+
+    private async Task<object> HandleManageRepositoriesAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        switch (action)
+        {
+            case "list":
+                return new
+                {
+                    activeRepositoryId = _repoManager.GetActiveRepositoryId(),
+                    repositories = _repoManager.ListRepositories(),
+                    userConfig = _repoManager.BuildUserConfigPayload()
+                };
+
+            case "add":
+            case "create":
+            {
+                string path = McpJsonArgReader.RequireString(args, "path");
+                bool isCreate = action == "create";
+                BoardRepositorySummary summary = await _repoManager.AddOrCreateRepositoryAsync(
+                    path: path,
+                    name: McpJsonArgReader.GetString(args, "name"),
+                    baseBranch: McpJsonArgReader.GetString(args, "baseBranch"),
+                    createDirectory: McpJsonArgReader.GetBool(args, "createDirectory") ?? isCreate,
+                    initializeGit: McpJsonArgReader.GetBool(args, "initializeGit") ?? isCreate,
+                    createInitialCommit: McpJsonArgReader.GetBool(args, "createInitialCommit") ?? true,
+                    activate: McpJsonArgReader.GetBool(args, "activate") ?? true,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                return new
+                {
+                    repository = summary,
+                    activeRepositoryId = _repoManager.GetActiveRepositoryId(),
+                    repositories = _repoManager.ListRepositories()
+                };
+            }
+
+            case "switch":
+            case "activate":
+            {
+                string repoId = McpJsonArgReader.RequireString(args, "repoId");
+                BoardRepositorySummary active = _repoManager.SwitchActiveRepository(repoId);
+                return new
+                {
+                    repository = active,
+                    activeRepositoryId = _repoManager.GetActiveRepositoryId(),
+                    repositories = _repoManager.ListRepositories()
+                };
+            }
+
+            case "remove":
+            {
+                string repoId = McpJsonArgReader.RequireString(args, "repoId");
+                bool force = McpJsonArgReader.GetBool(args, "force") ?? false;
+                bool removed = await _repoManager.RemoveRepositoryAsync(repoId, force, cancellationToken).ConfigureAwait(false);
+                return new
+                {
+                    removed,
+                    repoId,
+                    activeRepositoryId = _repoManager.GetActiveRepositoryId(),
+                    repositories = _repoManager.ListRepositories()
+                };
+            }
+
+            case "get_user_config":
+                return _repoManager.BuildUserConfigPayload();
+
+            case "update_user_config":
+            {
+                _repoManager.UpdateUserPreferences(
+                    defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
+                    defaultModel: McpJsonArgReader.GetString(args, "defaultModel"),
+                    defaultWorktreeRoot: McpJsonArgReader.GetString(args, "defaultWorktreeRoot"),
+                    serverHost: McpJsonArgReader.GetString(args, "serverHost"),
+                    serverPort: McpJsonArgReader.GetInt(args, "serverPort"));
+                return _repoManager.BuildUserConfigPayload();
+            }
+
+            default:
+                throw new ArgumentException($"不支持的仓库管理操作：{action}（支持 list / add / create / switch / remove / get_user_config / update_user_config）。");
+        }
+    }
+
+    private static string? ExtractRepoSelector(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        return McpJsonArgReader.GetString(args, "repoId")
+            ?? McpJsonArgReader.GetString(args, "repo")
+            ?? McpJsonArgReader.GetString(args, "repositoryPath")
+            ?? McpJsonArgReader.GetString(args, "worktreePath");
+    }
+
+    private static TaskFilterQuery ParseMcpFilter(JsonElement args)
+    {
+        TaskFilterQuery filter = new();
+        if (args.ValueKind != JsonValueKind.Object)
+        {
+            return filter;
+        }
+
+        filter.ActiveOnly = McpJsonArgReader.GetBool(args, "activeOnly") ?? false;
+        filter.FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? false;
+        filter.IncludeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true;
+        filter.IncludeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false;
+        filter.ArchivedOnly = McpJsonArgReader.GetBool(args, "archivedOnly") ?? false;
+        filter.SearchText = McpJsonArgReader.GetString(args, "search");
+        filter.ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId");
+        filter.Limit = McpJsonArgReader.GetInt(args, "limit");
+        filter.Offset = McpJsonArgReader.GetInt(args, "offset");
+
+        string? fromRaw = McpJsonArgReader.GetString(args, "fromUtc");
+        if (!string.IsNullOrWhiteSpace(fromRaw) && DateTimeOffset.TryParse(fromRaw, out DateTimeOffset fromUtc))
+        {
+            filter.FromUtc = fromUtc;
+        }
+
+        string? toRaw = McpJsonArgReader.GetString(args, "toUtc");
+        if (!string.IsNullOrWhiteSpace(toRaw) && DateTimeOffset.TryParse(toRaw, out DateTimeOffset toUtc))
+        {
+            filter.ToUtc = toUtc;
+        }
+
+        List<long> tagIds = McpJsonArgReader.GetLongList(args, "tagIds");
+        if (tagIds.Count > 0)
+        {
+            filter.TagIds = tagIds;
+        }
+
+        return filter;
+    }
+
+    private static object HandleInitialize(JsonElement root)
+    {
+        string protocolVersion = "2025-03-26";
+        if (root.TryGetProperty("params", out JsonElement paramsEl) &&
+            paramsEl.TryGetProperty("protocolVersion", out JsonElement pvEl) &&
+            pvEl.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(pvEl.GetString()))
+        {
+            protocolVersion = pvEl.GetString()!;
+        }
+
+        return new
+        {
+            protocolVersion,
+            capabilities = new
+            {
+                tools = new { listChanged = false },
+                resources = new { subscribe = false, listChanged = false }
+            },
+            serverInfo = new
+            {
+                name = ServerConsts.MCP_SERVER_NAME,
+                version = ServerConsts.MCP_SERVER_VERSION
+            }
+        };
+    }
+
+    private static object HandleResourcesList()
+    {
+        return new
+        {
+            resources = new object[]
+            {
+                new
+                {
+                    uri = ServerConsts.MCP_APP_RESOURCE_URI,
+                    name = "AgentBoard 看板视图",
+                    description = "与 Web 版同源的统一 AgentBoard 任务看板（支持多仓库切换、无仓库引导、依赖树、时间线与管理弹窗）",
+                    mimeType = ServerConsts.MCP_APP_MIME_TYPE
+                }
+            }
+        };
+    }
+
+    private object HandleResourcesRead(JsonElement root)
+    {
+        string uri = ServerConsts.MCP_APP_RESOURCE_URI;
+        if (root.TryGetProperty("params", out JsonElement paramsEl) &&
+            paramsEl.TryGetProperty("uri", out JsonElement uriEl) &&
+            uriEl.ValueKind == JsonValueKind.String)
+        {
+            uri = uriEl.GetString() ?? uri;
+        }
+
+        if (!string.Equals(uri, ServerConsts.MCP_APP_RESOURCE_URI, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new KeyNotFoundException($"未找到资源：{uri}");
+        }
+
+        return new
+        {
+            contents = new object[]
+            {
+                new
+                {
+                    uri = ServerConsts.MCP_APP_RESOURCE_URI,
+                    mimeType = ServerConsts.MCP_APP_MIME_TYPE,
+                    text = LoadMcpAppHtml()
+                }
+            }
+        };
+    }
+
+    private string LoadMcpAppHtml()
+    {
+        string path = ResolveMcpAppHtmlPath();
+        if (!File.Exists(path))
+        {
+            return "<!doctype html><html lang='zh-CN'><body style='background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:24px'><h3>未找到 mcp-app.html</h3><p>请先运行 Install.ps1 或在 McpAppUi 目录执行 npm run build。</p></body></html>";
+        }
+
+        DateTime writeUtc = File.GetLastWriteTimeUtc(path);
+        lock (_htmlCacheLock)
+        {
+            if (string.Equals(_cachedHtmlPath, path, StringComparison.OrdinalIgnoreCase) &&
+                _cachedHtmlWriteUtc == writeUtc &&
+                _cachedHtmlContent is not null)
+            {
+                return _cachedHtmlContent;
+            }
+
+            _cachedHtmlContent = File.ReadAllText(path);
+            _cachedHtmlPath = path;
+            _cachedHtmlWriteUtc = writeUtc;
+            return _cachedHtmlContent;
+        }
+    }
+
+    private static string ResolveMcpAppHtmlPath()
+    {
+        string? envPath = Environment.GetEnvironmentVariable(ENV_APP_HTML_PATH);
+        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
+        {
+            return Path.GetFullPath(envPath);
+        }
+
+        string outputCandidate = Path.Combine(AppContext.BaseDirectory, DEFAULT_APP_HTML_RELATIVE);
+        if (File.Exists(outputCandidate))
+        {
+            return outputCandidate;
+        }
+
+        return Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), DEFAULT_APP_HTML_RELATIVE));
+    }
+
+    private static object WrapToolSuccess(object payload)
+    {
+        string json = JsonSerializer.Serialize(payload, JsonOptions);
+        return new
+        {
+            content = new object[]
+            {
+                new { type = "text", text = json }
+            },
+            structuredContent = payload,
+            isError = false
+        };
+    }
+
+    private static object WrapToolError(string errorMessage)
+    {
+        return new
+        {
+            content = new object[]
+            {
+                new { type = "text", text = errorMessage }
+            },
+            isError = true
+        };
+    }
+
+    private static object? ExtractJsonValue(JsonElement element)
+    {
+        return element.ValueKind switch
+        {
+            JsonValueKind.String => element.GetString(),
+            JsonValueKind.Number when element.TryGetInt64(out long l) => l,
+            JsonValueKind.Number => element.GetDouble(),
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null
+        };
+    }
+}

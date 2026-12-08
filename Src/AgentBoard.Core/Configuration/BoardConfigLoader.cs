@@ -24,6 +24,7 @@ public static class BoardConfigLoader
         {
             string json = File.ReadAllText(configPath);
             config = JsonSerializer.Deserialize<BoardProjectConfig>(json, SerializerOptions) ?? new BoardProjectConfig();
+            PopulateExplicitFlags(json, config);
         }
         else
         {
@@ -77,5 +78,59 @@ public static class BoardConfigLoader
         }
 
         return config;
+    }
+
+    private static void PopulateExplicitFlags(string rawJson, BoardProjectConfig config)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(rawJson, new JsonDocumentOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true
+            });
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Null)
+                {
+                    continue;
+                }
+
+                if (prop.Value.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                {
+                    continue;
+                }
+
+                if (string.Equals(prop.Name, "dataDirectory", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitDataDirectory = true;
+                }
+                else if (string.Equals(prop.Name, "worktreeRoot", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitWorktreeRoot = true;
+                }
+                else if (string.Equals(prop.Name, "defaultAdapter", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitDefaultAdapter = true;
+                }
+                else if (string.Equals(prop.Name, "defaultModel", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitDefaultModel = true;
+                }
+                else if (string.Equals(prop.Name, "baseBranch", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitBaseBranch = true;
+                }
+            }
+        }
+        catch
+        {
+            // 忽略解析显式字段时的异常，按默认值回退。
+        }
     }
 }

@@ -211,6 +211,7 @@ public sealed class MergeRetryCoordinator
                 SessionTitle = retryTitle,
                 Prompt = retryPrompt,
                 ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = updated.WorktreePath,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
             }, cancellationToken).ConfigureAwait(false);

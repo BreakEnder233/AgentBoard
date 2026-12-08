@@ -6,8 +6,8 @@ import type {
 } from '../types';
 import { confirmAction, esc, formatMsDuration } from '../utils';
 import {
-  bindNonAntigravityAdapterActions,
-  renderNonAntigravityAdapterSection
+  bindAdapterStatusActions,
+  renderAllAdaptersSection
 } from './adapterStatusSection';
 import { renderCardMergeProgress, renderCardTestProgress } from './testProgressBar';
 
@@ -17,9 +17,9 @@ function resolveAntigravitySyncScriptPath(boardState: BoardPayload): string {
     return fromConfig;
   }
 
-  const repoRoot = boardState.snapshot.repositoryRoot?.trim() ?? '';
+  const repoRoot = boardState.snapshot?.repositoryRoot?.trim() ?? '';
   if (!repoRoot) {
-    return 'Tools/AgentBoard/SyncAntigravity.ps1';
+    return 'SyncAntigravity.ps1';
   }
 
   const sep = repoRoot.includes('\\') ? '\\' : '/';
@@ -206,85 +206,83 @@ export function renderResourcePopoverContent(
   }
 
   const { snapshot, adapters, testQueue } = boardState;
-  const maxConc = snapshot.maxConcurrency;
-  const testMax = testQueue?.maxConcurrentTestRuns ?? snapshot.maxConcurrentTestRuns ?? 1;
-  const totalCores = Math.max(1, snapshot.totalLogicalProcessors ?? 16);
-  const configuredCores = snapshot.testMaxCpuCores ?? 0;
+  const hasRepo = boardState.hasActiveRepository !== false && Boolean(snapshot);
+  const maxConc = snapshot?.maxConcurrency ?? 8;
+  const testMax = testQueue?.maxConcurrentTestRuns ?? snapshot?.maxConcurrentTestRuns ?? 1;
+  const totalCores = Math.max(1, snapshot?.totalLogicalProcessors ?? 16);
+  const configuredCores = snapshot?.testMaxCpuCores ?? 0;
   const coresLabel = configuredCores > 0 && configuredCores < totalCores ? `${configuredCores}/${totalCores}` : `不限(${totalCores})`;
   const antigravity = adapters.find(a => a.name === 'antigravity');
   const connectOpen = panel.dataset.antigravityConnectOpen === '1';
   const syncScriptPath = resolveAntigravitySyncScriptPath(boardState);
   const syncTerminalCmd = buildAntigravityTerminalCommand(syncScriptPath);
   const syncChatPrompt = buildAntigravityChatPrompt(syncScriptPath);
+  const effectiveDefaultAdapter = boardState.userConfig?.effectiveDefaultAdapter || boardState.config?.defaultAdapter || '';
 
-  const antigravityHtml = antigravity
-    ? `<span class="tag ${antigravity.isAvailable ? 'tag-hash' : 'tag-warn'}" title="${esc(antigravity.statusSummary)}">
-         ${esc(antigravity.displayName || antigravity.name)}: ${antigravity.isAvailable ? '就绪' : '未连'}
-       </span>`
-    : '';
-  const nonAntigravityHtml = renderNonAntigravityAdapterSection(adapters);
+  const allAdaptersHtml = renderAllAdaptersSection(adapters, effectiveDefaultAdapter, connectOpen);
+
+  const repoControlsHtml = hasRepo && snapshot
+    ? `
+      <div class="resource-row">
+        <div>
+          <div style="font-size:12px;font-weight:600;">AI 会话运行槽上限</div>
+          <div class="text-muted">当前占槽 ${snapshot.activeSlotCount} 个</div>
+        </div>
+        <div class="stepper">
+          <button type="button" class="btn btn-sm" id="resDecConc">-</button>
+          <span class="stepper-val">${maxConc}</span>
+          <button type="button" class="btn btn-sm" id="resIncConc">+</button>
+        </div>
+      </div>
+      <div class="resource-row">
+        <div>
+          <div style="font-size:12px;font-weight:600;">测试 / 合并验证并发</div>
+          <div class="text-muted">运行中 ${testQueue?.activeCount ?? 0} · 排队 ${testQueue?.queuedCount ?? 0}</div>
+        </div>
+        <div class="stepper">
+          <button type="button" class="btn btn-sm" id="resDecTest">-</button>
+          <span class="stepper-val">${testMax}</span>
+          <button type="button" class="btn btn-sm" id="resIncTest">+</button>
+        </div>
+      </div>
+      <div class="resource-row">
+        <div>
+          <div style="font-size:12px;font-weight:600;">后台验证 CPU 核数上限</div>
+          <div class="text-muted">下一步构建/测试立即生效</div>
+        </div>
+        <div class="stepper">
+          <button type="button" class="btn btn-sm" id="resDecCores">-</button>
+          <span class="stepper-val">${coresLabel}</span>
+          <button type="button" class="btn btn-sm" id="resIncCores">+</button>
+        </div>
+      </div>
+    `
+    : '<div class="text-muted" style="font-size:11.5px;padding:4px 0 8px;">当前未选择 Git 仓库，添加或新建仓库后可调节该仓库的运行槽与验证并发。</div>';
 
   panel.innerHTML = `
     <div class="section-head" style="margin-bottom:8px;">
-      <h3 style="margin:0;font-size:13px;color:var(--text);">⚙ 并发与资源控制</h3>
-      <span class="text-muted">${esc(snapshot.repositoryName)} (${esc(snapshot.baseBranch)})</span>
+      <h3 style="margin:0;font-size:13px;color:var(--text);">⚙ 并发与运行环境</h3>
+      <span class="text-muted">${hasRepo && snapshot ? `${esc(snapshot.repositoryName)} (${esc(snapshot.baseBranch)})` : '无仓库模式'}</span>
     </div>
-    <div class="resource-row">
-      <div>
-        <div style="font-size:12px;font-weight:600;">AI 会话运行槽上限</div>
-        <div class="text-muted">当前占槽 ${snapshot.activeSlotCount} 个</div>
-      </div>
-      <div class="stepper">
-        <button type="button" class="btn btn-sm" id="resDecConc">-</button>
-        <span class="stepper-val">${maxConc}</span>
-        <button type="button" class="btn btn-sm" id="resIncConc">+</button>
-      </div>
-    </div>
-    <div class="resource-row">
-      <div>
-        <div style="font-size:12px;font-weight:600;">测试 / 合并验证并发</div>
-        <div class="text-muted">运行中 ${testQueue?.activeCount ?? 0} · 排队 ${testQueue?.queuedCount ?? 0}</div>
-      </div>
-      <div class="stepper">
-        <button type="button" class="btn btn-sm" id="resDecTest">-</button>
-        <span class="stepper-val">${testMax}</span>
-        <button type="button" class="btn btn-sm" id="resIncTest">+</button>
-      </div>
-    </div>
-    <div class="resource-row">
-      <div>
-        <div style="font-size:12px;font-weight:600;">后台验证 CPU 核数上限</div>
-        <div class="text-muted">下一步构建/测试立即生效</div>
-      </div>
-      <div class="stepper">
-        <button type="button" class="btn btn-sm" id="resDecCores">-</button>
-        <span class="stepper-val">${coresLabel}</span>
-        <button type="button" class="btn btn-sm" id="resIncCores">+</button>
-      </div>
-    </div>
+    ${repoControlsHtml}
     ${renderResourcePerformanceSection(boardState)}
     <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-        <span class="text-muted">运行环境状态</span>
-        <div style="display:flex;gap:4px;">
-          <button type="button" class="btn btn-sm" id="resProbeAntigravityBtn" title="检测或从持久化缓存重连 Antigravity">重连检测</button>
-          <button type="button" class="btn btn-sm ${antigravity?.isAvailable ? '' : 'btn-primary'}" id="resToggleConnectBtn" title="手动连接或同步 Antigravity">
-            ${connectOpen ? '收起连接' : (antigravity?.isAvailable ? '更新连接' : '手动连接')}
-          </button>
-        </div>
+        <span class="text-muted">执行环境（Harness）</span>
+        ${effectiveDefaultAdapter ? `<span class="text-muted" style="font-size:11px;">默认：${esc(effectiveDefaultAdapter)}</span>` : ''}
       </div>
-      ${antigravityHtml ? `<div class="card-meta">${antigravityHtml}</div>` : ''}
-      ${nonAntigravityHtml}
+      ${allAdaptersHtml}
+      ${antigravity ? `
       <div id="resAntigravityForm" class="${connectOpen ? '' : 'hidden'}" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2, rgba(255,255,255,0.03));">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
-          <span style="font-size:11px;font-weight:600;">同步或手动连接 Antigravity</span>
+          <span style="font-size:11px;font-weight:600;">Antigravity 连接配置（可选）</span>
           <div style="display:flex;gap:4px;">
-            <button type="button" class="btn btn-sm ${antigravity?.isAvailable ? '' : 'btn-primary'}" id="resCopyChatPromptBtn" title="${esc(syncChatPrompt)}">复制对话指令</button>
-            <button type="button" class="btn btn-sm" id="resCopySyncCmdBtn" title="${esc(syncTerminalCmd)}">复制脚本命令</button>
+            <button type="button" class="btn btn-xs" id="resCopyChatPromptBtn" title="${esc(syncChatPrompt)}">复制对话指令</button>
+            <button type="button" class="btn btn-xs" id="resCopySyncCmdBtn" title="${esc(syncTerminalCmd)}">复制脚本命令</button>
           </div>
         </div>
         <div class="text-muted" style="font-size:11px;margin-bottom:6px;line-height:1.45;">
-          Antigravity GUI 用户请点「复制对话指令」并发送到任意 Antigravity 对话中执行（外部系统终端无连接环境变量）；也可直接填入地址与令牌：
+          仅当使用 Antigravity 时需要配置：可复制对话指令到 Antigravity 对话中同步，或手动填入地址与令牌：
         </div>
         <div style="font-size:10px;padding:4px 6px;margin-bottom:6px;border-radius:4px;background:rgba(0,0,0,0.18);word-break:break-all;user-select:all;font-family:var(--font-mono, monospace);" title="同步脚本绝对路径">
           ${esc(syncScriptPath)}
@@ -298,31 +296,42 @@ export function renderResourcePopoverContent(
           </div>
         </div>
       </div>
+      ` : ''}
     </div>
   `;
 
-  panel.querySelector<HTMLButtonElement>('#resDecConc')!.onclick = () => {
-    void callbacks.onUpdateRuntime(undefined, Math.max(1, maxConc - 1));
-  };
-  panel.querySelector<HTMLButtonElement>('#resIncConc')!.onclick = () => {
-    void callbacks.onUpdateRuntime(undefined, Math.min(32, maxConc + 1));
-  };
-  panel.querySelector<HTMLButtonElement>('#resDecTest')!.onclick = () => {
-    void callbacks.onUpdateRuntime(undefined, undefined, Math.max(1, testMax - 1));
-  };
-  panel.querySelector<HTMLButtonElement>('#resIncTest')!.onclick = () => {
-    void callbacks.onUpdateRuntime(undefined, undefined, Math.min(16, testMax + 1));
-  };
-  panel.querySelector<HTMLButtonElement>('#resDecCores')!.onclick = () => {
-    if (totalCores <= 1) return;
-    const next = configuredCores <= 0 || configuredCores >= totalCores ? totalCores - 1 : Math.max(1, configuredCores - 1);
-    void callbacks.onUpdateRuntime(undefined, undefined, undefined, next);
-  };
-  panel.querySelector<HTMLButtonElement>('#resIncCores')!.onclick = () => {
-    if (configuredCores <= 0 || configuredCores >= totalCores) return;
-    const next = configuredCores + 1 >= totalCores ? 0 : configuredCores + 1;
-    void callbacks.onUpdateRuntime(undefined, undefined, undefined, next);
-  };
+  const decConcBtn = panel.querySelector<HTMLButtonElement>('#resDecConc');
+  if (decConcBtn) {
+    decConcBtn.onclick = () => { void callbacks.onUpdateRuntime(undefined, Math.max(1, maxConc - 1)); };
+  }
+  const incConcBtn = panel.querySelector<HTMLButtonElement>('#resIncConc');
+  if (incConcBtn) {
+    incConcBtn.onclick = () => { void callbacks.onUpdateRuntime(undefined, Math.min(32, maxConc + 1)); };
+  }
+  const decTestBtn = panel.querySelector<HTMLButtonElement>('#resDecTest');
+  if (decTestBtn) {
+    decTestBtn.onclick = () => { void callbacks.onUpdateRuntime(undefined, undefined, Math.max(1, testMax - 1)); };
+  }
+  const incTestBtn = panel.querySelector<HTMLButtonElement>('#resIncTest');
+  if (incTestBtn) {
+    incTestBtn.onclick = () => { void callbacks.onUpdateRuntime(undefined, undefined, Math.min(16, testMax + 1)); };
+  }
+  const decCoresBtn = panel.querySelector<HTMLButtonElement>('#resDecCores');
+  if (decCoresBtn) {
+    decCoresBtn.onclick = () => {
+      if (totalCores <= 1) return;
+      const next = configuredCores <= 0 || configuredCores >= totalCores ? totalCores - 1 : Math.max(1, configuredCores - 1);
+      void callbacks.onUpdateRuntime(undefined, undefined, undefined, next);
+    };
+  }
+  const incCoresBtn = panel.querySelector<HTMLButtonElement>('#resIncCores');
+  if (incCoresBtn) {
+    incCoresBtn.onclick = () => {
+      if (configuredCores <= 0 || configuredCores >= totalCores) return;
+      const next = configuredCores + 1 >= totalCores ? 0 : configuredCores + 1;
+      void callbacks.onUpdateRuntime(undefined, undefined, undefined, next);
+    };
+  }
 
   panel.querySelector<HTMLButtonElement>('#resOpenPerfPlanBtn')?.addEventListener('click', () => {
     callbacks.onOpenPerformancePlanModal?.();
@@ -358,7 +367,7 @@ export function renderResourcePopoverContent(
       const nextOpen = formEl.classList.contains('hidden');
       panel.dataset.antigravityConnectOpen = nextOpen ? '1' : '0';
       formEl.classList.toggle('hidden', !nextOpen);
-      toggleBtn.textContent = nextOpen ? '收起连接' : (antigravity?.isAvailable ? '更新连接' : '手动连接');
+      toggleBtn.textContent = nextOpen ? '收起配置' : '连接配置';
     };
   }
 
@@ -412,7 +421,7 @@ export function renderResourcePopoverContent(
     };
   }
 
-  bindNonAntigravityAdapterActions(panel, callbacks);
+  bindAdapterStatusActions(panel, callbacks);
 }
 
 function renderResourcePerformanceSection(boardState: BoardPayload): string {

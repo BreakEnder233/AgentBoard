@@ -1939,6 +1939,138 @@ body {
   word-break: break-all;
 }
 
+.repo-switcher-btn {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: inherit;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.repo-switcher-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.repo-switcher-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 280px;
+  overflow-y: auto;
+  margin-bottom: 8px;
+}
+.repo-switcher-item {
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.repo-switcher-item:hover {
+  border-color: var(--accent);
+}
+.repo-switcher-item.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+}
+.repo-switcher-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.repo-switcher-name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-switcher-path {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-switcher-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.repo-mgr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.repo-mgr-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+}
+.repo-mgr-row.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+}
+.empty-workspace-wrap {
+  max-width: 920px;
+  margin: 22px auto;
+  padding: 0 16px 32px;
+}
+.empty-workspace-hero {
+  text-align: center;
+  margin-bottom: 18px;
+}
+.empty-workspace-hero h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
+}
+.empty-workspace-hero p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.empty-workspace-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 14px;
+}
+.empty-workspace-card {
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.empty-workspace-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.info-callout {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg));
+}
+
 
 /* 时间线与并行度视图：共享对齐坐标系 + 顶部固定曲线与时间刻度 + 独立滚动泳道 + 贯穿准星 */
 .timeline-page {
@@ -2387,7 +2519,7 @@ body {
     <div class="topbar-left">
       <div class="brand-wrap">
         <span class="brand">AgentBoard</span>
-        <span id="repoBadge" class="repo-chip">连接中...</span>
+        <button type="button" id="repoBadge" class="repo-chip repo-switcher-btn" title="点击切换或管理 Git 仓库">连接中...</button>
       </div>
       <div class="view-switch" role="tablist">
         <button id="viewBoardBtn" class="view-btn active" title="看板视图 (快捷键 1)">看板</button>
@@ -2448,9 +2580,12 @@ body {
   </main>
 
   <!-- 顶层独立悬浮浮层（不受主视图刷新影响） -->
+  <div id="repoPopover" class="popover-panel hidden" style="width:min(380px, 94vw);"></div>
   <div id="queuePopover" class="popover-panel queue-popover hidden"></div>
-  <div id="resourcePopover" class="popover-panel hidden" style="width:min(340px, 92vw);"></div>
+  <div id="resourcePopover" class="popover-panel hidden" style="width:min(360px, 92vw);"></div>
   <div id="toolsMenuPopover" class="popover-panel popover-menu hidden">
+    <button type="button" id="menuRepoMgrBtn" class="menu-item"><span>📁 仓库与用户配置</span><span id="menuRepoMgrMeta" class="text-muted"></span></button>
+    <div class="menu-sep"></div>
     <button type="button" id="menuPerfPlanBtn" class="menu-item"><span>🎛 性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
     <button type="button" id="menuScheduleBtn" class="menu-item"><span>⏱ 定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
     <button type="button" id="menuArchiveBtn" class="menu-item"><span>📦 归档箱</span><span id="menuArchiveMeta" class="text-muted"></span></button>
@@ -2844,7 +2979,7 @@ body {
           </label>
           <label class="field">
             <span>附加提示词指引（可选，派发会话时自动附带）</span>
-            <textarea id="tagPromptHint" rows="3" placeholder="例如：请先阅读 galaxybox-assets 技能规范并按资产管线验收"></textarea>
+            <textarea id="tagPromptHint" rows="3" placeholder="例如：执行前请先阅读项目规范文档，改动完成后运行相关测试"></textarea>
           </label>
           <div class="action-bar" style="justify-content:flex-end;">
             <button type="button" id="resetTagFormBtn" class="btn btn-sm">重置为新建</button>
@@ -3093,6 +3228,23 @@ body {
         <div id="logFileMeta" class="text-muted mono" style="font-size:11px;word-break:break-all;"></div>
         <pre id="logFileContent" class="log-file-pre mono"></pre>
       </div>
+    </div>
+  </div>
+
+  <!-- 仓库管理与逐用户配置弹窗 -->
+  <div id="repoManagerModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="panel-header">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <h2 style="margin:0;font-size:15px;">📁 仓库与逐用户配置</h2>
+          <div class="view-switch">
+            <button type="button" id="repoMgrTabReposBtn" class="view-btn active">Git 仓库管理</button>
+            <button type="button" id="repoMgrTabUserBtn" class="view-btn">逐用户偏好</button>
+          </div>
+        </div>
+        <button type="button" id="closeRepoManagerBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div id="repoManagerBody" class="panel-body"></div>
     </div>
   </div>
 

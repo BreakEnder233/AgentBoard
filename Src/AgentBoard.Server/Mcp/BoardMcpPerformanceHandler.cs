@@ -11,11 +11,11 @@ namespace AgentBoard.Server.Mcp;
 internal sealed class BoardMcpPerformanceHandler
 {
     private readonly PerformancePlanService? _performancePlanService;
-    private readonly TaskExecutionCoordinator _coordinator;
+    private readonly TaskExecutionCoordinator? _coordinator;
 
     public BoardMcpPerformanceHandler(
         PerformancePlanService? performancePlanService,
-        TaskExecutionCoordinator coordinator)
+        TaskExecutionCoordinator? coordinator)
     {
         _performancePlanService = performancePlanService;
         _coordinator = coordinator;
@@ -23,8 +23,9 @@ internal sealed class BoardMcpPerformanceHandler
 
     public object HandleStartTaskNow(JsonElement args)
     {
+        TaskExecutionCoordinator coordinator = _coordinator ?? throw new NoActiveRepositoryException("当前未选择任何 Git 仓库。");
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
-        TaskItem claimed = _coordinator.ManualStartQueuedTask(taskId);
+        TaskItem claimed = coordinator.ManualStartQueuedTask(taskId);
         return new
         {
             claimed.Id,
@@ -34,8 +35,9 @@ internal sealed class BoardMcpPerformanceHandler
 
     public async Task<object> HandleFastForwardMainAsync(JsonElement args, CancellationToken cancellationToken)
     {
+        TaskExecutionCoordinator coordinator = _coordinator ?? throw new NoActiveRepositoryException("当前未选择任何 Git 仓库。");
         bool cleanUntracked = McpJsonArgReader.GetBool(args, "cleanUntracked") ?? false;
-        FastForwardMainResult result = await _coordinator
+        FastForwardMainResult result = await coordinator
             .ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken)
             .ConfigureAwait(false);
         if (!result.Succeeded)

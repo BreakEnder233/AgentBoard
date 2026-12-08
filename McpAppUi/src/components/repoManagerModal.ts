@@ -1,0 +1,574 @@
+import type { BoardTransport } from '../transport';
+import type { BoardPayload, BoardRepositorySummary, UserBoardConfigPayload } from '../types';
+import { confirmAction, esc, showToast } from '../utils';
+
+export interface RepoManagerCallbacks {
+  onRepositoryChanged: () => Promise<void>;
+  onUserConfigUpdated: () => Promise<void>;
+}
+
+/**
+ * 渲染顶栏点击仓库胶囊后的快速切仓浮层。
+ */
+export function renderRepoSwitcherPopover(
+  panel: HTMLElement,
+  boardState: BoardPayload,
+  callbacks: {
+    onSwitchRepo: (repoId: string) => Promise<void>;
+    onOpenManager: (tab: 'repos' | 'user') => void;
+  }
+): void {
+  const repos = boardState.repositories || [];
+  const activeId = boardState.activeRepositoryId || null;
+
+  const listHtml = repos.length === 0
+    ? '<div class="text-muted" style="padding:10px 4px;font-size:12px;">尚未登记任何 Git 仓库。可点击下方按钮添加已有仓库或新建一个仓库。</div>'
+    : repos.map(repo => {
+      const isActive = Boolean(activeId && repo.id === activeId);
+      const statusPill = !repo.exists
+        ? '<span class="tag tag-warn">目录缺失</span>'
+        : repo.loadError
+          ? '<span class="tag tag-warn">加载异常</span>'
+          : repo.runningTaskCount > 0 || repo.mergeQueuedCount > 0
+            ? `<span class="tag tag-hash">运行 ${repo.runningTaskCount}${repo.mergeQueuedCount > 0 ? ` · 合并 ${repo.mergeQueuedCount}` : ''}</span>`
+            : `<span class="tag">活跃 ${repo.activeTaskCount}</span>`;
+      return `
+        <button type="button" class="repo-switcher-item ${isActive ? 'is-active' : ''}" data-switch-repo="${esc(repo.id)}" title="${esc(repo.path)}">
+          <div class="repo-switcher-item-top">
+            <span class="repo-switcher-name">${isActive ? '✓ ' : ''}${esc(repo.name)} <span class="text-muted" style="font-weight:400;">· ${esc(repo.baseBranch || 'main')}</span></span>
+            ${statusPill}
+          </div>
+          <div class="repo-switcher-path mono">${esc(repo.path)}</div>
+        </button>
+      `;
+    }).join('');
+
+  panel.innerHTML = `
+    <div class="section-head" style="margin-bottom:6px;">
+      <h3 style="margin:0;font-size:13px;color:var(--text);">📁 切换 Git 仓库</h3>
+      <span class="text-muted">${repos.length} 个已登记</span>
+    </div>
+    <div class="repo-switcher-list">${listHtml}</div>
+    <div class="repo-switcher-footer">
+      <button type="button" class="btn btn-primary btn-sm" id="popAddRepoBtn">+ 添加 / 新建仓库</button>
+      <button type="button" class="btn btn-sm" id="popOpenUserConfigBtn">⚙ 用户配置</button>
+    </div>
+  `;
+
+  panel.querySelectorAll<HTMLButtonElement>('[data-switch-repo]').forEach(btn => {
+    btn.onclick = () => {
+      const targetId = btn.dataset.switchRepo || '';
+      if (!targetId || targetId === activeId) {
+        panel.classList.add('hidden');
+        return;
+      }
+      btn.disabled = true;
+      void callbacks.onSwitchRepo(targetId).finally(() => {
+        panel.classList.add('hidden');
+      });
+    };
+  });
+
+  panel.querySelector<HTMLButtonElement>('#popAddRepoBtn')!.onclick = () => {
+    panel.classList.add('hidden');
+    callbacks.onOpenManager('repos');
+  };
+  panel.querySelector<HTMLButtonElement>('#popOpenUserConfigBtn')!.onclick = () => {
+    panel.classList.add('hidden');
+    callbacks.onOpenManager('user');
+  };
+}
+
+/**
+ * 渲染无仓库启动时的主视图引导页：允许添加已有本地 Git 仓库、一键新建 Git 仓库，以及配置个人默认 Harness。
+ */
+export function renderZeroRepoEmptyView(
+  mainEl: HTMLElement,
+  boardState: BoardPayload,
+  transport: BoardTransport,
+  callbacks: RepoManagerCallbacks
+): void {
+  const adapters = boardState.adapters || [];
+  const userCfg = boardState.userConfig;
+  const currentDefault = userCfg?.defaultAdapter || 'auto';
+  const effectiveDefault = userCfg?.effectiveDefaultAdapter || boardState.config?.defaultAdapter || '';
+
+  const adapterOptionsHtml = [
+    `<option value="auto"${currentDefault === 'auto' ? ' selected' : ''}>自动选择可用运行环境${effectiveDefault ? `（当前：${esc(effectiveDefault)}）` : ''}</option>`,
+    ...adapters.map(a => {
+      const label = a.displayName || a.name;
+      const status = a.isAvailable ? '就绪' : '未连';
+      return `<option value="${esc(a.name)}"${currentDefault === a.name ? ' selected' : ''}>${esc(label)} (${status})</option>`;
+    })
+  ].join('');
+
+  const adapterBadgesHtml = adapters.map(a => `
+    <span class="tag ${a.isAvailable ? 'tag-hash' : ''}" title="${esc(a.statusSummary)}">
+      ${esc(a.displayName || a.name)}: ${a.isAvailable ? '就绪' : '未连'}
+    </span>
+  `).join('');
+
+  mainEl.className = 'tree-page';
+  mainEl.innerHTML = `
+    <div class="empty-workspace-wrap">
+      <div class="empty-workspace-hero">
+        <h2>欢迎使用 AgentBoard 多仓库编排看板</h2>
+        <p class="text-muted">当前以无仓库模式启动。每个 Git 仓库拥有独立隔离的工单数据库、附件与工作树，你可以随时添加多个仓库并在顶栏一键切换。</p>
+        ${userCfg?.configFilePath ? `<div class="text-muted mono" style="font-size:11px;margin-top:6px;">用户配置文件：${esc(userCfg.configFilePath)}</div>` : ''}
+      </div>
+
+      <div class="empty-workspace-grid">
+        <form id="emptyAddRepoForm" class="empty-workspace-card">
+          <h3>📂 添加已有本地 Git 仓库</h3>
+          <p class="text-muted" style="font-size:12px;margin:0 0 10px;">关联本机已有的代码仓库目录，不会污染该仓库的 Git 工作区。</p>
+          <label class="field">
+            <span>仓库本地目录路径 *</span>
+            <input id="emptyAddRepoPath" type="text" required placeholder="例如：D:\\Workspace\\my-project" />
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>显示名称（可选）</span>
+              <input id="emptyAddRepoName" type="text" placeholder="默认取目录名" />
+            </label>
+            <label class="field">
+              <span>主分支（可选）</span>
+              <input id="emptyAddRepoBranch" type="text" placeholder="自动检测（默认 main）" />
+            </label>
+          </div>
+          <label class="checkbox-inline" style="margin-top:4px;">
+            <input id="emptyAddInitGit" type="checkbox" />
+            <span>若目录尚不是 Git 仓库，自动执行 git init</span>
+          </label>
+          <div class="action-bar" style="justify-content:flex-end;margin-top:12px;">
+            <button type="submit" id="emptyAddRepoBtn" class="btn btn-primary">添加并进入看板</button>
+          </div>
+        </form>
+
+        <form id="emptyCreateRepoForm" class="empty-workspace-card">
+          <h3>✨ 新建本地 Git 仓库</h3>
+          <p class="text-muted" style="font-size:12px;margin:0 0 10px;">自动创建空目录、初始化 Git 并生成初始提交，创建完即可立即派发 Worktree 任务。</p>
+          <label class="field">
+            <span>新仓库目录路径 *</span>
+            <input id="emptyCreateRepoPath" type="text" required placeholder="例如：D:\\Workspace\\new-app" />
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>显示名称（可选）</span>
+              <input id="emptyCreateRepoName" type="text" placeholder="默认取目录名" />
+            </label>
+            <label class="field">
+              <span>初始主分支</span>
+              <input id="emptyCreateRepoBranch" type="text" value="main" />
+            </label>
+          </div>
+          <label class="checkbox-inline" style="margin-top:4px;">
+            <input id="emptyCreateInitCommit" type="checkbox" checked />
+            <span>自动创建初始提交（支持立即创建 Git Worktree）</span>
+          </label>
+          <div class="action-bar" style="justify-content:flex-end;margin-top:12px;">
+            <button type="submit" id="emptyCreateRepoBtn" class="btn btn-primary">新建并进入看板</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="empty-workspace-card" style="margin-top:14px;">
+        <div class="section-head" style="margin-bottom:8px;">
+          <h3 style="margin:0;font-size:13px;">🤖 逐用户默认执行环境（Harness）</h3>
+          <div class="card-meta">${adapterBadgesHtml || '<span class="text-muted">暂无适配器</span>'}</div>
+        </div>
+        <form id="emptyUserPrefForm" class="field-row" style="align-items:flex-end;">
+          <label class="field" style="flex:1.4;">
+            <span>默认执行环境</span>
+            <select id="emptyPrefAdapter">${adapterOptionsHtml}</select>
+          </label>
+          <label class="field" style="flex:1;">
+            <span>默认模型（可选）</span>
+            <input id="emptyPrefModel" type="text" value="${esc(userCfg?.defaultModel || '')}" placeholder="留空按环境默认" />
+          </label>
+          <button type="submit" class="btn btn-sm">保存个人偏好</button>
+        </form>
+      </div>
+    </div>
+  `;
+
+  const addForm = mainEl.querySelector<HTMLFormElement>('#emptyAddRepoForm')!;
+  addForm.onsubmit = (ev) => {
+    ev.preventDefault();
+    const btn = mainEl.querySelector<HTMLButtonElement>('#emptyAddRepoBtn')!;
+    const path = (mainEl.querySelector<HTMLInputElement>('#emptyAddRepoPath')!).value.trim();
+    const name = (mainEl.querySelector<HTMLInputElement>('#emptyAddRepoName')!).value.trim();
+    const baseBranch = (mainEl.querySelector<HTMLInputElement>('#emptyAddRepoBranch')!).value.trim();
+    const initializeGit = (mainEl.querySelector<HTMLInputElement>('#emptyAddInitGit')!).checked;
+    if (!path) return;
+    btn.disabled = true;
+    btn.textContent = '添加中...';
+    void transport.addOrCreateRepository({
+      path,
+      name: name || undefined,
+      baseBranch: baseBranch || undefined,
+      createDirectory: false,
+      initializeGit,
+      createInitialCommit: true,
+      activate: true
+    }).then(async (res) => {
+      showToast(`已添加仓库：${res.repository.name}`);
+      await callbacks.onRepositoryChanged();
+    }).catch((err) => {
+      showToast(`添加仓库失败：${(err as Error).message}`);
+    }).finally(() => {
+      btn.disabled = false;
+      btn.textContent = '添加并进入看板';
+    });
+  };
+
+  const createForm = mainEl.querySelector<HTMLFormElement>('#emptyCreateRepoForm')!;
+  createForm.onsubmit = (ev) => {
+    ev.preventDefault();
+    const btn = mainEl.querySelector<HTMLButtonElement>('#emptyCreateRepoBtn')!;
+    const path = (mainEl.querySelector<HTMLInputElement>('#emptyCreateRepoPath')!).value.trim();
+    const name = (mainEl.querySelector<HTMLInputElement>('#emptyCreateRepoName')!).value.trim();
+    const baseBranch = (mainEl.querySelector<HTMLInputElement>('#emptyCreateRepoBranch')!).value.trim() || 'main';
+    const createInitialCommit = (mainEl.querySelector<HTMLInputElement>('#emptyCreateInitCommit')!).checked;
+    if (!path) return;
+    btn.disabled = true;
+    btn.textContent = '创建中...';
+    void transport.addOrCreateRepository({
+      path,
+      name: name || undefined,
+      baseBranch,
+      createDirectory: true,
+      initializeGit: true,
+      createInitialCommit,
+      activate: true
+    }).then(async (res) => {
+      showToast(`已新建并切换到仓库：${res.repository.name}`);
+      await callbacks.onRepositoryChanged();
+    }).catch((err) => {
+      showToast(`新建仓库失败：${(err as Error).message}`);
+    }).finally(() => {
+      btn.disabled = false;
+      btn.textContent = '新建并进入看板';
+    });
+  };
+
+  const prefForm = mainEl.querySelector<HTMLFormElement>('#emptyUserPrefForm')!;
+  prefForm.onsubmit = (ev) => {
+    ev.preventDefault();
+    const defaultAdapter = (mainEl.querySelector<HTMLSelectElement>('#emptyPrefAdapter')!).value;
+    const defaultModel = (mainEl.querySelector<HTMLInputElement>('#emptyPrefModel')!).value.trim();
+    void transport.updateUserConfig({ defaultAdapter, defaultModel }).then(async () => {
+      showToast('已保存逐用户默认执行环境配置');
+      await callbacks.onUserConfigUpdated();
+    }).catch((err) => {
+      showToast(`保存失败：${(err as Error).message}`);
+    });
+  };
+}
+
+/**
+ * 仓库管理与逐用户配置弹窗控制器。
+ */
+export function createRepoManagerModal(
+  transport: BoardTransport,
+  callbacks: RepoManagerCallbacks
+) {
+  const modal = document.getElementById('repoManagerModal')!;
+  const bodyEl = document.getElementById('repoManagerBody')!;
+  const tabReposBtn = document.getElementById('repoMgrTabReposBtn')!;
+  const tabUserBtn = document.getElementById('repoMgrTabUserBtn')!;
+
+  let activeTab: 'repos' | 'user' = 'repos';
+  let latestBoard: BoardPayload | null = null;
+  let latestRepos: BoardRepositorySummary[] = [];
+  let latestActiveId: string | null = null;
+  let latestUserCfg: UserBoardConfigPayload | null = null;
+
+  const close = () => modal.classList.add('hidden');
+  document.getElementById('closeRepoManagerBtn')!.onclick = close;
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) close();
+  });
+
+  tabReposBtn.onclick = () => {
+    activeTab = 'repos';
+    render();
+  };
+  tabUserBtn.onclick = () => {
+    activeTab = 'user';
+    render();
+  };
+
+  async function loadLatest(boardState: BoardPayload | null): Promise<void> {
+    latestBoard = boardState;
+    try {
+      const data = await transport.listRepositories();
+      latestRepos = data.repositories || [];
+      latestActiveId = data.activeRepositoryId || null;
+      latestUserCfg = data.userConfig || boardState?.userConfig || null;
+    } catch {
+      latestRepos = boardState?.repositories || [];
+      latestActiveId = boardState?.activeRepositoryId || null;
+      latestUserCfg = boardState?.userConfig || null;
+    }
+    render();
+  }
+
+  function render(): void {
+    tabReposBtn.classList.toggle('active', activeTab === 'repos');
+    tabUserBtn.classList.toggle('active', activeTab === 'user');
+    if (activeTab === 'repos') {
+      renderReposTab();
+    } else {
+      renderUserConfigTab();
+    }
+  }
+
+  function renderReposTab(): void {
+    const repoRows = latestRepos.length === 0
+      ? '<div class="text-muted" style="padding:12px 0;">当前尚未登记任何 Git 仓库，请在下方添加已有目录或新建仓库。</div>'
+      : latestRepos.map(repo => {
+        const isActive = Boolean(latestActiveId && repo.id === latestActiveId);
+        return `
+          <div class="repo-mgr-row ${isActive ? 'is-active' : ''}">
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong>${esc(repo.name)}</strong>
+                <span class="tag">${esc(repo.baseBranch || 'main')}</span>
+                ${isActive ? '<span class="tag tag-hash">当前活跃</span>' : ''}
+                ${!repo.exists ? '<span class="tag tag-warn">目录不存在</span>' : ''}
+                ${repo.loadError ? `<span class="tag tag-warn" title="${esc(repo.loadError)}">异常</span>` : ''}
+                <span class="text-muted" style="font-size:11px;">活跃 ${repo.activeTaskCount} · 运行 ${repo.runningTaskCount}</span>
+              </div>
+              <div class="text-muted mono" style="font-size:11px;margin-top:3px;word-break:break-all;">代码目录：${esc(repo.path)}</div>
+              <div class="text-muted mono" style="font-size:10.5px;margin-top:2px;word-break:break-all;">隔离数据：${esc(repo.dataDirectory)}</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;align-items:center;">
+              ${isActive ? '' : `<button type="button" class="btn btn-sm btn-primary" data-mgr-switch="${esc(repo.id)}">切换</button>`}
+              <button type="button" class="btn btn-sm btn-danger" data-mgr-remove="${esc(repo.id)}" data-mgr-name="${esc(repo.name)}">移除</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+    bodyEl.innerHTML = `
+      <div class="stack-sm">
+        <div class="section-head">
+          <h3 style="margin:0;font-size:13px;">已登记仓库列表（各仓库数据库、附件与 Worktree 严格隔离）</h3>
+          <span class="text-muted">${latestRepos.length} 个仓库</span>
+        </div>
+        <div class="repo-mgr-list">${repoRows}</div>
+        <hr style="border:none;border-top:1px solid var(--border-subtle);margin:8px 0;" />
+        <form id="mgrAddRepoForm" class="stack-sm">
+          <h3 style="margin:0;font-size:13px;">添加已有仓库 / 新建本地 Git 仓库</h3>
+          <div class="field-row">
+            <label class="field" style="flex:2;">
+              <span>本地仓库目录路径 *</span>
+              <input id="mgrRepoPath" type="text" required placeholder="例如：D:\\Workspace\\another-repo" />
+            </label>
+            <label class="field" style="flex:1;">
+              <span>显示名称（可选）</span>
+              <input id="mgrRepoName" type="text" placeholder="默认取目录名" />
+            </label>
+            <label class="field" style="flex:0.8;">
+              <span>主分支（可选）</span>
+              <input id="mgrRepoBranch" type="text" placeholder="自动检测 / main" />
+            </label>
+          </div>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;">
+            <label class="checkbox-inline">
+              <input id="mgrCreateDir" type="checkbox" />
+              <span>目录不存在时自动新建目录并 git init</span>
+            </label>
+            <label class="checkbox-inline">
+              <input id="mgrInitGit" type="checkbox" />
+              <span>非 Git 目录时自动初始化</span>
+            </label>
+            <label class="checkbox-inline">
+              <input id="mgrInitCommit" type="checkbox" checked />
+              <span>空仓自动创建初始提交</span>
+            </label>
+          </div>
+          <div class="action-bar" style="justify-content:flex-end;">
+            <button type="submit" id="mgrAddRepoSubmitBtn" class="btn btn-primary btn-sm">+ 登记并切换</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    bodyEl.querySelectorAll<HTMLButtonElement>('[data-mgr-switch]').forEach(btn => {
+      btn.onclick = () => {
+        const repoId = btn.dataset.mgrSwitch || '';
+        if (!repoId) return;
+        btn.disabled = true;
+        void transport.switchRepository(repoId).then(async (res) => {
+          showToast(`已切换仓库：${res.repository.name}`);
+          close();
+          await callbacks.onRepositoryChanged();
+        }).catch(err => {
+          showToast(`切换失败：${(err as Error).message}`);
+          btn.disabled = false;
+        });
+      };
+    });
+
+    bodyEl.querySelectorAll<HTMLButtonElement>('[data-mgr-remove]').forEach(btn => {
+      btn.onclick = () => {
+        const repoId = btn.dataset.mgrRemove || '';
+        const name = btn.dataset.mgrName || repoId;
+        if (!repoId) return;
+        void (async () => {
+          const ok = await confirmAction(
+            `确定将仓库「${name}」从 AgentBoard 看板列表中移除吗？（不会删除磁盘上的代码目录和历史数据库，后续可随时重新添加）`,
+            '移除仓库登记',
+            '确认移除',
+            true
+          );
+          if (!ok) return;
+          try {
+            await transport.removeRepository(repoId, false);
+            showToast(`已移除仓库登记：${name}`);
+            await callbacks.onRepositoryChanged();
+            await loadLatest(latestBoard);
+          } catch (err) {
+            const msg = (err as Error).message;
+            if (msg.includes('force=true')) {
+              const forceOk = await confirmAction(`${msg}\n\n是否强制从看板列表移除？`, '强制移除仓库', '强制移除', true);
+              if (!forceOk) return;
+              await transport.removeRepository(repoId, true);
+              showToast(`已强制移除仓库登记：${name}`);
+              await callbacks.onRepositoryChanged();
+              await loadLatest(latestBoard);
+            } else {
+              showToast(`移除失败：${msg}`);
+            }
+          }
+        })();
+      };
+    });
+
+    const form = bodyEl.querySelector<HTMLFormElement>('#mgrAddRepoForm')!;
+    form.onsubmit = (ev) => {
+      ev.preventDefault();
+      const submitBtn = bodyEl.querySelector<HTMLButtonElement>('#mgrAddRepoSubmitBtn')!;
+      const path = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoPath')!).value.trim();
+      const name = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoName')!).value.trim();
+      const baseBranch = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoBranch')!).value.trim();
+      const createDirectory = (bodyEl.querySelector<HTMLInputElement>('#mgrCreateDir')!).checked;
+      const initializeGit = (bodyEl.querySelector<HTMLInputElement>('#mgrInitGit')!).checked || createDirectory;
+      const createInitialCommit = (bodyEl.querySelector<HTMLInputElement>('#mgrInitCommit')!).checked;
+      if (!path) return;
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = '处理中...';
+      void transport.addOrCreateRepository({
+        path,
+        name: name || undefined,
+        baseBranch: baseBranch || undefined,
+        createDirectory,
+        initializeGit,
+        createInitialCommit,
+        activate: true
+      }).then(async (res) => {
+        showToast(`已登记并切换到仓库：${res.repository.name}`);
+        close();
+        await callbacks.onRepositoryChanged();
+      }).catch(err => {
+        showToast(`登记仓库失败：${(err as Error).message}`);
+      }).finally(() => {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '+ 登记并切换';
+      });
+    };
+  }
+
+  function renderUserConfigTab(): void {
+    const cfg = latestUserCfg;
+    const adapters = latestBoard?.adapters || [];
+    const currentDefault = cfg?.defaultAdapter || 'auto';
+    const effective = cfg?.effectiveDefaultAdapter || latestBoard?.config?.defaultAdapter || '';
+
+    const optionsHtml = [
+      `<option value="auto"${currentDefault === 'auto' ? ' selected' : ''}>自动选择可用运行环境${effective ? `（当前生效：${esc(effective)}）` : ''}</option>`,
+      ...adapters.map(a => {
+        const label = a.displayName || a.name;
+        return `<option value="${esc(a.name)}"${currentDefault === a.name ? ' selected' : ''}>${esc(label)}（${a.isAvailable ? '就绪' : '未连'}）</option>`;
+      })
+    ].join('');
+
+    bodyEl.innerHTML = `
+      <form id="userConfigForm" class="stack-sm">
+        <div class="info-callout" style="font-size:12px;">
+          <div><strong>逐用户本地配置（不进入 Git 仓库）</strong></div>
+          <div class="text-muted mono" style="font-size:11px;margin-top:4px;word-break:break-all;">配置目录：${esc(cfg?.userHomeDirectory || '~/.agentboard')}</div>
+          <div class="text-muted mono" style="font-size:11px;word-break:break-all;">配置文件：${esc(cfg?.configFilePath || '~/.agentboard/user-config.json')}</div>
+        </div>
+        <label class="field">
+          <span>默认执行环境（Harness）</span>
+          <select id="ucDefaultAdapter">${optionsHtml}</select>
+          <span class="text-muted" style="font-size:11px;">仅对未在项目 .agentboard.json 中写死 defaultAdapter 的仓库生效；选「自动」会优先选用本机已连接/可用的 Harness，不再绑定 Antigravity。</span>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>默认模型（可选）</span>
+            <input id="ucDefaultModel" type="text" value="${esc(cfg?.defaultModel || '')}" placeholder="留空使用各环境默认模型" />
+          </label>
+          <label class="field">
+            <span>默认 Worktree 根目录（可选）</span>
+            <input id="ucDefaultWorktreeRoot" type="text" value="${esc(cfg?.defaultWorktreeRoot || '')}" placeholder="留空按项目默认 ../.agentboard-worktrees" />
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>默认监听主机（重启服务生效）</span>
+            <input id="ucServerHost" type="text" value="${esc(cfg?.serverHost || '127.0.0.1')}" />
+          </label>
+          <label class="field">
+            <span>默认监听端口（重启服务生效）</span>
+            <input id="ucServerPort" type="number" min="1024" max="65535" value="${cfg?.serverPort || 18490}" />
+          </label>
+        </div>
+        <div class="action-bar" style="justify-content:flex-end;margin-top:8px;">
+          <button type="submit" id="ucSaveBtn" class="btn btn-primary btn-sm">保存用户配置</button>
+        </div>
+      </form>
+    `;
+
+    const form = bodyEl.querySelector<HTMLFormElement>('#userConfigForm')!;
+    form.onsubmit = (ev) => {
+      ev.preventDefault();
+      const saveBtn = bodyEl.querySelector<HTMLButtonElement>('#ucSaveBtn')!;
+      const defaultAdapter = (bodyEl.querySelector<HTMLSelectElement>('#ucDefaultAdapter')!).value;
+      const defaultModel = (bodyEl.querySelector<HTMLInputElement>('#ucDefaultModel')!).value.trim();
+      const defaultWorktreeRoot = (bodyEl.querySelector<HTMLInputElement>('#ucDefaultWorktreeRoot')!).value.trim();
+      const serverHost = (bodyEl.querySelector<HTMLInputElement>('#ucServerHost')!).value.trim();
+      const serverPort = Number((bodyEl.querySelector<HTMLInputElement>('#ucServerPort')!).value) || 18490;
+
+      saveBtn.disabled = true;
+      void transport.updateUserConfig({
+        defaultAdapter,
+        defaultModel,
+        defaultWorktreeRoot,
+        serverHost,
+        serverPort
+      }).then(async (updated) => {
+        latestUserCfg = updated;
+        showToast('逐用户配置已保存');
+        await callbacks.onUserConfigUpdated();
+        renderUserConfigTab();
+      }).catch(err => {
+        showToast(`保存失败：${(err as Error).message}`);
+      }).finally(() => {
+        saveBtn.disabled = false;
+      });
+    };
+  }
+
+  return {
+    open(boardState: BoardPayload | null, tab: 'repos' | 'user' = 'repos') {
+      activeTab = tab;
+      modal.classList.remove('hidden');
+      void loadLatest(boardState);
+    },
+    close
+  };
+}

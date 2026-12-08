@@ -19,7 +19,7 @@ namespace AgentBoard.Server.Services;
 /// </summary>
 public sealed class TestExecutionQueueService : ITestSlotCoordinator
 {
-    private const string DEFAULT_FILTER_TEST_TARGET = "Engine/GalaxyBox.sln";
+    private const string DEFAULT_FALLBACK_TEST_TARGET = ".";
     private const string DOTNET_EXECUTABLE = "dotnet";
     private const int STEP_SNIPPET_LIMIT = 2400;
 
@@ -147,7 +147,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string resolvedPreset = string.IsNullOrWhiteSpace(verifyPreset) ? task.VerifyPreset : verifyPreset.Trim();
         string? normalizedFilter = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
         string? normalizedTarget = string.IsNullOrWhiteSpace(testTarget) ? null : testTarget.Trim();
-        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget);
+        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget, task.WorktreePath);
         return (task, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps);
     }
 
@@ -1405,11 +1405,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private (Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) BuildSteps(
         string resolvedPreset,
         string? normalizedFilter,
-        string? normalizedTarget)
+        string? normalizedTarget,
+        string? workingDirectory)
     {
         if (normalizedFilter is not null)
         {
-            string target = string.IsNullOrWhiteSpace(normalizedTarget) ? DEFAULT_FILTER_TEST_TARGET : normalizedTarget;
+            string target = ResolveDefaultFilterTestTarget(normalizedTarget, workingDirectory);
             return (Enum_TestRunKind.Filtered,
             [
                 new TestRunStepSpec
@@ -1443,6 +1444,80 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         return (Enum_TestRunKind.Preset, steps);
+    }
+
+    private string ResolveDefaultFilterTestTarget(string? normalizedTarget, string? workingDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(normalizedTarget))
+        {
+            return normalizedTarget;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_boardService.Config.DefaultTestTarget))
+        {
+            return _boardService.Config.DefaultTestTarget.Trim();
+        }
+
+        string? searchRoot = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
+            ? workingDirectory
+            : (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryRoot) && Directory.Exists(_boardService.Config.RepositoryRoot)
+                ? _boardService.Config.RepositoryRoot
+                : null);
+
+        if (!string.IsNullOrWhiteSpace(searchRoot))
+        {
+            string? detected = TryDetectDotnetTarget(searchRoot);
+            if (!string.IsNullOrWhiteSpace(detected))
+            {
+                return detected;
+            }
+        }
+
+        return DEFAULT_FALLBACK_TEST_TARGET;
+    }
+
+    private static string? TryDetectDotnetTarget(string rootDir)
+    {
+        try
+        {
+            string? rootSln = Directory.EnumerateFiles(rootDir, "*.sln", SearchOption.TopDirectoryOnly)
+                .Concat(Directory.EnumerateFiles(rootDir, "*.slnx", SearchOption.TopDirectoryOnly))
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(rootSln))
+            {
+                return Path.GetRelativePath(rootDir, rootSln).Replace('\\', '/');
+            }
+
+            foreach (string subDir in Directory.EnumerateDirectories(rootDir).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                string dirName = Path.GetFileName(subDir);
+                if (dirName.StartsWith('.') ||
+                    string.Equals(dirName, "node_modules", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(dirName, "bin", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(dirName, "obj", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(dirName, "local", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(dirName, "Temp", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string? childSln = Directory.EnumerateFiles(subDir, "*.sln", SearchOption.TopDirectoryOnly)
+                    .Concat(Directory.EnumerateFiles(subDir, "*.slnx", SearchOption.TopDirectoryOnly))
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(childSln))
+                {
+                    return Path.GetRelativePath(rootDir, childSln).Replace('\\', '/');
+                }
+            }
+        }
+        catch
+        {
+            // 自动探测失败时退化为当前目录 "."。
+        }
+
+        return null;
     }
 
     private void RestorePersistedState()
@@ -1486,7 +1561,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                         (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(
                             persisted.VerifyPreset,
                             persisted.Filter,
-                            persisted.TestTarget);
+                            persisted.TestTarget,
+                            persisted.WorkingDirectory);
                         TestQueueEntry entry = new(
                             persisted.RunId,
                             persisted.TaskId,

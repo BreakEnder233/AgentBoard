@@ -6,6 +6,7 @@ import { createLogViewerModal } from './components/logViewerModal';
 import { createMaintenanceModal } from './components/maintenanceModal';
 import { renderPerformancePlanModal, type PerformancePlanModalCallbacks } from './components/performancePlanModal';
 import { positionPopover, renderQueuePopoverContent, renderResourcePopoverContent } from './components/queuePopover';
+import { createRepoManagerModal, renderRepoSwitcherPopover, renderZeroRepoEmptyView } from './components/repoManagerModal';
 import { createScheduleModal } from './components/scheduleModal';
 import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
@@ -50,15 +51,18 @@ export function mountBoardApp(transport: BoardTransport): void {
   const filterTabsEl = document.getElementById('filterTabs')!;
   const systemAlertBarEl = document.getElementById('systemAlertBar')!;
 
+  const repoPopoverEl = document.getElementById('repoPopover')!;
   const queuePopoverEl = document.getElementById('queuePopover')!;
   const resourcePopoverEl = document.getElementById('resourcePopover')!;
   const toolsMenuPopoverEl = document.getElementById('toolsMenuPopover')!;
   const filterPopoverEl = document.getElementById('filterPopover')!;
 
+  const repoBadgeBtn = document.getElementById('repoBadge')!;
   const queuePillBtn = document.getElementById('queuePillBtn')!;
   const resourcePillBtn = document.getElementById('resourcePillBtn')!;
   const toolsMenuBtn = document.getElementById('toolsMenuBtn')!;
   const moreFilterBtn = document.getElementById('moreFilterBtn')!;
+  const filterBarEl = document.querySelector<HTMLElement>('.filterbar')!;
 
   const filterTimePreset = document.getElementById('filterTimePreset') as HTMLSelectElement;
   const customTimeWrap = document.getElementById('customTimeWrap')!;
@@ -76,10 +80,33 @@ export function mountBoardApp(transport: BoardTransport): void {
   startLiveClock();
 
   const closeAllPopovers = (except?: HTMLElement) => {
-    for (const pop of [queuePopoverEl, resourcePopoverEl, toolsMenuPopoverEl, filterPopoverEl]) {
+    for (const pop of [repoPopoverEl, queuePopoverEl, resourcePopoverEl, toolsMenuPopoverEl, filterPopoverEl]) {
       if (pop !== except) pop.classList.add('hidden');
     }
   };
+
+  const resetViewStateForRepositoryChange = () => {
+    closeDetailDrawer();
+    archiveDrawer.close();
+    filterState.selectedTagId = null;
+    filterState.search = '';
+    filterTagSelect.value = '';
+    filterSearch.value = '';
+    mobileTabInitialized = false;
+    timelineReport = null;
+    lastBoardSignature = '';
+    lastTimelineSignature = '';
+  };
+
+  const repoManagerModal = createRepoManagerModal(transport, {
+    onRepositoryChanged: async () => {
+      resetViewStateForRepositoryChange();
+      await refreshAll(false, true);
+    },
+    onUserConfigUpdated: async () => {
+      await refreshAll(false, true);
+    }
+  });
 
   const closeDetailDrawer = () => {
     selectedTaskId = null;
@@ -268,9 +295,13 @@ export function mountBoardApp(transport: BoardTransport): void {
   }
 
   function openFastForwardModal(): void {
+    if (!boardState || !boardState.snapshot) {
+      showToast('请先添加或选择一个 Git 仓库');
+      return;
+    }
     const modal = document.getElementById('fastForwardModal')!;
     const hint = document.getElementById('fastForwardTargetHint');
-    if (hint && boardState) {
+    if (hint) {
       hint.textContent = `目标仓库：${boardState.snapshot.repositoryName} · 本地分支：${boardState.snapshot.baseBranch}`;
     }
     (document.getElementById('fastForwardCleanUntracked') as HTMLInputElement).checked = false;
@@ -278,8 +309,17 @@ export function mountBoardApp(transport: BoardTransport): void {
   }
 
   function computeBoardSignature(payload: BoardPayload): string {
-    const { generatedAtUtc: _ignored, ...restSnapshot } = payload.snapshot;
+    const restSnapshot = payload.snapshot
+      ? (() => {
+        const { generatedAtUtc: _ignored, ...rest } = payload.snapshot;
+        return rest;
+      })()
+      : null;
     return JSON.stringify({
+      hasActiveRepository: payload.hasActiveRepository !== false && Boolean(payload.snapshot),
+      activeRepositoryId: payload.activeRepositoryId ?? null,
+      repositories: payload.repositories ?? [],
+      userConfig: payload.userConfig ?? null,
       snapshot: restSnapshot,
       adapters: payload.adapters,
       modelsByAdapter: payload.modelsByAdapter,
@@ -310,11 +350,60 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (btn) btn.onclick = () => { void refreshAll(false, true); };
   }
 
+  function hasActiveRepo(state: BoardPayload | null): state is BoardPayload {
+    return Boolean(state && state.hasActiveRepository !== false && state.snapshot);
+  }
+
   function renderHeaderAndPopovers(): void {
     if (!boardState) return;
+    const repos = boardState.repositories || [];
+    const repoMetaEl = document.getElementById('menuRepoMgrMeta');
+    if (repoMetaEl) {
+      repoMetaEl.textContent = repos.length > 0 ? `${repos.length} 仓库` : '未添加';
+    }
+
+    const perfMetaEl = document.getElementById('menuPerfPlanMeta');
+    if (perfMetaEl) {
+      const perf = boardState.performancePlan;
+      if (!perf) {
+        perfMetaEl.textContent = '';
+      } else if (!perf.enabled) {
+        perfMetaEl.textContent = '已停用';
+      } else if (perf.nextTrigger) {
+        perfMetaEl.textContent = `下次 ${perf.nextTrigger.displayText}`;
+      } else {
+        perfMetaEl.textContent = perf.presets.length > 0 ? `${perf.presets.length} 预设` : '';
+      }
+    }
+
+    if (!hasActiveRepo(boardState)) {
+      repoBadgeBtn.textContent = repos.length > 0 ? `选择仓库 (${repos.length}) ▾` : '+ 添加 / 新建仓库 ▾';
+      filterBarEl.classList.add('hidden');
+      systemAlertBarEl.classList.add('hidden');
+      document.getElementById('slotLiveDot')!.className = 'live-dot';
+      const readyCount = (boardState.adapters || []).filter(a => a.isAvailable).length;
+      document.getElementById('resourcePillText')!.textContent = `运行环境 ${readyCount}/${(boardState.adapters || []).length}`;
+      document.getElementById('queueLiveDot')!.className = 'live-dot';
+      document.getElementById('queuePillText')!.textContent = '无仓库';
+      queuePillBtn.classList.remove('is-active', 'is-test-running', 'is-warn');
+      document.getElementById('pauseDispatchBtn')!.classList.add('hidden');
+      document.getElementById('createBtn')!.classList.add('hidden');
+      if (!resourcePopoverEl.classList.contains('hidden')) {
+        renderResourcePopoverContent(resourcePopoverEl, boardState, popoverCallbacks);
+      }
+      if (!repoPopoverEl.classList.contains('hidden')) {
+        renderRepoSwitcherPopover(repoPopoverEl, boardState, repoSwitcherCallbacks);
+      }
+      return;
+    }
+
+    filterBarEl.classList.remove('hidden');
+    document.getElementById('pauseDispatchBtn')!.classList.remove('hidden');
+    document.getElementById('createBtn')!.classList.remove('hidden');
+
     const { snapshot, testQueue, mergeQueue } = boardState;
 
-    document.getElementById('repoBadge')!.textContent = `${snapshot.repositoryName} · ${snapshot.baseBranch}`;
+    repoBadgeBtn.textContent = `${snapshot.repositoryName} · ${snapshot.baseBranch} ▾`;
 
     // 资源态势胶囊
     const totalCores = Math.max(1, snapshot.totalLogicalProcessors ?? 16);
@@ -339,20 +428,6 @@ export function mountBoardApp(transport: BoardTransport): void {
       lastSeenPerfEventId = latestPerfEvent.eventId;
       if (latestPerfEvent.triggerSource === 'schedule') {
         showToast(`🎛 性能计划已自动触发「${latestPerfEvent.presetName}」：${latestPerfEvent.summary}`);
-      }
-    }
-
-    const perfMetaEl = document.getElementById('menuPerfPlanMeta');
-    if (perfMetaEl) {
-      const perf = boardState.performancePlan;
-      if (!perf) {
-        perfMetaEl.textContent = '';
-      } else if (!perf.enabled) {
-        perfMetaEl.textContent = '已停用';
-      } else if (perf.nextTrigger) {
-        perfMetaEl.textContent = `下次 ${perf.nextTrigger.displayText}`;
-      } else {
-        perfMetaEl.textContent = perf.presets.length > 0 ? `${perf.presets.length} 预设` : '';
       }
     }
 
@@ -445,12 +520,15 @@ export function mountBoardApp(transport: BoardTransport): void {
     // 唯一系统级隐蔽告警条（合并独占锁、定时阻塞、疑卡住会话）
     renderSystemAlertBar(warningSchedules);
 
-    // 若队列或资源悬浮面板正打开，仅局部更新其内容而不关闭！
+    // 若队列、资源或仓库悬浮面板正打开，仅局部更新其内容而不关闭！
     if (!queuePopoverEl.classList.contains('hidden')) {
       renderQueuePopoverContent(queuePopoverEl, boardState, popoverCallbacks);
     }
     if (!resourcePopoverEl.classList.contains('hidden')) {
       renderResourcePopoverContent(resourcePopoverEl, boardState, popoverCallbacks);
+    }
+    if (!repoPopoverEl.classList.contains('hidden')) {
+      renderRepoSwitcherPopover(repoPopoverEl, boardState, repoSwitcherCallbacks);
     }
   }
 
@@ -553,6 +631,20 @@ export function mountBoardApp(transport: BoardTransport): void {
   function renderMainView(): void {
     if (!boardState) return;
     renderHeaderAndPopovers();
+
+    if (!hasActiveRepo(boardState)) {
+      filterTabsEl.classList.add('force-hidden');
+      renderZeroRepoEmptyView(mainEl, boardState, transport, {
+        onRepositoryChanged: async () => {
+          resetViewStateForRepositoryChange();
+          await refreshAll(false, true);
+        },
+        onUserConfigUpdated: async () => {
+          await refreshAll(false, true);
+        }
+      });
+      return;
+    }
 
     // 窄屏首次自动决定默认 Tab：有待关注项就默认看“需关注”，否则默认看“执行中”
     if (!mobileTabInitialized) {
@@ -743,7 +835,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       lastBoardSignature = nextBoardSig;
 
       let timelineChanged = false;
-      if (activeView === 'timeline') {
+      if (activeView === 'timeline' && hasActiveRepo(boardState)) {
         const tlParams = buildFilterParams(filterState, timelineIncludeArchived);
         const nextTimeline = await transport.getTimeline(tlParams);
         const nextTlSig = JSON.stringify(nextTimeline);
@@ -758,7 +850,7 @@ export function mountBoardApp(transport: BoardTransport): void {
         renderHeaderAndPopovers();
       }
 
-      if (selectedTaskId !== null) {
+      if (selectedTaskId !== null && hasActiveRepo(boardState)) {
         await openDetail(selectedTaskId, true);
       }
     } catch (err) {
@@ -786,8 +878,34 @@ export function mountBoardApp(transport: BoardTransport): void {
     positionPopover(panel, anchor);
   };
 
+  const repoSwitcherCallbacks = {
+    onSwitchRepo: async (repoId: string) => {
+      try {
+        const res = await transport.switchRepository(repoId);
+        showToast(`已切换仓库：${res.repository.name}`);
+        resetViewStateForRepositoryChange();
+        await refreshAll(false, true);
+      } catch (err) {
+        showToast(`切换仓库失败：${(err as Error).message}`);
+      }
+    },
+    onOpenManager: (tab: 'repos' | 'user') => {
+      repoManagerModal.open(boardState, tab);
+    }
+  };
+
+  repoBadgeBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    togglePopover(repoPopoverEl, repoBadgeBtn, () => {
+      if (boardState) renderRepoSwitcherPopover(repoPopoverEl, boardState, repoSwitcherCallbacks);
+    });
+  };
   queuePillBtn.onclick = (ev) => {
     ev.stopPropagation();
+    if (!hasActiveRepo(boardState)) {
+      repoManagerModal.open(boardState, 'repos');
+      return;
+    }
     togglePopover(queuePopoverEl, queuePillBtn, () => {
       if (boardState) renderQueuePopoverContent(queuePopoverEl, boardState, popoverCallbacks);
     });
@@ -810,6 +928,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   document.addEventListener('click', (ev) => {
     const target = ev.target as HTMLElement;
     if (
+      !repoPopoverEl.contains(target) &&
       !queuePopoverEl.contains(target) &&
       !resourcePopoverEl.contains(target) &&
       !toolsMenuPopoverEl.contains(target) &&
@@ -821,17 +940,22 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   // 顶栏与菜单动作
   document.getElementById('refreshBtn')!.onclick = () => { void refreshAll(false, true); };
-  document.getElementById('createBtn')!.onclick = () => { closeAllPopovers(); if (boardState) taskModal.openCreate(boardState, null); };
-  archiveBoxBtn.onclick = () => { closeAllPopovers(); archiveDrawer.open(); };
-  document.getElementById('menuArchiveBtn')!.onclick = () => { closeAllPopovers(); archiveDrawer.open(); };
+  document.getElementById('createBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) taskModal.openCreate(boardState, null); };
+  archiveBoxBtn.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) archiveDrawer.open(); };
+  document.getElementById('menuRepoMgrBtn')!.onclick = () => { closeAllPopovers(); repoManagerModal.open(boardState, 'repos'); };
+  document.getElementById('menuArchiveBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) archiveDrawer.open(); else showToast('请先添加或选择一个 Git 仓库'); };
   document.getElementById('menuPerfPlanBtn')!.onclick = () => { closeAllPopovers(); void openPerformancePlanModal(); };
   document.getElementById('menuFastForwardMainBtn')!.onclick = () => { closeAllPopovers(); openFastForwardModal(); };
-  document.getElementById('menuScheduleBtn')!.onclick = () => { closeAllPopovers(); if (boardState) scheduleModal.open(boardState); };
-  document.getElementById('menuTagBtn')!.onclick = () => { closeAllPopovers(); if (boardState) tagManager.open(boardState); };
-  document.getElementById('menuMaintBtn')!.onclick = () => { closeAllPopovers(); if (boardState) maintenanceModal.open(boardState); };
+  document.getElementById('menuScheduleBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) scheduleModal.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
+  document.getElementById('menuTagBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) tagManager.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
+  document.getElementById('menuMaintBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) maintenanceModal.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
   document.getElementById('menuLogsBtn')!.onclick = () => { closeAllPopovers(); void logViewer.openLiveLogs(); };
   document.getElementById('menuAttachBtn')!.onclick = () => {
     closeAllPopovers();
+    if (!hasActiveRepo(boardState)) {
+      showToast('请先添加或选择一个 Git 仓库');
+      return;
+    }
     document.getElementById('attachModal')!.classList.remove('hidden');
   };
   document.getElementById('closeAttachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.add('hidden');
@@ -960,7 +1084,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     if (ev.key === 'Escape') {
       closeAllPopovers();
-      for (const modalId of ['taskModal', 'attachModal', 'scheduleModal', 'tagModal', 'maintModal', 'perfPlanModal', 'fastForwardModal']) {
+      for (const modalId of ['repoManagerModal', 'taskModal', 'attachModal', 'scheduleModal', 'tagModal', 'maintModal', 'perfPlanModal', 'fastForwardModal']) {
         const el = document.getElementById(modalId);
         if (el && !el.classList.contains('hidden')) {
           el.classList.add('hidden');

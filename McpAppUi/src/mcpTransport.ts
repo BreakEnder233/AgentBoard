@@ -13,6 +13,7 @@ import type {
   BoardLogFilesResult,
   BoardLogsQueryResult,
   BoardPayload,
+  BoardRepositorySummary,
   FastForwardMainResult,
   HarnessProbeResult,
   OrphanWorktreeInfo,
@@ -20,6 +21,7 @@ import type {
   PerformancePlanSnapshot,
   PerformancePreset,
   PerformanceScheduleRule,
+  RepositoriesListResponse,
   ScheduledTaskItem,
   ScheduleTriggerResult,
   TagItem,
@@ -28,7 +30,8 @@ import type {
   TaskCommitInspection,
   TaskDetailPayload,
   TaskStorageFileInfo,
-  TimelineReport
+  TimelineReport,
+  UserBoardConfigPayload
 } from './types';
 
 interface ToolResultLike {
@@ -531,6 +534,53 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<AdapterModelsRefreshResult>('board_manage_adapter', {
       action: 'refresh_models',
       adapterName
+    });
+  }
+
+  listRepositories(): Promise<RepositoriesListResponse> {
+    return this.callTool<RepositoriesListResponse>('board_manage_repositories', { action: 'list' });
+  }
+
+  addOrCreateRepository(payload: {
+    path: string;
+    name?: string;
+    baseBranch?: string;
+    createDirectory?: boolean;
+    initializeGit?: boolean;
+    createInitialCommit?: boolean;
+    activate?: boolean;
+  }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
+      action: payload.createDirectory ? 'create' : 'add',
+      ...payload
+    });
+  }
+
+  switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
+      action: 'switch',
+      repoId
+    });
+  }
+
+  removeRepository(repoId: string, force = false): Promise<RepositoriesListResponse & { removed: boolean }> {
+    return this.callTool<RepositoriesListResponse & { removed: boolean }>('board_manage_repositories', {
+      action: 'remove',
+      repoId,
+      force
+    });
+  }
+
+  updateUserConfig(payload: {
+    defaultAdapter?: string;
+    defaultModel?: string;
+    defaultWorktreeRoot?: string;
+    serverHost?: string;
+    serverPort?: number;
+  }): Promise<UserBoardConfigPayload> {
+    return this.callTool<UserBoardConfigPayload>('board_manage_repositories', {
+      action: 'update_user_config',
+      ...payload
     });
   }
 }

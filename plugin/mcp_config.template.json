@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agent-board": {
+      "command": "dotnet",
+      "args": [
+        "{{SERVER_DLL}}",
+        "--mcp-stdio",
+        "--auto-start",
+        "--server-url",
+        "{{SERVER_URL}}"
+      ]
+    }
+  }
+}

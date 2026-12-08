@@ -1,8 +1,8 @@
 using System.Text.Json;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
-using AgentBoard.Core.Services;
 using AgentBoard.Server.Endpoints.Requests;
+using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Endpoints;
 
@@ -12,15 +12,21 @@ public static class AttachmentApiEndpoints
     {
         app.MapGet("/api/tasks/{taskId:long}/attachments", (
             long taskId,
-            TaskAttachmentService attachmentService) =>
-            Results.Ok(attachmentService.GetTaskAttachments(taskId)));
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.AttachmentService.GetTaskAttachments(taskId));
+            }));
 
         app.MapPost("/api/attachments", async (
             HttpContext httpContext,
-            TaskAttachmentService attachmentService,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 if (httpContext.Request.HasFormContentType)
                 {
                     IFormCollection form = await httpContext.Request.ReadFormAsync(cancellationToken).ConfigureAwait(false);
@@ -44,7 +50,7 @@ public static class AttachmentApiEndpoints
 
                     await using MemoryStream ms = new();
                     await file.CopyToAsync(ms, cancellationToken).ConfigureAwait(false);
-                    TaskAttachment created = attachmentService.UploadFromBytes(
+                    TaskAttachment created = ctx.AttachmentService.UploadFromBytes(
                         file.FileName,
                         file.ContentType,
                         ms.ToArray(),
@@ -66,7 +72,7 @@ public static class AttachmentApiEndpoints
                     return Results.BadRequest(new { error = "附件上传请求体不能为空。" });
                 }
 
-                TaskAttachment uploaded = attachmentService.UploadFromBase64(
+                TaskAttachment uploaded = ctx.AttachmentService.UploadFromBase64(
                     payload.FileName,
                     payload.MimeType,
                     payload.ContentBase64,
@@ -80,10 +86,12 @@ public static class AttachmentApiEndpoints
 
         app.MapPost("/api/attachments/from-path", (
             ImportAttachmentPathApiRequest request,
-            TaskAttachmentService attachmentService) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                TaskAttachment created = attachmentService.ImportFromLocalPath(
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskAttachment created = ctx.AttachmentService.ImportFromLocalPath(
                     request.LocalPath,
                     request.TaskId,
                     request.MessageId,
@@ -97,10 +105,11 @@ public static class AttachmentApiEndpoints
             string attachmentId,
             bool? download,
             HttpContext httpContext,
-            TaskAttachmentService attachmentService) =>
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                (TaskAttachment meta, byte[] bytes) = attachmentService.ReadAttachmentBytes(attachmentId);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                (TaskAttachment meta, byte[] bytes) = ctx.AttachmentService.ReadAttachmentBytes(attachmentId);
                 httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
                 httpContext.Response.Headers["Cache-Control"] = "private, max-age=3600";
 
@@ -124,10 +133,12 @@ public static class AttachmentApiEndpoints
 
         app.MapDelete("/api/attachments/{attachmentId}", (
             string attachmentId,
-            TaskAttachmentService attachmentService) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                bool deleted = attachmentService.DeleteAttachment(attachmentId);
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                bool deleted = ctx.AttachmentService.DeleteAttachment(attachmentId);
                 if (!deleted)
                 {
                     return Results.NotFound(new { error = $"找不到附件：{attachmentId}" });
@@ -137,13 +148,18 @@ public static class AttachmentApiEndpoints
 
         app.MapGet("/api/tasks/{taskId:long}/files", (
             long taskId,
-            TaskStorageService storageService) =>
-            BoardApiEndpoints.ExecuteSafe(() => Results.Ok(new
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
             {
-                taskId,
-                storageDirPath = storageService.GetTaskStorageDir(taskId, createIfMissing: false),
-                files = storageService.ListTaskFiles(taskId)
-            })));
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(new
+                {
+                    taskId,
+                    storageDirPath = ctx.StorageService.GetTaskStorageDir(taskId, createIfMissing: false),
+                    files = ctx.StorageService.ListTaskFiles(taskId)
+                });
+            }));
 
         app.MapGet("/api/tasks/{taskId:long}/files/{**relativePath}", (
             long taskId,
@@ -153,14 +169,15 @@ public static class AttachmentApiEndpoints
             int? startLine,
             int? endLine,
             HttpContext httpContext,
-            TaskStorageService storageService) =>
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 string decodedPath = DecodeCatchAllRelativePath(relativePath);
                 if (asText == true)
                 {
                     (TaskStorageFileInfo info, string content, int totalLines, int returnedStart, int returnedEnd) =
-                        storageService.ReadTextDocument(taskId, decodedPath, startLine, endLine);
+                        ctx.StorageService.ReadTextDocument(taskId, decodedPath, startLine, endLine);
                     return Results.Ok(new
                     {
                         file = info,
@@ -171,7 +188,7 @@ public static class AttachmentApiEndpoints
                     });
                 }
 
-                (TaskStorageFileInfo meta, byte[] bytes) = storageService.ReadFileBytes(taskId, decodedPath);
+                (TaskStorageFileInfo meta, byte[] bytes) = ctx.StorageService.ReadFileBytes(taskId, decodedPath);
                 httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
                 httpContext.Response.Headers["Cache-Control"] = "private, max-age=300";
 
@@ -197,11 +214,11 @@ public static class AttachmentApiEndpoints
             long taskId,
             string relativePath,
             HttpContext httpContext,
-            TaskStorageService storageService,
-            TaskBoardService boardService,
+            BoardRepositoryManager repoManager,
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 string decodedPath = DecodeCatchAllRelativePath(relativePath);
                 if (httpContext.Request.HasFormContentType)
                 {
@@ -214,7 +231,7 @@ public static class AttachmentApiEndpoints
                     string? caption = form["caption"].FirstOrDefault();
                     await using MemoryStream ms = new();
                     await file.CopyToAsync(ms, cancellationToken).ConfigureAwait(false);
-                    TaskStorageFileInfo savedBin = storageService.WriteBinaryFile(
+                    TaskStorageFileInfo savedBin = ctx.StorageService.WriteBinaryFile(
                         taskId, decodedPath, ms.ToArray(), file.ContentType, caption, sourcePath: null, overwrite: true);
                     return Results.Ok(new { file = savedBin });
                 }
@@ -228,7 +245,7 @@ public static class AttachmentApiEndpoints
                     return Results.BadRequest(new { error = "文件写入请求体不能为空。" });
                 }
 
-                TaskStorageFileInfo saved = storageService.WriteTextDocument(
+                TaskStorageFileInfo saved = ctx.StorageService.WriteTextDocument(
                     taskId,
                     decodedPath,
                     payload.Content,
@@ -236,7 +253,7 @@ public static class AttachmentApiEndpoints
 
                 if (payload.MarkAsPlan || payload.MarkAsWalkthrough)
                 {
-                    boardService.SetTaskDocumentRole(taskId, saved.RelativePath, payload.MarkAsPlan, payload.MarkAsWalkthrough);
+                    ctx.BoardService.SetTaskDocumentRole(taskId, saved.RelativePath, payload.MarkAsPlan, payload.MarkAsWalkthrough);
                 }
 
                 return Results.Ok(new { file = saved });
@@ -245,11 +262,13 @@ public static class AttachmentApiEndpoints
         app.MapDelete("/api/tasks/{taskId:long}/files/{**relativePath}", (
             long taskId,
             string relativePath,
-            TaskStorageService storageService) =>
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
                 string decodedPath = DecodeCatchAllRelativePath(relativePath);
-                bool deleted = storageService.DeleteFile(taskId, decodedPath);
+                bool deleted = ctx.StorageService.DeleteFile(taskId, decodedPath);
                 if (!deleted)
                 {
                     return Results.NotFound(new { error = $"工单 #{taskId} 存储空间中找不到文件：{decodedPath}" });

@@ -1,12 +1,13 @@
 ﻿<#
 .SYNOPSIS
-    兼容入口：转发至 HotUpdate.ps1（一键构建并零中断热更新 AgentBoard）。
+    兼容入口：转发至统一脚本 Install.ps1。
 #>
 [CmdletBinding()]
 param(
     [string]$RepoRoot = '',
     [string]$PluginTargetDir = (Join-Path $HOME '.gemini/config/plugins/agent-board'),
-    [string]$ServerUrl = 'http://127.0.0.1:18490',
+    [string]$ServerUrl = '',
+    [string]$Harness = 'auto',
     [switch]$SkipUiBuild,
     [switch]$SkipRestart,
     [switch]$ForceDuringMerge,

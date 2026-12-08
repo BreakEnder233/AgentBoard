@@ -19,7 +19,8 @@ public sealed class PerformancePlanService
     private static readonly string[] WeekdayShortNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
     private readonly string _storePath;
-    private readonly BoardRuntimeController _runtime;
+    private readonly BoardRuntimeController? _runtime;
+    private readonly Func<IEnumerable<BoardRuntimeController>>? _runtimeControllersProvider;
     private readonly BoardChangeNotifier _notifier;
     private readonly ISystemCpuPerformanceController _cpuController;
     private readonly ISystemNotificationSender _notificationSender;
@@ -31,15 +32,17 @@ public sealed class PerformancePlanService
 
     public PerformancePlanService(
         string storePath,
-        BoardRuntimeController runtime,
+        BoardRuntimeController? runtime,
         BoardChangeNotifier notifier,
         ISystemCpuPerformanceController cpuController,
         ISystemNotificationSender notificationSender,
         Func<DateTimeOffset>? localNowProvider = null,
-        Action? onTestConcurrencyChanged = null)
+        Action? onTestConcurrencyChanged = null,
+        Func<IEnumerable<BoardRuntimeController>>? runtimeControllersProvider = null)
     {
         _storePath = storePath;
         _runtime = runtime;
+        _runtimeControllersProvider = runtimeControllersProvider;
         _notifier = notifier;
         _cpuController = cpuController;
         _notificationSender = notificationSender;
@@ -525,20 +528,25 @@ public sealed class PerformancePlanService
             preset.MaxConcurrentTestRuns.HasValue ||
             preset.TestMaxCpuCores.HasValue)
         {
-            _runtime.UpdateRuntimeSettings(
-                dispatchPaused: preset.DispatchPaused,
-                maxConcurrency: preset.MaxConcurrency,
-                maxConcurrentTestRuns: preset.MaxConcurrentTestRuns,
-                queuesPaused: null,
-                testMaxCpuCores: preset.TestMaxCpuCores,
-                clearMergeLock: null,
-                mergeLockTaskId: null);
+            List<BoardRuntimeController> targetRuntimes = ResolveTargetRuntimes();
+            foreach (BoardRuntimeController targetRuntime in targetRuntimes)
+            {
+                targetRuntime.UpdateRuntimeSettings(
+                    dispatchPaused: preset.DispatchPaused,
+                    maxConcurrency: preset.MaxConcurrency,
+                    maxConcurrentTestRuns: preset.MaxConcurrentTestRuns,
+                    queuesPaused: null,
+                    testMaxCpuCores: preset.TestMaxCpuCores,
+                    clearMergeLock: null,
+                    mergeLockTaskId: null);
+            }
 
             if (preset.MaxConcurrentTestRuns.HasValue)
             {
                 _onTestConcurrencyChanged?.Invoke();
             }
 
+            BoardRuntimeController? primaryRuntime = targetRuntimes.FirstOrDefault();
             if (preset.DispatchPaused.HasValue)
             {
                 appliedActions.Add(preset.DispatchPaused.Value ? "停止派发工单" : "恢复派发工单");
@@ -546,19 +554,22 @@ public sealed class PerformancePlanService
 
             if (preset.TestMaxCpuCores.HasValue)
             {
+                int effectiveCores = primaryRuntime?.EffectiveTestMaxCpuCores ?? preset.TestMaxCpuCores.Value;
                 appliedActions.Add(preset.TestMaxCpuCores.Value == 0
                     ? "测试核数设为满核"
-                    : $"测试核数设为 {_runtime.EffectiveTestMaxCpuCores} 核");
+                    : $"测试核数设为 {effectiveCores} 核");
             }
 
             if (preset.MaxConcurrency.HasValue)
             {
-                appliedActions.Add($"AI 并发槽设为 {_runtime.EffectiveMaxConcurrency}");
+                int effectiveMax = primaryRuntime?.EffectiveMaxConcurrency ?? preset.MaxConcurrency.Value;
+                appliedActions.Add($"AI 并发槽设为 {effectiveMax}");
             }
 
             if (preset.MaxConcurrentTestRuns.HasValue)
             {
-                appliedActions.Add($"测试并发设为 {_runtime.EffectiveMaxConcurrentTestRuns}");
+                int effectiveTestMax = primaryRuntime?.EffectiveMaxConcurrentTestRuns ?? preset.MaxConcurrentTestRuns.Value;
+                appliedActions.Add($"测试并发设为 {effectiveTestMax}");
             }
         }
 
@@ -885,4 +896,17 @@ public sealed class PerformancePlanService
         Summary = source.Summary,
         ErrorMessage = source.ErrorMessage
     };
+
+    private List<BoardRuntimeController> ResolveTargetRuntimes()
+    {
+        if (_runtimeControllersProvider is not null)
+        {
+            return _runtimeControllersProvider()
+                .Where(r => r is not null)
+                .Distinct()
+                .ToList();
+        }
+
+        return _runtime is not null ? [_runtime] : [];
+    }
 }

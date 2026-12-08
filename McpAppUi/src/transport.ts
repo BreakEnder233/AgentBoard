@@ -7,6 +7,7 @@ import type {
   BoardLogFilesResult,
   BoardLogsQueryResult,
   BoardPayload,
+  BoardRepositorySummary,
   FastForwardMainResult,
   HarnessProbeResult,
   OrphanWorktreeInfo,
@@ -14,6 +15,7 @@ import type {
   PerformancePlanSnapshot,
   PerformancePreset,
   PerformanceScheduleRule,
+  RepositoriesListResponse,
   ScheduledTaskItem,
   ScheduleTriggerResult,
   TagItem,
@@ -22,7 +24,8 @@ import type {
   TaskCommitInspection,
   TaskDetailPayload,
   TaskStorageFileInfo,
-  TimelineReport
+  TimelineReport,
+  UserBoardConfigPayload
 } from './types';
 
 export interface BoardTransport {
@@ -102,6 +105,25 @@ export interface BoardTransport {
   connectAntigravity(payload: { lsAddress: string; csrfToken: string; projectId?: string }): Promise<AntigravityProbeResult>;
   probeAdapter(adapterName: string): Promise<HarnessProbeResult>;
   refreshAdapterModels(adapterName: string): Promise<AdapterModelsRefreshResult>;
+  listRepositories(): Promise<RepositoriesListResponse>;
+  addOrCreateRepository(payload: {
+    path: string;
+    name?: string;
+    baseBranch?: string;
+    createDirectory?: boolean;
+    initializeGit?: boolean;
+    createInitialCommit?: boolean;
+    activate?: boolean;
+  }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
+  switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
+  removeRepository(repoId: string, force?: boolean): Promise<RepositoriesListResponse & { removed: boolean }>;
+  updateUserConfig(payload: {
+    defaultAdapter?: string;
+    defaultModel?: string;
+    defaultWorktreeRoot?: string;
+    serverHost?: string;
+    serverPort?: number;
+  }): Promise<UserBoardConfigPayload>;
 }
 
 function toQueryString(params: Record<string, unknown>): string {
@@ -529,6 +551,51 @@ export class WebBoardTransport implements BoardTransport {
   refreshAdapterModels(adapterName: string): Promise<AdapterModelsRefreshResult> {
     return apiJson<AdapterModelsRefreshResult>(`/api/adapters/${encodeURIComponent(adapterName)}/models/refresh`, {
       method: 'POST'
+    });
+  }
+
+  listRepositories(): Promise<RepositoriesListResponse> {
+    return apiJson<RepositoriesListResponse>('/api/repos');
+  }
+
+  addOrCreateRepository(payload: {
+    path: string;
+    name?: string;
+    baseBranch?: string;
+    createDirectory?: boolean;
+    initializeGit?: boolean;
+    createInitialCommit?: boolean;
+    activate?: boolean;
+  }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    return apiJson<RepositoriesListResponse & { repository: BoardRepositorySummary }>('/api/repos', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    return apiJson<RepositoriesListResponse & { repository: BoardRepositorySummary }>(`/api/repos/${encodeURIComponent(repoId)}/activate`, {
+      method: 'POST'
+    });
+  }
+
+  removeRepository(repoId: string, force = false): Promise<RepositoriesListResponse & { removed: boolean }> {
+    return apiJson<RepositoriesListResponse & { removed: boolean }>(
+      `/api/repos/${encodeURIComponent(repoId)}${force ? '?force=true' : ''}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  updateUserConfig(payload: {
+    defaultAdapter?: string;
+    defaultModel?: string;
+    defaultWorktreeRoot?: string;
+    serverHost?: string;
+    serverPort?: number;
+  }): Promise<UserBoardConfigPayload> {
+    return apiJson<UserBoardConfigPayload>('/api/user-config', {
+      method: 'PUT',
+      body: JSON.stringify(payload)
     });
   }
 }

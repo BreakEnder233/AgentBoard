@@ -172,15 +172,30 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
           </Text>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
             {data?.online
-              ? `默认环境：${data.defaultAdapter} / ${data.defaultModel} · 槽位 ${data.activeSlotCount}/${data.maxConcurrency}`
+              ? data.hasActiveRepository
+                ? `默认环境：${data.defaultAdapter} / ${data.defaultModel} · 槽位 ${data.activeSlotCount}/${data.maxConcurrency}`
+                : `无仓库模式 · 请在浏览器看板 (${data.serverUrl}) 中添加或新建 Git 仓库`
               : data?.error ?? "正在连接本地 AgentBoard 服务..."}
           </Text>
+          {data?.online && data.repositories.length > 1 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
+              {data.repositories.map((repo) => (
+                <SmallButton
+                  key={repo.id}
+                  label={`${repo.isActive ? "✓ " : ""}${repo.name} (${repo.activeTaskCount})`}
+                  disabled={actionMutation.isPending || repo.isActive}
+                  theme={theme}
+                  onPress={() => actionMutation.mutate({ action: "switch-repo", repoId: repo.id })}
+                />
+              ))}
+            </View>
+          ) : null}
         </View>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <SmallButton label="刷新" theme={theme} onPress={() => void boardQuery.refetch()} />
 
-          {data?.online ? (
+          {data?.online && data.hasActiveRepository ? (
             <>
               <SmallButton
                 label={createTaskOpen ? "收起新建" : "+ 新建工单"}

@@ -17,7 +17,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private readonly object _probeLock = new();
     private DaemonProbeSnapshot? _cachedProbe;
 
-    public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir)
+    public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir = "")
     {
         _cliRunner = cliRunner;
         _modelResolver = new PaseoModelResolver(cliRunner);
@@ -111,7 +111,11 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         }
 
         // 在主仓库对应的 Paseo 项目下为每个工单创建同名工作区，使侧边栏直接展示工单名称且不产生杂散 pool-* 项目。
-        string repoWorkingDir = _fallbackWorkingDir;
+        string repoWorkingDir = !string.IsNullOrWhiteSpace(request.RepositoryRoot)
+            ? request.RepositoryRoot
+            : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir)
+                ? _fallbackWorkingDir
+                : (request.WorktreePath ?? Directory.GetCurrentDirectory()));
         string? taskWorkspaceId = await _workspaceCoordinator
             .CreateTaskWorkspaceAsync(repoWorkingDir, request.SessionTitle, cancellationToken)
             .ConfigureAwait(false);
