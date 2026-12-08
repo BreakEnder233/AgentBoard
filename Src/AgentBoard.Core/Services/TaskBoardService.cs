@@ -2125,10 +2125,13 @@ public sealed class TaskBoardService
             normalizedIssueKey = normalizedIssueKey[..BoardCoreConsts.MAX_SCHEDULED_ISSUE_KEY_LENGTH];
         }
 
-        bool? inheritedRequireWalkthrough = _tagService?.ResolveInheritedRequireWalkthrough(distinctTags);
+        bool? inheritedRequireWalkthrough = request.ParentTaskId.HasValue
+            ? null
+            : _tagService?.ResolveInheritedRequireWalkthrough(distinctTags);
         bool resolvedRequireWalkthrough = request.RequireWalkthrough
-            ?? inheritedRequireWalkthrough
-            ?? _config.RequireWalkthroughByDefault;
+            ?? (request.ParentTaskId.HasValue
+                ? false
+                : inheritedRequireWalkthrough ?? _config.RequireWalkthroughByDefault);
 
         TaskItem item = new()
         {

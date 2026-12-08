@@ -46,14 +46,26 @@ public static class TaskPromptBuilder
         {
             sb.AppendLine($"- **多仓库精准定位**：调用所有看板 MCP 工具（`board_run_tests`、`board_submit_for_merge`、`board_manage_attachments`、`board_get_task` 等）时请始终携带 `repoId=\"{config.RepositoryId}\"`，避免用户切换看板视图时操作到其他仓库。");
         }
+        bool isWrapUpSession =
+            (task.ExecutionMode == Enum_ExecutionMode.PlanOnly && detail.Subtasks.Count > 0) ||
+            task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession;
+        bool shouldPromptWalkthrough = task.RequireWalkthrough &&
+            (isWrapUpSession || (detail.ParentTask is null && detail.Subtasks.Count == 0 && task.ExecutionMode == Enum_ExecutionMode.AutoImplement));
+
         sb.AppendLine($"- 优先级：{task.Priority}");
         sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发（AutoImplement）")}");
         sb.AppendLine($"- 交付方式：{(task.AutoMerge ? "通过串行合并队列验证并合入主分支" : "保留在任务分支待母单或人工验收（不自动推送主分支）")}");
-        sb.AppendLine($"- Walkthrough 要求：{(task.RequireWalkthrough ? "【必须提供】未将 Walkthrough 写入工单存储空间前不允许关闭工单" : "可选")}");
+        if (shouldPromptWalkthrough)
+        {
+            sb.AppendLine("- Walkthrough 要求：【必须提供】未将 Walkthrough 写入工单存储空间前不允许关闭工单");
+        }
 
         if (!string.IsNullOrWhiteSpace(detail.StorageDirPath))
         {
-            sb.AppendLine($"- 工单专属存储空间：`{detail.StorageDirPath}`（用于存放计划文档、Walkthrough、截图等相对路径文件，归档后永久可查）");
+            string storageContentHint = shouldPromptWalkthrough
+                ? "用于存放计划文档、Walkthrough、截图等相对路径文件，归档后永久可查"
+                : "用于存放计划文档、截图等相对路径文件，归档后永久可查";
+            sb.AppendLine($"- 工单专属存储空间：`{detail.StorageDirPath}`（{storageContentHint}）");
         }
 
         if (detail.ParentTask is not null)
@@ -120,7 +132,7 @@ public static class TaskPromptBuilder
             }
         }
 
-        if (task.RequireWalkthrough)
+        if (shouldPromptWalkthrough)
         {
             sb.AppendLine();
             sb.AppendLine("## Walkthrough 交付硬性要求（未填写禁止关闭）");

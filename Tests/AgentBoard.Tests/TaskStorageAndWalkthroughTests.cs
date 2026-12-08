@@ -281,6 +281,50 @@ public sealed class TaskStorageAndWalkthroughTests : IDisposable
         Assert.Equal("walkthrough.md", completeRes.GetProperty("walkthroughDocPath").GetString());
     }
 
+    [Fact]
+    public void Walkthrough_DefaultOffDoesNotPrompt_AndOnlyWrapUpSessionPromptsWhenEnabled()
+    {
+        // 1. 默认未开启仓库 Walkthrough 时，Prompt 中不出现任何 Walkthrough 引导
+        TaskItem defaultTask = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "普通开发任务",
+            Description = "常规功能开发"
+        });
+        Assert.False(defaultTask.RequireWalkthrough);
+        string defaultPrompt = TaskPromptBuilder.BuildInitialPrompt(_boardService.GetTaskDetail(defaultTask.Id)!, _config, "C:/wt", "task/t-1");
+        Assert.DoesNotContain("Walkthrough", defaultPrompt, StringComparison.OrdinalIgnoreCase);
+
+        // 2. 仓库开启 RequireWalkthroughByDefault 后：
+        //    - 统筹父单 RequireWalkthrough=true，且方案阶段（尚无子单）不提示硬性交付；
+        //    - 子单不继承 RequireWalkthrough（保持 false），子单 Prompt 不包含 Walkthrough 引导；
+        //    - 父单进入收尾会话（PlanOnly 且有子单）时，Prompt 明确要求编写 Walkthrough。
+        _config.RequireWalkthroughByDefault = true;
+
+        TaskItem parentTask = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "统筹总单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly
+        });
+        Assert.True(parentTask.RequireWalkthrough);
+
+        string planStagePrompt = TaskPromptBuilder.BuildInitialPrompt(_boardService.GetTaskDetail(parentTask.Id)!, _config, null, null);
+        Assert.DoesNotContain("Walkthrough 交付硬性要求", planStagePrompt);
+
+        TaskItem subtask = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "实现子单",
+            ParentTaskId = parentTask.Id,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement
+        });
+        Assert.False(subtask.RequireWalkthrough);
+
+        string subtaskPrompt = TaskPromptBuilder.BuildInitialPrompt(_boardService.GetTaskDetail(subtask.Id)!, _config, "C:/wt-sub", "task/t-sub");
+        Assert.DoesNotContain("Walkthrough", subtaskPrompt, StringComparison.OrdinalIgnoreCase);
+
+        string wrapUpPrompt = TaskPromptBuilder.BuildInitialPrompt(_boardService.GetTaskDetail(parentTask.Id)!, _config, null, null);
+        Assert.Contains("Walkthrough 交付硬性要求", wrapUpPrompt);
+    }
+
     private async Task<JsonElement> CallMcpToolAsync(string toolName, object arguments)
     {
         string? raw = await _mcp.HandleJsonRpcAsync(JsonSerializer.Serialize(new

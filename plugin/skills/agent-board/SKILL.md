@@ -45,7 +45,7 @@ pwsh -File Tools/AgentBoard/Install.ps1
 4. **标签 vs 父子关系与 Walkthrough 开关**：
    - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型、验证预设或默认 Walkthrough 要求（`defaultRequireWalkthrough`），建单未显式覆盖时会自动继承。
    - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立，看板父单会自动展示其下子单的完成进度条。
-   - **仓库级 Walkthrough 开关（默认关闭）**：Walkthrough 要求属于**仓库级开关**（默认关闭），由用户在看板「仓库与逐用户配置」或 `board_manage_repositories(action="update", repoId=..., requireWalkthrough=true|false)` 按仓库自行开关。AI 建单时默认不传 `requireWalkthrough` 以尊重用户对该仓库的开关设置，仅在用户明确要求对单条工单覆写时再传入 `true`/`false`。开启后，AI 完成前必须将 Walkthrough 写入工单专属存储空间并登记，否则系统会拦截关闭。
+   - **仓库级 Walkthrough 开关（默认关闭）**：Walkthrough 要求属于**仓库级开关**（默认关闭），由用户在看板「仓库与逐用户配置」或 `board_manage_repositories(action="update", repoId=..., requireWalkthrough=true|false)` 按仓库自行开关。**未开启仓库 Walkthrough 且工单未要求 `requireWalkthrough=true` 时，默认不写 Walkthrough**；当开启仓库 Walkthrough 或要求工单编写 Walkthrough 时，在多子单统筹模式下**仅由 `[收尾]` 会话负责统一编写 Walkthrough**（子单 `parentTaskId` 非空时默认不继承、不编写），仅无子单的独立工单在最终交付前编写。AI 建单时默认不传 `requireWalkthrough` 以尊重用户对该仓库的开关设置。
 5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`。
 6. 若希望新工单等待某个**已在运行中的外部会话**，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 创建追踪工单。
 7. 若确需**工单解锁时直接唤醒当前原会话**（仅限短时等待场景）：调用 `board_bind_wait_session(taskId, sessionId, wakeExistingSession=true)`，并在后台运行返回的 `waitCommand`；默认不传 `wakeExistingSession` 时采用“登记原会话 + 自动新开干净收尾会话”模式以彻底省去 30 分钟空闲提醒开销。
@@ -56,7 +56,7 @@ pwsh -File Tools/AgentBoard/Install.ps1
 ### PlanOnly（仅制定方案）
 1. 只读调研代码并输出详细方案，**严禁修改代码或执行 git 提交**。
 2. 推荐将详细方案文档写入工单专属存储空间（例如 `plan.md`，配套示意图放到 `./assets/` 并使用相对路径引用），完成后调用 `board_submit_plan(taskId, summary, planDocPath="plan.md", planContent?)`，然后停止等待用户在当前会话中回复。
-3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属 Worktree 路径与分支，开发过程中若发现方案细节调整应及时用 `board_manage_attachments(action="edit_text")` 维护工单内的 `plan.md`；开发、测试并提交 commit 后（若开启 `requireWalkthrough` 须先写完 `walkthrough.md`），调用 `board_submit_for_merge(taskId, summary, walkthroughDocPath?)` 送入串行合并队列即可结束本轮（无需挂起等待合入，遇冲突或失败由看板自动拉起轻量化修复会话并记在同一工单下）。
+3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属 Worktree 路径与分支，开发过程中若发现方案细节调整应及时用 `board_manage_attachments(action="edit_text")` 维护工单内的 `plan.md`；开发、测试并提交 commit 后（仅当该工单显式开启 `requireWalkthrough=true` 且为最终交付时才需先写完 `walkthrough.md`），调用 `board_submit_for_merge(taskId, summary, walkthroughDocPath?)` 送入串行合并队列即可结束本轮（无需挂起等待合入，遇冲突或失败由看板自动拉起轻量化修复会话并记在同一工单下）。
 
 ### AutoImplement（自动开发）
 1. 仅在提示词指定的 Worktree 目录中读写代码、构建和提交 `git commit`，**严禁修改主仓库目录**。
@@ -93,7 +93,8 @@ pwsh -File Tools/AgentBoard/Install.ps1
 ## 四、Walkthrough 交付验收与编写规范
 
 ### 强制规则
-- 当工单设置了 `requireWalkthrough=true` 时，在关闭工单前（无论是 `board_submit_for_merge` 还是 `board_complete_task`），**必须先将非空的 Walkthrough 文档写入该工单的专属存储空间**并记录到工单的 `walkthroughDocPath` 字段（推荐相对路径：`walkthrough.md`）。
+- 默认不编写 Walkthrough；仅当仓库开启 Walkthrough 或工单明确设置了 `requireWalkthrough=true` 时生效。
+- 在多子单统筹模式下，**仅由统筹父单的 `[收尾]` 会话负责编写 Walkthrough**，子单与方案阶段不写；仅无子单的独立工单在最终关闭前（无论是 `board_submit_for_merge` 还是 `board_complete_task`）需要将非空的 Walkthrough 文档写入该工单的专属存储空间并记录到 `walkthroughDocPath` 字段（推荐相对路径：`walkthrough.md`）。
 - 两种标准写入方式（任选其一）：
   1. 先调用 `board_manage_attachments(action="write_text", taskId=<ID>, relativePath="walkthrough.md", content="...", markAsWalkthrough=true)`，再调用 `board_submit_for_merge` 或 `board_complete_task`；
   2. 直接在调用 `board_submit_for_merge` / `board_complete_task` 时传入 `walkthroughDocPath="walkthrough.md"` 与 `walkthroughContent="..."`（系统自动写入工单存储空间并登记字段）。

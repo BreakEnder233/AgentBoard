@@ -791,9 +791,12 @@ public sealed class BoardMcpToolDispatcher
         TaskItem updated = await _coordinator.StartImplementationAsync(taskId, launchNewSession: false, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         HarnessPromptProfile implProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
+        string walkthroughNote = updated.RequireWalkthrough
+            ? "（本工单要求提交 Walkthrough：提交合并前请将 walkthrough.md 写入工单存储空间并登记）"
+            : string.Empty;
         string implInstruction = _boardService.Config.RequireWaitMergeAfterSubmit
-            ? $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}以等待合入结果或冲突修复通知。"
-            : $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入串行合并队列即可结束本轮（无需常驻等待合入，如遇冲突或验证失败看板会自动拉起轻量化修复会话并记录在同一工单下）。";
+            ? $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}以等待合入结果或冲突修复通知。{walkthroughNote}"
+            : $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入串行合并队列即可结束本轮（无需常驻等待合入，如遇冲突或验证失败看板会自动拉起轻量化修复会话并记录在同一工单下）。{walkthroughNote}";
 
         return new
         {

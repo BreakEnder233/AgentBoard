@@ -467,7 +467,7 @@ function updateDynamicSlots(
         <div class="kv-k">类型标签</div><div>${tagsHtml}</div>
         <div class="kv-k">所属父单</div><div>${parentHtml}</div>
         ${scheduleRowHtml}
-        <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority} · ${t.requireWalkthrough ? '强制 Walkthrough' : 'Walkthrough 可选'}</div>
+        <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority} · ${t.requireWalkthrough ? '要求 Walkthrough' : '不要求 Walkthrough'}</div>
         <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / <strong>${esc(t.model)}</strong> · 验证：${esc(t.verifyPreset)}</div>
         <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
         ${mergeWaitRow}
