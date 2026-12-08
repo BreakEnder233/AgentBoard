@@ -419,6 +419,71 @@ test('ui-proxy: 重写 index.html 路径、透明转发 SSE 并在上游离线�
   }
 });
 
+test('ui-proxy: 透明转发带 body 的 POST/PUT 请求并返回真实业务响应（201/400）', async () => {
+  const upstream = await startServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+
+    // 模拟真实上游在读完请求体后异步处理，确保代理侧 req 'close' 已先触发
+    await new Promise((r) => setTimeout(r, 10));
+
+    if (req.method === 'POST' && req.url === '/api/repos') {
+      const payload = JSON.parse(bodyText);
+      if (!payload.path) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '仓库路径不能为空' }));
+        return;
+      }
+      res.writeHead(201, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ id: 'repo-1', path: payload.path }));
+      return;
+    }
+
+    if (req.method === 'PUT' && req.url === '/api/preferences') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(bodyText);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  const proxy = await startServer(createUiProxyHandler({ serverUrl: upstream.baseUrl }));
+  try {
+    // 1. POST 返回 201 业务成功
+    const okResp = await fetch(`${proxy.baseUrl}/api/agent-board/ui/api/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'D:\\Workspace\\Demo' }),
+    });
+    assert.equal(okResp.status, 201);
+    assert.deepEqual(await okResp.json(), { id: 'repo-1', path: 'D:\\Workspace\\Demo' });
+
+    // 2. POST 返回 400 业务错误（修前此处会被误断成 502 socket hang up）
+    const errResp = await fetch(`${proxy.baseUrl}/api/agent-board/ui/api/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: '' }),
+    });
+    assert.equal(errResp.status, 400);
+    assert.deepEqual(await errResp.json(), { error: '仓库路径不能为空' });
+
+    // 3. PUT 带 body 请求透传
+    const putResp = await fetch(`${proxy.baseUrl}/api/agent-board/ui/api/preferences`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ theme: 'dark', compact: true }),
+    });
+    assert.equal(putResp.status, 200);
+    assert.deepEqual(await putResp.json(), { theme: 'dark', compact: true });
+  } finally {
+    await proxy.close();
+    await upstream.close();
+  }
+});
+
 test('index: 路由遵循 DSH 无尾斜杠 prefix 匹配规则且卸载自动清理', async () => {
   const plugin = await import('../lib/index.js');
   assert.equal(plugin.name, 'dsh-agent-board');

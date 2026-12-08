@@ -293,8 +293,8 @@ export function createUiProxyHandler(options) {
         done();
       });
 
-      req.on('close', () => {
-        if (!upstreamReq.destroyed) upstreamReq.destroy();
+      res.on('close', () => {
+        if (!res.writableEnded && !upstreamReq.destroyed) upstreamReq.destroy();
         done();
       });
 
