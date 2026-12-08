@@ -1,4 +1,6 @@
 using System.Text;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -29,8 +31,10 @@ public static class TaskPromptBuilder
         BoardProjectConfig config,
         string? worktreePath,
         string? branchName,
-        IReadOnlyList<string>? tagPromptHints = null)
+        IReadOnlyList<string>? tagPromptHints = null,
+        HarnessPromptProfile? promptProfile = null)
     {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Antigravity;
         TaskItem task = detail.Task;
         StringBuilder sb = new();
 
@@ -58,7 +62,7 @@ public static class TaskPromptBuilder
         {
             sb.AppendLine();
             sb.AppendLine("## 工单附件与参考图");
-            sb.AppendLine("- 以下附件由工单创建者或设计师附带；如需查看参考图或文件内容，请直接使用文件读取工具（如 `read_file`）打开对应的本地绝对路径：");
+            sb.AppendLine($"- 以下附件由工单创建者或设计师附带；如需查看参考图或文件内容，请直接使用{FormatFileReadToolDescription(profile)}打开对应的本地绝对路径：");
             foreach (TaskAttachment att in detail.Attachments)
             {
                 string kindTag = att.IsImage ? "图片" : "文件";
@@ -83,7 +87,7 @@ public static class TaskPromptBuilder
                 foreach (TaskAttachment att in msg.Attachments)
                 {
                     string kindTag = att.IsImage ? "图片" : "文件";
-                    sb.AppendLine($"  - 附件[{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}）— 路径：`{att.StoragePath}`（可直接用 `read_file` 读取）");
+                    sb.AppendLine($"  - 附件[{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}）— 路径：`{att.StoragePath}`（可直接用{FormatFileReadToolInline(profile)}读取）");
                 }
             }
         }
@@ -116,10 +120,10 @@ public static class TaskPromptBuilder
         }
         else
         {
-            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName);
+            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName, profile);
         }
 
-        AppendCollaborationInstructions(sb, task);
+        AppendCollaborationInstructions(sb, task, profile);
         return sb.ToString();
     }
 
@@ -127,8 +131,10 @@ public static class TaskPromptBuilder
         TaskItem task,
         string failureReason,
         string outputLog,
-        Enum_MergeFailureKind failureKind = Enum_MergeFailureKind.None)
+        Enum_MergeFailureKind failureKind = Enum_MergeFailureKind.None,
+        HarnessPromptProfile? promptProfile = null)
     {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Antigravity;
         StringBuilder sb = new();
         sb.AppendLine($"工单 **#{task.Id}：{task.Title}** 在串行合并与验证阶段失败，需要处理后重新提交。");
         sb.AppendLine($"- 专属 Worktree 目录：`{task.WorktreePath}`");
@@ -165,12 +171,12 @@ public static class TaskPromptBuilder
         {
             sb.AppendLine("2. 本次为变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
             sb.AppendLine($"3. 若本次冲突仅涉及纯文档/非代码文件且未改动代码逻辑，解决并完成变基后可直接调用 `board_submit_for_merge(taskId={task.Id}, summary=...)`（合并队列支持纯文档解冲突复用历史测试）。");
-            sb.AppendLine($"4. 若解决冲突时修改了代码文件，请在完成变基并提交后通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。测试通过后再调用 `board_submit_for_merge(taskId={task.Id}, summary=...)` 并结束本轮。");
+            sb.AppendLine($"4. 若解决冲突时修改了代码文件，请在完成变基并提交后通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，拿到返回的 `waitTestCommand` 后请{FormatWaitGuidance(profile)}（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。测试通过后再调用 `board_submit_for_merge(taskId={task.Id}, summary=...)` 并结束本轮。");
         }
         else
         {
             sb.AppendLine("2. 如果是变基冲突，请在 Worktree 内执行 `git fetch origin` 与 `git rebase origin/main` 并解决冲突。");
-            sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
+            sb.AppendLine($"3. 修复并提交 `git commit` 后，通过 MCP 工具 `board_run_tests(taskId={task.Id})` 将全量构建与测试交由 AgentBoard 托管队列统一限流执行，拿到返回的 `waitTestCommand` 后请{FormatWaitGuidance(profile)}（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 争抢多核 CPU**；重试工单会自动优先排队）。");
             sb.AppendLine($"4. 托管测试全部通过后调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=...)` 重新进入合并队列（变基到主干无代码文件冲突时合并队列将直接复用测试结果秒级合入，且重试工单优先出队）。**提交合并后请直接简明汇报并结束本轮，无需常驻等待合入完成**；若仍遇冲突或失败，看板会自动拉起新的轻量化修复会话跟进。");
         }
         sb.AppendLine("5. 该 Worktree 分支已包含原开发提交，请先执行 `git status` 与 `git log -n 5 --oneline`，直接针对上方情况精准处理，不要从零重读整个代码库。");
@@ -216,18 +222,19 @@ public static class TaskPromptBuilder
         TaskItem task,
         BoardProjectConfig config,
         string? worktreePath,
-        string? branchName)
+        string? branchName,
+        HarnessPromptProfile profile)
     {
         sb.AppendLine("## 执行要求（自动开发模式）");
         sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
         sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
         sb.AppendLine($"3. **同步定位并更新受影响的旧测试**：修改既有系统的接口、规则、默认值或状态机时，必须先检索引用了被改符号的测试文件与 `// 行为:` 标注，同步修复或更新受影响的旧测试（区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，严禁靠删除测试或放宽断言绕过）。");
-        sb.AppendLine($"4. 完成功能与旧测试更新并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})`（可先传 `verifyPreset=\"affected\"` 快速覆盖受影响测试目录，再跑默认预设全量验证；**若本次改动全部为文档等非代码文件，可直接跳过 `board_run_tests` 并直接调用 `board_submit_for_merge`**）将构建、测试与质量检查交由 AgentBoard 托管队列统一限流执行，并立即以非守护后台命令运行其返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）结束本轮等待（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 抢占多核 CPU**；开发期间仅允许运行带精确 `--filter` 的快速定向单测，或传 `filter` 给 `board_run_tests`）。");
+        sb.AppendLine($"4. 完成功能与旧测试更新并提交 `git add` / `git commit` 确保工作区干净后，请调用 MCP 工具 `board_run_tests(taskId={task.Id})`（可先传 `verifyPreset=\"affected\"` 快速覆盖受影响测试目录，再跑默认预设全量验证；**若本次改动全部为文档等非代码文件，可直接跳过 `board_run_tests` 并直接调用 `board_submit_for_merge`**）将构建、测试与质量检查交由 AgentBoard 托管队列统一限流执行，拿到返回的 `waitTestCommand` 后请{FormatWaitGuidance(profile)}（**禁止在终端直接无 `--filter` 运行全量 `dotnet test` 抢占多核 CPU**；开发期间仅允许运行带精确 `--filter` 的快速定向单测，或传 `filter` 给 `board_run_tests`）。");
         if (task.AutoMerge)
         {
             if (config.RequireWaitMergeAfterSubmit)
             {
-                sb.AppendLine($"5. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请立即以非守护后台命令运行它（`WaitMsBeforeAsync=500`, `IsDaemon=false`）并结束本轮等待。");
+                sb.AppendLine($"5. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请{FormatWaitGuidance(profile)}。");
             }
             else
             {
@@ -241,17 +248,47 @@ public static class TaskPromptBuilder
         sb.AppendLine($"6. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}, reason=\"...\")` 通知人工介入。");
         sb.AppendLine();
         sb.AppendLine("## 上下文与 Token 开销控制建议");
-        sb.AppendLine("- **隔离大范围只读调研**：需要摸底多个陌生模块、通读大型配置/源码文件（如 `content/vanilla/*.json`、`ServerHost.cs`）或排查长日志时，优先委派 `invoke_subagent(TypeName=\"research\", ...)` 返回精简结论，并按调研复杂度显式选用合适的轻量模型档位（如 `flash` / `flash_lite`），避免把整篇大文件塞进主开发会话。");
-        sb.AppendLine("- **分段阅读与截断检索**：对超过 250 行的文件先用精准检索定位行号再按区间调用 `read_file`；使用 `git grep` / PowerShell 搜索时加上结果数量上限（如 `Select-Object -First 60`），防止单轮注入数万 Token 拖慢后续所有轮次。");
+        if (profile.SupportsSubagentDelegation && !string.IsNullOrWhiteSpace(profile.SubagentGuidance))
+        {
+            sb.AppendLine($"- **隔离大范围只读调研**：{profile.SubagentGuidance}");
+        }
+        sb.AppendLine($"- **分段阅读与截断检索**：对超过 250 行的文件先用精准检索定位行号再按区间使用{FormatFileReadToolInline(profile)}分段读取；使用 `git grep` / PowerShell 搜索时加上结果数量上限（如 `Select-Object -First 60`），防止单轮注入数万 Token 拖慢后续所有轮次。");
     }
 
-    private static void AppendCollaborationInstructions(StringBuilder sb, TaskItem task)
+    private static void AppendCollaborationInstructions(StringBuilder sb, TaskItem task, HarnessPromptProfile profile)
     {
         sb.AppendLine();
         sb.AppendLine("## 跨工单协同能力（按需使用）");
         sb.AppendLine($"- 如需拆分独立子任务（例如美术资源生成、独立前置模块），派发前先调用 `board_list_tasks(activeOnly=true)` 排查是否有改动同一模块的未完成工单（必要时填入 `dependencyIds` 避免并行冲突），再调用 `board_create_task(parentTaskId={task.Id}, publishImmediately=true, ...)` 派发子单，并调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[...], timeoutSeconds=300)` 进入限时等待（会临时释放执行槽，避免死锁）。");
         sb.AppendLine("- 可调用 `board_inspect_task_commits(taskId=...)` 检查相关工单的提交列表与改动文件。");
-        sb.AppendLine($"- 如发现未预期的需求歧义或耦合需紧急通知相关工单，可调用 `board_send_message(targetTaskId=..., fromTaskId={task.Id}, content=..., attachmentPaths=[...])` 写入对方工单信箱（支持附带参考图或文件）；也可用 `board_list_messages(taskId={task.Id})` 查阅发给本工单的消息，若消息附带 `attachments` 可直接用 `read_file` 读取 `storagePath`。");
+        sb.AppendLine($"- 如发现未预期的需求歧义或耦合需紧急通知相关工单，可调用 `board_send_message(targetTaskId=..., fromTaskId={task.Id}, content=..., attachmentPaths=[...])` 写入对方工单信箱（支持附带参考图或文件）；也可用 `board_list_messages(taskId={task.Id})` 查阅发给本工单的消息，若消息附带 `attachments` 可直接用{FormatFileReadToolInline(profile)}读取 `storagePath`。");
+    }
+
+    private static string FormatFileReadToolDescription(HarnessPromptProfile profile)
+    {
+        string hint = string.IsNullOrWhiteSpace(profile.FileReadToolHint)
+            ? AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC
+            : profile.FileReadToolHint.Trim();
+        return string.Equals(hint, AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC, StringComparison.Ordinal)
+            ? hint
+            : $"文件读取工具（如 `{hint}`）";
+    }
+
+    private static string FormatFileReadToolInline(HarnessPromptProfile profile)
+    {
+        string hint = string.IsNullOrWhiteSpace(profile.FileReadToolHint)
+            ? AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC
+            : profile.FileReadToolHint.Trim();
+        return string.Equals(hint, AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC, StringComparison.Ordinal)
+            ? hint
+            : $" `{hint}` ";
+    }
+
+    private static string FormatWaitGuidance(HarnessPromptProfile profile)
+    {
+        return string.IsNullOrWhiteSpace(profile.WaitCommandGuidance)
+            ? HarnessPromptProfile.Generic.WaitCommandGuidance
+            : profile.WaitCommandGuidance.Trim();
     }
 
     private static string FormatFileSize(long sizeBytes)

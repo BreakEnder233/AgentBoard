@@ -84,6 +84,48 @@ public sealed class PaseoModelResolver
         return models;
     }
 
+    public async Task<IReadOnlyList<AdapterModelOption>> ForceRefreshModelsAsync(CancellationToken cancellationToken)
+    {
+        if (_cliRunner.IsCliInstalled)
+        {
+            try
+            {
+                PaseoCliResult result = await _cliRunner
+                    .RunAsync(
+                        ["provider", "models", AdapterConsts.PASEO_DEFAULT_PROVIDER, "--json"],
+                        workingDirectory: null,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (result.IsSuccess && !string.IsNullOrWhiteSpace(result.StdOut))
+                {
+                    List<AdapterModelOption> parsed = ParseProviderModelsJson(result.StdOut);
+                    lock (_cacheLock)
+                    {
+                        _cachedSyncedModels = parsed;
+                        _lastSyncUtc = DateTimeOffset.UtcNow;
+                    }
+                }
+                else
+                {
+                    lock (_cacheLock)
+                    {
+                        _lastSyncUtc = DateTimeOffset.UtcNow;
+                    }
+                }
+            }
+            catch
+            {
+                lock (_cacheLock)
+                {
+                    _lastSyncUtc = DateTimeOffset.UtcNow;
+                }
+            }
+        }
+
+        return GetBuiltInModels();
+    }
+
     private IReadOnlyList<AdapterModelOption> GetSyncedProviderModels()
     {
         if (!_cliRunner.IsCliInstalled)

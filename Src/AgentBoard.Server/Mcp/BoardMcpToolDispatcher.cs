@@ -1,7 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
-using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
@@ -36,10 +35,12 @@ public sealed class BoardMcpToolDispatcher
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly BoardSnapshotPayloadBuilder _payloadBuilder;
+    private readonly AdapterPromptProfileResolver _promptProfileResolver;
     private readonly BoardMcpCollaborationHandler _collabHandler;
     private readonly BoardMcpAttachmentHandler _attachmentHandler;
     private readonly BoardMcpTestHandler _testHandler;
     private readonly BoardMcpPerformanceHandler _performanceHandler;
+    private readonly BoardMcpAdapterHandler _adapterHandler;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
     private DateTime _cachedHtmlWriteUtc;
@@ -60,7 +61,9 @@ public sealed class BoardMcpToolDispatcher
         TestExecutionQueueService? testQueueService = null,
         MergeProgressTracker? mergeProgressTracker = null,
         PerformancePlanService? performancePlanService = null,
-        TaskAttachmentService? attachmentService = null)
+        TaskAttachmentService? attachmentService = null,
+        AdapterPromptProfileResolver? promptProfileResolver = null,
+        BoardMcpAdapterHandler? adapterHandler = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -71,6 +74,7 @@ public sealed class BoardMcpToolDispatcher
         _collabWaitHub = collabWaitHub;
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
+        _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _payloadBuilder = new BoardSnapshotPayloadBuilder(
             boardService,
             adapterRegistry,
@@ -90,10 +94,12 @@ public sealed class BoardMcpToolDispatcher
             modelCatalog,
             collabWaitHub,
             scheduledTaskService,
-            testQueueService);
+            testQueueService,
+            _promptProfileResolver);
         _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService);
-        _testHandler = new BoardMcpTestHandler(testQueueService);
+        _testHandler = new BoardMcpTestHandler(testQueueService, _promptProfileResolver);
         _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
+        _adapterHandler = adapterHandler ?? new BoardMcpAdapterHandler(adapterRegistry, modelCatalog);
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -241,7 +247,8 @@ public sealed class BoardMcpToolDispatcher
                 "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_fast_forward_main" => await _performanceHandler.HandleFastForwardMainAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_manage_performance_plans" => await _performanceHandler.HandleManagePerformancePlansAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_manage_antigravity" => await HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_manage_adapter" => await _adapterHandler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_manage_antigravity" => await _adapterHandler.HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
                 "board_get_task" => await HandleGetTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_create_task" => HandleCreateTask(args),
@@ -437,7 +444,7 @@ public sealed class BoardMcpToolDispatcher
                 registered.SessionId,
                 registered.SessionIds,
                 waitCommand = (string?)null,
-                instruction = "已将当前原设计会话登记至父工单关联会话列表（归档时将一并归档）。发布全部子单与父单后，请直接向用户汇报并结束本轮，无需运行后台等待命令（避免触发 Antigravity 每 30 分钟空闲提醒消耗大量冷缓存 Token）；全部子单完成后，AgentBoard 会自动拉起干净的收尾会话并附上全部子单交付摘要，新旧会话均记录在本父单下。"
+                instruction = "已将当前原设计会话登记至父工单关联会话列表（归档时将一并归档）。发布全部子单与父单后，请直接向用户汇报并结束本轮，无需运行后台等待命令（避免长时间挂起触发宿主平台空闲提醒消耗冷缓存 Token）；全部子单完成后，AgentBoard 会自动拉起干净的收尾会话并附上全部子单交付摘要，新旧会话均记录在本父单下。"
             };
         }
 
@@ -445,6 +452,7 @@ public sealed class BoardMcpToolDispatcher
         string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
         string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
         string waitCommand = $"dotnet \"{dllPath}\" --wait-task {updated.Id} --server-url {serverUrl}";
+        HarnessPromptProfile waitProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
 
         return new
         {
@@ -454,7 +462,10 @@ public sealed class BoardMcpToolDispatcher
             updated.SessionId,
             updated.SessionIds,
             waitCommand,
-            instruction = "已按显式请求切换为原会话等待唤醒模式：请在当前会话中以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500、IsDaemon=false）并结束本轮等待。注意：长时间挂起后台进程会被宿主平台每 30 分钟发一次空闲提醒，推荐使用默认自动拉起新收尾会话模式以节省 Token。"
+            instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
+                waitProfile,
+                "waitCommand",
+                "已按显式请求切换为原会话等待唤醒模式；长时间挂起后台进程可能产生额外唤醒开销，推荐使用默认自动拉起新收尾会话模式。")
         };
     }
 
@@ -683,8 +694,9 @@ public sealed class BoardMcpToolDispatcher
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         TaskItem updated = await _coordinator.StartImplementationAsync(taskId, launchNewSession: false, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
+        HarnessPromptProfile implProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
         string implInstruction = _boardService.Config.RequireWaitMergeAfterSubmit
-            ? $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，并立即以非守护后台命令运行其返回的 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）等待合入结果或冲突修复通知。"
+            ? $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}以等待合入结果或冲突修复通知。"
             : $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入串行合并队列即可结束本轮（无需常驻等待合入，如遇冲突或验证失败看板会自动拉起轻量化修复会话并记录在同一工单下）。";
 
         return new
@@ -758,7 +770,11 @@ public sealed class BoardMcpToolDispatcher
                 string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
                 string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
                 waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}";
-                instruction = "请立即以非守护后台命令运行 waitMergeCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮等待合入通知。";
+                HarnessPromptProfile mergeProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
+                instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
+                    mergeProfile,
+                    "waitMergeCommand",
+                    "等待合入通知。");
             }
             else
             {
@@ -825,31 +841,6 @@ public sealed class BoardMcpToolDispatcher
         string reason = McpJsonArgReader.RequireString(args, "reason");
         TaskItem updated = _boardService.MarkBlockedOrFailed(taskId, reason, isBlockedReport: true);
         return new { updated.Id, status = updated.Status.ToString(), updated.LastError };
-    }
-
-    private async Task<AntigravityProbeResult> HandleManageAntigravityAsync(JsonElement args, CancellationToken cancellationToken)
-    {
-        if (_adapterRegistry.Resolve(AdapterConsts.ADAPTER_ANTIGRAVITY) is not AntigravityHarnessAdapter antigravityAdapter)
-        {
-            throw new InvalidOperationException("未注册 Antigravity 适配器。");
-        }
-
-        string action = (McpJsonArgReader.GetString(args, "action") ?? "probe").Trim().ToLowerInvariant();
-        if (action == "connect")
-        {
-            string lsAddress = McpJsonArgReader.RequireString(args, "lsAddress");
-            string csrfToken = McpJsonArgReader.RequireString(args, "csrfToken");
-            string? projectId = McpJsonArgReader.GetString(args, "projectId");
-            string? environmentId = McpJsonArgReader.GetString(args, "environmentId");
-            return await antigravityAdapter.ConnectAndProbeAsync(
-                lsAddress,
-                csrfToken,
-                projectId,
-                environmentId,
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        return await antigravityAdapter.ProbeConnectionAsync(clearOnFailure: true, cancellationToken).ConfigureAwait(false);
     }
 
     private static TaskFilterQuery? ParseFilterFromArgs(JsonElement args)

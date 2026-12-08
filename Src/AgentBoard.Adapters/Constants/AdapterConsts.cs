@@ -47,4 +47,20 @@ public static class AdapterConsts
     public const string MERGED_TITLE_PREFIX = "[已合入] ";
 
     public const int HTTP_TIMEOUT_SECONDS = 30;
+
+    public const string REMOTE_BRIDGE_STORE_FILE_NAME = "adapter-bridges.json";
+    public const string REMOTE_BRIDGE_HTTP_CLIENT_NAME = "agentboard-remote-bridge";
+    public const int REMOTE_BRIDGE_PROBE_TIMEOUT_SECONDS = 3;
+    public const string REMOTE_BRIDGE_ADAPTER_NAME_PATTERN = "^[a-z0-9][a-z0-9-_]{1,47}$";
+    public const string REMOTE_BRIDGE_PATH_HEALTH = "/health";
+    public const string REMOTE_BRIDGE_PATH_SESSIONS = "/sessions";
+    public const string REMOTE_BRIDGE_MODEL_SOURCE = "remote-bridge";
+
+    public const string DISPLAY_NAME_ANTIGRAVITY = "Antigravity";
+    public const string DISPLAY_NAME_PASEO = "Paseo";
+    public const string DISPLAY_NAME_CLAUDE_CODE = "Claude Code";
+    public const string DISPLAY_NAME_CODEX = "Codex";
+
+    public const string PROMPT_FILE_READ_TOOL_ANTIGRAVITY = "read_file";
+    public const string PROMPT_FILE_READ_TOOL_GENERIC = "文件读取工具";
 }

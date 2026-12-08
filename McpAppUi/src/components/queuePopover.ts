@@ -1,5 +1,14 @@
-import type { AntigravityProbeResult, BoardPayload } from '../types';
+import type {
+  AdapterModelsRefreshResult,
+  AntigravityProbeResult,
+  BoardPayload,
+  HarnessProbeResult
+} from '../types';
 import { confirmAction, esc, formatMsDuration } from '../utils';
+import {
+  bindNonAntigravityAdapterActions,
+  renderNonAntigravityAdapterSection
+} from './adapterStatusSection';
 import { renderCardMergeProgress, renderCardTestProgress } from './testProgressBar';
 
 function resolveAntigravitySyncScriptPath(boardState: BoardPayload): string {
@@ -37,6 +46,8 @@ export interface PopoverCallbacks {
   ) => Promise<void>;
   onProbeAntigravity?: () => Promise<AntigravityProbeResult | null>;
   onConnectAntigravity?: (payload: { lsAddress: string; csrfToken: string; projectId?: string }) => Promise<AntigravityProbeResult | null>;
+  onProbeAdapter?: (adapterName: string) => Promise<HarnessProbeResult | null>;
+  onRefreshAdapterModels?: (adapterName: string) => Promise<AdapterModelsRefreshResult | null>;
   onApplyPerformancePreset?: (presetId: string) => Promise<void>;
   onOpenPerformancePlanModal?: () => void;
   onShowToast?: (message: string) => void;
@@ -206,11 +217,12 @@ export function renderResourcePopoverContent(
   const syncTerminalCmd = buildAntigravityTerminalCommand(syncScriptPath);
   const syncChatPrompt = buildAntigravityChatPrompt(syncScriptPath);
 
-  const adaptersHtml = adapters.map(a => `
-    <span class="tag ${a.isAvailable ? 'tag-hash' : 'tag-warn'}" title="${esc(a.statusSummary)}">
-      ${esc(a.name)}: ${a.isAvailable ? '就绪' : '未连'}
-    </span>
-  `).join('');
+  const antigravityHtml = antigravity
+    ? `<span class="tag ${antigravity.isAvailable ? 'tag-hash' : 'tag-warn'}" title="${esc(antigravity.statusSummary)}">
+         ${esc(antigravity.displayName || antigravity.name)}: ${antigravity.isAvailable ? '就绪' : '未连'}
+       </span>`
+    : '';
+  const nonAntigravityHtml = renderNonAntigravityAdapterSection(adapters);
 
   panel.innerHTML = `
     <div class="section-head" style="margin-bottom:8px;">
@@ -261,7 +273,8 @@ export function renderResourcePopoverContent(
           </button>
         </div>
       </div>
-      <div class="card-meta">${adaptersHtml}</div>
+      ${antigravityHtml ? `<div class="card-meta">${antigravityHtml}</div>` : ''}
+      ${nonAntigravityHtml}
       <div id="resAntigravityForm" class="${connectOpen ? '' : 'hidden'}" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2, rgba(255,255,255,0.03));">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
           <span style="font-size:11px;font-weight:600;">同步或手动连接 Antigravity</span>
@@ -398,6 +411,8 @@ export function renderResourcePopoverContent(
       });
     };
   }
+
+  bindNonAntigravityAdapterActions(panel, callbacks);
 }
 
 function renderResourcePerformanceSection(boardState: BoardPayload): string {

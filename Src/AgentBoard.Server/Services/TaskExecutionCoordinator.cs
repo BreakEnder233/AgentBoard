@@ -22,6 +22,7 @@ public sealed class TaskExecutionCoordinator
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TaskMessageService? _messageService;
     private readonly IMergeProgressObserver? _mergeProgressObserver;
+    private readonly AdapterPromptProfileResolver _promptProfileResolver;
     private readonly TaskSessionArchiveService _archiveService;
     private readonly MergeRetryCoordinator _mergeRetryCoordinator;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
@@ -39,7 +40,8 @@ public sealed class TaskExecutionCoordinator
         CollaborationWaitHub? collaborationWaitHub = null,
         MergeWaitHub? mergeWaitHub = null,
         TaskMessageService? messageService = null,
-        IMergeProgressObserver? mergeProgressObserver = null)
+        IMergeProgressObserver? mergeProgressObserver = null,
+        AdapterPromptProfileResolver? promptProfileResolver = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -51,6 +53,7 @@ public sealed class TaskExecutionCoordinator
         _mergeWaitHub = mergeWaitHub;
         _messageService = messageService;
         _mergeProgressObserver = mergeProgressObserver;
+        _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager);
         _mergeRetryCoordinator = new MergeRetryCoordinator(boardService, adapterRegistry, mergeWaitHub, messageService, logger);
     }
@@ -146,7 +149,8 @@ public sealed class TaskExecutionCoordinator
 
             string sessionTitle = TaskPromptBuilder.BuildSessionTitle(detail);
             IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
-            string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName, tagHints);
+            HarnessPromptProfile promptProfile = _promptProfileResolver.ResolveForAdapter(task.AdapterName);
+            string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName, tagHints, promptProfile);
 
             if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
             {
@@ -412,7 +416,8 @@ public sealed class TaskExecutionCoordinator
                 _boardService.Config,
                 lease.WorktreePath,
                 lease.BranchName,
-                _tagService?.CollectPromptHints(updated.TagIds));
+                _tagService?.CollectPromptHints(updated.TagIds),
+                adapter.Capabilities.PromptProfile);
             string fullPrompt = string.IsNullOrWhiteSpace(updated.PlanSummary)
                 ? basePrompt
                 : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
@@ -535,11 +540,13 @@ public sealed class TaskExecutionCoordinator
 
             if (updated.Status == Enum_TaskStatus.Running)
             {
+                HarnessPromptProfile retryProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
                 string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
                     updated,
                     failureReason,
                     result.OutputLog,
-                    result.FailureKind);
+                    result.FailureKind,
+                    retryProfile);
                 await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
             }
             else if (updated.Status == Enum_TaskStatus.Failed)

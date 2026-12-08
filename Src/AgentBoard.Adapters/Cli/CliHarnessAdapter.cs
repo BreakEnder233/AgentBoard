@@ -19,6 +19,21 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
 
     public string Name => _profile.Name;
 
+    public HarnessCapabilities Capabilities => new()
+    {
+        DisplayName = _profile.Name switch
+        {
+            Constants.AdapterConsts.ADAPTER_CLAUDE_CODE => Constants.AdapterConsts.DISPLAY_NAME_CLAUDE_CODE,
+            Constants.AdapterConsts.ADAPTER_CODEX => Constants.AdapterConsts.DISPLAY_NAME_CODEX,
+            _ => _profile.Name
+        },
+        TransportKind = Enum_HarnessTransportKind.LocalCli,
+        SupportsLiveProbe = false,
+        SupportsConnectionConfig = false,
+        SupportsDynamicModelSync = false,
+        PromptProfile = HarnessPromptProfile.Generic
+    };
+
     public bool IsAvailable => !string.IsNullOrWhiteSpace(ResolveExecutablePath(_profile.Executable));
 
     public string StatusSummary => IsAvailable

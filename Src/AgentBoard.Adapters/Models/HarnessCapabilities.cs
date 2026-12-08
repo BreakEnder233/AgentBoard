@@ -1,0 +1,27 @@
+namespace AgentBoard.Adapters.Models;
+
+/// <summary>
+/// 描述运行环境适配器对外暴露的能力声明与提示词配置。
+/// </summary>
+public sealed class HarnessCapabilities
+{
+    public string DisplayName { get; init; } = string.Empty;
+    public Enum_HarnessTransportKind TransportKind { get; init; } = Enum_HarnessTransportKind.LocalCli;
+    public bool SupportsLiveProbe { get; init; }
+    public bool SupportsConnectionConfig { get; init; }
+    public bool SupportsDynamicModelSync { get; init; }
+    public HarnessPromptProfile PromptProfile { get; init; } = HarnessPromptProfile.Generic;
+
+    public static HarnessCapabilities CreateDefault(string adapterName)
+    {
+        return new HarnessCapabilities
+        {
+            DisplayName = string.IsNullOrWhiteSpace(adapterName) ? "Unknown" : adapterName.Trim(),
+            TransportKind = Enum_HarnessTransportKind.LocalCli,
+            SupportsLiveProbe = false,
+            SupportsConnectionConfig = false,
+            SupportsDynamicModelSync = false,
+            PromptProfile = HarnessPromptProfile.Generic
+        };
+    }
+}

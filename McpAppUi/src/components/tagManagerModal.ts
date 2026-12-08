@@ -1,6 +1,6 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, TagItem } from '../types';
-import { buildFlatTagTree, esc, showToast } from '../utils';
+import { buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
 
 export interface TagManagerController {
   open(boardState: BoardPayload): void;
@@ -38,7 +38,7 @@ export function createTagManagerModal(
         .map(n => `<option value="${n.tag.id}">${'　'.repeat(n.depth)}${esc(n.tag.name)}</option>`)
     ].join('');
 
-    const defaultAdapter = currentBoard.config.defaultAdapter || 'antigravity';
+    const defaultAdapter = resolveDefaultAdapterName(currentBoard);
     const models = currentBoard.modelsByAdapter?.[defaultAdapter] || [];
     inDefaultModel.innerHTML = [
       '<option value="">（不指定 / 继承父级或全局默认）</option>',

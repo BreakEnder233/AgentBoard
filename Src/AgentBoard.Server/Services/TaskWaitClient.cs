@@ -171,7 +171,7 @@ public static class TaskWaitClient
                                 string storagePath = att.TryGetProperty("storagePath", out JsonElement spEl) ? (spEl.GetString() ?? string.Empty) : string.Empty;
                                 bool isImg = att.TryGetProperty("isImage", out JsonElement imgEl) && imgEl.ValueKind == JsonValueKind.True;
                                 string kindLabel = isImg ? "图片" : "文件";
-                                Console.WriteLine($"  - 附件[{kindLabel}] {fileName} -> {storagePath}（可直接用 read_file 查看）");
+                                Console.WriteLine($"  - 附件[{kindLabel}] {fileName} -> {storagePath}（可直接用文件读取工具查看）");
                             }
                         }
                     }

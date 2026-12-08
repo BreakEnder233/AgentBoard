@@ -4,6 +4,7 @@ using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Paseo;
+using AgentBoard.Adapters.RemoteBridge;
 using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
@@ -190,6 +191,16 @@ builder.Services.AddHttpClient(AdapterConsts.ADAPTER_ANTIGRAVITY, client =>
     client.Timeout = TimeSpan.FromSeconds(AdapterConsts.HTTP_TIMEOUT_SECONDS);
 });
 
+builder.Services.AddHttpClient(AdapterConsts.REMOTE_BRIDGE_HTTP_CLIENT_NAME, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(AdapterConsts.HTTP_TIMEOUT_SECONDS);
+});
+
+string remoteBridgeStorePath = Path.Combine(
+    Path.GetDirectoryName(databasePath) ?? repoRoot,
+    AdapterConsts.REMOTE_BRIDGE_STORE_FILE_NAME);
+builder.Services.AddSingleton(_ => new RemoteBridgeConnectionStore(remoteBridgeStorePath));
+
 builder.Services.AddSingleton<IHarnessAdapter>(sp =>
 {
     IHttpClientFactory factory = sp.GetRequiredService<IHttpClientFactory>();
@@ -223,6 +234,8 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
 builder.Services.AddSingleton<ModelCatalogService>();
+builder.Services.AddSingleton<AdapterPromptProfileResolver>();
+builder.Services.AddSingleton<BoardMcpAdapterHandler>();
 builder.Services.AddSingleton<SessionWakeHub>();
 builder.Services.AddSingleton<CollaborationWaitHub>();
 builder.Services.AddSingleton<MergeWaitHub>();
@@ -239,6 +252,7 @@ WebApplication app = builder.Build();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapBoardApi();
+app.MapAdapterApi();
 app.MapTagAndModelApi();
 app.MapScheduledTaskApi();
 app.MapPerformancePlanApi();
@@ -246,6 +260,15 @@ app.MapCollaborationApi();
 app.MapAttachmentApi();
 app.MapTestQueueApi();
 app.MapMcpEndpoints();
+
+// 恢复已持久化的远程插件桥接适配器（初始 IsAvailable=false，由后台异步探活确认可用后再放行派发）。
+RestoreRemoteBridgeAdapters(
+    app.Services.GetRequiredService<RemoteBridgeConnectionStore>(),
+    app.Services.GetRequiredService<HarnessAdapterRegistry>(),
+    app.Services.GetRequiredService<IHttpClientFactory>(),
+    app.Services.GetRequiredService<BoardChangeNotifier>(),
+    app.Logger,
+    app.Lifetime.ApplicationStopping);
 
 // 尽早激活托管测试队列服务，使热更新前持久化的排队测试与代码树复用缓存立即恢复执行。
 _ = app.Services.GetRequiredService<TestExecutionQueueService>();
@@ -302,4 +325,72 @@ static string ResolveWebRootPath()
     }
 
     return Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
+}
+
+static void RestoreRemoteBridgeAdapters(
+    RemoteBridgeConnectionStore bridgeStore,
+    HarnessAdapterRegistry adapterRegistry,
+    IHttpClientFactory httpClientFactory,
+    BoardChangeNotifier notifier,
+    ILogger logger,
+    CancellationToken applicationStopping)
+{
+    IReadOnlyList<RemoteBridgeRegistration> savedRegistrations = bridgeStore.GetAll();
+    List<RemoteBridgeHarnessAdapter> restored = [];
+
+    foreach (RemoteBridgeRegistration reg in savedRegistrations)
+    {
+        if (adapterRegistry.IsBuiltIn(reg.AdapterName))
+        {
+            continue;
+        }
+
+        try
+        {
+            RemoteBridgeHarnessAdapter adapter = new(reg, httpClientFactory, initiallyAvailable: false);
+            adapterRegistry.RegisterOrUpdateDynamic(adapter);
+            restored.Add(adapter);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "恢复远程插件适配器 {AdapterName} 失败，已跳过。", reg.AdapterName);
+        }
+    }
+
+    if (restored.Count == 0)
+    {
+        return;
+    }
+
+    _ = Task.Run(async () =>
+    {
+        foreach (RemoteBridgeHarnessAdapter adapter in restored)
+        {
+            if (applicationStopping.IsCancellationRequested)
+            {
+                break;
+            }
+
+            try
+            {
+                AgentBoard.Adapters.Models.HarnessProbeResult probe = await adapter
+                    .ProbeAsync(clearOnFailure: false, applicationStopping)
+                    .ConfigureAwait(false);
+                if (probe.Connected)
+                {
+                    bridgeStore.Upsert(adapter.GetRegistrationSnapshot());
+                    notifier.NotifyChanged($"adapter_restored:{adapter.Name}");
+                    logger.LogInformation("已恢复远程插件适配器 {AdapterName}（可用，模型数：{ModelCount}）", adapter.Name, probe.SyncedModelCount);
+                }
+                else
+                {
+                    logger.LogInformation("远程插件适配器 {AdapterName} 暂未在线（已保留注册记录）：{Message}", adapter.Name, probe.Message);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "启动探测远程插件适配器 {AdapterName} 时发生异常。", adapter.Name);
+            }
+        }
+    }, CancellationToken.None);
 }

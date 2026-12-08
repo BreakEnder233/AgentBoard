@@ -6,10 +6,12 @@ import {
 import type { BoardTransport } from './transport';
 import type {
   AdapterModelOption,
+  AdapterModelsRefreshResult,
   AntigravityProbeResult,
   ArchivedTasksPage,
   BoardPayload,
   FastForwardMainResult,
+  HarnessProbeResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
   PerformancePlanSnapshot,
@@ -415,6 +417,20 @@ export class McpBoardTransport implements BoardTransport {
       lsAddress: payload.lsAddress,
       csrfToken: payload.csrfToken,
       projectId: payload.projectId
+    });
+  }
+
+  probeAdapter(adapterName: string): Promise<HarnessProbeResult> {
+    return this.callTool<HarnessProbeResult>('board_manage_adapter', {
+      action: 'probe',
+      adapterName
+    });
+  }
+
+  refreshAdapterModels(adapterName: string): Promise<AdapterModelsRefreshResult> {
+    return this.callTool<AdapterModelsRefreshResult>('board_manage_adapter', {
+      action: 'refresh_models',
+      adapterName
     });
   }
 }

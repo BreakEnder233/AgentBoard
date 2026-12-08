@@ -1,9 +1,11 @@
 import type {
   AdapterModelOption,
+  AdapterModelsRefreshResult,
   AntigravityProbeResult,
   ArchivedTasksPage,
   BoardPayload,
   FastForwardMainResult,
+  HarnessProbeResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
   PerformancePlanSnapshot,
@@ -81,6 +83,8 @@ export interface BoardTransport {
   clearScheduleWarning(scheduleId: number): Promise<ScheduledTaskItem>;
   probeAntigravity(): Promise<AntigravityProbeResult>;
   connectAntigravity(payload: { lsAddress: string; csrfToken: string; projectId?: string }): Promise<AntigravityProbeResult>;
+  probeAdapter(adapterName: string): Promise<HarnessProbeResult>;
+  refreshAdapterModels(adapterName: string): Promise<AdapterModelsRefreshResult>;
 }
 
 function toQueryString(params: Record<string, unknown>): string {
@@ -437,6 +441,16 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<AntigravityProbeResult>('/api/adapters/antigravity/connect', {
       method: 'POST',
       body: JSON.stringify(payload)
+    });
+  }
+
+  probeAdapter(adapterName: string): Promise<HarnessProbeResult> {
+    return apiJson<HarnessProbeResult>(`/api/adapters/${encodeURIComponent(adapterName)}/probe`, { method: 'POST' });
+  }
+
+  refreshAdapterModels(adapterName: string): Promise<AdapterModelsRefreshResult> {
+    return apiJson<AdapterModelsRefreshResult>(`/api/adapters/${encodeURIComponent(adapterName)}/models/refresh`, {
+      method: 'POST'
     });
   }
 }

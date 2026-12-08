@@ -1,6 +1,6 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, ScheduledTaskItem } from '../types';
-import { STATUS_LABELS, buildFlatTagTree, describePrecheckOutcome, esc, formatTime, showToast } from '../utils';
+import { STATUS_LABELS, buildFlatTagTree, describePrecheckOutcome, esc, formatTime, resolveDefaultAdapterName, showToast } from '../utils';
 
 export interface ScheduleModalController {
   open(boardState: BoardPayload): void;
@@ -65,9 +65,10 @@ export function createScheduleModal(
 
   const populateSelectors = (preferredAdapter?: string, preferredModel?: string, preferredPreset?: string) => {
     if (!currentBoard) return;
-    const adapterNames = [...new Set([currentBoard.config.defaultAdapter, ...currentBoard.adapters.map(a => a.name)])];
+    const defaultAdapter = resolveDefaultAdapterName(currentBoard);
+    const adapterNames = [...new Set([defaultAdapter, ...currentBoard.adapters.map(a => a.name)].filter(Boolean))];
     inAdapter.innerHTML = adapterNames.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
-    const chosenAdapter = preferredAdapter || currentBoard.config.defaultAdapter || 'antigravity';
+    const chosenAdapter = preferredAdapter || defaultAdapter;
     inAdapter.value = chosenAdapter;
 
     populateModelsForAdapter(chosenAdapter, preferredModel);

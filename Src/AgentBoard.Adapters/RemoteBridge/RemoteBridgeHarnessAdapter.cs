@@ -1,0 +1,732 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Models;
+
+namespace AgentBoard.Adapters.RemoteBridge;
+
+/// <summary>
+/// 通用远程插件桥接适配器：通过标准本机 HTTP 协议对接外部宿主插件（如 DeepSeek Harness Desktop 插件）。
+/// </summary>
+public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdapter, IModelRefreshableHarnessAdapter
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly Lock _stateLock = new();
+    private RemoteBridgeRegistration _registration;
+    private IReadOnlyList<AdapterModelOption> _cachedModels;
+    private bool _isAvailable;
+    private string _statusSummary;
+
+    public RemoteBridgeHarnessAdapter(
+        RemoteBridgeRegistration registration,
+        IHttpClientFactory httpClientFactory,
+        bool initiallyAvailable = false)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        ArgumentNullException.ThrowIfNull(httpClientFactory);
+
+        string normalizedName = HarnessAdapterRegistry.ValidateDynamicAdapterName(registration.AdapterName);
+        string normalizedUrl = RemoteBridgeUrlValidator.NormalizeAndValidate(registration.BaseUrl);
+
+        _httpClientFactory = httpClientFactory;
+        _registration = new RemoteBridgeRegistration
+        {
+            AdapterName = normalizedName,
+            DisplayName = string.IsNullOrWhiteSpace(registration.DisplayName) ? normalizedName : registration.DisplayName.Trim(),
+            BaseUrl = normalizedUrl,
+            AuthToken = string.IsNullOrWhiteSpace(registration.AuthToken) ? null : registration.AuthToken.Trim(),
+            OpenHintTemplate = string.IsNullOrWhiteSpace(registration.OpenHintTemplate) ? null : registration.OpenHintTemplate.Trim(),
+            Models = NormalizeModels(normalizedName, registration.Models),
+            RegisteredAtUtc = registration.RegisteredAtUtc == default ? DateTimeOffset.UtcNow : registration.RegisteredAtUtc,
+            LastSeenAtUtc = registration.LastSeenAtUtc == default ? DateTimeOffset.UtcNow : registration.LastSeenAtUtc
+        };
+        _cachedModels = _registration.Models.ToList();
+        _isAvailable = initiallyAvailable;
+        _statusSummary = initiallyAvailable
+            ? $"已连接远程插件（{_registration.BaseUrl}）"
+            : $"待检测远程插件连通性（{_registration.BaseUrl}）";
+    }
+
+    public string Name => _registration.AdapterName;
+
+    public bool IsAvailable
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _isAvailable;
+            }
+        }
+    }
+
+    public string StatusSummary
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _statusSummary;
+            }
+        }
+    }
+
+    public HarnessCapabilities Capabilities
+    {
+        get
+        {
+            string displayName;
+            lock (_stateLock)
+            {
+                displayName = _registration.DisplayName;
+            }
+
+            return new HarnessCapabilities
+            {
+                DisplayName = displayName,
+                TransportKind = Enum_HarnessTransportKind.RemoteBridge,
+                SupportsLiveProbe = true,
+                SupportsConnectionConfig = false,
+                SupportsDynamicModelSync = true,
+                PromptProfile = HarnessPromptProfile.Generic
+            };
+        }
+    }
+
+    public RemoteBridgeRegistration GetRegistrationSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return new RemoteBridgeRegistration
+            {
+                AdapterName = _registration.AdapterName,
+                DisplayName = _registration.DisplayName,
+                BaseUrl = _registration.BaseUrl,
+                AuthToken = _registration.AuthToken,
+                OpenHintTemplate = _registration.OpenHintTemplate,
+                Models = _cachedModels.ToList(),
+                RegisteredAtUtc = _registration.RegisteredAtUtc,
+                LastSeenAtUtc = _registration.LastSeenAtUtc
+            };
+        }
+    }
+
+    public void UpdateRegistration(RemoteBridgeRegistration registration, bool markAvailable = true)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        string normalizedUrl = RemoteBridgeUrlValidator.NormalizeAndValidate(registration.BaseUrl);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        lock (_stateLock)
+        {
+            List<AdapterModelOption> normalizedModels = NormalizeModels(_registration.AdapterName, registration.Models);
+            _registration = new RemoteBridgeRegistration
+            {
+                AdapterName = _registration.AdapterName,
+                DisplayName = string.IsNullOrWhiteSpace(registration.DisplayName) ? _registration.DisplayName : registration.DisplayName.Trim(),
+                BaseUrl = normalizedUrl,
+                AuthToken = string.IsNullOrWhiteSpace(registration.AuthToken) ? null : registration.AuthToken.Trim(),
+                OpenHintTemplate = string.IsNullOrWhiteSpace(registration.OpenHintTemplate) ? null : registration.OpenHintTemplate.Trim(),
+                Models = normalizedModels.Count > 0 ? normalizedModels : _cachedModels.ToList(),
+                RegisteredAtUtc = _registration.RegisteredAtUtc,
+                LastSeenAtUtc = now
+            };
+
+            if (normalizedModels.Count > 0)
+            {
+                _cachedModels = normalizedModels;
+            }
+
+            _isAvailable = markAvailable;
+            _statusSummary = markAvailable
+                ? $"已连接远程插件（{_registration.BaseUrl}）"
+                : $"待检测远程插件连通性（{_registration.BaseUrl}）";
+        }
+    }
+
+    public IReadOnlyList<AdapterModelOption> GetBuiltInModels()
+    {
+        lock (_stateLock)
+        {
+            return _cachedModels;
+        }
+    }
+
+    public async Task<HarnessProbeResult> ProbeAsync(bool clearOnFailure, CancellationToken cancellationToken)
+    {
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(AdapterConsts.REMOTE_BRIDGE_PROBE_TIMEOUT_SECONDS));
+
+        try
+        {
+            using HttpRequestMessage request = CreateRequest(HttpMethod.Get, snapshot, AdapterConsts.REMOTE_BRIDGE_PATH_HEALTH);
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+            string body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                string failSummary = $"远程插件探活失败（HTTP {(int)response.StatusCode}，{snapshot.BaseUrl}）";
+                MarkOffline(failSummary);
+                return new HarnessProbeResult
+                {
+                    AdapterName = Name,
+                    Connected = false,
+                    StatusSummary = failSummary,
+                    Message = string.IsNullOrWhiteSpace(body) ? failSummary : $"{failSummary}：{body}",
+                    SyncedModelCount = GetBuiltInModels().Count,
+                    Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
+                };
+            }
+
+            List<AdapterModelOption>? parsedModels = TryParseModelsFromJson(Name, body);
+            string? remoteStatus = TryReadStringProperty(body, "statusSummary") ?? TryReadStringProperty(body, "message");
+            string okSummary = !string.IsNullOrWhiteSpace(remoteStatus)
+                ? remoteStatus
+                : $"已连接远程插件（{snapshot.BaseUrl}）";
+
+            int modelCount;
+            lock (_stateLock)
+            {
+                if (parsedModels is not null)
+                {
+                    _cachedModels = parsedModels;
+                }
+
+                _isAvailable = true;
+                _statusSummary = okSummary;
+                _registration = new RemoteBridgeRegistration
+                {
+                    AdapterName = _registration.AdapterName,
+                    DisplayName = _registration.DisplayName,
+                    BaseUrl = _registration.BaseUrl,
+                    AuthToken = _registration.AuthToken,
+                    OpenHintTemplate = _registration.OpenHintTemplate,
+                    Models = _cachedModels.ToList(),
+                    RegisteredAtUtc = _registration.RegisteredAtUtc,
+                    LastSeenAtUtc = DateTimeOffset.UtcNow
+                };
+                modelCount = _cachedModels.Count;
+            }
+
+            return new HarnessProbeResult
+            {
+                AdapterName = Name,
+                Connected = true,
+                StatusSummary = okSummary,
+                Message = okSummary,
+                SyncedModelCount = modelCount,
+                Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
+            };
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            string timeoutMsg = $"连接远程插件 {snapshot.BaseUrl} 超时（{AdapterConsts.REMOTE_BRIDGE_PROBE_TIMEOUT_SECONDS} 秒内未响应）。";
+            MarkOffline(timeoutMsg);
+            return new HarnessProbeResult
+            {
+                AdapterName = Name,
+                Connected = false,
+                StatusSummary = timeoutMsg,
+                Message = timeoutMsg,
+                SyncedModelCount = GetBuiltInModels().Count,
+                Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
+            };
+        }
+        catch (Exception ex)
+        {
+            string errMsg = $"无法连接到远程插件 {snapshot.BaseUrl}：{ex.Message}";
+            MarkOffline(errMsg);
+            return new HarnessProbeResult
+            {
+                AdapterName = Name,
+                Connected = false,
+                StatusSummary = errMsg,
+                Message = errMsg,
+                SyncedModelCount = GetBuiltInModels().Count,
+                Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
+            };
+        }
+    }
+
+    public async Task<IReadOnlyList<AdapterModelOption>> RefreshModelsAsync(CancellationToken cancellationToken)
+    {
+        _ = await ProbeAsync(clearOnFailure: false, cancellationToken).ConfigureAwait(false);
+        return GetBuiltInModels();
+    }
+
+    public async Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+    {
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        Dictionary<string, object?> payload = new()
+        {
+            ["taskId"] = request.Task.Id,
+            ["sessionTitle"] = request.SessionTitle,
+            ["prompt"] = request.Prompt,
+            ["model"] = request.Task.Model,
+            ["executionMode"] = request.ExecutionMode.ToString(),
+            ["worktreePath"] = request.WorktreePath,
+            ["tags"] = request.Tags
+        };
+
+        using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS, payload);
+        using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+        string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"远程插件 {Name} 启动会话失败（HTTP {(int)response.StatusCode}）：{body}");
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        JsonElement root = doc.RootElement;
+        string? sessionId = TryGetString(root, "sessionId") ?? TryGetString(root, "id");
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidOperationException($"远程插件 {Name} 启动会话未返回有效的 sessionId。");
+        }
+
+        string sessionTitle = TryGetString(root, "sessionTitle") ?? request.SessionTitle;
+        string? openHint = TryGetString(root, "openHint");
+        return new AdapterLaunchResult
+        {
+            SessionId = sessionId.Trim(),
+            SessionTitle = sessionTitle,
+            OpenHint = string.IsNullOrWhiteSpace(openHint) ? BuildSessionOpenHint(sessionId.Trim()) : openHint.Trim()
+        };
+    }
+
+    public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.Unknown,
+                OpenHint = BuildSessionOpenHint(sessionId)
+            };
+        }
+
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(sessionId.Trim())}";
+        using HttpRequestMessage httpRequest = CreateRequest(HttpMethod.Get, snapshot, path);
+        using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.NotFound,
+                OpenHint = BuildSessionOpenHint(sessionId)
+            };
+        }
+
+        string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            return new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.Unknown,
+                Summary = $"HTTP {(int)response.StatusCode}",
+                OpenHint = BuildSessionOpenHint(sessionId)
+            };
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+        JsonElement root = doc.RootElement;
+        string? rawState = TryGetString(root, "runState") ?? TryGetString(root, "status") ?? TryGetString(root, "state");
+        string? title = TryGetString(root, "title") ?? TryGetString(root, "sessionTitle");
+        string? summary = TryGetString(root, "summary") ?? rawState;
+        string? openHint = TryGetString(root, "openHint");
+        DateTimeOffset? updateTimeUtc = TryParseTimestamp(
+            TryGetString(root, "updateTimeUtc") ?? TryGetString(root, "updatedAt"));
+
+        return new AdapterSessionStatus
+        {
+            RunState = MapRunState(rawState),
+            Title = title,
+            Summary = summary,
+            OpenHint = string.IsNullOrWhiteSpace(openHint) ? BuildSessionOpenHint(sessionId) : openHint.Trim(),
+            UpdateTimeUtc = updateTimeUtc
+        };
+    }
+
+    public async Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(sessionId.Trim())}/cancel";
+        try
+        {
+            using HttpRequestMessage httpRequest = CreateRequest(HttpMethod.Post, snapshot, path);
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(sessionId.Trim())}/archive";
+        try
+        {
+            using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, path, new { archived });
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<IReadOnlyList<string>> ListTaskSessionIdsAsync(long taskId, CancellationToken cancellationToken)
+    {
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}?taskId={taskId}";
+        try
+        {
+            using HttpRequestMessage httpRequest = CreateRequest(HttpMethod.Get, snapshot, path);
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return [];
+            }
+
+            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            return ParseSessionIdList(body);
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    public async Task<bool> MarkSessionMergedAsync(
+        string sessionId,
+        long taskId,
+        string? currentTitle,
+        string mergedCommitHash,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(sessionId.Trim())}/merged";
+        try
+        {
+            object payload = new { taskId, currentTitle, mergedCommitHash };
+            using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, path, payload);
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public string BuildSessionOpenHint(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return string.Empty;
+        }
+
+        string? template;
+        lock (_stateLock)
+        {
+            template = _registration.OpenHintTemplate;
+        }
+
+        if (!string.IsNullOrWhiteSpace(template))
+        {
+            return template.Replace("{sessionId}", sessionId.Trim(), StringComparison.Ordinal);
+        }
+
+        return $"{Name}://{sessionId.Trim()}";
+    }
+
+    private HttpClient CreateHttpClient()
+    {
+        return _httpClientFactory.CreateClient(AdapterConsts.REMOTE_BRIDGE_HTTP_CLIENT_NAME);
+    }
+
+    private static HttpRequestMessage CreateRequest(HttpMethod method, RemoteBridgeRegistration snapshot, string relativePath)
+    {
+        string url = $"{snapshot.BaseUrl}{relativePath}";
+        HttpRequestMessage request = new(method, url);
+        if (!string.IsNullOrWhiteSpace(snapshot.AuthToken))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", snapshot.AuthToken);
+        }
+
+        return request;
+    }
+
+    private static HttpRequestMessage CreateJsonRequest(HttpMethod method, RemoteBridgeRegistration snapshot, string relativePath, object payload)
+    {
+        HttpRequestMessage request = CreateRequest(method, snapshot, relativePath);
+        string json = JsonSerializer.Serialize(payload, JsonOptions);
+        request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        return request;
+    }
+
+    private void MarkOffline(string summary)
+    {
+        lock (_stateLock)
+        {
+            _isAvailable = false;
+            _statusSummary = summary;
+        }
+    }
+
+    private static List<AdapterModelOption> NormalizeModels(string adapterName, IEnumerable<AdapterModelOption>? models)
+    {
+        List<AdapterModelOption> result = [];
+        if (models is null)
+        {
+            return result;
+        }
+
+        int order = 0;
+        foreach (AdapterModelOption item in models)
+        {
+            if (string.IsNullOrWhiteSpace(item.ModelId))
+            {
+                continue;
+            }
+
+            string id = item.ModelId.Trim();
+            result.Add(new AdapterModelOption
+            {
+                AdapterName = adapterName,
+                ModelId = id,
+                DisplayName = string.IsNullOrWhiteSpace(item.DisplayName) ? id : item.DisplayName.Trim(),
+                Description = item.Description?.Trim() ?? string.Empty,
+                Source = string.IsNullOrWhiteSpace(item.Source) ? AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE : item.Source.Trim(),
+                IsCustom = false,
+                SortOrder = item.SortOrder > 0 ? item.SortOrder : order++
+            });
+        }
+
+        return result;
+    }
+
+    private static List<AdapterModelOption>? TryParseModelsFromJson(string adapterName, string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("models", out JsonElement modelsEl) ||
+                modelsEl.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            List<AdapterModelOption> models = [];
+            int order = 0;
+            foreach (JsonElement item in modelsEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    string? rawId = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(rawId))
+                    {
+                        string id = rawId.Trim();
+                        models.Add(new AdapterModelOption
+                        {
+                            AdapterName = adapterName,
+                            ModelId = id,
+                            DisplayName = id,
+                            Description = string.Empty,
+                            Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
+                            IsCustom = false,
+                            SortOrder = order++
+                        });
+                    }
+                    continue;
+                }
+
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                string? modelId = TryGetString(item, "modelId") ?? TryGetString(item, "id");
+                if (string.IsNullOrWhiteSpace(modelId))
+                {
+                    continue;
+                }
+
+                string idTrimmed = modelId.Trim();
+                models.Add(new AdapterModelOption
+                {
+                    AdapterName = adapterName,
+                    ModelId = idTrimmed,
+                    DisplayName = TryGetString(item, "displayName") ?? TryGetString(item, "name") ?? idTrimmed,
+                    Description = TryGetString(item, "description") ?? string.Empty,
+                    Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
+                    IsCustom = false,
+                    SortOrder = order++
+                });
+            }
+
+            return models;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<string> ParseSessionIdList(string body)
+    {
+        List<string> ids = [];
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return ids;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            JsonElement target = doc.RootElement;
+            if (target.ValueKind == JsonValueKind.Object)
+            {
+                if (target.TryGetProperty("sessionIds", out JsonElement idsEl) && idsEl.ValueKind == JsonValueKind.Array)
+                {
+                    target = idsEl;
+                }
+                else if (target.TryGetProperty("sessions", out JsonElement sessionsEl) && sessionsEl.ValueKind == JsonValueKind.Array)
+                {
+                    target = sessionsEl;
+                }
+            }
+
+            if (target.ValueKind != JsonValueKind.Array)
+            {
+                return ids;
+            }
+
+            foreach (JsonElement item in target.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    string? raw = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(raw))
+                    {
+                        ids.Add(raw.Trim());
+                    }
+                }
+                else if (item.ValueKind == JsonValueKind.Object)
+                {
+                    string? id = TryGetString(item, "sessionId") ?? TryGetString(item, "id");
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        ids.Add(id.Trim());
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 忽略非法 JSON。
+        }
+
+        return ids;
+    }
+
+    private static Enum_SessionRunState MapRunState(string? rawState)
+    {
+        if (string.IsNullOrWhiteSpace(rawState))
+        {
+            return Enum_SessionRunState.Unknown;
+        }
+
+        return rawState.Trim().ToLowerInvariant() switch
+        {
+            "idle" or "waiting" => Enum_SessionRunState.Idle,
+            "running" or "active" or "working" => Enum_SessionRunState.Running,
+            "cancelling" or "stopping" => Enum_SessionRunState.Cancelling,
+            "exited" or "completed" or "done" or "failed" or "error" or "closed" or "archived" => Enum_SessionRunState.Exited,
+            "notfound" or "not_found" => Enum_SessionRunState.NotFound,
+            _ => Enum_SessionRunState.Unknown
+        };
+    }
+
+    private static string? TryReadStringProperty(string body, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                ? TryGetString(doc.RootElement, propertyName)
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? TryGetString(JsonElement element, string propertyName)
+    {
+        return element.TryGetProperty(propertyName, out JsonElement prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
+    }
+
+    private static DateTimeOffset? TryParseTimestamp(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        return DateTimeOffset.TryParse(
+            raw,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out DateTimeOffset parsed)
+            ? parsed
+            : null;
+    }
+}

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -20,6 +21,7 @@ internal sealed class BoardMcpCollaborationHandler
     private readonly CollaborationWaitHub? _collabWaitHub;
     private readonly ScheduledTaskService? _scheduledTaskService;
     private readonly TestExecutionQueueService? _testQueueService;
+    private readonly AdapterPromptProfileResolver? _promptProfileResolver;
 
     public BoardMcpCollaborationHandler(
         TaskBoardService boardService,
@@ -30,7 +32,8 @@ internal sealed class BoardMcpCollaborationHandler
         ModelCatalogService? modelCatalog,
         CollaborationWaitHub? collabWaitHub,
         ScheduledTaskService? scheduledTaskService = null,
-        TestExecutionQueueService? testQueueService = null)
+        TestExecutionQueueService? testQueueService = null,
+        AdapterPromptProfileResolver? promptProfileResolver = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -41,6 +44,7 @@ internal sealed class BoardMcpCollaborationHandler
         _collabWaitHub = collabWaitHub;
         _scheduledTaskService = scheduledTaskService;
         _testQueueService = testQueueService;
+        _promptProfileResolver = promptProfileResolver;
     }
 
     public object HandleManageTags(JsonElement args)
@@ -119,6 +123,11 @@ internal sealed class BoardMcpCollaborationHandler
         string dllPath = typeof(BoardMcpCollaborationHandler).Assembly.Location.Replace('\\', '/');
         string serverUrl = $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
         string waitCommand = $"dotnet \"{dllPath}\" --wait-collab {updated.Id} --server-url {serverUrl}";
+        HarnessPromptProfile profile = _promptProfileResolver?.ResolveForAdapter(updated.AdapterName) ?? HarnessPromptProfile.Generic;
+        string instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
+            profile,
+            "waitCommand",
+            "目标工单完成/异常、收到信箱消息、用户强制唤醒或达到超时上限时将自动唤醒并吐出所有未读消息。");
 
         return new
         {
@@ -128,7 +137,7 @@ internal sealed class BoardMcpCollaborationHandler
             waitMode = updated.WaitMode.ToString(),
             updated.WaitTimeoutAtUtc,
             waitCommand,
-            instruction = "请立即以非守护后台命令运行 waitCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗休眠。目标工单完成/异常、收到信箱消息、用户强制唤醒或达到超时上限时将自动唤醒并吐出所有未读消息。等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮。"
+            instruction
         };
     }
 

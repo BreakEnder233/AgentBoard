@@ -1,6 +1,6 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, TagItem, TaskAttachment, TaskItem } from '../types';
-import { STATUS_LABELS, buildFlatTagTree, esc, showToast } from '../utils';
+import { STATUS_LABELS, buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
 import {
   bindAttachmentInteractions,
   extractFilesFromClipboard,
@@ -301,7 +301,7 @@ export function createTaskModal(
   const populateCommon = (boardState: BoardPayload, selfId: number | null, selectedParentId: number | null, selectedAdapter: string, selectedModel: string, selectedPreset: string) => {
     currentBoard = boardState;
     inAdapter.innerHTML = boardState.adapters
-      .map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
+      .map(a => `<option value="${esc(a.name)}">${esc(a.displayName || a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
       .join('');
     inAdapter.value = selectedAdapter;
 
@@ -350,7 +350,7 @@ export function createTaskModal(
       boardState,
       null,
       presetParentId,
-      boardState.config.defaultAdapter || 'antigravity',
+      resolveDefaultAdapterName(boardState),
       boardState.config.defaultModel || 'pro',
       'default'
     );

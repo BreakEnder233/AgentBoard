@@ -211,6 +211,26 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_manage_adapter",
+                description = "列出全部运行环境适配器，或对指定适配器执行连通性探活、连接配置与模型列表刷新。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "list", "probe", "connect", "refresh_models" }, description = "操作类型（默认 list）" },
+                        adapterName = new { type = "string", description = "目标适配器名称（probe/connect/refresh_models 必填）" },
+                        address = new { type = "string", description = "连接地址（connect 时使用，也兼容 lsAddress）" },
+                        token = new { type = "string", description = "连接令牌（connect 时使用，也兼容 csrfToken）" },
+                        lsAddress = new { type = "string" },
+                        csrfToken = new { type = "string" },
+                        projectId = new { type = "string" },
+                        environmentId = new { type = "string" }
+                    }
+                }
+            },
+            new
+            {
                 name = "board_manage_antigravity",
                 description = "探活重连或手动配置 Antigravity 连接信息（供看板界面调用）。",
                 inputSchema = new
@@ -279,10 +299,10 @@ public static class McpToolCatalog
                         dependencyIds = new { type = "array", items = new { type = "integer" }, description = "前置工单编号列表（建单前先核对现有未完成工单，将存在强依赖或同一模块冲突风险的工单加入此处）" },
                         tagIds = new { type = "array", items = new { type = "integer" }, description = "工单类型标签 ID 列表" },
                         attachmentIds = new { type = "array", items = new { type = "string" }, description = "已上传的附件 ID 列表" },
-                        attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本机图片或文件附件路径列表（支持绝对路径或相对仓库路径，自动复制入库并在子会话启动提示词中注入本地路径供 read_file 读取）" },
+                        attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本机图片或文件附件路径列表（支持绝对路径或相对仓库路径，自动复制入库并在子会话启动提示词中注入本地路径供文件读取工具读取）" },
                         publishImmediately = new { type = "boolean", description = "true=立即发布进入调度；false=先存草稿用于设置依赖，依赖配置完毕后默认应调用 board_publish_task 正式派发（除非用户明确要求保留草稿）" },
-                        adapterName = new { type = "string", description = "可选运行环境名（默认 antigravity）" },
-                        model = new { type = "string", description = "可选模型档位或 ID（如 pro/flash/flash_lite）" },
+                        adapterName = new { type = "string", description = "可选运行环境适配器名称（留空则使用看板默认适配器）" },
+                        model = new { type = "string", description = "可选模型 ID 或档位（可通过 board_list_models 查询各适配器可用模型）" },
                         verifyPreset = new { type = "string", description = "可选验证预设（default/skip 或项目自定义预设名）" }
                     }
                 }
@@ -406,7 +426,7 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         sessionId = new { type = "string" },
                         sessionTitle = new { type = "string" },
-                        wakeExistingSession = new { type = "boolean", description = "默认 false（推荐，子单完成后自动拉起轻量化收尾会话，避免 30 分钟空闲唤醒耗费冷缓存）；true 表示沿用旧的原会话长挂等待唤醒模式" }
+                        wakeExistingSession = new { type = "boolean", description = "默认 false（推荐，子单完成后自动拉起轻量化收尾会话，避免长时间挂起触发空闲唤醒消耗冷缓存）；true 表示沿用旧的原会话长挂等待唤醒模式" }
                     }
                 }
             },
@@ -617,7 +637,7 @@ public static class McpToolCatalog
                         targetTaskId = new { type = "integer", description = "接收消息的目标工单编号" },
                         content = new { type = "string", description = "消息正文（当附带附件时可省略）" },
                         attachmentIds = new { type = "array", items = new { type = "string" }, description = "已上传的附件 ID 列表" },
-                        attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本机图片或文件附件路径列表（自动复制入库，接收方可直接用 read_file 读取返回的 storagePath）" },
+                        attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本机图片或文件附件路径列表（自动复制入库，接收方可直接用文件读取工具读取返回的 storagePath）" },
                         fromTaskId = new { type = "integer", description = "发送方工单编号（可选）" },
                         fromSessionId = new { type = "string", description = "发送方会话 ID（可选）" },
                         senderRole = new { type = "string", @enum = new[] { "User", "Agent", "System" } },

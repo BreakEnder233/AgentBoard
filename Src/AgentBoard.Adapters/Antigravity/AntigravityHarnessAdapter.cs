@@ -8,7 +8,7 @@ using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Antigravity;
 
-public sealed class AntigravityHarnessAdapter : IHarnessAdapter
+public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdapter, IConfigurableHarnessAdapter
 {
     private readonly AntigravityConnectionStore _connectionStore;
     private readonly HttpClient _httpClient;
@@ -20,6 +20,16 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
     }
 
     public string Name => AdapterConsts.ADAPTER_ANTIGRAVITY;
+
+    public HarnessCapabilities Capabilities { get; } = new()
+    {
+        DisplayName = AdapterConsts.DISPLAY_NAME_ANTIGRAVITY,
+        TransportKind = Enum_HarnessTransportKind.NativeRpc,
+        SupportsLiveProbe = true,
+        SupportsConnectionConfig = true,
+        SupportsDynamicModelSync = false,
+        PromptProfile = HarnessPromptProfile.Antigravity
+    };
 
     public bool IsAvailable => _connectionStore.GetSnapshot().IsConfigured;
 
@@ -541,6 +551,43 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter
             ProjectId = candidate.ProjectId,
             StatusSummary = StatusSummary,
             Message = $"已成功连接 Antigravity（{candidate.LsAddress}）"
+        };
+    }
+
+    public async Task<HarnessProbeResult> ProbeAsync(bool clearOnFailure, CancellationToken cancellationToken)
+    {
+        AntigravityProbeResult result = await ProbeConnectionAsync(clearOnFailure, cancellationToken).ConfigureAwait(false);
+        return ToHarnessProbeResult(result);
+    }
+
+    public async Task<HarnessProbeResult> ConnectAsync(HarnessConnectionRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        AntigravityProbeResult result = await ConnectAndProbeAsync(
+            request.Address,
+            request.Token,
+            request.ProjectId,
+            request.EnvironmentId,
+            cancellationToken).ConfigureAwait(false);
+        return ToHarnessProbeResult(result);
+    }
+
+    private HarnessProbeResult ToHarnessProbeResult(AntigravityProbeResult result)
+    {
+        Dictionary<string, string> details = new()
+        {
+            ["lsAddress"] = result.LsAddress,
+            ["projectId"] = result.ProjectId
+        };
+
+        return new HarnessProbeResult
+        {
+            AdapterName = Name,
+            Connected = result.Connected,
+            StatusSummary = result.StatusSummary,
+            Message = result.Message,
+            SyncedModelCount = _connectionStore.GetSyncedModels().Count,
+            Details = details
         };
     }
 

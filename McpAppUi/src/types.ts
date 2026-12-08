@@ -20,6 +20,34 @@ export interface AdapterModelOption {
   sortOrder: number;
 }
 
+export interface AdapterCapabilities {
+  supportsLiveProbe: boolean;
+  supportsConnectionConfig: boolean;
+  supportsDynamicModelSync: boolean;
+}
+
+export interface AdapterStatusItem {
+  name: string;
+  isAvailable: boolean;
+  statusSummary: string;
+  displayName?: string;
+  transportKind?: string;
+  capabilities?: AdapterCapabilities;
+}
+
+export interface HarnessProbeResult {
+  adapterName?: string;
+  connected: boolean;
+  statusSummary: string;
+  message: string;
+  syncedModelCount?: number;
+}
+
+export interface AdapterModelsRefreshResult {
+  adapterName: string;
+  models: AdapterModelOption[];
+}
+
 export interface AntigravityProbeResult {
   connected: boolean;
   lsAddress: string;
@@ -332,7 +360,7 @@ export interface BoardPayload {
     sessionActivities?: Record<string, SessionActivityStatus>;
     generatedAtUtc: string;
   };
-  adapters: Array<{ name: string; isAvailable: boolean; statusSummary: string }>;
+  adapters: AdapterStatusItem[];
   modelsByAdapter: Record<string, AdapterModelOption[]>;
   connectedWaiterTaskIds?: number[];
   connectedCollabWaiterTaskIds?: number[];

@@ -52,11 +52,23 @@ public sealed class BoardSnapshotPayloadBuilder
         MergeQueueSnapshot mergeQueue = BuildMergeQueueSnapshot(testQueue);
         PerformancePlanSnapshot? performancePlan = _performancePlanService?.GetSnapshot();
 
-        var adapters = _adapterRegistry.GetAll().Select(adapter => new
+        var adapters = _adapterRegistry.GetAll().Select(adapter =>
         {
-            name = adapter.Name,
-            isAvailable = adapter.IsAvailable,
-            statusSummary = adapter.StatusSummary
+            Adapters.Models.HarnessCapabilities caps = adapter.Capabilities;
+            return new
+            {
+                name = adapter.Name,
+                displayName = string.IsNullOrWhiteSpace(caps.DisplayName) ? adapter.Name : caps.DisplayName,
+                transportKind = caps.TransportKind.ToString(),
+                isAvailable = adapter.IsAvailable,
+                statusSummary = adapter.StatusSummary,
+                capabilities = new
+                {
+                    supportsLiveProbe = caps.SupportsLiveProbe,
+                    supportsConnectionConfig = caps.SupportsConnectionConfig,
+                    supportsDynamicModelSync = caps.SupportsDynamicModelSync
+                }
+            };
         }).ToList();
 
         return new

@@ -153,6 +153,33 @@ export function mountBoardApp(transport: BoardTransport): void {
         return null;
       }
     },
+    onProbeAdapter: async (adapterName: string) => {
+      try {
+        const res = await transport.probeAdapter(adapterName);
+        const fallback = res.connected ? `${adapterName} 连接正常` : `${adapterName} 未连接`;
+        const synced = typeof res.syncedModelCount === 'number' && res.syncedModelCount > 0
+          ? `（已同步 ${res.syncedModelCount} 个模型）`
+          : '';
+        showToast(`${res.message || fallback}${synced}`);
+        await refreshAll(false, true);
+        return res;
+      } catch (err) {
+        showToast(`检测 ${adapterName} 连接失败：${(err as Error).message}`);
+        return null;
+      }
+    },
+    onRefreshAdapterModels: async (adapterName: string) => {
+      try {
+        const res = await transport.refreshAdapterModels(adapterName);
+        const count = res.models?.length ?? 0;
+        showToast(`已刷新 ${res.adapterName || adapterName} 模型列表（共 ${count} 个模型）`);
+        await refreshAll(false, true);
+        return res;
+      } catch (err) {
+        showToast(`刷新 ${adapterName} 模型失败：${(err as Error).message}`);
+        return null;
+      }
+    },
     onApplyPerformancePreset: async (presetId: string) => {
       try {
         const res = await transport.applyPerformancePreset(presetId, false);
@@ -250,6 +277,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     return JSON.stringify({
       snapshot: restSnapshot,
       adapters: payload.adapters,
+      modelsByAdapter: payload.modelsByAdapter,
       connectedWaiterTaskIds: payload.connectedWaiterTaskIds,
       connectedCollabWaiterTaskIds: payload.connectedCollabWaiterTaskIds,
       connectedMergeWaiterTaskIds: payload.connectedMergeWaiterTaskIds,

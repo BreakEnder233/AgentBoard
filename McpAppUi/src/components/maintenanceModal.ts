@@ -1,6 +1,6 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, OrphanWorktreeInfo } from '../types';
-import { esc, showToast } from '../utils';
+import { esc, resolveDefaultAdapterName, showToast } from '../utils';
 
 export interface MaintenanceModalController {
   open(boardState: BoardPayload): void;
@@ -28,7 +28,7 @@ export function createMaintenanceModal(
 
   const renderModels = () => {
     if (!currentBoard) return;
-    const adapter = modelAdapterSelect.value || currentBoard.config.defaultAdapter || 'antigravity';
+    const adapter = modelAdapterSelect.value || resolveDefaultAdapterName(currentBoard);
     const models = currentBoard.modelsByAdapter?.[adapter] || [];
     modelListEl.innerHTML = models.length > 0
       ? models.map(m => `
@@ -122,7 +122,7 @@ export function createMaintenanceModal(
     ev.preventDefault();
     void (async () => {
       try {
-        const adapter = modelAdapterSelect.value || currentBoard?.config.defaultAdapter || 'antigravity';
+        const adapter = modelAdapterSelect.value || resolveDefaultAdapterName(currentBoard);
         await transport.saveModel(adapter, modelIdInput.value.trim(), modelNameInput.value.trim(), modelDescInput.value.trim());
         modelForm.reset();
         showToast('模型选项已保存');
@@ -136,8 +136,9 @@ export function createMaintenanceModal(
   return {
     open(boardState: BoardPayload) {
       currentBoard = boardState;
+      const defaultAdapter = resolveDefaultAdapterName(boardState);
       modelAdapterSelect.innerHTML = boardState.adapters
-        .map(a => `<option value="${esc(a.name)}" ${a.name === boardState.config.defaultAdapter ? 'selected' : ''}>${esc(a.name)}</option>`)
+        .map(a => `<option value="${esc(a.name)}" ${a.name === defaultAdapter ? 'selected' : ''}>${esc(a.displayName || a.name)}</option>`)
         .join('');
       renderModels();
       modal.classList.remove('hidden');

@@ -8,7 +8,7 @@ using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Paseo;
 
-public sealed class PaseoHarnessAdapter : IHarnessAdapter
+public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdapter, IModelRefreshableHarnessAdapter
 {
     private readonly IPaseoCliRunner _cliRunner;
     private readonly PaseoModelResolver _modelResolver;
@@ -26,6 +26,16 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
     }
 
     public string Name => AdapterConsts.ADAPTER_PASEO;
+
+    public HarnessCapabilities Capabilities { get; } = new()
+    {
+        DisplayName = AdapterConsts.DISPLAY_NAME_PASEO,
+        TransportKind = Enum_HarnessTransportKind.LocalCli,
+        SupportsLiveProbe = true,
+        SupportsConnectionConfig = false,
+        SupportsDynamicModelSync = true,
+        PromptProfile = HarnessPromptProfile.Paseo
+    };
 
     public bool IsAvailable
     {
@@ -56,6 +66,42 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
     }
 
     public IReadOnlyList<AdapterModelOption> GetBuiltInModels() => _modelResolver.GetBuiltInModels();
+
+    public async Task<HarnessProbeResult> ProbeAsync(bool clearOnFailure, CancellationToken cancellationToken)
+    {
+        if (!_cliRunner.IsCliInstalled)
+        {
+            string notInstalled = "未找到 paseo CLI（请安装 Paseo Desktop 或将 paseo 加入 PATH）";
+            return new HarnessProbeResult
+            {
+                AdapterName = Name,
+                Connected = false,
+                StatusSummary = notInstalled,
+                Message = notInstalled,
+                SyncedModelCount = 0
+            };
+        }
+
+        DaemonProbeSnapshot snapshot = await ExecuteDaemonProbeAsync(cancellationToken).ConfigureAwait(false);
+        lock (_probeLock)
+        {
+            _cachedProbe = snapshot;
+        }
+
+        return new HarnessProbeResult
+        {
+            AdapterName = Name,
+            Connected = snapshot.IsReady,
+            StatusSummary = snapshot.Summary,
+            Message = snapshot.Summary,
+            SyncedModelCount = GetBuiltInModels().Count
+        };
+    }
+
+    public Task<IReadOnlyList<AdapterModelOption>> RefreshModelsAsync(CancellationToken cancellationToken)
+    {
+        return _modelResolver.ForceRefreshModelsAsync(cancellationToken);
+    }
 
     public async Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
     {
@@ -353,12 +399,16 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter
 
     private DaemonProbeSnapshot ExecuteDaemonProbe()
     {
+        return ExecuteDaemonProbeAsync(CancellationToken.None).GetAwaiter().GetResult();
+    }
+
+    private async Task<DaemonProbeSnapshot> ExecuteDaemonProbeAsync(CancellationToken cancellationToken)
+    {
         try
         {
-            PaseoCliResult result = _cliRunner
-                .RunAsync(["daemon", "status", "--json"], workingDirectory: null, CancellationToken.None)
-                .GetAwaiter()
-                .GetResult();
+            PaseoCliResult result = await _cliRunner
+                .RunAsync(["daemon", "status", "--json"], workingDirectory: null, cancellationToken)
+                .ConfigureAwait(false);
 
             if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.StdOut))
             {

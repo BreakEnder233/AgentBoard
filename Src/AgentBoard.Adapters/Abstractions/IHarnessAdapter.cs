@@ -8,6 +8,7 @@ public interface IHarnessAdapter
     string Name { get; }
     bool IsAvailable { get; }
     string StatusSummary { get; }
+    HarnessCapabilities Capabilities => HarnessCapabilities.CreateDefault(Name);
 
     IReadOnlyList<AdapterModelOption> GetBuiltInModels() => [];
     Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken);

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
 using AgentBoard.Git.Models;
@@ -9,10 +10,14 @@ namespace AgentBoard.Server.Mcp;
 internal sealed class BoardMcpTestHandler
 {
     private readonly TestExecutionQueueService? _testQueueService;
+    private readonly AdapterPromptProfileResolver? _promptProfileResolver;
 
-    public BoardMcpTestHandler(TestExecutionQueueService? testQueueService)
+    public BoardMcpTestHandler(
+        TestExecutionQueueService? testQueueService,
+        AdapterPromptProfileResolver? promptProfileResolver = null)
     {
         _testQueueService = testQueueService;
+        _promptProfileResolver = promptProfileResolver;
     }
 
     public async Task<object> HandleRunTestsAsync(JsonElement args, CancellationToken cancellationToken)
@@ -50,6 +55,11 @@ internal sealed class BoardMcpTestHandler
             .ConfigureAwait(false);
         TestQueueSnapshot snapshot = queue.GetSnapshot();
         string waitTestCommand = BuildWaitTestCommand(record.RunId);
+        HarnessPromptProfile profile = _promptProfileResolver?.ResolveForTask(record.TaskId) ?? HarnessPromptProfile.Generic;
+        string instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
+            profile,
+            "waitTestCommand",
+            "测试排队并执行完毕后会自动唤醒并吐出完整结果与日志路径，切勿轮询或自行重复运行全量测试。");
 
         return new
         {
@@ -64,7 +74,7 @@ internal sealed class BoardMcpTestHandler
             queuedTestRuns = snapshot.QueuedCount,
             maxConcurrentTestRuns = snapshot.MaxConcurrentTestRuns,
             waitTestCommand,
-            instruction = "请立即以非守护后台命令运行 waitTestCommand（WaitMsBeforeAsync=500, IsDaemon=false）并结束本轮进入零消耗等待；测试排队并执行完毕后会自动唤醒并吐出完整结果与日志路径，切勿轮询或自行重复运行全量测试（等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具，直接结束本轮继续等待）。"
+            instruction
         };
     }
 

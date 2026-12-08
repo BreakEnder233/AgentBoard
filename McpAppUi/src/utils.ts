@@ -1,4 +1,14 @@
-import type { FilterState, TagItem } from './types';
+import type { BoardPayload, FilterState, TagItem } from './types';
+
+export function resolveDefaultAdapterName(state?: BoardPayload | null): string {
+  const configured = state?.config?.defaultAdapter?.trim();
+  if (configured) return configured;
+  const available = state?.adapters?.find(a => a.isAvailable)?.name?.trim();
+  if (available) return available;
+  const first = state?.adapters?.[0]?.name?.trim();
+  if (first) return first;
+  return 'antigravity';
+}
 
 export interface ColumnDef {
   key: string;

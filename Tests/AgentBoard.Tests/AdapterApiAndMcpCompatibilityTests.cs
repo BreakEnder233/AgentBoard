@@ -1,0 +1,183 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Antigravity;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Adapters.RemoteBridge;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
+using AgentBoard.Server.Mcp;
+using AgentBoard.Server.Services;
+
+namespace AgentBoard.Tests;
+
+public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
+{
+    private static readonly JsonSerializerOptions CamelJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    private readonly string _tempDir;
+    private readonly string _dbPath;
+    private readonly string _agPath;
+
+    public AdapterApiAndMcpCompatibilityTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), "AgentBoardAdapterCompatTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+        _dbPath = Path.Combine(_tempDir, "board.db");
+        _agPath = Path.Combine(_tempDir, "antigravity-connection.json");
+    }
+
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        if (Directory.Exists(_tempDir))
+        {
+            try
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+            catch
+            {
+                // 忽略临时目录清理竞争。
+            }
+        }
+    }
+
+    // 行为: AgentBoard/通用MCP适配器管理与Antigravity探活字段一致性
+    [Fact]
+    public async Task BoardMcpAdapterHandler_SupportsListProbeRefresh_AndMatchesLegacyAntigravitySchema()
+    {
+        AntigravityConnectionStore agStore = new(_agPath);
+        agStore.Update("127.0.0.1:19876", "csrf-ok", "proj-demo");
+
+        using HttpClient agHttpClient = new(new StubHttpHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"conversations\":[]}", Encoding.UTF8, "application/json")
+            }));
+        AntigravityHarnessAdapter agAdapter = new(agStore, agHttpClient);
+
+        StubHttpClientFactory bridgeFactory = new(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"models\":[{\"modelId\":\"ds-r1\",\"displayName\":\"DS R1\"}]}", Encoding.UTF8, "application/json")
+            });
+        RemoteBridgeHarnessAdapter bridgeAdapter = new(
+            new RemoteBridgeRegistration
+            {
+                AdapterName = "deepseek-harness",
+                DisplayName = "DeepSeek Harness",
+                BaseUrl = "http://127.0.0.1:4567"
+            },
+            bridgeFactory,
+            initiallyAvailable: true);
+
+        HarnessAdapterRegistry registry = new([agAdapter]);
+        registry.RegisterOrUpdateDynamic(bridgeAdapter);
+
+        BoardMcpAdapterHandler handler = new(registry);
+
+        object listObj = await handler.HandleManageAdapterAsync(ParseJson("""{"action":"list"}"""), CancellationToken.None);
+        using JsonDocument listDoc = ToJsonDoc(listObj);
+        Assert.Equal(2, listDoc.RootElement.GetProperty("adapters").GetArrayLength());
+
+        object genericProbeObj = await handler.HandleManageAdapterAsync(
+            ParseJson("""{"action":"probe","adapterName":"antigravity"}"""),
+            CancellationToken.None);
+        AntigravityProbeResult legacyProbe = await handler.HandleManageAntigravityAsync(
+            ParseJson("""{"action":"probe"}"""),
+            CancellationToken.None);
+
+        using JsonDocument genericDoc = ToJsonDoc(genericProbeObj);
+        using JsonDocument legacyDoc = ToJsonDoc(legacyProbe);
+        Assert.True(genericDoc.RootElement.GetProperty("connected").GetBoolean());
+        Assert.Equal(
+            legacyDoc.RootElement.GetProperty("connected").GetBoolean(),
+            genericDoc.RootElement.GetProperty("connected").GetBoolean());
+        Assert.Equal(
+            legacyDoc.RootElement.GetProperty("statusSummary").GetString(),
+            genericDoc.RootElement.GetProperty("statusSummary").GetString());
+        Assert.Equal(
+            legacyDoc.RootElement.GetProperty("message").GetString(),
+            genericDoc.RootElement.GetProperty("message").GetString());
+
+        object refreshObj = await handler.HandleManageAdapterAsync(
+            ParseJson("""{"action":"refresh_models","adapterName":"deepseek-harness"}"""),
+            CancellationToken.None);
+        using JsonDocument refreshDoc = ToJsonDoc(refreshObj);
+        Assert.Equal("deepseek-harness", refreshDoc.RootElement.GetProperty("adapterName").GetString());
+        Assert.Equal("ds-r1", refreshDoc.RootElement.GetProperty("models")[0].GetProperty("modelId").GetString());
+    }
+
+    // 行为: AgentBoard/看板快照适配器列表向后兼容并附加能力声明
+    [Fact]
+    public void BoardSnapshotPayloadBuilder_KeepsLegacyAdapterFields_AndAddsCapabilities()
+    {
+        SqliteTaskRepository repo = new(_dbPath);
+        repo.Initialize();
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "GalaxyBox",
+            RepositoryRoot = _tempDir,
+            BaseBranch = "main"
+        };
+        BoardChangeNotifier notifier = new();
+        BoardRuntimeController runtime = new(config, notifier);
+        TaskBoardService boardService = new(repo, config, notifier, runtimeController: runtime);
+
+        AntigravityConnectionStore agStore = new(_agPath);
+        using HttpClient agHttpClient = new();
+        AntigravityHarnessAdapter agAdapter = new(agStore, agHttpClient);
+        HarnessAdapterRegistry registry = new([agAdapter]);
+
+        BoardSnapshotPayloadBuilder builder = new(boardService, registry, new SessionWakeHub(notifier));
+        object payload = builder.Build(null);
+
+        using JsonDocument doc = ToJsonDoc(payload);
+        JsonElement adapterEl = doc.RootElement.GetProperty("adapters")[0];
+        Assert.Equal(AdapterConsts.ADAPTER_ANTIGRAVITY, adapterEl.GetProperty("name").GetString());
+        Assert.True(adapterEl.TryGetProperty("isAvailable", out _));
+        Assert.True(adapterEl.TryGetProperty("statusSummary", out _));
+        Assert.Equal(AdapterConsts.DISPLAY_NAME_ANTIGRAVITY, adapterEl.GetProperty("displayName").GetString());
+        Assert.Equal("NativeRpc", adapterEl.GetProperty("transportKind").GetString());
+
+        JsonElement capsEl = adapterEl.GetProperty("capabilities");
+        Assert.True(capsEl.GetProperty("supportsLiveProbe").GetBoolean());
+        Assert.True(capsEl.GetProperty("supportsConnectionConfig").GetBoolean());
+        Assert.False(capsEl.GetProperty("supportsDynamicModelSync").GetBoolean());
+    }
+
+    private static JsonElement ParseJson(string json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        return doc.RootElement.Clone();
+    }
+
+    private static JsonDocument ToJsonDoc(object value)
+    {
+        string json = JsonSerializer.Serialize(value, CamelJsonOptions);
+        return JsonDocument.Parse(json);
+    }
+
+    private sealed class StubHttpClientFactory : IHttpClientFactory
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+        public StubHttpClientFactory(Func<HttpRequestMessage, HttpResponseMessage> responder) => _responder = responder;
+        public HttpClient CreateClient(string name) => new(new StubHttpHandler(_responder));
+    }
+
+    private sealed class StubHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+        public StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) => _responder = responder;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_responder(request));
+    }
+}
