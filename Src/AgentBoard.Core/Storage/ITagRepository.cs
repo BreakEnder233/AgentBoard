@@ -10,4 +10,6 @@ public interface ITagRepository
     long InsertTag(TagItem tag);
     void UpdateTag(TagItem tag);
     void DeleteTag(long tagId, Enum_TagDeletePolicy policy);
+    bool IsDefaultTagsSeeded();
+    void MarkDefaultTagsSeeded();
 }

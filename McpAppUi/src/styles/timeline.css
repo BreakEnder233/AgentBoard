@@ -41,12 +41,20 @@
   color: var(--text);
 }
 
-.tl-archived-notice {
+.tl-kpi-controls {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-muted);
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tl-range-switch .view-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+.tl-archive-toggle.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
 }
 
 /* 主共享坐标系容器 */

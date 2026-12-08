@@ -318,6 +318,105 @@ public sealed class TagService
         }
     }
 
+    public int EnsureDefaultTagsSeeded()
+    {
+        List<TagItem> created;
+        lock (_lock)
+        {
+            if (_tagRepository.IsDefaultTagsSeeded())
+            {
+                return 0;
+            }
+
+            if (_tagRepository.GetAllTags().Count > 0)
+            {
+                _tagRepository.MarkDefaultTagsSeeded();
+                return 0;
+            }
+
+            created = SeedDefaultTagsCore();
+            _tagRepository.MarkDefaultTagsSeeded();
+        }
+
+        if (created.Count > 0)
+        {
+            _notifier.NotifyChanged($"default_tags_seeded:{created.Count}");
+        }
+
+        return created.Count;
+    }
+
+    public IReadOnlyList<TagItem> SeedDefaultTags()
+    {
+        List<TagItem> created;
+        lock (_lock)
+        {
+            created = SeedDefaultTagsCore();
+            _tagRepository.MarkDefaultTagsSeeded();
+        }
+
+        if (created.Count > 0)
+        {
+            _notifier.NotifyChanged($"default_tags_seeded:{created.Count}");
+        }
+
+        return created;
+    }
+
+    private List<TagItem> SeedDefaultTagsCore()
+    {
+        List<TagItem> allTags = [.. _tagRepository.GetAllTags()];
+        List<TagItem> created = [];
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        foreach (DefaultTagDefinition rootDef in DefaultTagCatalog.Items)
+        {
+            TagItem parent = EnsureTagExists(allTags, created, rootDef, parentId: null, now);
+            if (rootDef.Children is not { Count: > 0 })
+            {
+                continue;
+            }
+
+            foreach (DefaultTagDefinition childDef in rootDef.Children)
+            {
+                EnsureTagExists(allTags, created, childDef, parentId: parent.Id, now);
+            }
+        }
+
+        return created;
+    }
+
+    private TagItem EnsureTagExists(
+        List<TagItem> allTags,
+        List<TagItem> created,
+        DefaultTagDefinition definition,
+        long? parentId,
+        DateTimeOffset now)
+    {
+        TagItem? existing = allTags.FirstOrDefault(t =>
+            t.ParentId == parentId &&
+            string.Equals(t.Name, definition.Name, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        TagItem tag = new()
+        {
+            Name = definition.Name,
+            ParentId = parentId,
+            Color = definition.Color,
+            Description = definition.Description,
+            SortOrder = definition.SortOrder,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        };
+        _tagRepository.InsertTag(tag);
+        allTags.Add(tag);
+        created.Add(tag);
+        return tag;
+    }
+
     private static string ValidateName(string rawName)
     {
         string trimmed = rawName?.Trim() ?? string.Empty;

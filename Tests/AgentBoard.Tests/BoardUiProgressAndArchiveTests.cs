@@ -164,6 +164,76 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Null(tracker.GetActiveStatus());
     }
 
+    // 行为: AgentBoard/快照准确暴露工单进入当前状态的精确时间且编辑元信息不会覆盖该进入时间
+    [Fact]
+    public void BoardSnapshot_TracksStatusEnteredAtUtc_AndIgnoresMetadataEdits()
+    {
+        TaskItem planCreated = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "先待审核单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            PublishImmediately = true
+        });
+        TaskItem planClaimed = _boardService.TryClaimNextQueuedTask(_ => true)!;
+        _boardService.MarkPlanSubmitted(planClaimed.Id, "方案已提交", null);
+
+        Thread.Sleep(25);
+
+        TaskItem failTask = CreateAndRunTask("后需介入单");
+        _boardService.MarkBlockedOrFailed(failTask.Id, "模拟异常失败", isBlockedReport: false);
+
+        BoardSnapshot beforeEdit = _boardService.GetBoardSnapshot();
+        Assert.True(beforeEdit.StatusEnteredAtUtcByTaskId.TryGetValue(planClaimed.Id, out DateTimeOffset planEnteredAt));
+        Assert.True(beforeEdit.StatusEnteredAtUtcByTaskId.TryGetValue(failTask.Id, out DateTimeOffset failEnteredAt));
+        Assert.True(planEnteredAt < failEnteredAt);
+
+        Thread.Sleep(25);
+        _boardService.UpdateTask(planClaimed.Id, new UpdateTaskRequest { Title = "先待审核单（已补标题）" });
+
+        BoardSnapshot afterEdit = _boardService.GetBoardSnapshot();
+        Assert.Equal(planEnteredAt, afterEdit.StatusEnteredAtUtcByTaskId[planClaimed.Id]);
+        Assert.True(afterEdit.StatusEnteredAtUtcByTaskId[planClaimed.Id] < afterEdit.StatusEnteredAtUtcByTaskId[failTask.Id]);
+    }
+
+    // 行为: AgentBoard/文件系统浏览服务支持根目录枚举、Git仓库识别、缺失路径自动回溯与防越界新建目录
+    [Fact]
+    public void FileSystemBrowseService_BrowsesDetectsGitAndCreatesDirectoriesSafely()
+    {
+        FileSystemBrowseResult roots = FileSystemBrowseService.Browse(null);
+        Assert.True(roots.IsRootList);
+        Assert.NotEmpty(roots.Entries);
+
+        string sandbox = Path.Combine(_tempDir, "FsBrowseSandbox");
+        string repoDir = Path.Combine(sandbox, "DemoGitRepo");
+        Directory.CreateDirectory(Path.Combine(repoDir, ".git"));
+        Directory.CreateDirectory(Path.Combine(sandbox, "PlainFolder"));
+
+        FileSystemBrowseResult browseSandbox = FileSystemBrowseService.Browse(sandbox, "directory", includeHidden: false);
+        Assert.False(browseSandbox.IsRootList);
+        Assert.False(browseSandbox.RequestedPathMissing);
+        Assert.Equal(Path.GetFullPath(sandbox), browseSandbox.CurrentPath);
+
+        FileSystemEntry? gitEntry = browseSandbox.Entries.FirstOrDefault(e => e.Name == "DemoGitRepo");
+        FileSystemEntry? plainEntry = browseSandbox.Entries.FirstOrDefault(e => e.Name == "PlainFolder");
+        Assert.NotNull(gitEntry);
+        Assert.True(gitEntry!.IsGitRepository);
+        Assert.NotNull(plainEntry);
+        Assert.False(plainEntry!.IsGitRepository);
+
+        string missingPath = Path.Combine(repoDir, "nonexistent", "deep");
+        FileSystemBrowseResult fallback = FileSystemBrowseService.Browse(missingPath);
+        Assert.True(fallback.RequestedPathMissing);
+        Assert.Equal(Path.GetFullPath(repoDir), fallback.CurrentPath);
+        Assert.True(fallback.IsGitRepository);
+
+        CreateDirectoryResult created = FileSystemBrowseService.CreateDirectory(sandbox, "NewSubDir");
+        Assert.True(Directory.Exists(created.FullPath));
+        Assert.Equal("NewSubDir", created.Name);
+
+        Assert.Throws<ArgumentException>(() => FileSystemBrowseService.CreateDirectory(sandbox, "../Escape"));
+        Assert.Throws<ArgumentException>(() => FileSystemBrowseService.CreateDirectory(sandbox, "a/b"));
+    }
+
     private TaskItem CreateAndRunTask(string title, int priority = 50)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

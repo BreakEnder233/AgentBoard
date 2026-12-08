@@ -83,6 +83,32 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
         }
     }
 
+    public IReadOnlyDictionary<long, DateTimeOffset> GetCurrentStageStartedAtByTask()
+    {
+        lock (_syncRoot)
+        {
+            Dictionary<long, DateTimeOffset> result = [];
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT TaskId, StartedAtUtc
+                FROM TaskStageSpans
+                WHERE EndedAtUtc IS NULL
+                ORDER BY Id ASC;
+                """;
+            using SqliteDataReader reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                long taskId = reader.GetInt64(0);
+                if (DateTimeOffset.TryParse(reader.GetString(1), out DateTimeOffset startedAtUtc))
+                {
+                    result[taskId] = startedAtUtc;
+                }
+            }
+            return result;
+        }
+    }
+
     public void RecordTestRunEnqueued(string runId, long taskId, Enum_TestRunKind kind, string verifyPreset, DateTimeOffset enqueuedAtUtc)
     {
         lock (_syncRoot)

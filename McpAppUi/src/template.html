@@ -7,6 +7,9 @@
   <!-- INLINE_STYLE -->
 </head>
 <body>
+  <!-- 全局唯一系统级告警条（始终置顶） -->
+  <section id="systemAlertBar" class="alert-strip hidden"></section>
+
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand-wrap">
@@ -15,8 +18,7 @@
       </div>
       <div class="view-switch" role="tablist">
         <button id="viewBoardBtn" class="view-btn active" title="看板视图 (快捷键 1)">看板</button>
-        <button id="viewTreeBtn" class="view-btn" title="父子依赖树 (快捷键 2)">依赖树</button>
-        <button id="viewTimelineBtn" class="view-btn" title="时间与并行度 (快捷键 3)">时间线</button>
+        <button id="viewTimelineBtn" class="view-btn" title="时间与并行度 (快捷键 2)">时间线</button>
       </div>
     </div>
 
@@ -29,9 +31,10 @@
         <i id="queueLiveDot" class="live-dot"></i>
         <span id="queuePillText" class="status-pill-text">验证空闲</span>
       </button>
-      <button id="pauseDispatchBtn" class="btn btn-sm" title="暂停或恢复自动派发新任务">⏸ 暂停</button>
+      <span class="topbar-divider" aria-hidden="true"></span>
+      <button id="pauseDispatchBtn" class="btn btn-sm" title="暂停或恢复自动派发新任务">暂停</button>
       <button id="createBtn" class="btn btn-primary btn-sm">+ 新建</button>
-      <button id="toolsMenuBtn" class="btn btn-sm" title="定时任务、归档箱、标签、模型与维护">
+      <button id="toolsMenuBtn" class="btn btn-sm" title="外观主题、调度管理、仓库与维护">
         <span>更多</span>
         <span id="toolsAlertBadge" class="icon-dot-badge hidden">0</span>
       </button>
@@ -55,16 +58,12 @@
     </div>
     <div class="filterbar-right">
       <span id="filterCountBadge" class="text-muted"></span>
-      <button id="archiveBoxBtn" class="btn btn-ghost btn-sm" title="按需查看历史已归档工单">📦 归档箱 (0)</button>
+      <button id="archiveBoxBtn" class="btn btn-ghost btn-sm" title="展开并跳转至已归档工单分区">已归档 (0)</button>
       <button id="refreshBtn" class="btn btn-ghost btn-sm" title="立即刷新">刷新</button>
     </div>
   </section>
 
-  <!-- 全局唯一系统级隐蔽告警条（合并独占锁、定时阻塞、疑卡住会话） -->
-  <section id="systemAlertBar" class="alert-strip hidden"></section>
-
-  <nav id="filterTabs" class="filter-tabs"></nav>
-  <main id="mainContent" class="board-grid">
+  <main id="mainContent" class="board-vertical">
     <div id="bootState" style="width:100%;padding:32px 18px;text-align:center;color:var(--text-muted);">
       <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">正在连接 AgentBoard 看板...</div>
       <div id="bootSubText" style="font-size:12px;">正在初始化与本地后台服务的连接，如稍慢将自动重试。</div>
@@ -75,18 +74,25 @@
   <div id="repoPopover" class="popover-panel hidden" style="width:min(380px, 94vw);"></div>
   <div id="queuePopover" class="popover-panel queue-popover hidden"></div>
   <div id="resourcePopover" class="popover-panel hidden" style="width:min(360px, 92vw);"></div>
-  <div id="toolsMenuPopover" class="popover-panel popover-menu hidden">
-    <button type="button" id="menuRepoMgrBtn" class="menu-item"><span>📁 仓库与用户配置</span><span id="menuRepoMgrMeta" class="text-muted"></span></button>
+  <div id="toolsMenuPopover" class="popover-panel popover-menu hidden" style="min-width:238px;">
+    <div class="menu-group-label">外观主题</div>
+    <div class="theme-seg-group" role="group" aria-label="外观主题">
+      <button type="button" class="theme-seg-btn" data-theme-pref="system" title="跟随系统主题">自动</button>
+      <button type="button" class="theme-seg-btn" data-theme-pref="light" title="米色茶韵（亮色）">茶韵</button>
+      <button type="button" class="theme-seg-btn" data-theme-pref="dark" title="工业暗灰（暗色）">工灰</button>
+    </div>
     <div class="menu-sep"></div>
-    <button type="button" id="menuPerfPlanBtn" class="menu-item"><span>🎛 性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
-    <button type="button" id="menuScheduleBtn" class="menu-item"><span>⏱ 定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
-    <button type="button" id="menuArchiveBtn" class="menu-item"><span>📦 归档箱</span><span id="menuArchiveMeta" class="text-muted"></span></button>
+    <div class="menu-group-label">调度与管理</div>
+    <button type="button" id="menuScheduleBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="clock">定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
+    <button type="button" id="menuPerfPlanBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="sliders">性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
+    <button type="button" id="menuTagBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="tag">标签管理</span></button>
+    <button type="button" id="menuAttachBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="link">绑定现有会话</span></button>
     <div class="menu-sep"></div>
-    <button type="button" id="menuFastForwardMainBtn" class="menu-item"><span>⚡ 快进本地 main</span></button>
-    <button type="button" id="menuLogsBtn" class="menu-item"><span>📋 运行日志</span><span class="text-muted">服务端/测试</span></button>
-    <button type="button" id="menuTagBtn" class="menu-item"><span>🏷 标签管理</span></button>
-    <button type="button" id="menuMaintBtn" class="menu-item"><span>🛠 模型与工作树维护</span></button>
-    <button type="button" id="menuAttachBtn" class="menu-item"><span>🔗 绑定现有会话</span></button>
+    <div class="menu-group-label">仓库与维护</div>
+    <button type="button" id="menuRepoMgrBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="folder">仓库与用户配置</span><span id="menuRepoMgrMeta" class="text-muted"></span></button>
+    <button type="button" id="menuFastForwardMainBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="git-branch">快进本地 main</span></button>
+    <button type="button" id="menuLogsBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="file-text">运行日志</span><span class="text-muted">服务端/测试</span></button>
+    <button type="button" id="menuMaintBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="terminal">模型与工作树维护</span></button>
   </div>
   <div id="filterPopover" class="popover-panel hidden" style="width:min(320px, 92vw);">
     <div class="stack-sm">
@@ -94,6 +100,7 @@
         <span>时间范围</span>
         <select id="filterTimePreset">
           <option value="all">全部时间</option>
+          <option value="24h">近 24 小时</option>
           <option value="today">今天</option>
           <option value="7d">近 7 天</option>
           <option value="30d">近 30 天</option>
@@ -112,32 +119,6 @@
         <input id="filterIncludeChildTags" type="checkbox" checked />
         <span>标签筛选包含子标签</span>
       </label>
-    </div>
-  </div>
-
-  <!-- 独立按需分页归档箱抽屉 -->
-  <div id="archiveDrawer" class="overlay drawer-overlay hidden">
-    <div class="drawer-panel">
-      <div class="panel-header">
-        <div>
-          <span class="status-badge">📦 归档箱</span>
-          <h2 id="archiveDrawerTitle">已归档历史工单</h2>
-        </div>
-        <button id="closeArchiveDrawerBtn" class="btn btn-sm">✕</button>
-      </div>
-      <div class="panel-body">
-        <div class="field-row" style="align-items:center;">
-          <input id="archiveSearchInput" type="text" placeholder="搜索已归档的 #编号 / 标题 / Commit..." style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font-size:12px;" />
-          <button id="archiveRefreshBtn" class="btn btn-sm">刷新</button>
-        </div>
-        <div id="archiveSummaryText" class="text-muted"></div>
-        <div id="archiveListContainer" class="stack-sm"></div>
-        <div id="archivePagerBar" class="action-bar" style="justify-content:space-between;margin-top:6px;">
-          <button id="archivePrevBtn" class="btn btn-sm">上一页</button>
-          <span id="archivePageInfo" class="text-muted"></span>
-          <button id="archiveNextBtn" class="btn btn-sm">下一页</button>
-        </div>
-      </div>
     </div>
   </div>
 
@@ -420,10 +401,13 @@
         <div class="section">
           <div class="section-head">
             <h3>标签树</h3>
-            <select id="tagDeletePolicy" class="inline-select" title="删除含子标签的节点时的策略">
-              <option value="PromoteChildren">删除时：子标签上移</option>
-              <option value="DeleteSubtree">删除时：连带删子树</option>
-            </select>
+            <div class="action-bar">
+              <button type="button" id="seedDefaultTagsBtn" class="btn btn-sm" title="补充导入系统预设的默认标签（已存在的同名标签会跳过）">导入默认标签</button>
+              <select id="tagDeletePolicy" class="inline-select" title="删除含子标签的节点时的策略">
+                <option value="PromoteChildren">删除时：子标签上移</option>
+                <option value="DeleteSubtree">删除时：连带删子树</option>
+              </select>
+            </div>
           </div>
           <div id="tagTreeList"></div>
         </div>
@@ -431,21 +415,21 @@
           <h3 id="tagFormTitle">新建标签</h3>
           <label class="field">
             <span>标签名称 *</span>
-            <input id="tagName" type="text" required maxlength="60" placeholder="例如：总单 / 架构 / 策划 / 编码 / 资产" />
+            <input id="tagName" type="text" required maxlength="60" placeholder="例如：协调 / 程序 / 艺术 / 策划 / QA" />
           </label>
           <div class="field-row">
             <label class="field">
               <span>父级标签</span>
               <select id="tagParent"></select>
             </label>
-            <label class="field" style="max-width:90px;">
-              <span>颜色</span>
-              <input id="tagColor" type="color" value="#4f8cff" style="height:33px;padding:2px;" />
-            </label>
-            <label class="field" style="max-width:85px;">
+            <label class="field" style="max-width:95px;">
               <span>排序</span>
               <input id="tagSortOrder" type="number" value="0" />
             </label>
+          </div>
+          <div class="field">
+            <span>颜色</span>
+            <div id="tagColorPickerHost"></div>
           </div>
           <label class="field">
             <span>说明</span>
@@ -528,18 +512,18 @@
     </div>
   </div>
 
-  <!-- 工单详情抽屉 -->
-  <div id="detailDrawer" class="overlay drawer-overlay hidden">
-    <div class="drawer-panel">
+  <!-- 工单详情居中模态框 -->
+  <div id="detailDrawer" class="overlay hidden">
+    <div class="modal-card modal-detail-card">
       <div class="panel-header">
-        <div style="min-width:0;">
+        <div style="min-width:0;flex:1;">
           <div class="action-bar" style="gap:7px;">
             <span id="detailId" class="task-key task-key-lg" title="点击复制工单编号">#0</span>
             <span id="detailStatus" class="status-badge"></span>
           </div>
           <h2 id="detailTitle"></h2>
         </div>
-        <button id="closeDetailBtn" class="btn btn-sm">✕</button>
+        <button id="closeDetailBtn" type="button" class="btn btn-sm">✕</button>
       </div>
       <div id="detailBody" class="panel-body"></div>
     </div>
@@ -560,7 +544,7 @@
   </div>
 
   <!-- 快进本地 main 确认弹窗 -->
-  <div id="fastForwardModal" class="overlay hidden" style="z-index:1150;">
+  <div id="fastForwardModal" class="overlay hidden">
     <div class="modal-card" style="width:min(460px, 92vw);">
       <div class="panel-header">
         <h2>⚡ 快进本地 main 到远端</h2>
@@ -584,7 +568,7 @@
   </div>
 
   <!-- 通用确认弹窗（替代在沙盒内被禁用的 window.confirm） -->
-  <div id="confirmModal" class="overlay hidden" style="z-index:1200;">
+  <div id="confirmModal" class="overlay hidden">
     <div class="modal-card" style="width:min(400px, 92vw);">
       <div class="panel-header">
         <h2 id="confirmModalTitle">确认操作</h2>
@@ -601,7 +585,7 @@
   </div>
 
   <!-- 图片灯箱预览弹层 -->
-  <div id="imageLightbox" class="overlay hidden" style="z-index:1250;">
+  <div id="imageLightbox" class="overlay hidden">
     <div class="lightbox-card">
       <div class="panel-header">
         <div style="min-width:0;flex:1;">
@@ -621,7 +605,7 @@
   </div>
 
   <!-- 工单文档在线阅读与编辑工作台弹窗 -->
-  <div id="docViewerModal" class="overlay hidden" style="z-index:1220;">
+  <div id="docViewerModal" class="overlay hidden">
     <div class="modal-card modal-doc-card">
       <div class="panel-header">
         <div style="min-width:0;flex:1;">
@@ -630,15 +614,18 @@
         </div>
         <div class="action-bar" style="flex-shrink:0;">
           <div class="view-switch">
-            <button type="button" id="docModePreviewBtn" class="view-btn active">📖 阅读</button>
-            <button type="button" id="docModeEditBtn" class="view-btn">✏ 编辑</button>
+            <button type="button" id="docModePreviewBtn" class="view-btn active">阅读</button>
+            <button type="button" id="docModeEditBtn" class="view-btn">编辑</button>
           </div>
-          <button type="button" id="docCopyPathBtn" class="btn btn-sm">📋 路径</button>
-          <button type="button" id="docDownloadBtn" class="btn btn-sm">⬇ 下载</button>
+          <button type="button" id="docCopyPathBtn" class="btn btn-sm">复制路径</button>
+          <button type="button" id="docDownloadBtn" class="btn btn-sm">下载</button>
           <button type="button" id="closeDocViewerBtn" class="btn btn-sm">✕</button>
         </div>
       </div>
       <div class="doc-toolbar">
+        <select id="docViewerFileSelect" class="inline-select" title="快速切换工单存储空间中的已有文档">
+          <option value="">已有文档快选...</option>
+        </select>
         <label class="field" style="flex:1;min-width:200px;">
           <input id="docViewerPathInput" type="text" class="mono" placeholder="工单相对路径，如 plan.md / walkthrough.md / docs/spec.md" />
         </label>
@@ -669,7 +656,7 @@
   </div>
 
   <!-- 服务端与测试日志查看弹窗 -->
-  <div id="logViewerModal" class="overlay hidden" style="z-index:1210;">
+  <div id="logViewerModal" class="overlay hidden">
     <div class="modal-card modal-doc-card">
       <div class="panel-header">
         <div style="display:flex;align-items:center;gap:10px;">
@@ -737,6 +724,51 @@
         <button type="button" id="closeRepoManagerBtn" class="btn btn-sm">✕</button>
       </div>
       <div id="repoManagerBody" class="panel-body"></div>
+    </div>
+  </div>
+
+  <!-- 统一本地路径选择器弹窗 -->
+  <div id="pathPickerModal" class="overlay hidden">
+    <div class="modal-card modal-path-card">
+      <div class="panel-header">
+        <h2 id="pathPickerTitle" style="margin:0;font-size:14px;">选择本地路径</h2>
+        <button type="button" id="closePathPickerBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div class="panel-body">
+        <div id="pathPickerQuickBar" class="path-quick-bar"></div>
+        <div class="path-nav-row">
+          <button type="button" id="pathPickerRootsBtn" class="btn btn-sm" title="回到磁盘根目录列表">根目录</button>
+          <button type="button" id="pathPickerUpBtn" class="btn btn-sm" title="返回上级目录">上级</button>
+          <input id="pathPickerAddressInput" type="text" class="mono" placeholder="输入或粘贴路径后回车跳转..." />
+          <button type="button" id="pathPickerGoBtn" class="btn btn-sm">跳转</button>
+          <button type="button" id="pathPickerRefreshBtn" class="btn btn-sm">刷新</button>
+        </div>
+        <div id="pathPickerBreadcrumbs" class="path-breadcrumbs"></div>
+        <div id="pathPickerNotice" class="banner banner-warn hidden"></div>
+        <div class="path-subbar">
+          <input id="pathPickerFilterInput" type="text" class="path-filter-input" placeholder="过滤当前目录项..." />
+          <div class="action-bar">
+            <label class="checkbox-inline">
+              <input id="pathPickerHiddenCb" type="checkbox" />
+              <span>显示隐藏项</span>
+            </label>
+            <button type="button" id="pathPickerNewFolderToggleBtn" class="btn btn-sm hidden">+ 新建文件夹</button>
+          </div>
+        </div>
+        <div id="pathPickerNewFolderWrap" class="path-new-folder-wrap hidden">
+          <input id="pathPickerNewFolderInput" type="text" placeholder="输入新文件夹名称..." />
+          <button type="button" id="pathPickerNewFolderCreateBtn" class="btn btn-primary btn-sm">创建</button>
+          <button type="button" id="pathPickerNewFolderCancelBtn" class="btn btn-sm">取消</button>
+        </div>
+        <div id="pathPickerList" class="path-browser-list"></div>
+        <div class="path-picker-footer">
+          <span id="pathPickerSelectedPreview" class="path-selected-preview mono"></span>
+          <div class="action-bar">
+            <button type="button" id="pathPickerCancelBtn" class="btn btn-sm">取消</button>
+            <button type="button" id="pathPickerConfirmBtn" class="btn btn-primary btn-sm">选择此路径</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

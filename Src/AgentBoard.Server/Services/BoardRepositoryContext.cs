@@ -58,6 +58,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         TestQueueStateRepository = testQueueStateRepo;
 
         TagService = new TagService(TagRepository, notifier);
+        TagService.EnsureDefaultTagsSeeded();
         AttachmentService = new TaskAttachmentService(AttachmentRepository, TaskRepository, config, notifier);
         StorageService = new TaskStorageService(TaskRepository, config, notifier, AttachmentService);
         MessageService = new TaskMessageService(TaskRepository, MessageRepository, notifier);

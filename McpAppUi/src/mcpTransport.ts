@@ -1,8 +1,4 @@
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables
-} from '@modelcontextprotocol/ext-apps';
+import { App } from '@modelcontextprotocol/ext-apps';
 import type { BoardTransport } from './transport';
 import type {
   AdapterModelOption,
@@ -15,6 +11,7 @@ import type {
   BoardPayload,
   BoardRepositorySummary,
   FastForwardMainResult,
+  FileSystemBrowseResult,
   HarnessProbeResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
@@ -33,6 +30,7 @@ import type {
   TimelineReport,
   UserBoardConfigPayload
 } from './types';
+import { setHostThemeHint } from './utils/theme';
 
 interface ToolResultLike {
   structuredContent?: unknown;
@@ -82,8 +80,7 @@ export class McpBoardTransport implements BoardTransport {
     };
 
     this.app.onhostcontextchanged = (ctx) => {
-      if (ctx.theme) applyDocumentTheme(ctx.theme);
-      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+      if (ctx.theme) setHostThemeHint(ctx.theme);
     };
 
     let connected = false;
@@ -102,8 +99,7 @@ export class McpBoardTransport implements BoardTransport {
     }
 
     const ctx = this.app.getHostContext();
-    if (ctx?.theme) applyDocumentTheme(ctx.theme);
-    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (ctx?.theme) setHostThemeHint(ctx.theme);
 
     window.setInterval(() => onLiveChange(), 4000);
   }
@@ -403,6 +399,10 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_manage_tags', { action: 'delete', tagId, policy });
   }
 
+  seedDefaultTags(): Promise<{ createdCount: number; created: TagItem[]; tags: TagItem[] }> {
+    return this.callTool<{ createdCount: number; created: TagItem[]; tags: TagItem[] }>('board_manage_tags', { action: 'seed_defaults' });
+  }
+
   saveModel(adapterName: string, modelId: string, displayName: string, description: string): Promise<AdapterModelOption> {
     return this.callTool<AdapterModelOption>('board_list_models', {
       action: 'save',
@@ -593,6 +593,23 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<UserBoardConfigPayload>('board_manage_repositories', {
       action: 'update_user_config',
       ...payload
+    });
+  }
+
+  browseFileSystem(params?: { path?: string; mode?: 'directory' | 'all'; includeHidden?: boolean }): Promise<FileSystemBrowseResult> {
+    return this.callTool<FileSystemBrowseResult>('board_manage_repositories', {
+      action: 'browse_fs',
+      path: params?.path || undefined,
+      mode: params?.mode || 'directory',
+      includeHidden: params?.includeHidden ?? false
+    });
+  }
+
+  createDirectory(parentPath: string, folderName: string): Promise<{ fullPath: string; name: string }> {
+    return this.callTool<{ fullPath: string; name: string }>('board_manage_repositories', {
+      action: 'create_dir',
+      parentPath,
+      folderName
     });
   }
 }

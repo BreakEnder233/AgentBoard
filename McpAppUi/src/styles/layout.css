@@ -1,4 +1,4 @@
-/* 顶栏：单行极简布局 */
+/* 顶栏：单行极简布局 + 暗红工业强调底边 */
 .topbar {
   display: flex;
   align-items: center;
@@ -6,7 +6,8 @@
   gap: 8px;
   padding: 7px 14px;
   background: var(--surface);
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--accent) 42%, transparent);
   flex-shrink: 0;
   min-height: 44px;
 }
@@ -64,9 +65,9 @@
 }
 .view-btn:hover { color: var(--text); }
 .view-btn.active {
-  background: var(--surface-2);
-  color: var(--text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
 }
 
 /* 顶栏实况态势胶囊 */
@@ -135,6 +136,31 @@
   font-weight: 700;
   background: var(--err);
   color: #fff;
+}
+
+.theme-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+}
+
+.topbar-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.tree-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 /* 精简筛选栏 */
@@ -265,6 +291,50 @@
   flex-direction: column;
   gap: 2px;
 }
+.menu-group-label {
+  padding: 4px 10px 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text-faint);
+}
+.menu-item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.theme-seg-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px 6px 5px;
+}
+.theme-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.theme-seg-btn:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.theme-seg-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
 .menu-item {
   display: flex;
   align-items: center;
@@ -329,14 +399,13 @@
   border-color: color-mix(in srgb, var(--err) 45%, transparent);
 }
 
-/* 响应式：侧边栏窄屏 */
+/* 响应式：侧边栏窄屏（保留左上角仓库切换器可点击） */
 @media (max-width: 860px) {
-  .repo-chip { display: none; }
+  .repo-chip { max-width: 120px; }
   .topbar { padding: 6px 10px; flex-wrap: wrap; }
   .filterbar { padding: 6px 10px; }
   .status-pill-btn { max-width: 190px; }
 }
 @media (max-width: 780px) {
-  .filter-tabs { display: flex; }
   .search-kbd { display: none; }
 }

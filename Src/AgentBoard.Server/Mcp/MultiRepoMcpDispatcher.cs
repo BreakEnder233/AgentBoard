@@ -320,8 +320,24 @@ public sealed class MultiRepoMcpDispatcher
                 return _repoManager.BuildUserConfigPayload();
             }
 
+            case "browse_fs":
+            {
+                string? path = McpJsonArgReader.GetString(args, "path");
+                string? mode = McpJsonArgReader.GetString(args, "mode");
+                bool includeHidden = McpJsonArgReader.GetBool(args, "includeHidden") ?? false;
+                IEnumerable<string> quickRoots = _repoManager.ListRepositories().Select(r => r.Path);
+                return FileSystemBrowseService.Browse(path, mode, includeHidden, quickRoots);
+            }
+
+            case "create_dir":
+            {
+                string parentPath = McpJsonArgReader.RequireString(args, "parentPath");
+                string folderName = McpJsonArgReader.RequireString(args, "folderName");
+                return FileSystemBrowseService.CreateDirectory(parentPath, folderName);
+            }
+
             default:
-                throw new ArgumentException($"不支持的仓库管理操作：{action}（支持 list / add / create / switch / remove / get_user_config / update_user_config）。");
+                throw new ArgumentException($"不支持的仓库管理操作：{action}（支持 list / add / create / switch / remove / get_user_config / update_user_config / browse_fs / create_dir）。");
         }
     }
 

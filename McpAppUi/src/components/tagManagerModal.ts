@@ -1,6 +1,8 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, TagItem } from '../types';
 import { buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import { mountColorPicker, PRESET_TAG_COLORS, type ColorPickerController } from './colorPicker';
 
 export interface TagManagerController {
   open(boardState: BoardPayload): void;
@@ -17,7 +19,7 @@ export function createTagManagerModal(
   const formTitle = document.getElementById('tagFormTitle')!;
   const inName = document.getElementById('tagName') as HTMLInputElement;
   const inParent = document.getElementById('tagParent') as HTMLSelectElement;
-  const inColor = document.getElementById('tagColor') as HTMLInputElement;
+  const colorHost = document.getElementById('tagColorPickerHost')!;
   const inDesc = document.getElementById('tagDesc') as HTMLInputElement;
   const inDefaultModel = document.getElementById('tagDefaultModel') as HTMLSelectElement;
   const inDefaultPreset = document.getElementById('tagDefaultPreset') as HTMLSelectElement;
@@ -25,6 +27,10 @@ export function createTagManagerModal(
   const inPromptHint = document.getElementById('tagPromptHint') as HTMLTextAreaElement;
   const inSortOrder = document.getElementById('tagSortOrder') as HTMLInputElement;
   const deletePolicySelect = document.getElementById('tagDeletePolicy') as HTMLSelectElement;
+
+  const colorPicker: ColorPickerController = mountColorPicker(colorHost, {
+    initialColor: PRESET_TAG_COLORS[0]
+  });
 
   let currentBoard: BoardPayload | null = null;
   let editingTagId: number | null = null;
@@ -57,7 +63,7 @@ export function createTagManagerModal(
     editingTagId = null;
     formTitle.textContent = presetParentId ? `新建子标签（父标签 #${presetParentId}）` : '新建标签';
     form.reset();
-    inColor.value = '#4f8cff';
+    colorPicker.setValue(PRESET_TAG_COLORS[0]);
     inSortOrder.value = '0';
     inDefaultWalkthrough.value = '';
     populateParentAndPresets(null);
@@ -70,7 +76,7 @@ export function createTagManagerModal(
     populateParentAndPresets(tag.id);
     inName.value = tag.name;
     inParent.value = tag.parentId ? String(tag.parentId) : '';
-    inColor.value = tag.color || '#4f8cff';
+    colorPicker.setValue(tag.color || PRESET_TAG_COLORS[0]);
     inDesc.value = tag.description || '';
     inDefaultModel.value = tag.defaultModel || '';
     inDefaultPreset.value = tag.defaultVerifyPreset || '';
@@ -131,8 +137,25 @@ export function createTagManagerModal(
     });
   };
 
-  document.getElementById('closeTagModalBtn')!.onclick = () => modal.classList.add('hidden');
+  const close = () => closeModal('tagModal');
+  registerModal({
+    id: 'tagModal',
+    onClose: () => closeModal('tagModal')
+  });
+
+  document.getElementById('closeTagModalBtn')!.onclick = close;
   document.getElementById('resetTagFormBtn')!.onclick = () => resetForm();
+  document.getElementById('seedDefaultTagsBtn')!.onclick = () => {
+    void (async () => {
+      try {
+        const res = await transport.seedDefaultTags();
+        showToast(res.createdCount > 0 ? `已补充导入 ${res.createdCount} 个默认标签` : '默认标签已全部存在，无需重复导入');
+        await onChanged();
+      } catch (err) {
+        showToast(`导入默认标签失败：${(err as Error).message}`);
+      }
+    })();
+  };
 
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
@@ -141,7 +164,7 @@ export function createTagManagerModal(
         const parentVal = inParent.value ? Number(inParent.value) : null;
         const payload: Record<string, unknown> = {
           name: inName.value.trim(),
-          color: inColor.value || '#4f8cff',
+          color: colorPicker.getValue() || PRESET_TAG_COLORS[0],
           description: inDesc.value.trim(),
           sortOrder: Number(inSortOrder.value) || 0
         };
@@ -186,7 +209,7 @@ export function createTagManagerModal(
       currentBoard = boardState;
       resetForm();
       renderTree();
-      modal.classList.remove('hidden');
+      openModal('tagModal', { focusSelector: '#tagName' });
     },
     refresh(boardState: BoardPayload) {
       currentBoard = boardState;

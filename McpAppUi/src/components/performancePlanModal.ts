@@ -98,7 +98,7 @@ export function renderPerformancePlanModal(
     ? snapshot.presets.map(p => {
         const isActive = snapshot.activePresetId === p.id;
         return `
-          <div class="maint-row" style="align-items:flex-start;padding:10px;border:1px solid ${isActive ? 'var(--accent)' : 'var(--border-subtle)'};border-radius:8px;margin-bottom:8px;background:var(--surface-2, rgba(255,255,255,0.02));">
+          <div class="maint-row" style="align-items:flex-start;padding:10px;border:1px solid ${isActive ? 'var(--accent)' : 'var(--border-subtle)'};border-radius:8px;margin-bottom:8px;background:var(--surface-2);">
             <div style="flex:1;min-width:0;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
                 <strong style="font-size:13px;">${esc(p.name)}</strong>
@@ -152,7 +152,7 @@ export function renderPerformancePlanModal(
             <span class="tag ${ev.triggerSource === 'schedule' ? 'tag-branch' : ''}">${ev.triggerSource === 'schedule' ? '定时触发' : '手动应用'}</span>
             <strong>${esc(ev.presetName)}</strong>
             <span class="text-muted"> · ${esc(ev.summary)}</span>
-            ${ev.errorMessage ? `<div style="color:var(--danger);font-size:11px;margin-top:2px;">⚠ ${esc(ev.errorMessage)}</div>` : ''}
+            ${ev.errorMessage ? `<div style="color:var(--err);font-size:11px;margin-top:2px;">⚠ ${esc(ev.errorMessage)}</div>` : ''}
           </div>
           <span class="text-muted mono" style="flex-shrink:0;font-size:11px;">${formatTime(ev.triggeredAtUtc)}</span>
         </div>
@@ -166,7 +166,7 @@ export function renderPerformancePlanModal(
       : 'keep';
 
   const presetFormHtml = presetFormOpen ? `
-    <form id="perfPresetForm" style="margin-top:10px;padding:12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface-2, rgba(255,255,255,0.03));">
+    <form id="perfPresetForm" style="margin-top:10px;padding:12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface-2);">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
         <strong>${editingPreset ? `编辑预设：${esc(editingPreset.name)}` : '新增性能预设'}</strong>
         <button type="button" id="perfCancelPresetFormBtn" class="btn btn-ghost btn-xs">取消</button>
@@ -217,7 +217,7 @@ export function renderPerformancePlanModal(
 
   const ruleDays = editingRule?.daysOfWeek || [1, 2, 3, 4, 5];
   const ruleFormHtml = ruleFormOpen ? `
-    <form id="perfRuleForm" style="margin-top:10px;padding:12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface-2, rgba(255,255,255,0.03));">
+    <form id="perfRuleForm" style="margin-top:10px;padding:12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface-2);">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
         <strong>${editingRule ? `编辑规则：${esc(editingRule.name || editingRule.timeOfDay)}` : '新增定时规则'}</strong>
         <button type="button" id="perfCancelRuleFormBtn" class="btn btn-ghost btn-xs">取消</button>
@@ -267,7 +267,7 @@ export function renderPerformancePlanModal(
   ` : '';
 
   body.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:8px;margin-bottom:14px;background:var(--surface-2, rgba(255,255,255,0.03));">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:8px;margin-bottom:14px;background:var(--surface-2);">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
         <label class="checkbox-inline" style="font-weight:600;">
           <input id="perfPlanGlobalEnabled" type="checkbox" ${snapshot.enabled ? 'checked' : ''} />

@@ -60,6 +60,8 @@ public sealed class TaskBoardService
         IReadOnlyDictionary<long, int> unreadCounts = _messageService?.GetUnreadCountsByTask() ?? new Dictionary<long, int>();
         IReadOnlyDictionary<long, int> attachmentCounts = _attachmentService?.GetAttachmentCountsByTask() ?? new Dictionary<long, int>();
         IReadOnlyDictionary<long, SubtaskProgressSummary> subtaskProgressByTaskId = SubtaskProgressCalculator.BuildByParentTaskId(allTasks);
+        IReadOnlyDictionary<long, DateTimeOffset> statusEnteredAtUtcByTaskId = _timelineRepository?.GetCurrentStageStartedAtByTask()
+            ?? new Dictionary<long, DateTimeOffset>();
 
         return new BoardSnapshot
         {
@@ -86,6 +88,7 @@ public sealed class TaskBoardService
             SubtaskProgressByTaskId = subtaskProgressByTaskId,
             StaleSessionTaskIds = _runtimeController.GetStaleSessionTaskIds(),
             SessionActivities = _runtimeController.GetSessionActivities(),
+            StatusEnteredAtUtcByTaskId = statusEnteredAtUtcByTaskId,
             GeneratedAtUtc = DateTimeOffset.UtcNow
         };
     }

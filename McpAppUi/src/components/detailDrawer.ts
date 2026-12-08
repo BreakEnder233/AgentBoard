@@ -36,6 +36,7 @@ import {
 import type { DocViewerOpenOptions } from './docViewerModal';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
 import { renderDetailMergeProgressSection, renderDetailTestProgressSection } from './testProgressBar';
+import { openModal } from '../utils/modalManager';
 
 export interface DetailDrawerCallbacks {
   onRefresh: () => Promise<void>;
@@ -65,6 +66,16 @@ let msgUploadingCount = 0;
 export function resetDetailDrawerState(): void {
   mountedTaskId = null;
   msgUploadingCount = 0;
+}
+
+export function hasUnsavedDetailChanges(): boolean {
+  if (mountedTaskId === null) return false;
+  if (msgUploadingCount > 0) return true;
+  const pending = pendingMsgAttachmentsByTask.get(mountedTaskId);
+  if (pending && pending.length > 0) return true;
+  const msgInput = document.getElementById('msgContent') as HTMLInputElement | null;
+  if (msgInput && msgInput.value.trim().length > 0) return true;
+  return false;
 }
 
 export function renderDetailDrawer(
@@ -149,7 +160,10 @@ export function renderDetailDrawer(
 
   bodyEl.scrollTop = prevScrollTop;
   msgListEl.scrollTop = prevMsgScrollTop;
-  document.getElementById('detailDrawer')!.classList.remove('hidden');
+  const drawerEl = document.getElementById('detailDrawer')!;
+  if (drawerEl.classList.contains('hidden')) {
+    openModal('detailDrawer');
+  }
 }
 
 function updateDynamicSlots(

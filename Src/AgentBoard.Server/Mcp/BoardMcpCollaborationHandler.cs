@@ -84,7 +84,19 @@ internal sealed class BoardMcpCollaborationHandler
                 SortOrder = McpJsonArgReader.GetInt(args, "sortOrder")
             }),
             "delete" => DeleteTag(tagService, args),
+            "seed_defaults" => SeedDefaultTags(tagService),
             _ => throw new ArgumentException($"不支持的标签操作：{action}")
+        };
+    }
+
+    private static object SeedDefaultTags(TagService tagService)
+    {
+        IReadOnlyList<TagItem> created = tagService.SeedDefaultTags();
+        return new
+        {
+            createdCount = created.Count,
+            created,
+            tags = tagService.GetAllTags()
         };
     }
 

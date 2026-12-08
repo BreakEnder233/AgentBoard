@@ -8,6 +8,7 @@ import {
   uploadFilesBatch,
   wireDropZone
 } from './attachmentWidgets';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
 
 export interface TaskModalController {
   openCreate(boardState: BoardPayload, presetParentId?: number | null): void;
@@ -61,7 +62,32 @@ export function createTaskModal(
   let userTouchedModel = false;
   let userTouchedPreset = false;
   let userTouchedWalkthrough = false;
+  let initialFormSnapshot = '';
   inRequireWalkthrough.onchange = () => { userTouchedWalkthrough = true; };
+
+  const captureFormSnapshot = (): string => JSON.stringify({
+    title: inTitle.value,
+    desc: inDesc.value,
+    priority: inPriority.value,
+    mode: inMode.value,
+    autoMerge: inAutoMerge.value,
+    parent: inParent.value,
+    adapter: inAdapter.value,
+    model: inModelSelect.value,
+    customModel: inCustomModel.value,
+    preset: inPreset.value,
+    walkthrough: inRequireWalkthrough.checked,
+    publish: inPublish.checked,
+    deps: [...selectedDepIds].sort((a, b) => a - b),
+    tags: [...selectedTagIds].sort((a, b) => a - b),
+    attIds: draftAttachments.map(a => a.id)
+  });
+
+  const hasUnsavedChanges = (): boolean => {
+    if (modal.classList.contains('hidden')) return false;
+    if (uploadingCount > 0 || newlyUploadedIds.size > 0) return true;
+    return captureFormSnapshot() !== initialFormSnapshot;
+  };
 
   const renderTaskAttachments = () => {
     attEmptyHint.classList.toggle('hidden', draftAttachments.length > 0 || uploadingCount > 0);
@@ -250,7 +276,7 @@ export function createTaskModal(
     }
 
     const candidates = allTasks
-      .filter(t => t.id !== selfId && t.status !== 'Cancelled')
+      .filter(t => !t.isArchived && t.id !== selfId && t.status !== 'Cancelled')
       .filter(t => showDone || t.status !== 'Done' || selectedDepIds.has(t.id))
       .filter(t => {
         if (!query) return true;
@@ -327,7 +353,7 @@ export function createTaskModal(
       .join('');
     inPreset.value = presets.includes(selectedPreset) ? selectedPreset : 'default';
 
-    const parentCandidates = boardState.snapshot.tasks.filter(t => t.id !== selfId && t.status !== 'Cancelled');
+    const parentCandidates = boardState.snapshot.tasks.filter(t => !t.isArchived && t.id !== selfId && t.status !== 'Cancelled');
     inParent.innerHTML = [
       '<option value="">（无父工单 / 顶层工单）</option>',
       ...parentCandidates.map(t => `<option value="${t.id}">#${t.id} [${esc(STATUS_LABELS[t.status] || t.status)}] ${esc(t.title)}</option>`)
@@ -373,8 +399,8 @@ export function createTaskModal(
       'default'
     );
     renderTaskAttachments();
-    modal.classList.remove('hidden');
-    inTitle.focus();
+    initialFormSnapshot = captureFormSnapshot();
+    openModal('taskModal', { focusSelector: '#inTitle' });
   };
 
   const openEdit = (boardState: BoardPayload, task: TaskItem, initialAttachments?: TaskAttachment[]) => {
@@ -408,7 +434,8 @@ export function createTaskModal(
       task.verifyPreset
     );
     renderTaskAttachments();
-    modal.classList.remove('hidden');
+    initialFormSnapshot = captureFormSnapshot();
+    openModal('taskModal', { focusSelector: '#inTitle' });
 
     if (!initialAttachments) {
       const targetId = task.id;
@@ -417,6 +444,7 @@ export function createTaskModal(
           const addedByUser = draftAttachments.filter(a => newlyUploadedIds.has(a.id));
           draftAttachments = [...res.detail.attachments, ...addedByUser];
           renderTaskAttachments();
+          initialFormSnapshot = captureFormSnapshot();
         }
       }).catch(() => {});
     }
@@ -432,10 +460,17 @@ export function createTaskModal(
 
   const close = () => {
     cleanupUnsavedUploads();
-    modal.classList.add('hidden');
+    closeModal('taskModal');
     editingTask = null;
     draftAttachments = [];
   };
+
+  registerModal({
+    id: 'taskModal',
+    onClose: close,
+    hasUnsavedChanges,
+    unsavedMessage: '工单表单存在未保存的修改或附件，已阻止误触关闭（可点“取消”放弃）'
+  });
 
   document.getElementById('closeTaskModalBtn')!.onclick = close;
   document.getElementById('cancelTaskModalBtn')!.onclick = close;

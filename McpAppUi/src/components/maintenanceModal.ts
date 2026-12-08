@@ -1,6 +1,7 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, OrphanWorktreeInfo } from '../types';
 import { esc, resolveDefaultAdapterName, showToast } from '../utils';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
 
 export interface MaintenanceModalController {
   open(boardState: BoardPayload): void;
@@ -103,7 +104,11 @@ export function createMaintenanceModal(
     }
   };
 
-  document.getElementById('closeMaintModalBtn')!.onclick = () => modal.classList.add('hidden');
+  registerModal({
+    id: 'maintModal',
+    onClose: () => closeModal('maintModal')
+  });
+  document.getElementById('closeMaintModalBtn')!.onclick = () => closeModal('maintModal');
   modelAdapterSelect.onchange = renderModels;
   wtScanBtn.onclick = () => { void scanWorktrees(); };
   wtCleanAllBtn.onclick = () => {
@@ -141,7 +146,7 @@ export function createMaintenanceModal(
         .map(a => `<option value="${esc(a.name)}" ${a.name === defaultAdapter ? 'selected' : ''}>${esc(a.displayName || a.name)}</option>`)
         .join('');
       renderModels();
-      modal.classList.remove('hidden');
+      openModal('maintModal');
       void scanWorktrees();
     },
     refresh(boardState: BoardPayload) {

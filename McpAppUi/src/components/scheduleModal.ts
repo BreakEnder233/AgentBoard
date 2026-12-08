@@ -1,6 +1,7 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, ScheduledTaskItem } from '../types';
 import { STATUS_LABELS, buildFlatTagTree, describePrecheckOutcome, esc, formatTime, resolveDefaultAdapterName, showToast } from '../utils';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
 
 export interface ScheduleModalController {
   open(boardState: BoardPayload): void;
@@ -264,7 +265,7 @@ export function createScheduleModal(
 
     listEl.querySelectorAll<HTMLButtonElement>('[data-jump-sch-task]').forEach(btn => {
       btn.onclick = () => {
-        modal.classList.add('hidden');
+        closeModal('scheduleModal');
         onJumpTask(Number(btn.dataset.jumpSchTask));
       };
     });
@@ -353,7 +354,11 @@ export function createScheduleModal(
     }
   };
 
-  document.getElementById('closeScheduleModalBtn')!.onclick = () => modal.classList.add('hidden');
+  registerModal({
+    id: 'scheduleModal',
+    onClose: () => closeModal('scheduleModal')
+  });
+  document.getElementById('closeScheduleModalBtn')!.onclick = () => closeModal('scheduleModal');
   document.getElementById('resetScheduleFormBtn')!.onclick = () => resetForm();
 
   form.addEventListener('submit', (ev) => {
@@ -408,7 +413,7 @@ export function createScheduleModal(
       currentBoard = boardState;
       resetForm();
       renderList();
-      modal.classList.remove('hidden');
+      openModal('scheduleModal', { focusSelector: '#schName' });
     },
     refresh(boardState: BoardPayload) {
       currentBoard = boardState;

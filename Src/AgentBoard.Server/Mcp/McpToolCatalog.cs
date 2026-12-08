@@ -608,13 +608,13 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_tags",
-                description = "管理树形工单类型标签（列出、创建、重命名/改父级/配默认模型与验证预设、删除）。",
+                description = "管理树形工单类型标签（列出、创建、重命名/改父级/配默认模型与验证预设、删除、补充导入默认标签）。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "list", "create", "update", "delete" } },
+                        action = new { type = "string", @enum = new[] { "list", "create", "update", "delete", "seed_defaults" } },
                         tagId = new { type = "integer" },
                         name = new { type = "string" },
                         parentId = new { type = "integer" },
@@ -890,7 +890,7 @@ public static class McpToolCatalog
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "list", "add", "create", "update", "switch", "remove", "get_user_config", "update_user_config" }, description = "操作类型（默认 list）" },
+                        action = new { type = "string", @enum = new[] { "list", "add", "create", "update", "switch", "remove", "get_user_config", "update_user_config", "browse_fs", "create_dir" }, description = "操作类型（默认 list）" },
                         repoId = new { type = "string", description = "update / switch / remove 必填：目标仓库 ID" },
                         path = new { type = "string", description = "add / create 必填：本地仓库目录绝对路径" },
                         name = new { type = "string", description = "add / create 可选：仓库显示名称" },
@@ -905,7 +905,11 @@ public static class McpToolCatalog
                         defaultModel = new { type = "string", description = "update_user_config 可选：用户默认模型名" },
                         defaultWorktreeRoot = new { type = "string", description = "update_user_config 可选：用户默认 Worktree 根目录" },
                         serverHost = new { type = "string", description = "update_user_config 可选：默认监听主机" },
-                        serverPort = new { type = "integer", description = "update_user_config 可选：默认监听端口" }
+                        serverPort = new { type = "integer", description = "update_user_config 可选：默认监听端口" },
+                        mode = new { type = "string", description = "browse_fs 可选：directory（默认）或 all" },
+                        includeHidden = new { type = "boolean", description = "browse_fs 可选：是否显示隐藏项" },
+                        parentPath = new { type = "string", description = "create_dir 必填：父目录路径" },
+                        folderName = new { type = "string", description = "create_dir 必填：新文件夹名称" }
                     }
                 }
             }

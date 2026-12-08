@@ -1,6 +1,7 @@
 import type { BoardTransport } from '../transport';
 import type { BoardLogEntry, BoardLogFileInfo } from '../types';
 import { copyTextWithToast, esc, formatTime, showToast } from '../utils';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
 
 export interface LogViewerController {
   openLiveLogs: (taskId?: number) => Promise<void>;
@@ -162,22 +163,27 @@ export function createLogViewerModal(transport: BoardTransport): LogViewerContro
 
   const openLiveLogs = async (taskId?: number) => {
     taskIdInput.value = taskId ? String(taskId) : '';
-    modal.classList.remove('hidden');
+    openModal('logViewerModal');
     switchTab('live');
     await loadLiveLogs();
   };
 
   const openLogFile = async (kind: 'server' | 'test', fileName: string) => {
     fileKindSelect.value = kind;
-    modal.classList.remove('hidden');
+    openModal('logViewerModal');
     switchTab('files');
     await loadLogFilesList(kind, fileName);
   };
 
   const close = () => {
     stopTimer();
-    modal.classList.add('hidden');
+    closeModal('logViewerModal');
   };
+
+  registerModal({
+    id: 'logViewerModal',
+    onClose: close
+  });
 
   tabLiveBtn.onclick = () => { switchTab('live'); void loadLiveLogs(); };
   tabFilesBtn.onclick = () => { switchTab('files'); void loadLogFilesList(); };
@@ -200,9 +206,6 @@ export function createLogViewerModal(transport: BoardTransport): LogViewerContro
     else showToast('当前没有选中的日志文件');
   };
   closeBtn.onclick = close;
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) close();
-  });
 
   return { openLiveLogs, openLogFile, close };
 }

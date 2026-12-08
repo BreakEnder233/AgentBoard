@@ -56,7 +56,7 @@ export function renderAllAdaptersSection(
       : '';
 
     return `
-      <div style="padding:6px 8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2, rgba(255,255,255,0.03));">
+      <div style="padding:6px 8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2);">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <div style="display:flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap;">
             <span class="tag ${adapter.isAvailable ? 'tag-hash' : 'tag-warn'}" title="${esc(adapter.statusSummary)}">

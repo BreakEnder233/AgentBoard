@@ -1,4 +1,4 @@
-import type { TagItem, TimelineReport } from '../types';
+import type { TagItem, TimelineRangePreset, TimelineReport } from '../types';
 import {
   STAGE_COLORS,
   STATUS_LABELS,
@@ -27,7 +27,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
   {
     key: 'active',
     label: '活跃执行槽',
-    color: '#5e8bff',
+    color: 'var(--info)',
     strokeWidth: 2.1,
     swatchClass: 'legend-swatch',
     pick: (p) => p.activeExecutionCount
@@ -35,7 +35,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
   {
     key: 'test',
     label: '测试并发槽',
-    color: '#a78bfa',
+    color: 'var(--purple)',
     strokeWidth: 2.1,
     swatchClass: 'legend-swatch',
     pick: (p) => p.activeTestCount ?? 0
@@ -43,7 +43,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
   {
     key: 'testQueued',
     label: '测试排队长度',
-    color: '#ec4899',
+    color: 'var(--accent)',
     strokeWidth: 2,
     dashArray: '4 3',
     swatchClass: 'legend-swatch legend-swatch-dashed',
@@ -52,7 +52,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
   {
     key: 'waiting',
     label: '协作等待',
-    color: '#f97316',
+    color: 'var(--orange)',
     strokeWidth: 1.9,
     dashArray: '6 3',
     swatchClass: 'legend-swatch legend-swatch-dashed',
@@ -61,7 +61,7 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
   {
     key: 'merge',
     label: '合并队列',
-    color: '#22d3ee',
+    color: 'var(--cyan)',
     strokeWidth: 1.9,
     dashArray: '3 2.5',
     swatchClass: 'legend-swatch legend-swatch-dotted',
@@ -69,8 +69,8 @@ const SERIES_CONFIGS: readonly SeriesConfig[] = [
   },
   {
     key: 'planReady',
-    label: '待批方案',
-    color: '#f0ad3e',
+    label: '待审核',
+    color: 'var(--warn)',
     strokeWidth: 1.8,
     dashArray: '9 3 2 3',
     swatchClass: 'legend-swatch legend-swatch-dashed',
@@ -97,6 +97,8 @@ const VIRTUAL_SCROLL_THRESHOLD = 80;
 const hiddenSeries = new Set<SeriesKey>();
 let chartMode: ChartMode = 'full';
 let savedWindowKey = '';
+let lastFullStartMs = 0;
+let lastFullEndMs = 0;
 let viewStartMs = 0;
 let viewEndMs = 0;
 let savedScrollTop = 0;
@@ -106,7 +108,17 @@ export interface TimelineViewCallbacks {
   onSelectTask: (taskId: number) => void;
   includeArchived: boolean;
   onToggleIncludeArchived: () => void;
+  rangePreset: TimelineRangePreset | 'custom';
+  onChangeRangePreset: (preset: TimelineRangePreset) => void;
 }
+
+const TIMELINE_RANGE_OPTIONS: Array<{ key: TimelineRangePreset; label: string }> = [
+  { key: '24h', label: '24小时' },
+  { key: 'today', label: '今天' },
+  { key: '7d', label: '7天' },
+  { key: '30d', label: '30天' },
+  { key: 'all', label: '全部' }
+];
 
 interface AxisTick {
   ms: number;
@@ -163,23 +175,29 @@ export function renderTimelineView(
   const tagById = new Map(tags.map(t => [t.id, t]));
   const fullStartMs = new Date(report.windowStartUtc).getTime();
   const fullEndMs = Math.max(fullStartMs + 60_000, new Date(report.windowEndUtc).getTime());
-  const windowKey = `${report.windowStartUtc}|${callbacks.includeArchived}`;
+  const windowKey = `${callbacks.rangePreset}|${callbacks.includeArchived}`;
 
-  if (savedWindowKey !== windowKey || viewEndMs <= viewStartMs || viewStartMs < fullStartMs - 60_000 || viewEndMs > fullEndMs + 300_000) {
+  if (savedWindowKey !== windowKey || viewEndMs <= viewStartMs || viewStartMs < fullStartMs - 120_000 || viewEndMs > fullEndMs + 300_000) {
     savedWindowKey = windowKey;
     viewStartMs = fullStartMs;
     viewEndMs = fullEndMs;
-  } else if (Math.abs(viewEndMs - fullEndMs) < 30_000 && Math.abs(viewStartMs - fullStartMs) < 30_000) {
+  } else if (Math.abs(viewEndMs - lastFullEndMs) < 90_000 && Math.abs(viewStartMs - lastFullStartMs) < 90_000) {
     viewStartMs = fullStartMs;
     viewEndMs = fullEndMs;
+  } else {
+    viewStartMs = Math.max(fullStartMs, Math.min(viewStartMs, fullEndMs - 60_000));
+    viewEndMs = Math.min(fullEndMs, Math.max(viewStartMs + 60_000, viewEndMs));
   }
+  lastFullStartMs = fullStartMs;
+  lastFullEndMs = fullEndMs;
 
   const excludedCount = report.excludedArchivedTaskCount ?? 0;
-  const archivedNoticeHtml = callbacks.includeArchived
-    ? `<span class="tl-archived-notice">已包含历史归档工单 <button type="button" class="btn btn-xs" id="tlToggleArchivedBtn">恢复隐藏归档</button></span>`
-    : excludedCount > 0
-      ? `<span class="tl-archived-notice">已隐藏 ${excludedCount} 条已归档工单 <button type="button" class="btn btn-xs" id="tlToggleArchivedBtn">纳入复盘历史并发</button></span>`
-      : '';
+  const rangeButtonsHtml = TIMELINE_RANGE_OPTIONS.map(opt => `
+    <button type="button" class="view-btn ${callbacks.rangePreset === opt.key ? 'active' : ''}" data-tl-range="${opt.key}">${opt.label}</button>
+  `).join('');
+  const archivedBtnHtml = callbacks.includeArchived
+    ? `<button type="button" class="btn btn-xs tl-archive-toggle is-active" id="tlToggleArchivedBtn" title="当前已纳入已归档工单，点击排除">含已归档</button>`
+    : `<button type="button" class="btn btn-xs tl-archive-toggle" id="tlToggleArchivedBtn" title="点击将历史已归档工单纳入统计">不含归档${excludedCount > 0 ? ` (${excludedCount})` : ''}</button>`;
 
   const seriesLegendHtml = SERIES_CONFIGS.map(cfg => {
     const hiddenCls = hiddenSeries.has(cfg.key) ? 'is-hidden' : '';
@@ -204,10 +222,15 @@ export function renderTimelineView(
         <span class="tl-kpi-item">峰值活跃 <strong style="color:var(--accent);">${report.peakActiveConcurrency} / ${report.maxConcurrency}</strong></span>
         <span class="tl-kpi-item">均值活跃 <strong style="color:var(--ok);">${report.averageActiveConcurrency}</strong></span>
         <span class="tl-kpi-item">峰值测试 <strong style="color:var(--purple);">${report.peakTestConcurrency ?? 0} / ${report.maxConcurrentTestRuns ?? 1}</strong></span>
-        <span class="tl-kpi-item">峰值测试排队 <strong style="color:#ec4899;">${report.peakQueuedTestCount ?? 0}</strong> <span class="text-faint">(均 ${report.averageQueuedTestCount ?? 0})</span></span>
+        <span class="tl-kpi-item">峰值测试排队 <strong style="color:var(--accent);">${report.peakQueuedTestCount ?? 0}</strong> <span class="text-faint">(均 ${report.averageQueuedTestCount ?? 0})</span></span>
         <span class="tl-kpi-item">工单数 <strong>${report.tasks.length}</strong></span>
       </div>
-      ${archivedNoticeHtml}
+      <div class="tl-kpi-controls">
+        <div class="view-switch tl-range-switch" role="group" aria-label="时间线范围">
+          ${rangeButtonsHtml}
+        </div>
+        ${archivedBtnHtml}
+      </div>
     </section>
 
     <section class="tl-workspace" id="tlWorkspace">
@@ -610,6 +633,15 @@ export function renderTimelineView(
 
   const toggleArchivedBtn = container.querySelector<HTMLButtonElement>('#tlToggleArchivedBtn');
   if (toggleArchivedBtn) toggleArchivedBtn.onclick = () => callbacks.onToggleIncludeArchived();
+
+  container.querySelectorAll<HTMLButtonElement>('[data-tl-range]').forEach(btn => {
+    btn.onclick = () => {
+      const nextPreset = btn.dataset.tlRange as TimelineRangePreset | undefined;
+      if (nextPreset && nextPreset !== callbacks.rangePreset) {
+        callbacks.onChangeRangePreset(nextPreset);
+      }
+    };
+  });
 
   container.querySelectorAll<HTMLButtonElement>('[data-series-toggle]').forEach(btn => {
     btn.onclick = () => {

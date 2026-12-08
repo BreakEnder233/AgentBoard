@@ -2,6 +2,7 @@ import type { BoardTransport } from '../transport';
 import type { TaskStorageFileInfo } from '../types';
 import { copyTextWithToast, esc, showToast } from '../utils';
 import { renderMarkdownHtml } from '../utils/markdown';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
 import { extractFilesFromClipboard, openImageLightbox, wireDropZone } from './attachmentWidgets';
 
 export interface DocViewerOpenOptions {
@@ -65,6 +66,7 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
   const titleEl = document.getElementById('docViewerTitle')!;
   const subEl = document.getElementById('docViewerSub')!;
   const pathInput = document.getElementById('docViewerPathInput') as HTMLInputElement;
+  const fileSelect = document.getElementById('docViewerFileSelect') as HTMLSelectElement | null;
   const modePreviewBtn = document.getElementById('docModePreviewBtn') as HTMLButtonElement;
   const modeEditBtn = document.getElementById('docModeEditBtn') as HTMLButtonElement;
   const insertWtTplBtn = document.getElementById('docInsertWtTplBtn') as HTMLButtonElement;
@@ -87,7 +89,34 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
   let currentMode: 'preview' | 'edit' = 'preview';
   let isReadOnly = false;
   let isCreatingNew = false;
+  let savedBaselinePath = '';
+  let savedBaselineContent = '';
   let onSavedCb: (() => Promise<void> | void) | undefined;
+
+  const hasUnsavedChanges = (): boolean => {
+    if (modal.classList.contains('hidden') || isReadOnly || currentMode !== 'edit') return false;
+    return editorTextarea.value !== savedBaselineContent || pathInput.value.trim() !== savedBaselinePath;
+  };
+
+  const refreshTaskFileOptions = async (taskId: number, selectedRel?: string) => {
+    if (!fileSelect) return;
+    try {
+      const res = await transport.listTaskFiles(taskId);
+      const textFiles = (res.files || []).filter(f => f.isText || f.isMarkdown);
+      fileSelect.innerHTML = [
+        '<option value="">已有文档快选...</option>',
+        ...textFiles.map(f => `<option value="${esc(f.relativePath)}">${esc(f.relativePath)}</option>`)
+      ].join('');
+      if (selectedRel && textFiles.some(f => f.relativePath.toLowerCase() === selectedRel.toLowerCase())) {
+        const matched = textFiles.find(f => f.relativePath.toLowerCase() === selectedRel.toLowerCase());
+        fileSelect.value = matched?.relativePath || '';
+      } else {
+        fileSelect.value = '';
+      }
+    } catch {
+      fileSelect.innerHTML = '<option value="">已有文档快选...</option>';
+    }
+  };
 
   const hydratePreviewMediaAndLinks = (container: HTMLElement, taskId: number) => {
     // 相对路径图片异步/直接解析加载 + 灯箱点击放大
@@ -235,8 +264,11 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
       currentFileInfo = res.file;
       isCreatingNew = false;
       pathInput.value = res.file.relativePath;
+      savedBaselinePath = res.file.relativePath;
+      savedBaselineContent = editorTextarea.value;
       subEl.textContent = res.file.storagePath;
       showToast(`已保存 ${res.file.relativePath}`);
+      void refreshTaskFileOptions(currentTaskId, res.file.relativePath);
       if (onSavedCb) await onSavedCb();
       currentMode = 'preview';
       syncModeUi();
@@ -257,12 +289,13 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
     titleEl.textContent = `工单 #${options.taskId} 文档工作台 · ${options.taskTitle}`;
     markPlanCb.checked = !!options.defaultMarkAsPlan;
     markWtCb.checked = !!options.defaultMarkAsWalkthrough;
+    void refreshTaskFileOptions(options.taskId, options.relativePath);
 
     if (options.relativePath) {
       pathInput.value = options.relativePath;
       subEl.textContent = '加载中...';
       previewPane.innerHTML = '<div class="text-muted" style="padding:24px;text-align:center;">正在读取文档...</div>';
-      modal.classList.remove('hidden');
+      openModal('docViewerModal');
 
       try {
         const res = await transport.readTaskTextFile(options.taskId, options.relativePath);
@@ -271,6 +304,8 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
         pathInput.value = res.file.relativePath;
         subEl.textContent = res.file.storagePath;
         editorTextarea.value = res.content;
+        savedBaselinePath = res.file.relativePath;
+        savedBaselineContent = res.content;
         markPlanCb.checked = options.defaultMarkAsPlan || res.file.role === 'plan';
         markWtCb.checked = options.defaultMarkAsWalkthrough || res.file.role === 'walkthrough';
         currentMode = isReadOnly ? 'preview' : (options.mode || 'preview');
@@ -283,6 +318,8 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
             : options.initialTemplate === 'plan'
               ? PLAN_TEMPLATE
               : '';
+          savedBaselinePath = pathInput.value.trim();
+          savedBaselineContent = editorTextarea.value;
           subEl.textContent = '新建工单文档（保存后自动写入工单专属存储空间）';
           currentMode = 'edit';
         } else {
@@ -302,17 +339,46 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
         : options.initialTemplate === 'plan'
           ? PLAN_TEMPLATE
           : '# 文档标题\n\n';
+      savedBaselinePath = pathInput.value.trim();
+      savedBaselineContent = editorTextarea.value;
       subEl.textContent = '新建工单文档（支持相对路径子目录，如 docs/spec.md）';
       currentMode = isReadOnly ? 'preview' : 'edit';
-      modal.classList.remove('hidden');
+      openModal('docViewerModal');
     }
 
     syncModeUi();
   };
 
   const close = () => {
-    modal.classList.add('hidden');
+    closeModal('docViewerModal');
   };
+
+  registerModal({
+    id: 'docViewerModal',
+    onClose: close,
+    hasUnsavedChanges,
+    unsavedMessage: '文档存在未保存的编辑内容，已阻止误触关闭（Ctrl+S 可保存）'
+  });
+
+  if (fileSelect) {
+    fileSelect.onchange = () => {
+      const nextRel = fileSelect.value;
+      if (!nextRel || !currentTaskId) return;
+      if (hasUnsavedChanges()) {
+        showToast('当前文档有未保存修改，请先保存后再切换文件');
+        fileSelect.value = currentFileInfo?.relativePath || '';
+        return;
+      }
+      void openDocument({
+        taskId: currentTaskId,
+        taskTitle: currentTaskTitle,
+        relativePath: nextRel,
+        mode: 'preview',
+        readOnly: isReadOnly,
+        onSaved: onSavedCb
+      });
+    };
+  }
 
   modePreviewBtn.onclick = () => {
     currentMode = 'preview';
@@ -370,9 +436,6 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
     void transport.downloadTaskFile(currentTaskId, relPath).catch(err => showToast(`下载失败：${(err as Error).message}`));
   };
   closeBtn.onclick = close;
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) close();
-  });
 
   return { openDocument, close };
 }

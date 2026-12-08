@@ -285,6 +285,85 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), resp);
     }
 
+    [Fact]
+    public async Task TryGetLiveSessionStatusFastAsync_SkipsNonActiveOrArchivedAndCachesWithinTtl()
+    {
+        TaskItem runningTask = new()
+        {
+            Id = 101,
+            Title = "Running task",
+            AdapterName = "fake",
+            SessionId = "sess-run",
+            Status = Enum_TaskStatus.Running,
+            IsArchived = false
+        };
+        TaskItem doneTask = new()
+        {
+            Id = 102,
+            Title = "Done task",
+            AdapterName = "fake",
+            SessionId = "sess-done",
+            Status = Enum_TaskStatus.Done,
+            IsArchived = false
+        };
+        TaskItem queuedTask = new()
+        {
+            Id = 103,
+            Title = "Queued task",
+            AdapterName = "fake",
+            SessionId = "sess-queued",
+            Status = Enum_TaskStatus.Queued,
+            IsArchived = false
+        };
+        TaskItem archivedRunning = new()
+        {
+            Id = 104,
+            Title = "Archived running task",
+            AdapterName = "fake",
+            SessionId = "sess-arch",
+            Status = Enum_TaskStatus.Running,
+            IsArchived = true
+        };
+
+        Assert.Null(await _coordinator.TryGetLiveSessionStatusFastAsync(doneTask, CancellationToken.None));
+        Assert.Null(await _coordinator.TryGetLiveSessionStatusFastAsync(queuedTask, CancellationToken.None));
+        Assert.Null(await _coordinator.TryGetLiveSessionStatusFastAsync(archivedRunning, CancellationToken.None));
+        Assert.Equal(0, _fakeAdapter.GetStatusCallCount);
+
+        AdapterSessionStatus? first = await _coordinator.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None);
+        AdapterSessionStatus? second = await _coordinator.TryGetLiveSessionStatusFastAsync(runningTask, CancellationToken.None);
+
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        Assert.Equal(Enum_SessionRunState.Running, first!.RunState);
+        Assert.Equal(1, _fakeAdapter.GetStatusCallCount);
+    }
+
+    [Fact]
+    public async Task TryGetLiveSessionStatusFastAsync_RespectsFastTimeoutWhenAdapterSlow()
+    {
+        _fakeAdapter.GetStatusDelay = TimeSpan.FromSeconds(2);
+        TaskItem slowRunningTask = new()
+        {
+            Id = 201,
+            Title = "Slow probe task",
+            AdapterName = "fake",
+            SessionId = "sess-slow",
+            Status = Enum_TaskStatus.Running,
+            IsArchived = false
+        };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        AdapterSessionStatus? result = await _coordinator.TryGetLiveSessionStatusFastAsync(
+            slowRunningTask,
+            CancellationToken.None,
+            TimeSpan.FromMilliseconds(60));
+        sw.Stop();
+
+        Assert.Null(result);
+        Assert.True(sw.ElapsedMilliseconds < 700, $"Expected fast timeout return, elapsed={sw.ElapsedMilliseconds}ms");
+    }
+
     internal sealed class FakeGitWorkspaceManager : IGitWorkspaceManager
     {
         public string? BaseHeadHash { get; set; } = "base0000000";
@@ -356,6 +435,8 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         public List<AdapterLaunchRequest> LaunchRequests { get; } = [];
         public string? SessionTitle { get; set; }
         public Enum_SessionRunState SessionState { get; set; } = Enum_SessionRunState.Running;
+        public int GetStatusCallCount { get; private set; }
+        public TimeSpan GetStatusDelay { get; set; } = TimeSpan.Zero;
         public string Name { get; } = name;
         public bool IsAvailable => true;
         public string StatusSummary => "模拟可用";
@@ -372,13 +453,19 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
             });
         }
 
-        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
+        public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
         {
-            return Task.FromResult(new AdapterSessionStatus
+            GetStatusCallCount++;
+            if (GetStatusDelay > TimeSpan.Zero)
+            {
+                await Task.Delay(GetStatusDelay, cancellationToken).ConfigureAwait(false);
+            }
+
+            return new AdapterSessionStatus
             {
                 RunState = SessionState,
                 Title = SessionTitle
-            });
+            };
         }
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)

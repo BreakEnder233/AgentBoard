@@ -30,6 +30,12 @@ public sealed class TaskExecutionCoordinator
     private readonly Lock _inFlightDrainLock = new();
     private TaskCompletionSource<bool>? _inFlightDrainTcs;
 
+    private sealed record CachedLiveSessionStatus(AdapterSessionStatus? Status, DateTimeOffset FetchedAtUtc);
+    private readonly ConcurrentDictionary<string, CachedLiveSessionStatus> _liveStatusCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task<AdapterSessionStatus?>> _inFlightLiveStatusChecks = new(StringComparer.Ordinal);
+    private static readonly TimeSpan LiveStatusCacheTtl = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan FastLiveStatusTimeout = TimeSpan.FromMilliseconds(350);
+
     public TaskExecutionCoordinator(
         TaskBoardService boardService,
         IGitWorkspaceManager gitManager,
@@ -360,6 +366,7 @@ public sealed class TaskExecutionCoordinator
             return null;
         }
 
+        string cacheKey = BuildLiveStatusCacheKey(task.AdapterName, task.SessionId);
         try
         {
             IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
@@ -368,11 +375,103 @@ public sealed class TaskExecutionCoordinator
                 return null;
             }
 
-            return await adapter.GetSessionStatusAsync(task.SessionId, cancellationToken).ConfigureAwait(false);
+            AdapterSessionStatus? status = await adapter.GetSessionStatusAsync(task.SessionId, cancellationToken).ConfigureAwait(false);
+            _liveStatusCache[cacheKey] = new CachedLiveSessionStatus(status, DateTimeOffset.UtcNow);
+            return status;
         }
         catch
         {
             return null;
+        }
+    }
+
+    public async Task<AdapterSessionStatus?> TryGetLiveSessionStatusFastAsync(
+        TaskItem task,
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
+    {
+        if (!ShouldProbeLiveSessionForDetail(task))
+        {
+            return null;
+        }
+
+        string cacheKey = BuildLiveStatusCacheKey(task.AdapterName, task.SessionId!);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (_liveStatusCache.TryGetValue(cacheKey, out CachedLiveSessionStatus? cached)
+            && now - cached.FetchedAtUtc <= LiveStatusCacheTtl)
+        {
+            return cached.Status;
+        }
+
+        Task<AdapterSessionStatus?> probeTask = _inFlightLiveStatusChecks.GetOrAdd(
+            cacheKey,
+            _ => ProbeAndCacheLiveStatusAsync(task, cacheKey));
+
+        TimeSpan effectiveTimeout = timeout ?? FastLiveStatusTimeout;
+        if (effectiveTimeout <= TimeSpan.Zero)
+        {
+            if (probeTask.IsCompleted)
+            {
+                return await probeTask.ConfigureAwait(false);
+            }
+
+            return cached?.Status;
+        }
+
+        Task completed = await Task.WhenAny(
+            probeTask,
+            Task.Delay(effectiveTimeout, cancellationToken)).ConfigureAwait(false);
+
+        if (completed == probeTask)
+        {
+            return await probeTask.ConfigureAwait(false);
+        }
+
+        return cached?.Status;
+    }
+
+    private static bool ShouldProbeLiveSessionForDetail(TaskItem task)
+    {
+        if (task.IsArchived || string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            return false;
+        }
+
+        return task.Status is Enum_TaskStatus.Planning
+            or Enum_TaskStatus.PlanReady
+            or Enum_TaskStatus.Running
+            or Enum_TaskStatus.Waiting
+            or Enum_TaskStatus.MergeQueued
+            or Enum_TaskStatus.Failed;
+    }
+
+    private static string BuildLiveStatusCacheKey(string? adapterName, string sessionId)
+    {
+        return $"{adapterName ?? string.Empty}|{sessionId}";
+    }
+
+    private async Task<AdapterSessionStatus?> ProbeAndCacheLiveStatusAsync(TaskItem task, string cacheKey)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        try
+        {
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            if (!adapter.IsAvailable || string.IsNullOrWhiteSpace(task.SessionId))
+            {
+                return null;
+            }
+
+            AdapterSessionStatus? status = await adapter.GetSessionStatusAsync(task.SessionId, cts.Token).ConfigureAwait(false);
+            _liveStatusCache[cacheKey] = new CachedLiveSessionStatus(status, DateTimeOffset.UtcNow);
+            return status;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            _inFlightLiveStatusChecks.TryRemove(cacheKey, out _);
         }
     }
 

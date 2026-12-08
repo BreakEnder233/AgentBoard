@@ -1,6 +1,9 @@
 import type { BoardTransport } from '../transport';
 import type { BoardPayload, BoardRepositorySummary, UserBoardConfigPayload } from '../types';
 import { confirmAction, esc, showToast } from '../utils';
+import { svgIcon } from '../utils/icons';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import { attachPathPicker } from './pathPickerModal';
 
 export interface RepoManagerCallbacks {
   onRepositoryChanged: () => Promise<void>;
@@ -48,13 +51,13 @@ export function renderRepoSwitcherPopover(
 
   panel.innerHTML = `
     <div class="section-head" style="margin-bottom:6px;">
-      <h3 style="margin:0;font-size:13px;color:var(--text);">📁 切换 Git 仓库</h3>
+      <h3 style="margin:0;font-size:13px;color:var(--text);display:flex;align-items:center;gap:6px;">${svgIcon('folder', 14)}<span>切换 Git 仓库</span></h3>
       <span class="text-muted">${repos.length} 个已登记</span>
     </div>
     <div class="repo-switcher-list">${listHtml}</div>
     <div class="repo-switcher-footer">
-      <button type="button" class="btn btn-primary btn-sm" id="popAddRepoBtn">+ 添加 / 新建仓库</button>
-      <button type="button" class="btn btn-sm" id="popOpenUserConfigBtn">⚙ 用户配置</button>
+      <button type="button" class="btn btn-primary btn-sm" id="popAddRepoBtn">${svgIcon('plus', 13)}<span>添加 / 新建仓库</span></button>
+      <button type="button" class="btn btn-sm" id="popOpenUserConfigBtn">${svgIcon('sliders', 13)}<span>用户配置</span></button>
     </div>
   `;
 
@@ -122,11 +125,11 @@ export function renderZeroRepoEmptyView(
 
       <div class="empty-workspace-grid">
         <form id="emptyAddRepoForm" class="empty-workspace-card">
-          <h3>📂 添加已有本地 Git 仓库</h3>
+          <h3>${svgIcon('folder', 15)}<span>添加已有本地 Git 仓库</span></h3>
           <p class="text-muted" style="font-size:12px;margin:0 0 10px;">关联本机已有的代码仓库目录，不会污染该仓库的 Git 工作区。</p>
           <label class="field">
             <span>仓库本地目录路径 *</span>
-            <input id="emptyAddRepoPath" type="text" required placeholder="例如：C:\Projects\my-app" />
+            <input id="emptyAddRepoPath" type="text" required placeholder="例如：C:\\Projects\\my-app" />
           </label>
           <div class="field-row">
             <label class="field">
@@ -148,11 +151,11 @@ export function renderZeroRepoEmptyView(
         </form>
 
         <form id="emptyCreateRepoForm" class="empty-workspace-card">
-          <h3>✨ 新建本地 Git 仓库</h3>
+          <h3>${svgIcon('folder-plus', 15)}<span>新建本地 Git 仓库</span></h3>
           <p class="text-muted" style="font-size:12px;margin:0 0 10px;">自动创建空目录、初始化 Git 并生成初始提交，创建完即可立即派发 Worktree 任务。</p>
           <label class="field">
             <span>新仓库目录路径 *</span>
-            <input id="emptyCreateRepoPath" type="text" required placeholder="例如：C:\Projects\new-app" />
+            <input id="emptyCreateRepoPath" type="text" required placeholder="例如：C:\\Projects\\new-app" />
           </label>
           <div class="field-row">
             <label class="field">
@@ -176,7 +179,7 @@ export function renderZeroRepoEmptyView(
 
       <div class="empty-workspace-card" style="margin-top:14px;">
         <div class="section-head" style="margin-bottom:8px;">
-          <h3 style="margin:0;font-size:13px;">🤖 逐用户默认执行环境（Harness）</h3>
+          <h3 style="margin:0;font-size:13px;">${svgIcon('bot', 15)}<span>逐用户默认执行环境（Harness）</span></h3>
           <div class="card-meta">${adapterBadgesHtml || '<span class="text-muted">暂无适配器</span>'}</div>
         </div>
         <form id="emptyUserPrefForm" class="field-row" style="align-items:flex-end;">
@@ -193,6 +196,17 @@ export function renderZeroRepoEmptyView(
       </div>
     </div>
   `;
+
+  attachPathPicker(mainEl.querySelector<HTMLInputElement>('#emptyAddRepoPath'), transport, {
+    title: '选择本地 Git 仓库目录',
+    mode: 'directory',
+    allowCreateFolder: false
+  });
+  attachPathPicker(mainEl.querySelector<HTMLInputElement>('#emptyCreateRepoPath'), transport, {
+    title: '选择或新建仓库目录',
+    mode: 'directory',
+    allowCreateFolder: true
+  });
 
   const addForm = mainEl.querySelector<HTMLFormElement>('#emptyAddRepoForm')!;
   addForm.onsubmit = (ev) => {
@@ -286,11 +300,12 @@ export function createRepoManagerModal(
   let latestActiveId: string | null = null;
   let latestUserCfg: UserBoardConfigPayload | null = null;
 
-  const close = () => modal.classList.add('hidden');
-  document.getElementById('closeRepoManagerBtn')!.onclick = close;
-  modal.addEventListener('click', (ev) => {
-    if (ev.target === modal) close();
+  const close = () => closeModal('repoManagerModal');
+  registerModal({
+    id: 'repoManagerModal',
+    onClose: () => closeModal('repoManagerModal')
   });
+  document.getElementById('closeRepoManagerBtn')!.onclick = close;
 
   tabReposBtn.onclick = () => {
     activeTab = 'repos';
@@ -370,7 +385,7 @@ export function createRepoManagerModal(
           <div class="field-row">
             <label class="field" style="flex:2;">
               <span>本地仓库目录路径 *</span>
-              <input id="mgrRepoPath" type="text" required placeholder="例如：C:\Projects\another-repo" />
+              <input id="mgrRepoPath" type="text" required placeholder="例如：C:\\Projects\\another-repo" />
             </label>
             <label class="field" style="flex:1;">
               <span>显示名称（可选）</span>
@@ -472,6 +487,13 @@ export function createRepoManagerModal(
       };
     });
 
+    const mgrPathInput = bodyEl.querySelector<HTMLInputElement>('#mgrRepoPath');
+    attachPathPicker(mgrPathInput, transport, {
+      title: '选择或新建仓库目录',
+      mode: 'directory',
+      allowCreateFolder: true
+    });
+
     const form = bodyEl.querySelector<HTMLFormElement>('#mgrAddRepoForm')!;
     form.onsubmit = (ev) => {
       ev.preventDefault();
@@ -559,6 +581,13 @@ export function createRepoManagerModal(
       </form>
     `;
 
+    const wtInput = bodyEl.querySelector<HTMLInputElement>('#ucDefaultWorktreeRoot');
+    attachPathPicker(wtInput, transport, {
+      title: '选择默认 Worktree 根目录',
+      mode: 'directory',
+      allowCreateFolder: true
+    });
+
     const form = bodyEl.querySelector<HTMLFormElement>('#userConfigForm')!;
     form.onsubmit = (ev) => {
       ev.preventDefault();
@@ -592,7 +621,7 @@ export function createRepoManagerModal(
   return {
     open(boardState: BoardPayload | null, tab: 'repos' | 'user' = 'repos') {
       activeTab = tab;
-      modal.classList.remove('hidden');
+      openModal('repoManagerModal');
       void loadLatest(boardState);
     },
     close

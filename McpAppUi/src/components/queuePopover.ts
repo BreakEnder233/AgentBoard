@@ -54,24 +54,41 @@ export interface PopoverCallbacks {
 }
 
 /**
- * 定位悬浮浮层，确保在窄屏侧边栏中也不会超出视口边界。
+ * 定位悬浮浮层，确保在窄屏侧边栏中也不会超出视口边界，同时尊重左侧/右侧触发器锚点。
  */
-export function positionPopover(panel: HTMLElement, anchor: HTMLElement): void {
+export function positionPopover(
+  panel: HTMLElement,
+  anchor: HTMLElement,
+  align: 'auto' | 'left' | 'right' = 'auto'
+): void {
   const rect = anchor.getBoundingClientRect();
-  panel.style.top = `${Math.round(rect.bottom + 6)}px`;
-  panel.style.left = 'auto';
-  panel.style.right = '12px';
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const margin = 10;
 
-  // 先显示再测量宽度做精细对齐
+  panel.style.left = '0px';
+  panel.style.right = 'auto';
+
   const panelWidth = panel.offsetWidth || 320;
-  const preferredLeft = rect.right - panelWidth;
-  if (preferredLeft >= 10 && preferredLeft + panelWidth <= window.innerWidth - 10) {
-    panel.style.left = `${Math.round(preferredLeft)}px`;
-    panel.style.right = 'auto';
+  const panelHeight = panel.offsetHeight || 0;
+
+  const useLeftAlign = align === 'left' || (align === 'auto' && rect.left + rect.width / 2 < vw / 2);
+  const rawLeft = useLeftAlign ? rect.left : rect.right - panelWidth;
+  const maxLeft = Math.max(margin, vw - panelWidth - margin);
+  const clampedLeft = Math.max(margin, Math.min(rawLeft, maxLeft));
+  panel.style.left = `${Math.round(clampedLeft)}px`;
+  panel.style.right = 'auto';
+
+  const rawTop = rect.bottom + 6;
+  let finalTop = rawTop;
+  if (panelHeight > 0 && rawTop + panelHeight > vh - margin && rect.top - panelHeight - 6 >= margin) {
+    finalTop = rect.top - panelHeight - 6;
   } else {
-    panel.style.left = 'auto';
-    panel.style.right = '10px';
+    const clampedHeight = panelHeight > 0 ? Math.min(panelHeight, vh - margin * 2) : Math.min(200, vh - margin * 2);
+    const maxTop = Math.max(margin, vh - clampedHeight - margin);
+    finalTop = Math.max(margin, Math.min(rawTop, maxTop));
   }
+  panel.style.top = `${Math.round(finalTop)}px`;
 }
 
 export function renderQueuePopoverContent(
@@ -273,7 +290,7 @@ export function renderResourcePopoverContent(
       </div>
       ${allAdaptersHtml}
       ${antigravity ? `
-      <div id="resAntigravityForm" class="${connectOpen ? '' : 'hidden'}" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2, rgba(255,255,255,0.03));">
+      <div id="resAntigravityForm" class="${connectOpen ? '' : 'hidden'}" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:6px;background:var(--surface-2);">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
           <span style="font-size:11px;font-weight:600;">Antigravity 连接配置（可选）</span>
           <div style="display:flex;gap:4px;">
@@ -284,7 +301,7 @@ export function renderResourcePopoverContent(
         <div class="text-muted" style="font-size:11px;margin-bottom:6px;line-height:1.45;">
           仅当使用 Antigravity 时需要配置：可复制对话指令到 Antigravity 对话中同步，或手动填入地址与令牌：
         </div>
-        <div style="font-size:10px;padding:4px 6px;margin-bottom:6px;border-radius:4px;background:rgba(0,0,0,0.18);word-break:break-all;user-select:all;font-family:var(--font-mono, monospace);" title="同步脚本绝对路径">
+        <div style="font-size:10px;padding:4px 6px;margin-bottom:6px;border-radius:4px;background:var(--surface-inset);border:1px solid var(--border-subtle);word-break:break-all;user-select:all;font-family:var(--font-mono, monospace);" title="同步脚本绝对路径">
           ${esc(syncScriptPath)}
         </div>
         <div style="display:flex;flex-direction:column;gap:5px;">

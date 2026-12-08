@@ -106,7 +106,7 @@ public static class BoardApiEndpoints
                     }
                 }
 
-                var liveStatus = await ctx.Coordinator.TryGetLiveSessionStatusAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                var liveStatus = await ctx.Coordinator.TryGetLiveSessionStatusFastAsync(detail.Task, cancellationToken).ConfigureAwait(false);
                 return Results.Ok(new
                 {
                     detail,

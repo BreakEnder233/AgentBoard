@@ -434,7 +434,8 @@ try
     }
 
     $targetDir = Join-Path $agentBoardRoot 'Src\AgentBoard.Server\bin\Release\net10.0'
-    $oldRuntimeRoot = Join-Path $UserHome 'old-runtime'
+    $oldRuntimeRoot = Join-Path (Split-Path $targetDir -Parent) '.old-runtime'
+    Cleanup-UnlockedOldRuntimes -OldRuntimeRoot (Join-Path $UserHome 'old-runtime')
     Cleanup-UnlockedOldRuntimes -OldRuntimeRoot $oldRuntimeRoot
 
     if (-not $SkipRestart -and $ForceRestartAll)
@@ -445,7 +446,7 @@ try
     }
     elseif (Test-Path -LiteralPath $targetDir)
     {
-        Write-Host "[3/6] 零中断准备：无锁腾挪旧版 Release 文件至 $oldRuntimeRoot ..." -ForegroundColor Cyan
+        Write-Host "[3/6] 零中断准备：同卷无锁腾挪旧版 Release 文件至 $oldRuntimeRoot ..." -ForegroundColor Cyan
         $backupDir = Join-Path $oldRuntimeRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
         $movedCount = 0
         foreach ($file in (Get-ChildItem -Path $targetDir -File -ErrorAction SilentlyContinue))
@@ -460,7 +461,7 @@ try
                 {
                     New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
                 }
-                Move-Item -Path $file.FullName -Destination (Join-Path $backupDir $file.Name) -Force
+                [System.IO.File]::Move($file.FullName, (Join-Path $backupDir $file.Name), $true)
                 $movedCount++
             }
         }

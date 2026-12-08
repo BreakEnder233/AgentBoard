@@ -9,6 +9,7 @@ import type {
   BoardPayload,
   BoardRepositorySummary,
   FastForwardMainResult,
+  FileSystemBrowseResult,
   HarnessProbeResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
@@ -74,6 +75,7 @@ export interface BoardTransport {
   createTag(payload: Record<string, unknown>): Promise<TagItem>;
   updateTag(tagId: number, payload: Record<string, unknown>): Promise<TagItem>;
   deleteTag(tagId: number, policy: string): Promise<unknown>;
+  seedDefaultTags(): Promise<{ createdCount: number; created: TagItem[]; tags: TagItem[] }>;
   saveModel(adapterName: string, modelId: string, displayName: string, description: string): Promise<AdapterModelOption>;
   deleteModel(adapterName: string, modelId: string): Promise<unknown>;
   updateRuntime(
@@ -129,6 +131,8 @@ export interface BoardTransport {
     serverHost?: string;
     serverPort?: number;
   }): Promise<UserBoardConfigPayload>;
+  browseFileSystem(params?: { path?: string; mode?: 'directory' | 'all'; includeHidden?: boolean }): Promise<FileSystemBrowseResult>;
+  createDirectory(parentPath: string, folderName: string): Promise<{ fullPath: string; name: string }>;
 }
 
 function toQueryString(params: Record<string, unknown>): string {
@@ -411,6 +415,10 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/tags/${tagId}?policy=${encodeURIComponent(policy)}`, { method: 'DELETE' });
   }
 
+  seedDefaultTags(): Promise<{ createdCount: number; created: TagItem[]; tags: TagItem[] }> {
+    return apiJson<{ createdCount: number; created: TagItem[]; tags: TagItem[] }>('/api/tags/seed-defaults', { method: 'POST' });
+  }
+
   saveModel(adapterName: string, modelId: string, displayName: string, description: string): Promise<AdapterModelOption> {
     return apiJson<AdapterModelOption>('/api/models', {
       method: 'POST',
@@ -612,6 +620,21 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<UserBoardConfigPayload>('/api/user-config', {
       method: 'PUT',
       body: JSON.stringify(payload)
+    });
+  }
+
+  browseFileSystem(params?: { path?: string; mode?: 'directory' | 'all'; includeHidden?: boolean }): Promise<FileSystemBrowseResult> {
+    return apiJson<FileSystemBrowseResult>(`/api/fs/browse${toQueryString({
+      path: params?.path,
+      mode: params?.mode,
+      includeHidden: params?.includeHidden ? 'true' : undefined
+    })}`);
+  }
+
+  createDirectory(parentPath: string, folderName: string): Promise<{ fullPath: string; name: string }> {
+    return apiJson<{ fullPath: string; name: string }>('/api/fs/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ parentPath, folderName })
     });
   }
 }

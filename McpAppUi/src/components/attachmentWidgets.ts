@@ -1,6 +1,7 @@
 import type { BoardTransport } from '../transport';
 import type { TaskAttachment } from '../types';
 import { copyTextWithToast, esc, showToast } from '../utils';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
 
 export const MAX_CLIENT_ATTACHMENT_SIZE_BYTES = 25 * 1024 * 1024;
 
@@ -314,9 +315,9 @@ export function bindAttachmentInteractions(
   }
 }
 
-let lightboxKeyHandlerWired = false;
+let lightboxRegistered = false;
 
-export function openImageLightbox(attachment: TaskAttachment, transport: BoardTransport): void {
+export function openImageLightbox(attachment: TaskAttachment, transport: BoardTransport, overrideUrl?: string): void {
   const modal = document.getElementById('imageLightbox');
   const imgEl = document.getElementById('lightboxImage') as HTMLImageElement | null;
   const titleEl = document.getElementById('lightboxTitle');
@@ -330,7 +331,7 @@ export function openImageLightbox(attachment: TaskAttachment, transport: BoardTr
   pathEl.textContent = attachment.storagePath;
   imgEl.alt = attachment.fileName;
 
-  const cached = transport.getCachedAttachmentPreviewUrl(attachment);
+  const cached = overrideUrl || transport.getCachedAttachmentPreviewUrl(attachment);
   if (cached) {
     imgEl.src = cached;
   } else {
@@ -343,13 +344,18 @@ export function openImageLightbox(attachment: TaskAttachment, transport: BoardTr
   }
 
   const close = () => {
-    modal.classList.add('hidden');
+    closeModal('imageLightbox');
   };
 
+  if (!lightboxRegistered) {
+    lightboxRegistered = true;
+    registerModal({
+      id: 'imageLightbox',
+      onClose: close
+    });
+  }
+
   if (closeBtn) closeBtn.onclick = close;
-  modal.onclick = (ev) => {
-    if (ev.target === modal) close();
-  };
   if (copyBtn) {
     copyBtn.onclick = () => copyTextWithToast(attachment.storagePath, '已复制图片本地路径');
   }
@@ -359,16 +365,7 @@ export function openImageLightbox(attachment: TaskAttachment, transport: BoardTr
     };
   }
 
-  if (!lightboxKeyHandlerWired) {
-    lightboxKeyHandlerWired = true;
-    window.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && !modal.classList.contains('hidden')) {
-        close();
-      }
-    });
-  }
-
-  modal.classList.remove('hidden');
+  openModal('imageLightbox');
 }
 
 export function wireDropZone(

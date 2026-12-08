@@ -36,7 +36,7 @@ export function computeFallbackSubtaskProgress(subtasks: TaskItem[]): SubtaskPro
 
 export function renderSubtaskProgressBar(
   progress: SubtaskProgressSummary | null | undefined,
-  variant: 'card' | 'tree' | 'detail'
+  variant: 'card' | 'tree' | 'detail' | 'row'
 ): string {
   if (!progress || progress.totalCount <= 0) {
     return '';
@@ -52,7 +52,7 @@ export function renderSubtaskProgressBar(
       : 'subtask-progress-fill';
 
   const tooltipParts: string[] = [
-    `已完成 ${progress.completedCount}/${progress.effectiveTotalCount}（${pct}%）`
+    `子单完成率 ${progress.completedCount}/${progress.effectiveTotalCount}（${pct}%）`
   ];
   if (progress.activeCount > 0) tooltipParts.push(`进行中/待执行 ${progress.activeCount}`);
   if (progress.failedCount > 0) tooltipParts.push(`需介入 ${progress.failedCount}`);
@@ -66,13 +66,14 @@ export function renderSubtaskProgressBar(
     ? `${progress.completedCount}/${progress.effectiveTotalCount}`
     : `0/0`;
 
-  if (variant === 'tree') {
+  if (variant === 'tree' || variant === 'row') {
     return `
       <span class="subtask-progress-inline" title="${esc(tooltip)}">
+        <span class="subtask-progress-label">子单</span>
         <span class="subtask-progress-track subtask-progress-track-sm">
           <span class="${fillCls}" style="width:${pct}%;"></span>
         </span>
-        <span class="subtask-progress-text ${isAllDone ? 'is-done' : ''}">${esc(countLabel)} · ${pct}%</span>
+        <span class="subtask-progress-text ${isAllDone ? 'is-done' : ''}">${esc(countLabel)} (${pct}%)</span>
         ${failedSuffix}
       </span>
     `;

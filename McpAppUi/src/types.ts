@@ -464,6 +464,7 @@ export interface BoardPayload {
     subtaskProgressByTaskId?: Record<string, SubtaskProgressSummary>;
     staleSessionTaskIds: number[];
     sessionActivities?: Record<string, SessionActivityStatus>;
+    statusEnteredAtUtcByTaskId?: Record<string, string>;
     generatedAtUtc: string;
   };
   adapters: AdapterStatusItem[];
@@ -587,8 +588,10 @@ export interface OrphanWorktreeInfo {
   reason: string;
 }
 
+export type TimelineRangePreset = '24h' | 'today' | '7d' | '30d' | 'all';
+
 export interface FilterState {
-  timePreset: 'all' | 'today' | '7d' | '30d' | 'custom';
+  timePreset: 'all' | '24h' | 'today' | '7d' | '30d' | 'custom';
   customFrom: string;
   customTo: string;
   filterTerminalOnly: boolean;
@@ -664,4 +667,35 @@ export interface PerformancePlanSnapshot {
   presets: PerformancePreset[];
   rules: PerformanceScheduleRule[];
   recentEvents: PerformancePlanEventRecord[];
+}
+
+export interface FileSystemBreadcrumb {
+  label: string;
+  fullPath: string;
+}
+
+export interface FileSystemQuickAccessItem {
+  label: string;
+  fullPath: string;
+  kind: string;
+}
+
+export interface FileSystemEntry {
+  name: string;
+  fullPath: string;
+  isDirectory: boolean;
+  isGitRepository: boolean;
+  sizeBytes?: number | null;
+}
+
+export interface FileSystemBrowseResult {
+  currentPath: string;
+  parentPath?: string | null;
+  isRootList: boolean;
+  isGitRepository: boolean;
+  requestedPathMissing: boolean;
+  breadcrumbs: FileSystemBreadcrumb[];
+  quickAccess: FileSystemQuickAccessItem[];
+  entries: FileSystemEntry[];
+  truncated: boolean;
 }

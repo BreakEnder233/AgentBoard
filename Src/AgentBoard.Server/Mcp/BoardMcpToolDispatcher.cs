@@ -483,7 +483,7 @@ public sealed class BoardMcpToolDispatcher
             }
         }
 
-        var liveStatus = await _coordinator.TryGetLiveSessionStatusAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+        var liveStatus = await _coordinator.TryGetLiveSessionStatusFastAsync(detail.Task, cancellationToken).ConfigureAwait(false);
         return new
         {
             detail,

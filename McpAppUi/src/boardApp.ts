@@ -1,5 +1,4 @@
-import { createArchiveDrawer } from './components/archiveDrawer';
-import { renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
+import { hasUnsavedDetailChanges, renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
 import { createDocViewerModal } from './components/docViewerModal';
 import { startLiveClock, tickLiveClock } from './components/liveClock';
 import { createLogViewerModal } from './components/logViewerModal';
@@ -11,24 +10,37 @@ import { createScheduleModal } from './components/scheduleModal';
 import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
 import type { BoardTransport } from './transport';
-import type { BoardPayload, FilterState, TaskItem, TimelineReport } from './types';
+import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TestRunRecord, TimelineRangePreset, TimelineReport } from './types';
 import { buildFilterParams, buildFlatTagTree, confirmAction, esc, formatMsDuration, showToast } from './utils';
-import { renderBoardView } from './views/boardView';
+import { svgIcon, type IconName } from './utils/icons';
+import { closeModal, getTopModalId, openModal, registerModal, requestCloseModal } from './utils/modalManager';
+import {
+  describeThemePreference,
+  getResolvedTheme,
+  getThemePreference,
+  initThemeSystem,
+  onThemeChange,
+  setThemePreference,
+  type ThemePreference
+} from './utils/theme';
+import { renderBoardView, scrollBoardToSection, unmountBoardView } from './views/boardView';
 import { renderTimelineView } from './views/timelineView';
-import { renderTreeView } from './views/treeView';
 
-type ActiveView = 'board' | 'tree' | 'timeline';
+type ActiveView = 'board' | 'timeline';
 
 export function mountBoardApp(transport: BoardTransport): void {
+  initThemeSystem();
+
   let boardState: BoardPayload | null = null;
   let timelineReport: TimelineReport | null = null;
   let selectedTaskId: number | null = null;
   let activeView: ActiveView = 'board';
-  let activeMobileTab = 'attention';
-  let mobileTabInitialized = false;
-  let doneColumnCollapsed = false;
-  let cancelledExpanded = false;
-  let timelineIncludeArchived = false;
+  let archivedSectionExpanded = false;
+  const collapsedTaskIds = new Set<number>();
+  let timelineIncludeArchived = true;
+  let timelineRangePreset: TimelineRangePreset = '24h';
+  const detailPayloadCache = new Map<number, TaskDetailPayload>();
+  let detailRequestSeq = 0;
   let refreshInFlight = false;
   let searchDebounceTimer: number | undefined;
   let lastBoardSignature = '';
@@ -48,7 +60,6 @@ export function mountBoardApp(transport: BoardTransport): void {
   };
 
   const mainEl = document.getElementById('mainContent')!;
-  const filterTabsEl = document.getElementById('filterTabs')!;
   const systemAlertBarEl = document.getElementById('systemAlertBar')!;
 
   const repoPopoverEl = document.getElementById('repoPopover')!;
@@ -63,6 +74,8 @@ export function mountBoardApp(transport: BoardTransport): void {
   const resourcePillBtn = document.getElementById('resourcePillBtn')!;
   const toolsMenuBtn = document.getElementById('toolsMenuBtn')!;
   const moreFilterBtn = document.getElementById('moreFilterBtn')!;
+  const refreshBtn = document.getElementById('refreshBtn')!;
+  const createBtn = document.getElementById('createBtn')!;
   const filterBarEl = document.querySelector<HTMLElement>('.filterbar')!;
 
   const filterTimePreset = document.getElementById('filterTimePreset') as HTMLSelectElement;
@@ -78,6 +91,53 @@ export function mountBoardApp(transport: BoardTransport): void {
   const activeFilterCountEl = document.getElementById('activeFilterCount')!;
   const archiveBoxBtn = document.getElementById('archiveBoxBtn')!;
 
+  const initToolbarAndMenuIcons = () => {
+    refreshBtn.innerHTML = `${svgIcon('refresh', 13)}<span>刷新</span>`;
+    createBtn.innerHTML = `${svgIcon('plus', 13)}<span>新建</span>`;
+    toolsMenuPopoverEl.querySelectorAll<HTMLElement>('[data-menu-icon]').forEach(el => {
+      const iconName = el.dataset.menuIcon as IconName | undefined;
+      if (iconName) {
+        const text = el.textContent || '';
+        el.innerHTML = `${svgIcon(iconName, 14)}<span>${esc(text)}</span>`;
+      }
+    });
+    const themeIconMap: Record<ThemePreference, IconName> = {
+      system: 'monitor',
+      light: 'sun',
+      dark: 'moon'
+    };
+    toolsMenuPopoverEl.querySelectorAll<HTMLButtonElement>('[data-theme-pref]').forEach(btn => {
+      const pref = btn.dataset.themePref as ThemePreference;
+      const text = btn.textContent || '';
+      btn.innerHTML = `${svgIcon(themeIconMap[pref], 12)}<span>${esc(text)}</span>`;
+    });
+  };
+
+  const updateThemeSegmentUi = () => {
+    const pref = getThemePreference();
+    const resolved = getResolvedTheme();
+    toolsMenuPopoverEl.querySelectorAll<HTMLButtonElement>('[data-theme-pref]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.themePref === pref);
+    });
+    toolsMenuBtn.title = `外观主题（${describeThemePreference(pref, resolved)}）、调度管理、仓库与维护`;
+  };
+
+  initToolbarAndMenuIcons();
+  updateThemeSegmentUi();
+  onThemeChange(() => {
+    updateThemeSegmentUi();
+    if (activeView === 'timeline' && boardState && timelineReport && hasActiveRepo(boardState)) {
+      renderMainView();
+    }
+  });
+  toolsMenuPopoverEl.querySelectorAll<HTMLButtonElement>('[data-theme-pref]').forEach(btn => {
+    btn.onclick = () => {
+      const nextPref = btn.dataset.themePref as ThemePreference;
+      const resolved = setThemePreference(nextPref);
+      showToast(`已切换主题：${describeThemePreference(nextPref, resolved)}`);
+    };
+  });
+
   startLiveClock();
 
   const closeAllPopovers = (except?: HTMLElement) => {
@@ -88,12 +148,13 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   const resetViewStateForRepositoryChange = () => {
     closeDetailDrawer();
-    archiveDrawer.close();
+    archivedSectionExpanded = false;
+    collapsedTaskIds.clear();
+    detailPayloadCache.clear();
     filterState.selectedTagId = null;
     filterState.search = '';
     filterTagSelect.value = '';
     filterSearch.value = '';
-    mobileTabInitialized = false;
     timelineReport = null;
     lastBoardSignature = '';
     lastTimelineSignature = '';
@@ -112,8 +173,39 @@ export function mountBoardApp(transport: BoardTransport): void {
   const closeDetailDrawer = () => {
     selectedTaskId = null;
     resetDetailDrawerState();
-    document.getElementById('detailDrawer')!.classList.add('hidden');
+    closeModal('detailDrawer');
   };
+
+  registerModal({
+    id: 'detailDrawer',
+    onClose: closeDetailDrawer,
+    hasUnsavedChanges: hasUnsavedDetailChanges,
+    unsavedMessage: '信箱中有未发送的消息或附件，已阻止点击外侧关闭'
+  });
+
+  registerModal({
+    id: 'attachModal',
+    onClose: () => closeModal('attachModal'),
+    hasUnsavedChanges: () => {
+      const modal = document.getElementById('attachModal');
+      if (!modal || modal.classList.contains('hidden')) return false;
+      const sid = (document.getElementById('inAttachSessionId') as HTMLInputElement).value.trim();
+      const title = (document.getElementById('inAttachTitle') as HTMLInputElement).value.trim();
+      const desc = (document.getElementById('inAttachDesc') as HTMLTextAreaElement).value.trim();
+      return Boolean(sid || title || desc);
+    },
+    unsavedMessage: '绑定会话表单有未保存输入，已阻止点击外侧关闭'
+  });
+
+  registerModal({
+    id: 'perfPlanModal',
+    onClose: () => closeModal('perfPlanModal')
+  });
+
+  registerModal({
+    id: 'fastForwardModal',
+    onClose: () => closeModal('fastForwardModal')
+  });
 
   const taskModal = createTaskModal(transport, async () => {
     await refreshAll(false, true);
@@ -139,11 +231,6 @@ export function mountBoardApp(transport: BoardTransport): void {
       void openDetail(taskId, false);
     }
   );
-
-  const archiveDrawer = createArchiveDrawer(transport, {
-    onSelectTask: (taskId) => { void openDetail(taskId, false); },
-    onBoardChanged: async () => { await refreshAll(false, true); }
-  });
 
   const popoverCallbacks = {
     onSelectTask: (taskId: number) => { void openDetail(taskId, false); },
@@ -282,8 +369,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   };
 
   async function openPerformancePlanModal(): Promise<void> {
-    const modal = document.getElementById('perfPlanModal')!;
-    modal.classList.remove('hidden');
+    openModal('perfPlanModal');
     if (boardState?.performancePlan) {
       renderPerformancePlanModal(boardState.performancePlan, perfPlanCallbacks);
     }
@@ -300,13 +386,31 @@ export function mountBoardApp(transport: BoardTransport): void {
       showToast('请先添加或选择一个 Git 仓库');
       return;
     }
-    const modal = document.getElementById('fastForwardModal')!;
     const hint = document.getElementById('fastForwardTargetHint');
     if (hint) {
       hint.textContent = `目标仓库：${boardState.snapshot.repositoryName} · 本地分支：${boardState.snapshot.baseBranch}`;
     }
     (document.getElementById('fastForwardCleanUntracked') as HTMLInputElement).checked = false;
-    modal.classList.remove('hidden');
+    openModal('fastForwardModal');
+  }
+
+  async function jumpToArchivedSection(): Promise<void> {
+    if (!hasActiveRepo(boardState)) {
+      showToast('请先添加或选择一个 Git 仓库');
+      return;
+    }
+    if (activeView !== 'board') {
+      activeView = 'board';
+    }
+    if (!archivedSectionExpanded) {
+      archivedSectionExpanded = true;
+      await refreshAll(false, true);
+    } else {
+      renderMainView();
+    }
+    window.requestAnimationFrame(() => {
+      scrollBoardToSection(mainEl, 'archived');
+    });
   }
 
   function computeBoardSignature(payload: BoardPayload): string {
@@ -339,6 +443,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       showToast(`${title}：${detail}`);
       return;
     }
+    unmountBoardView(mainEl);
     mainEl.className = 'tree-page';
     mainEl.innerHTML = `
       <div style="padding:36px 18px;text-align:center;color:var(--text-muted);">
@@ -391,9 +496,9 @@ export function mountBoardApp(transport: BoardTransport): void {
       document.getElementById('pauseDispatchBtn')!.classList.add('hidden');
       document.getElementById('createBtn')!.classList.add('hidden');
       document.getElementById('menuScheduleMeta')!.textContent = '';
-      document.getElementById('menuArchiveMeta')!.textContent = '';
       document.getElementById('toolsAlertBadge')!.classList.add('hidden');
-      archiveBoxBtn.textContent = '📦 归档箱 (0)';
+      archiveBoxBtn.textContent = '已归档 (0)';
+      archiveBoxBtn.classList.add('hidden');
       if (!resourcePopoverEl.classList.contains('hidden')) {
         renderResourcePopoverContent(resourcePopoverEl, boardState, popoverCallbacks);
       }
@@ -426,7 +531,6 @@ export function mountBoardApp(transport: BoardTransport): void {
     const cpuShort = cpuPct !== null && cpuPct !== undefined && cpuPct < 100 ? ` · CPU ${cpuPct}%` : '';
     document.getElementById('resourcePillText')!.textContent = `槽位 ${snapshot.activeSlotCount}/${snapshot.maxConcurrency} · ${coresShort}${cpuShort}`;
 
-    // 检测后台自动性能计划触发事件并在前端同步弹出提示
     const latestPerfEvent = boardState.performancePlan?.recentEvents?.[0];
     if (!perfEventInitialized) {
       perfEventInitialized = true;
@@ -434,7 +538,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     } else if (latestPerfEvent && latestPerfEvent.eventId !== lastSeenPerfEventId) {
       lastSeenPerfEventId = latestPerfEvent.eventId;
       if (latestPerfEvent.triggerSource === 'schedule') {
-        showToast(`🎛 性能计划已自动触发「${latestPerfEvent.presetName}」：${latestPerfEvent.summary}`);
+        showToast(`性能计划已自动触发「${latestPerfEvent.presetName}」：${latestPerfEvent.summary}`);
       }
     }
 
@@ -451,7 +555,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       queuePillBtn.classList.add('is-active');
       queueDot.className = 'live-dot is-merge';
       const extraCount = queuedMerges + queuedTests;
-      queueTextEl.textContent = `🔀 #${activeMerge.taskId} ${activeMerge.stageLabel}${extraCount > 0 ? ` (+${extraCount})` : ''}`;
+      queueTextEl.textContent = `合入 #${activeMerge.taskId} ${activeMerge.stageLabel}${extraCount > 0 ? ` (+${extraCount})` : ''}`;
     } else if (runningTests.length > 0) {
       queuePillBtn.classList.add('is-test-running');
       queueDot.className = 'live-dot is-test';
@@ -461,18 +565,20 @@ export function mountBoardApp(transport: BoardTransport): void {
         : '';
       const remPart = first.estimatedRemainingMs ? ` ~${formatMsDuration(first.estimatedRemainingMs)}` : '';
       const extraCount = Math.max(0, runningTests.length - 1) + queuedTests + queuedMerges;
-      queueTextEl.textContent = `🧪 #${first.taskId}${stepPart}${remPart}${extraCount > 0 ? ` (+${extraCount})` : ''}`;
+      queueTextEl.textContent = `测试 #${first.taskId}${stepPart}${remPart}${extraCount > 0 ? ` (+${extraCount})` : ''}`;
     } else if (queuedMerges > 0 || queuedTests > 0) {
       queuePillBtn.classList.add('is-warn');
       queueDot.className = 'live-dot is-warn';
-      queueTextEl.textContent = `⏳ 队列等待 ${queuedMerges + queuedTests}`;
+      queueTextEl.textContent = `队列等待 ${queuedMerges + queuedTests}`;
     } else {
       queueDot.className = 'live-dot';
       queueTextEl.textContent = '验证空闲';
     }
 
     const pauseBtn = document.getElementById('pauseDispatchBtn')!;
-    pauseBtn.textContent = snapshot.dispatchPaused ? '▶ 恢复' : '⏸ 暂停';
+    pauseBtn.innerHTML = snapshot.dispatchPaused
+      ? `${svgIcon('play', 12)}<span>恢复</span>`
+      : `${svgIcon('pause', 12)}<span>暂停</span>`;
     pauseBtn.className = snapshot.dispatchPaused ? 'btn btn-warn btn-sm' : 'btn btn-sm';
 
     // 定时任务告警 + 工具菜单小红点
@@ -490,10 +596,10 @@ export function mountBoardApp(transport: BoardTransport): void {
       toolsBadge.classList.add('hidden');
     }
 
-    // 归档箱计数
+    // 已归档计数（看板视图显示跳转按钮，时间线视图由内部控件控制归档）
     const archivedCount = snapshot.archivedTaskCount ?? 0;
-    archiveBoxBtn.textContent = `📦 归档箱 (${archivedCount})`;
-    document.getElementById('menuArchiveMeta')!.textContent = `${archivedCount} 条`;
+    archiveBoxBtn.textContent = `已归档 (${archivedCount})`;
+    archiveBoxBtn.classList.toggle('hidden', activeView !== 'board');
 
     // 标签下拉与活跃筛选指示
     const flatTags = buildFlatTagTree(snapshot.tags || []);
@@ -514,20 +620,17 @@ export function mountBoardApp(transport: BoardTransport): void {
     const hasAnyFilter = extraFilterCount > 0 || Boolean(filterState.search.trim()) || filterState.selectedTagId !== null;
     clearFilterBtn.classList.toggle('hidden', !hasAnyFilter);
 
-    const activeTotal = snapshot.activeTotalTaskCount ?? snapshot.tasks.length;
-    filterCountBadge.textContent = snapshot.tasks.length === activeTotal
-      ? `当前 ${activeTotal} 条`
-      : `显示 ${snapshot.tasks.length} / ${activeTotal} 条`;
+    const activeTotal = snapshot.activeTotalTaskCount ?? snapshot.tasks.filter(t => !t.isArchived).length;
+    const visibleActiveCount = snapshot.tasks.filter(t => !t.isArchived).length;
+    filterCountBadge.textContent = visibleActiveCount === activeTotal
+      ? `活跃 ${activeTotal} 条`
+      : `显示 ${visibleActiveCount} / ${activeTotal} 条`;
 
-    // 视图高亮
     document.getElementById('viewBoardBtn')!.classList.toggle('active', activeView === 'board');
-    document.getElementById('viewTreeBtn')!.classList.toggle('active', activeView === 'tree');
     document.getElementById('viewTimelineBtn')!.classList.toggle('active', activeView === 'timeline');
 
-    // 唯一系统级隐蔽告警条（合并独占锁、定时阻塞、疑卡住会话）
     renderSystemAlertBar(warningSchedules);
 
-    // 若队列、资源或仓库悬浮面板正打开，仅局部更新其内容而不关闭！
     if (!queuePopoverEl.classList.contains('hidden')) {
       renderQueuePopoverContent(queuePopoverEl, boardState, popoverCallbacks);
     }
@@ -547,7 +650,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (snapshot.mergeLockTaskId) {
       chips.push(`
         <button type="button" class="alert-chip alert-chip-warn" data-alert-unlock-lock="${snapshot.mergeLockTaskId}" title="点击查看或手动解除合并独占锁">
-          🔒 合并独占中 #${snapshot.mergeLockTaskId}（点击解锁）
+          ${svgIcon('lock', 12)}<span>合并独占中 #${snapshot.mergeLockTaskId}（点击解锁）</span>
         </button>
       `);
     }
@@ -555,7 +658,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     for (const sch of warningSchedules) {
       chips.push(`
         <button type="button" class="alert-chip" data-alert-schedule-task="${sch.lastTaskId || 0}" title="${esc(sch.overlapWarningMessage || '')}">
-          ⚠ 定时「${esc(sch.name)}」阻塞（跳 ${sch.skippedCount} 次）
+          ${svgIcon('alert', 12)}<span>定时「${esc(sch.name)}」阻塞（跳 ${sch.skippedCount} 次）</span>
         </button>
       `);
     }
@@ -564,7 +667,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (staleIds.length > 0) {
       chips.push(`
         <button type="button" class="alert-chip" data-alert-jump-task="${staleIds[0]}" title="关联会话持续空闲，疑似等待人工确认">
-          ⚠ ${staleIds.length} 个会话空闲疑卡住（#${staleIds.slice(0, 3).join(', #')}${staleIds.length > 3 ? '…' : ''}）
+          ${svgIcon('alert', 12)}<span>${staleIds.length} 个会话空闲疑卡住（#${staleIds.slice(0, 3).join(', #')}${staleIds.length > 3 ? '…' : ''}）</span>
         </button>
       `);
     }
@@ -612,35 +715,12 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (openSchBtn) openSchBtn.onclick = () => { if (boardState) scheduleModal.open(boardState); };
   }
 
-  function captureMainScrollState(): { mainLeft: number; mainTop: number; colScrolls: Map<string, number> } {
-    const colScrolls = new Map<string, number>();
-    mainEl.querySelectorAll<HTMLElement>('[data-col-scroll]').forEach(el => {
-      if (el.dataset.colScroll) colScrolls.set(el.dataset.colScroll, el.scrollTop);
-    });
-    return {
-      mainLeft: mainEl.scrollLeft,
-      mainTop: mainEl.scrollTop,
-      colScrolls
-    };
-  }
-
-  function restoreMainScrollState(state: { mainLeft: number; mainTop: number; colScrolls: Map<string, number> }): void {
-    mainEl.scrollLeft = state.mainLeft;
-    mainEl.scrollTop = state.mainTop;
-    mainEl.querySelectorAll<HTMLElement>('[data-col-scroll]').forEach(el => {
-      const key = el.dataset.colScroll;
-      if (key && state.colScrolls.has(key)) {
-        el.scrollTop = state.colScrolls.get(key)!;
-      }
-    });
-  }
-
   function renderMainView(): void {
     if (!boardState) return;
     renderHeaderAndPopovers();
 
     if (!hasActiveRepo(boardState)) {
-      filterTabsEl.classList.add('force-hidden');
+      unmountBoardView(mainEl);
       renderZeroRepoEmptyView(mainEl, boardState, transport, {
         onRepositoryChanged: async () => {
           resetViewStateForRepositoryChange();
@@ -653,23 +733,11 @@ export function mountBoardApp(transport: BoardTransport): void {
       return;
     }
 
-    // 窄屏首次自动决定默认 Tab：有待关注项就默认看“需关注”，否则默认看“执行中”
-    if (!mobileTabInitialized) {
-      mobileTabInitialized = true;
-      const hasAttention = boardState.snapshot.tasks.some(t => t.status === 'Failed' || t.status === 'PlanReady')
-        || (boardState.snapshot.staleSessionTaskIds?.length ?? 0) > 0;
-      activeMobileTab = hasAttention ? 'attention' : 'active';
-    }
-
-    const scrollSnapshot = captureMainScrollState();
-
     if (activeView === 'board') {
-      filterTabsEl.classList.remove('force-hidden');
       renderBoardView(
         mainEl,
-        filterTabsEl,
         boardState,
-        { activeMobileTab, doneColumnCollapsed, cancelledExpanded },
+        { archivedSectionExpanded, collapsedTaskIds },
         {
           onSelectTask: (id) => { void openDetail(id, false); },
           onForceWake: (id) => {
@@ -723,7 +791,6 @@ export function mountBoardApp(transport: BoardTransport): void {
                 showToast(res.message || (archived ? `工单 #${id} 已归档` : `工单 #${id} 已取消归档`));
                 if (archived && selectedTaskId === id) closeDetailDrawer();
                 await refreshAll(false, true);
-                archiveDrawer.refreshIfOpen();
               } catch (err) {
                 showToast(`归档操作失败：${(err as Error).message}`);
               }
@@ -740,44 +807,52 @@ export function mountBoardApp(transport: BoardTransport): void {
                 }
                 showToast(res.message || `已归档 ${res.archivedTaskCount ?? taskIds.length} 条已完成工单`);
                 await refreshAll(false, true);
-                archiveDrawer.refreshIfOpen();
               } catch (err) {
                 showToast(`批量归档失败：${(err as Error).message}`);
               }
             })();
           },
-          onMobileTabChange: (tab) => {
-            activeMobileTab = tab;
+          onToggleTreeNode: (taskId) => {
+            if (collapsedTaskIds.has(taskId)) {
+              collapsedTaskIds.delete(taskId);
+            } else {
+              collapsedTaskIds.add(taskId);
+            }
             renderMainView();
           },
-          onToggleDoneCollapsed: () => {
-            doneColumnCollapsed = !doneColumnCollapsed;
+          onSetTreeCollapsedAll: (parentIds, collapsed) => {
+            for (const id of parentIds) {
+              if (collapsed) collapsedTaskIds.add(id);
+              else collapsedTaskIds.delete(id);
+            }
             renderMainView();
           },
-          onToggleCancelledExpanded: () => {
-            cancelledExpanded = !cancelledExpanded;
-            renderMainView();
+          onToggleArchivedSection: () => {
+            archivedSectionExpanded = !archivedSectionExpanded;
+            void refreshAll(false, true);
           }
         }
       );
-      restoreMainScrollState(scrollSnapshot);
-    } else if (activeView === 'tree') {
-      filterTabsEl.classList.add('force-hidden');
-      renderTreeView(
-        mainEl,
-        boardState,
-        (id) => { void openDetail(id, false); },
-        (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); }
-      );
-      restoreMainScrollState(scrollSnapshot);
     } else {
-      filterTabsEl.classList.add('force-hidden');
+      unmountBoardView(mainEl);
       if (timelineReport) {
         renderTimelineView(mainEl, timelineReport, boardState.snapshot.tags || [], {
           onSelectTask: (id) => { void openDetail(id, false); },
           includeArchived: timelineIncludeArchived,
           onToggleIncludeArchived: () => {
             timelineIncludeArchived = !timelineIncludeArchived;
+            void refreshAll(false, true);
+          },
+          rangePreset: filterState.timePreset !== 'all'
+            ? (filterState.timePreset === 'custom' ? 'custom' : filterState.timePreset)
+            : timelineRangePreset,
+          onChangeRangePreset: (preset) => {
+            timelineRangePreset = preset;
+            if (filterState.timePreset !== 'all') {
+              filterState.timePreset = 'all';
+              filterTimePreset.value = 'all';
+              customTimeWrap.classList.add('hidden');
+            }
             void refreshAll(false, true);
           }
         });
@@ -793,40 +868,143 @@ export function mountBoardApp(transport: BoardTransport): void {
     scheduleModal.refresh(boardState);
   }
 
-  async function openDetail(taskId: number, silent: boolean): Promise<void> {
-    try {
-      selectedTaskId = taskId;
-      const payload = await transport.getTask(taskId);
-      const allTasksById = new Map<number, TaskItem>((boardState?.snapshot.tasks || []).map(t => [t.id, t]));
-      const activeMerge = boardState?.mergeQueue?.active ?? null;
-      const mergeQueueEntry = boardState?.mergeQueue?.queued?.find(q => q.taskId === taskId);
+  function cacheDetailPayload(taskId: number, payload: TaskDetailPayload): void {
+    detailPayloadCache.delete(taskId);
+    detailPayloadCache.set(taskId, payload);
+    if (detailPayloadCache.size > 40) {
+      const oldestKey = detailPayloadCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        detailPayloadCache.delete(oldestKey);
+      }
+    }
+  }
 
-      renderDetailDrawer(
-        payload,
-        transport,
-        {
-          onRefresh: () => refreshAll(true, true),
-          onSelectTask: (nextId) => { void openDetail(nextId, false); },
-          onEditTask: (task, attachments) => { if (boardState) taskModal.openEdit(boardState, task, attachments); },
-          onCreateSubtask: (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); },
-          onOpenDocument: (options) => { void docViewer.openDocument(options); },
-          onOpenTaskLogs: (tid) => { void logViewer.openLiveLogs(tid); },
-          onOpenTestLogFile: (runId) => {
-            const fileName = runId.startsWith('run-') ? `${runId}.log` : `run-${runId}.log`;
-            void logViewer.openLogFile('test', fileName);
-          },
-          onCloseDrawer: closeDetailDrawer
+  function buildOptimisticDetailPayload(taskId: number): TaskDetailPayload | null {
+    const snap = boardState?.snapshot;
+    if (!snap) return null;
+    const allTasks = snap.tasks || [];
+    const task = allTasks.find(t => t.id === taskId);
+    if (!task) return null;
+
+    const byId = new Map<number, TaskItem>(allTasks.map(t => [t.id, t]));
+    const tagById = new Map((snap.tags || []).map(tg => [tg.id, tg]));
+    const parentTask = task.parentTaskId ? (byId.get(task.parentTaskId) ?? null) : null;
+    const subtasks = allTasks.filter(t => t.parentTaskId === taskId);
+    const dependents = allTasks.filter(t => (t.dependencyIds || []).includes(taskId));
+    const prerequisites = (task.dependencyIds || [])
+      .map(depId => byId.get(depId))
+      .filter((dep): dep is TaskItem => Boolean(dep))
+      .map(dep => ({
+        taskId: dep.id,
+        title: dep.title,
+        status: dep.status,
+        mergedCommitHash: dep.mergedCommitHash ?? null
+      }));
+    const tags = (task.tagIds || [])
+      .map(id => tagById.get(id))
+      .filter((tg): tg is NonNullable<typeof tg> => Boolean(tg));
+
+    const testQueue = boardState?.testQueue;
+    const candidateRuns: TestRunRecord[] = [
+      ...(testQueue?.running || []),
+      ...(testQueue?.queued || []),
+      ...(testQueue?.recentCompleted || [])
+    ];
+    const latestTestRun = candidateRuns.find(r => r.taskId === taskId) ?? null;
+
+    return {
+      detail: {
+        task,
+        parentTask,
+        subtasks,
+        subtaskProgress: snap.subtaskProgressByTaskId?.[String(taskId)] ?? null,
+        tags,
+        prerequisites,
+        dependents,
+        events: [],
+        stageSpans: [],
+        messages: [],
+        attachments: [],
+        workspaceFiles: [],
+        unreadMessageCount: snap.unreadMessageCounts?.[String(taskId)] ?? 0
+      },
+      sessionOpenHint: '',
+      liveSessionState: null,
+      waiterConnected: (boardState?.connectedWaiterTaskIds || []).includes(taskId),
+      collabWaiterConnected: (boardState?.connectedCollabWaiterTaskIds || []).includes(taskId),
+      mergeWaiterConnected: (boardState?.connectedMergeWaiterTaskIds || []).includes(taskId),
+      pendingMergeRetry: (boardState?.pendingMergeRetryTaskIds || []).includes(taskId),
+      isStaleSession: (snap.staleSessionTaskIds || []).includes(taskId),
+      sessionActivity: snap.sessionActivities?.[String(taskId)] ?? null,
+      latestTestRun
+    };
+  }
+
+  function renderDetailPayload(payload: TaskDetailPayload): void {
+    const allTasksById = new Map<number, TaskItem>((boardState?.snapshot.tasks || []).map(t => [t.id, t]));
+    const activeMerge = boardState?.mergeQueue?.active ?? null;
+    const mergeQueueEntry = boardState?.mergeQueue?.queued?.find(q => q.taskId === payload.detail.task.id);
+
+    renderDetailDrawer(
+      payload,
+      transport,
+      {
+        onRefresh: () => refreshAll(true, true),
+        onSelectTask: (nextId) => { void openDetail(nextId, false); },
+        onEditTask: (task, attachments) => { if (boardState) taskModal.openEdit(boardState, task, attachments); },
+        onCreateSubtask: (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); },
+        onOpenDocument: (options) => { void docViewer.openDocument(options); },
+        onOpenTaskLogs: (tid) => { void logViewer.openLiveLogs(tid); },
+        onOpenTestLogFile: (runId) => {
+          const fileName = runId.startsWith('run-') ? `${runId}.log` : `run-${runId}.log`;
+          void logViewer.openLogFile('test', fileName);
         },
-        {
-          schedules: boardState?.snapshot.scheduledTasks || [],
-          allTasksById,
-          activeMerge,
-          mergeQueueEntry
+        onCloseDrawer: closeDetailDrawer
+      },
+      {
+        schedules: boardState?.snapshot.scheduledTasks || [],
+        allTasksById,
+        activeMerge,
+        mergeQueueEntry
+      }
+    );
+    tickLiveClock();
+  }
+
+  async function openDetail(taskId: number, silent: boolean): Promise<void> {
+    if (silent) {
+      const drawerEl = document.getElementById('detailDrawer');
+      if (!drawerEl || drawerEl.classList.contains('hidden')) return;
+    }
+
+    const reqSeq = ++detailRequestSeq;
+    selectedTaskId = taskId;
+
+    if (!silent) {
+      const cached = detailPayloadCache.get(taskId);
+      const instantPayload = cached ?? buildOptimisticDetailPayload(taskId);
+      if (instantPayload) {
+        renderDetailPayload(instantPayload);
+        if (!cached) {
+          const eventsSlot = document.getElementById('detailSlotEvents');
+          if (eventsSlot) {
+            eventsSlot.innerHTML = '<div class="text-muted" style="font-size:11.5px;padding:6px 0;">正在同步完整时间线、消息与附件...</div>';
+          }
         }
-      );
-      tickLiveClock();
+      }
+    }
+
+    try {
+      const payload = await transport.getTask(taskId);
+      if (reqSeq !== detailRequestSeq || selectedTaskId !== taskId) {
+        return;
+      }
+      cacheDetailPayload(taskId, payload);
+      renderDetailPayload(payload);
     } catch (err) {
-      if (!silent) showToast(`读取详情失败：${(err as Error).message}`);
+      if (!silent && reqSeq === detailRequestSeq && selectedTaskId === taskId) {
+        showToast(`读取详情失败：${(err as Error).message}`);
+      }
     }
   }
 
@@ -834,7 +1012,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (refreshInFlight) return;
     refreshInFlight = true;
     try {
-      const boardParams = buildFilterParams(filterState, false);
+      const boardParams = buildFilterParams(filterState, archivedSectionExpanded);
       const nextBoard = await transport.getSnapshot(boardParams);
       const nextBoardSig = computeBoardSignature(nextBoard);
       const boardChanged = forceRender || !boardState || nextBoardSig !== lastBoardSignature;
@@ -843,7 +1021,10 @@ export function mountBoardApp(transport: BoardTransport): void {
 
       let timelineChanged = false;
       if (activeView === 'timeline' && hasActiveRepo(boardState)) {
-        const tlParams = buildFilterParams(filterState, timelineIncludeArchived);
+        const effectiveTimelineFilter: FilterState = filterState.timePreset === 'all'
+          ? { ...filterState, timePreset: timelineRangePreset }
+          : filterState;
+        const tlParams = buildFilterParams(effectiveTimelineFilter, timelineIncludeArchived);
         const nextTimeline = await transport.getTimeline(tlParams);
         const nextTlSig = JSON.stringify(nextTimeline);
         timelineChanged = forceRender || !timelineReport || nextTlSig !== lastTimelineSignature;
@@ -872,8 +1053,12 @@ export function mountBoardApp(transport: BoardTransport): void {
     }
   }
 
-  // 顶栏与浮层开关
-  const togglePopover = (panel: HTMLElement, anchor: HTMLElement, onOpen?: () => void) => {
+  const togglePopover = (
+    panel: HTMLElement,
+    anchor: HTMLElement,
+    onOpen?: () => void,
+    align: 'auto' | 'left' | 'right' = 'auto'
+  ) => {
     const willOpen = panel.classList.contains('hidden');
     closeAllPopovers(panel);
     if (!willOpen) {
@@ -882,7 +1067,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     }
     if (onOpen) onOpen();
     panel.classList.remove('hidden');
-    positionPopover(panel, anchor);
+    positionPopover(panel, anchor, align);
   };
 
   const repoSwitcherCallbacks = {
@@ -905,7 +1090,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     ev.stopPropagation();
     togglePopover(repoPopoverEl, repoBadgeBtn, () => {
       if (boardState) renderRepoSwitcherPopover(repoPopoverEl, boardState, repoSwitcherCallbacks);
-    });
+    }, 'left');
   };
   queuePillBtn.onclick = (ev) => {
     ev.stopPropagation();
@@ -915,22 +1100,24 @@ export function mountBoardApp(transport: BoardTransport): void {
     }
     togglePopover(queuePopoverEl, queuePillBtn, () => {
       if (boardState) renderQueuePopoverContent(queuePopoverEl, boardState, popoverCallbacks);
-    });
+    }, 'right');
   };
   resourcePillBtn.onclick = (ev) => {
     ev.stopPropagation();
     togglePopover(resourcePopoverEl, resourcePillBtn, () => {
       if (boardState) renderResourcePopoverContent(resourcePopoverEl, boardState, popoverCallbacks);
-    });
+    }, 'right');
   };
   toolsMenuBtn.onclick = (ev) => {
     ev.stopPropagation();
-    togglePopover(toolsMenuPopoverEl, toolsMenuBtn);
+    togglePopover(toolsMenuPopoverEl, toolsMenuBtn, undefined, 'right');
   };
   moreFilterBtn.onclick = (ev) => {
     ev.stopPropagation();
-    togglePopover(filterPopoverEl, moreFilterBtn);
+    togglePopover(filterPopoverEl, moreFilterBtn, undefined, 'left');
   };
+
+  window.addEventListener('resize', () => closeAllPopovers());
 
   document.addEventListener('click', (ev) => {
     const target = ev.target as HTMLElement;
@@ -946,11 +1133,10 @@ export function mountBoardApp(transport: BoardTransport): void {
   });
 
   // 顶栏与菜单动作
-  document.getElementById('refreshBtn')!.onclick = () => { void refreshAll(false, true); };
-  document.getElementById('createBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) taskModal.openCreate(boardState, null); };
-  archiveBoxBtn.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) archiveDrawer.open(); };
+  refreshBtn.onclick = () => { void refreshAll(false, true); };
+  createBtn.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) taskModal.openCreate(boardState, null); };
+  archiveBoxBtn.onclick = () => { closeAllPopovers(); void jumpToArchivedSection(); };
   document.getElementById('menuRepoMgrBtn')!.onclick = () => { closeAllPopovers(); repoManagerModal.open(boardState, 'repos'); };
-  document.getElementById('menuArchiveBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) archiveDrawer.open(); else showToast('请先添加或选择一个 Git 仓库'); };
   document.getElementById('menuPerfPlanBtn')!.onclick = () => { closeAllPopovers(); void openPerformancePlanModal(); };
   document.getElementById('menuFastForwardMainBtn')!.onclick = () => { closeAllPopovers(); openFastForwardModal(); };
   document.getElementById('menuScheduleBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) scheduleModal.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
@@ -963,23 +1149,15 @@ export function mountBoardApp(transport: BoardTransport): void {
       showToast('请先添加或选择一个 Git 仓库');
       return;
     }
-    document.getElementById('attachModal')!.classList.remove('hidden');
+    openModal('attachModal', { focusSelector: '#inAttachSessionId' });
   };
-  document.getElementById('closeAttachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.add('hidden');
-  document.getElementById('cancelAttachBtn')!.onclick = () => document.getElementById('attachModal')!.classList.add('hidden');
-  document.getElementById('closePerfPlanModalBtn')!.onclick = () => document.getElementById('perfPlanModal')!.classList.add('hidden');
-  document.getElementById('perfPlanModal')!.addEventListener('click', (ev) => {
-    if (ev.target === document.getElementById('perfPlanModal')) {
-      document.getElementById('perfPlanModal')!.classList.add('hidden');
-    }
-  });
-  document.getElementById('closeFastForwardModalBtn')!.onclick = () => document.getElementById('fastForwardModal')!.classList.add('hidden');
-  document.getElementById('cancelFastForwardBtn')!.onclick = () => document.getElementById('fastForwardModal')!.classList.add('hidden');
-  document.getElementById('fastForwardModal')!.addEventListener('click', (ev) => {
-    if (ev.target === document.getElementById('fastForwardModal')) {
-      document.getElementById('fastForwardModal')!.classList.add('hidden');
-    }
-  });
+
+  document.getElementById('closeAttachBtn')!.onclick = () => closeModal('attachModal');
+  document.getElementById('cancelAttachBtn')!.onclick = () => closeModal('attachModal');
+  document.getElementById('closePerfPlanModalBtn')!.onclick = () => closeModal('perfPlanModal');
+  document.getElementById('closeFastForwardModalBtn')!.onclick = () => closeModal('fastForwardModal');
+  document.getElementById('cancelFastForwardBtn')!.onclick = () => closeModal('fastForwardModal');
+
   document.getElementById('confirmFastForwardBtn')!.onclick = () => {
     const btn = document.getElementById('confirmFastForwardBtn') as HTMLButtonElement;
     const cleanUntracked = (document.getElementById('fastForwardCleanUntracked') as HTMLInputElement).checked;
@@ -987,7 +1165,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     btn.textContent = '正在快进...';
     void transport.fastForwardMain(cleanUntracked)
       .then(res => {
-        document.getElementById('fastForwardModal')!.classList.add('hidden');
+        closeModal('fastForwardModal');
         showToast(res.message || '本地 main 已快进至远端');
         return refreshAll(false, true);
       })
@@ -996,13 +1174,13 @@ export function mountBoardApp(transport: BoardTransport): void {
       })
       .finally(() => {
         btn.disabled = false;
-        btn.textContent = '⚡ 确认快进本地 main';
+        btn.textContent = '确认快进本地 main';
       });
   };
-  document.getElementById('closeDetailBtn')!.onclick = closeDetailDrawer;
-  document.getElementById('detailDrawer')!.addEventListener('click', (ev) => {
-    if (ev.target === document.getElementById('detailDrawer')) closeDetailDrawer();
-  });
+
+  document.getElementById('closeDetailBtn')!.onclick = () => {
+    requestCloseModal('detailDrawer', 'button');
+  };
 
   const switchView = (next: ActiveView) => {
     if (activeView === next) return;
@@ -1013,7 +1191,6 @@ export function mountBoardApp(transport: BoardTransport): void {
     }
   };
   document.getElementById('viewBoardBtn')!.onclick = () => switchView('board');
-  document.getElementById('viewTreeBtn')!.onclick = () => switchView('tree');
   document.getElementById('viewTimelineBtn')!.onclick = () => switchView('timeline');
 
   document.getElementById('pauseDispatchBtn')!.onclick = () => {
@@ -1075,7 +1252,7 @@ export function mountBoardApp(transport: BoardTransport): void {
         });
         (document.getElementById('attachForm') as HTMLFormElement).reset();
         (document.getElementById('inAttachAutoComplete') as HTMLInputElement).checked = true;
-        document.getElementById('attachModal')!.classList.add('hidden');
+        closeModal('attachModal');
         showToast(`已绑定现有会话为工单 #${created.id}`);
         await refreshAll(false, true);
       } catch (err) {
@@ -1084,30 +1261,17 @@ export function mountBoardApp(transport: BoardTransport): void {
     })();
   });
 
-  // 研发工具标配快捷键：Esc 关闭弹层/抽屉，/ 聚焦搜索，1/2/3 切视图
+  // 研发工具标配快捷键：Esc 关闭浮层（模态框由 modalManager 按栈顶处理），/ 聚焦搜索，1/2 切视图
   window.addEventListener('keydown', (ev) => {
-    const tag = (ev.target as HTMLElement | null)?.tagName;
-    const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-
     if (ev.key === 'Escape') {
       closeAllPopovers();
-      for (const modalId of ['repoManagerModal', 'taskModal', 'attachModal', 'scheduleModal', 'tagModal', 'maintModal', 'perfPlanModal', 'fastForwardModal']) {
-        const el = document.getElementById(modalId);
-        if (el && !el.classList.contains('hidden')) {
-          el.classList.add('hidden');
-          return;
-        }
-      }
-      if (selectedTaskId !== null) {
-        closeDetailDrawer();
-        return;
-      }
-      if (archiveDrawer.isOpen()) {
-        archiveDrawer.close();
-      }
       return;
     }
 
+    if (getTopModalId() !== null) return;
+
+    const tag = (ev.target as HTMLElement | null)?.tagName;
+    const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     if (isTyping || ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
     if (ev.key === '/') {
@@ -1117,8 +1281,6 @@ export function mountBoardApp(transport: BoardTransport): void {
     } else if (ev.key === '1') {
       switchView('board');
     } else if (ev.key === '2') {
-      switchView('tree');
-    } else if (ev.key === '3') {
       switchView('timeline');
     }
   });

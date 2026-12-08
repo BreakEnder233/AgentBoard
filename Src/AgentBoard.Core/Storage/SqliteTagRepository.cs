@@ -6,6 +6,7 @@ namespace AgentBoard.Core.Storage;
 
 public sealed class SqliteTagRepository : ITagRepository
 {
+    private const string DEFAULT_TAGS_SEEDED_KEY = "default_tags_seeded";
     private readonly string _connectionString;
     private readonly Lock _syncRoot = new();
 
@@ -151,6 +152,45 @@ public sealed class SqliteTagRepository : ITagRepository
                 transaction.Rollback();
                 throw;
             }
+        }
+    }
+
+    public bool IsDefaultTagsSeeded()
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = "SELECT Value FROM BoardMetadata WHERE Key = $key;";
+            command.Parameters.AddWithValue("$key", DEFAULT_TAGS_SEEDED_KEY);
+            try
+            {
+                object? raw = command.ExecuteScalar();
+                return string.Equals(raw?.ToString(), "1", StringComparison.Ordinal);
+            }
+            catch (SqliteException)
+            {
+                return false;
+            }
+        }
+    }
+
+    public void MarkDefaultTagsSeeded()
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE IF NOT EXISTS BoardMetadata (
+                    Key TEXT PRIMARY KEY,
+                    Value TEXT NOT NULL
+                );
+                INSERT OR REPLACE INTO BoardMetadata (Key, Value)
+                VALUES ($key, '1');
+                """;
+            command.Parameters.AddWithValue("$key", DEFAULT_TAGS_SEEDED_KEY);
+            command.ExecuteNonQuery();
         }
     }
 

@@ -32,3 +32,9 @@ public sealed class UpdateUserConfigApiRequest
     public string? ServerHost { get; set; }
     public int? ServerPort { get; set; }
 }
+
+public sealed class CreateDirectoryApiRequest
+{
+    public string ParentPath { get; set; } = string.Empty;
+    public string FolderName { get; set; } = string.Empty;
+}

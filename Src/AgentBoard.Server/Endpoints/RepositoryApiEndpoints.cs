@@ -129,5 +129,22 @@ public static class RepositoryApiEndpoints
                     request.ServerPort);
                 return Results.Ok(manager.BuildUserConfigPayload());
             }));
+
+        app.MapGet("/api/fs/browse", (
+            HttpContext httpContext,
+            BoardRepositoryManager manager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? path = httpContext.Request.Query["path"].FirstOrDefault();
+                string? mode = httpContext.Request.Query["mode"].FirstOrDefault();
+                bool includeHidden = string.Equals(httpContext.Request.Query["includeHidden"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+                IEnumerable<string> quickRoots = manager.ListRepositories().Select(r => r.Path);
+                return Results.Ok(FileSystemBrowseService.Browse(path, mode, includeHidden, quickRoots));
+            }));
+
+        app.MapPost("/api/fs/mkdir", (
+            CreateDirectoryApiRequest request) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+                Results.Ok(FileSystemBrowseService.CreateDirectory(request.ParentPath, request.FolderName))));
     }
 }

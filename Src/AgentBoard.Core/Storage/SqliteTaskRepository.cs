@@ -116,6 +116,11 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     FOREIGN KEY (ParentId) REFERENCES Tags(Id) ON DELETE SET NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS BoardMetadata (
+                    Key TEXT PRIMARY KEY,
+                    Value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS TaskTags (
                     TaskId INTEGER NOT NULL,
                     TagId INTEGER NOT NULL,

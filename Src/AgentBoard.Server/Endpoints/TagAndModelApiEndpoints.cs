@@ -43,6 +43,14 @@ public static class TagAndModelApiEndpoints
                 return Results.Ok(new { deleted = true, tagId });
             }));
 
+        app.MapPost("/api/tags/seed-defaults", (HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                IReadOnlyList<TagItem> created = ctx.TagService.SeedDefaultTags();
+                return Results.Ok(new { createdCount = created.Count, created, tags = ctx.TagService.GetAllTags() });
+            }));
+
         app.MapGet("/api/models", (
             string? adapterName,
             HttpContext httpContext,

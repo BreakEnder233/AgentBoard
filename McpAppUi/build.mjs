@@ -13,8 +13,7 @@ const STYLE_FILES = [
   'layout.css',
   'board.css',
   'components.css',
-  'timeline.css',
-  'tree.css'
+  'timeline.css'
 ];
 
 // 剔除 zod/v4 中除英文与索引外的多语言包，大幅缩减通过 MCP stdio 传输的单文件体积。

@@ -1,4 +1,6 @@
 import type { BoardPayload, FilterState, TagItem } from './types';
+import { svgIcon } from './utils/icons';
+import { closeModal, openModal, registerModal } from './utils/modalManager';
 
 export function resolveDefaultAdapterName(state?: BoardPayload | null): string {
   const userEffective = state?.userConfig?.effectiveDefaultAdapter?.trim();
@@ -35,7 +37,7 @@ export const STATUS_LABELS: Record<string, string> = {
   Blocked: '等待前置',
   Queued: '排队就绪',
   Planning: '规划中',
-  PlanReady: '待批方案',
+  PlanReady: '待审核',
   Running: '开发中',
   Waiting: '协作等待',
   MergeQueued: '等待合入',
@@ -45,17 +47,17 @@ export const STATUS_LABELS: Record<string, string> = {
 };
 
 export const STAGE_COLORS: Record<string, string> = {
-  Draft: '#59657d',
-  Blocked: '#6b7280',
-  Queued: '#8b95a9',
-  Planning: '#a78bfa',
-  PlanReady: '#f0ad3e',
-  Running: '#5e8bff',
-  Waiting: '#f97316',
-  MergeQueued: '#22d3ee',
-  Done: '#30c48d',
-  Failed: '#f26874',
-  Cancelled: '#64748b'
+  Draft: 'var(--text-faint)',
+  Blocked: 'var(--text-muted)',
+  Queued: 'var(--border-strong)',
+  Planning: 'var(--purple)',
+  PlanReady: 'var(--warn)',
+  Running: 'var(--info)',
+  Waiting: 'var(--orange)',
+  MergeQueued: 'var(--cyan)',
+  Done: 'var(--ok)',
+  Failed: 'var(--err)',
+  Cancelled: 'var(--text-faint)'
 };
 
 export const MESSAGE_KIND_LABELS: Record<string, string> = {
@@ -187,7 +189,10 @@ export function showToast(msg: string, options?: { isError?: boolean; durationMs
   }
 
   el.classList.toggle('toast-error', isError);
-  el.innerHTML = `<span class="toast-text">${esc(msg)}</span><button type="button" class="toast-close-btn" title="关闭提示" aria-label="关闭提示">✕</button>`;
+  const iconHtml = isError
+    ? `<span class="toast-icon toast-icon-err">${svgIcon('alert', 15)}</span>`
+    : `<span class="toast-icon toast-icon-info">${svgIcon('check', 15)}</span>`;
+  el.innerHTML = `${iconHtml}<span class="toast-text">${esc(msg)}</span><button type="button" class="toast-close-btn" title="关闭提示" aria-label="关闭提示">${svgIcon('x', 13)}</button>`;
   const closeBtn = el.querySelector<HTMLButtonElement>('.toast-close-btn');
   if (closeBtn) {
     closeBtn.onclick = () => {
@@ -255,13 +260,21 @@ export function buildFilterParams(filter: FilterState, overrideIncludeArchived?:
   };
 
   const now = new Date();
-  if (filter.timePreset === 'today') {
+  const roundedEndIso = new Date(Math.ceil(now.getTime() / 60_000) * 60_000).toISOString();
+  if (filter.timePreset === '24h') {
+    const endMs = Math.ceil(now.getTime() / 60_000) * 60_000;
+    params.fromUtc = new Date(endMs - 24 * 3600_000).toISOString();
+    params.toUtc = new Date(endMs).toISOString();
+  } else if (filter.timePreset === 'today') {
     const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     params.fromUtc = start.toISOString();
+    params.toUtc = roundedEndIso;
   } else if (filter.timePreset === '7d') {
-    params.fromUtc = new Date(now.getTime() - 7 * 86400_000).toISOString();
+    params.fromUtc = new Date(Math.ceil(now.getTime() / 60_000) * 60_000 - 7 * 86400_000).toISOString();
+    params.toUtc = roundedEndIso;
   } else if (filter.timePreset === '30d') {
-    params.fromUtc = new Date(now.getTime() - 30 * 86400_000).toISOString();
+    params.fromUtc = new Date(Math.ceil(now.getTime() / 60_000) * 60_000 - 30 * 86400_000).toISOString();
+    params.toUtc = roundedEndIso;
   } else if (filter.timePreset === 'custom') {
     if (filter.customFrom) params.fromUtc = new Date(filter.customFrom).toISOString();
     if (filter.customTo) {
@@ -281,10 +294,14 @@ export function buildFilterParams(filter: FilterState, overrideIncludeArchived?:
   return params;
 }
 
+let activeConfirmFinish: ((accepted: boolean) => void) | null = null;
+let confirmRegistered = false;
+
 export function confirmAction(
   message: string,
   title = '确认操作',
-  confirmLabel = '确定'
+  confirmLabel = '确定',
+  danger = false
 ): Promise<boolean> {
   const modal = document.getElementById('confirmModal');
   const titleEl = document.getElementById('confirmModalTitle');
@@ -297,41 +314,43 @@ export function confirmAction(
     return Promise.resolve(false);
   }
 
+  if (activeConfirmFinish) {
+    activeConfirmFinish(false);
+  }
+
+  if (!confirmRegistered) {
+    confirmRegistered = true;
+    registerModal({
+      id: 'confirmModal',
+      onClose: () => {
+        activeConfirmFinish?.(false);
+      }
+    });
+  }
+
   titleEl.textContent = title;
   msgEl.textContent = message;
   okBtn.textContent = confirmLabel;
-  modal.classList.remove('hidden');
+  okBtn.className = danger ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm';
 
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const finish = (accepted: boolean) => {
       if (settled) return;
       settled = true;
-      modal.classList.add('hidden');
+      activeConfirmFinish = null;
       okBtn.onclick = null;
       cancelBtn.onclick = null;
       closeBtn.onclick = null;
-      modal.onclick = null;
-      window.removeEventListener('keydown', onKeyDown, true);
+      closeModal('confirmModal');
       resolve(accepted);
     };
 
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        finish(false);
-      }
-    };
-
+    activeConfirmFinish = finish;
     okBtn.onclick = () => finish(true);
     cancelBtn.onclick = () => finish(false);
     closeBtn.onclick = () => finish(false);
-    modal.onclick = (ev) => {
-      if (ev.target === modal) finish(false);
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    okBtn.focus();
+    openModal('confirmModal', { focusSelector: '#confirmModalOkBtn' });
   });
 }
 
