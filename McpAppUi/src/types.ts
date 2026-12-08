@@ -6,6 +6,7 @@ export interface TagItem {
   description: string;
   defaultModel?: string | null;
   defaultVerifyPreset?: string | null;
+  defaultRequireWalkthrough?: boolean | null;
   promptHint?: string | null;
   sortOrder: number;
 }
@@ -76,11 +77,71 @@ export interface TaskAttachment {
   sizeBytes: number;
   isImage: boolean;
   storagePath: string;
+  relativePath?: string | null;
   sourcePath?: string | null;
   sha256?: string | null;
   caption?: string | null;
   createdAtUtc: string;
+  updatedAtUtc?: string | null;
   downloadUrl: string;
+  isMarkdown?: boolean;
+  isText?: boolean;
+}
+
+export interface TaskStorageFileInfo {
+  taskId: number;
+  relativePath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  isImage: boolean;
+  isMarkdown: boolean;
+  isText: boolean;
+  storagePath: string;
+  fileUrl: string;
+  updatedAtUtc: string;
+  attachmentId?: string | null;
+  caption?: string | null;
+  role: 'walkthrough' | 'plan' | 'markdown' | 'image' | 'text' | 'file' | string;
+}
+
+export interface BoardLogEntry {
+  id: number;
+  timestampUtc: string;
+  level: string;
+  category: string;
+  eventId: number;
+  message: string;
+  exception?: string | null;
+  taskId?: number | null;
+}
+
+export interface BoardLogFileInfo {
+  kind: 'server' | 'test' | string;
+  fileName: string;
+  fullPath: string;
+  sizeBytes: number;
+  lastModifiedUtc: string;
+}
+
+export interface BoardLogsQueryResult {
+  logsDirectory: string;
+  testLogsDirectory: string;
+  count: number;
+  entries: BoardLogEntry[];
+}
+
+export interface BoardLogFilesResult {
+  logsDirectory: string;
+  testLogsDirectory: string;
+  files: BoardLogFileInfo[];
+}
+
+export interface BoardLogFileContentResult {
+  file: BoardLogFileInfo;
+  content: string;
+  totalLines: number;
+  truncated: boolean;
 }
 
 export interface TaskMessage {
@@ -171,6 +232,8 @@ export interface TaskItem {
   worktreePath?: string | null;
   planSummary?: string | null;
   planDocPath?: string | null;
+  requireWalkthrough?: boolean;
+  walkthroughDocPath?: string | null;
   completionSummary?: string | null;
   mergedCommitHash?: string | null;
   deliveredBranchHash?: string | null;
@@ -394,6 +457,8 @@ export interface TaskDetailPayload {
     stageSpans: TaskStageSpan[];
     messages: TaskMessage[];
     attachments?: TaskAttachment[];
+    storageDirPath?: string;
+    workspaceFiles?: TaskStorageFileInfo[];
     unreadMessageCount: number;
   };
   sessionOpenHint: string;

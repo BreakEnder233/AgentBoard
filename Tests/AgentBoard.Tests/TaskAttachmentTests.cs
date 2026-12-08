@@ -192,7 +192,8 @@ public sealed class TaskAttachmentTests : IDisposable
         Assert.Contains("read_file", prompt);
         Assert.Contains("## 工单信箱未读消息（启动时已附带）", prompt);
         Assert.Contains("hud_tokens.json", prompt);
-        Assert.Contains(msgDoc.StoragePath, prompt);
+        Assert.Contains(sent.Attachments[0].StoragePath, prompt);
+        Assert.Contains($"task-{task.Id}/", sent.Attachments[0].StoragePath);
     }
 
     // 行为: AgentBoard附件/MCP工具端到端支持上传、批量建单导入、读取内容、发消息带图与删除

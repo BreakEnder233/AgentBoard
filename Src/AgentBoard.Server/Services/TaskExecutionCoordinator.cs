@@ -289,13 +289,26 @@ public sealed class TaskExecutionCoordinator
         string? commitHash,
         string? completionSummary,
         bool autoDetected,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null)
     {
+        // 先校验 Walkthrough（如提供内容则先写入），避免未填 Walkthrough 时多余执行 git 查询。
+        string? validatedWalkthrough = _boardService.PrepareAndValidateWalkthroughForClosure(
+            taskId,
+            walkthroughDocPath,
+            walkthroughContent);
+
         string? resolvedHash = string.IsNullOrWhiteSpace(commitHash)
             ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: false, cancellationToken).ConfigureAwait(false)
             : commitHash.Trim();
 
-        TaskItem updated = _boardService.MarkCompletedManually(taskId, resolvedHash, completionSummary, autoDetected);
+        TaskItem updated = _boardService.MarkCompletedManually(
+            taskId,
+            resolvedHash,
+            completionSummary,
+            autoDetected,
+            validatedWalkthrough);
         string hashText = string.IsNullOrWhiteSpace(resolvedHash) ? "-" : resolvedHash[..Math.Min(12, resolvedHash.Length)];
         _mergeWaitHub?.NotifyMerged(
             taskId,
@@ -406,9 +419,17 @@ public sealed class TaskExecutionCoordinator
             TaskDetailSnapshot autoDetail = new()
             {
                 Task = autoModeClone,
+                ParentTask = latestDetail.ParentTask,
+                Subtasks = latestDetail.Subtasks,
+                SubtaskProgress = latestDetail.SubtaskProgress,
+                Tags = latestDetail.Tags,
                 Prerequisites = latestDetail.Prerequisites,
                 Dependents = latestDetail.Dependents,
-                Events = latestDetail.Events
+                Events = latestDetail.Events,
+                Messages = latestDetail.Messages,
+                Attachments = latestDetail.Attachments,
+                StorageDirPath = latestDetail.StorageDirPath,
+                WorkspaceFiles = latestDetail.WorkspaceFiles
             };
 
             string basePrompt = TaskPromptBuilder.BuildInitialPrompt(
@@ -639,19 +660,30 @@ public sealed class TaskExecutionCoordinator
         }
     }
 
-    public async Task<TaskItem> SubmitTaskDeliverableAsync(long taskId, string? completionSummary, CancellationToken cancellationToken)
+    public async Task<TaskItem> SubmitTaskDeliverableAsync(
+        long taskId,
+        string? completionSummary,
+        CancellationToken cancellationToken,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        // 入口优先校验 Walkthrough（若附带 walkthroughContent 则先行落盘），未填写时立即拦截。
+        string? validatedWalkthrough = _boardService.PrepareAndValidateWalkthroughForClosure(
+            taskId,
+            walkthroughDocPath,
+            walkthroughContent);
 
         _mergeWaitHub?.ClearPendingRetry(taskId);
         if (!detail.Task.AutoMerge)
         {
             string branchCommitHash = await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-            return _boardService.MarkDeliveredOnBranch(taskId, branchCommitHash, completionSummary);
+            return _boardService.MarkDeliveredOnBranch(taskId, branchCommitHash, completionSummary, validatedWalkthrough);
         }
 
-        return _boardService.MarkSubmittedForMerge(taskId, completionSummary);
+        return _boardService.MarkSubmittedForMerge(taskId, completionSummary, validatedWalkthrough);
     }
 
     public Task<TaskCommitInspection> InspectTaskCommitsAsync(
@@ -728,6 +760,9 @@ public sealed class TaskExecutionCoordinator
             ExecutionMode = Enum_ExecutionMode.AutoImplement,
             Status = source.Status,
             AutoMerge = source.AutoMerge,
+            RequireWalkthrough = source.RequireWalkthrough,
+            WalkthroughDocPath = source.WalkthroughDocPath,
+            PlanDocPath = source.PlanDocPath,
             AdapterName = source.AdapterName,
             Model = source.Model,
             VerifyPreset = source.VerifyPreset,

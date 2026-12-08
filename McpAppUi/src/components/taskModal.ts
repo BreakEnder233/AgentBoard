@@ -34,6 +34,7 @@ export function createTaskModal(
   const inCustomModel = document.getElementById('inCustomModel') as HTMLInputElement;
   const inSaveCustomModel = document.getElementById('inSaveCustomModel') as HTMLInputElement;
   const inPreset = document.getElementById('inPreset') as HTMLSelectElement;
+  const inRequireWalkthrough = document.getElementById('inRequireWalkthrough') as HTMLInputElement;
   const inPublishWrap = document.getElementById('publishFieldWrap')!;
   const inPublish = document.getElementById('inPublish') as HTMLInputElement;
   const tagPicker = document.getElementById('tagPicker')!;
@@ -59,6 +60,8 @@ export function createTaskModal(
   let uploadingCount = 0;
   let userTouchedModel = false;
   let userTouchedPreset = false;
+  let userTouchedWalkthrough = false;
+  inRequireWalkthrough.onchange = () => { userTouchedWalkthrough = true; };
 
   const renderTaskAttachments = () => {
     attEmptyHint.classList.toggle('hidden', draftAttachments.length > 0 || uploadingCount > 0);
@@ -158,7 +161,11 @@ export function createTaskModal(
 
     tagPicker.innerHTML = flat.map(({ tag, depth }) => {
       const checked = selectedTagIds.has(tag.id) ? 'checked' : '';
-      const hint = [tag.defaultModel ? `模型:${tag.defaultModel}` : '', tag.defaultVerifyPreset ? `验证:${tag.defaultVerifyPreset}` : '']
+      const hint = [
+        tag.defaultModel ? `模型:${tag.defaultModel}` : '',
+        tag.defaultVerifyPreset ? `验证:${tag.defaultVerifyPreset}` : '',
+        tag.defaultRequireWalkthrough === true ? '需WT' : tag.defaultRequireWalkthrough === false ? '免WT' : ''
+      ]
         .filter(Boolean).join(' · ');
       return `
         <label class="picker-row" style="padding-left:${depth * 14 + 4}px;">
@@ -187,6 +194,7 @@ export function createTaskModal(
     const byId = new Map(allTags.map(t => [t.id, t]));
     let defaultModel: string | null = null;
     let defaultPreset: string | null = null;
+    let defaultRequireWt: boolean | null = null;
     for (const tid of selectedTagIds) {
       let cursor: number | null | undefined = tid;
       const seen = new Set<number>();
@@ -196,6 +204,9 @@ export function createTaskModal(
         if (!tag) break;
         if (!defaultModel && tag.defaultModel) defaultModel = tag.defaultModel;
         if (!defaultPreset && tag.defaultVerifyPreset) defaultPreset = tag.defaultVerifyPreset;
+        if (defaultRequireWt === null && typeof tag.defaultRequireWalkthrough === 'boolean') {
+          defaultRequireWt = tag.defaultRequireWalkthrough;
+        }
         cursor = tag.parentId;
       }
     }
@@ -204,6 +215,9 @@ export function createTaskModal(
     }
     if (!userTouchedPreset && defaultPreset) {
       inPreset.value = defaultPreset;
+    }
+    if (!userTouchedWalkthrough && defaultRequireWt !== null) {
+      inRequireWalkthrough.checked = defaultRequireWt;
     }
   };
 
@@ -330,6 +344,7 @@ export function createTaskModal(
     editingTask = null;
     userTouchedModel = false;
     userTouchedPreset = false;
+    userTouchedWalkthrough = false;
     selectedDepIds = new Set();
     selectedTagIds = new Set();
     draftAttachments = [];
@@ -363,6 +378,7 @@ export function createTaskModal(
     editingTask = task;
     userTouchedModel = true;
     userTouchedPreset = true;
+    userTouchedWalkthrough = true;
     selectedDepIds = new Set(task.dependencyIds || []);
     selectedTagIds = new Set(task.tagIds || []);
     draftAttachments = initialAttachments ? [...initialAttachments] : [];
@@ -378,6 +394,7 @@ export function createTaskModal(
     inPriority.value = String(task.priority);
     inMode.value = task.executionMode === 'PlanOnly' ? 'PlanOnly' : 'AutoImplement';
     inAutoMerge.value = task.autoMerge ? 'true' : 'false';
+    inRequireWalkthrough.checked = Boolean(task.requireWalkthrough);
 
     populateCommon(
       boardState,
@@ -450,6 +467,7 @@ export function createTaskModal(
           priority: Number(inPriority.value),
           executionMode: inMode.value,
           autoMerge: inAutoMerge.value === 'true',
+          requireWalkthrough: inRequireWalkthrough.checked,
           adapterName,
           model: resolvedModel,
           verifyPreset: inPreset.value,

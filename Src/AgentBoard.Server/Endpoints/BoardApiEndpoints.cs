@@ -242,7 +242,9 @@ public static class BoardApiEndpoints
                     request?.CommitHash,
                     request?.CompletionSummary,
                     autoDetected: false,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    request?.WalkthroughDocPath,
+                    request?.WalkthroughContent).ConfigureAwait(false);
                 return Results.Ok(updated);
             }).ConfigureAwait(false));
 
@@ -266,7 +268,12 @@ public static class BoardApiEndpoints
             TaskExecutionCoordinator coordinator,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
-                Results.Ok(await coordinator.SubmitTaskDeliverableAsync(taskId, request?.CompletionSummary, cancellationToken).ConfigureAwait(false))).ConfigureAwait(false));
+                Results.Ok(await coordinator.SubmitTaskDeliverableAsync(
+                    taskId,
+                    request?.CompletionSummary,
+                    cancellationToken,
+                    request?.WalkthroughDocPath,
+                    request?.WalkthroughContent).ConfigureAwait(false))).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/retry", (long taskId, TaskBoardService boardService) =>
             ExecuteSafe(() => Results.Ok(boardService.RetryTask(taskId))));

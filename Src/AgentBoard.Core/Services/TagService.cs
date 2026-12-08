@@ -44,6 +44,7 @@ public sealed class TagService
                 Description = request.Description?.Trim() ?? string.Empty,
                 DefaultModel = NormalizeOptional(request.DefaultModel),
                 DefaultVerifyPreset = NormalizeOptional(request.DefaultVerifyPreset),
+                DefaultRequireWalkthrough = request.DefaultRequireWalkthrough,
                 PromptHint = NormalizeOptional(request.PromptHint),
                 SortOrder = request.SortOrder,
                 CreatedAtUtc = now,
@@ -114,6 +115,15 @@ public sealed class TagService
             else if (request.DefaultVerifyPreset is not null)
             {
                 existing.DefaultVerifyPreset = NormalizeOptional(request.DefaultVerifyPreset);
+            }
+
+            if (request.ClearDefaultRequireWalkthrough)
+            {
+                existing.DefaultRequireWalkthrough = null;
+            }
+            else if (request.DefaultRequireWalkthrough.HasValue)
+            {
+                existing.DefaultRequireWalkthrough = request.DefaultRequireWalkthrough.Value;
             }
 
             if (request.ClearPromptHint)
@@ -229,6 +239,31 @@ public sealed class TagService
         }
 
         return (resolvedModel, resolvedPreset);
+    }
+
+    public bool? ResolveInheritedRequireWalkthrough(IReadOnlyList<long> tagIds)
+    {
+        if (tagIds.Count == 0)
+        {
+            return null;
+        }
+
+        Dictionary<long, TagItem> tagById = _tagRepository.GetAllTags().ToDictionary(t => t.Id);
+        foreach (long tagId in tagIds)
+        {
+            long? cursor = tagId;
+            HashSet<long> visited = [];
+            while (cursor.HasValue && visited.Add(cursor.Value) && tagById.TryGetValue(cursor.Value, out TagItem? current))
+            {
+                if (current.DefaultRequireWalkthrough.HasValue)
+                {
+                    return current.DefaultRequireWalkthrough.Value;
+                }
+                cursor = current.ParentId;
+            }
+        }
+
+        return null;
     }
 
     public IReadOnlyList<string> CollectPromptHints(IReadOnlyList<long> tagIds)

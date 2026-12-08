@@ -31,6 +31,10 @@ public sealed class BoardProjectConfig
     public bool PreferFreshFixSessionOnMergeFailure { get; set; } = true;
     public bool RequireWaitMergeAfterSubmit { get; set; } = false;
     public bool RequireTestBeforeSubmit { get; set; } = false;
+    public bool RequireWalkthroughByDefault { get; set; } = false;
+    public string LogMinLevel { get; set; } = BoardCoreConsts.DEFAULT_LOG_MIN_LEVEL;
+    public int LogRetentionDays { get; set; } = BoardCoreConsts.DEFAULT_LOG_RETENTION_DAYS;
+    public int LogMaxFileSizeMb { get; set; } = BoardCoreConsts.DEFAULT_LOG_MAX_FILE_SIZE_MB;
     public string WorktreeRoot { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_ROOT_RELATIVE;
     public int WorktreePoolMaxSize { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_POOL_MAX_SIZE;
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;
@@ -55,22 +59,59 @@ public sealed class BoardProjectConfig
         return Path.GetFullPath(combined);
     }
 
-    public string ResolveDatabasePath()
+    public string ResolveDataDirectoryPath()
     {
         string baseDataDir = Path.IsPathRooted(DataDirectory)
             ? DataDirectory
             : Path.Combine(RepositoryRoot, DataDirectory);
         string fullDir = Path.GetFullPath(baseDataDir);
         Directory.CreateDirectory(fullDir);
-        return Path.Combine(fullDir, BoardCoreConsts.DEFAULT_DATABASE_FILE_NAME);
+        return fullDir;
+    }
+
+    public string ResolveDatabasePath()
+    {
+        return Path.Combine(ResolveDataDirectoryPath(), BoardCoreConsts.DEFAULT_DATABASE_FILE_NAME);
     }
 
     public string ResolveAttachmentsRootPath()
     {
-        string baseDataDir = Path.IsPathRooted(DataDirectory)
-            ? DataDirectory
-            : Path.Combine(RepositoryRoot, DataDirectory);
-        string fullDir = Path.GetFullPath(Path.Combine(baseDataDir, AttachmentConsts.DEFAULT_ATTACHMENTS_SUBDIR));
+        string fullDir = Path.GetFullPath(Path.Combine(ResolveDataDirectoryPath(), AttachmentConsts.DEFAULT_ATTACHMENTS_SUBDIR));
+        Directory.CreateDirectory(fullDir);
+        return fullDir;
+    }
+
+    public string ResolveTaskStorageRootPath()
+    {
+        string fullDir = Path.GetFullPath(Path.Combine(ResolveDataDirectoryPath(), AttachmentConsts.DEFAULT_TASK_STORAGE_SUBDIR));
+        Directory.CreateDirectory(fullDir);
+        return fullDir;
+    }
+
+    public string ResolveTaskStoragePath(long taskId)
+    {
+        if (taskId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(taskId), "工单编号必须大于 0。");
+        }
+
+        string fullDir = Path.GetFullPath(Path.Combine(
+            ResolveTaskStorageRootPath(),
+            $"{AttachmentConsts.TASK_STORAGE_FOLDER_PREFIX}{taskId}"));
+        Directory.CreateDirectory(fullDir);
+        return fullDir;
+    }
+
+    public string ResolveLogsRootPath()
+    {
+        string fullDir = Path.GetFullPath(Path.Combine(ResolveDataDirectoryPath(), BoardCoreConsts.DEFAULT_LOGS_SUBDIR));
+        Directory.CreateDirectory(fullDir);
+        return fullDir;
+    }
+
+    public string ResolveTestLogsRootPath()
+    {
+        string fullDir = Path.GetFullPath(Path.Combine(ResolveDataDirectoryPath(), BoardCoreConsts.DEFAULT_TEST_LOG_SUBDIR));
         Directory.CreateDirectory(fullDir);
         return fullDir;
     }

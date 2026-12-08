@@ -21,6 +21,7 @@ export function createTagManagerModal(
   const inDesc = document.getElementById('tagDesc') as HTMLInputElement;
   const inDefaultModel = document.getElementById('tagDefaultModel') as HTMLSelectElement;
   const inDefaultPreset = document.getElementById('tagDefaultPreset') as HTMLSelectElement;
+  const inDefaultWalkthrough = document.getElementById('tagDefaultWalkthrough') as HTMLSelectElement;
   const inPromptHint = document.getElementById('tagPromptHint') as HTMLTextAreaElement;
   const inSortOrder = document.getElementById('tagSortOrder') as HTMLInputElement;
   const deletePolicySelect = document.getElementById('tagDeletePolicy') as HTMLSelectElement;
@@ -58,6 +59,7 @@ export function createTagManagerModal(
     form.reset();
     inColor.value = '#4f8cff';
     inSortOrder.value = '0';
+    inDefaultWalkthrough.value = '';
     populateParentAndPresets(null);
     inParent.value = presetParentId ? String(presetParentId) : '';
   };
@@ -72,6 +74,7 @@ export function createTagManagerModal(
     inDesc.value = tag.description || '';
     inDefaultModel.value = tag.defaultModel || '';
     inDefaultPreset.value = tag.defaultVerifyPreset || '';
+    inDefaultWalkthrough.value = tag.defaultRequireWalkthrough === true ? 'true' : tag.defaultRequireWalkthrough === false ? 'false' : '';
     inPromptHint.value = tag.promptHint || '';
     inSortOrder.value = String(tag.sortOrder || 0);
   };
@@ -91,6 +94,7 @@ export function createTagManagerModal(
           <strong>${esc(tag.name)}</strong>
           ${tag.defaultModel ? `<span class="tag">${esc(tag.defaultModel)}</span>` : ''}
           ${tag.defaultVerifyPreset ? `<span class="tag">${esc(tag.defaultVerifyPreset)}</span>` : ''}
+          ${tag.defaultRequireWalkthrough === true ? '<span class="tag tag-warn">需WT</span>' : tag.defaultRequireWalkthrough === false ? '<span class="tag">免WT</span>' : ''}
         </div>
         <div class="action-bar">
           <button type="button" class="btn btn-sm" data-add-child="${tag.id}">+子</button>
@@ -149,6 +153,9 @@ export function createTagManagerModal(
           else payload.clearDefaultModel = true;
           if (inDefaultPreset.value) payload.defaultVerifyPreset = inDefaultPreset.value;
           else payload.clearDefaultVerifyPreset = true;
+          if (inDefaultWalkthrough.value === 'true') payload.defaultRequireWalkthrough = true;
+          else if (inDefaultWalkthrough.value === 'false') payload.defaultRequireWalkthrough = false;
+          else payload.clearDefaultRequireWalkthrough = true;
           if (inPromptHint.value.trim()) payload.promptHint = inPromptHint.value.trim();
           else payload.clearPromptHint = true;
 
@@ -158,6 +165,8 @@ export function createTagManagerModal(
           if (parentVal !== null) payload.parentId = parentVal;
           if (inDefaultModel.value) payload.defaultModel = inDefaultModel.value;
           if (inDefaultPreset.value) payload.defaultVerifyPreset = inDefaultPreset.value;
+          if (inDefaultWalkthrough.value === 'true') payload.defaultRequireWalkthrough = true;
+          else if (inDefaultWalkthrough.value === 'false') payload.defaultRequireWalkthrough = false;
           if (inPromptHint.value.trim()) payload.promptHint = inPromptHint.value.trim();
 
           await transport.createTag(payload);

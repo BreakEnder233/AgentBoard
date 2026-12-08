@@ -62,6 +62,7 @@ internal sealed class BoardMcpCollaborationHandler
                 Description = McpJsonArgReader.GetString(args, "description") ?? string.Empty,
                 DefaultModel = McpJsonArgReader.GetString(args, "defaultModel"),
                 DefaultVerifyPreset = McpJsonArgReader.GetString(args, "defaultVerifyPreset"),
+                DefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "defaultRequireWalkthrough"),
                 PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
                 SortOrder = McpJsonArgReader.GetInt(args, "sortOrder") ?? 0
             }),
@@ -76,6 +77,8 @@ internal sealed class BoardMcpCollaborationHandler
                 ClearDefaultModel = McpJsonArgReader.GetBool(args, "clearDefaultModel") ?? false,
                 DefaultVerifyPreset = McpJsonArgReader.GetString(args, "defaultVerifyPreset"),
                 ClearDefaultVerifyPreset = McpJsonArgReader.GetBool(args, "clearDefaultVerifyPreset") ?? false,
+                DefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "defaultRequireWalkthrough"),
+                ClearDefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "clearDefaultRequireWalkthrough") ?? false,
                 PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
                 ClearPromptHint = McpJsonArgReader.GetBool(args, "clearPromptHint") ?? false,
                 SortOrder = McpJsonArgReader.GetInt(args, "sortOrder")

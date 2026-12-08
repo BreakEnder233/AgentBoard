@@ -69,6 +69,7 @@ public sealed class TaskAttachmentService
     private readonly BoardProjectConfig _config;
     private readonly BoardChangeNotifier _notifier;
     private readonly string _attachmentsRoot;
+    private readonly string _taskStorageRoot;
 
     public TaskAttachmentService(
         ITaskAttachmentRepository attachmentRepository,
@@ -81,9 +82,11 @@ public sealed class TaskAttachmentService
         _config = config;
         _notifier = notifier;
         _attachmentsRoot = config.ResolveAttachmentsRootPath();
+        _taskStorageRoot = config.ResolveTaskStorageRootPath();
     }
 
     public string AttachmentsRootPath => _attachmentsRoot;
+    public string TaskStorageRootPath => _taskStorageRoot;
 
     public TaskAttachment UploadFromBytes(
         string fileName,
@@ -92,7 +95,9 @@ public sealed class TaskAttachmentService
         long? taskId = null,
         long? messageId = null,
         string? caption = null,
-        string? sourcePath = null)
+        string? sourcePath = null,
+        string? relativePath = null,
+        bool overwrite = false)
     {
         if (data is null || data.Length == 0)
         {
@@ -106,26 +111,154 @@ public sealed class TaskAttachmentService
         }
 
         Enum_AttachmentOwnerKind ownerKind = ResolveOwnerKind(taskId, messageId);
-        ValidateTargetLimits(taskId, messageId, ownerKind, incomingCount: 1);
-
-        string displayFileName = NormalizeDisplayFileName(fileName, mimeType);
-        string resolvedMime = ResolveMimeType(displayFileName, mimeType);
-        bool isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
-
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        string attachmentId = GenerateAttachmentId();
-        string monthDir = Path.Combine(_attachmentsRoot, now.ToString("yyyyMM"));
-        Directory.CreateDirectory(monthDir);
+        string? normalizedRelativePath = null;
+        string displayFileName;
+        string resolvedMime;
+        bool isImage;
+        string fullStoragePath;
+        TaskAttachment? existingSamePath = null;
 
-        string storageFileName = BuildSafeStorageFileName(attachmentId, displayFileName, resolvedMime);
-        string fullStoragePath = Path.GetFullPath(Path.Combine(monthDir, storageFileName));
-        EnsurePathWithinAttachmentsRoot(fullStoragePath);
+        if (ownerKind == Enum_AttachmentOwnerKind.Task && taskId.HasValue)
+        {
+            string taskDir = _config.ResolveTaskStoragePath(taskId.Value);
+            if (!string.IsNullOrWhiteSpace(relativePath))
+            {
+                normalizedRelativePath = NormalizeRelativePath(relativePath);
+                displayFileName = Path.GetFileName(normalizedRelativePath);
+                resolvedMime = ResolveMimeType(displayFileName, mimeType);
+                isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
+                fullStoragePath = ResolvePathWithinTaskDir(taskDir, normalizedRelativePath);
+                existingSamePath = _attachmentRepository.GetTaskAttachmentByRelativePath(taskId.Value, normalizedRelativePath);
+                if (!overwrite && (existingSamePath is not null || File.Exists(fullStoragePath)))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId.Value} 存储空间已存在文件：{normalizedRelativePath}（如需覆盖请设置 overwrite=true）。");
+                }
+            }
+            else
+            {
+                displayFileName = NormalizeDisplayFileName(fileName, mimeType);
+                resolvedMime = ResolveMimeType(displayFileName, mimeType);
+                isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
+                normalizedRelativePath = AllocateUniqueTaskRelativePath(taskDir, AttachmentConsts.TASK_DEFAULT_ATTACHMENTS_SUBDIR, displayFileName, resolvedMime);
+                fullStoragePath = ResolvePathWithinTaskDir(taskDir, normalizedRelativePath);
+            }
 
+            if (existingSamePath is null)
+            {
+                ValidateTargetLimits(taskId, messageId, ownerKind, incomingCount: 1);
+            }
+        }
+        else if (ownerKind == Enum_AttachmentOwnerKind.Message && taskId.HasValue && messageId.HasValue)
+        {
+            ValidateTargetLimits(taskId, messageId, ownerKind, incomingCount: 1);
+            displayFileName = NormalizeDisplayFileName(fileName, mimeType);
+            resolvedMime = ResolveMimeType(displayFileName, mimeType);
+            isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
+            string taskDir = _config.ResolveTaskStoragePath(taskId.Value);
+            string msgSubDir = $"messages/msg-{messageId.Value}";
+            normalizedRelativePath = AllocateUniqueTaskRelativePath(taskDir, msgSubDir, displayFileName, resolvedMime);
+            fullStoragePath = ResolvePathWithinTaskDir(taskDir, normalizedRelativePath);
+        }
+        else
+        {
+            ValidateTargetLimits(taskId, messageId, ownerKind, incomingCount: 1);
+            displayFileName = NormalizeDisplayFileName(fileName, mimeType);
+            resolvedMime = ResolveMimeType(displayFileName, mimeType);
+            isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
+            string stagingDir = Path.Combine(_attachmentsRoot, AttachmentConsts.STAGING_ATTACHMENTS_SUBDIR);
+            Directory.CreateDirectory(stagingDir);
+            string tempId = GenerateAttachmentId();
+            string storageFileName = BuildSafeStorageFileName(tempId, displayFileName, resolvedMime);
+            fullStoragePath = Path.GetFullPath(Path.Combine(stagingDir, storageFileName));
+            EnsurePathWithinManagedRoots(fullStoragePath);
+            return PersistNewAttachment(
+                tempId, taskId, messageId, ownerKind, displayFileName, resolvedMime, isImage,
+                fullStoragePath, normalizedRelativePath, sourcePath, caption, data, now);
+        }
+
+        string? targetDir = Path.GetDirectoryName(fullStoragePath);
+        if (!string.IsNullOrWhiteSpace(targetDir))
+        {
+            Directory.CreateDirectory(targetDir);
+        }
+        EnsurePathWithinManagedRoots(fullStoragePath);
         File.WriteAllBytes(fullStoragePath, data);
 
         string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
         string? normalizedCaption = NormalizeCaption(caption);
 
+        if (existingSamePath is not null)
+        {
+            existingSamePath.FileName = displayFileName;
+            existingSamePath.MimeType = resolvedMime;
+            existingSamePath.SizeBytes = data.LongLength;
+            existingSamePath.IsImage = isImage;
+            existingSamePath.StoragePath = fullStoragePath.Replace('\\', '/');
+            existingSamePath.RelativePath = normalizedRelativePath;
+            if (!string.IsNullOrWhiteSpace(sourcePath))
+            {
+                existingSamePath.SourcePath = sourcePath.Trim().Replace('\\', '/');
+            }
+            existingSamePath.Sha256 = sha256;
+            if (caption is not null)
+            {
+                existingSamePath.Caption = normalizedCaption;
+            }
+            existingSamePath.UpdatedAtUtc = now;
+            _attachmentRepository.UpdateAttachmentStorageAndContent(existingSamePath);
+            if (taskId.HasValue)
+            {
+                _notifier.NotifyChanged($"task_attachment:{taskId.Value}");
+            }
+            return existingSamePath;
+        }
+
+        string attachmentId = GenerateAttachmentId();
+        return PersistAttachmentRecord(
+            attachmentId, taskId, messageId, ownerKind, displayFileName, resolvedMime, isImage,
+            fullStoragePath, normalizedRelativePath, sourcePath, sha256, normalizedCaption, data.LongLength, now);
+    }
+
+    private TaskAttachment PersistNewAttachment(
+        string attachmentId,
+        long? taskId,
+        long? messageId,
+        Enum_AttachmentOwnerKind ownerKind,
+        string displayFileName,
+        string resolvedMime,
+        bool isImage,
+        string fullStoragePath,
+        string? normalizedRelativePath,
+        string? sourcePath,
+        string? caption,
+        byte[] data,
+        DateTimeOffset now)
+    {
+        File.WriteAllBytes(fullStoragePath, data);
+        string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        string? normalizedCaption = NormalizeCaption(caption);
+        return PersistAttachmentRecord(
+            attachmentId, taskId, messageId, ownerKind, displayFileName, resolvedMime, isImage,
+            fullStoragePath, normalizedRelativePath, sourcePath, sha256, normalizedCaption, data.LongLength, now);
+    }
+
+    private TaskAttachment PersistAttachmentRecord(
+        string attachmentId,
+        long? taskId,
+        long? messageId,
+        Enum_AttachmentOwnerKind ownerKind,
+        string displayFileName,
+        string resolvedMime,
+        bool isImage,
+        string fullStoragePath,
+        string? normalizedRelativePath,
+        string? sourcePath,
+        string sha256,
+        string? normalizedCaption,
+        long sizeBytes,
+        DateTimeOffset now)
+    {
         TaskAttachment attachment = new()
         {
             Id = attachmentId,
@@ -134,13 +267,15 @@ public sealed class TaskAttachmentService
             OwnerKind = ownerKind,
             FileName = displayFileName,
             MimeType = resolvedMime,
-            SizeBytes = data.LongLength,
+            SizeBytes = sizeBytes,
             IsImage = isImage,
             StoragePath = fullStoragePath.Replace('\\', '/'),
+            RelativePath = normalizedRelativePath,
             SourcePath = string.IsNullOrWhiteSpace(sourcePath) ? null : sourcePath.Trim().Replace('\\', '/'),
             Sha256 = sha256,
             Caption = normalizedCaption,
-            CreatedAtUtc = now
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
         };
 
         try
@@ -167,7 +302,9 @@ public sealed class TaskAttachmentService
         string contentBase64,
         long? taskId = null,
         long? messageId = null,
-        string? caption = null)
+        string? caption = null,
+        string? relativePath = null,
+        bool overwrite = false)
     {
         if (string.IsNullOrWhiteSpace(contentBase64))
         {
@@ -199,14 +336,16 @@ public sealed class TaskAttachmentService
             throw new ArgumentException("附件 Base64 数据格式无效。", nameof(contentBase64), ex);
         }
 
-        return UploadFromBytes(fileName, detectedMime, bytes, taskId, messageId, caption);
+        return UploadFromBytes(fileName, detectedMime, bytes, taskId, messageId, caption, sourcePath: null, relativePath: relativePath, overwrite: overwrite);
     }
 
     public TaskAttachment ImportFromLocalPath(
         string localPath,
         long? taskId = null,
         long? messageId = null,
-        string? caption = null)
+        string? caption = null,
+        string? relativePath = null,
+        bool overwrite = false)
     {
         if (string.IsNullOrWhiteSpace(localPath))
         {
@@ -232,7 +371,7 @@ public sealed class TaskAttachmentService
         if (fileInfo.Length > AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES)
         {
             long maxMb = AttachmentConsts.MAX_ATTACHMENT_SIZE_BYTES / (1024 * 1024);
-            throw new ArgumentException($"文件 {fileInfo.Name} 超过单个附件 {maxMb} MB 上限。");
+            throw new ArgumentException($"文件 {infoOrName(fileInfo)} 超过单个附件 {maxMb} MB 上限。");
         }
 
         byte[] data = File.ReadAllBytes(fullSourcePath);
@@ -243,7 +382,11 @@ public sealed class TaskAttachmentService
             taskId: taskId,
             messageId: messageId,
             caption: caption,
-            sourcePath: fullSourcePath);
+            sourcePath: fullSourcePath,
+            relativePath: relativePath,
+            overwrite: overwrite);
+
+        static string infoOrName(FileInfo fi) => fi.Name;
     }
 
     public IReadOnlyList<TaskAttachment> AttachToTask(
@@ -285,10 +428,7 @@ public sealed class TaskAttachmentService
                 throw new InvalidOperationException($"附件 {id} 已绑定到其他工单或消息，无法重复绑定。");
             }
 
-            _attachmentRepository.UpdateOwner(id, taskId, null, Enum_AttachmentOwnerKind.Task);
-            existing.TaskId = taskId;
-            existing.MessageId = null;
-            existing.OwnerKind = Enum_AttachmentOwnerKind.Task;
+            MoveStagedAttachmentToTaskStorage(existing, taskId, messageId: null, Enum_AttachmentOwnerKind.Task);
             attached.Add(existing);
         }
 
@@ -338,7 +478,7 @@ public sealed class TaskAttachmentService
             TaskAttachment? existing = _attachmentRepository.GetAttachment(id);
             if (existing is not null && existing.OwnerKind == Enum_AttachmentOwnerKind.Unassigned)
             {
-                _attachmentRepository.UpdateOwner(id, taskId, null, Enum_AttachmentOwnerKind.Task);
+                MoveStagedAttachmentToTaskStorage(existing, taskId, messageId: null, Enum_AttachmentOwnerKind.Task);
             }
         }
 
@@ -374,10 +514,7 @@ public sealed class TaskAttachmentService
                 throw new InvalidOperationException($"附件 {id} 已被使用，无法绑定到消息。");
             }
 
-            _attachmentRepository.UpdateOwner(id, taskId, messageId, Enum_AttachmentOwnerKind.Message);
-            existing.TaskId = taskId;
-            existing.MessageId = messageId;
-            existing.OwnerKind = Enum_AttachmentOwnerKind.Message;
+            MoveStagedAttachmentToTaskStorage(existing, taskId, messageId, Enum_AttachmentOwnerKind.Message);
             attached.Add(existing);
         }
 
@@ -534,7 +671,7 @@ public sealed class TaskAttachmentService
             ?? throw new KeyNotFoundException($"找不到附件：{attachmentId}");
 
         string fullPath = Path.GetFullPath(attachment.StoragePath);
-        EnsurePathWithinAttachmentsRoot(fullPath);
+        EnsurePathWithinManagedRoots(fullPath);
         if (!File.Exists(fullPath))
         {
             throw new FileNotFoundException($"附件磁盘文件已缺失：{attachment.FileName}", fullPath);
@@ -542,6 +679,92 @@ public sealed class TaskAttachmentService
 
         byte[] bytes = File.ReadAllBytes(fullPath);
         return (attachment, bytes);
+    }
+
+    public TaskAttachment UpsertTaskFileRecord(
+        long taskId,
+        string normalizedRelativePath,
+        string fullStoragePath,
+        byte[] data,
+        string? mimeType = null,
+        string? caption = null,
+        string? sourcePath = null)
+    {
+        EnsureTaskExists(taskId);
+        EnsurePathWithinManagedRoots(fullStoragePath);
+        string displayFileName = Path.GetFileName(normalizedRelativePath);
+        string resolvedMime = ResolveMimeType(displayFileName, mimeType);
+        bool isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
+        string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        string? normalizedCaption = NormalizeCaption(caption);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        TaskAttachment? existing = _attachmentRepository.GetTaskAttachmentByRelativePath(taskId, normalizedRelativePath);
+        if (existing is not null)
+        {
+            existing.FileName = displayFileName;
+            existing.MimeType = resolvedMime;
+            existing.SizeBytes = data.LongLength;
+            existing.IsImage = isImage;
+            existing.StoragePath = fullStoragePath.Replace('\\', '/');
+            existing.RelativePath = normalizedRelativePath;
+            if (!string.IsNullOrWhiteSpace(sourcePath))
+            {
+                existing.SourcePath = sourcePath.Trim().Replace('\\', '/');
+            }
+            existing.Sha256 = sha256;
+            if (caption is not null)
+            {
+                existing.Caption = normalizedCaption;
+            }
+            existing.UpdatedAtUtc = now;
+            _attachmentRepository.UpdateAttachmentStorageAndContent(existing);
+            _notifier.NotifyChanged($"task_attachment:{taskId}");
+            return existing;
+        }
+
+        TaskAttachment created = new()
+        {
+            Id = GenerateAttachmentId(),
+            TaskId = taskId,
+            MessageId = null,
+            OwnerKind = Enum_AttachmentOwnerKind.Task,
+            FileName = displayFileName,
+            MimeType = resolvedMime,
+            SizeBytes = data.LongLength,
+            IsImage = isImage,
+            StoragePath = fullStoragePath.Replace('\\', '/'),
+            RelativePath = normalizedRelativePath,
+            SourcePath = string.IsNullOrWhiteSpace(sourcePath) ? null : sourcePath.Trim().Replace('\\', '/'),
+            Sha256 = sha256,
+            Caption = normalizedCaption,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        };
+        _attachmentRepository.InsertAttachment(created);
+        _notifier.NotifyChanged($"task_attachment:{taskId}");
+        return created;
+    }
+
+    public bool DeleteTaskAttachmentRecordByRelativePath(long taskId, string normalizedRelativePath, bool notify = true)
+    {
+        TaskAttachment? existing = _attachmentRepository.GetTaskAttachmentByRelativePath(taskId, normalizedRelativePath);
+        if (existing is null)
+        {
+            return false;
+        }
+
+        bool removed = _attachmentRepository.DeleteAttachment(existing.Id);
+        if (removed && notify)
+        {
+            _notifier.NotifyChanged($"task_attachment_deleted:{taskId}");
+        }
+        return removed;
+    }
+
+    public TaskAttachment? GetTaskAttachmentByRelativePath(long taskId, string normalizedRelativePath)
+    {
+        return _attachmentRepository.GetTaskAttachmentByRelativePath(taskId, normalizedRelativePath);
     }
 
     public bool DeleteAttachment(string attachmentId)
@@ -622,15 +845,54 @@ public sealed class TaskAttachmentService
         }
     }
 
-    private void EnsurePathWithinAttachmentsRoot(string fullPath)
+    private void MoveStagedAttachmentToTaskStorage(
+        TaskAttachment existing,
+        long taskId,
+        long? messageId,
+        Enum_AttachmentOwnerKind ownerKind)
     {
-        string normalizedRoot = Path.GetFullPath(_attachmentsRoot)
+        string taskDir = _config.ResolveTaskStoragePath(taskId);
+        string subDir = ownerKind == Enum_AttachmentOwnerKind.Message && messageId.HasValue
+            ? $"messages/msg-{messageId.Value}"
+            : AttachmentConsts.TASK_DEFAULT_ATTACHMENTS_SUBDIR;
+        string targetRelative = AllocateUniqueTaskRelativePath(taskDir, subDir, existing.FileName, existing.MimeType);
+        string targetFullPath = ResolvePathWithinTaskDir(taskDir, targetRelative);
+        string? targetDir = Path.GetDirectoryName(targetFullPath);
+        if (!string.IsNullOrWhiteSpace(targetDir))
+        {
+            Directory.CreateDirectory(targetDir);
+        }
+
+        string currentFullPath = Path.GetFullPath(existing.StoragePath);
+        if (File.Exists(currentFullPath) && !string.Equals(currentFullPath, targetFullPath, StringComparison.OrdinalIgnoreCase))
+        {
+            EnsurePathWithinManagedRoots(currentFullPath);
+            File.Move(currentFullPath, targetFullPath, overwrite: true);
+        }
+
+        existing.TaskId = taskId;
+        existing.MessageId = messageId;
+        existing.OwnerKind = ownerKind;
+        existing.StoragePath = targetFullPath.Replace('\\', '/');
+        existing.RelativePath = targetRelative;
+        existing.UpdatedAtUtc = DateTimeOffset.UtcNow;
+        _attachmentRepository.UpdateAttachmentStorageAndContent(existing);
+    }
+
+    private void EnsurePathWithinManagedRoots(string fullPath)
+    {
+        string normalizedPath = Path.GetFullPath(fullPath);
+        string normalizedAttachmentsRoot = Path.GetFullPath(_attachmentsRoot)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             + Path.DirectorySeparatorChar;
-        string normalizedPath = Path.GetFullPath(fullPath);
-        if (!normalizedPath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+        string normalizedTaskStorageRoot = Path.GetFullPath(_taskStorageRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+
+        if (!normalizedPath.StartsWith(normalizedAttachmentsRoot, StringComparison.OrdinalIgnoreCase) &&
+            !normalizedPath.StartsWith(normalizedTaskStorageRoot, StringComparison.OrdinalIgnoreCase))
         {
-            throw new UnauthorizedAccessException("拒绝访问受管附件目录之外的路径。");
+            throw new UnauthorizedAccessException("拒绝访问受管附件与工单存储目录之外的路径。");
         }
     }
 
@@ -639,7 +901,7 @@ public sealed class TaskAttachmentService
         try
         {
             string fullPath = Path.GetFullPath(storagePath);
-            EnsurePathWithinAttachmentsRoot(fullPath);
+            EnsurePathWithinManagedRoots(fullPath);
             if (File.Exists(fullPath))
             {
                 File.Delete(fullPath);
@@ -649,6 +911,144 @@ public sealed class TaskAttachmentService
         {
             // 磁盘清理失败不影响主流程。
         }
+    }
+
+    public static string NormalizeRelativePath(string rawRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(rawRelativePath))
+        {
+            throw new ArgumentException("相对路径不能为空。", nameof(rawRelativePath));
+        }
+
+        string candidate = rawRelativePath.Trim().Trim('"').Replace('\\', '/');
+        while (candidate.StartsWith("./", StringComparison.Ordinal))
+        {
+            candidate = candidate[2..];
+        }
+        candidate = candidate.TrimStart('/');
+
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            throw new ArgumentException("相对路径不能为空。", nameof(rawRelativePath));
+        }
+
+        if (candidate.Length > AttachmentConsts.MAX_RELATIVE_PATH_LENGTH)
+        {
+            throw new ArgumentException($"相对路径长度不能超过 {AttachmentConsts.MAX_RELATIVE_PATH_LENGTH} 个字符。", nameof(rawRelativePath));
+        }
+
+        if (candidate.Contains(':') || candidate.StartsWith('~'))
+        {
+            throw new ArgumentException($"相对路径不允许包含盘符或绝对路径前缀：{rawRelativePath}", nameof(rawRelativePath));
+        }
+
+        string[] rawSegments = candidate.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (rawSegments.Length == 0)
+        {
+            throw new ArgumentException("相对路径不能为空。", nameof(rawRelativePath));
+        }
+
+        char[] invalidChars = Path.GetInvalidFileNameChars();
+        List<string> cleanSegments = new(rawSegments.Length);
+        foreach (string seg in rawSegments)
+        {
+            string trimmed = seg.Trim();
+            if (trimmed is "." or ".." || string.IsNullOrEmpty(trimmed))
+            {
+                throw new ArgumentException($"相对路径包含非法目录跳转：{rawRelativePath}", nameof(rawRelativePath));
+            }
+            if (trimmed.Any(ch => char.IsControl(ch) || invalidChars.Contains(ch) || ch is '*' or '?' or '"' or '<' or '>' or '|'))
+            {
+                throw new ArgumentException($"相对路径包含非法字符：{rawRelativePath}", nameof(rawRelativePath));
+            }
+            cleanSegments.Add(trimmed);
+        }
+
+        return string.Join('/', cleanSegments);
+    }
+
+    public static string ResolvePathWithinTaskDir(string taskDir, string normalizedRelativePath)
+    {
+        string fullRoot = Path.GetFullPath(taskDir);
+        string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string combined = Path.GetFullPath(Path.Combine(fullRoot, normalizedRelativePath.Replace('/', Path.DirectorySeparatorChar)));
+        if (!combined.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new UnauthorizedAccessException($"路径越界，拒绝访问工单存储目录之外的位置：{normalizedRelativePath}");
+        }
+
+        // 防御符号链接越界逃逸
+        string current = fullRoot;
+        string[] segments = normalizedRelativePath.Split('/');
+        for (int i = 0; i < segments.Length; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+            if (Directory.Exists(current))
+            {
+                DirectoryInfo di = new(current);
+                if (!string.IsNullOrEmpty(di.LinkTarget))
+                {
+                    throw new UnauthorizedAccessException("工单存储空间不允许访问符号链接目录。");
+                }
+            }
+            else if (File.Exists(current))
+            {
+                FileInfo fi = new(current);
+                if (!string.IsNullOrEmpty(fi.LinkTarget))
+                {
+                    throw new UnauthorizedAccessException("工单存储空间不允许访问符号链接文件。");
+                }
+            }
+        }
+
+        return combined;
+    }
+
+    private static string AllocateUniqueTaskRelativePath(string taskDir, string subDir, string displayFileName, string mimeType)
+    {
+        string ext = Path.GetExtension(displayFileName);
+        if (string.IsNullOrWhiteSpace(ext) && MimeExtensionMap.TryGetValue(mimeType, out string? mappedExt))
+        {
+            ext = mappedExt;
+        }
+
+        string safeExt = SanitizeSegment(ext, allowDot: true);
+        if (safeExt.Length > 16)
+        {
+            safeExt = safeExt[..16];
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(displayFileName);
+        string safeStem = SanitizeSegment(stem, allowDot: false);
+        if (string.IsNullOrWhiteSpace(safeStem))
+        {
+            safeStem = "file";
+        }
+        if (safeStem.Length > AttachmentConsts.MAX_STORAGE_NAME_BASE_LENGTH)
+        {
+            safeStem = safeStem[..AttachmentConsts.MAX_STORAGE_NAME_BASE_LENGTH];
+        }
+
+        string prefix = string.IsNullOrWhiteSpace(subDir) ? string.Empty : $"{subDir.Trim('/')}/";
+        string candidate = NormalizeRelativePath($"{prefix}{safeStem}{safeExt}");
+        string candidateFull = ResolvePathWithinTaskDir(taskDir, candidate);
+        if (!File.Exists(candidateFull))
+        {
+            return candidate;
+        }
+
+        for (int i = 2; i < 1000; i++)
+        {
+            string indexed = NormalizeRelativePath($"{prefix}{safeStem}_{i}{safeExt}");
+            if (!File.Exists(ResolvePathWithinTaskDir(taskDir, indexed)))
+            {
+                return indexed;
+            }
+        }
+
+        string fallbackId = Guid.NewGuid().ToString("N")[..8];
+        return NormalizeRelativePath($"{prefix}{safeStem}_{fallbackId}{safeExt}");
     }
 
     private static string GenerateAttachmentId()
@@ -684,7 +1084,7 @@ public sealed class TaskAttachmentService
         return baseName;
     }
 
-    private static string ResolveMimeType(string fileName, string? rawMimeType)
+    public static string ResolveMimeType(string fileName, string? rawMimeType)
     {
         string? trimmed = string.IsNullOrWhiteSpace(rawMimeType) ? null : rawMimeType.Trim().Split(';')[0].Trim();
         if (!string.IsNullOrWhiteSpace(trimmed) &&

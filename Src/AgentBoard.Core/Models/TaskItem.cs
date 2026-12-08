@@ -26,6 +26,8 @@ public sealed class TaskItem
     public string? WorktreePath { get; set; }
     public string? PlanSummary { get; set; }
     public string? PlanDocPath { get; set; }
+    public bool RequireWalkthrough { get; set; }
+    public string? WalkthroughDocPath { get; set; }
     public string? CompletionSummary { get; set; }
     public string? MergedCommitHash { get; set; }
     public string? DeliveredBranchHash { get; set; }

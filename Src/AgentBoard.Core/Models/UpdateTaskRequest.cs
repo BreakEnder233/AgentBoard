@@ -11,6 +11,10 @@ public sealed class UpdateTaskRequest
     public int? Priority { get; set; }
     public Enum_ExecutionMode? ExecutionMode { get; set; }
     public bool? AutoMerge { get; set; }
+    public bool? RequireWalkthrough { get; set; }
+    public string? WalkthroughDocPath { get; set; }
+    public bool ClearWalkthroughDocPath { get; set; }
+    public string? PlanDocPath { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }
     public string? VerifyPreset { get; set; }

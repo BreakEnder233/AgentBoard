@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
@@ -9,7 +10,10 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
+using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Server.Mcp;
 
@@ -41,6 +45,8 @@ public sealed class BoardMcpToolDispatcher
     private readonly BoardMcpTestHandler _testHandler;
     private readonly BoardMcpPerformanceHandler _performanceHandler;
     private readonly BoardMcpAdapterHandler _adapterHandler;
+    private readonly BoardLogStore? _logStore;
+    private readonly ILogger<BoardMcpToolDispatcher> _logger;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
     private DateTime _cachedHtmlWriteUtc;
@@ -63,7 +69,9 @@ public sealed class BoardMcpToolDispatcher
         PerformancePlanService? performancePlanService = null,
         TaskAttachmentService? attachmentService = null,
         AdapterPromptProfileResolver? promptProfileResolver = null,
-        BoardMcpAdapterHandler? adapterHandler = null)
+        BoardMcpAdapterHandler? adapterHandler = null,
+        BoardLogStore? logStore = null,
+        ILogger<BoardMcpToolDispatcher>? logger = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -96,10 +104,12 @@ public sealed class BoardMcpToolDispatcher
             scheduledTaskService,
             testQueueService,
             _promptProfileResolver);
-        _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService);
+        _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService, boardService);
         _testHandler = new BoardMcpTestHandler(testQueueService, _promptProfileResolver);
         _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
         _adapterHandler = adapterHandler ?? new BoardMcpAdapterHandler(adapterRegistry, modelCatalog);
+        _logStore = logStore;
+        _logger = logger ?? NullLogger<BoardMcpToolDispatcher>.Instance;
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -232,6 +242,7 @@ public sealed class BoardMcpToolDispatcher
     {
         string toolName = McpJsonArgReader.GetString(paramsEl, "name") ?? throw new ArgumentException("缺少工具名 name。");
         JsonElement args = paramsEl.TryGetProperty("arguments", out JsonElement a) ? a : default;
+        Stopwatch sw = Stopwatch.StartNew();
 
         try
         {
@@ -277,8 +288,15 @@ public sealed class BoardMcpToolDispatcher
                 "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_test_queue" => _testHandler.HandleGetTestQueue(args),
+                "board_get_logs" => HandleGetLogs(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
+
+            sw.Stop();
+            if (sw.ElapsedMilliseconds >= 1500)
+            {
+                _logger.LogWarning("MCP 工具 {ToolName} 执行较慢（耗时 {ElapsedMs}ms）", toolName, sw.ElapsedMilliseconds);
+            }
 
             string textContent = string.Equals(toolName, "open_agent_board", StringComparison.Ordinal)
                 ? BuildBoardSummaryText()
@@ -293,12 +311,65 @@ public sealed class BoardMcpToolDispatcher
         }
         catch (Exception ex)
         {
+            sw.Stop();
+            _logger.LogWarning(ex, "MCP 工具 {ToolName} 调用失败（耗时 {ElapsedMs}ms）：{Message}", toolName, sw.ElapsedMilliseconds, ex.Message);
             return new
             {
                 content = new[] { new { type = "text", text = $"调用 {toolName} 失败：{ex.Message}" } },
                 isError = true
             };
         }
+    }
+
+    private object HandleGetLogs(JsonElement args)
+    {
+        if (_logStore is null)
+        {
+            throw new InvalidOperationException("日志存储服务未启用。");
+        }
+
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "recent").Trim().ToLowerInvariant();
+        if (action == "files")
+        {
+            string? kind = McpJsonArgReader.GetString(args, "kind");
+            return new
+            {
+                logsDirectory = _logStore.LogsRootPath.Replace('\\', '/'),
+                testLogsDirectory = _logStore.TestLogsRootPath.Replace('\\', '/'),
+                files = _logStore.ListLogFiles(kind)
+            };
+        }
+
+        if (action == "read_file")
+        {
+            string kind = McpJsonArgReader.GetString(args, "kind") ?? "server";
+            string file = McpJsonArgReader.RequireString(args, "file");
+            int tailLines = McpJsonArgReader.GetInt(args, "tailLines") ?? BoardCoreConsts.DEFAULT_LOG_TAIL_LINES;
+            (BoardLogFileInfo fileInfo, string content, int totalLines, bool truncated) = _logStore.ReadLogFileTail(kind, file, tailLines);
+            return new
+            {
+                file = fileInfo,
+                content,
+                totalLines,
+                truncated
+            };
+        }
+
+        string? level = McpJsonArgReader.GetString(args, "level");
+        string? category = McpJsonArgReader.GetString(args, "category");
+        string? search = McpJsonArgReader.GetString(args, "search");
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
+        int limit = McpJsonArgReader.GetInt(args, "limit") ?? BoardCoreConsts.DEFAULT_LOG_QUERY_LIMIT;
+        long? afterId = McpJsonArgReader.GetLong(args, "afterId");
+
+        IReadOnlyList<BoardLogEntry> entries = _logStore.QueryEntries(level, category, search, taskId, limit, afterId);
+        return new
+        {
+            logsDirectory = _logStore.LogsRootPath.Replace('\\', '/'),
+            testLogsDirectory = _logStore.TestLogsRootPath.Replace('\\', '/'),
+            count = entries.Count,
+            entries
+        };
     }
 
     private object BuildBoardSnapshotPayload(JsonElement args)
@@ -376,6 +447,8 @@ public sealed class BoardMcpToolDispatcher
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
                 item.AutoMerge,
+                item.RequireWalkthrough,
+                storageDirPath = _boardService.Storage.GetTaskStorageDir(item.Id, createIfMissing: false),
                 item.Priority,
                 item.Model,
                 item.TagIds,
@@ -524,6 +597,10 @@ public sealed class BoardMcpToolDispatcher
             Priority = McpJsonArgReader.GetInt(args, "priority"),
             ExecutionMode = parsedMode,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
+            RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
+            WalkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath"),
+            ClearWalkthroughDocPath = McpJsonArgReader.GetBool(args, "clearWalkthroughDocPath") ?? false,
+            PlanDocPath = McpJsonArgReader.GetString(args, "planDocPath"),
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),
             VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
@@ -544,6 +621,9 @@ public sealed class BoardMcpToolDispatcher
             updated.Priority,
             updated.Model,
             updated.AutoMerge,
+            updated.RequireWalkthrough,
+            updated.WalkthroughDocPath,
+            updated.PlanDocPath,
             updated.TagIds,
             updated.DependencyIds
         };
@@ -554,19 +634,24 @@ public sealed class BoardMcpToolDispatcher
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string? commitHash = McpJsonArgReader.GetString(args, "commitHash");
         string? summary = McpJsonArgReader.GetString(args, "summary");
+        string? walkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath");
+        string? walkthroughContent = McpJsonArgReader.GetString(args, "walkthroughContent");
 
         TaskItem updated = await _coordinator.CompleteTaskManuallyAsync(
             taskId,
             commitHash,
             summary,
             autoDetected: false,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            walkthroughDocPath,
+            walkthroughContent).ConfigureAwait(false);
 
         return new
         {
             updated.Id,
             status = updated.Status.ToString(),
             updated.MergedCommitHash,
+            updated.WalkthroughDocPath,
             message = "工单已标记为已完成，所有符合条件的下游工单已自动解锁。"
         };
     }
@@ -581,6 +666,7 @@ public sealed class BoardMcpToolDispatcher
             Priority = McpJsonArgReader.GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
             ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "executionMode"), Enum_ExecutionMode.AutoImplement),
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
+            RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             DependencyIds = McpJsonArgReader.GetLongList(args, "dependencyIds"),
             TagIds = McpJsonArgReader.GetLongList(args, "tagIds"),
             AttachmentIds = McpJsonArgReader.GetStringList(args, "attachmentIds"),
@@ -600,6 +686,8 @@ public sealed class BoardMcpToolDispatcher
             status = created.Status.ToString(),
             executionMode = created.ExecutionMode.ToString(),
             created.AutoMerge,
+            created.RequireWalkthrough,
+            storageDirPath = _boardService.Storage.GetTaskStorageDir(created.Id, createIfMissing: false),
             created.Model,
             created.VerifyPreset,
             created.Priority,
@@ -628,6 +716,7 @@ public sealed class BoardMcpToolDispatcher
                 Priority = McpJsonArgReader.GetInt(itemEl, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
                 ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(itemEl, "executionMode"), Enum_ExecutionMode.AutoImplement),
                 AutoMerge = McpJsonArgReader.GetBool(itemEl, "autoMerge"),
+                RequireWalkthrough = McpJsonArgReader.GetBool(itemEl, "requireWalkthrough"),
                 ExistingDependencyIds = McpJsonArgReader.GetLongList(itemEl, "existingDependencyIds"),
                 DependsOnTempKeys = McpJsonArgReader.GetStringList(itemEl, "dependsOnTempKeys"),
                 TagIds = McpJsonArgReader.GetLongList(itemEl, "tagIds"),
@@ -654,6 +743,8 @@ public sealed class BoardMcpToolDispatcher
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
                 item.AutoMerge,
+                item.RequireWalkthrough,
+                storageDirPath = _boardService.Storage.GetTaskStorageDir(item.Id, createIfMissing: false),
                 item.Priority,
                 item.TagIds,
                 item.DependencyIds
@@ -684,7 +775,8 @@ public sealed class BoardMcpToolDispatcher
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string summary = McpJsonArgReader.RequireString(args, "summary");
         string? planDocPath = McpJsonArgReader.GetString(args, "planDocPath");
-        TaskItem updated = _boardService.MarkPlanSubmitted(taskId, summary, planDocPath);
+        string? planContent = McpJsonArgReader.GetString(args, "planContent");
+        TaskItem updated = _boardService.MarkPlanSubmitted(taskId, summary, planDocPath, planContent);
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         return new { updated.Id, status = updated.Status.ToString(), updated.PlanDocPath, unreadMessages = unread };
     }
@@ -716,6 +808,8 @@ public sealed class BoardMcpToolDispatcher
         string summary = McpJsonArgReader.GetString(args, "summary") ?? string.Empty;
         bool ackMessages = McpJsonArgReader.GetBool(args, "acknowledgeMessages") ?? false;
         bool skipTestCheck = McpJsonArgReader.GetBool(args, "skipTestCheck") ?? false;
+        string? walkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath");
+        string? walkthroughContent = McpJsonArgReader.GetString(args, "walkthroughContent");
 
         if (_messageService is not null)
         {
@@ -760,7 +854,12 @@ public sealed class BoardMcpToolDispatcher
             }
         }
 
-        TaskItem updated = await _coordinator.SubmitTaskDeliverableAsync(taskId, summary, cancellationToken).ConfigureAwait(false);
+        TaskItem updated = await _coordinator.SubmitTaskDeliverableAsync(
+            taskId,
+            summary,
+            cancellationToken,
+            walkthroughDocPath,
+            walkthroughContent).ConfigureAwait(false);
         string? waitMergeCommand = null;
         string? instruction = null;
         if (updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)

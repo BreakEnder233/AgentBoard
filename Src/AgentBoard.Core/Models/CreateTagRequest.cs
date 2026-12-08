@@ -10,6 +10,7 @@ public sealed class CreateTagRequest
     public string Description { get; set; } = string.Empty;
     public string? DefaultModel { get; set; }
     public string? DefaultVerifyPreset { get; set; }
+    public bool? DefaultRequireWalkthrough { get; set; }
     public string? PromptHint { get; set; }
     public int SortOrder { get; set; }
 }

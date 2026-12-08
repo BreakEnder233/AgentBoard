@@ -1,6 +1,8 @@
 import { createArchiveDrawer } from './components/archiveDrawer';
 import { renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
+import { createDocViewerModal } from './components/docViewerModal';
 import { startLiveClock, tickLiveClock } from './components/liveClock';
+import { createLogViewerModal } from './components/logViewerModal';
 import { createMaintenanceModal } from './components/maintenanceModal';
 import { renderPerformancePlanModal, type PerformancePlanModalCallbacks } from './components/performancePlanModal';
 import { positionPopover, renderQueuePopoverContent, renderResourcePopoverContent } from './components/queuePopover';
@@ -96,6 +98,9 @@ export function mountBoardApp(transport: BoardTransport): void {
   const maintenanceModal = createMaintenanceModal(transport, async () => {
     await refreshAll(false, true);
   });
+
+  const docViewer = createDocViewerModal(transport);
+  const logViewer = createLogViewerModal(transport);
 
   const scheduleModal = createScheduleModal(
     transport,
@@ -705,6 +710,12 @@ export function mountBoardApp(transport: BoardTransport): void {
           onSelectTask: (nextId) => { void openDetail(nextId, false); },
           onEditTask: (task, attachments) => { if (boardState) taskModal.openEdit(boardState, task, attachments); },
           onCreateSubtask: (parentId) => { if (boardState) taskModal.openCreate(boardState, parentId); },
+          onOpenDocument: (options) => { void docViewer.openDocument(options); },
+          onOpenTaskLogs: (tid) => { void logViewer.openLiveLogs(tid); },
+          onOpenTestLogFile: (runId) => {
+            const fileName = runId.startsWith('run-') ? `${runId}.log` : `run-${runId}.log`;
+            void logViewer.openLogFile('test', fileName);
+          },
           onCloseDrawer: closeDetailDrawer
         },
         {
@@ -818,6 +829,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   document.getElementById('menuScheduleBtn')!.onclick = () => { closeAllPopovers(); if (boardState) scheduleModal.open(boardState); };
   document.getElementById('menuTagBtn')!.onclick = () => { closeAllPopovers(); if (boardState) tagManager.open(boardState); };
   document.getElementById('menuMaintBtn')!.onclick = () => { closeAllPopovers(); if (boardState) maintenanceModal.open(boardState); };
+  document.getElementById('menuLogsBtn')!.onclick = () => { closeAllPopovers(); void logViewer.openLiveLogs(); };
   document.getElementById('menuAttachBtn')!.onclick = () => {
     closeAllPopovers();
     document.getElementById('attachModal')!.classList.remove('hidden');

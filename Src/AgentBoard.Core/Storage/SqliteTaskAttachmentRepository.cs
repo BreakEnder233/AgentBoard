@@ -8,7 +8,7 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
 {
     private const string SELECT_COLUMNS = """
         Id, TaskId, MessageId, OwnerKind, FileName, MimeType, SizeBytes,
-        IsImage, StoragePath, SourcePath, Sha256, Caption, CreatedAtUtc
+        IsImage, StoragePath, RelativePath, SourcePath, Sha256, Caption, CreatedAtUtc, UpdatedAtUtc
         """;
 
     private readonly string _connectionString;
@@ -28,10 +28,10 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             command.CommandText = """
                 INSERT INTO TaskAttachments (
                     Id, TaskId, MessageId, OwnerKind, FileName, MimeType, SizeBytes,
-                    IsImage, StoragePath, SourcePath, Sha256, Caption, CreatedAtUtc
+                    IsImage, StoragePath, RelativePath, SourcePath, Sha256, Caption, CreatedAtUtc, UpdatedAtUtc
                 ) VALUES (
                     $id, $taskId, $messageId, $ownerKind, $fileName, $mimeType, $sizeBytes,
-                    $isImage, $storagePath, $sourcePath, $sha256, $caption, $createdAtUtc
+                    $isImage, $storagePath, $relativePath, $sourcePath, $sha256, $caption, $createdAtUtc, $updatedAtUtc
                 );
                 """;
             command.Parameters.AddWithValue("$id", attachment.Id);
@@ -43,10 +43,12 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             command.Parameters.AddWithValue("$sizeBytes", attachment.SizeBytes);
             command.Parameters.AddWithValue("$isImage", attachment.IsImage ? 1 : 0);
             command.Parameters.AddWithValue("$storagePath", attachment.StoragePath);
+            command.Parameters.AddWithValue("$relativePath", (object?)attachment.RelativePath ?? DBNull.Value);
             command.Parameters.AddWithValue("$sourcePath", (object?)attachment.SourcePath ?? DBNull.Value);
             command.Parameters.AddWithValue("$sha256", (object?)attachment.Sha256 ?? DBNull.Value);
             command.Parameters.AddWithValue("$caption", (object?)attachment.Caption ?? DBNull.Value);
             command.Parameters.AddWithValue("$createdAtUtc", attachment.CreatedAtUtc.ToString("O"));
+            command.Parameters.AddWithValue("$updatedAtUtc", attachment.UpdatedAtUtc.HasValue ? attachment.UpdatedAtUtc.Value.ToString("O") : DBNull.Value);
             command.ExecuteNonQuery();
         }
     }
@@ -63,6 +65,26 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
                 WHERE Id = $id;
                 """;
             command.Parameters.AddWithValue("$id", attachmentId);
+            using SqliteDataReader reader = command.ExecuteReader();
+            return reader.Read() ? ReadAttachment(reader) : null;
+        }
+    }
+
+    public TaskAttachment? GetTaskAttachmentByRelativePath(long taskId, string relativePath)
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = $"""
+                SELECT {SELECT_COLUMNS}
+                FROM TaskAttachments
+                WHERE TaskId = $taskId AND OwnerKind = $ownerKind AND RelativePath = $relativePath COLLATE NOCASE
+                LIMIT 1;
+                """;
+            command.Parameters.AddWithValue("$taskId", taskId);
+            command.Parameters.AddWithValue("$ownerKind", (int)Enum_AttachmentOwnerKind.Task);
+            command.Parameters.AddWithValue("$relativePath", relativePath);
             using SqliteDataReader reader = command.ExecuteReader();
             return reader.Read() ? ReadAttachment(reader) : null;
         }
@@ -183,6 +205,47 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
         }
     }
 
+    public bool UpdateAttachmentStorageAndContent(TaskAttachment attachment)
+    {
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE TaskAttachments
+                SET TaskId = $taskId,
+                    MessageId = $messageId,
+                    OwnerKind = $ownerKind,
+                    FileName = $fileName,
+                    MimeType = $mimeType,
+                    SizeBytes = $sizeBytes,
+                    IsImage = $isImage,
+                    StoragePath = $storagePath,
+                    RelativePath = $relativePath,
+                    SourcePath = $sourcePath,
+                    Sha256 = $sha256,
+                    Caption = $caption,
+                    UpdatedAtUtc = $updatedAtUtc
+                WHERE Id = $id;
+                """;
+            command.Parameters.AddWithValue("$id", attachment.Id);
+            command.Parameters.AddWithValue("$taskId", (object?)attachment.TaskId ?? DBNull.Value);
+            command.Parameters.AddWithValue("$messageId", (object?)attachment.MessageId ?? DBNull.Value);
+            command.Parameters.AddWithValue("$ownerKind", (int)attachment.OwnerKind);
+            command.Parameters.AddWithValue("$fileName", attachment.FileName);
+            command.Parameters.AddWithValue("$mimeType", attachment.MimeType);
+            command.Parameters.AddWithValue("$sizeBytes", attachment.SizeBytes);
+            command.Parameters.AddWithValue("$isImage", attachment.IsImage ? 1 : 0);
+            command.Parameters.AddWithValue("$storagePath", attachment.StoragePath);
+            command.Parameters.AddWithValue("$relativePath", (object?)attachment.RelativePath ?? DBNull.Value);
+            command.Parameters.AddWithValue("$sourcePath", (object?)attachment.SourcePath ?? DBNull.Value);
+            command.Parameters.AddWithValue("$sha256", (object?)attachment.Sha256 ?? DBNull.Value);
+            command.Parameters.AddWithValue("$caption", (object?)attachment.Caption ?? DBNull.Value);
+            command.Parameters.AddWithValue("$updatedAtUtc", attachment.UpdatedAtUtc.HasValue ? attachment.UpdatedAtUtc.Value.ToString("O") : DBNull.Value);
+            return command.ExecuteNonQuery() > 0;
+        }
+    }
+
     public bool DeleteAttachment(string attachmentId)
     {
         lock (_syncRoot)
@@ -208,10 +271,12 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             SizeBytes = reader.GetInt64(6),
             IsImage = reader.GetInt32(7) != 0,
             StoragePath = reader.GetString(8),
-            SourcePath = reader.IsDBNull(9) ? null : reader.GetString(9),
-            Sha256 = reader.IsDBNull(10) ? null : reader.GetString(10),
-            Caption = reader.IsDBNull(11) ? null : reader.GetString(11),
-            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(12))
+            RelativePath = reader.IsDBNull(9) ? null : reader.GetString(9),
+            SourcePath = reader.IsDBNull(10) ? null : reader.GetString(10),
+            Sha256 = reader.IsDBNull(11) ? null : reader.GetString(11),
+            Caption = reader.IsDBNull(12) ? null : reader.GetString(12),
+            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(13)),
+            UpdatedAtUtc = reader.IsDBNull(14) ? null : DateTimeOffset.Parse(reader.GetString(14))
         };
     }
 }

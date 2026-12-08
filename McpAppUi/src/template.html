@@ -80,6 +80,7 @@
     <button type="button" id="menuArchiveBtn" class="menu-item"><span>📦 归档箱</span><span id="menuArchiveMeta" class="text-muted"></span></button>
     <div class="menu-sep"></div>
     <button type="button" id="menuFastForwardMainBtn" class="menu-item"><span>⚡ 快进本地 main</span></button>
+    <button type="button" id="menuLogsBtn" class="menu-item"><span>📋 运行日志</span><span class="text-muted">服务端/测试</span></button>
     <button type="button" id="menuTagBtn" class="menu-item"><span>🏷 标签管理</span></button>
     <button type="button" id="menuMaintBtn" class="menu-item"><span>🛠 模型与工作树维护</span></button>
     <button type="button" id="menuAttachBtn" class="menu-item"><span>🔗 绑定现有会话</span></button>
@@ -229,6 +230,10 @@
           <div id="depSelectedChips" class="chip-list"></div>
           <div id="depPicker" class="dep-picker"></div>
         </div>
+        <label class="checkbox-inline" style="font-size:12px;color:var(--text);">
+          <input id="inRequireWalkthrough" type="checkbox" />
+          <span>完成前必须提交 Walkthrough 文档（未写入工单存储空间时不允许关闭工单）</span>
+        </label>
         <label id="publishFieldWrap" class="checkbox-inline" style="font-size:12px;color:var(--text);">
           <input id="inPublish" type="checkbox" checked />
           <span>立即发布进入调度（取消勾选则存为草稿）</span>
@@ -454,6 +459,14 @@
             </label>
           </div>
           <label class="field">
+            <span>默认要求 Walkthrough 文档（可选）</span>
+            <select id="tagDefaultWalkthrough">
+              <option value="">（不指定 / 继承父级或全局默认）</option>
+              <option value="true">默认必须提交 Walkthrough</option>
+              <option value="false">默认不强制要求 Walkthrough</option>
+            </select>
+          </label>
+          <label class="field">
             <span>附加提示词指引（可选，派发会话时自动附带）</span>
             <textarea id="tagPromptHint" rows="3" placeholder="例如：请先阅读 galaxybox-assets 技能规范并按资产管线验收"></textarea>
           </label>
@@ -600,6 +613,109 @@
       </div>
       <div class="lightbox-body">
         <img id="lightboxImage" class="lightbox-img" alt="图片预览" />
+      </div>
+    </div>
+  </div>
+
+  <!-- 工单文档在线阅读与编辑工作台弹窗 -->
+  <div id="docViewerModal" class="overlay hidden" style="z-index:1220;">
+    <div class="modal-card modal-doc-card">
+      <div class="panel-header">
+        <div style="min-width:0;flex:1;">
+          <h2 id="docViewerTitle" style="margin:0;font-size:14px;">工单文档工作台</h2>
+          <div id="docViewerSub" class="mono text-muted" style="font-size:11px;margin-top:3px;word-break:break-all;"></div>
+        </div>
+        <div class="action-bar" style="flex-shrink:0;">
+          <div class="view-switch">
+            <button type="button" id="docModePreviewBtn" class="view-btn active">📖 阅读</button>
+            <button type="button" id="docModeEditBtn" class="view-btn">✏ 编辑</button>
+          </div>
+          <button type="button" id="docCopyPathBtn" class="btn btn-sm">📋 路径</button>
+          <button type="button" id="docDownloadBtn" class="btn btn-sm">⬇ 下载</button>
+          <button type="button" id="closeDocViewerBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div class="doc-toolbar">
+        <label class="field" style="flex:1;min-width:200px;">
+          <input id="docViewerPathInput" type="text" class="mono" placeholder="工单相对路径，如 plan.md / walkthrough.md / docs/spec.md" />
+        </label>
+        <div id="docRoleFlagsWrap" class="action-bar hidden">
+          <label class="checkbox-inline" title="保存到该工单的 planDocPath 字段">
+            <input id="docMarkPlanCb" type="checkbox" />
+            <span>设为方案文档</span>
+          </label>
+          <label class="checkbox-inline" title="保存到该工单的 walkthroughDocPath 字段">
+            <input id="docMarkWtCb" type="checkbox" />
+            <span>设为 Walkthrough</span>
+          </label>
+        </div>
+        <div class="action-bar">
+          <button type="button" id="docInsertWtTplBtn" class="btn btn-xs hidden" title="插入高可读 Walkthrough 标准模板">✨ WT 模板</button>
+          <button type="button" id="docInsertImgBtn" class="btn btn-xs hidden" title="上传图片到 ./assets/ 并插入相对路径">🖼 插图</button>
+          <input id="docInsertImgInput" type="file" accept="image/*" multiple class="hidden" />
+          <button type="button" id="docSaveBtn" class="btn btn-primary btn-sm hidden">💾 保存 (Ctrl+S)</button>
+        </div>
+      </div>
+      <div class="doc-body-wrap">
+        <div id="docPreviewPane" class="doc-preview-pane"></div>
+        <div id="docEditorPane" class="doc-editor-pane hidden">
+          <textarea id="docEditorTextarea" class="doc-editor-textarea mono" placeholder="在此编写 Markdown 文档（支持拖拽文件或 Ctrl+V 粘贴截图自动存入 ./assets/ 并生成相对路径引用）"></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 服务端与测试日志查看弹窗 -->
+  <div id="logViewerModal" class="overlay hidden" style="z-index:1210;">
+    <div class="modal-card modal-doc-card">
+      <div class="panel-header">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <h2 style="margin:0;font-size:15px;">📋 运行日志与排查中心</h2>
+          <div class="view-switch">
+            <button type="button" id="logTabLiveBtn" class="view-btn active">实时运行日志</button>
+            <button type="button" id="logTabFilesBtn" class="view-btn">历史与测试日志文件</button>
+          </div>
+        </div>
+        <button type="button" id="closeLogViewerBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div id="logLivePanel" class="panel-body log-panel-body">
+        <div class="action-bar" style="flex-wrap:wrap;">
+          <select id="logLevelSelect" class="inline-select">
+            <option value="">全部级别</option>
+            <option value="Information" selected>Information+</option>
+            <option value="Warning">Warning+</option>
+            <option value="Error">Error+</option>
+            <option value="Debug">Debug+</option>
+          </select>
+          <input id="logTaskIdInput" type="text" placeholder="工单 #编号" style="width:100px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px;" />
+          <input id="logSearchInput" type="text" placeholder="搜索日志正文、分类或异常关键字..." style="flex:1;min-width:180px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px;" />
+          <label class="checkbox-inline">
+            <input id="logAutoRefreshCb" type="checkbox" checked />
+            <span>3s 自动刷新</span>
+          </label>
+          <button type="button" id="logRefreshLiveBtn" class="btn btn-sm">刷新</button>
+        </div>
+        <div id="logLiveMeta" class="text-muted mono" style="font-size:11px;"></div>
+        <div id="logLiveList" class="log-live-list"></div>
+      </div>
+      <div id="logFilesPanel" class="panel-body log-panel-body hidden">
+        <div class="action-bar" style="flex-wrap:wrap;">
+          <select id="logFileKindSelect" class="inline-select">
+            <option value="all">全部日志</option>
+            <option value="server">服务端滚动日志</option>
+            <option value="test">托管测试日志</option>
+          </select>
+          <select id="logFileSelect" class="inline-select" style="flex:1;min-width:220px;"></select>
+          <select id="logTailLinesSelect" class="inline-select">
+            <option value="400" selected>末尾 400 行</option>
+            <option value="1000">末尾 1000 行</option>
+            <option value="3000">末尾 3000 行</option>
+          </select>
+          <button type="button" id="logCopyPathBtn" class="btn btn-sm">📋 复制路径</button>
+          <button type="button" id="logRefreshFileBtn" class="btn btn-sm">刷新</button>
+        </div>
+        <div id="logFileMeta" class="text-muted mono" style="font-size:11px;word-break:break-all;"></div>
+        <pre id="logFileContent" class="log-file-pre mono"></pre>
       </div>
     </div>
   </div>

@@ -432,6 +432,13 @@ function renderCard(t: TaskItem, ctx: CardRenderContext): string {
   if (t.parentTaskId) badges.push(`<span class="tag tag-parent">↑ #${t.parentTaskId}</span>`);
   if (unread > 0) badges.push(`<span class="tag tag-msg">✉ ${unread} 未读</span>`);
   if (attachmentCount > 0) badges.push(`<span class="tag" title="包含 ${attachmentCount} 个图片或文件附件">📎 ${attachmentCount}</span>`);
+  if (t.requireWalkthrough) {
+    badges.push(t.walkthroughDocPath
+      ? `<span class="tag tag-hash" title="已提交 Walkthrough：${esc(t.walkthroughDocPath)}">✅ WT</span>`
+      : '<span class="tag tag-warn" title="完成前必须填写 Walkthrough 文档">📝 需WT</span>');
+  } else if (t.walkthroughDocPath) {
+    badges.push(`<span class="tag" title="Walkthrough：${esc(t.walkthroughDocPath)}">📖 WT</span>`);
+  }
   if (isMergeLocked) badges.push('<span class="tag tag-warn">🔒 合并独占</span>');
   const activityBadge = renderSessionActivityBadge(sessionActivity, isStale);
   if (activityBadge) badges.push(activityBadge);

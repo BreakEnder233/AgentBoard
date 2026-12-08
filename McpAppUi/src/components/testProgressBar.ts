@@ -411,7 +411,12 @@ export function renderDetailTestProgressSection(run: TestRunRecord | null | unde
           <div class="${fillCls}" style="width:${prog.pct}%;"></div>
         </div>
         ${run.summary ? `<div class="text-muted" style="margin-top:4px;">${esc(run.summary)}</div>` : ''}
-        ${run.logFilePath ? `<div class="text-faint mono" style="margin-top:2px;">日志：${esc(run.logFilePath)}</div>` : ''}
+        ${run.logFilePath ? `
+          <div class="action-bar" style="margin-top:4px;justify-content:space-between;gap:8px;">
+            <span class="text-faint mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(run.logFilePath)}">日志：${esc(run.logFilePath)}</span>
+            <button type="button" class="btn btn-xs" data-open-test-log="${esc(run.runId)}">📋 查看测试日志</button>
+          </div>
+        ` : ''}
         ${stepsHtml}
       </div>
     </div>

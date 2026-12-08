@@ -12,6 +12,7 @@ using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Endpoints;
+using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 
@@ -107,6 +108,32 @@ PaseoCliRunner.ClearCurrentProcessTransientPaseoContextEnvVars();
 
 BoardProjectConfig projectConfig = BoardConfigLoader.Load(repoRoot, explicitConfigPath);
 string databasePath = projectConfig.ResolveDatabasePath();
+BoardLogStore logStore = new(
+    projectConfig.ResolveLogsRootPath(),
+    projectConfig.ResolveTestLogsRootPath(),
+    projectConfig.LogRetentionDays,
+    projectConfig.LogMaxFileSizeMb);
+LogLevel configuredLogLevel = BoardLogStore.ParseMinLevel(projectConfig.LogMinLevel, LogLevel.Information);
+
+AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
+{
+    Exception? ex = eventArgs.ExceptionObject as Exception;
+    logStore.Append(
+        LogLevel.Critical,
+        "AgentBoard.AppDomain",
+        0,
+        $"捕获到未处理异常（IsTerminating={eventArgs.IsTerminating}）：{ex?.Message ?? eventArgs.ExceptionObject?.ToString()}",
+        ex);
+};
+TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
+{
+    logStore.Append(
+        LogLevel.Error,
+        "AgentBoard.TaskScheduler",
+        0,
+        $"捕获到未观察的后台任务异常：{eventArgs.Exception.Message}",
+        eventArgs.Exception);
+};
 
 string webRootPath = ResolveWebRootPath();
 WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -119,6 +146,9 @@ if (isDaemon)
 {
     builder.Logging.ClearProviders();
 }
+builder.Logging.SetMinimumLevel(configuredLogLevel);
+builder.Logging.AddProvider(new BoardFileLoggerProvider(logStore, configuredLogLevel));
+builder.Services.AddSingleton(logStore);
 builder.WebHost.UseUrls($"http://{host}:{port}");
 builder.WebHost.ConfigureKestrel(options =>
 {
@@ -157,6 +187,7 @@ builder.Services.AddSingleton<ITestQueueStateRepository>(_ =>
 
 builder.Services.AddSingleton<TagService>();
 builder.Services.AddSingleton<TaskAttachmentService>();
+builder.Services.AddSingleton<TaskStorageService>();
 builder.Services.AddSingleton<TaskMessageService>();
 builder.Services.AddSingleton<TimelineAnalyticsService>();
 builder.Services.AddSingleton<TaskBoardService>();
@@ -249,6 +280,7 @@ builder.Services.AddHostedService<MergeQueueBackgroundService>();
 builder.Services.AddHostedService<ExternalSessionMonitorBackgroundService>();
 
 WebApplication app = builder.Build();
+app.UseMiddleware<BoardRequestAuditMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapBoardApi();
@@ -259,6 +291,7 @@ app.MapPerformancePlanApi();
 app.MapCollaborationApi();
 app.MapAttachmentApi();
 app.MapTestQueueApi();
+app.MapLogApi();
 app.MapMcpEndpoints();
 
 // 恢复已持久化的远程插件桥接适配器（初始 IsAvailable=false，由后台异步探活确认可用后再放行派发）。
@@ -274,13 +307,15 @@ RestoreRemoteBridgeAdapters(
 _ = app.Services.GetRequiredService<TestExecutionQueueService>();
 
 app.Logger.LogInformation(
-    "AgentBoard 已启动：http://{Host}:{Port} | 仓库：{RepoRoot} | 主分支：{BaseBranch} | 并发上限：{MaxConcurrency} | 测试并发上限：{MaxConcurrentTestRuns}",
+    "AgentBoard 已启动：http://{Host}:{Port} | 模式：{Mode} | 仓库：{RepoRoot} | 主分支：{BaseBranch} | 并发上限：{MaxConcurrency} | 测试并发上限：{MaxConcurrentTestRuns} | 日志目录：{LogsDir}",
     host,
     port,
+    isDaemon ? "daemon" : "foreground",
     projectConfig.RepositoryRoot,
     projectConfig.BaseBranch,
     projectConfig.MaxConcurrency,
-    projectConfig.MaxConcurrentTestRuns);
+    projectConfig.MaxConcurrentTestRuns,
+    logStore.LogsRootPath);
 
 app.Run();
 

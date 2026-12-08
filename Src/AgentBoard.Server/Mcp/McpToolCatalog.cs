@@ -296,6 +296,7 @@ public static class McpToolCatalog
                         priority = new { type = "integer", description = "优先级（0-1000，越大越优先，默认 50）" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" }, description = "AutoImplement=自动开发；PlanOnly=仅出方案等确认" },
                         autoMerge = new { type = "boolean", description = "true=验证并合入主分支；false=保留在任务分支待母单或人工验收" },
+                        requireWalkthrough = new { type = "boolean", description = "是否要求完成前在工单专属存储空间提交 Walkthrough 文档（未填写不允许关闭；省略时继承标签或项目默认设置）" },
                         dependencyIds = new { type = "array", items = new { type = "integer" }, description = "前置工单编号列表（建单前先核对现有未完成工单，将存在强依赖或同一模块冲突风险的工单加入此处）" },
                         tagIds = new { type = "array", items = new { type = "integer" }, description = "工单类型标签 ID 列表" },
                         attachmentIds = new { type = "array", items = new { type = "string" }, description = "已上传的附件 ID 列表" },
@@ -334,6 +335,7 @@ public static class McpToolCatalog
                                     priority = new { type = "integer" },
                                     executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
                                     autoMerge = new { type = "boolean" },
+                                    requireWalkthrough = new { type = "boolean", description = "是否要求完成前提交 Walkthrough 文档（未填写不允许关闭）" },
                                     existingDependencyIds = new { type = "array", items = new { type = "integer" }, description = "依赖的现有未完成工单编号列表（避免与既有进行中/排队中工单直接并行冲突）" },
                                     dependsOnTempKeys = new { type = "array", items = new { type = "string" } },
                                     tagIds = new { type = "array", items = new { type = "integer" } },
@@ -386,6 +388,10 @@ public static class McpToolCatalog
                         priority = new { type = "integer" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
                         autoMerge = new { type = "boolean" },
+                        requireWalkthrough = new { type = "boolean", description = "是否要求完成前提供 Walkthrough 文档" },
+                        walkthroughDocPath = new { type = "string", description = "工单存储空间内的 Walkthrough 相对路径（如 walkthrough.md）" },
+                        clearWalkthroughDocPath = new { type = "boolean" },
+                        planDocPath = new { type = "string", description = "工单存储空间内的方案文档相对路径（如 plan.md）" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
                         verifyPreset = new { type = "string" },
@@ -400,7 +406,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_complete_task",
-                description = "将绑定现有会话或进行中的工单标记为已完成，并立即解锁下游工单。",
+                description = "将绑定现有会话或进行中的工单标记为已完成，并立即解锁下游工单。若工单开启了 requireWalkthrough，未填写并落盘 Walkthrough 文档将被拦截。",
                 inputSchema = new
                 {
                     type = "object",
@@ -409,7 +415,9 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         commitHash = new { type = "string" },
-                        summary = new { type = "string" }
+                        summary = new { type = "string" },
+                        walkthroughDocPath = new { type = "string", description = "可选：工单存储空间内 Walkthrough 相对路径（如 walkthrough.md）" },
+                        walkthroughContent = new { type = "string", description = "可选：直接写入工单存储空间的 Walkthrough Markdown 正文并自动登记" }
                     }
                 }
             },
@@ -472,7 +480,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_plan",
-                description = "Plan-only 任务完成方案设计后调用，将状态切为 PlanReady 并暂停等待人工确认。",
+                description = "Plan-only 任务完成方案设计后调用，将状态切为 PlanReady 并暂停等待人工确认。推荐将方案文档写入工单存储空间（可直接传 planContent 自动落盘为 plan.md）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -481,7 +489,8 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
-                        planDocPath = new { type = "string" }
+                        planDocPath = new { type = "string", description = "工单存储空间内方案文档相对路径（推荐 plan.md）" },
+                        planContent = new { type = "string", description = "可选：直接将方案 Markdown 正文写入工单存储空间（默认 plan.md）" }
                     }
                 }
             },
@@ -499,7 +508,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_for_merge",
-                description = "在 Worktree 内完成开发、测试与 git commit 后调用：AutoMerge=true 时进入串行合并队列即可结束本会话（合入失败时由看板自动拉起轻量化修复会话并记录在同一工单下统一归档）；AutoMerge=false 时校验分支提交并标记为分支交付完成。如信箱存在未确认的紧急指令会先拦截提醒。",
+                description = "在 Worktree 内完成开发、测试与 git commit 后调用：AutoMerge=true 时进入串行合并队列即可结束本会话；AutoMerge=false 时校验分支提交并标记为分支交付完成。若工单开启了 requireWalkthrough 且未填写 Walkthrough 文档会被立即拦截。",
                 inputSchema = new
                 {
                     type = "object",
@@ -509,7 +518,9 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
                         acknowledgeMessages = new { type = "boolean", description = "若已查阅并处理未读指令，设为 true 放行提交" },
-                        skipTestCheck = new { type = "boolean", description = "可选：仅在极特殊人工授权场景下跳过提交前托管测试校验（默认 false）" }
+                        skipTestCheck = new { type = "boolean", description = "可选：仅在极特殊人工授权场景下跳过提交前托管测试校验（默认 false）" },
+                        walkthroughDocPath = new { type = "string", description = "可选：工单存储空间内 Walkthrough 文档相对路径（如 walkthrough.md）" },
+                        walkthroughContent = new { type = "string", description = "可选：直接写入工单存储空间的 Walkthrough Markdown 正文并自动登记" }
                     }
                 }
             },
@@ -566,6 +577,8 @@ public static class McpToolCatalog
                         clearDefaultModel = new { type = "boolean" },
                         defaultVerifyPreset = new { type = "string" },
                         clearDefaultVerifyPreset = new { type = "boolean" },
+                        defaultRequireWalkthrough = new { type = "boolean", description = "该标签下工单默认是否要求 Walkthrough 文档" },
+                        clearDefaultRequireWalkthrough = new { type = "boolean" },
                         promptHint = new { type = "string" },
                         clearPromptHint = new { type = "boolean" },
                         sortOrder = new { type = "integer" },
@@ -648,7 +661,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_attachments",
-                description = "管理工单与消息的图片及文件附件：列出附件、从本机路径导入附件到工单、通过 Base64 上传附件、读取附件内容或删除附件。",
+                description = "管理工单专属存储空间内的文档、相对路径图片与附件：列出文件树、读写/局部编辑 Markdown 与文本文档、从本机路径导入到指定相对路径、Base64 上传、读取二进制内容或删除文件（归档后依然保留可查）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -657,18 +670,29 @@ public static class McpToolCatalog
                         action = new
                         {
                             type = "string",
-                            @enum = new[] { "list", "import_path", "upload_base64", "read_content", "delete" },
-                            description = "操作类型"
+                            @enum = new[] { "list", "import_path", "upload_base64", "write_text", "edit_text", "read_text", "read_content", "delete" },
+                            description = "操作类型：list=列出工单存储空间文件与附件；write_text=创建或覆盖文本/Markdown文档；edit_text=精准局部替换或追加文档；read_text=按行读取文本文档；import_path/upload_base64=导入图片或文件（支持 relativePath）；read_content=读取二进制 Base64；delete=删除"
                         },
-                        taskId = new { type = "integer", description = "工单编号（list 必填；import_path / upload_base64 可选直接绑定到工单）" },
+                        taskId = new { type = "integer", description = "工单编号（list / write_text / edit_text 必填；其他操作按需填写）" },
                         messageId = new { type = "integer", description = "可选消息编号" },
                         includeMessages = new { type = "boolean", description = "list 时是否同时返回消息栏附件（默认 true）" },
+                        relativePath = new { type = "string", description = "工单存储空间内的相对路径（例如 plan.md、walkthrough.md、docs/spec.md、assets/arch.png）" },
+                        overwrite = new { type = "boolean", description = "import_path / upload_base64 指定 relativePath 时是否允许覆盖同名文件（默认 false）" },
+                        content = new { type = "string", description = "write_text 必填：UTF-8 文本/Markdown 内容" },
+                        oldText = new { type = "string", description = "edit_text 可选：待替换的原文片段" },
+                        newText = new { type = "string", description = "edit_text 可选：替换后的新内容" },
+                        replaceAll = new { type = "boolean", description = "edit_text 可选：是否替换所有匹配项（默认 false）" },
+                        appendText = new { type = "string", description = "edit_text 可选：追加到文档末尾的内容" },
+                        markAsPlan = new { type = "boolean", description = "write_text 可选：同步登记为本工单的方案文档（planDocPath）" },
+                        markAsWalkthrough = new { type = "boolean", description = "write_text 可选：同步登记为本工单的 Walkthrough 文档（walkthroughDocPath）" },
+                        startLine = new { type = "integer", description = "read_text 可选：起始行号（从 1 开始）" },
+                        endLine = new { type = "integer", description = "read_text 可选：结束行号（含）" },
                         localPath = new { type = "string", description = "import_path 必填：本机文件绝对路径或相对仓库路径" },
                         fileName = new { type = "string", description = "upload_base64 必填：文件名" },
                         mimeType = new { type = "string", description = "upload_base64 可选：MIME 类型" },
                         contentBase64 = new { type = "string", description = "upload_base64 必填：文件内容 Base64 或 Data URL" },
-                        caption = new { type = "string", description = "可选：图片或文件简短说明" },
-                        attachmentId = new { type = "string", description = "read_content / delete 必填：附件 ID" }
+                        caption = new { type = "string", description = "可选：文档、图片或文件简短说明" },
+                        attachmentId = new { type = "string", description = "read_text / read_content / delete 可选：附件 ID（也可改传 taskId + relativePath）" }
                     }
                 }
             },
@@ -741,6 +765,10 @@ public static class McpToolCatalog
                         priority = new { type = "integer", description = "优先级（0-1000）" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
                         autoMerge = new { type = "boolean" },
+                        requireWalkthrough = new { type = "boolean", description = "是否要求完成前提供 Walkthrough 文档" },
+                        walkthroughDocPath = new { type = "string", description = "工单存储空间内的 Walkthrough 相对路径（如 walkthrough.md）" },
+                        clearWalkthroughDocPath = new { type = "boolean" },
+                        planDocPath = new { type = "string", description = "工单存储空间内的方案文档相对路径（如 plan.md）" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
                         verifyPreset = new { type = "string" },
@@ -780,6 +808,28 @@ public static class McpToolCatalog
                     properties = new
                     {
                         runId = new { type = "string", description = "可选单次托管测试运行编号，省略则返回完整队列快照" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_get_logs",
+                description = "查询 AgentBoard 服务端运行日志、列出滚动日志文件与托管测试日志文件，或读取指定日志文件末尾内容，便于调查运行问题。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "recent", "files", "read_file" }, description = "recent=查内存最近结构化日志（默认）；files=列日志文件；read_file=读指定日志文件尾部" },
+                        level = new { type = "string", @enum = new[] { "Trace", "Debug", "Information", "Warning", "Error", "Critical" }, description = "recent 可选：最低日志级别过滤" },
+                        category = new { type = "string", description = "recent 可选：日志分类关键字" },
+                        search = new { type = "string", description = "recent 可选：正文或异常关键字" },
+                        taskId = new { type = "integer", description = "recent 可选：按工单编号过滤" },
+                        limit = new { type = "integer", description = "recent 可选：返回条数（默认 200，最大 1000）" },
+                        afterId = new { type = "integer", description = "recent 可选：增量拉取大于该 ID 的新日志" },
+                        kind = new { type = "string", @enum = new[] { "all", "server", "test" }, description = "files / read_file 可选：日志类型（server=服务端日志，test=托管测试日志）" },
+                        file = new { type = "string", description = "read_file 必填：日志文件名（例如 agentboard-20261208.log 或 run-xxx.log）" },
+                        tailLines = new { type = "integer", description = "read_file 可选：读取尾部行数（默认 400，最大 5000）" }
                     }
                 }
             }

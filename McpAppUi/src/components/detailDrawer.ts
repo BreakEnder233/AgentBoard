@@ -7,7 +7,8 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
-  TaskItem
+  TaskItem,
+  TaskStorageFileInfo
 } from '../types';
 import {
   MESSAGE_KIND_LABELS,
@@ -26,11 +27,13 @@ import { topoSortSiblings } from '../utils/topoSort';
 import {
   bindAttachmentInteractions,
   extractFilesFromClipboard,
+  openImageLightbox,
   renderAttachmentGalleryHtml,
   renderPendingAttachmentStripHtml,
   uploadFilesBatch,
   wireDropZone
 } from './attachmentWidgets';
+import type { DocViewerOpenOptions } from './docViewerModal';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
 import { renderDetailMergeProgressSection, renderDetailTestProgressSection } from './testProgressBar';
 
@@ -39,6 +42,9 @@ export interface DetailDrawerCallbacks {
   onSelectTask: (taskId: number) => void;
   onEditTask: (task: TaskItem, attachments?: TaskAttachment[]) => void;
   onCreateSubtask: (parentTaskId: number) => void;
+  onOpenDocument: (options: DocViewerOpenOptions) => void;
+  onOpenTaskLogs: (taskId: number) => void;
+  onOpenTestLogFile: (runId: string) => void;
   onCloseDrawer: () => void;
 }
 
@@ -301,37 +307,153 @@ function updateDynamicSlots(
 
   const spansHtml = renderStageSpansSection(detail.stageSpans || []);
   const taskAttachments = detail.attachments || [];
+  const workspaceFiles = detail.workspaceFiles || [];
+  const storageDirPath = detail.storageDirPath || '';
   const isTerminal = ['Done', 'Cancelled'].includes(t.status);
-  const taskAttGalleryHtml = taskAttachments.length > 0
-    ? renderAttachmentGalleryHtml(taskAttachments, transport, { canDelete: !isTerminal })
-    : `<div class="text-muted" style="font-size:12px;">${isTerminal ? '该工单未附带图片或文件附件' : '暂无参考图或附件，可点击右上角按钮或直接拖拽图片/文件到此处添加'}</div>`;
+  const canWriteStorage = !isTerminal && !t.isArchived;
+
+  const walkthroughFile = t.walkthroughDocPath
+    ? workspaceFiles.find(f => f.relativePath.toLowerCase() === t.walkthroughDocPath!.toLowerCase())
+    : workspaceFiles.find(f => f.role === 'walkthrough');
+  const planFile = t.planDocPath
+    ? workspaceFiles.find(f => f.relativePath.toLowerCase() === t.planDocPath!.toLowerCase())
+    : workspaceFiles.find(f => f.role === 'plan');
+
+  const walkthroughCardHtml = (t.requireWalkthrough || walkthroughFile)
+    ? `
+      <div class="section">
+        <div class="wt-banner-card ${walkthroughFile ? 'wt-ready' : 'wt-missing'}">
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:600;font-size:13px;">
+              ${walkthroughFile ? '✅ Walkthrough 文档已提交' : '📝 本工单要求提交 Walkthrough 文档（未填写不允许关闭）'}
+            </div>
+            <div class="text-muted mono" style="font-size:11.5px;margin-top:2px;">
+              ${walkthroughFile
+                ? `${esc(walkthroughFile.relativePath)} · ${(walkthroughFile.sizeBytes / 1024).toFixed(1)} KB · 更新于 ${esc(formatTime(walkthroughFile.updatedAtUtc))}`
+                : '尚未写入 walkthrough.md，AI 或人工需将其写入工单专属存储空间后再关闭。'}
+            </div>
+          </div>
+          <div class="action-bar">
+            ${walkthroughFile ? `<button type="button" class="btn btn-primary btn-xs" id="detailReadWalkthroughBtn">📖 阅读 Walkthrough</button>` : ''}
+            ${canWriteStorage ? `<button type="button" class="btn btn-xs" id="detailEditWalkthroughBtn">${walkthroughFile ? '✏ 编辑' : '✍ 编写 Walkthrough'}</button>` : ''}
+          </div>
+        </div>
+      </div>
+    `
+    : '';
+
+  const docWorkspaceFiles = workspaceFiles.filter(f => !f.isImage);
+  const workspaceFileListHtml = docWorkspaceFiles.length > 0
+    ? `
+      <div class="ws-file-list">
+        ${docWorkspaceFiles.map(f => {
+          const roleTag = f.role === 'walkthrough'
+            ? '<span class="tag tag-hash">Walkthrough</span>'
+            : f.role === 'plan'
+              ? '<span class="tag tag-warn">方案</span>'
+              : f.isMarkdown
+                ? '<span class="tag">MD</span>'
+                : f.isText
+                  ? '<span class="tag">文本</span>'
+                  : '<span class="tag">文件</span>';
+          const sizeText = f.sizeBytes < 1024 ? `${f.sizeBytes} B` : `${(f.sizeBytes / 1024).toFixed(1)} KB`;
+          return `
+            <div class="ws-file-row">
+              <div class="ws-file-main" data-ws-open="${esc(f.relativePath)}" data-ws-istext="${f.isText ? '1' : '0'}" title="${esc(f.storagePath)}">
+                ${roleTag}
+                <span class="ws-file-path">${esc(f.relativePath)}</span>
+                <span class="text-faint mono" style="font-size:11px;flex-shrink:0;">${sizeText}</span>
+              </div>
+              <div class="action-bar" style="flex-shrink:0;">
+                ${f.isText ? `<button type="button" class="btn btn-xs" data-ws-preview="${esc(f.relativePath)}">📖 阅读</button>` : ''}
+                ${f.isText && canWriteStorage ? `<button type="button" class="btn btn-xs" data-ws-edit="${esc(f.relativePath)}">✏</button>` : ''}
+                <button type="button" class="btn btn-xs" data-ws-download="${esc(f.relativePath)}" title="下载">⬇</button>
+                ${canWriteStorage ? `<button type="button" class="btn btn-xs" data-ws-delete="${esc(f.relativePath)}" title="删除">🗑</button>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `
+    : '';
+
+  const imageAttachments = taskAttachments.filter(a => a.isImage);
+  const workspaceImageFiles = workspaceFiles.filter(f => f.isImage && !imageAttachments.some(a => a.id === f.attachmentId));
+  const extraNonImageAttachments = taskAttachments.filter(a => !a.isImage && !workspaceFiles.some(f => f.attachmentId === a.id));
+  const galleryItems: TaskAttachment[] = [
+    ...imageAttachments,
+    ...extraNonImageAttachments
+  ];
+  const taskAttGalleryHtml = galleryItems.length > 0
+    ? renderAttachmentGalleryHtml(galleryItems, transport, { canDelete: canWriteStorage })
+    : '';
+  const extraWsImagesHtml = workspaceImageFiles.length > 0
+    ? `
+      <div class="ws-file-list" style="margin-top:6px;">
+        ${workspaceImageFiles.map(f => `
+          <div class="ws-file-row">
+            <div class="ws-file-main" data-ws-open-img="${esc(f.relativePath)}" title="${esc(f.storagePath)}">
+              <span class="tag">🖼 图片</span>
+              <span class="ws-file-path">${esc(f.relativePath)}</span>
+              <span class="text-faint mono" style="font-size:11px;flex-shrink:0;">${(f.sizeBytes / 1024).toFixed(1)} KB</span>
+            </div>
+            <div class="action-bar" style="flex-shrink:0;">
+              <button type="button" class="btn btn-xs" data-ws-open-img="${esc(f.relativePath)}">🔍 预览</button>
+              <button type="button" class="btn btn-xs" data-ws-download="${esc(f.relativePath)}">⬇</button>
+              ${canWriteStorage ? `<button type="button" class="btn btn-xs" data-ws-delete="${esc(f.relativePath)}">🗑</button>` : ''}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `
+    : '';
+
+  const totalStorageCount = Math.max(workspaceFiles.length, taskAttachments.length);
+  const emptyStorageHint = totalStorageCount === 0
+    ? `<div class="text-muted" style="font-size:12px;">${canWriteStorage ? '暂无文档或附件，可点击右上角“新建文档”或拖拽图片/文件到此处（文档内可用相对路径引用图片，归档后依然可查看）' : '该工单存储空间内暂无文档或附件'}</div>`
+    : '';
 
   document.getElementById('detailSlotInfo')!.innerHTML = `
+    ${walkthroughCardHtml}
     <div class="section">
       <h3>需求描述</h3>
       <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
     </div>
     <div class="section" id="detailTaskAttSection">
       <div class="section-head">
-        <h3>参考图与文件附件（${taskAttachments.length}）</h3>
-        ${!isTerminal ? `
-          <div class="action-bar">
+        <h3>工单存储空间 · 文档与附件（${totalStorageCount}）</h3>
+        <div class="action-bar">
+          ${planFile ? `<button type="button" class="btn btn-xs" id="detailReadPlanBtn">📖 方案文档</button>` : ''}
+          ${canWriteStorage ? `
+            <button type="button" class="btn btn-xs" id="detailNewDocBtn">✍ 新建文档</button>
             <button type="button" class="btn btn-xs" id="detailAddImgBtn">🖼 添加图片</button>
             <button type="button" class="btn btn-xs" id="detailAddFileBtn">📎 添加文件</button>
             <input id="detailAttImgInput" type="file" accept="image/*" multiple class="hidden" />
             <input id="detailAttFileInput" type="file" multiple class="hidden" />
-          </div>
-        ` : ''}
+          ` : '<span class="tag">归档/终态只读保留</span>'}
+        </div>
       </div>
+      ${storageDirPath ? `
+        <div class="ws-dir-bar">
+          <span class="mono text-muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(storageDirPath)}">📁 ${esc(storageDirPath)}</span>
+          <button type="button" class="btn btn-xs" id="detailCopyStorageDirBtn">📋 复制目录</button>
+        </div>
+      ` : ''}
+      ${workspaceFileListHtml}
       <div id="detailTaskAttGallery">${taskAttGalleryHtml}</div>
+      ${extraWsImagesHtml}
+      ${emptyStorageHint}
     </div>
     <div class="section">
-      <h3>执行与 Git 信息</h3>
+      <div class="section-head">
+        <h3>执行与 Git 信息</h3>
+        <button type="button" class="btn btn-xs" id="detailOpenTaskLogsBtn">📋 查运行日志</button>
+      </div>
       <div class="kv">
         <div class="kv-k">类型标签</div><div>${tagsHtml}</div>
         <div class="kv-k">所属父单</div><div>${parentHtml}</div>
         ${scheduleRowHtml}
-        <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority}</div>
+        <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority} · ${t.requireWalkthrough ? '强制 Walkthrough' : 'Walkthrough 可选'}</div>
         <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / <strong>${esc(t.model)}</strong> · 验证：${esc(t.verifyPreset)}</div>
         <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
         ${mergeWaitRow}
@@ -349,6 +471,7 @@ function updateDynamicSlots(
           ${t.mergedCommitHash ? `主干：${esc(t.mergedCommitHash)}` : t.deliveredBranchHash ? `分支：${esc(t.deliveredBranchHash)}` : '-'}
         </div>
         ${t.planSummary ? `<div class="kv-k">方案摘要</div><div class="desc-box">${esc(t.planSummary)}${t.planDocPath ? `\n${esc(t.planDocPath)}` : ''}</div>` : ''}
+        ${t.walkthroughDocPath ? `<div class="kv-k">Walkthrough</div><div class="mono">${esc(t.walkthroughDocPath)}</div>` : ''}
         ${t.completionSummary ? `<div class="kv-k">交付摘要</div><div class="desc-box">${esc(t.completionSummary)}</div>` : ''}
         ${t.lastError ? `<div class="kv-k">最近异常</div><div style="color:var(--err);white-space:pre-wrap;">${esc(t.lastError)}</div>` : ''}
       </div>
@@ -770,7 +893,175 @@ function bindDynamicSlotEvents(
   }
 
   const isTerminal = ['Done', 'Cancelled'].includes(task.status);
-  if (!isTerminal && taskAttSection) {
+  const canWriteStorage = !isTerminal && !task.isArchived;
+  const workspaceFiles: TaskStorageFileInfo[] = payload.detail.workspaceFiles || [];
+  const walkthroughFile = task.walkthroughDocPath
+    ? workspaceFiles.find(f => f.relativePath.toLowerCase() === task.walkthroughDocPath!.toLowerCase())
+    : workspaceFiles.find(f => f.role === 'walkthrough');
+  const planFile = task.planDocPath
+    ? workspaceFiles.find(f => f.relativePath.toLowerCase() === task.planDocPath!.toLowerCase())
+    : workspaceFiles.find(f => f.role === 'plan');
+
+  // 托管测试进度条上的“查看测试日志”按钮
+  document.querySelectorAll<HTMLButtonElement>('#detailSlotTop [data-open-test-log]').forEach(btn => {
+    btn.onclick = () => {
+      const runId = btn.dataset.openTestLog;
+      if (runId) callbacks.onOpenTestLogFile(runId);
+    };
+  });
+
+  // 查看本工单运行日志
+  const openLogsBtn = document.getElementById('detailOpenTaskLogsBtn');
+  if (openLogsBtn) openLogsBtn.onclick = () => callbacks.onOpenTaskLogs(task.id);
+
+  // 复制工单存储目录路径
+  const copyStorageDirBtn = document.getElementById('detailCopyStorageDirBtn');
+  if (copyStorageDirBtn && payload.detail.storageDirPath) {
+    copyStorageDirBtn.onclick = () => copyTextWithToast(payload.detail.storageDirPath!, '已复制工单存储空间目录');
+  }
+
+  // Walkthrough / 方案文档 / 新建文档快捷按钮
+  const readWtBtn = document.getElementById('detailReadWalkthroughBtn');
+  if (readWtBtn && walkthroughFile) {
+    readWtBtn.onclick = () => callbacks.onOpenDocument({
+      taskId: task.id,
+      taskTitle: task.title,
+      relativePath: walkthroughFile.relativePath,
+      mode: 'preview',
+      readOnly: !canWriteStorage,
+      onSaved: callbacks.onRefresh
+    });
+  }
+  const editWtBtn = document.getElementById('detailEditWalkthroughBtn');
+  if (editWtBtn) {
+    editWtBtn.onclick = () => callbacks.onOpenDocument({
+      taskId: task.id,
+      taskTitle: task.title,
+      relativePath: walkthroughFile?.relativePath || task.walkthroughDocPath || 'walkthrough.md',
+      mode: 'edit',
+      readOnly: false,
+      defaultMarkAsWalkthrough: true,
+      initialTemplate: 'walkthrough',
+      onSaved: callbacks.onRefresh
+    });
+  }
+  const readPlanBtn = document.getElementById('detailReadPlanBtn');
+  if (readPlanBtn && planFile) {
+    readPlanBtn.onclick = () => callbacks.onOpenDocument({
+      taskId: task.id,
+      taskTitle: task.title,
+      relativePath: planFile.relativePath,
+      mode: 'preview',
+      readOnly: !canWriteStorage,
+      onSaved: callbacks.onRefresh
+    });
+  }
+  const newDocBtn = document.getElementById('detailNewDocBtn');
+  if (newDocBtn) {
+    newDocBtn.onclick = () => callbacks.onOpenDocument({
+      taskId: task.id,
+      taskTitle: task.title,
+      mode: 'edit',
+      readOnly: false,
+      initialTemplate: 'plan',
+      onSaved: callbacks.onRefresh
+    });
+  }
+
+  // 工单存储空间文件列表交互（阅读、编辑、预览图片、下载、删除）
+  if (taskAttSection) {
+    taskAttSection.querySelectorAll<HTMLElement>('[data-ws-open]').forEach(el => {
+      el.onclick = () => {
+        const rel = el.dataset.wsOpen || '';
+        const isText = el.dataset.wsIstext === '1';
+        if (!rel) return;
+        if (isText) {
+          callbacks.onOpenDocument({
+            taskId: task.id,
+            taskTitle: task.title,
+            relativePath: rel,
+            mode: 'preview',
+            readOnly: !canWriteStorage,
+            onSaved: callbacks.onRefresh
+          });
+        } else {
+          void transport.downloadTaskFile(task.id, rel).catch(e => showToast(`下载失败：${(e as Error).message}`));
+        }
+      };
+    });
+    taskAttSection.querySelectorAll<HTMLButtonElement>('[data-ws-preview]').forEach(btn => {
+      btn.onclick = () => {
+        const rel = btn.dataset.wsPreview || '';
+        if (!rel) return;
+        callbacks.onOpenDocument({
+          taskId: task.id,
+          taskTitle: task.title,
+          relativePath: rel,
+          mode: 'preview',
+          readOnly: !canWriteStorage,
+          onSaved: callbacks.onRefresh
+        });
+      };
+    });
+    taskAttSection.querySelectorAll<HTMLButtonElement>('[data-ws-edit]').forEach(btn => {
+      btn.onclick = () => {
+        const rel = btn.dataset.wsEdit || '';
+        if (!rel) return;
+        callbacks.onOpenDocument({
+          taskId: task.id,
+          taskTitle: task.title,
+          relativePath: rel,
+          mode: 'edit',
+          readOnly: false,
+          onSaved: callbacks.onRefresh
+        });
+      };
+    });
+    taskAttSection.querySelectorAll<HTMLElement>('[data-ws-open-img]').forEach(el => {
+      el.onclick = () => {
+        const rel = el.dataset.wsOpenImg || '';
+        const fileInfo = workspaceFiles.find(f => f.relativePath === rel);
+        if (!rel || !fileInfo) return;
+        void transport.getTaskFileUrl(task.id, rel, fileInfo.mimeType).then(url => {
+          const fakeAtt: TaskAttachment = {
+            id: fileInfo.attachmentId || `file:${task.id}:${rel}`,
+            taskId: task.id,
+            ownerKind: 'Task',
+            fileName: fileInfo.fileName,
+            mimeType: fileInfo.mimeType,
+            sizeBytes: fileInfo.sizeBytes,
+            isImage: true,
+            storagePath: fileInfo.storagePath,
+            relativePath: fileInfo.relativePath,
+            createdAtUtc: fileInfo.updatedAtUtc,
+            downloadUrl: url
+          };
+          void openImageLightbox(fakeAtt, transport, url);
+        }).catch(e => showToast(`预览图片失败：${(e as Error).message}`));
+      };
+    });
+    taskAttSection.querySelectorAll<HTMLButtonElement>('[data-ws-download]').forEach(btn => {
+      btn.onclick = () => {
+        const rel = btn.dataset.wsDownload || '';
+        if (!rel) return;
+        void transport.downloadTaskFile(task.id, rel).catch(e => showToast(`下载失败：${(e as Error).message}`));
+      };
+    });
+    taskAttSection.querySelectorAll<HTMLButtonElement>('[data-ws-delete]').forEach(btn => {
+      btn.onclick = () => {
+        const rel = btn.dataset.wsDelete || '';
+        if (!rel) return;
+        void transport.deleteTaskFile(task.id, rel)
+          .then(() => {
+            showToast(`已删除文件：${rel}`);
+            return callbacks.onRefresh();
+          })
+          .catch(e => showToast(`删除失败：${(e as Error).message}`));
+      };
+    });
+  }
+
+  if (canWriteStorage && taskAttSection) {
     const uploadToTask = async (files: File[]) => {
       if (files.length === 0) return;
       try {

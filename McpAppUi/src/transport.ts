@@ -3,6 +3,9 @@ import type {
   AdapterModelsRefreshResult,
   AntigravityProbeResult,
   ArchivedTasksPage,
+  BoardLogFileContentResult,
+  BoardLogFilesResult,
+  BoardLogsQueryResult,
   BoardPayload,
   FastForwardMainResult,
   HarnessProbeResult,
@@ -18,6 +21,7 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
+  TaskStorageFileInfo,
   TimelineReport
 } from './types';
 
@@ -46,11 +50,24 @@ export interface BoardTransport {
   inspectCommits(taskId: number): Promise<TaskCommitInspection>;
   sendMessage(taskId: number, content: string, kind: string, attachmentIds?: string[]): Promise<unknown>;
   ackMessages(taskId: number): Promise<unknown>;
-  uploadAttachment(file: File, options?: { taskId?: number; caption?: string }): Promise<TaskAttachment>;
+  uploadAttachment(file: File, options?: { taskId?: number; caption?: string; relativePath?: string; overwrite?: boolean }): Promise<TaskAttachment>;
   deleteAttachment(attachmentId: string): Promise<unknown>;
   getCachedAttachmentPreviewUrl(attachment: TaskAttachment): string | null;
   getAttachmentPreviewUrl(attachment: TaskAttachment): Promise<string>;
   downloadAttachment(attachment: TaskAttachment): Promise<void>;
+  listTaskFiles(taskId: number): Promise<{ taskId: number; storageDirPath?: string; files: TaskStorageFileInfo[] }>;
+  readTaskTextFile(taskId: number, relativePath: string): Promise<{ file: TaskStorageFileInfo; content: string; totalLines: number }>;
+  writeTaskTextFile(
+    taskId: number,
+    relativePath: string,
+    payload: { content: string; caption?: string; markAsPlan?: boolean; markAsWalkthrough?: boolean }
+  ): Promise<{ file: TaskStorageFileInfo }>;
+  deleteTaskFile(taskId: number, relativePath: string): Promise<unknown>;
+  getTaskFileUrl(taskId: number, relativePath: string, mimeType?: string): Promise<string>;
+  downloadTaskFile(taskId: number, relativePath: string, fileName?: string): Promise<void>;
+  queryLogs(params?: { level?: string; category?: string; search?: string; taskId?: number; limit?: number; afterId?: number }): Promise<BoardLogsQueryResult>;
+  listLogFiles(kind?: 'all' | 'server' | 'test'): Promise<BoardLogFilesResult>;
+  readLogFileTail(kind: 'server' | 'test', file: string, tailLines?: number): Promise<BoardLogFileContentResult>;
   createTag(payload: Record<string, unknown>): Promise<TagItem>;
   updateTag(tagId: number, payload: Record<string, unknown>): Promise<TagItem>;
   deleteTag(tagId: number, policy: string): Promise<unknown>;
@@ -249,7 +266,7 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/tasks/${taskId}/messages/ack`, { method: 'POST', body: '{}' });
   }
 
-  async uploadAttachment(file: File, options?: { taskId?: number; caption?: string }): Promise<TaskAttachment> {
+  async uploadAttachment(file: File, options?: { taskId?: number; caption?: string; relativePath?: string; overwrite?: boolean }): Promise<TaskAttachment> {
     const formData = new FormData();
     formData.append('file', file, file.name || 'attachment');
     if (options?.taskId !== undefined) {
@@ -257,6 +274,12 @@ export class WebBoardTransport implements BoardTransport {
     }
     if (options?.caption) {
       formData.append('caption', options.caption);
+    }
+    if (options?.relativePath) {
+      formData.append('relativePath', options.relativePath);
+    }
+    if (options?.overwrite) {
+      formData.append('overwrite', 'true');
     }
 
     const response = await fetch('/api/attachments', {
@@ -292,6 +315,61 @@ export class WebBoardTransport implements BoardTransport {
     document.body.appendChild(link);
     link.click();
     link.remove();
+  }
+
+  private encodeTaskFileUrl(taskId: number, relativePath: string): string {
+    const encoded = relativePath.replace(/\\/g, '/').split('/').map(s => encodeURIComponent(s)).join('/');
+    return `/api/tasks/${taskId}/files/${encoded}`;
+  }
+
+  listTaskFiles(taskId: number): Promise<{ taskId: number; storageDirPath?: string; files: TaskStorageFileInfo[] }> {
+    return apiJson(`/api/tasks/${taskId}/files`);
+  }
+
+  readTaskTextFile(taskId: number, relativePath: string): Promise<{ file: TaskStorageFileInfo; content: string; totalLines: number }> {
+    return apiJson(`${this.encodeTaskFileUrl(taskId, relativePath)}?asText=true`);
+  }
+
+  writeTaskTextFile(
+    taskId: number,
+    relativePath: string,
+    payload: { content: string; caption?: string; markAsPlan?: boolean; markAsWalkthrough?: boolean }
+  ): Promise<{ file: TaskStorageFileInfo }> {
+    return apiJson(this.encodeTaskFileUrl(taskId, relativePath), {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  deleteTaskFile(taskId: number, relativePath: string): Promise<unknown> {
+    return apiJson(this.encodeTaskFileUrl(taskId, relativePath), { method: 'DELETE' });
+  }
+
+  async getTaskFileUrl(taskId: number, relativePath: string): Promise<string> {
+    return this.encodeTaskFileUrl(taskId, relativePath);
+  }
+
+  async downloadTaskFile(taskId: number, relativePath: string, fileName?: string): Promise<void> {
+    const baseUrl = this.encodeTaskFileUrl(taskId, relativePath);
+    const link = document.createElement('a');
+    link.href = `${baseUrl}?download=1`;
+    link.download = fileName || relativePath.split('/').pop() || 'file';
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  queryLogs(params: { level?: string; category?: string; search?: string; taskId?: number; limit?: number; afterId?: number } = {}): Promise<BoardLogsQueryResult> {
+    return apiJson<BoardLogsQueryResult>(`/api/logs${toQueryString(params)}`);
+  }
+
+  listLogFiles(kind: 'all' | 'server' | 'test' = 'all'): Promise<BoardLogFilesResult> {
+    return apiJson<BoardLogFilesResult>(`/api/logs/files${toQueryString({ kind })}`);
+  }
+
+  readLogFileTail(kind: 'server' | 'test', file: string, tailLines = 400): Promise<BoardLogFileContentResult> {
+    return apiJson<BoardLogFileContentResult>(`/api/logs/files/content${toQueryString({ kind, file, tailLines })}`);
   }
 
   createTag(payload: Record<string, unknown>): Promise<TagItem> {

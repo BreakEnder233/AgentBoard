@@ -16,6 +16,7 @@ public sealed class TaskBoardService
     private readonly TaskMessageService? _messageService;
     private readonly IScheduledTaskRepository? _scheduledTaskRepository;
     private readonly TaskAttachmentService? _attachmentService;
+    private readonly TaskStorageService _storageService;
     private readonly BoardRuntimeController _runtimeController;
     private readonly Lock _mutationLock = new();
 
@@ -28,7 +29,8 @@ public sealed class TaskBoardService
         TaskMessageService? messageService = null,
         BoardRuntimeController? runtimeController = null,
         IScheduledTaskRepository? scheduledTaskRepository = null,
-        TaskAttachmentService? attachmentService = null)
+        TaskAttachmentService? attachmentService = null,
+        TaskStorageService? storageService = null)
     {
         _repository = repository;
         _config = config;
@@ -38,11 +40,13 @@ public sealed class TaskBoardService
         _messageService = messageService;
         _scheduledTaskRepository = scheduledTaskRepository;
         _attachmentService = attachmentService;
+        _storageService = storageService ?? new TaskStorageService(repository, config, notifier, attachmentService);
         _runtimeController = runtimeController ?? new BoardRuntimeController(config, notifier);
     }
 
     public BoardProjectConfig Config => _config;
     public BoardRuntimeController Runtime => _runtimeController;
+    public TaskStorageService Storage => _storageService;
 
     public BoardSnapshot GetBoardSnapshot(TaskFilterQuery? filter = null)
     {
@@ -185,6 +189,8 @@ public sealed class TaskBoardService
         IReadOnlyList<TaskStageSpan> stageSpans = _timelineRepository?.GetSpansForTask(taskId) ?? [];
         IReadOnlyList<TaskMessage> messages = _messageService?.GetMessages(taskId) ?? [];
         IReadOnlyList<TaskAttachment> attachments = _attachmentService?.GetTaskAttachments(taskId) ?? [];
+        string storageDirPath = _storageService.GetTaskStorageDir(taskId, createIfMissing: false);
+        IReadOnlyList<TaskStorageFileInfo> workspaceFiles = _storageService.ListTaskFiles(taskId, target);
         int unreadCount = messages.Count(m => m.ReadAtUtc is null);
 
         return new TaskDetailSnapshot
@@ -200,6 +206,8 @@ public sealed class TaskBoardService
             StageSpans = stageSpans,
             Messages = messages,
             Attachments = attachments,
+            StorageDirPath = storageDirPath,
+            WorkspaceFiles = workspaceFiles,
             UnreadMessageCount = unreadCount
         };
     }
@@ -222,6 +230,8 @@ public sealed class TaskBoardService
         {
             created = CreateTaskUnderLock(request);
         }
+
+        _ = _storageService.GetTaskStorageDir(created.Id, createIfMissing: true);
 
         if (hasAttachments)
         {
@@ -278,6 +288,7 @@ public sealed class TaskBoardService
                         Priority = spec.Priority,
                         ExecutionMode = spec.ExecutionMode,
                         AutoMerge = spec.AutoMerge,
+                        RequireWalkthrough = spec.RequireWalkthrough,
                         AdapterName = spec.AdapterName,
                         Model = spec.Model,
                         VerifyPreset = spec.VerifyPreset,
@@ -291,6 +302,11 @@ public sealed class TaskBoardService
                     createdPairs.Add((created, spec));
                 }
             });
+        }
+
+        foreach (TaskItem item in createdItems)
+        {
+            _ = _storageService.GetTaskStorageDir(item.Id, createIfMissing: true);
         }
 
         if (_attachmentService is not null)
@@ -378,6 +394,43 @@ public sealed class TaskBoardService
             if (request.AutoMerge.HasValue)
             {
                 task.AutoMerge = request.AutoMerge.Value;
+            }
+
+            if (request.RequireWalkthrough.HasValue)
+            {
+                task.RequireWalkthrough = request.RequireWalkthrough.Value;
+            }
+
+            if (request.ClearWalkthroughDocPath)
+            {
+                task.WalkthroughDocPath = null;
+            }
+            else if (request.WalkthroughDocPath is not null)
+            {
+                string trimmedWt = request.WalkthroughDocPath.Trim();
+                if (string.IsNullOrEmpty(trimmedWt))
+                {
+                    task.WalkthroughDocPath = null;
+                }
+                else
+                {
+                    string normalizedWt = _storageService.TryNormalizeTaskStoragePath(taskId, trimmedWt)
+                        ?? throw new ArgumentException($"Walkthrough 路径必须位于工单 #{taskId} 专属存储空间内：{trimmedWt}");
+                    task.WalkthroughDocPath = normalizedWt;
+                }
+            }
+
+            if (request.PlanDocPath is not null)
+            {
+                string trimmedPlan = request.PlanDocPath.Trim();
+                if (string.IsNullOrEmpty(trimmedPlan))
+                {
+                    task.PlanDocPath = null;
+                }
+                else
+                {
+                    task.PlanDocPath = _storageService.TryNormalizeTaskStoragePath(taskId, trimmedPlan) ?? trimmedPlan;
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(request.AdapterName))
@@ -884,8 +937,26 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem MarkPlanSubmitted(long taskId, string summary, string? planDocPath)
+    public TaskItem MarkPlanSubmitted(long taskId, string summary, string? planDocPath, string? planContent = null)
     {
+        string? resolvedPlanPath = string.IsNullOrWhiteSpace(planDocPath) ? null : planDocPath.Trim();
+        if (!string.IsNullOrWhiteSpace(planContent))
+        {
+            string targetRelative = resolvedPlanPath is not null
+                ? (_storageService.TryNormalizeTaskStoragePath(taskId, resolvedPlanPath) ?? BoardCoreConsts.DEFAULT_PLAN_FILE_NAME)
+                : BoardCoreConsts.DEFAULT_PLAN_FILE_NAME;
+            _storageService.WriteTextDocument(taskId, targetRelative, planContent, "工单实现方案");
+            resolvedPlanPath = targetRelative;
+        }
+        else if (resolvedPlanPath is not null)
+        {
+            string? normalizedInStorage = _storageService.TryNormalizeTaskStoragePath(taskId, resolvedPlanPath);
+            if (normalizedInStorage is not null)
+            {
+                resolvedPlanPath = normalizedInStorage;
+            }
+        }
+
         TaskItem updated;
         lock (_mutationLock)
         {
@@ -898,7 +969,7 @@ public sealed class TaskBoardService
             DateTimeOffset now = DateTimeOffset.UtcNow;
             task.Status = Enum_TaskStatus.PlanReady;
             task.PlanSummary = summary.Trim();
-            task.PlanDocPath = string.IsNullOrWhiteSpace(planDocPath) ? null : planDocPath.Trim();
+            task.PlanDocPath = resolvedPlanPath;
             task.LastError = null;
             ClearWaitingFields(task);
             task.UpdatedAtUtc = now;
@@ -914,6 +985,64 @@ public sealed class TaskBoardService
 
         _notifier.NotifyChanged($"task_plan_ready:{updated.Id}");
         return updated;
+    }
+
+    public TaskItem SetTaskDocumentRole(long taskId, string relativePath, bool markAsPlan, bool markAsWalkthrough)
+    {
+        string normalized = _storageService.NormalizeRelativePath(relativePath);
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (markAsPlan)
+            {
+                task.PlanDocPath = normalized;
+            }
+            if (markAsWalkthrough)
+            {
+                task.WalkthroughDocPath = normalized;
+            }
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            _repository.UpdateTask(task);
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_updated:{updated.Id}");
+        return updated;
+    }
+
+    public string? PrepareAndValidateWalkthroughForClosure(
+        long taskId,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null)
+    {
+        TaskItem task = RequireTask(taskId);
+        string? candidatePath = !string.IsNullOrWhiteSpace(walkthroughDocPath)
+            ? walkthroughDocPath.Trim()
+            : task.WalkthroughDocPath;
+
+        if (!string.IsNullOrWhiteSpace(walkthroughContent))
+        {
+            string targetPath = !string.IsNullOrWhiteSpace(candidatePath)
+                ? (_storageService.TryNormalizeTaskStoragePath(taskId, candidatePath)
+                    ?? throw new ArgumentException($"Walkthrough 文档路径必须位于工单 #{taskId} 专属存储空间内：{candidatePath}"))
+                : BoardCoreConsts.DEFAULT_WALKTHROUGH_FILE_NAME;
+
+            _storageService.WriteTextDocument(taskId, targetPath, walkthroughContent, "Walkthrough 交付总结");
+            candidatePath = targetPath;
+        }
+
+        if (task.RequireWalkthrough)
+        {
+            return _storageService.ValidateExistingNonEmptyFile(taskId, candidatePath, "Walkthrough 文档");
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return _storageService.ValidateExistingNonEmptyFile(taskId, candidatePath, "Walkthrough 文档");
+        }
+
+        return null;
     }
 
     public TaskItem MarkImplementationStarted(long taskId, string branchName, string worktreePath)
@@ -952,8 +1081,14 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem MarkSubmittedForMerge(long taskId, string? completionSummary)
+    public TaskItem MarkSubmittedForMerge(
+        long taskId,
+        string? completionSummary,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null)
     {
+        string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
+
         TaskItem updated;
         lock (_mutationLock)
         {
@@ -968,6 +1103,10 @@ public sealed class TaskBoardService
             if (!string.IsNullOrWhiteSpace(completionSummary))
             {
                 task.CompletionSummary = completionSummary.Trim();
+            }
+            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
+            {
+                task.WalkthroughDocPath = validatedWalkthroughPath;
             }
 
             task.LastError = null;
@@ -987,8 +1126,15 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem MarkDeliveredOnBranch(long taskId, string branchCommitHash, string? completionSummary)
+    public TaskItem MarkDeliveredOnBranch(
+        long taskId,
+        string branchCommitHash,
+        string? completionSummary,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null)
     {
+        string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
+
         TaskItem updated;
         lock (_mutationLock)
         {
@@ -1006,6 +1152,10 @@ public sealed class TaskBoardService
             if (!string.IsNullOrWhiteSpace(completionSummary))
             {
                 task.CompletionSummary = completionSummary.Trim();
+            }
+            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
+            {
+                task.WalkthroughDocPath = validatedWalkthroughPath;
             }
 
             task.LastError = null;
@@ -1184,6 +1334,8 @@ public sealed class TaskBoardService
         string? detail = null,
         bool clearWorktreeLocation = false)
     {
+        string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId);
+
         TaskItem updated;
         lock (_mutationLock)
         {
@@ -1194,6 +1346,10 @@ public sealed class TaskBoardService
             DateTimeOffset now = DateTimeOffset.UtcNow;
             task.Status = Enum_TaskStatus.Done;
             task.MergedCommitHash = mergedCommitHash;
+            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
+            {
+                task.WalkthroughDocPath = validatedWalkthroughPath;
+            }
             if (clearWorktreeLocation)
             {
                 task.WorktreePath = null;
@@ -1440,8 +1596,12 @@ public sealed class TaskBoardService
         long taskId,
         string? commitHash,
         string? completionSummary,
-        bool autoDetected = false)
+        bool autoDetected = false,
+        string? walkthroughDocPath = null,
+        string? walkthroughContent = null)
     {
+        string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
+
         TaskItem updated;
         lock (_mutationLock)
         {
@@ -1464,6 +1624,10 @@ public sealed class TaskBoardService
             if (!string.IsNullOrWhiteSpace(completionSummary))
             {
                 task.CompletionSummary = completionSummary.Trim();
+            }
+            if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
+            {
+                task.WalkthroughDocPath = validatedWalkthroughPath;
             }
 
             task.LastError = null;
@@ -1958,6 +2122,11 @@ public sealed class TaskBoardService
             normalizedIssueKey = normalizedIssueKey[..BoardCoreConsts.MAX_SCHEDULED_ISSUE_KEY_LENGTH];
         }
 
+        bool? inheritedRequireWalkthrough = _tagService?.ResolveInheritedRequireWalkthrough(distinctTags);
+        bool resolvedRequireWalkthrough = request.RequireWalkthrough
+            ?? inheritedRequireWalkthrough
+            ?? _config.RequireWalkthroughByDefault;
+
         TaskItem item = new()
         {
             ParentTaskId = request.ParentTaskId,
@@ -1969,6 +2138,7 @@ public sealed class TaskBoardService
             ExecutionMode = request.ExecutionMode,
             Status = initialStatus,
             AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
+            RequireWalkthrough = resolvedRequireWalkthrough,
             AdapterName = string.IsNullOrWhiteSpace(request.AdapterName) ? _config.DefaultAdapter : request.AdapterName.Trim(),
             Model = resolvedModel,
             VerifyPreset = resolvedPreset,

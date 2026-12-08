@@ -14,7 +14,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
-        LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey
+        LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
+        RequireWalkthrough, WalkthroughDocPath
         """;
 
     private readonly string _connectionString;
@@ -213,10 +214,12 @@ public sealed class SqliteTaskRepository : ITaskRepository
                     SizeBytes INTEGER NOT NULL,
                     IsImage INTEGER NOT NULL DEFAULT 0,
                     StoragePath TEXT NOT NULL,
+                    RelativePath TEXT NULL,
                     SourcePath TEXT NULL,
                     Sha256 TEXT NULL,
                     Caption TEXT NULL,
                     CreatedAtUtc TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NULL,
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE,
                     FOREIGN KEY (MessageId) REFERENCES TaskMessages(Id) ON DELETE CASCADE
                 );
@@ -266,6 +269,13 @@ public sealed class SqliteTaskRepository : ITaskRepository
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "LastMergeConflictBaseHash", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "UpstreamConflictRetryCount", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ScheduledIssueKey", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "RequireWalkthrough", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WalkthroughDocPath", "TEXT NULL");
+
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
+
+            SqliteConnectionHelper.EnsureColumnExists(connection, "TaskAttachments", "RelativePath", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "TaskAttachments", "UpdatedAtUtc", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "PrecheckCommand", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "PrecheckTimeoutSeconds", "INTEGER NOT NULL DEFAULT 120");
@@ -426,7 +436,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         MergedCommitHash, DeliveredBranchHash, BaselineCommitHash, AutoCompleteOnIdlePush,
                         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
                         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
-                        LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey
+                        LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
+                        RequireWalkthrough, WalkthroughDocPath
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -434,7 +445,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         $mergedCommitHash, $deliveredBranchHash, $baselineCommitHash, $autoCompleteOnIdlePush,
                         $lastError, $retryCount, $waitingSinceUtc, $waitTimeoutAtUtc, $waitingForTaskIdsJson,
                         $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc, $scheduledTaskId, $isArchived, $archivedAtUtc, $sessionIdsJson,
-                        $lastMergeConflictBaseHash, $upstreamConflictRetryCount, $scheduledIssueKey
+                        $lastMergeConflictBaseHash, $upstreamConflictRetryCount, $scheduledIssueKey,
+                        $requireWalkthrough, $walkthroughDocPath
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -496,7 +508,9 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         SessionIdsJson = $sessionIdsJson,
                         LastMergeConflictBaseHash = $lastMergeConflictBaseHash,
                         UpstreamConflictRetryCount = $upstreamConflictRetryCount,
-                        ScheduledIssueKey = $scheduledIssueKey
+                        ScheduledIssueKey = $scheduledIssueKey,
+                        RequireWalkthrough = $requireWalkthrough,
+                        WalkthroughDocPath = $walkthroughDocPath
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -863,6 +877,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$lastMergeConflictBaseHash", (object?)item.LastMergeConflictBaseHash ?? DBNull.Value);
         command.Parameters.AddWithValue("$upstreamConflictRetryCount", item.UpstreamConflictRetryCount);
         command.Parameters.AddWithValue("$scheduledIssueKey", (object?)item.ScheduledIssueKey ?? DBNull.Value);
+        command.Parameters.AddWithValue("$requireWalkthrough", item.RequireWalkthrough ? 1 : 0);
+        command.Parameters.AddWithValue("$walkthroughDocPath", (object?)item.WalkthroughDocPath ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -954,7 +970,9 @@ public sealed class SqliteTaskRepository : ITaskRepository
             ArchivedAtUtc = reader.IsDBNull(36) ? null : DateTimeOffset.Parse(reader.GetString(36)),
             LastMergeConflictBaseHash = reader.IsDBNull(38) ? null : reader.GetString(38),
             UpstreamConflictRetryCount = reader.GetInt32(39),
-            ScheduledIssueKey = reader.IsDBNull(40) ? null : reader.GetString(40)
+            ScheduledIssueKey = reader.IsDBNull(40) ? null : reader.GetString(40),
+            RequireWalkthrough = reader.GetInt32(41) != 0,
+            WalkthroughDocPath = reader.IsDBNull(42) ? null : reader.GetString(42)
         };
     }
 }

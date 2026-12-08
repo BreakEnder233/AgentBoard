@@ -43,6 +43,12 @@ public static class TaskPromptBuilder
         sb.AppendLine($"- 优先级：{task.Priority}");
         sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发（AutoImplement）")}");
         sb.AppendLine($"- 交付方式：{(task.AutoMerge ? "通过串行合并队列验证并合入主分支" : "保留在任务分支待母单或人工验收（不自动推送主分支）")}");
+        sb.AppendLine($"- Walkthrough 要求：{(task.RequireWalkthrough ? "【必须提供】未将 Walkthrough 写入工单存储空间前不允许关闭工单" : "可选")}");
+
+        if (!string.IsNullOrWhiteSpace(detail.StorageDirPath))
+        {
+            sb.AppendLine($"- 工单专属存储空间：`{detail.StorageDirPath}`（用于存放计划文档、Walkthrough、截图等相对路径文件，归档后永久可查）");
+        }
 
         if (detail.ParentTask is not null)
         {
@@ -67,9 +73,54 @@ public static class TaskPromptBuilder
             {
                 string kindTag = att.IsImage ? "图片" : "文件";
                 string sizeText = FormatFileSize(att.SizeBytes);
+                string relPart = string.IsNullOrWhiteSpace(att.RelativePath) ? string.Empty : $"，相对路径：`{att.RelativePath}`";
                 string captionPart = string.IsNullOrWhiteSpace(att.Caption) ? string.Empty : $"（说明：{att.Caption}）";
-                sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{sizeText}，{att.MimeType}）{captionPart} — 路径：`{att.StoragePath}`");
+                sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{sizeText}，{att.MimeType}{relPart}）{captionPart} — 路径：`{att.StoragePath}`");
             }
+        }
+
+        if (detail.WorkspaceFiles.Count > 0 || !string.IsNullOrWhiteSpace(detail.StorageDirPath))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单专属存储空间与文档维护");
+            if (!string.IsNullOrWhiteSpace(detail.StorageDirPath))
+            {
+                sb.AppendLine($"- 专属目录：`{detail.StorageDirPath}`（**独立于 Git Worktree，工单归档后永久保留**）。");
+            }
+            sb.AppendLine($"- 可通过 `board_manage_attachments`（支持 `list` / `read_text` / `write_text` / `edit_text` / `import_path` / `delete`）或直接用文件工具在该目录下维护计划文档（如 `plan.md`）、设计笔记与相对路径图片资源（如 `assets/diagram.png`，Markdown 内直接写 `![说明](./assets/diagram.png)` 即可在看板中直接预览）。");
+            sb.AppendLine("- 开发过程中如发现方案变更或新增接口约定，请及时更新工单内的计划文档，便于人工从看板直接查阅。");
+
+            HashSet<string> listedAttachmentIds = detail.Attachments.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+            List<TaskStorageFileInfo> unshownFiles = detail.WorkspaceFiles
+                .Where(f => string.IsNullOrEmpty(f.AttachmentId) || !listedAttachmentIds.Contains(f.AttachmentId))
+                .ToList();
+            if (unshownFiles.Count > 0)
+            {
+                sb.AppendLine("- 存储空间内其他文档与资源：");
+                foreach (TaskStorageFileInfo file in unshownFiles)
+                {
+                    string roleBadge = file.Role switch
+                    {
+                        "walkthrough" => "Walkthrough",
+                        "plan" => "方案文档",
+                        "markdown" => "Markdown",
+                        "image" => "图片",
+                        "text" => "文本",
+                        _ => "文件"
+                    };
+                    string captionPart = string.IsNullOrWhiteSpace(file.Caption) ? string.Empty : $"（说明：{file.Caption}）";
+                    sb.AppendLine($"  - [{roleBadge}] `{file.RelativePath}`（{FormatFileSize(file.SizeBytes)}，{file.MimeType}）{captionPart} — 本地路径：`{file.StoragePath}`");
+                }
+            }
+        }
+
+        if (task.RequireWalkthrough)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## Walkthrough 交付硬性要求（未填写禁止关闭）");
+            sb.AppendLine($"- **本工单已启用 Walkthrough 强制验收**：在调用 `board_submit_for_merge` 或 `board_complete_task` 关闭工单前，必须将完整的 Walkthrough 总结文档写入本工单专属存储空间（推荐相对路径：`walkthrough.md`，配套截图/示意图放在 `./assets/` 等相对路径中）。");
+            sb.AppendLine($"- 写法建议：调用 `board_manage_attachments(action=\"write_text\", taskId={task.Id}, relativePath=\"walkthrough.md\", content=\"...\", markAsWalkthrough=true)`，或在提交关闭时传入 `walkthroughDocPath=\"walkthrough.md\"`（也可直接传 `walkthroughContent`）。");
+            sb.AppendLine("- 编写规范：直白易懂、先给核心结论、列出关键改动与文件对照表、附真实测试与验证结果及必要截图/图示，避免英文直译黑话和过程流水账。");
         }
 
         List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();

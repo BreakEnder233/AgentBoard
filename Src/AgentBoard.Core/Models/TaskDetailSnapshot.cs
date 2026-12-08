@@ -13,5 +13,7 @@ public sealed class TaskDetailSnapshot
     public IReadOnlyList<TaskStageSpan> StageSpans { get; init; } = [];
     public IReadOnlyList<TaskMessage> Messages { get; init; } = [];
     public IReadOnlyList<TaskAttachment> Attachments { get; init; } = [];
+    public string StorageDirPath { get; init; } = string.Empty;
+    public IReadOnlyList<TaskStorageFileInfo> WorkspaceFiles { get; init; } = [];
     public int UnreadMessageCount { get; init; }
 }

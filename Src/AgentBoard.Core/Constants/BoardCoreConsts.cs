@@ -68,4 +68,15 @@ public static class BoardCoreConsts
     public const int MIN_EXACT_CORE_DURATION_SAMPLES = 2;
     public const int DEFAULT_ARCHIVED_PAGE_SIZE = 50;
     public const int MAX_ARCHIVED_PAGE_SIZE = 200;
+    public const string DEFAULT_LOGS_SUBDIR = "logs";
+    public const string DEFAULT_LOG_MIN_LEVEL = "Information";
+    public const int DEFAULT_LOG_RETENTION_DAYS = 14;
+    public const int DEFAULT_LOG_MAX_FILE_SIZE_MB = 10;
+    public const int DEFAULT_LOG_BUFFER_CAPACITY = 2000;
+    public const int DEFAULT_LOG_QUERY_LIMIT = 200;
+    public const int MAX_LOG_QUERY_LIMIT = 1000;
+    public const int DEFAULT_LOG_TAIL_LINES = 400;
+    public const int MAX_LOG_TAIL_LINES = 5000;
+    public const string DEFAULT_WALKTHROUGH_FILE_NAME = "walkthrough.md";
+    public const string DEFAULT_PLAN_FILE_NAME = "plan.md";
 }

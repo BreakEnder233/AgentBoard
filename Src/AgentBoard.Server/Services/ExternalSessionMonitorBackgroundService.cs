@@ -124,14 +124,26 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
                 if (hasNewMainCommit)
                 {
-                    await _coordinator.CompleteTaskManuallyAsync(
-                        task.Id,
-                        cachedBaseHash,
-                        "监听到绑定的外部会话已空闲且主分支出现新提交，自动标记为已完成。",
-                        autoDetected: true,
-                        cancellationToken).ConfigureAwait(false);
-                    _idleNotifiedTaskIds.Remove(task.Id);
-                    continue;
+                    try
+                    {
+                        await _coordinator.CompleteTaskManuallyAsync(
+                            task.Id,
+                            cachedBaseHash,
+                            "监听到绑定的外部会话已空闲且主分支出现新提交，自动标记为已完成。",
+                            autoDetected: true,
+                            cancellationToken).ConfigureAwait(false);
+                        _idleNotifiedTaskIds.Remove(task.Id);
+                        continue;
+                    }
+                    catch (InvalidOperationException ex) when (task.RequireWalkthrough)
+                    {
+                        if (_idleNotifiedTaskIds.Add(task.Id))
+                        {
+                            _logger.LogWarning("工单 #{TaskId} 检测到新提交但因缺少 Walkthrough 文档暂缓自动关闭：{Message}", task.Id, ex.Message);
+                            _boardService.AppendTaskNotice(task.Id, $"监听到主分支新提交，但因尚未填写 Walkthrough 文档暂未自动关闭：{ex.Message}");
+                        }
+                        continue;
+                    }
                 }
             }
 

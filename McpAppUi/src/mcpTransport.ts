@@ -9,6 +9,9 @@ import type {
   AdapterModelsRefreshResult,
   AntigravityProbeResult,
   ArchivedTasksPage,
+  BoardLogFileContentResult,
+  BoardLogFilesResult,
+  BoardLogsQueryResult,
   BoardPayload,
   FastForwardMainResult,
   HarnessProbeResult,
@@ -24,6 +27,7 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
+  TaskStorageFileInfo,
   TimelineReport
 } from './types';
 
@@ -224,7 +228,7 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_list_messages', { taskId, markRead: true, ackAll: true });
   }
 
-  async uploadAttachment(file: File, options?: { taskId?: number; caption?: string }): Promise<TaskAttachment> {
+  async uploadAttachment(file: File, options?: { taskId?: number; caption?: string; relativePath?: string; overwrite?: boolean }): Promise<TaskAttachment> {
     const contentBase64 = await readFileAsBase64(file);
     const res = await this.callTool<{ attachment: TaskAttachment }>('board_manage_attachments', {
       action: 'upload_base64',
@@ -232,7 +236,9 @@ export class McpBoardTransport implements BoardTransport {
       mimeType: file.type || undefined,
       contentBase64,
       taskId: options?.taskId,
-      caption: options?.caption
+      caption: options?.caption,
+      relativePath: options?.relativePath,
+      overwrite: options?.overwrite
     });
     const created = res.attachment;
     if (created.isImage) {
@@ -286,6 +292,100 @@ export class McpBoardTransport implements BoardTransport {
     document.body.appendChild(link);
     link.click();
     link.remove();
+  }
+
+  async listTaskFiles(taskId: number): Promise<{ taskId: number; storageDirPath?: string; files: TaskStorageFileInfo[] }> {
+    const res = await this.callTool<{ taskId: number; storageDirPath?: string; workspaceFiles?: TaskStorageFileInfo[] }>('board_manage_attachments', {
+      action: 'list',
+      taskId,
+      includeMessages: false
+    });
+    return { taskId: res.taskId, storageDirPath: res.storageDirPath, files: res.workspaceFiles || [] };
+  }
+
+  readTaskTextFile(taskId: number, relativePath: string): Promise<{ file: TaskStorageFileInfo; content: string; totalLines: number }> {
+    return this.callTool('board_manage_attachments', {
+      action: 'read_text',
+      taskId,
+      relativePath
+    });
+  }
+
+  writeTaskTextFile(
+    taskId: number,
+    relativePath: string,
+    payload: { content: string; caption?: string; markAsPlan?: boolean; markAsWalkthrough?: boolean }
+  ): Promise<{ file: TaskStorageFileInfo }> {
+    return this.callTool('board_manage_attachments', {
+      action: 'write_text',
+      taskId,
+      relativePath,
+      content: payload.content,
+      caption: payload.caption,
+      markAsPlan: payload.markAsPlan,
+      markAsWalkthrough: payload.markAsWalkthrough
+    });
+  }
+
+  deleteTaskFile(taskId: number, relativePath: string): Promise<unknown> {
+    const cacheKey = `file:${taskId}:${relativePath}`;
+    const cached = this.blobUrlCache.get(cacheKey);
+    if (cached) {
+      URL.revokeObjectURL(cached);
+      this.blobUrlCache.delete(cacheKey);
+    }
+    return this.callTool('board_manage_attachments', {
+      action: 'delete',
+      taskId,
+      relativePath
+    });
+  }
+
+  async getTaskFileUrl(taskId: number, relativePath: string, mimeType?: string): Promise<string> {
+    const cacheKey = `file:${taskId}:${relativePath}`;
+    const cached = this.blobUrlCache.get(cacheKey);
+    if (cached) return cached;
+
+    const inFlight = this.pendingBlobRequests.get(cacheKey);
+    if (inFlight) return inFlight;
+
+    const req = this.callTool<{ file?: TaskStorageFileInfo; dataBase64: string }>('board_manage_attachments', {
+      action: 'read_content',
+      taskId,
+      relativePath
+    }).then(res => {
+      const blob = base64ToBlob(res.dataBase64, res.file?.mimeType || mimeType || 'application/octet-stream');
+      const url = URL.createObjectURL(blob);
+      this.blobUrlCache.set(cacheKey, url);
+      return url;
+    }).finally(() => {
+      this.pendingBlobRequests.delete(cacheKey);
+    });
+
+    this.pendingBlobRequests.set(cacheKey, req);
+    return req;
+  }
+
+  async downloadTaskFile(taskId: number, relativePath: string, fileName?: string): Promise<void> {
+    const url = await this.getTaskFileUrl(taskId, relativePath);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName || relativePath.split('/').pop() || 'file';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  queryLogs(params: { level?: string; category?: string; search?: string; taskId?: number; limit?: number; afterId?: number } = {}): Promise<BoardLogsQueryResult> {
+    return this.callTool<BoardLogsQueryResult>('board_get_logs', { action: 'recent', ...params });
+  }
+
+  listLogFiles(kind: 'all' | 'server' | 'test' = 'all'): Promise<BoardLogFilesResult> {
+    return this.callTool<BoardLogFilesResult>('board_get_logs', { action: 'files', kind });
+  }
+
+  readLogFileTail(kind: 'server' | 'test', file: string, tailLines = 400): Promise<BoardLogFileContentResult> {
+    return this.callTool<BoardLogFileContentResult>('board_get_logs', { action: 'read_file', kind, file, tailLines });
   }
 
   createTag(payload: Record<string, unknown>): Promise<TagItem> {

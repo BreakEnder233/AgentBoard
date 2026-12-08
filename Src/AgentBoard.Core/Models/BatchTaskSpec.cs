@@ -13,6 +13,7 @@ public sealed class BatchTaskSpec
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
     public bool? AutoMerge { get; set; }
+    public bool? RequireWalkthrough { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }
     public string? VerifyPreset { get; set; }

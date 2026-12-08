@@ -5,7 +5,7 @@ description: 使用 AgentBoard 看板 MCP 工具管理开发工单：和用户�
 
 # AgentBoard 协作规范
 
-## 连接检查与本地更新
+## 连接检查、本地更新与运行日志排查
 
 如果发现看板中的 `antigravity` 运行环境显示“未连接 / 未就绪”，注意 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 仅存在于 Antigravity 对话 Agent 的执行环境中（外部系统终端无法获取）。请在当前 Antigravity 对话中以**绝对路径**执行同步脚本（若本机未安装 `pwsh`，改用 `powershell -File`）：
 
@@ -20,6 +20,14 @@ pwsh -File "<仓库绝对路径>/Tools/AgentBoard/SyncAntigravity.ps1"
 ```powershell
 pwsh -File Tools/AgentBoard/HotUpdate.ps1
 ```
+
+**调查运行问题与日志查询**：
+- 服务端（包括 `--daemon` 后台守护模式）持续写入按日/按大小自动滚动的日志文件到 `local/agent-board/logs/agentboard-yyyyMMdd.log`（托管测试日志在 `local/agent-board/test-logs/run-*.log`）。
+- AI 排查看板调度、合并、Adapter 通信或测试失败问题时，可直接调用 MCP 工具 `board_get_logs`：
+  - `board_get_logs(action="recent", level="Warning", taskId=..., search=...)`：查询内存最近结构化运行日志（含异常堆栈与自动提取的工单号）；
+  - `board_get_logs(action="files", kind="all"|"server"|"test")`：列出服务端与托管测试日志文件；
+  - `board_get_logs(action="read_file", kind="server"|"test", file="...", tailLines=400)`：读取指定日志文件末尾内容。
+- 看板界面右上角「更多 → 📋 运行日志」、工单详情「📋 查运行日志」及托管测试进度条「📋 查看测试日志」均可一键查看。
 
 ## 一、讨论完需求后替用户新建工单
 
@@ -43,9 +51,10 @@ pwsh -File Tools/AgentBoard/HotUpdate.ps1
    - 多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`existingDependencyIds`、`parentTaskId`、`parentTempKey`）。
    - **默认规则**：先以草稿形式（`publishImmediately: false`）开出父单与各个子单，把父子归属、子单前后置依赖以及“父单前置 = 全部子单”全部设置并核对无误后，**立即逐一调用 `board_publish_task(taskId)` 将全部子单与父单正式派发出去**，不要停留在草稿状态等待用户手动确认。
    - 仅当用户明确要求“先存草稿 / 先别发布”，或排查到无法自行决断的潜在冲突需要用户拍板时，才保留为草稿。
-4. **标签 vs 父子关系**：
-   - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型或验证预设，建单未显式覆盖时会自动继承。
+4. **标签 vs 父子关系与 Walkthrough 开关**：
+   - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型、验证预设或默认 Walkthrough 要求（`defaultRequireWalkthrough`），建单未显式覆盖时会自动继承。
    - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立，看板父单会自动展示其下子单的完成进度条。
+   - **设置 `requireWalkthrough`**：建单（`board_create_task` / `board_create_task_batch`）与改单（`board_update_task`）均可设置 `requireWalkthrough: true|false`。对于功能开发、系统重构、关键缺陷修复和统筹父单，推荐开启 `requireWalkthrough: true`；对于纯临时会话追踪或极微小的一次性杂务可保持关闭。开启后，AI 完成前必须将 Walkthrough 写入工单专属存储空间并登记，否则系统会拦截关闭。
 5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`。
 6. 若希望新工单等待某个**已在运行中的外部会话**，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 创建追踪工单。
 7. 若确需**工单解锁时直接唤醒当前原会话**（仅限短时等待场景）：调用 `board_bind_wait_session(taskId, sessionId, wakeExistingSession=true)`，并在后台运行返回的 `waitCommand`；默认不传 `wakeExistingSession` 时采用“登记原会话 + 自动新开干净收尾会话”模式以彻底省去 30 分钟空闲提醒开销。
@@ -55,8 +64,8 @@ pwsh -File Tools/AgentBoard/HotUpdate.ps1
 
 ### PlanOnly（仅制定方案）
 1. 只读调研代码并输出详细方案，**严禁修改代码或执行 git 提交**。
-2. 方案完成后调用 `board_submit_plan(taskId, summary, planDocPath)`，然后停止等待用户在当前会话中回复。
-3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属 Worktree 路径与分支，开发、测试并提交 commit 后调用 `board_submit_for_merge(taskId, summary)` 送入串行合并队列即可结束本轮（无需挂起等待合入，遇冲突或失败由看板自动拉起轻量化修复会话并记在同一工单下）。
+2. 推荐将详细方案文档写入工单专属存储空间（例如 `plan.md`，配套示意图放到 `./assets/` 并使用相对路径引用），完成后调用 `board_submit_plan(taskId, summary, planDocPath="plan.md", planContent?)`，然后停止等待用户在当前会话中回复。
+3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属 Worktree 路径与分支，开发过程中若发现方案细节调整应及时用 `board_manage_attachments(action="edit_text")` 维护工单内的 `plan.md`；开发、测试并提交 commit 后（若开启 `requireWalkthrough` 须先写完 `walkthrough.md`），调用 `board_submit_for_merge(taskId, summary, walkthroughDocPath?)` 送入串行合并队列即可结束本轮（无需挂起等待合入，遇冲突或失败由看板自动拉起轻量化修复会话并记在同一工单下）。
 
 ### AutoImplement（自动开发）
 1. 仅在提示词指定的 Worktree 目录中读写代码、构建和提交 `git commit`，**严禁修改主仓库目录**。
@@ -76,8 +85,67 @@ pwsh -File Tools/AgentBoard/HotUpdate.ps1
    - 在后台运行返回的 `waitCommand`（`WaitMsBeforeAsync=500`、`IsDaemon=false`）并结束本轮进入零消耗休眠。
    - 当目标完成/失败、收到紧急消息、用户在看板点击“强制唤醒会话”或达到超时上限时，后台进程会立即退出唤醒当前会话，并**固定吐出该工单信箱中所有未读消息**。
 3. **检查子单提交**：调用 `board_inspect_task_commits(taskId)` 查看目标工单的分支提交列表、领先/落后主干数、工作区未提交文件与改动统计。
-4. **工单持久化信箱与图片/文件附件（参考图传递与紧急避险）**：
-   - 建单（`board_create_task` / `board_create_task_batch`）、更新工单（`board_update_task`）或发送工单消息（`board_send_message`）时，均可传入 `attachmentPaths`（本机绝对路径或相对仓库路径列表），自动复制入库到看板受管附件目录。也可调用 `board_manage_attachments(action="list"|"import_path"|"delete", ...)` 单独管理附件。
-   - 子会话启动时会自动在提示词的“工单附件与参考图”及未读消息列表中收到每个附件的本地绝对路径 `storagePath`，直接使用 `read_file` 打开即可查看参考图或文件内容。
+4. **工单专属存储空间、文档在线维护与持久化信箱**：
+   - **独立持久存储空间**：每个工单都拥有专属目录 `local/agent-board/task-storage/task-{id}/`（独立于 Git Worktree，**工单归档后永久保留且仍可在看板内完整阅读文档与图片**）。
+   - **计划文档与相对路径资源维护**：AI 在制定方案与开发过程中，可将计划文档（如 `plan.md`）、接口变更笔记（如 `docs/api.md`）与截图/示意图（如 `assets/arch.png`）放在工单专属存储空间内。文档里统一使用相对路径引用图片和附带文件（如 `![架构图](./assets/arch.png)`、`[详细接口](./docs/api.md)`），用户在看板点击文档即可直接渲染查看 Markdown、放大图片或跳转子文档。
+   - **AI 读写与维护工具（`board_manage_attachments`）**：
+     - `action="list"`：列出工单专属存储空间路径 `storageDirPath`、全部文件树 `workspaceFiles`、附件与消息附件；
+     - `action="read_text"`：按 `taskId + relativePath`（或 `attachmentId`）直接以文本读取文档，支持 `startLine`/`endLine` 分段阅读；
+     - `action="write_text"`：按 `taskId + relativePath` 创建或覆盖 Markdown/文本文档，支持 `markAsPlan=true` 或 `markAsWalkthrough=true` 同步登记到工单字段；
+     - `action="edit_text"`：对已有文档执行精准替换（`oldText` → `newText`，支持 `replaceAll`）或末尾追加（`appendText`），方便开发途中随时同步修改计划文档；
+     - `action="import_path"` / `upload_base64`：将本地图片或文件导入到工单存储空间指定 `relativePath`（支持 `overwrite=true`）；
+     - `action="delete"`：按 `attachmentId` 或 `taskId + relativePath` 删除文件。
+   - 建单（`board_create_task` / `board_create_task_batch`）、更新工单（`board_update_task`）或发送工单消息（`board_send_message`）时，同样可传入 `attachmentPaths` 自动复制入库。子会话启动时会在提示词中收到工单存储目录与已有文件清单。
    - 如发现策划歧义、接口未约定耦合或需要向运行中子单补充参考图，调用 `board_send_message(targetTaskId, content, attachmentPaths=[...], fromTaskId, kind="Instruction"|"Question"|"Reply"|"Notice")` 写入对方信箱（仅发图片/文件时 `content` 可省略）。
    - 自己可随时调用 `board_list_messages(taskId)` 查阅消息与消息附件；若信箱中存在未确认的 `Instruction`，调用 `board_submit_for_merge` 会先拦截提醒，查阅处理后带 `acknowledgeMessages=true` 即可放行。
+
+## 四、Walkthrough 交付验收与编写规范
+
+### 强制规则
+- 当工单设置了 `requireWalkthrough=true` 时，在关闭工单前（无论是 `board_submit_for_merge` 还是 `board_complete_task`），**必须先将非空的 Walkthrough 文档写入该工单的专属存储空间**并记录到工单的 `walkthroughDocPath` 字段（推荐相对路径：`walkthrough.md`）。
+- 两种标准写入方式（任选其一）：
+  1. 先调用 `board_manage_attachments(action="write_text", taskId=<ID>, relativePath="walkthrough.md", content="...", markAsWalkthrough=true)`，再调用 `board_submit_for_merge` 或 `board_complete_task`；
+  2. 直接在调用 `board_submit_for_merge` / `board_complete_task` 时传入 `walkthroughDocPath="walkthrough.md"` 与 `walkthroughContent="..."`（系统自动写入工单存储空间并登记字段）。
+- **未填写 Walkthrough、路径不在工单存储空间内或文件为空时，系统会直接拒绝关闭工单**（撤销 `board_cancel_task` 不受此限制）。
+
+### Walkthrough 编写规范（高可读标准）
+Walkthrough 是给开发者和审阅者快速看懂本次交付的最终说明，不是开发过程流水账。写作必须追求**直白、干净、结构清晰、有据可查**：
+
+1. **语言与风格**：
+   - 全部使用直白易懂的中文表达，**先给结论，再展开细节**。
+   - 禁止堆砌英文直译黑话或故作抽象的词（例如：钉住、墙钟、夹具、台账、巨石、门禁、票据、归巢、长尾），也不要写成“首先我查看了 A 文件，然后我改了 B 行”的日记式流水账。
+   - 仅陈述最终落地的事实、设计取舍与真实测试结果；没有做过的检查绝不编造。
+2. **善用可视化与结构化元素**：
+   - 涉及多文件修改时，优先用 **Markdown 表格** 列出“文件 / 模块 → 核心改动”。
+   - 涉及状态流转、调用链路或架构关系时，配合简明的 **Mermaid 图**（`flowchart` / `sequenceDiagram` / `stateDiagram-v2`）或列表说明。
+   - 有 UI 效果、运行截图、对比图或日志摘录时，把图片存到工单存储空间相对路径 `./assets/` 下，用 `![简明说明](./assets/xxx.png)` 直接嵌入文档，确保在看板中（含归档后）一键直览。
+   - 关键风险、破坏性改动或重要注意事项可用 GitHub 提示块（`> [!IMPORTANT]` / `> [!WARNING]` / `> [!NOTE]`）适度强调，但不要滥用。
+3. **推荐文档骨架（按需裁剪，不凑字数）**：
+
+```markdown
+# <工单主题> 改动总结（Walkthrough）
+
+## 核心结论
+用 2~4 句话直白说清：这次解决了什么问题、采用了什么核心做法、最终达成了什么效果。
+
+## 核心设计与关键实现
+1. **<模块或机制一>**：说明职责边界、关键流程与核心数据变化。
+2. **<模块或机制二>**：说明异常边界、旧数据兼容性或防回归措施。
+
+## 涉及文件与改动对照
+| 文件 / 模块 | 改动摘要 |
+| --- | --- |
+| `path/to/FileA.cs` | 说明核心新增或修改点 |
+| `path/to/FileB.ts` | 说明核心新增或修改点 |
+
+## 验证方式与实测结果
+- **构建**：`dotnet build ...`（0 警告 0 错误）
+- **自动化测试**：`dotnet test ...`（通过 X / X，说明新增或更新的关键测试场景）
+- **手工 / 冒烟验证**（如有）：简述实测步骤与观察结果。
+
+## 效果截图与运行证据（如有）
+![界面效果](./assets/demo.png)
+
+## 遗留项与后续建议（如有，无则省略此节）
+- 若存在依赖外部未完成模块的待办或后续可优化点，简明列出。
+```
