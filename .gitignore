@@ -14,6 +14,7 @@ dist/
 # 本地运行时与逐用户数据（禁止提交）
 local/
 .agentboard/
+/config/
 *.db
 *.db-shm
 *.db-wal
