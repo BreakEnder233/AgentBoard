@@ -58,6 +58,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   const filterPopoverEl = document.getElementById('filterPopover')!;
 
   const repoBadgeBtn = document.getElementById('repoBadge')!;
+  const viewSwitchEl = document.querySelector<HTMLElement>('.view-switch')!;
   const queuePillBtn = document.getElementById('queuePillBtn')!;
   const resourcePillBtn = document.getElementById('resourcePillBtn')!;
   const toolsMenuBtn = document.getElementById('toolsMenuBtn')!;
@@ -378,6 +379,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     if (!hasActiveRepo(boardState)) {
       repoBadgeBtn.textContent = repos.length > 0 ? `选择仓库 (${repos.length}) ▾` : '+ 添加 / 新建仓库 ▾';
+      viewSwitchEl.classList.add('hidden');
       filterBarEl.classList.add('hidden');
       systemAlertBarEl.classList.add('hidden');
       document.getElementById('slotLiveDot')!.className = 'live-dot';
@@ -388,6 +390,10 @@ export function mountBoardApp(transport: BoardTransport): void {
       queuePillBtn.classList.remove('is-active', 'is-test-running', 'is-warn');
       document.getElementById('pauseDispatchBtn')!.classList.add('hidden');
       document.getElementById('createBtn')!.classList.add('hidden');
+      document.getElementById('menuScheduleMeta')!.textContent = '';
+      document.getElementById('menuArchiveMeta')!.textContent = '';
+      document.getElementById('toolsAlertBadge')!.classList.add('hidden');
+      archiveBoxBtn.textContent = '📦 归档箱 (0)';
       if (!resourcePopoverEl.classList.contains('hidden')) {
         renderResourcePopoverContent(resourcePopoverEl, boardState, popoverCallbacks);
       }
@@ -397,6 +403,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       return;
     }
 
+    viewSwitchEl.classList.remove('hidden');
     filterBarEl.classList.remove('hidden');
     document.getElementById('pauseDispatchBtn')!.classList.remove('hidden');
     document.getElementById('createBtn')!.classList.remove('hidden');

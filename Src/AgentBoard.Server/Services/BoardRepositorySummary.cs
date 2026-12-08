@@ -19,6 +19,8 @@ public sealed class BoardRepositorySummary
     public int ActiveTaskCount { get; init; }
     public int RunningTaskCount { get; init; }
     public int MergeQueuedCount { get; init; }
+    public long? ActiveMergeTaskId { get; init; }
+    public int ActiveTestCount { get; init; }
     public DateTimeOffset AddedAtUtc { get; init; }
     public DateTimeOffset? LastOpenedAtUtc { get; init; }
 }

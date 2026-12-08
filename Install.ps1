@@ -90,11 +90,44 @@ function Read-OrInitUserConfig {
     }
 }
 
+function Get-PropOrDefault {
+    param([object]$Obj, [string]$Name, [object]$DefaultValue)
+    if ($null -ne $Obj -and $Obj.PSObject.Properties[$Name] -and $null -ne $Obj.$Name)
+    {
+        return $Obj.$Name
+    }
+    return $DefaultValue
+}
+
+function Set-PropValue {
+    param([object]$Obj, [string]$Name, [object]$Value)
+    if ($Obj.PSObject.Properties[$Name])
+    {
+        $Obj.$Name = $Value
+    }
+    else
+    {
+        $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    }
+}
+
 function Try-GetBoardSnapshot {
     param([string]$BaseUrl)
     try
     {
         return Invoke-RestMethod -Uri "$BaseUrl/api/board" -TimeoutSec 3
+    }
+    catch
+    {
+        return $null
+    }
+}
+
+function Try-GetReposStatus {
+    param([string]$BaseUrl)
+    try
+    {
+        return Invoke-RestMethod -Uri "$BaseUrl/api/repos" -TimeoutSec 3
     }
     catch
     {
@@ -224,8 +257,10 @@ $cfgDirty = -not (Test-Path -LiteralPath $userConfigPath -PathType Leaf)
 
 if ([string]::IsNullOrWhiteSpace($ServerUrl))
 {
-    $cfgHost = if ($userCfg.PSObject.Properties['serverHost'] -and -not [string]::IsNullOrWhiteSpace($userCfg.serverHost)) { $userCfg.serverHost } else { '127.0.0.1' }
-    $cfgPort = if ($userCfg.PSObject.Properties['serverPort'] -and [int]$userCfg.serverPort -ge 1024) { [int]$userCfg.serverPort } else { 18490 }
+    $cfgHost = [string](Get-PropOrDefault -Obj $userCfg -Name 'serverHost' -DefaultValue '127.0.0.1')
+    if ([string]::IsNullOrWhiteSpace($cfgHost)) { $cfgHost = '127.0.0.1' }
+    $cfgPort = [int](Get-PropOrDefault -Obj $userCfg -Name 'serverPort' -DefaultValue 18490)
+    if ($cfgPort -lt 1024 -or $cfgPort -gt 65535) { $cfgPort = 18490 }
     $ServerUrl = "http://${cfgHost}:${cfgPort}"
 }
 
@@ -234,11 +269,13 @@ $parsedUri = [Uri]$normalizedUrl
 $listenHost = if ([string]::IsNullOrWhiteSpace($parsedUri.Host)) { '127.0.0.1' } else { $parsedUri.Host }
 $listenPort = if ($parsedUri.Port -gt 0) { $parsedUri.Port } else { 18490 }
 
-if ($userCfg.serverHost -ne $listenHost) { $userCfg.serverHost = $listenHost; $cfgDirty = $true }
-if ([int]$userCfg.serverPort -ne $listenPort) { $userCfg.serverPort = $listenPort; $cfgDirty = $true }
+$curHost = [string](Get-PropOrDefault -Obj $userCfg -Name 'serverHost' -DefaultValue '')
+$curPort = [int](Get-PropOrDefault -Obj $userCfg -Name 'serverPort' -DefaultValue 0)
+if ($curHost -ne $listenHost) { Set-PropValue -Obj $userCfg -Name 'serverHost' -Value $listenHost; $cfgDirty = $true }
+if ($curPort -ne $listenPort) { Set-PropValue -Obj $userCfg -Name 'serverPort' -Value $listenPort; $cfgDirty = $true }
 if (-not [string]::IsNullOrWhiteSpace($DefaultAdapter))
 {
-    $userCfg.defaultAdapter = $DefaultAdapter.Trim()
+    Set-PropValue -Obj $userCfg -Name 'defaultAdapter' -Value $DefaultAdapter.Trim()
     $cfgDirty = $true
 }
 
@@ -247,10 +284,11 @@ if ($cfgDirty)
     Write-Utf8NoBomFile -Path $userConfigPath -Content (($userCfg | ConvertTo-Json -Depth 12) + "`n")
 }
 
-$syncScriptSource = Join-Path $agentBoardRoot 'SyncAntigravity.ps1'
-if (Test-Path -LiteralPath $syncScriptSource -PathType Leaf)
+# 将通用协作指南 SKILL.md 复制到用户目录，便于 Claude Code / Codex / Paseo / 任意 Harness 查阅
+$skillSource = Join-Path $agentBoardRoot 'plugin\skills\agent-board\SKILL.md'
+if (Test-Path -LiteralPath $skillSource -PathType Leaf)
 {
-    Copy-Item -LiteralPath $syncScriptSource -Destination (Join-Path $UserHome 'SyncAntigravity.ps1') -Force
+    Copy-Item -LiteralPath $skillSource -Destination (Join-Path $UserHome 'SKILL.md') -Force
 }
 
 # 规范化可选 -RepoRoot（不传则不强绑任何仓库，允许无仓库启动）
@@ -333,30 +371,62 @@ try
 
                 if ($supportsPartialDrain)
                 {
-                    Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":true}' -TimeoutSec 5 | Out-Null
+                    # 暂停所有已加载仓库接取新合并与测试，避免多仓热更新时遗漏后台仓库的在途验证。
+                    $reposInfo = Try-GetReposStatus -BaseUrl $normalizedUrl
+                    $loadedRepoIds = @()
+                    if ($null -ne $reposInfo -and $reposInfo.PSObject.Properties['repositories'] -and $null -ne $reposInfo.repositories)
+                    {
+                        $loadedRepoIds = @($reposInfo.repositories | Where-Object { $_.isLoaded } | ForEach-Object { [string]$_.id })
+                    }
+                    if ($loadedRepoIds.Count -gt 0)
+                    {
+                        foreach ($rid in $loadedRepoIds)
+                        {
+                            try { Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime?repo=$([Uri]::EscapeDataString($rid))" -ContentType 'application/json' -Body '{"queuesPaused":true}' -TimeoutSec 5 | Out-Null } catch {}
+                        }
+                    }
+                    else
+                    {
+                        Invoke-RestMethod -Method Put -Uri "$normalizedUrl/api/runtime" -ContentType 'application/json' -Body '{"queuesPaused":true}' -TimeoutSec 5 | Out-Null
+                    }
                     $queuesPausedByScript = $true
-                    Write-Host "  已暂停接取新合并与测试，等待当前在途验证完成后切换..." -ForegroundColor Cyan
+                    Write-Host "  已暂停全部仓库接取新合并与测试，等待当前在途验证完成后切换..." -ForegroundColor Cyan
                 }
 
                 $deadline = (Get-Date).AddSeconds([Math]::Max(0, $MergeDrainTimeoutSeconds))
                 while ($true)
                 {
                     $cur = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
-                    if ($null -eq $cur -or $null -eq $cur.snapshot) { break }
+                    if ($null -eq $cur) { break }
 
-                    $activeTests = if ($cur.PSObject.Properties['testQueue'] -and $null -ne $cur.testQueue) { [int]$cur.testQueue.activeCount } else { 0 }
-                    $activeMergeId = $cur.snapshot.activeMergeTaskId
-                    if ($null -eq $activeMergeId -and $activeTests -eq 0)
+                    $totalActiveTests = 0
+                    $activeMerges = @()
+                    $reposNow = Try-GetReposStatus -BaseUrl $normalizedUrl
+                    if ($null -ne $reposNow -and $reposNow.PSObject.Properties['repositories'] -and $null -ne $reposNow.repositories)
+                    {
+                        foreach ($r in $reposNow.repositories)
+                        {
+                            if ($r.PSObject.Properties['activeTestCount'] -and $null -ne $r.activeTestCount) { $totalActiveTests += [int]$r.activeTestCount }
+                            if ($r.PSObject.Properties['activeMergeTaskId'] -and $null -ne $r.activeMergeTaskId) { $activeMerges += "$($r.name)#$($r.activeMergeTaskId)" }
+                        }
+                    }
+                    elseif ($null -ne $cur.snapshot)
+                    {
+                        if ($cur.PSObject.Properties['testQueue'] -and $null -ne $cur.testQueue) { $totalActiveTests = [int]$cur.testQueue.activeCount }
+                        if ($null -ne $cur.snapshot.activeMergeTaskId) { $activeMerges += "#$($cur.snapshot.activeMergeTaskId)" }
+                    }
+
+                    if ($activeMerges.Count -eq 0 -and $totalActiveTests -eq 0)
                     {
                         break
                     }
 
                     if ((Get-Date) -ge $deadline)
                     {
-                        throw "等待在途合并/测试排空超时（当前合并：$activeMergeId；运行测试：$activeTests）。如确认强制切换请加 -ForceDuringMerge。"
+                        throw "等待在途合并/测试排空超时（当前合并：$($activeMerges -join ', ')；运行测试：$totalActiveTests）。如确认强制切换请加 -ForceDuringMerge。"
                     }
 
-                    Write-Host "  等待当前任务排空（合并=$activeMergeId，测试=$activeTests）..." -ForegroundColor Yellow
+                    Write-Host "  等待当前任务排空（合并=$($activeMerges -join ', ')，测试=$totalActiveTests）..." -ForegroundColor Yellow
                     Start-Sleep -Seconds 5
                 }
             }
@@ -443,6 +513,19 @@ try
     }
 
     # 生成通用 MCP 配置片段到用户目录（适用于 Claude Code / Codex / Cursor / 任意标准 MCP 客户端）
+    $defaultUserHome = [System.IO.Path]::GetFullPath((Join-Path $HOME '.agentboard'))
+    $useCustomUserHome = -not [string]::Equals($UserHome, $defaultUserHome, [System.StringComparison]::OrdinalIgnoreCase)
+    $stdioArgs = @(
+        $serverDllSlash,
+        '--mcp-stdio',
+        '--auto-start',
+        '--server-url',
+        $normalizedUrl
+    )
+    if ($useCustomUserHome)
+    {
+        $stdioArgs += @('--user-home', ($UserHome -replace '\\', '/'))
+    }
     $mcpSnippetPath = Join-Path $UserHome 'mcp-snippet.json'
     $mcpSnippetObj = [ordered]@{
         mcpServers = [ordered]@{
@@ -452,13 +535,7 @@ try
             }
             'agent-board-stdio' = [ordered]@{
                 command = 'dotnet'
-                args = @(
-                    $serverDllSlash,
-                    '--mcp-stdio',
-                    '--auto-start',
-                    '--server-url',
-                    $normalizedUrl
-                )
+                args = $stdioArgs
             }
         }
     }
@@ -473,6 +550,12 @@ try
         switch ($h)
         {
             'antigravity' {
+                $syncScriptSource = Join-Path $agentBoardRoot 'SyncAntigravity.ps1'
+                if (Test-Path -LiteralPath $syncScriptSource -PathType Leaf)
+                {
+                    Copy-Item -LiteralPath $syncScriptSource -Destination (Join-Path $UserHome 'SyncAntigravity.ps1') -Force
+                }
+
                 $pluginSource = Join-Path $agentBoardRoot 'plugin'
                 New-Item -ItemType Directory -Force -Path $AntigravityPluginDir | Out-Null
                 foreach ($item in (Get-ChildItem -Path $pluginSource))
@@ -481,13 +564,15 @@ try
                     Copy-Item -Path $item.FullName -Destination (Join-Path $AntigravityPluginDir $item.Name) -Recurse -Force
                 }
 
-                $templatePath = Join-Path $pluginSource 'mcp_config.template.json'
-                if (Test-Path -LiteralPath $templatePath -PathType Leaf)
-                {
-                    $renderedMcp = [System.IO.File]::ReadAllText($templatePath, [System.Text.Encoding]::UTF8)
-                    $renderedMcp = $renderedMcp.Replace('{{SERVER_DLL}}', $serverDllSlash).Replace('{{SERVER_URL}}', $normalizedUrl)
-                    Write-Utf8NoBomFile -Path (Join-Path $AntigravityPluginDir 'mcp_config.json') -Content $renderedMcp
+                $agMcpObj = [ordered]@{
+                    mcpServers = [ordered]@{
+                        'agent-board' = [ordered]@{
+                            command = 'dotnet'
+                            args = $stdioArgs
+                        }
+                    }
                 }
+                Write-Utf8NoBomFile -Path (Join-Path $AntigravityPluginDir 'mcp_config.json') -Content (($agMcpObj | ConvertTo-Json -Depth 10) + "`n")
                 Write-Host "  [Antigravity] 已同步插件并生成本机 mcp_config.json => $AntigravityPluginDir" -ForegroundColor Green
             }
             'dsh' {
@@ -504,13 +589,57 @@ try
             }
             'paseo' {
                 $paseoPluginDir = Join-Path $agentBoardRoot 'paseo-agent-board'
-                Write-Host "  [Paseo] 已就绪：可在 Paseo 中加载插件目录 $paseoPluginDir（AGENTBOARD_SERVER_URL=$normalizedUrl）。" -ForegroundColor Green
+                Write-Host "  [Paseo] 插件目录已就绪：$paseoPluginDir（在 Paseo 插件设置中添加该本地目录即可；自定义端口时配置 AGENTBOARD_SERVER_URL=$normalizedUrl）。" -ForegroundColor Green
             }
             'claude-code' {
-                Write-Host "  [Claude Code] 可运行以下命令接入 MCP：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Green
+                if ($null -ne (Get-Command 'claude' -ErrorAction SilentlyContinue))
+                {
+                    try
+                    {
+                        & claude mcp add --transport http agent-board "$normalizedUrl/mcp" 2>$null | Out-Null
+                        if ($LASTEXITCODE -eq 0)
+                        {
+                            Write-Host "  [Claude Code] 已自动注册 MCP 服务 agent-board => $normalizedUrl/mcp" -ForegroundColor Green
+                        }
+                        else
+                        {
+                            Write-Host "  [Claude Code] MCP 项可能已存在，可按需运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor DarkGray
+                        }
+                    }
+                    catch
+                    {
+                        Write-Host "  [Claude Code] 可手动运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Yellow
+                    }
+                }
+                else
+                {
+                    Write-Host "  [Claude Code] 未检测到 claude CLI，可稍后运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Yellow
+                }
             }
             'codex' {
-                Write-Host "  [Codex] 可参考 $mcpSnippetPath 或运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor Green
+                if ($null -ne (Get-Command 'codex' -ErrorAction SilentlyContinue))
+                {
+                    try
+                    {
+                        & codex mcp add agent-board --url "$normalizedUrl/mcp" 2>$null | Out-Null
+                        if ($LASTEXITCODE -eq 0)
+                        {
+                            Write-Host "  [Codex] 已自动注册 MCP 服务 agent-board => $normalizedUrl/mcp" -ForegroundColor Green
+                        }
+                        else
+                        {
+                            Write-Host "  [Codex] MCP 项可能已存在，可参考 $mcpSnippetPath 或运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor DarkGray
+                        }
+                    }
+                    catch
+                    {
+                        Write-Host "  [Codex] 可参考 $mcpSnippetPath 或手动运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor Yellow
+                    }
+                }
+                else
+                {
+                    Write-Host "  [Codex] 未检测到 codex CLI，可参考 $mcpSnippetPath 手动接入。" -ForegroundColor Yellow
+                }
             }
             default {
                 Write-Warning "  未知 Harness 名称 '$h'，已跳过（支持：antigravity, dsh, paseo, claude-code, codex）。"

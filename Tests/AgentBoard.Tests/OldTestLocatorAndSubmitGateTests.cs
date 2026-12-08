@@ -117,6 +117,7 @@ public sealed class OldTestLocatorAndSubmitGateTests : IDisposable
             ExecutionMode = Enum_ExecutionMode.AutoImplement,
             AutoMerge = false
         };
+        config.VerifyPresets["affected"] = ["dotnet test --filter Affected"];
         string devPrompt = TaskPromptBuilder.BuildInitialPrompt(
             new TaskDetailSnapshot
             {
@@ -130,7 +131,8 @@ public sealed class OldTestLocatorAndSubmitGateTests : IDisposable
             "task/11");
 
         Assert.Contains("同步定位并更新受影响的旧测试", devPrompt);
-        Assert.Contains("verifyPreset=\"affected\"", devPrompt);
+        Assert.Contains("affected", devPrompt);
+        Assert.Contains("board_run_tests", devPrompt);
         Assert.Contains("与测试验证记录", devPrompt);
     }
 

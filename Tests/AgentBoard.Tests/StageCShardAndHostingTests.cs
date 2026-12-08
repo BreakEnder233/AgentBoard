@@ -168,18 +168,37 @@ public sealed class StageCShardAndHostingTests
         }
     }
 
-    private static string FindRepoRoot()
+    private static readonly Lazy<string> SampleRepoRoot = new(CreateSelfContainedSampleRepoRoot);
+
+    private static string FindRepoRoot() => SampleRepoRoot.Value;
+
+    private static string CreateSelfContainedSampleRepoRoot()
     {
-        DirectoryInfo? dir = new(AppContext.BaseDirectory);
-        while (dir is not null)
+        string sampleJsonPath = Path.Combine(AppContext.BaseDirectory, "TestData", "SampleTestAffinity.json");
+        if (!File.Exists(sampleJsonPath))
         {
-            if (File.Exists(Path.Combine(dir.FullName, "Tools", "Testing", "TestAffinity.json")))
-            {
-                return dir.FullName;
-            }
-            dir = dir.Parent;
+            throw new FileNotFoundException($"找不到测试样例配置文件：{sampleJsonPath}");
         }
 
-        throw new DirectoryNotFoundException("找不到包含 Tools/Testing/TestAffinity.json 的工作区根目录。");
+        string tempRepo = Path.Combine(Path.GetTempPath(), $"agentboard-affinity-sample-{Guid.NewGuid():N}");
+        string toolsTestingDir = Path.Combine(tempRepo, "Tools", "Testing");
+        Directory.CreateDirectory(toolsTestingDir);
+        File.Copy(sampleJsonPath, Path.Combine(toolsTestingDir, "TestAffinity.json"), overwrite: true);
+
+        string coreTestsDir = Path.Combine(tempRepo, "Engine", "tests", "GalaxyBox.Core.Tests");
+        Directory.CreateDirectory(coreTestsDir);
+        File.WriteAllText(Path.Combine(coreTestsDir, "GalaxyBox.Core.Tests.csproj"), "<Project />");
+        foreach (string testDir in new[]
+        {
+            "Audio", "Editor", "Husbandry", "Modding", "Content", "Saves", "PostProcess",
+            "Research", "Rpg", "Spatial", "Trees", "Server", "Localization", "Generation"
+        })
+        {
+            string subPath = Path.Combine(coreTestsDir, testDir);
+            Directory.CreateDirectory(subPath);
+            File.WriteAllText(Path.Combine(subPath, $"{testDir}SampleTests.cs"), "// sample");
+        }
+
+        return tempRepo;
     }
 }

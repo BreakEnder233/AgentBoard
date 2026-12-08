@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Adapters.Paseo;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -64,7 +65,6 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
             Assert.Equal(AdapterConsts.ADAPTER_CLAUDE_CODE, doc.RootElement.GetProperty("config").GetProperty("defaultAdapter").GetString());
         }
 
-        // MCP 无仓库状态下 open_agent_board、board_manage_repositories、board_manage_adapter 均须正常可用
         string? openResp = await mcp.HandleJsonRpcAsync(
             """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_agent_board","arguments":{}}}""",
             CancellationToken.None);
@@ -76,7 +76,6 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
             Assert.False(result.GetProperty("structuredContent").GetProperty("hasActiveRepository").GetBoolean());
         }
 
-        // 无仓库时单仓工单工具应返回友好错误而非抛出未处理异常
         string? listTasksResp = await mcp.HandleJsonRpcAsync(
             """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_list_tasks","arguments":{}}}""",
             CancellationToken.None);
@@ -116,12 +115,10 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         Assert.StartsWith(Path.Combine(userHome, "repos"), repoA.DataDirectory, StringComparison.OrdinalIgnoreCase);
         Assert.False(Directory.Exists(Path.Combine(repoAPath, "local", "agent-board")));
 
-        // 在仓库 A 创建工单
         BoardRepositoryContext ctxA = manager.ResolveRequiredContext();
         TaskItem taskA = ctxA.BoardService.CreateTask(new CreateTaskRequest { Title = "Alpha Task 1" });
         Assert.Equal("Alpha Task 1", taskA.Title);
 
-        // 通过 MCP 新建并切换到仓库 B
         string createReq = JsonSerializer.Serialize(new
         {
             jsonrpc = "2.0",
@@ -153,19 +150,16 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         TaskItem taskB = ctxB.BoardService.CreateTask(new CreateTaskRequest { Title = "Beta Task 1" });
         Assert.Equal("Beta Task 1", taskB.Title);
 
-        // 切回仓库 A，确认数据严格隔离互不串扰
         manager.SwitchActiveRepository(repoA.Id);
         Assert.Equal(repoA.Id, manager.GetActiveRepositoryId());
         IReadOnlyList<TaskItem> tasksInA = manager.ResolveRequiredContext().BoardService.ListTasks(new TaskFilterQuery());
         Assert.Single(tasksInA);
         Assert.Equal("Alpha Task 1", tasksInA[0].Title);
 
-        // 指定 repoSelector 可在活跃仓为 A 时精准访问仓库 B
         IReadOnlyList<TaskItem> tasksInB = manager.ResolveRequiredContext(ctxB.RepoId).BoardService.ListTasks(new TaskFilterQuery());
         Assert.Single(tasksInB);
         Assert.Equal("Beta Task 1", tasksInB[0].Title);
 
-        // 移除仓库 B 仅移除登记，不删除磁盘代码目录
         bool removed = await manager.RemoveRepositoryAsync(ctxB.RepoId, force: false);
         Assert.True(removed);
         Assert.True(Directory.Exists(repoBPath));
@@ -187,7 +181,6 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         Directory.CreateDirectory(legacyDataDir);
         File.WriteAllText(Path.Combine(legacyDataDir, BoardCoreConsts.DEFAULT_DATABASE_FILE_NAME), string.Empty);
 
-        // 覆盖一个带显式 defaultAdapter 的仓库与一个未显式配置的仓库
         string explicitAdapterRepo = Path.Combine(_tempRoot, "explicit-repo");
         Directory.CreateDirectory(explicitAdapterRepo);
         File.WriteAllText(
@@ -209,7 +202,6 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
             activate: true);
         Assert.Equal(Path.GetFullPath(legacyDataDir), Path.GetFullPath(legacySummary.DataDirectory));
 
-        // 修改逐用户默认适配器后，未显式配置的项目应自动切换，显式配置的项目保持不变
         manager.UpdateUserPreferences(defaultAdapter: AdapterConsts.ADAPTER_CLAUDE_CODE, defaultModel: "sonnet");
         BoardRepositoryContext legacyCtx = manager.ResolveRequiredContext(legacySummary.Id);
         Assert.Equal(AdapterConsts.ADAPTER_CLAUDE_CODE, legacyCtx.Config.DefaultAdapter);
@@ -227,6 +219,135 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         {
             await ctx.DisposeAsync();
         }
+    }
+
+    // 行为: AgentBoard/多仓库MCP显式repoId防串仓、分仓日志与绝对WorktreeRoot隔离
+    [Fact]
+    public async Task MultiRepoIsolation_McpRepoIdSchema_ScopedLogs_AndRootedWorktreeIsolation()
+    {
+        string userHome = Path.Combine(_tempRoot, "user-home");
+        string sharedWtRoot = Path.Combine(_tempRoot, "shared-worktrees");
+        string repoAPath = Path.Combine(_tempRoot, "repo-a");
+        string repoBPath = Path.Combine(_tempRoot, "repo-b");
+        Directory.CreateDirectory(repoAPath);
+        Directory.CreateDirectory(repoBPath);
+        File.WriteAllText(
+            Path.Combine(repoAPath, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME),
+            $$"""{"repositoryName":"RepoA","worktreeRoot":"{{sharedWtRoot.Replace("\\", "\\\\")}}"}""");
+        File.WriteAllText(
+            Path.Combine(repoBPath, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME),
+            $$"""{"repositoryName":"RepoB","worktreeRoot":"{{sharedWtRoot.Replace("\\", "\\\\")}}"}""");
+
+        // 所有适配器均不可用时，不应按字母序回落到 antigravity
+        (BoardRepositoryManager manager, MultiRepoMcpDispatcher mcp) = CreateManagerAndDispatcher(
+            userHome,
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_ANTIGRAVITY, isAvailable: false),
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, isAvailable: false),
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_CLAUDE_CODE, isAvailable: false));
+        manager.InitializeFromStartup(explicitRepoPath: null);
+        Assert.Equal(AdapterConsts.ADAPTER_PASEO, manager.ResolveEffectiveDefaultAdapter(null));
+
+        string? filesResp = await mcp.HandleJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_get_logs","arguments":{"action":"files"}}}""",
+            CancellationToken.None);
+        Assert.NotNull(filesResp);
+        using (JsonDocument doc = JsonDocument.Parse(filesResp!))
+        {
+            JsonElement res = doc.RootElement.GetProperty("result");
+            Assert.False(res.GetProperty("isError").GetBoolean());
+            Assert.True(res.GetProperty("structuredContent").TryGetProperty("files", out _));
+        }
+
+        string? saveModelResp = await mcp.HandleJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_list_models","arguments":{"action":"save","adapterName":"paseo","modelId":"x"}}}""",
+            CancellationToken.None);
+        Assert.NotNull(saveModelResp);
+        using (JsonDocument doc = JsonDocument.Parse(saveModelResp!))
+        {
+            Assert.True(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+
+        string? toolsResp = await mcp.HandleJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":3,"method":"tools/list"}""",
+            CancellationToken.None);
+        Assert.NotNull(toolsResp);
+        using (JsonDocument doc = JsonDocument.Parse(toolsResp!))
+        {
+            JsonElement tools = doc.RootElement.GetProperty("result").GetProperty("tools");
+            JsonElement runTestsTool = tools.EnumerateArray().First(t => t.GetProperty("name").GetString() == "board_run_tests");
+            Assert.True(runTestsTool.GetProperty("inputSchema").GetProperty("properties").TryGetProperty("repoId", out _));
+            JsonElement submitMergeTool = tools.EnumerateArray().First(t => t.GetProperty("name").GetString() == "board_submit_for_merge");
+            Assert.True(submitMergeTool.GetProperty("inputSchema").GetProperty("properties").TryGetProperty("repoId", out _));
+        }
+
+        BoardRepositorySummary sumA = await manager.AddOrCreateRepositoryAsync(repoAPath, initializeGit: true, createInitialCommit: true, activate: true);
+        BoardRepositorySummary sumB = await manager.AddOrCreateRepositoryAsync(repoBPath, initializeGit: true, createInitialCommit: true, activate: true);
+
+        Assert.NotEqual(sumA.WorktreeRoot, sumB.WorktreeRoot);
+        Assert.Contains(sumA.Id, sumA.WorktreeRoot, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(sumB.Id, sumB.WorktreeRoot, StringComparison.OrdinalIgnoreCase);
+
+        BoardRepositoryContext ctxA = manager.ResolveRequiredContext(sumA.Id);
+        Assert.NotEmpty(ctxA.LogStore.QueryEntries());
+
+        string createInAReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 4,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_create_task",
+                arguments = new { repoId = sumA.Id, title = "Only In Repo A" }
+            }
+        });
+        string? createInAResp = await mcp.HandleJsonRpcAsync(createInAReq, CancellationToken.None);
+        Assert.NotNull(createInAResp);
+        using (JsonDocument doc = JsonDocument.Parse(createInAResp!))
+        {
+            Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+
+        Assert.Single(ctxA.BoardService.ListTasks(new TaskFilterQuery()));
+        Assert.Empty(manager.ResolveRequiredContext(sumB.Id).BoardService.ListTasks(new TaskFilterQuery()));
+
+        string? badRepoResp = await mcp.HandleJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"board_get_snapshot","arguments":{"repoId":"non-existent-repo"}}}""",
+            CancellationToken.None);
+        Assert.NotNull(badRepoResp);
+        using (JsonDocument doc = JsonDocument.Parse(badRepoResp!))
+        {
+            Assert.True(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+
+        foreach (BoardRepositoryContext ctx in manager.GetAllLoadedContexts())
+        {
+            await ctx.DisposeAsync();
+        }
+    }
+
+    // 行为: AgentBoard/Paseo多Provider模型自动发现与非Antigravity默认启动
+    [Fact]
+    public async Task PaseoModelResolver_DiscoversNonAntigravityProvidersAndResolvesLaunchModel()
+    {
+        Queue<PaseoCliResult> responses = new(
+        [
+            new PaseoCliResult(0, """[{"id":"claude","available":true},{"id":"codex","available":true}]""", string.Empty),
+            new PaseoCliResult(0, """[{"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5"}]""", string.Empty),
+            new PaseoCliResult(0, """[{"id":"gpt-5.4","name":"GPT 5.4"}]""", string.Empty)
+        ]);
+        StubPaseoCliRunner runner = new(responses);
+        PaseoModelResolver resolver = new(runner);
+
+        IReadOnlyList<AdapterModelOption> models = await resolver.ForceRefreshModelsAsync(CancellationToken.None);
+
+        Assert.Contains(models, m => m.ModelId == "claude/claude-sonnet-4-5");
+        Assert.Contains(models, m => m.ModelId == "codex/gpt-5.4");
+        Assert.DoesNotContain(models, m => m.ModelId == "pro");
+
+        (string provider, string model) = resolver.ResolveProviderAndModelForLaunch(null);
+        Assert.Equal("claude", provider);
+        Assert.Equal("claude-sonnet-4-5", model);
     }
 
     private static (BoardRepositoryManager Manager, MultiRepoMcpDispatcher Mcp) CreateManagerAndDispatcher(
@@ -271,5 +392,29 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
             Task.FromResult(true);
 
         public string BuildSessionOpenHint(string sessionId) => sessionId;
+    }
+
+    private sealed class StubPaseoCliRunner : IPaseoCliRunner
+    {
+        private readonly Queue<PaseoCliResult> _responses;
+
+        public StubPaseoCliRunner(Queue<PaseoCliResult> responses)
+        {
+            _responses = responses;
+        }
+
+        public bool IsCliInstalled => true;
+        public string? ResolvedCliPath => "paseo";
+        public bool SupportsDirectMultiLineArgs => true;
+
+        public Task<PaseoCliResult> RunAsync(
+            IReadOnlyList<string> arguments,
+            string? workingDirectory,
+            CancellationToken cancellationToken)
+        {
+            return Task.FromResult(_responses.Count > 0
+                ? _responses.Dequeue()
+                : new PaseoCliResult(1, string.Empty, "no stub response"));
+        }
     }
 }

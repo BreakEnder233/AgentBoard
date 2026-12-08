@@ -177,7 +177,7 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
                 : `无仓库模式 · 请在浏览器看板 (${data.serverUrl}) 中添加或新建 Git 仓库`
               : data?.error ?? "正在连接本地 AgentBoard 服务..."}
           </Text>
-          {data?.online && data.repositories.length > 1 ? (
+          {data?.online && data.repositories.length > 0 && (!data.hasActiveRepository || data.repositories.length > 1) ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
               {data.repositories.map((repo) => (
                 <SmallButton
@@ -255,7 +255,7 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
         </View>
       </View>
 
-      {data?.online ? (
+      {data?.online && data.hasActiveRepository ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           <StatCard label="活跃工单" value={String(data.activeTotalTaskCount)} theme={theme} />
           <StatCard

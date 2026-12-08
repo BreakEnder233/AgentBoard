@@ -19,17 +19,26 @@ public sealed class HarnessCapabilitiesAndPromptTests
         TaskDetailSnapshot detail = BuildSampleDetail();
         BoardProjectConfig config = new()
         {
-            RepositoryName = "GalaxyBox",
-            RepositoryRoot = "D:/Workspace/GalaxyBox",
-            BaseBranch = "main"
+            RepositoryId = "sample-repo-12345678",
+            RepositoryName = "SampleRepo",
+            RepositoryRoot = "D:/Workspace/SampleRepo",
+            BaseBranch = "develop",
+            RemoteName = "upstream"
         };
 
+        // 默认不传 PromptProfile 时应回退到通用 Profile（不再绑定 Antigravity），并注入多仓库 repoId。
         string defaultPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1");
-        Assert.Contains("read_file", defaultPrompt);
-        Assert.Contains("WaitMsBeforeAsync=500", defaultPrompt);
-        Assert.Contains("NotificationTimeoutSeconds", defaultPrompt);
-        Assert.Contains("invoke_subagent", defaultPrompt);
-        Assert.Contains("flash_lite", defaultPrompt);
+        Assert.DoesNotContain("invoke_subagent", defaultPrompt);
+        Assert.DoesNotContain("read_file", defaultPrompt);
+        Assert.Contains("repoId=\"sample-repo-12345678\"", defaultPrompt);
+        Assert.Contains("文件读取工具", defaultPrompt);
+
+        string antigravityPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Antigravity);
+        Assert.Contains("read_file", antigravityPrompt);
+        Assert.Contains("WaitMsBeforeAsync=500", antigravityPrompt);
+        Assert.Contains("NotificationTimeoutSeconds", antigravityPrompt);
+        Assert.Contains("invoke_subagent", antigravityPrompt);
+        Assert.Contains("flash_lite", antigravityPrompt);
 
         string paseoPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Paseo);
         Assert.DoesNotContain("invoke_subagent", paseoPrompt);
@@ -51,16 +60,21 @@ public sealed class HarnessCapabilitiesAndPromptTests
             "构建失败",
             "error CS0001",
             Enum_MergeFailureKind.None,
-            HarnessPromptProfile.Generic);
+            HarnessPromptProfile.Generic,
+            config);
         Assert.DoesNotContain("WaitMsBeforeAsync", genericRetry);
         Assert.DoesNotContain("NotificationTimeoutSeconds", genericRetry);
+        Assert.Contains("git fetch upstream", genericRetry);
+        Assert.Contains("git rebase upstream/develop", genericRetry);
+        Assert.Contains("repoId=\"sample-repo-12345678\"", genericRetry);
 
         string paseoRetry = TaskPromptBuilder.BuildMergeRetryPrompt(
             detail.Task,
             "变基冲突",
             "CONFLICT",
             Enum_MergeFailureKind.RebaseConflict,
-            HarnessPromptProfile.Paseo);
+            HarnessPromptProfile.Paseo,
+            config);
         Assert.Contains("若当前运行环境支持 `WaitMsBeforeAsync=500, IsDaemon=false`", paseoRetry);
     }
 
@@ -84,7 +98,7 @@ public sealed class HarnessCapabilitiesAndPromptTests
             Assert.IsAssignableFrom<IConfigurableHarnessAdapter>(agAdapter);
             Assert.False(agAdapter is IModelRefreshableHarnessAdapter);
 
-            IHarnessAdapter paseoAdapter = new PaseoHarnessAdapter(new DummyPaseoCliRunner(), "D:/Workspace/GalaxyBox");
+            IHarnessAdapter paseoAdapter = new PaseoHarnessAdapter(new DummyPaseoCliRunner(), "D:/Workspace/SampleRepo");
             Assert.Equal(AdapterConsts.DISPLAY_NAME_PASEO, paseoAdapter.Capabilities.DisplayName);
             Assert.Equal(Enum_HarnessTransportKind.LocalCli, paseoAdapter.Capabilities.TransportKind);
             Assert.True(paseoAdapter.Capabilities.SupportsLiveProbe);

@@ -123,7 +123,7 @@ export function renderZeroRepoEmptyView(
           <p class="text-muted" style="font-size:12px;margin:0 0 10px;">关联本机已有的代码仓库目录，不会污染该仓库的 Git 工作区。</p>
           <label class="field">
             <span>仓库本地目录路径 *</span>
-            <input id="emptyAddRepoPath" type="text" required placeholder="例如：D:\\Workspace\\my-project" />
+            <input id="emptyAddRepoPath" type="text" required placeholder="例如：C:\Projects\my-app" />
           </label>
           <div class="field-row">
             <label class="field">
@@ -149,7 +149,7 @@ export function renderZeroRepoEmptyView(
           <p class="text-muted" style="font-size:12px;margin:0 0 10px;">自动创建空目录、初始化 Git 并生成初始提交，创建完即可立即派发 Worktree 任务。</p>
           <label class="field">
             <span>新仓库目录路径 *</span>
-            <input id="emptyCreateRepoPath" type="text" required placeholder="例如：D:\\Workspace\\new-app" />
+            <input id="emptyCreateRepoPath" type="text" required placeholder="例如：C:\Projects\new-app" />
           </label>
           <div class="field-row">
             <label class="field">
@@ -363,7 +363,7 @@ export function createRepoManagerModal(
           <div class="field-row">
             <label class="field" style="flex:2;">
               <span>本地仓库目录路径 *</span>
-              <input id="mgrRepoPath" type="text" required placeholder="例如：D:\\Workspace\\another-repo" />
+              <input id="mgrRepoPath" type="text" required placeholder="例如：C:\Projects\another-repo" />
             </label>
             <label class="field" style="flex:1;">
               <span>显示名称（可选）</span>

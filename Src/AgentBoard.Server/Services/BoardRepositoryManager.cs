@@ -254,6 +254,8 @@ public sealed class BoardRepositoryManager : IHostedService
                 int activeCount = 0;
                 int runningCount = 0;
                 int mergeQueuedCount = 0;
+                long? activeMergeTaskId = null;
+                int activeTestCount = 0;
                 string baseBranch = entry.BaseBranch ?? BoardCoreConsts.DEFAULT_BASE_BRANCH;
                 string dataDir = string.Empty;
                 string worktreeRoot = string.Empty;
@@ -267,6 +269,8 @@ public sealed class BoardRepositoryManager : IHostedService
                     activeCount = activeTasks.Count;
                     runningCount = activeTasks.Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Waiting or Enum_TaskStatus.Planning or Enum_TaskStatus.PlanReady);
                     mergeQueuedCount = activeTasks.Count(t => t.Status == Enum_TaskStatus.MergeQueued);
+                    activeMergeTaskId = ctx.RuntimeController.ActiveMergeTaskId;
+                    activeTestCount = ctx.TestQueueService.GetSnapshot().ActiveCount;
                 }
                 else
                 {
@@ -289,6 +293,8 @@ public sealed class BoardRepositoryManager : IHostedService
                     ActiveTaskCount = activeCount,
                     RunningTaskCount = runningCount,
                     MergeQueuedCount = mergeQueuedCount,
+                    ActiveMergeTaskId = activeMergeTaskId,
+                    ActiveTestCount = activeTestCount,
                     AddedAtUtc = entry.AddedAtUtc,
                     LastOpenedAtUtc = entry.LastOpenedAtUtc
                 });
@@ -570,6 +576,15 @@ public sealed class BoardRepositoryManager : IHostedService
             return anyAvailable.Name;
         }
 
+        // 所有内置环境暂未连接时，同样按通用优先序挑选（优先 Paseo / Claude Code / Codex，避免字母序默认落回 antigravity）。
+        foreach (string preferredName in PreferredAdapterOrder)
+        {
+            if (_adapterRegistry.TryResolve(preferredName, out IHarnessAdapter? registered) && registered is not null)
+            {
+                return registered.Name;
+            }
+        }
+
         return allAdapters.FirstOrDefault()?.Name ?? AdapterConsts.ADAPTER_PASEO;
     }
 
@@ -584,6 +599,16 @@ public sealed class BoardRepositoryManager : IHostedService
         if (!string.IsNullOrWhiteSpace(effectiveUser.DefaultModel))
         {
             return effectiveUser.DefaultModel;
+        }
+
+        string effectiveAdapter = ResolveEffectiveDefaultAdapter(projectConfig, effectiveUser);
+        if (_adapterRegistry.TryResolve(effectiveAdapter, out IHarnessAdapter? adapter) && adapter is not null)
+        {
+            string? firstModel = adapter.GetBuiltInModels().FirstOrDefault()?.ModelId;
+            if (!string.IsNullOrWhiteSpace(firstModel))
+            {
+                return firstModel;
+            }
         }
 
         return BoardCoreConsts.DEFAULT_MODEL_NAME;
@@ -636,6 +661,17 @@ public sealed class BoardRepositoryManager : IHostedService
             {
                 projectConfig.WorktreeRoot = entry.WorktreeRootOverride;
                 projectConfig.HasExplicitWorktreeRoot = true;
+            }
+
+            // 防止多个仓库配置相同绝对路径 WorktreeRoot 时互相覆盖 pool-* 与 _merge 槽位。
+            if (Path.IsPathRooted(projectConfig.WorktreeRoot) && !string.IsNullOrWhiteSpace(projectConfig.RepositoryId))
+            {
+                string trimmedRoot = projectConfig.WorktreeRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string leafName = Path.GetFileName(trimmedRoot);
+                if (!string.Equals(leafName, projectConfig.RepositoryId, StringComparison.OrdinalIgnoreCase))
+                {
+                    projectConfig.WorktreeRoot = Path.GetFullPath(Path.Combine(trimmedRoot, projectConfig.RepositoryId));
+                }
             }
 
             // 隔离数据目录解析：项目显式配置 / 兼容旧 local/agent-board / 默认 ~/.agentboard/repos/<repoId>/

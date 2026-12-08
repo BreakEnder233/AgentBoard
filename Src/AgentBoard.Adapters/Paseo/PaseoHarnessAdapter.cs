@@ -119,7 +119,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         string? taskWorkspaceId = await _workspaceCoordinator
             .CreateTaskWorkspaceAsync(repoWorkingDir, request.SessionTitle, cancellationToken)
             .ConfigureAwait(false);
-        (string provider, string model) = PaseoModelResolver.ResolveProviderAndModel(request.Task.Model);
+        (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.Task.Model);
 
         bool useDeferredPromptFile = !_cliRunner.SupportsDirectMultiLineArgs &&
             (request.Prompt.Length > AdapterConsts.PASEO_CMD_PROMPT_SAFE_LENGTH ||

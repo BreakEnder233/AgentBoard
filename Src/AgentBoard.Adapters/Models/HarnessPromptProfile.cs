@@ -17,7 +17,7 @@ public sealed class HarnessPromptProfile
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_ANTIGRAVITY,
         SupportsSubagentDelegation = true,
-        SubagentGuidance = "需要摸底多个陌生模块、通读大型配置/源码文件（如 `content/vanilla/*.json`、`ServerHost.cs`）或排查长日志时，优先委派 `invoke_subagent(TypeName=\"research\", ...)` 返回精简结论，并按调研复杂度显式选用合适的轻量模型档位（如 `flash` / `flash_lite`），避免把整篇大文件塞进主开发会话。",
+        SubagentGuidance = "需要摸底多个陌生模块、通读大型配置/源码文件或排查长日志时，优先委派 `invoke_subagent(TypeName=\"research\", ...)` 返回精简结论，并按调研复杂度显式选用合适的轻量模型档位（如 `flash` / `flash_lite`），避免把整篇大文件塞进主开发会话。",
         WaitCommandGuidance = "立即以非守护后台命令运行返回的等待命令（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）并结束本轮等待",
         IdleNoticeGuidance = "等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮。"
     };

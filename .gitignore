@@ -1,0 +1,19 @@
+# .NET 构建与测试产物
+bin/
+obj/
+TestResults/
+*.user
+*.suo
+
+# Node / 前端依赖与临时文件
+node_modules/
+dist/
+.vite/
+*.log
+
+# 本地运行时与逐用户数据（禁止提交）
+local/
+.agentboard/
+*.db
+*.db-shm
+*.db-wal

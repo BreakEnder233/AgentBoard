@@ -25,7 +25,11 @@ public static class TestStepLabelHelper
             {
                 return "编译 AgentBoard";
             }
-            return "编译 Engine";
+            if (lower.Contains("engine", StringComparison.Ordinal))
+            {
+                return "编译 Engine";
+            }
+            return "编译项目";
         }
 
         if (lower.Contains("dotnet test", StringComparison.Ordinal))

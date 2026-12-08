@@ -39,6 +39,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             config.ResolveTestLogsRootPath(),
             config.LogRetentionDays,
             config.LogMaxFileSizeMb);
+        LogLevel minLogLevel = BoardLogStore.ParseMinLevel(config.LogMinLevel, LogLevel.Information);
+        ILoggerFactory scopedLoggerFactory = new RepoScopedLoggerFactory(loggerFactory, LogStore, minLogLevel);
 
         RuntimeController = new BoardRuntimeController(config, notifier);
 
@@ -89,7 +91,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             BoardService,
             processRunner,
             notifier,
-            loggerFactory.CreateLogger<TestExecutionQueueService>(),
+            scopedLoggerFactory.CreateLogger<TestExecutionQueueService>(),
             TimelineRepository,
             TestQueueStateRepository,
             TestDurationStats);
@@ -126,7 +128,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             GitWorkspaceManager,
             adapterRegistry,
             WakeHub,
-            loggerFactory.CreateLogger<TaskExecutionCoordinator>(),
+            scopedLoggerFactory.CreateLogger<TaskExecutionCoordinator>(),
             TagService,
             CollaborationWaitHub,
             MergeWaitHub,
@@ -153,7 +155,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             PromptProfileResolver,
             AdapterHandler,
             LogStore,
-            loggerFactory.CreateLogger<BoardMcpToolDispatcher>());
+            scopedLoggerFactory.CreateLogger<BoardMcpToolDispatcher>());
 
         _workers =
         [
@@ -161,15 +163,15 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 BoardService,
                 Coordinator,
                 notifier,
-                loggerFactory.CreateLogger<TaskSchedulerBackgroundService>()),
+                scopedLoggerFactory.CreateLogger<TaskSchedulerBackgroundService>()),
             new ScheduledTaskBackgroundService(
                 ScheduledTaskService,
-                loggerFactory.CreateLogger<ScheduledTaskBackgroundService>()),
+                scopedLoggerFactory.CreateLogger<ScheduledTaskBackgroundService>()),
             new MergeQueueBackgroundService(
                 BoardService,
                 Coordinator,
                 notifier,
-                loggerFactory.CreateLogger<MergeQueueBackgroundService>(),
+                scopedLoggerFactory.CreateLogger<MergeQueueBackgroundService>(),
                 TestQueueService,
                 GitWorkspaceManager),
             new ExternalSessionMonitorBackgroundService(
@@ -179,9 +181,16 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 CollaborationWaitHub,
                 MergeWaitHub,
                 TestQueueService,
-                loggerFactory.CreateLogger<ExternalSessionMonitorBackgroundService>(),
+                scopedLoggerFactory.CreateLogger<ExternalSessionMonitorBackgroundService>(),
                 WakeHub)
         ];
+
+        scopedLoggerFactory.CreateLogger<BoardRepositoryContext>().LogInformation(
+            "已初始化仓库上下文 {RepoName}（{RepoId}）| 目录：{RepoPath} | 数据目录：{DataDir}",
+            config.RepositoryName,
+            RepoId,
+            config.RepositoryRoot,
+            config.ResolveDataDirectoryPath());
     }
 
     public string RepoId { get; }

@@ -189,7 +189,7 @@ public sealed class TaskAttachmentTests : IDisposable
         Assert.Contains("## 工单附件与参考图", prompt);
         Assert.Contains("ref_layout.webp", prompt);
         Assert.Contains(detail.Attachments[0].StoragePath, prompt);
-        Assert.Contains("read_file", prompt);
+        Assert.Contains("文件读取工具", prompt);
         Assert.Contains("## 工单信箱未读消息（启动时已附带）", prompt);
         Assert.Contains("hud_tokens.json", prompt);
         Assert.Contains(sent.Attachments[0].StoragePath, prompt);

@@ -155,7 +155,7 @@ export function renderAttachmentGalleryHtml(
               <div class="att-img-meta">
                 <span class="att-name" title="${esc(att.fileName)} (${formatFileSize(att.sizeBytes)})">${esc(att.fileName)}</span>
                 <span class="att-actions">
-                  <button type="button" class="att-icon-btn" data-att-copy-path="${esc(att.id)}" title="复制本地绝对路径（供会话 read_file 读取）">📋</button>
+                  <button type="button" class="att-icon-btn" data-att-copy-path="${esc(att.id)}" title="复制本地绝对路径（供 AI 会话读取）">📋</button>
                   <button type="button" class="att-icon-btn" data-att-download="${esc(att.id)}" title="下载原图">⬇</button>
                   ${canDelete ? `<button type="button" class="att-icon-btn att-icon-danger" data-att-delete="${esc(att.id)}" title="移除附件">✕</button>` : ''}
                 </span>

@@ -83,7 +83,7 @@ public static class TagAndModelApiEndpoints
                 return Results.Ok(saved);
             }));
 
-        app.MapDelete("/api/models/{adapterName}/{modelId}", (
+        app.MapDelete("/api/models/{adapterName}/{**modelId}", (
             string adapterName,
             string modelId,
             HttpContext httpContext,
@@ -91,8 +91,9 @@ public static class TagAndModelApiEndpoints
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                bool removed = ctx.ModelCatalog.DeleteCustomModel(adapterName, modelId);
-                return Results.Ok(new { removed, adapterName, modelId });
+                string decodedModelId = string.Join('/', modelId.Split('/').Select(Uri.UnescapeDataString));
+                bool removed = ctx.ModelCatalog.DeleteCustomModel(adapterName, decodedModelId);
+                return Results.Ok(new { removed, adapterName, modelId = decodedModelId });
             }));
     }
 }

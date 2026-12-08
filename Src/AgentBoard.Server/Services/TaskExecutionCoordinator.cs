@@ -569,7 +569,8 @@ public sealed class TaskExecutionCoordinator
                     failureReason,
                     result.OutputLog,
                     result.FailureKind,
-                    retryProfile);
+                    retryProfile,
+                    _boardService.Config);
                 await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
             }
             else if (updated.Status == Enum_TaskStatus.Failed)

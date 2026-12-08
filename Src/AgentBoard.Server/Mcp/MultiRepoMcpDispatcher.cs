@@ -122,10 +122,15 @@ public sealed class MultiRepoMcpDispatcher
                 return WrapToolSuccess(payload);
             }
 
-            // 2. 看板入口与快照（无仓库模式也必须正常返回，用于展示引导页和切仓器）。
+            // 2. 看板入口与快照（无仓库模式也必须正常返回；若显式指定了不存在的 repoId 则明确报错）。
             if (string.Equals(toolName, "open_agent_board", StringComparison.Ordinal) ||
                 string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal))
             {
+                if (!string.IsNullOrWhiteSpace(repoSelector) && _repoManager.TryGetContext(repoSelector) is null)
+                {
+                    throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
+                }
+
                 TaskFilterQuery? filter = string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal)
                     ? ParseMcpFilter(args)
                     : null;
@@ -136,7 +141,7 @@ public sealed class MultiRepoMcpDispatcher
             // 3. 适配器管理与性能计划（无仓库模式下亦可全局操作）。
             if (string.Equals(toolName, "board_manage_adapter", StringComparison.Ordinal))
             {
-                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
                 BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
                 object payload = await handler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false);
                 return WrapToolSuccess(payload);
@@ -144,7 +149,7 @@ public sealed class MultiRepoMcpDispatcher
 
             if (string.Equals(toolName, "board_manage_antigravity", StringComparison.Ordinal))
             {
-                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
                 BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
                 object payload = await handler.HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false);
                 return WrapToolSuccess(payload);
@@ -158,35 +163,34 @@ public sealed class MultiRepoMcpDispatcher
 
             if (string.Equals(toolName, "board_list_models", StringComparison.Ordinal))
             {
-                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
                 if (ctx is null)
                 {
+                    string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+                    if (action is "save" or "delete")
+                    {
+                        throw new NoActiveRepositoryException("当前未选择任何 Git 仓库，请先添加或切换仓库后再维护自定义模型。");
+                    }
+
                     string? adapterName = McpJsonArgReader.GetString(args, "adapterName");
                     var allModels = BoardSnapshotPayloadBuilder.BuildGlobalModelsByAdapter(_repoManager.AdapterRegistry);
-                    object payload = !string.IsNullOrWhiteSpace(adapterName) && allModels.TryGetValue(adapterName.Trim(), out var one)
-                        ? (object)one
-                        : allModels;
+                    object payload = !string.IsNullOrWhiteSpace(adapterName)
+                        ? new
+                        {
+                            adapterName = adapterName.Trim(),
+                            models = allModels.TryGetValue(adapterName.Trim(), out var one) ? one : []
+                        }
+                        : new { modelsByAdapter = allModels };
                     return WrapToolSuccess(payload);
                 }
             }
 
             if (string.Equals(toolName, "board_get_logs", StringComparison.Ordinal))
             {
-                BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
                 if (ctx is null)
                 {
-                    IReadOnlyList<BoardLogEntry> entries = _repoManager.GlobalLogStore.QueryEntries(
-                        minLevel: McpJsonArgReader.GetString(args, "level"),
-                        category: McpJsonArgReader.GetString(args, "category"),
-                        search: McpJsonArgReader.GetString(args, "search"),
-                        taskId: McpJsonArgReader.GetLong(args, "taskId"),
-                        limit: McpJsonArgReader.GetInt(args, "limit") ?? 200);
-                    return WrapToolSuccess(new
-                    {
-                        logsDirectory = _repoManager.GlobalLogStore.LogsRootPath.Replace('\\', '/'),
-                        count = entries.Count,
-                        entries
-                    });
+                    return WrapToolSuccess(HandleGlobalLogs(args));
                 }
             }
 
@@ -383,20 +387,71 @@ public sealed class MultiRepoMcpDispatcher
         };
     }
 
+    private BoardRepositoryContext? ResolveOptionalOrThrowIfExplicitMissing(string? repoSelector)
+    {
+        if (string.IsNullOrWhiteSpace(repoSelector))
+        {
+            return _repoManager.GetActiveContext();
+        }
+
+        BoardRepositoryContext? ctx = _repoManager.TryGetContext(repoSelector);
+        if (ctx is null)
+        {
+            throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
+        }
+
+        return ctx;
+    }
+
+    private object HandleGlobalLogs(JsonElement args)
+    {
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "recent").Trim().ToLowerInvariant();
+        BoardLogStore store = _repoManager.GlobalLogStore;
+        switch (action)
+        {
+            case "files":
+                return new
+                {
+                    logsDirectory = store.LogsRootPath.Replace('\\', '/'),
+                    testLogsDirectory = store.TestLogsRootPath.Replace('\\', '/'),
+                    files = store.ListLogFiles(McpJsonArgReader.GetString(args, "kind"))
+                };
+
+            case "read_file":
+            {
+                string file = McpJsonArgReader.RequireString(args, "file");
+                string kind = McpJsonArgReader.GetString(args, "kind") ?? "server";
+                int tailLines = McpJsonArgReader.GetInt(args, "tailLines") ?? Core.Constants.BoardCoreConsts.DEFAULT_LOG_TAIL_LINES;
+                (BoardLogFileInfo fileInfo, string content, int totalLines, bool truncated) = store.ReadLogFileTail(kind, file, tailLines);
+                return new { file = fileInfo, content, totalLines, truncated };
+            }
+
+            case "recent":
+            default:
+            {
+                IReadOnlyList<BoardLogEntry> entries = store.QueryEntries(
+                    minLevel: McpJsonArgReader.GetString(args, "level"),
+                    category: McpJsonArgReader.GetString(args, "category"),
+                    search: McpJsonArgReader.GetString(args, "search"),
+                    taskId: McpJsonArgReader.GetLong(args, "taskId"),
+                    limit: McpJsonArgReader.GetInt(args, "limit") ?? Core.Constants.BoardCoreConsts.DEFAULT_LOG_QUERY_LIMIT,
+                    afterId: McpJsonArgReader.GetLong(args, "afterId"));
+                return new
+                {
+                    logsDirectory = store.LogsRootPath.Replace('\\', '/'),
+                    testLogsDirectory = store.TestLogsRootPath.Replace('\\', '/'),
+                    count = entries.Count,
+                    entries
+                };
+            }
+        }
+    }
+
     private static object HandleResourcesList()
     {
         return new
         {
-            resources = new object[]
-            {
-                new
-                {
-                    uri = ServerConsts.MCP_APP_RESOURCE_URI,
-                    name = "AgentBoard 看板视图",
-                    description = "与 Web 版同源的统一 AgentBoard 任务看板（支持多仓库切换、无仓库引导、依赖树、时间线与管理弹窗）",
-                    mimeType = ServerConsts.MCP_APP_MIME_TYPE
-                }
-            }
+            resources = McpToolCatalog.BuildResourceDefinitions()
         };
     }
 

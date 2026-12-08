@@ -196,6 +196,7 @@ public sealed class PaseoHarnessAdapterTests
     {
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
         runner.Enqueue(new PaseoCliResult(0, """{"localDaemon":"ready","listen":"127.0.0.1:6767"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"id":"antigravity","available":true}]""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """[{"id":"gemini-4-neon","name":"Gemini 4 Neon"}]""", string.Empty));
         PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
 

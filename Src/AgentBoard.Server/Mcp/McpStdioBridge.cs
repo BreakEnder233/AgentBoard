@@ -13,7 +13,8 @@ public static class McpStdioBridge
         string serverBaseUrl,
         bool autoStartServer,
         string? autoStartRepoPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? userHomePath = null)
     {
         string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
         using SocketsHttpHandler handler = new()
@@ -31,7 +32,7 @@ public static class McpStdioBridge
 
         if (autoStartServer)
         {
-            await EnsureServerRunningAsync(httpClient, startupLock, normalizedBaseUrl, autoStartRepoPath, cancellationToken).ConfigureAwait(false);
+            await EnsureServerRunningAsync(httpClient, startupLock, normalizedBaseUrl, autoStartRepoPath, userHomePath, cancellationToken).ConfigureAwait(false);
         }
 
         if (await TrySyncAntigravityHandshakeAsync(httpClient, normalizedBaseUrl, cancellationToken).ConfigureAwait(false))
@@ -68,6 +69,7 @@ public static class McpStdioBridge
                 normalizedBaseUrl,
                 autoStartServer,
                 autoStartRepoPath,
+                userHomePath,
                 () => Volatile.Read(ref handshakeState) == 1,
                 () => Volatile.Write(ref handshakeState, 1),
                 () => Volatile.Write(ref handshakeState, 0),
@@ -103,6 +105,7 @@ public static class McpStdioBridge
         string serverBaseUrl,
         bool autoStartServer,
         string? autoStartRepoPath,
+        string? userHomePath,
         Func<bool> isHandshakeDone,
         Action markHandshakeDone,
         Action resetHandshake,
@@ -123,6 +126,7 @@ public static class McpStdioBridge
             requestJson,
             autoStartServer,
             autoStartRepoPath,
+            userHomePath,
             markHandshakeDone,
             resetHandshake,
             cancellationToken).ConfigureAwait(false);
@@ -150,6 +154,7 @@ public static class McpStdioBridge
         string requestJson,
         bool autoStartServer,
         string? autoStartRepoPath,
+        string? userHomePath,
         Action markHandshakeDone,
         Action resetHandshake,
         CancellationToken cancellationToken)
@@ -174,7 +179,7 @@ public static class McpStdioBridge
             catch (HttpRequestException) when (attempt == 0 && autoStartServer)
             {
                 resetHandshake();
-                await EnsureServerRunningAsync(httpClient, startupLock, serverBaseUrl, autoStartRepoPath, cancellationToken).ConfigureAwait(false);
+                await EnsureServerRunningAsync(httpClient, startupLock, serverBaseUrl, autoStartRepoPath, userHomePath, cancellationToken).ConfigureAwait(false);
                 if (await TrySyncAntigravityHandshakeAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
                 {
                     markHandshakeDone();
@@ -209,6 +214,7 @@ public static class McpStdioBridge
         SemaphoreSlim startupLock,
         string serverBaseUrl,
         string? repoPath,
+        string? userHomePath,
         CancellationToken cancellationToken)
     {
         await startupLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -235,6 +241,11 @@ public static class McpStdioBridge
                 "--port",
                 uri.Port.ToString()
             ];
+            if (!string.IsNullOrWhiteSpace(userHomePath))
+            {
+                args.Add("--user-home");
+                args.Add(QuoteArg(userHomePath));
+            }
             if (!string.IsNullOrWhiteSpace(repoPath))
             {
                 args.Add("--repo");
@@ -269,6 +280,11 @@ public static class McpStdioBridge
                 startInfo.ArgumentList.Add(uri.Host);
                 startInfo.ArgumentList.Add("--port");
                 startInfo.ArgumentList.Add(uri.Port.ToString());
+                if (!string.IsNullOrWhiteSpace(userHomePath))
+                {
+                    startInfo.ArgumentList.Add("--user-home");
+                    startInfo.ArgumentList.Add(userHomePath);
+                }
                 if (!string.IsNullOrWhiteSpace(repoPath))
                 {
                     startInfo.ArgumentList.Add("--repo");

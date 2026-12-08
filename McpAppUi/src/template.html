@@ -159,7 +159,7 @@
         </label>
         <div class="field">
           <div class="att-field-head">
-            <span>参考图与文件附件（子会话启动时自动获得本地路径，可用 read_file 读取）</span>
+            <span>参考图与文件附件（子会话启动时自动获得本地路径，可用文件读取工具打开）</span>
             <div class="action-bar">
               <button type="button" id="taskAddImgBtn" class="btn btn-xs">🖼 添加图片</button>
               <button type="button" id="taskAddFileBtn" class="btn btn-xs">📎 添加文件</button>
@@ -337,7 +337,7 @@
           <div class="field-row">
             <label class="field" style="flex:3;min-width:210px;">
               <span>前置检查命令（可选，0 Token 本地运行；留空则按默认模板直接建单）</span>
-              <textarea id="schPrecheckCommand" rows="2" class="mono" maxlength="4000" placeholder="例如：pwsh -File Tools/Check.ps1（输出 { hasIssues, summary, tasks } JSON）"></textarea>
+              <textarea id="schPrecheckCommand" rows="2" class="mono" maxlength="4000" placeholder="例如：pwsh -File scripts/check.ps1（输出 { hasIssues, summary, tasks } JSON）"></textarea>
             </label>
             <label class="field" style="flex:0 0 118px;min-width:105px;">
               <span>检查超时 (秒)</span>

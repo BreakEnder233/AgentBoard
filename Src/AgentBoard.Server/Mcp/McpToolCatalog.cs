@@ -1,10 +1,58 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBoard.Server.Constants;
 
 namespace AgentBoard.Server.Mcp;
 
 public static class McpToolCatalog
 {
+    private static readonly HashSet<string> GlobalOnlyTools = new(StringComparer.Ordinal)
+    {
+        "board_manage_repositories",
+        "board_manage_adapter",
+        "board_manage_antigravity",
+        "board_manage_performance_plans"
+    };
+
     public static IReadOnlyList<object> BuildToolDefinitions()
+    {
+        return AttachRepoIdSchemaProperty(BuildRawToolDefinitions());
+    }
+
+    private static IReadOnlyList<object> AttachRepoIdSchemaProperty(IReadOnlyList<object> rawTools)
+    {
+        List<object> enriched = new(rawTools.Count);
+        foreach (object tool in rawTools)
+        {
+            JsonNode? node = JsonSerializer.SerializeToNode(tool);
+            if (node is JsonObject obj &&
+                obj["name"]?.GetValue<string>() is string toolName &&
+                !GlobalOnlyTools.Contains(toolName) &&
+                obj["inputSchema"] is JsonObject schema)
+            {
+                if (schema["properties"] is not JsonObject props)
+                {
+                    props = new JsonObject();
+                    schema["properties"] = props;
+                }
+
+                if (!props.ContainsKey("repoId"))
+                {
+                    props["repoId"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["description"] = "可选：多仓库模式下的目标仓库 ID（或仓库路径）；并行处理多个仓库时必传，省略时回落到当前活跃仓库"
+                    };
+                }
+            }
+
+            enriched.Add(node ?? tool);
+        }
+
+        return enriched;
+    }
+
+    private static IReadOnlyList<object> BuildRawToolDefinitions()
     {
         Dictionary<string, object> appOnlyMeta = new()
         {

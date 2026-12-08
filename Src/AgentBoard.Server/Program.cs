@@ -19,13 +19,14 @@ if (args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase))
     string serverUrl = ResolveCliServerUrl(args);
     bool autoStart = args.Contains("--auto-start", StringComparer.OrdinalIgnoreCase);
     string? autoStartRepo = ReadArgValue(args, "--repo");
+    string? mcpUserHome = ReadArgValue(args, "--user-home");
     using CancellationTokenSource cts = new();
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         cts.Cancel();
     };
-    int exitCode = await McpStdioBridge.RunAsync(serverUrl, autoStart, autoStartRepo, cts.Token).ConfigureAwait(false);
+    int exitCode = await McpStdioBridge.RunAsync(serverUrl, autoStart, autoStartRepo, cts.Token, mcpUserHome).ConfigureAwait(false);
     Environment.Exit(exitCode);
     return;
 }

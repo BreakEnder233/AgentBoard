@@ -98,7 +98,7 @@ export class McpBoardTransport implements BoardTransport {
     }
 
     if (!connected) {
-      throw new Error('未能连接到 Antigravity 插件宿主，请重新打开面板或刷新 MCP 服务。');
+      throw new Error('未能连接到 MCP App 宿主，请重新打开面板或刷新 MCP 服务。');
     }
 
     const ctx = this.app.getHostContext();

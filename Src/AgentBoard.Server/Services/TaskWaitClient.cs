@@ -17,9 +17,9 @@ public static class TaskWaitClient
                 using HttpResponseMessage response = await httpClient.GetAsync(endpoint, cancellationToken).ConfigureAwait(false);
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Conflict)
                 {
-                    Console.Error.WriteLine($"找不到工单 #{taskId}：{body}");
+                    Console.Error.WriteLine($"工单 #{taskId} 或对应仓库不可用（HTTP {(int)response.StatusCode}）：{body}");
                     return 2;
                 }
 
@@ -97,9 +97,9 @@ public static class TaskWaitClient
                 using HttpResponseMessage response = await httpClient.GetAsync(endpoint, cancellationToken).ConfigureAwait(false);
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Conflict)
                 {
-                    Console.Error.WriteLine($"找不到工单 #{callerTaskId}：{body}");
+                    Console.Error.WriteLine($"工单 #{callerTaskId} 或对应仓库不可用（HTTP {(int)response.StatusCode}）：{body}");
                     return 2;
                 }
 
@@ -212,9 +212,9 @@ public static class TaskWaitClient
                 using HttpResponseMessage response = await httpClient.GetAsync(endpoint, cancellationToken).ConfigureAwait(false);
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Conflict)
                 {
-                    Console.Error.WriteLine($"找不到工单 #{taskId}：{body}");
+                    Console.Error.WriteLine($"工单 #{taskId} 或对应仓库不可用（HTTP {(int)response.StatusCode}）：{body}");
                     return 2;
                 }
 
@@ -288,9 +288,9 @@ public static class TaskWaitClient
                 using HttpResponseMessage response = await httpClient.GetAsync(endpoint, cancellationToken).ConfigureAwait(false);
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Conflict)
                 {
-                    Console.Error.WriteLine($"找不到托管测试运行记录 {runId}：{body}");
+                    Console.Error.WriteLine($"找不到托管测试运行记录 {runId} 或对应仓库不可用（HTTP {(int)response.StatusCode}）：{body}");
                     return 2;
                 }
 

@@ -34,9 +34,9 @@ pwsh -File Tools/AgentBoard/Install.ps1
      1. **创建草稿父单**：调用 `board_create_task(title="<总需求/统筹父单标题>", description="<总体目标、设计文档路径、拆单说明与全部子单完成后的收尾工作>", executionMode="PlanOnly", autoMerge=false, publishImmediately=false, tagIds=[...])` 创建父单 `#P`（草稿状态不占执行槽，也允许随后设置前置依赖与登记原会话）；
      2. **批量创建子单（并按规模分级指定模型，明确测试影响面）**：将拆解出的所有执行工单通过 `board_create_task_batch`（每条填入 `parentTaskId=#P`、`publishImmediately=false`，并设置子单之间的 `dependsOnTempKeys` 与已有工单的 `existingDependencyIds`）或 `board_create_task(parentTaskId=#P, publishImmediately=false, ...)` **统一创建在父单 `#P` 下**，禁止平铺成无父单归属的孤立顶层工单。建单前先调用 `board_list_models(action="list")` 查看可用模型档位，由父会话根据每个子单的复杂度分别指定合适的 `model`（核心引擎/物理/网络架构用高阶档位，文档/内容填充/常规 UI 与小改动用 `flash` 或更轻档位，避免一股脑全上最重模型）；涉及既有系统行为、接口或规则变更的子单，**必须在 `description` 中注明需同步排查并修复的既有测试目录或 `// 行为:` 前缀**；若跨模块大重构会产生跨子单旧测试冲突，应在末尾额外拆一个“跨模块回归测试修复与全量验证”子单（前置依赖相关系统修改子单）；
      3. **将父单的前置依赖设为全部子单**：核对子单编号列表 `[#C1, #C2, ...]`，调用 `board_update_task(taskId=#P, dependencyIds=[#C1, #C2, ...])`（若父单本身还依赖外部前置工单也一并并入）；
-     4. **登记当前设计师会话至父单**：读取当前会话 ID（`$env:ANTIGRAVITY_CONVERSATION_ID` 或系统上下文提供的 `Conversation ID`），调用 `board_bind_wait_session(taskId=#P, sessionId=<当前会话ID>)`（默认 `wakeExistingSession=false`），将原设计会话记录在父单的关联会话列表中，以便归档父单时一并归档；
+     4. **登记当前设计师会话至父单（如运行环境提供会话 ID）**：读取当前会话 ID（例如宿主环境变量或上下文提供的会话标识），调用 `board_bind_wait_session(taskId=#P, sessionId=<当前会话ID>)`（默认 `wakeExistingSession=false`），将原设计会话记录在父单的关联会话列表中，以便归档父单时一并归档；
      5. **发布全部子单与父单**：先逐一调用 `board_publish_task` 发布全部子单 `#C1, #C2, ...`，再调用 `board_publish_task(taskId=#P)`（父单会因前置子单尚未完成自动进入 `Blocked`，不占并发槽）；
-     6. **直接汇报并结束本轮，等待全部子单完成后自动拉起干净的收尾会话**：无需在当前会话挂起数小时的后台 `--wait-task` 进程（避免触发 Antigravity 每 30 分钟空闲提醒消耗大量冷缓存 Token）。向用户简明汇报已派发的父单/子单清单后直接结束本轮即可。当全部子单完成后，AgentBoard 会自动拉起一个轻量化收尾会话 `[#P][收尾]`，将父单目标与所有子单的提交哈希、交付摘要一并注入，并将原设计会话与新收尾会话统一记录在父单下供归档时一并归档；收尾会话完成验收/文档/汇报后调用 `board_complete_task(taskId=#P, summary="...")`（如需改代码合入主干则先 `board_start_implementation` 再 `board_submit_for_merge`）结束父单。
+     6. **直接汇报并结束本轮，等待全部子单完成后自动拉起干净的收尾会话**：无需在当前会话挂起数小时的后台 `--wait-task` 进程（避免触发宿主平台空闲提醒消耗大量冷缓存 Token）。向用户简明汇报已派发的父单/子单清单后直接结束本轮即可。当全部子单完成后，AgentBoard 会自动拉起一个轻量化收尾会话 `[#P][收尾]`，将父单目标与所有子单的提交哈希、交付摘要一并注入，并将原设计会话与新收尾会话统一记录在父单下供归档时一并归档；收尾会话完成验收/文档/汇报后调用 `board_complete_task(taskId=#P, summary="...")`（如需改代码合入主干则先 `board_start_implementation` 再 `board_submit_for_merge`）结束父单。
    - 仅当用户只提出一个独立的单一小任务、不需要拆解也不需要当前会话统筹跟进时，才可直接创建单条顶层工单。
 3. **默认开单与自动派发流程（草稿编排 → 设好依赖 → 全部派发）**：
    - 多个存在先后依赖或父子关系的任务优先调用 `board_create_task_batch`（支持 `tempKey`、`dependsOnTempKeys`、`existingDependencyIds`、`parentTaskId`、`parentTempKey`）。
@@ -77,7 +77,7 @@ pwsh -File Tools/AgentBoard/Install.ps1
    - 当目标完成/失败、收到紧急消息、用户在看板点击“强制唤醒会话”或达到超时上限时，后台进程会立即退出唤醒当前会话，并**固定吐出该工单信箱中所有未读消息**。
 3. **检查子单提交**：调用 `board_inspect_task_commits(taskId)` 查看目标工单的分支提交列表、领先/落后主干数、工作区未提交文件与改动统计。
 4. **工单专属存储空间、文档在线维护与持久化信箱**：
-   - **独立持久存储空间**：每个工单都拥有专属目录 `local/agent-board/task-storage/task-{id}/`（独立于 Git Worktree，**工单归档后永久保留且仍可在看板内完整阅读文档与图片**）。
+   - **独立持久存储空间**：每个工单都拥有专属目录（默认位于 `~/.agentboard/repos/<repoId>/task-storage/task-{id}/`，若项目显式配置了 `dataDirectory` 则位于其下 `task-storage/task-{id}/`；独立于 Git Worktree，**工单归档后永久保留且仍可在看板内完整阅读文档与图片**）。
    - **计划文档与相对路径资源维护**：AI 在制定方案与开发过程中，可将计划文档（如 `plan.md`）、接口变更笔记（如 `docs/api.md`）与截图/示意图（如 `assets/arch.png`）放在工单专属存储空间内。文档里统一使用相对路径引用图片和附带文件（如 `![架构图](./assets/arch.png)`、`[详细接口](./docs/api.md)`），用户在看板点击文档即可直接渲染查看 Markdown、放大图片或跳转子文档。
    - **AI 读写与维护工具（`board_manage_attachments`）**：
      - `action="list"`：列出工单专属存储空间路径 `storageDirPath`、全部文件树 `workspaceFiles`、附件与消息附件；

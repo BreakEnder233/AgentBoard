@@ -129,7 +129,7 @@ export function renderOfflineHtml(serverUrl, reason = '') {
       <h1>无法连接到本地 AgentBoard 服务</h1>
       <p>当前配置地址：<code>${esc(serverUrl)}</code>。请先启动 AgentBoard 看板服务，或通过环境变量 <code>AGENTBOARD_SERVER_URL</code> 指定实际监听地址。</p>
       ${reason ? `<div class="err">连接详情：${esc(reason)}</div>` : ''}
-      <pre>dotnet run --project Tools/AgentBoard/Src/AgentBoard.Server</pre>
+      <pre>pwsh -File Install.ps1</pre>
       <button type="button" onclick="window.location.reload()">立即重试</button>
     </div>
   </div>
