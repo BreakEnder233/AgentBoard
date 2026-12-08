@@ -15,6 +15,7 @@ public sealed class BoardRepositorySummary
     public bool IsGitRepository { get; init; }
     public bool IsLoaded { get; init; }
     public bool IsActive { get; init; }
+    public bool RequireWalkthroughByDefault { get; init; }
     public string? LoadError { get; init; }
     public int ActiveTaskCount { get; init; }
     public int RunningTaskCount { get; init; }

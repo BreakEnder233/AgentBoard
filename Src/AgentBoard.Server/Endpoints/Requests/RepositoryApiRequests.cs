@@ -9,6 +9,14 @@ public sealed class AddRepositoryApiRequest
     public bool InitializeGit { get; set; }
     public bool CreateInitialCommit { get; set; } = true;
     public bool Activate { get; set; } = true;
+    public bool? RequireWalkthrough { get; set; }
+}
+
+public sealed class UpdateRepositorySettingsApiRequest
+{
+    public bool? RequireWalkthrough { get; set; }
+    public string? Name { get; set; }
+    public string? BaseBranch { get; set; }
 }
 
 public sealed class SwitchActiveRepositoryApiRequest

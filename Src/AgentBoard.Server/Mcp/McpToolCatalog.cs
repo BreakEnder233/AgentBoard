@@ -890,8 +890,8 @@ public static class McpToolCatalog
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "list", "add", "create", "switch", "remove", "get_user_config", "update_user_config" }, description = "操作类型（默认 list）" },
-                        repoId = new { type = "string", description = "switch / remove 必填：目标仓库 ID" },
+                        action = new { type = "string", @enum = new[] { "list", "add", "create", "update", "switch", "remove", "get_user_config", "update_user_config" }, description = "操作类型（默认 list）" },
+                        repoId = new { type = "string", description = "update / switch / remove 必填：目标仓库 ID" },
                         path = new { type = "string", description = "add / create 必填：本地仓库目录绝对路径" },
                         name = new { type = "string", description = "add / create 可选：仓库显示名称" },
                         baseBranch = new { type = "string", description = "add / create 可选：默认主分支名（如 main）" },
@@ -899,6 +899,7 @@ public static class McpToolCatalog
                         initializeGit = new { type = "boolean", description = "add 可选：若非 Git 目录是否自动执行 git init（create 模式默认 true）" },
                         createInitialCommit = new { type = "boolean", description = "create 可选：初始化空仓时是否自动创建首个提交以立即支持 worktree（默认 true）" },
                         activate = new { type = "boolean", description = "add / create 可选：登记后是否立即切换为当前活跃仓库（默认 true）" },
+                        requireWalkthrough = new { type = "boolean", description = "add / create / update 可选：仓库级 Walkthrough 开关（默认 false 关闭；开启后该仓库新工单默认强制要求提交 Walkthrough）" },
                         force = new { type = "boolean", description = "remove 可选：仓库仍有执行中任务时是否强制从看板移除（不删除磁盘代码）" },
                         defaultAdapter = new { type = "string", description = "update_user_config 可选：用户默认执行环境（auto / paseo / deepseek-harness / claude-code / codex / antigravity 等）" },
                         defaultModel = new { type = "string", description = "update_user_config 可选：用户默认模型名" },

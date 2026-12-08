@@ -32,6 +32,7 @@ public static class RepositoryApiEndpoints
                     initializeGit: request.InitializeGit,
                     createInitialCommit: request.CreateInitialCommit,
                     activate: request.Activate,
+                    requireWalkthrough: request.RequireWalkthrough,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 return Results.Created($"/api/repos/{summary.Id}", new
                 {
@@ -40,6 +41,25 @@ public static class RepositoryApiEndpoints
                     repositories = manager.ListRepositories()
                 });
             }).ConfigureAwait(false));
+
+        app.MapPut("/api/repos/{repoId}", (
+            string repoId,
+            UpdateRepositorySettingsApiRequest request,
+            BoardRepositoryManager manager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositorySummary updated = manager.UpdateRepositorySettings(
+                    repoId,
+                    requireWalkthrough: request.RequireWalkthrough,
+                    name: request.Name,
+                    baseBranch: request.BaseBranch);
+                return Results.Ok(new
+                {
+                    repository = updated,
+                    activeRepositoryId = manager.GetActiveRepositoryId(),
+                    repositories = manager.ListRepositories()
+                });
+            }));
 
         app.MapPost("/api/repos/{repoId}/activate", (
             string repoId,

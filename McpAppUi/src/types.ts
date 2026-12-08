@@ -407,6 +407,7 @@ export interface BoardRepositorySummary {
   isGitRepository: boolean;
   isLoaded: boolean;
   isActive: boolean;
+  requireWalkthroughByDefault?: boolean;
   loadError?: string | null;
   activeTaskCount: number;
   runningTaskCount: number;
@@ -479,6 +480,7 @@ export interface BoardPayload {
     defaultModel: string;
     autoMergeByDefault: boolean;
     autoPush: boolean;
+    requireWalkthroughByDefault?: boolean;
     defaultWaitTimeoutSeconds: number;
     maxWaitTimeoutSeconds: number;
     verifyPresets: string[];

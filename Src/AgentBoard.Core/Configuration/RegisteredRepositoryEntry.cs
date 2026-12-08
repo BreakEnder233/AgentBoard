@@ -11,6 +11,7 @@ public sealed class RegisteredRepositoryEntry
     public string? BaseBranch { get; set; }
     public string? DataDirectoryOverride { get; set; }
     public string? WorktreeRootOverride { get; set; }
+    public bool? RequireWalkthrough { get; set; }
     public DateTimeOffset AddedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastOpenedAtUtc { get; set; }
 }

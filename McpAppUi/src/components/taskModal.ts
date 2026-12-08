@@ -216,8 +216,10 @@ export function createTaskModal(
     if (!userTouchedPreset && defaultPreset) {
       inPreset.value = defaultPreset;
     }
-    if (!userTouchedWalkthrough && defaultRequireWt !== null) {
-      inRequireWalkthrough.checked = defaultRequireWt;
+    if (!userTouchedWalkthrough) {
+      inRequireWalkthrough.checked = defaultRequireWt !== null
+        ? defaultRequireWt
+        : Boolean(currentBoard?.config?.requireWalkthroughByDefault);
     }
   };
 
@@ -359,6 +361,7 @@ export function createTaskModal(
     inPriority.value = '50';
     inMode.value = 'AutoImplement';
     inAutoMerge.value = boardState.config.autoMergeByDefault ? 'true' : 'false';
+    inRequireWalkthrough.checked = Boolean(boardState.config.requireWalkthroughByDefault);
     inPublish.checked = true;
 
     populateCommon(

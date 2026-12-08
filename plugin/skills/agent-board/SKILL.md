@@ -45,7 +45,7 @@ pwsh -File Tools/AgentBoard/Install.ps1
 4. **标签 vs 父子关系与 Walkthrough 开关**：
    - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型、验证预设或默认 Walkthrough 要求（`defaultRequireWalkthrough`），建单未显式覆盖时会自动继承。
    - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立，看板父单会自动展示其下子单的完成进度条。
-   - **设置 `requireWalkthrough`**：建单（`board_create_task` / `board_create_task_batch`）与改单（`board_update_task`）均可设置 `requireWalkthrough: true|false`。对于功能开发、系统重构、关键缺陷修复和统筹父单，推荐开启 `requireWalkthrough: true`；对于纯临时会话追踪或极微小的一次性杂务可保持关闭。开启后，AI 完成前必须将 Walkthrough 写入工单专属存储空间并登记，否则系统会拦截关闭。
+   - **仓库级 Walkthrough 开关（默认关闭）**：Walkthrough 要求属于**仓库级开关**（默认关闭），由用户在看板「仓库与逐用户配置」或 `board_manage_repositories(action="update", repoId=..., requireWalkthrough=true|false)` 按仓库自行开关。AI 建单时默认不传 `requireWalkthrough` 以尊重用户对该仓库的开关设置，仅在用户明确要求对单条工单覆写时再传入 `true`/`false`。开启后，AI 完成前必须将 Walkthrough 写入工单专属存储空间并登记，否则系统会拦截关闭。
 5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`。
 6. 若希望新工单等待某个**已在运行中的外部会话**，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 创建追踪工单。
 7. 若确需**工单解锁时直接唤醒当前原会话**（仅限短时等待场景）：调用 `board_bind_wait_session(taskId, sessionId, wakeExistingSession=true)`，并在后台运行返回的 `waitCommand`；默认不传 `wakeExistingSession` 时采用“登记原会话 + 自动新开干净收尾会话”模式以彻底省去 30 分钟空闲提醒开销。

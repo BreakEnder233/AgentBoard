@@ -114,7 +114,12 @@ export interface BoardTransport {
     initializeGit?: boolean;
     createInitialCommit?: boolean;
     activate?: boolean;
+    requireWalkthrough?: boolean;
   }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
+  updateRepositorySettings(
+    repoId: string,
+    payload: { requireWalkthrough?: boolean; name?: string; baseBranch?: string }
+  ): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
   switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
   removeRepository(repoId: string, force?: boolean): Promise<RepositoriesListResponse & { removed: boolean }>;
   updateUserConfig(payload: {
@@ -566,9 +571,20 @@ export class WebBoardTransport implements BoardTransport {
     initializeGit?: boolean;
     createInitialCommit?: boolean;
     activate?: boolean;
+    requireWalkthrough?: boolean;
   }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
     return apiJson<RepositoriesListResponse & { repository: BoardRepositorySummary }>('/api/repos', {
       method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  updateRepositorySettings(
+    repoId: string,
+    payload: { requireWalkthrough?: boolean; name?: string; baseBranch?: string }
+  ): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    return apiJson<RepositoriesListResponse & { repository: BoardRepositorySummary }>(`/api/repos/${encodeURIComponent(repoId)}`, {
+      method: 'PUT',
       body: JSON.stringify(payload)
     });
   }

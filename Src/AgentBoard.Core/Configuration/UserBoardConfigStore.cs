@@ -257,7 +257,8 @@ public sealed class UserBoardConfigStore
         string? baseBranch = null,
         string? dataDirectoryOverride = null,
         string? worktreeRootOverride = null,
-        bool setActive = true)
+        bool setActive = true,
+        bool? requireWalkthrough = null)
     {
         string normalizedPath = NormalizeRepositoryPath(repositoryPath);
         lock (_syncRoot)
@@ -286,6 +287,7 @@ public sealed class UserBoardConfigStore
                     BaseBranch = string.IsNullOrWhiteSpace(baseBranch) ? null : baseBranch.Trim(),
                     DataDirectoryOverride = string.IsNullOrWhiteSpace(dataDirectoryOverride) ? null : dataDirectoryOverride.Trim(),
                     WorktreeRootOverride = string.IsNullOrWhiteSpace(worktreeRootOverride) ? null : worktreeRootOverride.Trim(),
+                    RequireWalkthrough = requireWalkthrough,
                     AddedAtUtc = now,
                     LastOpenedAtUtc = setActive ? now : null
                 };
@@ -318,6 +320,11 @@ public sealed class UserBoardConfigStore
                         : worktreeRootOverride.Trim();
                 }
 
+                if (requireWalkthrough.HasValue)
+                {
+                    existing.RequireWalkthrough = requireWalkthrough.Value;
+                }
+
                 if (setActive)
                 {
                     existing.LastOpenedAtUtc = now;
@@ -333,6 +340,43 @@ public sealed class UserBoardConfigStore
             NormalizeConfig(config);
             SaveCore(config);
             return CloneEntry(existing);
+        }
+    }
+
+    public RegisteredRepositoryEntry UpdateRepositorySettings(
+        string repoId,
+        bool? requireWalkthrough = null,
+        string? displayName = null,
+        string? baseBranch = null)
+    {
+        lock (_syncRoot)
+        {
+            UserBoardConfig config = LoadCore();
+            RegisteredRepositoryEntry? target = config.Repositories
+                .FirstOrDefault(r => string.Equals(r.Id, repoId.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (target is null)
+            {
+                throw new KeyNotFoundException($"未找到已登记的仓库：{repoId}");
+            }
+
+            if (requireWalkthrough.HasValue)
+            {
+                target.RequireWalkthrough = requireWalkthrough.Value;
+            }
+
+            if (!string.IsNullOrWhiteSpace(displayName))
+            {
+                target.Name = displayName.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(baseBranch))
+            {
+                target.BaseBranch = baseBranch.Trim();
+            }
+
+            NormalizeConfig(config);
+            SaveCore(config);
+            return CloneEntry(target);
         }
     }
 
@@ -553,6 +597,7 @@ public sealed class UserBoardConfigStore
             BaseBranch = source.BaseBranch,
             DataDirectoryOverride = source.DataDirectoryOverride,
             WorktreeRootOverride = source.WorktreeRootOverride,
+            RequireWalkthrough = source.RequireWalkthrough,
             AddedAtUtc = source.AddedAtUtc,
             LastOpenedAtUtc = source.LastOpenedAtUtc
         };

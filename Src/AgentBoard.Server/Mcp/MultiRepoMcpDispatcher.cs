@@ -253,10 +253,27 @@ public sealed class MultiRepoMcpDispatcher
                     initializeGit: McpJsonArgReader.GetBool(args, "initializeGit") ?? isCreate,
                     createInitialCommit: McpJsonArgReader.GetBool(args, "createInitialCommit") ?? true,
                     activate: McpJsonArgReader.GetBool(args, "activate") ?? true,
+                    requireWalkthrough: McpJsonArgReader.GetBool(args, "requireWalkthrough"),
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 return new
                 {
                     repository = summary,
+                    activeRepositoryId = _repoManager.GetActiveRepositoryId(),
+                    repositories = _repoManager.ListRepositories()
+                };
+            }
+
+            case "update":
+            {
+                string repoId = McpJsonArgReader.RequireString(args, "repoId");
+                BoardRepositorySummary updated = _repoManager.UpdateRepositorySettings(
+                    repoId: repoId,
+                    requireWalkthrough: McpJsonArgReader.GetBool(args, "requireWalkthrough"),
+                    name: McpJsonArgReader.GetString(args, "name"),
+                    baseBranch: McpJsonArgReader.GetString(args, "baseBranch"));
+                return new
+                {
+                    repository = updated,
                     activeRepositoryId = _repoManager.GetActiveRepositoryId(),
                     repositories = _repoManager.ListRepositories()
                 };

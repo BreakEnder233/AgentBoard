@@ -350,6 +350,60 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         Assert.Equal("claude-sonnet-4-5", model);
     }
 
+    // 行为: AgentBoard/仓库级Walkthrough开关默认关闭且按仓库持久化隔离
+    [Fact]
+    public async Task RepoWalkthroughToggle_DefaultsOff_PersistsPerRepo_AndControlsNewTasks()
+    {
+        string userHome = Path.Combine(_tempRoot, "user-home");
+        string repoAPath = Path.Combine(_tempRoot, "wt-repo-a");
+        string repoBPath = Path.Combine(_tempRoot, "wt-repo-b");
+        (BoardRepositoryManager manager, MultiRepoMcpDispatcher mcp) = CreateManagerAndDispatcher(
+            userHome,
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, isAvailable: true));
+        manager.InitializeFromStartup(explicitRepoPath: null);
+
+        BoardRepositorySummary sumA = await manager.AddOrCreateRepositoryAsync(repoAPath, "RepoA", "main", true, true, true, activate: true);
+        BoardRepositorySummary sumB = await manager.AddOrCreateRepositoryAsync(repoBPath, "RepoB", "main", true, true, true, activate: false);
+        Assert.False(sumA.RequireWalkthroughByDefault);
+        Assert.False(sumB.RequireWalkthroughByDefault);
+        Assert.False(manager.ResolveRequiredContext(sumA.Id).BoardService.CreateTask(new CreateTaskRequest { Title = "A-Default" }).RequireWalkthrough);
+
+        string updateReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 20,
+            method = "tools/call",
+            @params = new { name = "board_manage_repositories", arguments = new { action = "update", repoId = sumA.Id, requireWalkthrough = true } }
+        });
+        string? updateResp = await mcp.HandleJsonRpcAsync(updateReq, CancellationToken.None);
+        Assert.NotNull(updateResp);
+        using (JsonDocument doc = JsonDocument.Parse(updateResp!))
+        {
+            Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+
+        Assert.True(manager.ResolveRequiredContext(sumA.Id).Config.RequireWalkthroughByDefault);
+        Assert.True(manager.ResolveRequiredContext(sumA.Id).BoardService.CreateTask(new CreateTaskRequest { Title = "A-Enabled" }).RequireWalkthrough);
+        Assert.False(manager.ResolveRequiredContext(sumB.Id).BoardService.CreateTask(new CreateTaskRequest { Title = "B-StillOff" }).RequireWalkthrough);
+        using (JsonDocument payloadDoc = JsonDocument.Parse(JsonSerializer.Serialize(
+            manager.BuildBoardPayload(null, sumA.Id),
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))))
+        {
+            Assert.True(payloadDoc.RootElement.GetProperty("config").GetProperty("requireWalkthroughByDefault").GetBoolean());
+        }
+
+        UserBoardConfig reloaded = new UserBoardConfigStore(userHome).Load();
+        Assert.Equal(true, reloaded.Repositories.Single(r => r.Id == sumA.Id).RequireWalkthrough);
+        Assert.Null(reloaded.Repositories.Single(r => r.Id == sumB.Id).RequireWalkthrough);
+
+        Assert.False(manager.UpdateRepositorySettings(sumA.Id, requireWalkthrough: false).RequireWalkthroughByDefault);
+        Assert.False(manager.ResolveRequiredContext(sumA.Id).BoardService.CreateTask(new CreateTaskRequest { Title = "A-Disabled" }).RequireWalkthrough);
+        foreach (BoardRepositoryContext ctx in manager.GetAllLoadedContexts())
+        {
+            await ctx.DisposeAsync();
+        }
+    }
+
     private static (BoardRepositoryManager Manager, MultiRepoMcpDispatcher Mcp) CreateManagerAndDispatcher(
         string userHome,
         params IHarnessAdapter[] adapters)

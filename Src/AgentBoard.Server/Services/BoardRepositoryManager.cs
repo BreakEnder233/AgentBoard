@@ -289,6 +289,7 @@ public sealed class BoardRepositoryManager : IHostedService
                     IsGitRepository = isGit,
                     IsLoaded = isLoaded,
                     IsActive = string.Equals(userConfig.ActiveRepositoryId, entry.Id, StringComparison.OrdinalIgnoreCase),
+                    RequireWalkthroughByDefault = ctx?.Config.RequireWalkthroughByDefault ?? (entry.RequireWalkthrough ?? false),
                     LoadError = loadError,
                     ActiveTaskCount = activeCount,
                     RunningTaskCount = runningCount,
@@ -312,6 +313,7 @@ public sealed class BoardRepositoryManager : IHostedService
         bool initializeGit = false,
         bool createInitialCommit = true,
         bool activate = true,
+        bool? requireWalkthrough = null,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -356,7 +358,8 @@ public sealed class BoardRepositoryManager : IHostedService
             fullPath,
             displayName: name,
             baseBranch: detectedBranch ?? desiredBranch,
-            setActive: activate);
+            setActive: activate,
+            requireWalkthrough: requireWalkthrough);
 
         UserBoardConfig userConfig = _userConfigStore.Load();
         BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
@@ -381,6 +384,48 @@ public sealed class BoardRepositoryManager : IHostedService
         _logger.LogInformation("已登记并加载仓库 {RepoName}（{RepoId}）=> {RepoPath}", loadedContext.Config.RepositoryName, entry.Id, fullPath);
 
         return ListRepositories().First(r => string.Equals(r.Id, entry.Id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public BoardRepositorySummary UpdateRepositorySettings(
+        string repoId,
+        bool? requireWalkthrough = null,
+        string? name = null,
+        string? baseBranch = null)
+    {
+        if (string.IsNullOrWhiteSpace(repoId))
+        {
+            throw new ArgumentException("请提供目标仓库 ID。");
+        }
+
+        RegisteredRepositoryEntry updated = _userConfigStore.UpdateRepositorySettings(
+            repoId.Trim(),
+            requireWalkthrough: requireWalkthrough,
+            displayName: name,
+            baseBranch: baseBranch);
+
+        lock (_syncRoot)
+        {
+            if (_contexts.TryGetValue(updated.Id, out BoardRepositoryContext? ctx))
+            {
+                ctx.UpdateRegistrationMetadata(updated);
+                if (updated.RequireWalkthrough.HasValue)
+                {
+                    ctx.Config.RequireWalkthroughByDefault = updated.RequireWalkthrough.Value;
+                }
+                if (!string.IsNullOrWhiteSpace(baseBranch))
+                {
+                    ctx.Config.BaseBranch = baseBranch.Trim();
+                }
+            }
+        }
+
+        _notifier.NotifyChanged($"repository_settings_updated:{updated.Id}");
+        _logger.LogInformation(
+            "已更新仓库配置 {RepoName}（{RepoId}）：RequireWalkthrough={RequireWalkthrough}",
+            updated.Name,
+            updated.Id,
+            updated.RequireWalkthrough);
+        return ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
     }
 
     public BoardRepositorySummary SwitchActiveRepository(string repoId)
@@ -655,6 +700,11 @@ public sealed class BoardRepositoryManager : IHostedService
             if (!projectConfig.HasExplicitBaseBranch && !string.IsNullOrWhiteSpace(entry.BaseBranch))
             {
                 projectConfig.BaseBranch = entry.BaseBranch;
+            }
+
+            if (entry.RequireWalkthrough.HasValue)
+            {
+                projectConfig.RequireWalkthroughByDefault = entry.RequireWalkthrough.Value;
             }
 
             if (!string.IsNullOrWhiteSpace(entry.WorktreeRootOverride))

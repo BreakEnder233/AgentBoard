@@ -549,9 +549,21 @@ export class McpBoardTransport implements BoardTransport {
     initializeGit?: boolean;
     createInitialCommit?: boolean;
     activate?: boolean;
+    requireWalkthrough?: boolean;
   }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
     return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
       action: payload.createDirectory ? 'create' : 'add',
+      ...payload
+    });
+  }
+
+  updateRepositorySettings(
+    repoId: string,
+    payload: { requireWalkthrough?: boolean; name?: string; baseBranch?: string }
+  ): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
+      action: 'update',
+      repoId,
       ...payload
     });
   }
