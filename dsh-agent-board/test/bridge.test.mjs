@@ -1,0 +1,468 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createDshBridge } from '../lib/dsh-bridge.js';
+import { createBridgeRouteHandler, createControlRouteHandlers } from '../lib/bridge-routes.js';
+import { createBoardRegistrar } from '../lib/board-registrar.js';
+import { createUiProxyHandler, rewriteIndexHtml } from '../lib/ui-proxy.js';
+
+/**
+ * 启动临时 HTTP 服务器并自动监听本机随机端口。
+ * @param {(req: http.IncomingMessage, res: http.ServerResponse) => void} handler
+ */
+async function startServer(handler) {
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  return {
+    baseUrl,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+function createMockDshContext() {
+  let seq = 1;
+  const sessions = new Map();
+  const calls = {
+    create: [],
+    rename: [],
+    prompt: [],
+    cancel: [],
+    archive: [],
+    unarchive: [],
+    modelSelect: [],
+    resolveCallConfig: [],
+  };
+
+  const sessionController = {
+    async modelCatalog() {
+      return {
+        groups: [
+          {
+            id: 'deepseek',
+            models: [
+              { id: 'deepseek-chat', name: 'DeepSeek Chat', description: '通用对话模型' },
+              { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', description: '深度推理模型' },
+            ],
+          },
+          {
+            id: 'openai',
+            models: [
+              { id: 'gpt-5', name: 'GPT-5', description: 'Flagship' },
+            ],
+          },
+        ],
+      };
+    },
+    async create(args) {
+      calls.create.push(args);
+      const sessionId = `sess-${seq++}`;
+      sessions.set(sessionId, {
+        sessionId,
+        title: '',
+        running: true,
+        cwd: args.cwd || '',
+        archived: false,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+      return { sessionId };
+    },
+    async resolveAgent(sessionId) {
+      return {
+        agent: {
+          model: {
+            async select(pair) {
+              calls.modelSelect.push({ sessionId, ...pair });
+            },
+          },
+        },
+      };
+    },
+    async rename({ sessionId, title }) {
+      calls.rename.push({ sessionId, title });
+      const item = sessions.get(sessionId);
+      if (item) item.title = title;
+    },
+    async prompt(req) {
+      calls.prompt.push(req);
+    },
+    async state({ sessionId }) {
+      const item = sessions.get(sessionId);
+      if (!item) {
+        const err = new Error(`session/not-found: ${sessionId}`);
+        err.code = 'session/not-found';
+        throw err;
+      }
+      return {
+        running: item.running,
+        title: item.title,
+        updatedAt: item.updatedAt,
+      };
+    },
+    async cancel({ sessionId }) {
+      calls.cancel.push(sessionId);
+      const item = sessions.get(sessionId);
+      if (item) item.running = false;
+    },
+    async list() {
+      return Array.from(sessions.values()).map((s) => ({
+        sessionId: s.sessionId,
+        projections: { values: { title: s.title } },
+      }));
+    },
+  };
+
+  const workspaceRegistry = {
+    async archiveSession(sessionId, opts) {
+      calls.archive.push({ sessionId, opts });
+      const item = sessions.get(sessionId);
+      if (item) item.archived = true;
+    },
+    async unarchiveSession(sessionId) {
+      calls.unarchive.push(sessionId);
+      const item = sessions.get(sessionId);
+      if (item) item.archived = false;
+    },
+  };
+
+  const llm = {
+    async resolveCallConfig(cfg) {
+      calls.resolveCallConfig.push(cfg);
+      return cfg;
+    },
+  };
+
+  const services = { sessionController, workspaceRegistry, llm };
+  const ctx = {
+    get: (k) => services[k] ?? null,
+    logger: { info() {}, warn() {}, error() {} },
+  };
+
+  return { ctx, sessions, calls };
+}
+
+test('bridge-routes: 鉴权拦截与全部 7 个桥接端点行为正确', async () => {
+  const token = 'test-secret-token-123';
+  const { ctx, sessions, calls } = createMockDshContext();
+  const bridge = createDshBridge(ctx);
+  const handler = createBridgeRouteHandler({
+    bridge,
+    authToken: token,
+    getOrigin: () => 'http://127.0.0.1:3080',
+  });
+
+  const server = await startServer(handler);
+  try {
+    const authHeaders = {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    };
+
+    // 未携带令牌应返回 401
+    const unauth = await fetch(`${server.baseUrl}/api/agent-board/bridge/health`);
+    assert.equal(unauth.status, 401);
+
+    // 1. GET /health
+    const healthResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(healthResp.status, 200);
+    const health = await healthResp.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.models.length, 3);
+    assert.equal(health.models[0].modelId, 'deepseek/deepseek-chat');
+
+    // 2. POST /sessions（创建、只传 cwd、选模型、重命名、发 prompt）
+    const createResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        taskId: 42,
+        sessionTitle: '[#42][Dev] 实现功能',
+        prompt: '请完成工单 #42',
+        model: 'deepseek-reasoner',
+        executionMode: 'AutoImplement',
+        worktreePath: 'D:\\Worktree\\t42',
+        tags: ['dev'],
+      }),
+    });
+    assert.equal(createResp.status, 200);
+    const created = await createResp.json();
+    assert.equal(created.sessionId, 'sess-1');
+    assert.equal(created.openHint, 'dsh://session/sess-1');
+    assert.deepEqual(calls.create[0], { cwd: 'D:\\Worktree\\t42' });
+    assert.deepEqual(calls.modelSelect[0], {
+      sessionId: 'sess-1',
+      provider: 'deepseek',
+      model: 'deepseek-reasoner',
+    });
+    assert.equal(calls.rename[0].title, '[#42][Dev] 实现功能');
+    assert.equal(calls.prompt[0].mode, 'queue');
+    assert.equal(calls.prompt[0].content[0].text, '请完成工单 #42');
+
+    // 3. GET /sessions?taskId=42（同时验证内存记录 + DSH list 标题反查）
+    sessions.set('sess-ext', {
+      sessionId: 'sess-ext',
+      title: '[#42][Fix-1] 外部修复会话',
+      running: false,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const listResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions?taskId=42`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(listResp.status, 200);
+    const listed = await listResp.json();
+    assert.deepEqual(listed.sessionIds.sort(), ['sess-1', 'sess-ext']);
+
+    // 4. GET /sessions/<id>（存在 Running / 不存在 404）
+    const statusResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(statusResp.status, 200);
+    const statusData = await statusResp.json();
+    assert.equal(statusData.runState, 'Running');
+    assert.equal(statusData.title, '[#42][Dev] 实现功能');
+
+    const missingResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/non-existent`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(missingResp.status, 404);
+
+    // 5. POST /sessions/<id>/cancel -> 状态变为 Idle
+    const cancelResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/cancel`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(cancelResp.status, 200);
+    assert.deepEqual(await cancelResp.json(), { cancelled: true });
+    const idleResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal((await idleResp.json()).runState, 'Idle');
+
+    // 6. POST /sessions/<id>/archive（归档与取消归档）
+    const archResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/archive`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(archResp.status, 200);
+    assert.deepEqual(await archResp.json(), { archived: true });
+    assert.deepEqual(calls.archive[0], { sessionId: 'sess-1', opts: { stopActivity: true } });
+
+    const unarchResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/archive`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ archived: false }),
+    });
+    assert.equal(unarchResp.status, 200);
+    assert.deepEqual(await unarchResp.json(), { archived: false });
+    assert.equal(calls.unarchive[0], 'sess-1');
+
+    // 7. POST /sessions/<id>/merged（追加 [已合入] 前缀且幂等）
+    const mergedResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/merged`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        taskId: 42,
+        currentTitle: '[#42][Dev] 实现功能',
+        mergedCommitHash: 'abc1234',
+      }),
+    });
+    assert.equal(mergedResp.status, 200);
+    const mergedData = await mergedResp.json();
+    assert.equal(mergedData.merged, true);
+    assert.equal(sessions.get('sess-1').title, '[已合入] [#42][Dev] 实现功能');
+  } finally {
+    await server.close();
+  }
+});
+
+test('board-registrar: 向 mock AgentBoard 注册并在首次失败后自动恢复', async () => {
+  let attempt = 0;
+  let receivedPayload = null;
+  let receivedPath = null;
+
+  const mockBoard = await startServer(async (req, res) => {
+    attempt += 1;
+    receivedPath = req.url;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    receivedPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+
+    if (attempt === 1) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'starting' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ registered: true }));
+  });
+
+  try {
+    const registrar = createBoardRegistrar({
+      serverUrl: mockBoard.baseUrl,
+      adapterName: 'deepseek-harness',
+      displayName: 'DeepSeek Harness',
+      getBridgeBaseUrl: () => 'http://127.0.0.1:3080/api/agent-board/bridge',
+      authToken: 'tok-abc',
+      openHintTemplate: 'dsh://session/{sessionId}',
+      getModels: async () => [{ modelId: 'deepseek/deepseek-chat', displayName: 'DeepSeek Chat', description: '' }],
+      intervalMs: 60_000,
+    });
+
+    const firstOk = await registrar.registerOnce();
+    assert.equal(firstOk, false);
+    assert.equal(registrar.getStatus().registered, false);
+    assert.match(registrar.getStatus().lastError, /503/);
+
+    const secondOk = await registrar.registerOnce();
+    assert.equal(secondOk, true);
+    const status = registrar.getStatus();
+    assert.equal(status.registered, true);
+    assert.equal(status.lastError, null);
+    assert.equal(status.modelCount, 1);
+    assert.equal(receivedPath, '/api/adapters/deepseek-harness/register');
+    assert.equal(receivedPayload.authToken, 'tok-abc');
+    assert.equal(receivedPayload.baseUrl, 'http://127.0.0.1:3080/api/agent-board/bridge');
+
+    // 验证控制面 status 与 reconnect 处理器
+    const controls = createControlRouteHandlers({
+      registrar,
+      getMcpStatus: () => ({ registered: true, error: null }),
+    });
+    const ctrlServer = await startServer((req, res) => {
+      if (req.url === '/api/agent-board/status') return controls.handleStatus(req, res);
+      return controls.handleReconnect(req, res);
+    });
+    try {
+      const st = await (await fetch(`${ctrlServer.baseUrl}/api/agent-board/status`)).json();
+      assert.equal(st.registered, true);
+      assert.equal(st.mcpRegistered, true);
+    } finally {
+      await ctrlServer.close();
+    }
+  } finally {
+    await mockBoard.close();
+  }
+});
+
+test('ui-proxy: 重写 index.html 路径、透明转发 SSE 并在上游离线时返回中文提示页', async () => {
+  // 纯函数路径重写检查
+  const sampleHtml = '<!DOCTYPE html><html><head><title>Board</title></head><body><script src="/app.js"></script></body></html>';
+  const rewritten = rewriteIndexHtml(sampleHtml);
+  assert.ok(rewritten.includes('src="/api/agent-board/ui/app.js"'));
+  assert.ok(rewritten.includes('data-dsh-agent-board-proxy="1"'));
+  assert.ok(rewritten.includes('window.EventSource'));
+
+  // 上游在线代理检查
+  const upstream = await startServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(sampleHtml);
+      return;
+    }
+    if (req.url === '/app.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end('console.log("board");');
+      return;
+    }
+    if (req.url === '/api/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('event: board\ndata: {"ok":true}\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const proxyOnline = await startServer(createUiProxyHandler({ serverUrl: upstream.baseUrl }));
+  try {
+    const htmlResp = await fetch(`${proxyOnline.baseUrl}/api/agent-board/ui/`);
+    assert.equal(htmlResp.status, 200);
+    const htmlText = await htmlResp.text();
+    assert.ok(htmlText.includes('src="/api/agent-board/ui/app.js"'));
+
+    const jsResp = await fetch(`${proxyOnline.baseUrl}/api/agent-board/ui/app.js`);
+    assert.equal(jsResp.status, 200);
+    assert.equal(await jsResp.text(), 'console.log("board");');
+
+    const sseResp = await fetch(`${proxyOnline.baseUrl}/api/agent-board/ui/api/events`);
+    assert.equal(sseResp.status, 200);
+    assert.match(sseResp.headers.get('content-type') || '', /text\/event-stream/);
+    assert.match(await sseResp.text(), /event: board/);
+  } finally {
+    await proxyOnline.close();
+    await upstream.close();
+  }
+
+  // 上游离线降级页面检查（使用已关闭的端口）
+  const proxyOffline = await startServer(createUiProxyHandler({ serverUrl: upstream.baseUrl }));
+  try {
+    const offlineResp = await fetch(`${proxyOffline.baseUrl}/api/agent-board/ui/`);
+    assert.equal(offlineResp.status, 503);
+    const offlineHtml = await offlineResp.text();
+    assert.ok(offlineHtml.includes('无法连接到本地 AgentBoard 服务'));
+    assert.ok(offlineHtml.includes('立即重试'));
+  } finally {
+    await proxyOffline.close();
+  }
+});
+
+test('index: apply(ctx) 仅顶层注入 webServer、注册路由与子作用域 MCP 且卸载自动清理', async () => {
+  const plugin = await import('../lib/index.js');
+  assert.equal(plugin.name, 'dsh-agent-board');
+  assert.deepEqual(plugin.inject, ['webServer']);
+
+  const registeredRoutes = [];
+  let disposedRouteCount = 0;
+  const mcpCalls = [];
+  const cleanups = [];
+
+  const mockCtx = {
+    webServer: {
+      getOrigin: () => 'http://127.0.0.1:3080',
+      register(route) {
+        registeredRoutes.push(route);
+        return () => {
+          disposedRouteCount += 1;
+        };
+      },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+    get: () => null,
+    effect(fn) {
+      const dispose = fn();
+      if (typeof dispose === 'function') cleanups.push(dispose);
+    },
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps.includes('mcpManager')) {
+        cb({
+          mcpManager: {
+            register(name, opts) {
+              mcpCalls.push({ name, opts });
+              return () => {};
+            },
+          },
+          effect(fn) {
+            const dispose = fn();
+            if (typeof dispose === 'function') cleanups.push(dispose);
+          },
+        });
+      }
+    },
+  };
+
+  plugin.apply(mockCtx);
+  assert.equal(registeredRoutes.length, 5);
+  assert.equal(mcpCalls.length, 1);
+  assert.equal(mcpCalls[0].name, 'agent-board');
+  assert.equal(mcpCalls[0].opts.transport, 'streamable-http');
+  assert.match(mcpCalls[0].opts.url, /\/mcp$/);
+
+  for (const fn of cleanups) fn();
+  assert.equal(disposedRouteCount, 5);
+});
+

@@ -1,0 +1,477 @@
+import crypto from 'node:crypto';
+import { DEFAULT_OPEN_HINT_TEMPLATE, MERGED_TITLE_PREFIX } from './config.js';
+
+/**
+ * 安全获取 DSH 运行时服务（避免顶层 inject 强依赖导致插件启动阻塞）。
+ * @param {any} ctx
+ * @param {string} key
+ */
+function getService(ctx, key) {
+  try {
+    if (typeof ctx?.get === 'function') {
+      return ctx.get(key) ?? null;
+    }
+    return ctx?.[key] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 写入日志，兼容不同 DSH 版本的 logger 结构。
+ * @param {any} ctx
+ * @param {'info'|'warn'|'error'|'debug'} level
+ * @param {string} message
+ */
+function logMessage(ctx, level, message) {
+  try {
+    const fn = ctx?.logger?.[level];
+    if (typeof fn === 'function') {
+      fn.call(ctx.logger, message);
+    }
+  } catch {
+    // 忽略日志输出异常
+  }
+}
+
+/**
+ * 判断错误是否代表“会话不存在”。
+ * @param {any} err
+ * @returns {boolean}
+ */
+export function isSessionNotFoundError(err) {
+  if (!err) return false;
+  if (err.code === 'session/not-found' || err.statusCode === 404) return true;
+  const msg = String(err.message || err).toLowerCase();
+  return msg.includes('session/not-found') || msg.includes('not found');
+}
+
+/**
+ * 将 DSH modelCatalog() 返回值展平为去重后的模型列表。
+ * @param {any} catalog
+ * @returns {Array<{ modelId: string, displayName: string, description: string, provider: string, model: string }>}
+ */
+export function flattenModelCatalog(catalog) {
+  const results = [];
+  const seen = new Set();
+
+  const groups = Array.isArray(catalog?.groups)
+    ? catalog.groups
+    : Array.isArray(catalog)
+      ? catalog
+      : [];
+
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') continue;
+    const providerId = String(group.id || group.provider || '').trim();
+    const models = Array.isArray(group.models) ? group.models : [];
+
+    for (const item of models) {
+      if (!item || typeof item !== 'object') continue;
+      const rawModelId = String(item.id || item.model || '').trim();
+      if (!rawModelId) continue;
+
+      const fullId = providerId && !rawModelId.startsWith(`${providerId}/`)
+        ? `${providerId}/${rawModelId}`
+        : rawModelId;
+
+      if (seen.has(fullId)) continue;
+      seen.add(fullId);
+
+      const slashIdx = fullId.indexOf('/');
+      const resolvedProvider = providerId || (slashIdx > 0 ? fullId.slice(0, slashIdx) : '');
+      const resolvedModel = slashIdx > 0 ? fullId.slice(slashIdx + 1) : rawModelId;
+
+      results.push({
+        modelId: fullId,
+        displayName: String(item.name || item.displayName || rawModelId).trim(),
+        description: String(item.description || '').trim(),
+        provider: resolvedProvider,
+        model: resolvedModel,
+      });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * 根据请求的模型标识（支持 "provider/model" 或裸 "modelId"）从目录匹配目标模型。
+ * @param {string} requested
+ * @param {Array<{ modelId: string, displayName: string, provider: string, model: string }>} flattenedModels
+ * @returns {{ provider: string, model: string } | null}
+ */
+export function resolveRequestedModel(requested, flattenedModels) {
+  const trimmed = typeof requested === 'string' ? requested.trim() : '';
+  if (!trimmed) return null;
+
+  const exact = flattenedModels.find((m) => m.modelId === trimmed);
+  if (exact && exact.provider && exact.model) {
+    return { provider: exact.provider, model: exact.model };
+  }
+
+  const slashIdx = trimmed.indexOf('/');
+  if (slashIdx > 0) {
+    const reqProvider = trimmed.slice(0, slashIdx).trim();
+    const reqModel = trimmed.slice(slashIdx + 1).trim();
+    const byPair = flattenedModels.find(
+      (m) => m.provider === reqProvider && (m.model === reqModel || m.modelId === trimmed),
+    );
+    if (byPair) {
+      return { provider: byPair.provider, model: byPair.model };
+    }
+    if (reqProvider && reqModel) {
+      return { provider: reqProvider, model: reqModel };
+    }
+  }
+
+  const byBareId = flattenedModels.find((m) => m.model === trimmed || m.displayName === trimmed);
+  if (byBareId && byBareId.provider && byBareId.model) {
+    return { provider: byBareId.provider, model: byBareId.model };
+  }
+
+  return null;
+}
+
+/**
+ * 构建会话打开提示链接。
+ * @param {string} sessionId
+ * @param {string} [template]
+ * @returns {string}
+ */
+export function buildOpenHint(sessionId, template = DEFAULT_OPEN_HINT_TEMPLATE) {
+  return template.replace('{sessionId}', String(sessionId || '').trim());
+}
+
+/**
+ * 创建 DeepSeek Harness 运行时桥接服务。
+ * @param {any} ctx
+ * @param {{ openHintTemplate?: string }} [options]
+ */
+export function createDshBridge(ctx, options = {}) {
+  const openHintTemplate = options.openHintTemplate || DEFAULT_OPEN_HINT_TEMPLATE;
+  /** @type {Map<string, Set<string>>} */
+  const taskSessions = new Map();
+  /** @type {Map<string, { taskId?: string, title?: string, updatedAt: string }>} */
+  const sessionMeta = new Map();
+
+  function requireSessionController() {
+    const controller = getService(ctx, 'sessionController');
+    if (!controller) {
+      const err = new Error('DSH sessionController 服务尚未就绪');
+      err.statusCode = 503;
+      throw err;
+    }
+    return controller;
+  }
+
+  function recordTaskSession(taskId, sessionId, title) {
+    const key = taskId !== undefined && taskId !== null && String(taskId).trim() !== ''
+      ? String(taskId).trim()
+      : null;
+    if (key) {
+      let bucket = taskSessions.get(key);
+      if (!bucket) {
+        bucket = new Set();
+        taskSessions.set(key, bucket);
+      }
+      bucket.add(sessionId);
+    }
+    sessionMeta.set(sessionId, {
+      taskId: key ?? sessionMeta.get(sessionId)?.taskId,
+      title: title || sessionMeta.get(sessionId)?.title || '',
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * 查询可用模型列表，用于注册和健康检查。
+   */
+  async function listModels() {
+    const controller = getService(ctx, 'sessionController');
+    if (!controller || typeof controller.modelCatalog !== 'function') {
+      return [];
+    }
+    try {
+      const catalog = await controller.modelCatalog();
+      return flattenModelCatalog(catalog).map(({ modelId, displayName, description }) => ({
+        modelId,
+        displayName,
+        description,
+      }));
+    } catch (err) {
+      logMessage(ctx, 'warn', `[dsh-agent-board] 获取模型目录失败：${err?.message || err}`);
+      return [];
+    }
+  }
+
+  /**
+   * 为指定会话设置专属模型（不修改全局默认模型），失败时安全降级。
+   * @param {any} controller
+   * @param {string} sessionId
+   * @param {string} requestedModel
+   */
+  async function trySelectSessionModel(controller, sessionId, requestedModel) {
+    if (!requestedModel || typeof requestedModel !== 'string' || !requestedModel.trim()) {
+      return;
+    }
+    try {
+      const catalog = typeof controller.modelCatalog === 'function'
+        ? await controller.modelCatalog()
+        : null;
+      const flattened = flattenModelCatalog(catalog);
+      const target = resolveRequestedModel(requestedModel, flattened);
+      if (!target) {
+        logMessage(ctx, 'warn', `[dsh-agent-board] 未在模型目录中匹配到 "${requestedModel}"，保持默认模型`);
+        return;
+      }
+
+      const llm = getService(ctx, 'llm');
+      if (llm && typeof llm.resolveCallConfig === 'function') {
+        await llm.resolveCallConfig({ provider: target.provider, model: target.model });
+      }
+
+      if (typeof controller.resolveAgent === 'function') {
+        const resolved = await controller.resolveAgent(sessionId);
+        if (typeof resolved?.agent?.model?.select === 'function') {
+          await resolved.agent.model.select({ provider: target.provider, model: target.model });
+        }
+      }
+    } catch (err) {
+      logMessage(ctx, 'warn', `[dsh-agent-board] 设置会话专属模型 "${requestedModel}" 失败，已降级使用默认模型：${err?.message || err}`);
+    }
+  }
+
+  /**
+   * 创建并启动一个 DSH 会话。
+   * @param {any} payload
+   */
+  async function createSession(payload = {}) {
+    const controller = requireSessionController();
+    const {
+      taskId,
+      sessionTitle,
+      prompt,
+      model,
+      worktreePath,
+    } = payload;
+
+    // DSH 约束：workspaceId 与 cwd 只能二选一，这里仅在有 worktreePath 时传 cwd
+    const createArgs = typeof worktreePath === 'string' && worktreePath.trim()
+      ? { cwd: worktreePath.trim() }
+      : {};
+
+    const created = await controller.create(createArgs);
+    const sessionId = String(created?.sessionId || created?.id || '').trim();
+    if (!sessionId) {
+      const err = new Error('DSH 创建会话未返回有效的 sessionId');
+      err.statusCode = 502;
+      throw err;
+    }
+
+    const finalTitle = typeof sessionTitle === 'string' ? sessionTitle.trim() : '';
+    recordTaskSession(taskId, sessionId, finalTitle);
+
+    await trySelectSessionModel(controller, sessionId, model);
+
+    if (finalTitle && typeof controller.rename === 'function') {
+      try {
+        await controller.rename({ sessionId, title: finalTitle });
+      } catch (err) {
+        logMessage(ctx, 'warn', `[dsh-agent-board] 重命名会话 ${sessionId} 失败：${err?.message || err}`);
+      }
+    }
+
+    if (typeof prompt === 'string' && prompt.trim() && typeof controller.prompt === 'function') {
+      await controller.prompt({
+        requestId: crypto.randomUUID(),
+        sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text: prompt }],
+      });
+    }
+
+    return {
+      sessionId,
+      sessionTitle: finalTitle || sessionId,
+      openHint: buildOpenHint(sessionId, openHintTemplate),
+    };
+  }
+
+  /**
+   * 查询单个会话运行状态。找不到会话时抛出 statusCode=404。
+   * @param {string} sessionId
+   */
+  async function getSessionStatus(sessionId) {
+    const controller = requireSessionController();
+    const id = String(sessionId || '').trim();
+    if (!id) {
+      const err = new Error('缺少 sessionId');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let state;
+    try {
+      state = await controller.state({ sessionId: id });
+    } catch (err) {
+      if (isSessionNotFoundError(err)) {
+        const notFound = new Error(`会话不存在：${id}`);
+        notFound.statusCode = 404;
+        throw notFound;
+      }
+      throw err;
+    }
+
+    if (!state) {
+      const notFound = new Error(`会话不存在：${id}`);
+      notFound.statusCode = 404;
+      throw notFound;
+    }
+
+    const cached = sessionMeta.get(id);
+    const runState = state.running ? 'Running' : 'Idle';
+    const title = state.title
+      || state.projections?.values?.title
+      || cached?.title
+      || id;
+    const summary = state.summary
+      || (state.running ? 'DeepSeek Harness 正在执行中' : 'DeepSeek Harness 空闲');
+    const updateTimeUtc = state.updatedAt || state.updateTimeUtc || cached?.updatedAt || new Date().toISOString();
+
+    return {
+      runState,
+      title,
+      summary,
+      openHint: buildOpenHint(id, openHintTemplate),
+      updateTimeUtc,
+    };
+  }
+
+  /**
+   * 取消正在执行的会话。
+   * @param {string} sessionId
+   */
+  async function cancelSession(sessionId) {
+    const controller = requireSessionController();
+    const id = String(sessionId || '').trim();
+    await controller.cancel({ sessionId: id });
+    return { cancelled: true };
+  }
+
+  /**
+   * 归档或取消归档会话。
+   * @param {string} sessionId
+   * @param {boolean} archived
+   */
+  async function archiveSession(sessionId, archived) {
+    const registry = getService(ctx, 'workspaceRegistry');
+    if (!registry) {
+      const err = new Error('DSH workspaceRegistry 服务尚未就绪');
+      err.statusCode = 503;
+      throw err;
+    }
+    const id = String(sessionId || '').trim();
+    const shouldArchive = Boolean(archived);
+    if (shouldArchive) {
+      await registry.archiveSession(id, { stopActivity: true });
+    } else {
+      await registry.unarchiveSession(id);
+    }
+    return { archived: shouldArchive };
+  }
+
+  /**
+   * 根据工单编号反查全部关联会话 ID（内存索引 + DSH 会话列表标题匹配）。
+   * @param {string | number} taskId
+   */
+  async function listTaskSessions(taskId) {
+    const key = String(taskId ?? '').trim();
+    const resultSet = new Set();
+
+    if (key && taskSessions.has(key)) {
+      for (const sid of taskSessions.get(key)) {
+        resultSet.add(sid);
+      }
+    }
+
+    const controller = getService(ctx, 'sessionController');
+    if (key && controller && typeof controller.list === 'function') {
+      try {
+        const listed = await controller.list({});
+        const items = Array.isArray(listed)
+          ? listed
+          : Array.isArray(listed?.items)
+            ? listed.items
+            : Array.isArray(listed?.sessions)
+              ? listed.sessions
+              : [];
+        const needle = `[#${key}]`;
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          const sid = String(item.sessionId || item.id || '').trim();
+          const title = String(item.projections?.values?.title || item.title || '');
+          if (sid && title.includes(needle)) {
+            resultSet.add(sid);
+          }
+        }
+      } catch (err) {
+        logMessage(ctx, 'warn', `[dsh-agent-board] 列举会话失败：${err?.message || err}`);
+      }
+    }
+
+    return { sessionIds: Array.from(resultSet) };
+  }
+
+  /**
+   * 标记会话已合入：为标题追加 "[已合入] " 前缀。
+   * @param {string} sessionId
+   * @param {{ taskId?: number | string, currentTitle?: string, mergedCommitHash?: string }} [payload]
+   */
+  async function markSessionMerged(sessionId, payload = {}) {
+    const id = String(sessionId || '').trim();
+    const controller = getService(ctx, 'sessionController');
+    const cached = sessionMeta.get(id);
+
+    let baseTitle = typeof payload.currentTitle === 'string' ? payload.currentTitle.trim() : '';
+    if (!baseTitle && cached?.title) {
+      baseTitle = cached.title;
+    }
+    if (!baseTitle && controller && typeof controller.state === 'function') {
+      try {
+        const st = await controller.state({ sessionId: id });
+        baseTitle = String(st?.title || st?.projections?.values?.title || '').trim();
+      } catch {
+        // 忽略读取失败，退回默认标题
+      }
+    }
+    if (!baseTitle) {
+      baseTitle = payload.taskId ? `[#${payload.taskId}]` : id;
+    }
+
+    const nextTitle = baseTitle.startsWith(MERGED_TITLE_PREFIX) || baseTitle.startsWith('[已合入]')
+      ? baseTitle
+      : `${MERGED_TITLE_PREFIX}${baseTitle}`;
+
+    if (controller && typeof controller.rename === 'function') {
+      try {
+        await controller.rename({ sessionId: id, title: nextTitle });
+      } catch (err) {
+        logMessage(ctx, 'warn', `[dsh-agent-board] 标记合入重命名 ${id} 失败：${err?.message || err}`);
+      }
+    }
+
+    recordTaskSession(payload.taskId ?? cached?.taskId, id, nextTitle);
+    return { merged: true, title: nextTitle };
+  }
+
+  return {
+    listModels,
+    createSession,
+    getSessionStatus,
+    cancelSession,
+    archiveSession,
+    listTaskSessions,
+    markSessionMerged,
+  };
+}

@@ -1,0 +1,156 @@
+import { BRIDGE_PREFIX } from './config.js';
+import { isAuthorizedBearer, parseRequestUrl, readJsonBody, sendJson } from './http-utils.js';
+
+/**
+ * 去除前缀得到桥接子路径（始终以 "/" 开头）。
+ * @param {string} pathname
+ * @param {string} prefix
+ * @returns {string}
+ */
+function extractSubPath(pathname, prefix) {
+  if (pathname === prefix) return '/';
+  if (pathname.startsWith(`${prefix}/`)) {
+    return pathname.slice(prefix.length) || '/';
+  }
+  return pathname;
+}
+
+/**
+ * 创建 /api/agent-board/bridge/* 路由处理器（覆盖全部 7 个远程桥接端点）。
+ * @param {{
+ *   bridge: ReturnType<import('./dsh-bridge.js').createDshBridge>,
+ *   authToken: string,
+ *   prefix?: string,
+ *   getOrigin?: () => string,
+ * }} options
+ */
+export function createBridgeRouteHandler(options) {
+  const {
+    bridge,
+    authToken,
+    prefix = BRIDGE_PREFIX,
+    getOrigin = () => 'http://127.0.0.1',
+  } = options;
+
+  return async function handleBridgeRequest(req, res) {
+    if (!isAuthorizedBearer(req, authToken)) {
+      sendJson(res, 401, { error: '未授权：缺少或无效的 Bearer 令牌' });
+      return;
+    }
+
+    const method = String(req.method || 'GET').toUpperCase();
+    const url = parseRequestUrl(req);
+    const subPath = extractSubPath(url.pathname, prefix).replace(/\/+$/, '') || '/';
+
+    try {
+      // 1. GET /health
+      if (method === 'GET' && subPath === '/health') {
+        const models = await bridge.listModels();
+        sendJson(res, 200, {
+          ok: true,
+          statusSummary: `已连接 DeepSeek Harness Desktop（${getOrigin()}，${models.length} 个模型）`,
+          models,
+        });
+        return;
+      }
+
+      // 2. POST /sessions
+      if (method === 'POST' && subPath === '/sessions') {
+        const body = await readJsonBody(req);
+        const result = await bridge.createSession(body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 3. GET /sessions?taskId=<id>
+      if (method === 'GET' && subPath === '/sessions') {
+        const taskId = url.searchParams.get('taskId') || '';
+        const result = await bridge.listTaskSessions(taskId);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 匹配 /sessions/<sessionId> 及其子动作
+      if (subPath.startsWith('/sessions/')) {
+        const rest = subPath.slice('/sessions/'.length);
+        const segments = rest.split('/').filter(Boolean);
+        if (segments.length === 0) {
+          sendJson(res, 404, { error: '未找到匹配的桥接接口' });
+          return;
+        }
+
+        let sessionId;
+        try {
+          sessionId = decodeURIComponent(segments[0]);
+        } catch {
+          sendJson(res, 400, { error: '无效的 sessionId 编码' });
+          return;
+        }
+
+        // 4. GET /sessions/<sessionId>
+        if (method === 'GET' && segments.length === 1) {
+          const status = await bridge.getSessionStatus(sessionId);
+          sendJson(res, 200, status);
+          return;
+        }
+
+        // 5. POST /sessions/<sessionId>/cancel
+        if (method === 'POST' && segments.length === 2 && segments[1] === 'cancel') {
+          const result = await bridge.cancelSession(sessionId);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // 6. POST /sessions/<sessionId>/archive
+        if (method === 'POST' && segments.length === 2 && segments[1] === 'archive') {
+          const body = await readJsonBody(req);
+          const archived = body?.archived !== undefined ? Boolean(body.archived) : true;
+          const result = await bridge.archiveSession(sessionId, archived);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        // 7. POST /sessions/<sessionId>/merged
+        if (method === 'POST' && segments.length === 2 && segments[1] === 'merged') {
+          const body = await readJsonBody(req);
+          const result = await bridge.markSessionMerged(sessionId, body || {});
+          sendJson(res, 200, result);
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: `未找到桥接路由：${method} ${subPath}` });
+    } catch (err) {
+      const statusCode = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      sendJson(res, statusCode, {
+        error: err?.message || '桥接请求执行失败',
+      });
+    }
+  };
+}
+
+/**
+ * 创建 /api/agent-board/status 与 /api/agent-board/reconnect 处理器。
+ * @param {{ registrar: any, getMcpStatus: () => { registered: boolean, error: string | null } }} options
+ */
+export function createControlRouteHandlers({ registrar, getMcpStatus }) {
+  function buildSnapshot() {
+    const reg = registrar.getStatus();
+    const mcp = getMcpStatus();
+    return {
+      ...reg,
+      mcpRegistered: mcp.registered,
+      mcpError: mcp.error,
+    };
+  }
+
+  return {
+    handleStatus: async (_req, res) => {
+      sendJson(res, 200, buildSnapshot());
+    },
+    handleReconnect: async (_req, res) => {
+      await registrar.registerOnce();
+      sendJson(res, 200, buildSnapshot());
+    },
+  };
+}
