@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Models;
 
@@ -7,6 +8,7 @@ namespace AgentBoard.Adapters.Cli;
 
 public sealed class CliHarnessAdapter : IHarnessAdapter
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly CliHarnessProfile _profile;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
@@ -41,7 +43,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
         ? $"本机可用（命令：{_profile.Executable}）"
         : $"未在 PATH 中找到命令：{_profile.Executable}";
 
-    public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+    public async Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
     {
         string? resolvedExe = ResolveExecutablePath(_profile.Executable);
         if (string.IsNullOrWhiteSpace(resolvedExe))
@@ -58,22 +60,28 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
                 ? request.RepositoryRoot
                 : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory()));
 
+        bool useStdin = ShouldUseStdin(
+            request.Prompt,
+            _profile.ArgumentTemplates,
+            _profile.StdinArgumentTemplates,
+            resolvedExe,
+            request.Task.Model,
+            workingDir,
+            sessionId);
+        IReadOnlyList<string> templates = useStdin ? _profile.StdinArgumentTemplates : _profile.ArgumentTemplates;
+
         ProcessStartInfo startInfo = new()
         {
             FileName = resolvedExe,
             WorkingDirectory = workingDir,
             UseShellExecute = false,
-            CreateNoWindow = true
+            CreateNoWindow = true,
+            RedirectStandardInput = useStdin
         };
 
-        foreach (string template in _profile.ArgumentTemplates)
+        foreach (string template in templates)
         {
-            string expanded = template
-                .Replace("{prompt}", request.Prompt, StringComparison.Ordinal)
-                .Replace("{model}", request.Task.Model, StringComparison.Ordinal)
-                .Replace("{worktree}", workingDir, StringComparison.Ordinal)
-                .Replace("{sessionId}", sessionId, StringComparison.Ordinal);
-            startInfo.ArgumentList.Add(expanded);
+            startInfo.ArgumentList.Add(ExpandTemplate(template, request.Prompt, request.Task.Model, workingDir, sessionId));
         }
 
         Process process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
@@ -82,27 +90,41 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
         _runningProcesses[sessionId] = process;
         _sessionWorkingDirs[sessionId] = workingDir;
 
-        return Task.FromResult(new AdapterLaunchResult
+        if (useStdin)
+        {
+            try
+            {
+                await WriteUtf8PromptToStdinAsync(process, request.Prompt, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                _runningProcesses.TryRemove(sessionId, out _);
+                TryKillProcess(process);
+                throw;
+            }
+        }
+
+        return new AdapterLaunchResult
         {
             SessionId = sessionId,
             SessionTitle = request.SessionTitle,
             OpenHint = BuildSessionOpenHint(sessionId)
-        });
+        };
     }
 
-    public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+    public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
     {
-        if (_profile.ResumeArgumentTemplates.Count == 0 ||
+        if ((_profile.ResumeArgumentTemplates.Count == 0 && _profile.StdinResumeArgumentTemplates.Count == 0) ||
             string.IsNullOrWhiteSpace(sessionId) ||
             string.IsNullOrWhiteSpace(prompt))
         {
-            return Task.FromResult(false);
+            return false;
         }
 
         string? resolvedExe = ResolveExecutablePath(_profile.Executable);
         if (string.IsNullOrWhiteSpace(resolvedExe))
         {
-            return Task.FromResult(false);
+            return false;
         }
 
         string trimmedId = sessionId.Trim();
@@ -112,6 +134,17 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
                 ? _fallbackWorkingDir
                 : Directory.GetCurrentDirectory());
 
+        bool useStdin = ShouldUseStdin(
+            prompt,
+            _profile.ResumeArgumentTemplates,
+            _profile.StdinResumeArgumentTemplates,
+            resolvedExe,
+            string.Empty,
+            workingDir,
+            trimmedId);
+        IReadOnlyList<string> templates = useStdin ? _profile.StdinResumeArgumentTemplates : _profile.ResumeArgumentTemplates;
+
+        Process? process = null;
         try
         {
             ProcessStartInfo startInfo = new()
@@ -119,31 +152,39 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
                 FileName = resolvedExe,
                 WorkingDirectory = workingDir,
                 UseShellExecute = false,
-                CreateNoWindow = true
+                CreateNoWindow = true,
+                RedirectStandardInput = useStdin
             };
 
-            foreach (string template in _profile.ResumeArgumentTemplates)
+            foreach (string template in templates)
             {
-                string expanded = template
-                    .Replace("{prompt}", prompt, StringComparison.Ordinal)
-                    .Replace("{worktree}", workingDir, StringComparison.Ordinal)
-                    .Replace("{sessionId}", trimmedId, StringComparison.Ordinal);
-                startInfo.ArgumentList.Add(expanded);
+                startInfo.ArgumentList.Add(ExpandTemplate(template, prompt, string.Empty, workingDir, trimmedId));
             }
 
-            Process process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
+            process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             process.Exited += (_, _) => _runningProcesses.TryRemove(trimmedId, out _);
             if (!process.Start())
             {
-                return Task.FromResult(false);
+                return false;
             }
 
             _runningProcesses[trimmedId] = process;
-            return Task.FromResult(true);
+
+            if (useStdin)
+            {
+                await WriteUtf8PromptToStdinAsync(process, prompt, cancellationToken).ConfigureAwait(false);
+            }
+
+            return true;
         }
         catch
         {
-            return Task.FromResult(false);
+            if (process is not null)
+            {
+                _runningProcesses.TryRemove(trimmedId, out _);
+                TryKillProcess(process);
+            }
+            return false;
         }
     }
 
@@ -227,5 +268,90 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
         }
 
         return null;
+    }
+
+    private static bool IsWindowsBatchWrapper(string executablePath)
+    {
+        return OperatingSystem.IsWindows() &&
+               (executablePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                executablePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool ShouldUseStdin(
+        string prompt,
+        IReadOnlyList<string> directTemplates,
+        IReadOnlyList<string> stdinTemplates,
+        string resolvedExe,
+        string? model,
+        string workingDir,
+        string sessionId)
+    {
+        if (stdinTemplates.Count == 0)
+        {
+            return false;
+        }
+
+        if (directTemplates.Count == 0)
+        {
+            return true;
+        }
+
+        List<string> otherArgs = new(directTemplates.Count + 1) { resolvedExe };
+        foreach (string template in directTemplates)
+        {
+            otherArgs.Add(ExpandTemplate(template, string.Empty, model, workingDir, sessionId));
+        }
+
+        return CliCommandLineGuard.ExceedsDirectArgLimit(prompt, otherArgs, IsWindowsBatchWrapper(resolvedExe));
+    }
+
+    private static string ExpandTemplate(
+        string template,
+        string prompt,
+        string? model,
+        string workingDir,
+        string sessionId)
+    {
+        return template
+            .Replace("{prompt}", prompt, StringComparison.Ordinal)
+            .Replace("{model}", model ?? string.Empty, StringComparison.Ordinal)
+            .Replace("{worktree}", workingDir, StringComparison.Ordinal)
+            .Replace("{sessionId}", sessionId, StringComparison.Ordinal);
+    }
+
+    private static async Task WriteUtf8PromptToStdinAsync(Process process, string prompt, CancellationToken cancellationToken)
+    {
+        try
+        {
+            byte[] payload = Utf8NoBom.GetBytes(prompt);
+            await process.StandardInput.BaseStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            await process.StandardInput.BaseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                process.StandardInput.Close();
+            }
+            catch
+            {
+                // 忽略子进程提前退出导致的标准输入关闭异常。
+            }
+        }
+    }
+
+    private static void TryKillProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch
+        {
+            // 忽略进程已退出时的竞态异常。
+        }
     }
 }

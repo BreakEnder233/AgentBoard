@@ -222,6 +222,8 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         Executable = "claude",
         ArgumentTemplates = ["--session-id", "{sessionId}", "-p", "{prompt}"],
         ResumeArgumentTemplates = ["--resume", "{sessionId}", "-p", "{prompt}"],
+        StdinArgumentTemplates = ["--session-id", "{sessionId}", "-p"],
+        StdinResumeArgumentTemplates = ["--resume", "{sessionId}", "-p"],
         UseGuidSessionId = true,
         OpenHintTemplate = "claude --resume {sessionId}"
     }));
@@ -233,6 +235,8 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         Executable = "codex",
         ArgumentTemplates = ["exec", "{prompt}"],
         ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
+        StdinArgumentTemplates = ["exec", "-"],
+        StdinResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "-"],
         OpenHintTemplate = "codex resume {sessionId}"
     }));
 

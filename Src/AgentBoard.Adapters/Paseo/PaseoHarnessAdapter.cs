@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Models;
@@ -119,82 +120,87 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         string? taskWorkspaceId = await _workspaceCoordinator
             .CreateTaskWorkspaceAsync(repoWorkingDir, request.SessionTitle, cancellationToken)
             .ConfigureAwait(false);
-        (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.Task.Model);
 
-        bool useDeferredPromptFile = !_cliRunner.SupportsDirectMultiLineArgs &&
-            (request.Prompt.Length > AdapterConsts.PASEO_CMD_PROMPT_SAFE_LENGTH ||
-             request.Prompt.Contains('\n', StringComparison.Ordinal) ||
-             request.Prompt.Contains('\r', StringComparison.Ordinal));
-
-        string initialPrompt = useDeferredPromptFile
-            ? $"工单 #{request.Task.Id}（{request.SessionTitle}）已启动，请等待并严格执行紧随其后的完整任务指令。"
-            : request.Prompt;
-
-        List<string> args =
-        [
-            "run",
-            "--no-wait",
-            "--json",
-            "--provider", provider,
-            "--model", model,
-            "--mode", AdapterConsts.PASEO_DEFAULT_MODE,
-            "--title", request.SessionTitle
-        ];
-
-        if (!string.IsNullOrWhiteSpace(taskWorkspaceId))
+        string? createdAgentId = null;
+        try
         {
-            args.Add("--workspace");
-            args.Add(taskWorkspaceId);
-        }
-        else
-        {
-            args.Add("--cwd");
-            args.Add(repoWorkingDir);
-        }
+            (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.Task.Model);
 
-        args.Add("--label");
-        args.Add($"{AdapterConsts.PASEO_SOURCE_LABEL_KEY}={AdapterConsts.PASEO_SOURCE_LABEL_VALUE}");
-        args.Add("--label");
-        args.Add($"{AdapterConsts.PASEO_TASK_LABEL_KEY}={request.Task.Id}");
+            List<string> args =
+            [
+                "run",
+                "--no-wait",
+                "--json",
+                "--provider", provider,
+                "--model", model,
+                "--mode", AdapterConsts.PASEO_DEFAULT_MODE,
+                "--title", request.SessionTitle
+            ];
 
-        foreach (string tag in request.Tags.Where(static t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
-        {
+            if (!string.IsNullOrWhiteSpace(taskWorkspaceId))
+            {
+                args.Add("--workspace");
+                args.Add(taskWorkspaceId);
+            }
+            else
+            {
+                args.Add("--cwd");
+                args.Add(repoWorkingDir);
+            }
+
             args.Add("--label");
-            args.Add($"tag={tag.Trim()}");
+            args.Add($"{AdapterConsts.PASEO_SOURCE_LABEL_KEY}={AdapterConsts.PASEO_SOURCE_LABEL_VALUE}");
+            args.Add("--label");
+            args.Add($"{AdapterConsts.PASEO_TASK_LABEL_KEY}={request.Task.Id}");
+
+            foreach (string tag in request.Tags.Where(static t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                args.Add("--label");
+                args.Add($"tag={tag.Trim()}");
+            }
+
+            bool useDeferredPromptFile = CliCommandLineGuard.ExceedsDirectArgLimit(
+                request.Prompt,
+                args,
+                isWindowsCmdWrapper: !_cliRunner.SupportsDirectMultiLineArgs);
+
+            string initialPrompt = useDeferredPromptFile
+                ? $"工单 #{request.Task.Id}（{request.SessionTitle}）会话已创建，完整任务指令紧随其后通过下一条消息送达。本条仅用于初始化会话，请不要调用任何工具或探索代码，直接简短回复「已就绪」并立即结束本轮。"
+                : request.Prompt;
+
+            args.Add(initialPrompt);
+
+            PaseoCliResult runResult = await _cliRunner.RunAsync(args, repoWorkingDir, cancellationToken).ConfigureAwait(false);
+            if (!runResult.IsSuccess)
+            {
+                string errDetail = ExtractCliErrorMessage(runResult);
+                throw new InvalidOperationException($"通过 Paseo 拉起会话失败：{errDetail}");
+            }
+
+            string? agentId = ExtractAgentId(runResult.StdOut);
+            if (string.IsNullOrWhiteSpace(agentId))
+            {
+                throw new InvalidOperationException($"paseo run 未返回有效的 agent id。原始输出：{runResult.StdOut}");
+            }
+
+            createdAgentId = agentId;
+            if (useDeferredPromptFile)
+            {
+                await SendPromptViaTempFileAsync(agentId, request.Prompt, repoWorkingDir, cancellationToken).ConfigureAwait(false);
+            }
+
+            return new AdapterLaunchResult
+            {
+                SessionId = agentId,
+                SessionTitle = request.SessionTitle,
+                OpenHint = BuildSessionOpenHint(agentId)
+            };
         }
-
-        args.Add(initialPrompt);
-
-        PaseoCliResult runResult = await _cliRunner.RunAsync(args, repoWorkingDir, cancellationToken).ConfigureAwait(false);
-        if (!runResult.IsSuccess)
+        catch
         {
-            await _workspaceCoordinator
-                .TryArchiveTaskWorkspaceIfOwnedAsync(taskWorkspaceId, CancellationToken.None)
-                .ConfigureAwait(false);
-            string errDetail = ExtractCliErrorMessage(runResult);
-            throw new InvalidOperationException($"通过 Paseo 拉起会话失败：{errDetail}");
+            await CleanupFailedLaunchAsync(createdAgentId, taskWorkspaceId).ConfigureAwait(false);
+            throw;
         }
-
-        string? agentId = ExtractAgentId(runResult.StdOut);
-        if (string.IsNullOrWhiteSpace(agentId))
-        {
-            await _workspaceCoordinator
-                .TryArchiveTaskWorkspaceIfOwnedAsync(taskWorkspaceId, CancellationToken.None)
-                .ConfigureAwait(false);
-            throw new InvalidOperationException($"paseo run 未返回有效的 agent id。原始输出：{runResult.StdOut}");
-        }
-
-        if (useDeferredPromptFile)
-        {
-            await SendPromptViaTempFileAsync(agentId, request.Prompt, repoWorkingDir, cancellationToken).ConfigureAwait(false);
-        }
-
-        return new AdapterLaunchResult
-        {
-            SessionId = agentId,
-            SessionTitle = request.SessionTitle,
-            OpenHint = BuildSessionOpenHint(agentId)
-        };
     }
 
     public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
@@ -398,6 +404,27 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 // 忽略临时文件清理异常。
             }
         }
+    }
+
+    private async Task CleanupFailedLaunchAsync(string? createdAgentId, string? taskWorkspaceId)
+    {
+        if (!string.IsNullOrWhiteSpace(createdAgentId))
+        {
+            try
+            {
+                await _cliRunner
+                    .RunAsync(["archive", createdAgentId, "--force", "--json"], workingDirectory: null, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // 忽略回滚归档会话失败，优先保留原始启动异常与工作区清理。
+            }
+        }
+
+        await _workspaceCoordinator
+            .TryArchiveTaskWorkspaceIfOwnedAsync(taskWorkspaceId, CancellationToken.None)
+            .ConfigureAwait(false);
     }
 
     private DaemonProbeSnapshot ProbeDaemon()

@@ -207,6 +207,119 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Contains(models, m => m.ModelId == "gemini-4-neon" && m.Source == "paseo");
     }
 
+    // 行为: AgentBoard/Paseo直连模式下超长提示词自动切走--prompt-file防止Windows命令行长度溢出
+    [Fact]
+    public async Task LaunchSessionAsync_DirectMode_LongPrompt_UsesDeferredPromptFile()
+    {
+        string? capturedPromptFromFile = null;
+        string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true, onRun: args =>
+        {
+            if (args.Count > 0 && args[0] == "send")
+            {
+                int fileIdx = args.ToList().IndexOf("--prompt-file");
+                if (fileIdx >= 0 && fileIdx + 1 < args.Count)
+                {
+                    capturedPromptFromFile = File.ReadAllText(args[fileIdx + 1]);
+                }
+            }
+        });
+        runner.Enqueue(new PaseoCliResult(
+            0,
+            $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
+            string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_397"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_paseo_397"}}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+
+        string longPrompt = string.Concat(Enumerable.Repeat(
+            "瘦身 ClientText 并拆分离线工作区层 \"引号\" 与 \\反斜杠\\ 上下文切片内容\n",
+            800));
+        Assert.True(longPrompt.Length > 30_000);
+
+        PaseoHarnessAdapter adapter = new(runner, repoRoot);
+        AdapterLaunchResult result = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 397, Title = "超长提示词", Model = "pro" },
+            SessionTitle = "[#397][Dev] 超长提示词",
+            Prompt = longPrompt,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            WorktreePath = Path.Combine(repoRoot, "pool-0"),
+            Tags = ["agentboard", "task-397", "auto-implement"]
+        }, CancellationToken.None);
+
+        Assert.Equal("ag_paseo_397", result.SessionId);
+        Assert.Equal(4, runner.Invocations.Count);
+        IReadOnlyList<string> runArgs = runner.Invocations[2];
+        Assert.Equal("run", runArgs[0]);
+        Assert.NotEqual(longPrompt, runArgs[^1]);
+        Assert.True(runArgs[^1].Length < 500);
+        Assert.Equal("send", runner.Invocations[3][0]);
+        Assert.Equal(longPrompt, capturedPromptFromFile);
+    }
+
+    // 行为: AgentBoard/Paseo启动进程异常时自动归档已创建的工单专属工作区避免泄漏
+    [Fact]
+    public async Task LaunchSessionAsync_WhenRunThrows_ArchivesOwnedTaskWorkspace()
+    {
+        string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(
+            0,
+            $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
+            string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_397_throw"}""", string.Empty));
+        runner.EnqueueException(new System.ComponentModel.Win32Exception(206, "文件名或扩展名太长"));
+        runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_397_throw","name":"[#397][Dev] 启动异常"}]""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+
+        PaseoHarnessAdapter adapter = new(runner, repoRoot);
+        await Assert.ThrowsAsync<System.ComponentModel.Win32Exception>(() =>
+            adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            {
+                Task = new TaskItem { Id = 397, Title = "启动异常", Model = "pro" },
+                SessionTitle = "[#397][Dev] 启动异常",
+                Prompt = "短提示词",
+                ExecutionMode = Enum_ExecutionMode.AutoImplement
+            }, CancellationToken.None));
+
+        Assert.DoesNotContain(runner.Invocations, inv => inv.Count >= 1 && inv[0] == "archive");
+        Assert.Contains(runner.Invocations, inv => inv.SequenceEqual(["workspace", "archive", "wks_task_397_throw", "--json"]));
+    }
+
+    // 行为: AgentBoard/Paseo延迟投递完整指令失败时同步回滚归档半成品会话与专属工作区
+    [Fact]
+    public async Task LaunchSessionAsync_WhenDeferredSendFails_ArchivesCreatedAgentAndWorkspace()
+    {
+        string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(
+            0,
+            $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
+            string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"workspaceId":"wks_task_397_send_fail"}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"agent":{"id":"ag_orphan_397"}}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(1, string.Empty, """{"error":{"code":"SEND_FAILED","message":"send error"}}"""));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """[{"workspaceId":"wks_task_397_send_fail","name":"[#397][Dev] 投递失败"}]""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
+
+        string longPrompt = new('测', 25_000);
+        PaseoHarnessAdapter adapter = new(runner, repoRoot);
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            {
+                Task = new TaskItem { Id = 397, Title = "投递失败", Model = "pro" },
+                SessionTitle = "[#397][Dev] 投递失败",
+                Prompt = longPrompt,
+                ExecutionMode = Enum_ExecutionMode.AutoImplement
+            }, CancellationToken.None));
+
+        Assert.Contains("ag_orphan_397", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(runner.Invocations, inv => inv.SequenceEqual(["archive", "ag_orphan_397", "--force", "--json"]));
+        Assert.Contains(runner.Invocations, inv => inv.SequenceEqual(["workspace", "archive", "wks_task_397_send_fail", "--json"]));
+    }
+
     // 行为: AgentBoard/Paseo子进程启动时剥离宿主临时会话上下文环境变量但保留配置目录
     [Fact]
     public void BuildStartInfo_StripsTransientPaseoContextEnvVarsWhileKeepingPaseoHome()
@@ -249,7 +362,7 @@ public sealed class PaseoHarnessAdapterTests
 
     private sealed class FakePaseoCliRunner : IPaseoCliRunner
     {
-        private readonly Queue<PaseoCliResult> _responses = new();
+        private readonly Queue<Func<IReadOnlyList<string>, PaseoCliResult>> _responses = new();
         private readonly Action<IReadOnlyList<string>>? _onRun;
 
         public FakePaseoCliRunner(bool supportsDirectMultiLine, Action<IReadOnlyList<string>>? onRun = null)
@@ -263,7 +376,9 @@ public sealed class PaseoHarnessAdapterTests
         public bool SupportsDirectMultiLineArgs { get; }
         public string? ResolvedCliPath => "paseo";
 
-        public void Enqueue(PaseoCliResult result) => _responses.Enqueue(result);
+        public void Enqueue(PaseoCliResult result) => _responses.Enqueue(_ => result);
+
+        public void EnqueueException(Exception exception) => _responses.Enqueue(_ => throw exception);
 
         public Task<PaseoCliResult> RunAsync(
             IReadOnlyList<string> arguments,
@@ -272,9 +387,20 @@ public sealed class PaseoHarnessAdapterTests
         {
             Invocations.Add(arguments.ToList());
             _onRun?.Invoke(arguments);
-            return Task.FromResult(_responses.Count > 0
-                ? _responses.Dequeue()
-                : new PaseoCliResult(0, "{}", string.Empty));
+            if (_responses.Count > 0)
+            {
+                try
+                {
+                    Func<IReadOnlyList<string>, PaseoCliResult> handler = _responses.Dequeue();
+                    return Task.FromResult(handler(arguments));
+                }
+                catch (Exception ex)
+                {
+                    return Task.FromException<PaseoCliResult>(ex);
+                }
+            }
+
+            return Task.FromResult(new PaseoCliResult(0, "{}", string.Empty));
         }
     }
 }

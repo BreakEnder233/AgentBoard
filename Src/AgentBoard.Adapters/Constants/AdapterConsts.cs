@@ -20,6 +20,8 @@ public static class AdapterConsts
     public const int PASEO_DAEMON_PROBE_CACHE_SECONDS = 5;
     public const int PASEO_MODEL_CACHE_SECONDS = 60;
     public const int PASEO_CMD_PROMPT_SAFE_LENGTH = 2000;
+    public const int CLI_WINDOWS_SAFE_COMMAND_LINE_LENGTH = 24_000;
+    public const int CLI_POSIX_SAFE_PROMPT_UTF8_BYTES = 96 * 1024;
 
     public const string ENV_ANTIGRAVITY_LS_ADDRESS = "ANTIGRAVITY_LS_ADDRESS";
     public const string ENV_ANTIGRAVITY_CSRF_TOKEN = "ANTIGRAVITY_CSRF_TOKEN";
