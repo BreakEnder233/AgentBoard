@@ -22,5 +22,8 @@ public sealed class BatchTaskSpec
     public List<long> TagIds { get; set; } = [];
     public List<string> AttachmentIds { get; set; } = [];
     public List<string> AttachmentPaths { get; set; } = [];
+    public List<string> ContextRefs { get; set; } = [];
+    public List<string> ExcludedScopes { get; set; } = [];
+    public string? SharedContextContent { get; set; }
     public bool PublishImmediately { get; set; }
 }

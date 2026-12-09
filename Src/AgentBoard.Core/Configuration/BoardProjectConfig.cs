@@ -45,6 +45,10 @@ public sealed class BoardProjectConfig
     public bool RequireWaitMergeAfterSubmit { get; set; } = false;
     public bool RequireTestBeforeSubmit { get; set; } = false;
     public bool RequireWalkthroughByDefault { get; set; } = false;
+    public int ContextHydrationMaxTotalBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_TOTAL_BYTES;
+    public int ContextHydrationMaxSnippetBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_SNIPPET_BYTES;
+    public int ContextHydrationMaxRefs { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_REFS;
+    public int ParentSharedContextMaxInlineBytes { get; set; } = BoardCoreConsts.DEFAULT_PARENT_SHARED_CONTEXT_MAX_INLINE_BYTES;
     public string LogMinLevel { get; set; } = BoardCoreConsts.DEFAULT_LOG_MIN_LEVEL;
     public int LogRetentionDays { get; set; } = BoardCoreConsts.DEFAULT_LOG_RETENTION_DAYS;
     public int LogMaxFileSizeMb { get; set; } = BoardCoreConsts.DEFAULT_LOG_MAX_FILE_SIZE_MB;

@@ -23,4 +23,7 @@ public sealed class UpdateTaskRequest
     public List<string>? AttachmentIds { get; set; }
     public List<string>? AddAttachmentPaths { get; set; }
     public List<string>? RemoveAttachmentIds { get; set; }
+    public List<string>? ContextRefs { get; set; }
+    public List<string>? ExcludedScopes { get; set; }
+    public string? SharedContextContent { get; set; }
 }

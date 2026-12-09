@@ -394,6 +394,9 @@ public static class McpToolCatalog
                         tagIds = new { type = "array", items = new { type = "integer" } },
                         attachmentIds = new { type = "array", items = new { type = "string" } },
                         attachmentPaths = new { type = "array", items = new { type = "string" } },
+                        contextRefs = new { type = "array", items = new { type = "string" }, description = "代码上下文锚点（path:start-end / path#symbol / path，可用 | 附说明，派发时服务端实时切片）" },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "已排除无需改动或翻查的目录/文件" },
+                        sharedContextContent = new { type = "string", description = "共享调研底稿 Markdown（写入 context.md，父单所有子单自动继承）" },
                         publishImmediately = new { type = "boolean" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
@@ -434,6 +437,9 @@ public static class McpToolCatalog
                                     tagIds = new { type = "array", items = new { type = "integer" } },
                                     attachmentIds = new { type = "array", items = new { type = "string" } },
                                     attachmentPaths = new { type = "array", items = new { type = "string" } },
+                                    contextRefs = new { type = "array", items = new { type = "string" } },
+                                    excludedScopes = new { type = "array", items = new { type = "string" } },
+                                    sharedContextContent = new { type = "string" },
                                     publishImmediately = new { type = "boolean" },
                                     adapterName = new { type = "string" },
                                     model = new { type = "string" },
@@ -492,7 +498,10 @@ public static class McpToolCatalog
                         tagIds = new { type = "array", items = new { type = "integer" } },
                         attachmentIds = new { type = "array", items = new { type = "string" }, description = "全量替换附件 ID" },
                         addAttachmentPaths = new { type = "array", items = new { type = "string" }, description = "追加本地附件路径" },
-                        removeAttachmentIds = new { type = "array", items = new { type = "string" } }
+                        removeAttachmentIds = new { type = "array", items = new { type = "string" } },
+                        contextRefs = new { type = "array", items = new { type = "string" }, description = "全量替换代码上下文锚点" },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "全量替换已排除区域" },
+                        sharedContextContent = new { type = "string", description = "写入/覆盖本工单共享调研底稿 context.md" }
                     }
                 }
             },

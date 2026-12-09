@@ -427,12 +427,45 @@ function updateDynamicSlots(
     ? `<div class="text-muted" style="font-size:12px;">${canWriteStorage ? '暂无文档或附件，可点击右上角“新建文档”或拖拽图片/文件到此处（文档内可用相对路径引用图片，归档后依然可查看）' : '该工单存储空间内暂无文档或附件'}</div>`
     : '';
 
+  const contextRefs = t.contextRefs || [];
+  const excludedScopes = t.excludedScopes || [];
+  const changedFiles = t.changedFiles || [];
+  const parentCtx = detail.parentContext;
+  const hasContextSection = Boolean(parentCtx?.sharedContextDocRelativePath) || contextRefs.length > 0 || excludedScopes.length > 0;
+  const contextSectionHtml = hasContextSection
+    ? `
+      <div class="section">
+        <div class="section-head">
+          <h3>上下文复用包</h3>
+          ${parentCtx?.sharedContextDocRelativePath
+            ? `<button type="button" class="btn btn-xs" id="detailReadParentContextBtn">📖 父单底稿（#${parentCtx.parentTaskId}/${esc(parentCtx.sharedContextDocRelativePath)}）</button>`
+            : ''}
+        </div>
+        <div class="kv">
+          ${parentCtx?.sharedContextDocRelativePath
+            ? `<div class="kv-k">继承父单底稿</div><div class="mono">#${parentCtx.parentTaskId} / ${esc(parentCtx.sharedContextDocRelativePath)}${parentCtx.sharedContextTotalBytes ? ` <span class="text-muted">（${(parentCtx.sharedContextTotalBytes / 1024).toFixed(1)} KB${parentCtx.sharedContextTruncated ? '，派发时截取前段' : ''}）</span>` : ''}</div>`
+            : ''}
+          ${contextRefs.length > 0
+            ? `<div class="kv-k">代码锚点（${contextRefs.length}）</div><div class="mono" style="white-space:pre-wrap;font-size:12px;">${contextRefs.map(r => esc(r)).join('\n')}</div>`
+            : ''}
+          ${excludedScopes.length > 0
+            ? `<div class="kv-k">已排除区域</div><div class="tag-row">${excludedScopes.map(s => `<span class="tag">${esc(s)}</span>`).join('')}</div>`
+            : ''}
+        </div>
+      </div>
+    `
+    : '';
+  const changedFilesRowHtml = changedFiles.length > 0
+    ? `<div class="kv-k">实际改动文件（${changedFiles.length}）</div><div class="mono" style="white-space:pre-wrap;font-size:12px;max-height:140px;overflow:auto;">${changedFiles.map(f => esc(f)).join('\n')}</div>`
+    : '';
+
   document.getElementById('detailSlotInfo')!.innerHTML = `
     ${walkthroughCardHtml}
     <div class="section">
       <h3>需求描述</h3>
       <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
     </div>
+    ${contextSectionHtml}
     <div class="section" id="detailTaskAttSection">
       <div class="section-head">
         <h3>工单存储空间 · 文档与附件（${totalStorageCount}）</h3>
@@ -487,6 +520,7 @@ function updateDynamicSlots(
         ${t.planSummary ? `<div class="kv-k">方案摘要</div><div class="desc-box">${esc(t.planSummary)}${t.planDocPath ? `\n${esc(t.planDocPath)}` : ''}</div>` : ''}
         ${t.walkthroughDocPath ? `<div class="kv-k">Walkthrough</div><div class="mono">${esc(t.walkthroughDocPath)}</div>` : ''}
         ${t.completionSummary ? `<div class="kv-k">交付摘要</div><div class="desc-box">${esc(t.completionSummary)}</div>` : ''}
+        ${changedFilesRowHtml}
         ${t.lastError ? `<div class="kv-k">最近异常</div><div style="color:var(--err);white-space:pre-wrap;">${esc(t.lastError)}</div>` : ''}
       </div>
     </div>
@@ -968,6 +1002,17 @@ function bindDynamicSlotEvents(
       mode: 'preview',
       readOnly: !canWriteStorage,
       onSaved: callbacks.onRefresh
+    });
+  }
+  const readParentCtxBtn = document.getElementById('detailReadParentContextBtn');
+  const parentCtx = payload.detail.parentContext;
+  if (readParentCtxBtn && parentCtx?.sharedContextDocRelativePath) {
+    readParentCtxBtn.onclick = () => callbacks.onOpenDocument({
+      taskId: parentCtx.parentTaskId,
+      taskTitle: parentCtx.parentTitle,
+      relativePath: parentCtx.sharedContextDocRelativePath!,
+      mode: 'preview',
+      readOnly: true
     });
   }
   const newDocBtn = document.getElementById('detailNewDocBtn');

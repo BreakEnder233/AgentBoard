@@ -245,6 +245,9 @@ export interface TaskItem {
   upstreamConflictRetryCount?: number;
   dependencyIds: number[];
   tagIds: number[];
+  contextRefs?: string[];
+  excludedScopes?: string[];
+  changedFiles?: string[];
   waitingSinceUtc?: string | null;
   waitTimeoutAtUtc?: string | null;
   waitingForTaskIds?: number[];
@@ -489,14 +492,36 @@ export interface BoardPayload {
   };
 }
 
+export interface ParentContextSnapshot {
+  parentTaskId: number;
+  parentTitle: string;
+  parentStorageDirPath: string;
+  sharedContextDocRelativePath?: string | null;
+  sharedContextDocAbsolutePath?: string | null;
+  sharedContextInlineContent?: string | null;
+  sharedContextTruncated?: boolean;
+  sharedContextTotalLines?: number;
+  sharedContextTotalBytes?: number;
+  referenceFiles?: TaskStorageFileInfo[];
+}
+
 export interface TaskDetailPayload {
   detail: {
     task: TaskItem;
     parentTask?: TaskItem | null;
+    parentContext?: ParentContextSnapshot | null;
     subtasks: TaskItem[];
     subtaskProgress?: SubtaskProgressSummary | null;
     tags: TagItem[];
-    prerequisites: Array<{ taskId: number; title: string; status: string; mergedCommitHash?: string | null }>;
+    prerequisites: Array<{
+      taskId: number;
+      title: string;
+      status: string;
+      mergedCommitHash?: string | null;
+      completionSummary?: string | null;
+      changedFiles?: string[];
+      walkthroughAbsolutePath?: string | null;
+    }>;
     dependents: TaskItem[];
     events: Array<{ kind: string; message: string; detail?: string | null; createdAtUtc: string }>;
     stageSpans: TaskStageSpan[];

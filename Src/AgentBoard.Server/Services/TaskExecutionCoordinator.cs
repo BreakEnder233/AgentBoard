@@ -156,7 +156,43 @@ public sealed class TaskExecutionCoordinator
             string sessionTitle = TaskPromptBuilder.BuildSessionTitle(detail);
             IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
             HarnessPromptProfile promptProfile = _promptProfileResolver.ResolveForAdapter(task.AdapterName);
-            string prompt = TaskPromptBuilder.BuildInitialPrompt(detail, _boardService.Config, worktreePath, branchName, tagHints, promptProfile);
+            string hydrationRoot = !string.IsNullOrWhiteSpace(worktreePath)
+                ? worktreePath
+                : _boardService.Config.RepositoryRoot;
+            HydratedContextPack hydratedContext = TaskContextHydrator.Hydrate(
+                hydrationRoot,
+                detail.Task.ContextRefs,
+                _boardService.Config,
+                _boardService.Config.RepositoryRoot);
+            string prompt = TaskPromptBuilder.BuildInitialPrompt(
+                detail,
+                _boardService.Config,
+                worktreePath,
+                branchName,
+                tagHints,
+                promptProfile,
+                hydratedContext);
+
+            if (hydratedContext.HasContent || !string.IsNullOrWhiteSpace(detail.ParentContext?.SharedContextInlineContent))
+            {
+                List<string> summaryParts = [];
+                if (!string.IsNullOrWhiteSpace(detail.ParentContext?.SharedContextInlineContent))
+                {
+                    int parentBytes = System.Text.Encoding.UTF8.GetByteCount(detail.ParentContext.SharedContextInlineContent);
+                    summaryParts.Add($"父单底稿 {parentBytes / 1024.0:F1} KB");
+                }
+                if (hydratedContext.Snippets.Count > 0)
+                {
+                    summaryParts.Add($"{hydratedContext.Snippets.Count} 段代码切片 {hydratedContext.TotalBytes / 1024.0:F1} KB");
+                }
+                if (hydratedContext.DeferredRefs.Count > 0)
+                {
+                    summaryParts.Add($"延后/跳过 {hydratedContext.DeferredRefs.Count} 条锚点");
+                }
+                string hydrationSummary = $"派发上下文水合完成：{string.Join("，", summaryParts)}。";
+                _boardService.AppendTaskNotice(task.Id, hydrationSummary);
+                _logger.LogInformation("工单 #{TaskId} {Summary}", task.Id, hydrationSummary);
+            }
 
             if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
             {
@@ -612,6 +648,16 @@ public sealed class TaskExecutionCoordinator
         _mergeProgressObserver?.BeginMerge(task.Id, task.Title);
         try
         {
+            IReadOnlySet<string>? preMergeChangedPaths = null;
+            try
+            {
+                preMergeChangedPaths = await _gitManager.GetTaskChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "工单 #{TaskId} 合并前采集改动文件列表失败（不影响合入）", task.Id);
+            }
+
             MergeExecutionResult result = await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
 
             if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
@@ -634,7 +680,8 @@ public sealed class TaskExecutionCoordinator
                     task.Id,
                     result.MergedCommitHash,
                     result.OutputLog,
-                    clearWorktreeLocation: worktreeCleaned);
+                    clearWorktreeLocation: worktreeCleaned,
+                    changedFiles: preMergeChangedPaths);
 
                 if (result.PushedToRemote && !result.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(result.LocalBaseBranchSyncMessage))
                 {
@@ -782,7 +829,21 @@ public sealed class TaskExecutionCoordinator
         if (!detail.Task.AutoMerge)
         {
             string branchCommitHash = await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-            return _boardService.MarkDeliveredOnBranch(taskId, branchCommitHash, completionSummary, validatedWalkthrough);
+            IReadOnlySet<string>? branchChangedPaths = null;
+            try
+            {
+                branchChangedPaths = await _gitManager.GetTaskChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "工单 #{TaskId} 分支交付前采集改动文件列表失败（不影响交付）", taskId);
+            }
+            return _boardService.MarkDeliveredOnBranch(
+                taskId,
+                branchCommitHash,
+                completionSummary,
+                validatedWalkthrough,
+                changedFiles: branchChangedPaths);
         }
 
         return _boardService.MarkSubmittedForMerge(taskId, completionSummary, validatedWalkthrough);

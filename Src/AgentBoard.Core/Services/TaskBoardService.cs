@@ -173,16 +173,23 @@ public sealed class TaskBoardService
         {
             if (taskById.TryGetValue(depId, out TaskItem? dep))
             {
+                string? depWalkthroughAbs = ResolveExistingTaskStorageAbsolutePath(dep.Id, dep.WalkthroughDocPath);
                 prerequisites.Add(new PrerequisiteHandoff
                 {
                     TaskId = dep.Id,
                     Title = dep.Title,
                     Status = dep.Status,
                     MergedCommitHash = dep.MergedCommitHash ?? dep.DeliveredBranchHash,
-                    CompletionSummary = dep.CompletionSummary
+                    CompletionSummary = dep.CompletionSummary,
+                    ChangedFiles = [.. dep.ChangedFiles],
+                    WalkthroughAbsolutePath = depWalkthroughAbs
                 });
             }
         }
+
+        ParentContextSnapshot? parentContext = parentTask is not null
+            ? BuildParentContextSnapshot(parentTask)
+            : null;
 
         List<TaskItem> dependents = allTasks
             .Where(item => item.DependencyIds.Contains(taskId))
@@ -200,6 +207,7 @@ public sealed class TaskBoardService
         {
             Task = target,
             ParentTask = parentTask,
+            ParentContext = parentContext,
             Subtasks = subtasks,
             SubtaskProgress = SubtaskProgressCalculator.CalculateOrNull(subtasks),
             Tags = taskTags,
@@ -235,6 +243,15 @@ public sealed class TaskBoardService
         }
 
         _ = _storageService.GetTaskStorageDir(created.Id, createIfMissing: true);
+
+        if (!string.IsNullOrWhiteSpace(request.SharedContextContent))
+        {
+            _storageService.WriteTextDocument(
+                created.Id,
+                BoardCoreConsts.DEFAULT_SHARED_CONTEXT_FILE_NAME,
+                request.SharedContextContent,
+                caption: "共享调研上下文底稿");
+        }
 
         if (hasAttachments)
         {
@@ -297,6 +314,9 @@ public sealed class TaskBoardService
                         VerifyPreset = spec.VerifyPreset,
                         DependencyIds = resolvedDeps,
                         TagIds = [.. spec.TagIds],
+                        ContextRefs = [.. spec.ContextRefs],
+                        ExcludedScopes = [.. spec.ExcludedScopes],
+                        SharedContextContent = spec.SharedContextContent,
                         PublishImmediately = spec.PublishImmediately
                     });
 
@@ -307,9 +327,17 @@ public sealed class TaskBoardService
             });
         }
 
-        foreach (TaskItem item in createdItems)
+        foreach ((TaskItem item, BatchTaskSpec spec) in createdPairs)
         {
             _ = _storageService.GetTaskStorageDir(item.Id, createIfMissing: true);
+            if (!string.IsNullOrWhiteSpace(spec.SharedContextContent))
+            {
+                _storageService.WriteTextDocument(
+                    item.Id,
+                    BoardCoreConsts.DEFAULT_SHARED_CONTEXT_FILE_NAME,
+                    spec.SharedContextContent,
+                    caption: "共享调研上下文底稿");
+            }
         }
 
         if (_attachmentService is not null)
@@ -473,6 +501,16 @@ public sealed class TaskBoardService
                 task.TagIds = distinctTags;
             }
 
+            if (request.ContextRefs is not null)
+            {
+                task.ContextRefs = NormalizeStringList(request.ContextRefs);
+            }
+
+            if (request.ExcludedScopes is not null)
+            {
+                task.ExcludedScopes = NormalizeStringList(request.ExcludedScopes);
+            }
+
             Enum_TaskStatus previousStatus = task.Status;
             if (request.DependencyIds is not null)
             {
@@ -516,6 +554,15 @@ public sealed class TaskBoardService
         }
 
         ApplyTaskAttachmentUpdates(taskId, request);
+
+        if (!string.IsNullOrWhiteSpace(request.SharedContextContent))
+        {
+            _storageService.WriteTextDocument(
+                taskId,
+                BoardCoreConsts.DEFAULT_SHARED_CONTEXT_FILE_NAME,
+                request.SharedContextContent,
+                caption: "共享调研上下文底稿");
+        }
 
         _notifier.NotifyChanged($"task_updated:{updated.Id}");
         return updated;
@@ -1134,9 +1181,11 @@ public sealed class TaskBoardService
         string branchCommitHash,
         string? completionSummary,
         string? walkthroughDocPath = null,
-        string? walkthroughContent = null)
+        string? walkthroughContent = null,
+        IEnumerable<string>? changedFiles = null)
     {
         string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
+        List<string>? normalizedChangedFiles = NormalizeChangedFiles(changedFiles);
 
         TaskItem updated;
         lock (_mutationLock)
@@ -1159,6 +1208,10 @@ public sealed class TaskBoardService
             if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
             {
                 task.WalkthroughDocPath = validatedWalkthroughPath;
+            }
+            if (normalizedChangedFiles is not null)
+            {
+                task.ChangedFiles = normalizedChangedFiles;
             }
 
             task.LastError = null;
@@ -1335,9 +1388,11 @@ public sealed class TaskBoardService
         long taskId,
         string mergedCommitHash,
         string? detail = null,
-        bool clearWorktreeLocation = false)
+        bool clearWorktreeLocation = false,
+        IEnumerable<string>? changedFiles = null)
     {
         string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId);
+        List<string>? normalizedChangedFiles = NormalizeChangedFiles(changedFiles);
 
         TaskItem updated;
         lock (_mutationLock)
@@ -1352,6 +1407,10 @@ public sealed class TaskBoardService
             if (!string.IsNullOrWhiteSpace(validatedWalkthroughPath))
             {
                 task.WalkthroughDocPath = validatedWalkthroughPath;
+            }
+            if (normalizedChangedFiles is not null)
+            {
+                task.ChangedFiles = normalizedChangedFiles;
             }
             if (clearWorktreeLocation)
             {
@@ -2150,6 +2209,8 @@ public sealed class TaskBoardService
             VerifyPreset = resolvedPreset,
             DependencyIds = distinctDeps,
             TagIds = distinctTags,
+            ContextRefs = NormalizeStringList(request.ContextRefs),
+            ExcludedScopes = NormalizeStringList(request.ExcludedScopes),
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
@@ -2298,6 +2359,144 @@ public sealed class TaskBoardService
         }
 
         return false;
+    }
+
+    private ParentContextSnapshot BuildParentContextSnapshot(TaskItem parentTask)
+    {
+        string parentStorageDir = _storageService.GetTaskStorageDir(parentTask.Id, createIfMissing: false);
+        IReadOnlyList<TaskStorageFileInfo> parentFiles = _storageService.ListTaskFiles(parentTask.Id, parentTask);
+
+        TaskStorageFileInfo? sharedDoc = parentFiles.FirstOrDefault(f =>
+            string.Equals(f.RelativePath, BoardCoreConsts.DEFAULT_SHARED_CONTEXT_FILE_NAME, StringComparison.OrdinalIgnoreCase));
+
+        if (sharedDoc is null && !string.IsNullOrWhiteSpace(parentTask.PlanDocPath))
+        {
+            string? normalizedPlan = _storageService.TryNormalizeTaskStoragePath(parentTask.Id, parentTask.PlanDocPath);
+            if (!string.IsNullOrWhiteSpace(normalizedPlan))
+            {
+                sharedDoc = parentFiles.FirstOrDefault(f =>
+                    string.Equals(f.RelativePath, normalizedPlan, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        if (sharedDoc is null)
+        {
+            sharedDoc = parentFiles.FirstOrDefault(f =>
+                string.Equals(f.RelativePath, BoardCoreConsts.DEFAULT_PLAN_FILE_NAME, StringComparison.OrdinalIgnoreCase));
+        }
+
+        string? inlineContent = null;
+        bool truncated = false;
+        int totalLines = 0;
+        long totalBytes = 0;
+
+        if (sharedDoc is not null && !string.IsNullOrWhiteSpace(sharedDoc.StoragePath) && File.Exists(sharedDoc.StoragePath))
+        {
+            int maxInlineBytes = Math.Max(512, _config.ParentSharedContextMaxInlineBytes);
+            (string content, bool isTruncated, int lines, long bytes) =
+                TaskContextHydrator.ReadBoundedDocument(sharedDoc.StoragePath, maxInlineBytes);
+            if (!string.IsNullOrWhiteSpace(content))
+            {
+                inlineContent = content;
+                truncated = isTruncated;
+                totalLines = lines;
+                totalBytes = bytes;
+            }
+        }
+
+        List<TaskStorageFileInfo> referenceFiles = parentFiles
+            .Where(f =>
+                !string.Equals(f.Role, "walkthrough", StringComparison.OrdinalIgnoreCase) &&
+                (sharedDoc is null || !string.Equals(f.RelativePath, sharedDoc.RelativePath, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        return new ParentContextSnapshot
+        {
+            ParentTaskId = parentTask.Id,
+            ParentTitle = parentTask.Title,
+            ParentStorageDirPath = parentStorageDir,
+            SharedContextDocRelativePath = sharedDoc?.RelativePath,
+            SharedContextDocAbsolutePath = sharedDoc?.StoragePath,
+            SharedContextInlineContent = inlineContent,
+            SharedContextTruncated = truncated,
+            SharedContextTotalLines = totalLines,
+            SharedContextTotalBytes = totalBytes,
+            ReferenceFiles = referenceFiles
+        };
+    }
+
+    private string? ResolveExistingTaskStorageAbsolutePath(long taskId, string? rawDocPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawDocPath))
+        {
+            return null;
+        }
+
+        string? rel = _storageService.TryNormalizeTaskStoragePath(taskId, rawDocPath);
+        if (string.IsNullOrWhiteSpace(rel))
+        {
+            return null;
+        }
+
+        string taskDir = Path.GetFullPath(_storageService.GetTaskStorageDir(taskId, createIfMissing: false));
+        string fullPath = TaskAttachmentService.ResolvePathWithinTaskDir(taskDir, rel);
+        return File.Exists(fullPath) ? fullPath.Replace('\\', '/') : null;
+    }
+
+    private static List<string> NormalizeStringList(IEnumerable<string>? items)
+    {
+        if (items is null)
+        {
+            return [];
+        }
+
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        foreach (string raw in items)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string trimmed = raw.Trim();
+            if (seen.Add(trimmed))
+            {
+                result.Add(trimmed);
+            }
+        }
+        return result;
+    }
+
+    private static List<string>? NormalizeChangedFiles(IEnumerable<string>? changedFiles)
+    {
+        if (changedFiles is null)
+        {
+            return null;
+        }
+
+        List<string> normalized = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in changedFiles)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string clean = raw.Trim().Replace('\\', '/');
+            if (seen.Add(clean))
+            {
+                normalized.Add(clean);
+            }
+        }
+
+        normalized.Sort(StringComparer.OrdinalIgnoreCase);
+        if (normalized.Count > BoardCoreConsts.MAX_STORED_CHANGED_FILES)
+        {
+            normalized = normalized.Take(BoardCoreConsts.MAX_STORED_CHANGED_FILES).ToList();
+        }
+        return normalized;
     }
 
     private static bool AreAllDependenciesDone(IReadOnlyList<long> dependencyIds, Dictionary<long, TaskItem> taskById)

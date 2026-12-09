@@ -612,7 +612,10 @@ public sealed class BoardMcpToolDispatcher
             TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
             AttachmentIds = McpJsonArgReader.HasProperty(args, "attachmentIds") ? McpJsonArgReader.GetStringList(args, "attachmentIds") : null,
             AddAttachmentPaths = McpJsonArgReader.HasProperty(args, "addAttachmentPaths") ? McpJsonArgReader.GetStringList(args, "addAttachmentPaths") : null,
-            RemoveAttachmentIds = McpJsonArgReader.HasProperty(args, "removeAttachmentIds") ? McpJsonArgReader.GetStringList(args, "removeAttachmentIds") : null
+            RemoveAttachmentIds = McpJsonArgReader.HasProperty(args, "removeAttachmentIds") ? McpJsonArgReader.GetStringList(args, "removeAttachmentIds") : null,
+            ContextRefs = McpJsonArgReader.HasProperty(args, "contextRefs") ? McpJsonArgReader.GetStringList(args, "contextRefs") : null,
+            ExcludedScopes = McpJsonArgReader.HasProperty(args, "excludedScopes") ? McpJsonArgReader.GetStringList(args, "excludedScopes") : null,
+            SharedContextContent = McpJsonArgReader.GetString(args, "sharedContextContent")
         };
 
         TaskItem updated = _boardService.UpdateTask(taskId, request);
@@ -629,7 +632,9 @@ public sealed class BoardMcpToolDispatcher
             updated.WalkthroughDocPath,
             updated.PlanDocPath,
             updated.TagIds,
-            updated.DependencyIds
+            updated.DependencyIds,
+            updated.ContextRefs,
+            updated.ExcludedScopes
         };
     }
 
@@ -675,6 +680,9 @@ public sealed class BoardMcpToolDispatcher
             TagIds = McpJsonArgReader.GetLongList(args, "tagIds"),
             AttachmentIds = McpJsonArgReader.GetStringList(args, "attachmentIds"),
             AttachmentPaths = McpJsonArgReader.GetStringList(args, "attachmentPaths"),
+            ContextRefs = McpJsonArgReader.GetStringList(args, "contextRefs"),
+            ExcludedScopes = McpJsonArgReader.GetStringList(args, "excludedScopes"),
+            SharedContextContent = McpJsonArgReader.GetString(args, "sharedContextContent"),
             PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? false,
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),
@@ -696,7 +704,9 @@ public sealed class BoardMcpToolDispatcher
             created.VerifyPreset,
             created.Priority,
             created.TagIds,
-            created.DependencyIds
+            created.DependencyIds,
+            created.ContextRefs,
+            created.ExcludedScopes
         };
     }
 
@@ -726,6 +736,9 @@ public sealed class BoardMcpToolDispatcher
                 TagIds = McpJsonArgReader.GetLongList(itemEl, "tagIds"),
                 AttachmentIds = McpJsonArgReader.GetStringList(itemEl, "attachmentIds"),
                 AttachmentPaths = McpJsonArgReader.GetStringList(itemEl, "attachmentPaths"),
+                ContextRefs = McpJsonArgReader.GetStringList(itemEl, "contextRefs"),
+                ExcludedScopes = McpJsonArgReader.GetStringList(itemEl, "excludedScopes"),
+                SharedContextContent = McpJsonArgReader.GetString(itemEl, "sharedContextContent"),
                 PublishImmediately = McpJsonArgReader.GetBool(itemEl, "publishImmediately") ?? false,
                 AdapterName = McpJsonArgReader.GetString(itemEl, "adapterName"),
                 Model = McpJsonArgReader.GetString(itemEl, "model"),
@@ -751,7 +764,9 @@ public sealed class BoardMcpToolDispatcher
                 storageDirPath = _boardService.Storage.GetTaskStorageDir(item.Id, createIfMissing: false),
                 item.Priority,
                 item.TagIds,
-                item.DependencyIds
+                item.DependencyIds,
+                item.ContextRefs,
+                item.ExcludedScopes
             }).ToList()
         };
     }

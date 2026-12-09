@@ -4,6 +4,7 @@ public sealed class TaskDetailSnapshot
 {
     public required TaskItem Task { get; init; }
     public TaskItem? ParentTask { get; init; }
+    public ParentContextSnapshot? ParentContext { get; init; }
     public IReadOnlyList<TaskItem> Subtasks { get; init; } = [];
     public SubtaskProgressSummary? SubtaskProgress { get; init; }
     public IReadOnlyList<TagItem> Tags { get; init; } = [];

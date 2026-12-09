@@ -32,19 +32,49 @@ public static class TaskPromptBuilder
         string? worktreePath,
         string? branchName,
         IReadOnlyList<string>? tagPromptHints = null,
-        HarnessPromptProfile? promptProfile = null)
+        HarnessPromptProfile? promptProfile = null,
+        HydratedContextPack? hydratedContext = null)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         TaskItem task = detail.Task;
         string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId);
+        string repoIdMeta = string.IsNullOrWhiteSpace(config.RepositoryId) ? string.Empty : $"ID：`{config.RepositoryId}`，";
+        ParentContextSnapshot? parentCtx = detail.ParentContext;
+        bool hasSharedParentPrefix = parentCtx is not null && !string.IsNullOrWhiteSpace(parentCtx.SharedContextInlineContent);
         StringBuilder sb = new();
 
-        sb.AppendLine($"你正在执行项目看板工单 **#{task.Id}：{task.Title}**。");
-        string repoIdMeta = string.IsNullOrWhiteSpace(config.RepositoryId) ? string.Empty : $"ID：`{config.RepositoryId}`，";
-        sb.AppendLine($"- 仓库：{config.RepositoryName}（{repoIdMeta}主分支：`{config.BaseBranch}`）");
-        if (!string.IsNullOrWhiteSpace(config.RepositoryId))
+        if (hasSharedParentPrefix && parentCtx is not null)
         {
-            sb.AppendLine($"- **多仓库精准定位**：调用所有看板 MCP 工具（`board_run_tests`、`board_submit_for_merge`、`board_manage_attachments`、`board_get_task` 等）时请始终携带 `repoId=\"{config.RepositoryId}\"`，避免用户切换看板视图时操作到其他仓库。");
+            // 将同父单共享的只读背景置于最前（同父单下所有子单字节级完全一致，最大化服务端 Prefix Cache 命中）
+            sb.AppendLine($"## 共享项目与父单调研上下文（所属父工单 #{parentCtx.ParentTaskId}：{parentCtx.ParentTitle}）");
+            sb.AppendLine($"- 仓库：{config.RepositoryName}（{repoIdMeta}主分支：`{config.BaseBranch}`）");
+            if (!string.IsNullOrWhiteSpace(config.RepositoryId))
+            {
+                sb.AppendLine($"- **多仓库精准定位**：调用所有看板 MCP 工具（`board_run_tests`、`board_submit_for_merge`、`board_manage_attachments`、`board_get_task` 等）时请始终携带 `repoId=\"{config.RepositoryId}\"`，避免用户切换看板视图时操作到其他仓库。");
+            }
+            sb.AppendLine($"- 父单共享调研底稿：`{parentCtx.SharedContextDocRelativePath}`（本地路径：`{parentCtx.SharedContextDocAbsolutePath}`）");
+            sb.AppendLine();
+            sb.AppendLine(parentCtx.SharedContextInlineContent);
+            if (parentCtx.SharedContextTruncated)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"> 注：父单底稿共 {parentCtx.SharedContextTotalLines} 行（{FormatFileSize(parentCtx.SharedContextTotalBytes)}），上方仅内联预算内前段；如需其余细节请按需分段读取 `{parentCtx.SharedContextDocAbsolutePath}`。");
+            }
+
+            AppendParentReferenceFiles(sb, parentCtx, profile);
+            sb.AppendLine();
+            sb.AppendLine("---");
+            sb.AppendLine();
+        }
+
+        sb.AppendLine($"你正在执行项目看板工单 **#{task.Id}：{task.Title}**。");
+        if (!hasSharedParentPrefix)
+        {
+            sb.AppendLine($"- 仓库：{config.RepositoryName}（{repoIdMeta}主分支：`{config.BaseBranch}`）");
+            if (!string.IsNullOrWhiteSpace(config.RepositoryId))
+            {
+                sb.AppendLine($"- **多仓库精准定位**：调用所有看板 MCP 工具（`board_run_tests`、`board_submit_for_merge`、`board_manage_attachments`、`board_get_task` 等）时请始终携带 `repoId=\"{config.RepositoryId}\"`，避免用户切换看板视图时操作到其他仓库。");
+            }
         }
         bool isWrapUpSession =
             (task.ExecutionMode == Enum_ExecutionMode.PlanOnly && detail.Subtasks.Count > 0) ||
@@ -81,6 +111,29 @@ public static class TaskPromptBuilder
         sb.AppendLine();
         sb.AppendLine("## 任务需求");
         sb.AppendLine(string.IsNullOrWhiteSpace(task.Description) ? "（无额外描述，请按标题与代码上下文处理）" : task.Description);
+
+        if (!hasSharedParentPrefix && parentCtx is not null && parentCtx.ReferenceFiles.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"## 父单参考文档与资源（父单 #{parentCtx.ParentTaskId}）");
+            AppendParentReferenceFiles(sb, parentCtx, profile);
+        }
+
+        if (hydratedContext is not null && hydratedContext.HasContent)
+        {
+            AppendHydratedContextSection(sb, hydratedContext, profile);
+        }
+
+        if (task.ExcludedScopes.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 已排除区域（无需修改，请勿冗余探索）");
+            sb.AppendLine("- 以下目录或文件已由设计师确认与本工单无关，请勿翻查或改动：");
+            foreach (string scope in task.ExcludedScopes)
+            {
+                sb.AppendLine($"- `{scope}`");
+            }
+        }
 
         if (detail.Attachments.Count > 0)
         {
@@ -179,17 +232,32 @@ public static class TaskPromptBuilder
             {
                 string hashPart = string.IsNullOrWhiteSpace(pre.MergedCommitHash) ? "无" : pre.MergedCommitHash[..Math.Min(12, pre.MergedCommitHash.Length)];
                 sb.AppendLine($"- 工单 #{pre.TaskId}《{pre.Title}》（提交：`{hashPart}`）：{pre.CompletionSummary ?? "已完成合入"}");
+                if (pre.ChangedFiles.Count > 0)
+                {
+                    const int maxPreviewFiles = 12;
+                    string filesPreview = string.Join("、", pre.ChangedFiles.Take(maxPreviewFiles).Select(f => $"`{f}`"));
+                    string suffix = pre.ChangedFiles.Count > maxPreviewFiles ? $" 等共 {pre.ChangedFiles.Count} 个文件" : string.Empty;
+                    sb.AppendLine($"  - 改动文件（{pre.ChangedFiles.Count}）：{filesPreview}{suffix}");
+                }
+                if (!string.IsNullOrWhiteSpace(pre.WalkthroughAbsolutePath))
+                {
+                    sb.AppendLine($"  - Walkthrough：`{pre.WalkthroughAbsolutePath}`（如需核对细节可按需用{FormatFileReadToolInline(profile)}分段读取）");
+                }
             }
         }
+
+        bool hasPreloadedContext = hasSharedParentPrefix
+            || (hydratedContext is not null && hydratedContext.Snippets.Count > 0)
+            || task.ExcludedScopes.Count > 0;
 
         sb.AppendLine();
         if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
         {
-            AppendPlanOnlyInstructions(sb, detail, config);
+            AppendPlanOnlyInstructions(sb, detail, config, hasPreloadedContext);
         }
         else
         {
-            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName, profile);
+            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName, profile, hasPreloadedContext);
         }
 
         AppendCollaborationInstructions(sb, task, profile);
@@ -261,7 +329,11 @@ public static class TaskPromptBuilder
         return sb.ToString();
     }
 
-    private static void AppendPlanOnlyInstructions(StringBuilder sb, TaskDetailSnapshot detail, BoardProjectConfig config)
+    private static void AppendPlanOnlyInstructions(
+        StringBuilder sb,
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        bool hasPreloadedContext = false)
     {
         TaskItem task = detail.Task;
         string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId);
@@ -290,10 +362,21 @@ public static class TaskPromptBuilder
 
         sb.AppendLine("## 执行要求（仅制定方案模式）");
         sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行 git 提交。**");
-        sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
-        sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
-        sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
-        sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");
+        if (hasPreloadedContext)
+        {
+            sb.AppendLine("2. **优先复用预加载上下文**：上方已提供父单调研底稿或实时代码切片，请直接基于已给锚点深入分析，避免重复全仓目录扫描。");
+            sb.AppendLine("3. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
+            sb.AppendLine($"4. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
+            sb.AppendLine("5. **不要自行进入开发，也不要将任务标记为完成。**");
+            sb.AppendLine($"6. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");
+        }
+        else
+        {
+            sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
+            sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
+            sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
+            sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");
+        }
     }
 
     private static void AppendAutoImplementInstructions(
@@ -302,7 +385,8 @@ public static class TaskPromptBuilder
         BoardProjectConfig config,
         string? worktreePath,
         string? branchName,
-        HarnessPromptProfile profile)
+        HarnessPromptProfile profile,
+        bool hasPreloadedContext = false)
     {
         string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId);
         string presetHint = config.VerifyPresets.Count > 0
@@ -331,11 +415,65 @@ public static class TaskPromptBuilder
         sb.AppendLine($"6. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}{repoArgSuffix}, reason=\"...\")` 通知人工介入。");
         sb.AppendLine();
         sb.AppendLine("## 上下文与 Token 开销控制建议");
+        if (hasPreloadedContext)
+        {
+            sb.AppendLine("- **严禁重复全仓探索（优先复用预加载上下文）**：父单与服务端已将前置调研结论、最新核心代码切片或边界排除范围注入上方上下文。请**直接基于已给锚点与切片开始设计与修改**，禁止先做全仓目录遍历或宽泛全文检索，禁止翻查「已排除区域」内的文件；仅在行号偏移或涉及未覆盖符号时，才做最小范围的定点检索与分段补读。");
+        }
         if (profile.SupportsSubagentDelegation && !string.IsNullOrWhiteSpace(profile.SubagentGuidance))
         {
             sb.AppendLine($"- **隔离大范围只读调研**：{profile.SubagentGuidance}");
         }
         sb.AppendLine($"- **分段阅读与截断检索**：对超过 250 行的文件先用精准检索定位行号再按区间使用{FormatFileReadToolInline(profile)}分段读取；使用 `git grep` / PowerShell 搜索时加上结果数量上限（如 `Select-Object -First 60`），防止单轮注入数万 Token 拖慢后续所有轮次。");
+    }
+
+    private static void AppendParentReferenceFiles(StringBuilder sb, ParentContextSnapshot parentCtx, HarnessPromptProfile profile)
+    {
+        if (parentCtx.ReferenceFiles.Count == 0)
+        {
+            return;
+        }
+
+        sb.AppendLine($"- 父单其他参考文档/图片（如需查看请直接用{FormatFileReadToolInline(profile)}读取对应绝对路径）：");
+        foreach (TaskStorageFileInfo file in parentCtx.ReferenceFiles)
+        {
+            string captionPart = string.IsNullOrWhiteSpace(file.Caption) ? string.Empty : $"（说明：{file.Caption}）";
+            sb.AppendLine($"  - `{file.RelativePath}`（{FormatFileSize(file.SizeBytes)}，{file.MimeType}）{captionPart} — `{file.StoragePath}`");
+        }
+    }
+
+    private static void AppendHydratedContextSection(
+        StringBuilder sb,
+        HydratedContextPack pack,
+        HarnessPromptProfile profile)
+    {
+        sb.AppendLine();
+        sb.AppendLine("## 预水合代码上下文（服务端基于当前工作区最新代码实时切片）");
+        if (pack.Snippets.Count > 0)
+        {
+            sb.AppendLine($"- 以下 {pack.Snippets.Count} 段核心代码（共 {FormatFileSize(pack.TotalBytes)}）已按设计师给出的 `contextRefs` 实时提取并附带行号，可直接作为修改基准：");
+            foreach (HydratedContextSnippet snippet in pack.Snippets)
+            {
+                string symbolPart = string.IsNullOrWhiteSpace(snippet.SymbolName) ? string.Empty : $"，符号：`{snippet.SymbolName}`";
+                string truncatedPart = snippet.Truncated ? "，已按预算截断" : string.Empty;
+                string notePart = string.IsNullOrWhiteSpace(snippet.Note) ? string.Empty : $" — {snippet.Note}";
+                sb.AppendLine();
+                sb.AppendLine($"### `{snippet.RelativePath}`（L{snippet.StartLine}-L{snippet.EndLine} / 共 {snippet.TotalFileLines} 行{symbolPart}{truncatedPart}）{notePart}");
+                sb.AppendLine($"```{snippet.Language}");
+                sb.AppendLine(snippet.Content);
+                sb.AppendLine("```");
+            }
+        }
+
+        if (pack.DeferredRefs.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"- 以下锚点未内联（如需查看请按需用{FormatFileReadToolInline(profile)}定点分段读取）：");
+            foreach (DeferredContextRef item in pack.DeferredRefs)
+            {
+                string notePart = string.IsNullOrWhiteSpace(item.Note) ? string.Empty : $"（{item.Note}）";
+                sb.AppendLine($"  - `{item.OriginalRef}`{notePart} — {item.Reason}");
+            }
+        }
     }
 
     private static void AppendCollaborationInstructions(StringBuilder sb, TaskItem task, HarnessPromptProfile profile)

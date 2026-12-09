@@ -39,6 +39,9 @@ public sealed class TaskItem
     public int UpstreamConflictRetryCount { get; set; }
     public List<long> DependencyIds { get; set; } = [];
     public List<long> TagIds { get; set; } = [];
+    public List<string> ContextRefs { get; set; } = [];
+    public List<string> ExcludedScopes { get; set; } = [];
+    public List<string> ChangedFiles { get; set; } = [];
     public DateTimeOffset? WaitingSinceUtc { get; set; }
     public DateTimeOffset? WaitTimeoutAtUtc { get; set; }
     public List<long> WaitingForTaskIds { get; set; } = [];

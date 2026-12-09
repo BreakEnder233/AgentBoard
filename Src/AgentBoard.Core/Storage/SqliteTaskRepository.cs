@@ -15,7 +15,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
         LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
-        RequireWalkthrough, WalkthroughDocPath
+        RequireWalkthrough, WalkthroughDocPath,
+        ContextRefsJson, ExcludedScopesJson, ChangedFilesJson
         """;
 
     private readonly string _connectionString;
@@ -276,6 +277,9 @@ public sealed class SqliteTaskRepository : ITaskRepository
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ScheduledIssueKey", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "RequireWalkthrough", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WalkthroughDocPath", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ContextRefsJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ExcludedScopesJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ChangedFilesJson", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
 
@@ -442,7 +446,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         LastError, RetryCount, WaitingSinceUtc, WaitTimeoutAtUtc, WaitingForTaskIdsJson,
                         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
                         LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
-                        RequireWalkthrough, WalkthroughDocPath
+                        RequireWalkthrough, WalkthroughDocPath,
+                        ContextRefsJson, ExcludedScopesJson, ChangedFilesJson
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -451,7 +456,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         $lastError, $retryCount, $waitingSinceUtc, $waitTimeoutAtUtc, $waitingForTaskIdsJson,
                         $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc, $scheduledTaskId, $isArchived, $archivedAtUtc, $sessionIdsJson,
                         $lastMergeConflictBaseHash, $upstreamConflictRetryCount, $scheduledIssueKey,
-                        $requireWalkthrough, $walkthroughDocPath
+                        $requireWalkthrough, $walkthroughDocPath,
+                        $contextRefsJson, $excludedScopesJson, $changedFilesJson
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -515,7 +521,10 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         UpstreamConflictRetryCount = $upstreamConflictRetryCount,
                         ScheduledIssueKey = $scheduledIssueKey,
                         RequireWalkthrough = $requireWalkthrough,
-                        WalkthroughDocPath = $walkthroughDocPath
+                        WalkthroughDocPath = $walkthroughDocPath,
+                        ContextRefsJson = $contextRefsJson,
+                        ExcludedScopesJson = $excludedScopesJson,
+                        ChangedFilesJson = $changedFilesJson
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -884,6 +893,12 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$scheduledIssueKey", (object?)item.ScheduledIssueKey ?? DBNull.Value);
         command.Parameters.AddWithValue("$requireWalkthrough", item.RequireWalkthrough ? 1 : 0);
         command.Parameters.AddWithValue("$walkthroughDocPath", (object?)item.WalkthroughDocPath ?? DBNull.Value);
+        string? contextRefsJson = item.ContextRefs.Count > 0 ? JsonSerializer.Serialize(item.ContextRefs) : null;
+        command.Parameters.AddWithValue("$contextRefsJson", (object?)contextRefsJson ?? DBNull.Value);
+        string? excludedScopesJson = item.ExcludedScopes.Count > 0 ? JsonSerializer.Serialize(item.ExcludedScopes) : null;
+        command.Parameters.AddWithValue("$excludedScopesJson", (object?)excludedScopesJson ?? DBNull.Value);
+        string? changedFilesJson = item.ChangedFiles.Count > 0 ? JsonSerializer.Serialize(item.ChangedFiles) : null;
+        command.Parameters.AddWithValue("$changedFilesJson", (object?)changedFilesJson ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -977,7 +992,42 @@ public sealed class SqliteTaskRepository : ITaskRepository
             UpstreamConflictRetryCount = reader.GetInt32(39),
             ScheduledIssueKey = reader.IsDBNull(40) ? null : reader.GetString(40),
             RequireWalkthrough = reader.GetInt32(41) != 0,
-            WalkthroughDocPath = reader.IsDBNull(42) ? null : reader.GetString(42)
+            WalkthroughDocPath = reader.IsDBNull(42) ? null : reader.GetString(42),
+            ContextRefs = ReadStringListJson(reader, 43),
+            ExcludedScopes = ReadStringListJson(reader, 44),
+            ChangedFiles = ReadStringListJson(reader, 45)
         };
+    }
+
+    private static List<string> ReadStringListJson(SqliteDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal))
+        {
+            return [];
+        }
+
+        try
+        {
+            List<string>? parsed = JsonSerializer.Deserialize<List<string>>(reader.GetString(ordinal));
+            if (parsed is null || parsed.Count == 0)
+            {
+                return [];
+            }
+
+            List<string> result = new(parsed.Count);
+            foreach (string raw in parsed)
+            {
+                string trimmed = raw.Trim();
+                if (!string.IsNullOrWhiteSpace(trimmed))
+                {
+                    result.Add(trimmed);
+                }
+            }
+            return result;
+        }
+        catch
+        {
+            return [];
+        }
     }
 }
