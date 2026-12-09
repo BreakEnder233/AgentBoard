@@ -465,9 +465,51 @@ export function createDshBridge(ctx, options = {}) {
     return { merged: true, title: nextTitle };
   }
 
+  /**
+   * 向已有 DSH 会话追发一条文本指令（例如父单设计师仲裁）。
+   * @param {string} sessionId
+   * @param {string} prompt
+   */
+  async function sendPromptToSession(sessionId, prompt) {
+    const controller = requireSessionController();
+    const id = String(sessionId || '').trim();
+    const text = typeof prompt === 'string' ? prompt.trim() : '';
+    if (!id || !text) {
+      const err = new Error('缺少 sessionId 或 prompt');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    if (typeof controller.prompt !== 'function') {
+      const err = new Error('当前 DSH sessionController 不支持向已有会话发送消息');
+      err.statusCode = 501;
+      throw err;
+    }
+
+    try {
+      await controller.prompt({
+        requestId: crypto.randomUUID(),
+        sessionId: id,
+        mode: 'queue',
+        content: [{ type: 'text', text }],
+      });
+    } catch (err) {
+      if (isSessionNotFoundError(err)) {
+        const notFound = new Error(`会话不存在：${id}`);
+        notFound.statusCode = 404;
+        throw notFound;
+      }
+      throw err;
+    }
+
+    recordTaskSession(sessionMeta.get(id)?.taskId, id, sessionMeta.get(id)?.title);
+    return { accepted: true, sessionId: id };
+  }
+
   return {
     listModels,
     createSession,
+    sendPromptToSession,
     getSessionStatus,
     cancelSession,
     archiveSession,

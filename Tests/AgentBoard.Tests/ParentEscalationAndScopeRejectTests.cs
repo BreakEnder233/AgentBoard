@@ -1,7 +1,11 @@
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
+using AgentBoard.Adapters.RemoteBridge;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -295,6 +299,93 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         Assert.Contains("父单 `#390`", prompt, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task RemoteBridgeAdapter_SendPromptToSessionAsync_PostsToMessagesEndpoint()
+    {
+        List<(HttpMethod Method, string Path, string Body)> calls = [];
+        StubHttpMessageHandler handler = new((req, body) =>
+        {
+            calls.Add((req.Method, req.RequestUri!.PathAndQuery, body));
+            if (req.RequestUri.PathAndQuery.Contains("missing-session", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"accepted\":true}", Encoding.UTF8, "application/json")
+            };
+        });
+
+        RemoteBridgeHarnessAdapter adapter = new(
+            new RemoteBridgeRegistration
+            {
+                AdapterName = "dsh-test",
+                DisplayName = "DSH Test",
+                BaseUrl = "http://127.0.0.1:19999/api/agent-board/bridge",
+                AuthToken = "secret-token"
+            },
+            new SingleHandlerHttpClientFactory(handler),
+            initiallyAvailable: true);
+
+        bool sent = await adapter.SendPromptToSessionAsync("dsh-sess-1", "请评估子单 #391", CancellationToken.None);
+        bool missing = await adapter.SendPromptToSessionAsync("missing-session", "请评估", CancellationToken.None);
+
+        Assert.True(sent);
+        Assert.False(missing);
+        Assert.Equal(2, calls.Count);
+        Assert.Equal(HttpMethod.Post, calls[0].Method);
+        Assert.EndsWith("/sessions/dsh-sess-1/messages", calls[0].Path, StringComparison.Ordinal);
+        using JsonDocument bodyDoc = JsonDocument.Parse(calls[0].Body);
+        Assert.Equal("请评估子单 #391", bodyDoc.RootElement.GetProperty("prompt").GetString());
+    }
+
+    [Fact]
+    public async Task CliHarnessAdapter_SendPromptToSessionAsync_ExpandsResumeTemplateAndRunsProcess()
+    {
+        string outputFile = Path.Combine(_tempRoot, "cli-resume-args.txt");
+        string exe = OperatingSystem.IsWindows() ? "powershell" : "sh";
+        IReadOnlyList<string> launchArgs = OperatingSystem.IsWindows()
+            ? ["-NoProfile", "-Command", "exit 0"]
+            : ["-c", "exit 0"];
+        IReadOnlyList<string> resumeArgs = OperatingSystem.IsWindows()
+            ? ["-NoProfile", "-Command", $"Set-Content -Path '{outputFile}' -Value '{{sessionId}}|{{prompt}}'"]
+            : ["-c", $"printf '%s|%s' '{{sessionId}}' '{{prompt}}' > \"{outputFile}\""];
+
+        CliHarnessAdapter adapter = new(new CliHarnessProfile
+        {
+            Name = "claude-code",
+            Executable = exe,
+            ArgumentTemplates = launchArgs,
+            ResumeArgumentTemplates = resumeArgs,
+            UseGuidSessionId = true
+        }, _tempRoot);
+
+        AdapterLaunchResult launched = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 10, Title = "CLI 测试", ExecutionMode = Enum_ExecutionMode.PlanOnly },
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            SessionTitle = "CLI 测试",
+            Prompt = "init",
+            RepositoryRoot = _tempRoot
+        }, CancellationToken.None);
+
+        Assert.True(Guid.TryParse(launched.SessionId, out _));
+
+        bool resumed = await adapter.SendPromptToSessionAsync(launched.SessionId, "review-child-391", CancellationToken.None);
+        Assert.True(resumed);
+
+        for (int i = 0; i < 30 && !File.Exists(outputFile); i++)
+        {
+            await Task.Delay(50);
+        }
+
+        Assert.True(File.Exists(outputFile));
+        string recorded = (await File.ReadAllTextAsync(outputFile)).Trim();
+        Assert.Contains(launched.SessionId, recorded, StringComparison.Ordinal);
+        Assert.Contains("review-child-391", recorded, StringComparison.Ordinal);
+    }
+
     private (
         BoardProjectConfig Config,
         TaskBoardService Board,
@@ -364,5 +455,21 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
             Task.FromResult(true);
 
         public string BuildSessionOpenHint(string sessionId) => sessionId;
+    }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, string, HttpResponseMessage> handler) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            return handler(request, body);
+        }
+    }
+
+    private sealed class SingleHandlerHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
     }
 }

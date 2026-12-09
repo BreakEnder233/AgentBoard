@@ -9,6 +9,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
 {
     private readonly CliHarnessProfile _profile;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
     private readonly string _fallbackWorkingDir;
 
     public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir = "")
@@ -48,7 +49,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
             throw new InvalidOperationException($"运行环境 {_profile.Name} 未安装或不在 PATH 中（缺少 {_profile.Executable}）。");
         }
 
-        string sessionId = $"{_profile.Name}-{request.Task.Id}-{Guid.NewGuid():N}"[..Math.Min(36, _profile.Name.Length + 20)];
+        string sessionId = _profile.UseGuidSessionId
+            ? Guid.NewGuid().ToString("D")
+            : $"{_profile.Name}-{request.Task.Id}-{Guid.NewGuid():N}"[..Math.Min(36, _profile.Name.Length + 20)];
         string workingDir = !string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
             ? request.WorktreePath
             : (!string.IsNullOrWhiteSpace(request.RepositoryRoot) && Directory.Exists(request.RepositoryRoot)
@@ -77,6 +80,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
         process.Exited += (_, _) => _runningProcesses.TryRemove(sessionId, out _);
         process.Start();
         _runningProcesses[sessionId] = process;
+        _sessionWorkingDirs[sessionId] = workingDir;
 
         return Task.FromResult(new AdapterLaunchResult
         {
@@ -84,6 +88,63 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
             SessionTitle = request.SessionTitle,
             OpenHint = BuildSessionOpenHint(sessionId)
         });
+    }
+
+    public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+    {
+        if (_profile.ResumeArgumentTemplates.Count == 0 ||
+            string.IsNullOrWhiteSpace(sessionId) ||
+            string.IsNullOrWhiteSpace(prompt))
+        {
+            return Task.FromResult(false);
+        }
+
+        string? resolvedExe = ResolveExecutablePath(_profile.Executable);
+        if (string.IsNullOrWhiteSpace(resolvedExe))
+        {
+            return Task.FromResult(false);
+        }
+
+        string trimmedId = sessionId.Trim();
+        string workingDir = _sessionWorkingDirs.TryGetValue(trimmedId, out string? knownDir) && Directory.Exists(knownDir)
+            ? knownDir
+            : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) && Directory.Exists(_fallbackWorkingDir)
+                ? _fallbackWorkingDir
+                : Directory.GetCurrentDirectory());
+
+        try
+        {
+            ProcessStartInfo startInfo = new()
+            {
+                FileName = resolvedExe,
+                WorkingDirectory = workingDir,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            foreach (string template in _profile.ResumeArgumentTemplates)
+            {
+                string expanded = template
+                    .Replace("{prompt}", prompt, StringComparison.Ordinal)
+                    .Replace("{worktree}", workingDir, StringComparison.Ordinal)
+                    .Replace("{sessionId}", trimmedId, StringComparison.Ordinal);
+                startInfo.ArgumentList.Add(expanded);
+            }
+
+            Process process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
+            process.Exited += (_, _) => _runningProcesses.TryRemove(trimmedId, out _);
+            if (!process.Start())
+            {
+                return Task.FromResult(false);
+            }
+
+            _runningProcesses[trimmedId] = process;
+            return Task.FromResult(true);
+        }
+        catch
+        {
+            return Task.FromResult(false);
+        }
     }
 
     public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)

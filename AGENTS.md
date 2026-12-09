@@ -13,3 +13,4 @@
      ```
      （`HotUpdate.ps1` 会转发至 `Install.ps1`，在 `paseo-agent-board` 已安装时同步触发 `paseo plugin reload paseo-agent-board`。）
 - **前端源码位置**：看板 Web 版与 Antigravity MCP App 侧边栏共用 `McpAppUi/src/`，构建输出到 `Src/AgentBoard.Server/wwwroot/`（`HotUpdate.ps1` / `Install.ps1` 会自动构建）。
+- **多 Harness 同步规范（强制）**：凡涉及 `IHarnessAdapter` 或任何 Harness 运行环境能力改动（如拉起、原地追发消息、状态查询、取消、归档、合入标记、提示词策略、桥接端点），**必须同步落到全部已支持的 Harness**（Antigravity、Paseo、DeepSeek Harness / `RemoteBridge` + `dsh-agent-board`、Claude Code、Codex），除非目标 Harness 客观上不提供对应能力（须明确说明原因并保证安全降级）。

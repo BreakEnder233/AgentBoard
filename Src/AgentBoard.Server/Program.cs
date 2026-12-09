@@ -220,7 +220,9 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     {
         Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
         Executable = "claude",
-        ArgumentTemplates = ["-p", "{prompt}"],
+        ArgumentTemplates = ["--session-id", "{sessionId}", "-p", "{prompt}"],
+        ResumeArgumentTemplates = ["--resume", "{sessionId}", "-p", "{prompt}"],
+        UseGuidSessionId = true,
         OpenHintTemplate = "claude --resume {sessionId}"
     }));
 
@@ -230,6 +232,7 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         Name = AdapterConsts.ADAPTER_CODEX,
         Executable = "codex",
         ArgumentTemplates = ["exec", "{prompt}"],
+        ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
         OpenHintTemplate = "codex resume {sessionId}"
     }));
 

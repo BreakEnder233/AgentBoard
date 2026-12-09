@@ -117,6 +117,14 @@ export function createBridgeRouteHandler(options) {
           sendJson(res, 200, result);
           return;
         }
+
+        // 8. POST /sessions/<sessionId>/messages
+        if (method === 'POST' && segments.length === 2 && segments[1] === 'messages') {
+          const body = await readJsonBody(req);
+          const result = await bridge.sendPromptToSession(sessionId, body?.prompt ?? body?.text ?? '');
+          sendJson(res, 200, result);
+          return;
+        }
       }
 
       sendJson(res, 404, { error: `未找到桥接路由：${method} ${subPath}` });

@@ -209,6 +209,26 @@ test('bridge-routes: 鉴权拦截与全部 7 个桥接端点行为正确', async
     assert.equal(calls.prompt[0].mode, 'queue');
     assert.equal(calls.prompt[0].content[0].text, '请完成工单 #42');
 
+    // 2.5 POST /sessions/<id>/messages（向已有设计师会话追发指令）
+    const sendMsgResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/messages`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: '请评估子工单 #391 的扩范围申请' }),
+    });
+    assert.equal(sendMsgResp.status, 200);
+    assert.deepEqual(await sendMsgResp.json(), { accepted: true, sessionId: 'sess-1' });
+    assert.equal(calls.prompt.length, 2);
+    assert.equal(calls.prompt[1].sessionId, 'sess-1');
+    assert.equal(calls.prompt[1].mode, 'queue');
+    assert.equal(calls.prompt[1].content[0].text, '请评估子工单 #391 的扩范围申请');
+
+    const badMsgResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/messages`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: '   ' }),
+    });
+    assert.equal(badMsgResp.status, 400);
+
     // 3. GET /sessions?taskId=42（同时验证内存记录 + DSH list 标题反查）
     sessions.set('sess-ext', {
       sessionId: 'sess-ext',

@@ -306,6 +306,32 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         };
     }
 
+    public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(prompt))
+        {
+            return false;
+        }
+
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(sessionId.Trim())}/messages";
+        Dictionary<string, object?> payload = new()
+        {
+            ["prompt"] = prompt
+        };
+
+        try
+        {
+            using HttpRequestMessage httpRequest = CreateJsonRequest(HttpMethod.Post, snapshot, path, payload);
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
