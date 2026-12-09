@@ -450,7 +450,14 @@ public static class TaskPromptBuilder
         {
             sb.AppendLine($"5. 本工单采用**保留隔离交付模式（AutoMerge=false）**：交付前同样必须先通过受影响测试验证并修复旧测试，调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")`，看板会校验工作区、范围与测试验证记录并标记为已完成，保留隔离目录供母单或人工验收。");
         }
-        sb.AppendLine($"6. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}{repoArgSuffix}, reason=\"...\")` 通知人工介入。");
+        if (task.ParentTaskId.HasValue)
+        {
+            sb.AppendLine($"6. 如遇需要修改范围外文件或难以决断的设计/策略问题（如预算或质量检查受限），**严禁直接跳过父单找人工介入**：请先调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, ...)` 或向父单 `#{task.ParentTaskId.Value}` 发消息说明原因，再调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[]{repoArgSuffix}, reason=\"等待父单设计师裁决\")` 挂起等待父单设计师回复（系统会自动唤醒父单设计师会话评价并给出批准或替代方案）；仅在环境彻底损坏或无法恢复时才调用 `board_report_blocked(taskId={task.Id}{repoArgSuffix}, reason=\"...\")` 上报阻塞。");
+        }
+        else
+        {
+            sb.AppendLine($"6. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}{repoArgSuffix}, reason=\"...\")` 通知人工介入。");
+        }
         sb.AppendLine();
         sb.AppendLine("## 上下文与 Token 开销控制建议");
         if (hasPreloadedContext)
@@ -491,7 +498,14 @@ public static class TaskPromptBuilder
             {
                 sb.AppendLine($"  - ... 等共 {task.AllowedScopes.Count} 项");
             }
-            sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 申请扩范围。");
+            if (task.ParentTaskId.HasValue)
+            {
+                sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 提交申请；若未自动批准，系统会自动唤醒父单 `#{task.ParentTaskId.Value}` 的设计师会话评估，请调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[]{repoArgSuffix})` 等待裁决（不要直接调用 `board_report_blocked` 标记失败）。");
+            }
+            else
+            {
+                sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 申请扩范围。");
+            }
         }
         else if (config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope)
         {

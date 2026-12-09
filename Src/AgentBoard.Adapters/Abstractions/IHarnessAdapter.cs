@@ -12,6 +12,8 @@ public interface IHarnessAdapter
 
     IReadOnlyList<AdapterModelOption> GetBuiltInModels() => [];
     Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken);
+    Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken) =>
+        Task.FromResult(false);
     Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken);
     Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken);
     Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(false);

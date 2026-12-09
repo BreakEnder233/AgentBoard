@@ -197,6 +197,24 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         };
     }
 
+    public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+    {
+        if (!_cliRunner.IsCliInstalled || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(prompt))
+        {
+            return false;
+        }
+
+        try
+        {
+            await SendPromptViaTempFileAsync(sessionId.Trim(), prompt, workingDir: null, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
     {
         if (!_cliRunner.IsCliInstalled || string.IsNullOrWhiteSpace(sessionId))
@@ -347,7 +365,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private async Task SendPromptViaTempFileAsync(
         string agentId,
         string prompt,
-        string workingDir,
+        string? workingDir,
         CancellationToken cancellationToken)
     {
         string tempFile = Path.Combine(Path.GetTempPath(), $"agentboard-paseo-prompt-{Guid.NewGuid():N}.txt");

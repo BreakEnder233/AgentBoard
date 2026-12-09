@@ -1681,7 +1681,11 @@ public sealed class TaskBoardService
         }
 
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
-        _governanceService?.NotifyParentEscalation(updated, $"子工单 #{updated.Id}《{updated.Title}》已标记失败：{updated.LastError}");
+        _governanceService?.NotifyParentEscalation(
+            updated,
+            $"子工单 #{updated.Id}《{updated.Title}》已标记失败：{updated.LastError}",
+            escalationKind: isBlockedReport ? "ChildBlocked" : "ChildFailed",
+            reason: updated.LastError);
         _notifier.NotifyChanged($"task_failed:{updated.Id}");
         return updated;
     }
@@ -1694,6 +1698,37 @@ public sealed class TaskBoardService
         }
 
         _notifier.NotifyChanged($"task_notice:{taskId}");
+    }
+
+    public void RegisterAssociatedSession(long taskId, string sessionId, string? notice = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+
+        string trimmed = sessionId.Trim();
+        lock (_mutationLock)
+        {
+            TaskItem? task = _repository.GetTask(taskId);
+            if (task is null)
+            {
+                return;
+            }
+
+            RecordAssociatedSession(task, trimmed);
+            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                if (!string.IsNullOrWhiteSpace(notice))
+                {
+                    _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, notice.Trim(), $"SessionId={trimmed}");
+                }
+            });
+        }
+
+        _notifier.NotifyChanged($"task_session_associated:{taskId}");
     }
 
     public TaskItem AttachExistingSession(

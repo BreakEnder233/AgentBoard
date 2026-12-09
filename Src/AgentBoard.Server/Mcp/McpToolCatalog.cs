@@ -950,7 +950,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_governance",
-                description = "治理门禁(get/check_scope/request_expand/approve_expand/record_review/export_report)。",
+                description = "治理门禁(get/check_scope/request_expand/approve_expand/reject_expand/record_review/export_report)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -958,7 +958,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "record_review", "export_report" } },
+                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "export_report" } },
                         paths = new { type = "array", items = new { type = "string" } },
                         reason = new { type = "string" },
                         pendingRevisionId = new { type = "integer" },

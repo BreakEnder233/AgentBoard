@@ -150,6 +150,13 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         WakeHub = new SessionWakeHub(notifier);
         CollaborationWaitHub = new CollaborationWaitHub(BoardService, MessageService, notifier);
         MergeWaitHub = new MergeWaitHub(BoardService, notifier);
+        ParentEscalationCoordinator = new ParentEscalationCoordinator(
+            BoardService,
+            adapterRegistry,
+            CollaborationWaitHub,
+            WakeHub,
+            scopedLoggerFactory.CreateLogger<ParentEscalationCoordinator>());
+        GovernanceService.ParentEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
 
         SnapshotPayloadBuilder = new BoardSnapshotPayloadBuilder(
             BoardService,
@@ -280,6 +287,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public SessionWakeHub WakeHub { get; }
     public CollaborationWaitHub CollaborationWaitHub { get; }
     public MergeWaitHub MergeWaitHub { get; }
+    public ParentEscalationCoordinator ParentEscalationCoordinator { get; }
     public BoardSnapshotPayloadBuilder SnapshotPayloadBuilder { get; }
     public TaskExecutionCoordinator Coordinator { get; }
     public BoardMcpToolDispatcher McpDispatcher { get; }
@@ -346,6 +354,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         }
 
         _disposed = true;
+        GovernanceService.ParentEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
         using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(10));
         await StopWorkersAsync(stopCts.Token).ConfigureAwait(false);
 

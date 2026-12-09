@@ -1041,15 +1041,19 @@ public sealed class BoardMcpToolDispatcher
                 string reason = McpJsonArgReader.GetString(args, "reason") ?? string.Empty;
                 int? planVersion = McpJsonArgReader.GetInt(args, "planVersion");
                 var (revision, autoApproved, newlyAdded) = _governanceService.RequestExpandScope(taskId, paths, reason, planVersion);
-                if (autoApproved && newlyAdded.Count > 0 && _vcsProvider is not null)
+                TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
+                if (autoApproved && newlyAdded.Count > 0 && _vcsProvider is not null && t is not null)
                 {
-                    TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
-                    if (t is not null)
-                    {
-                        await _vcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
-                    }
+                    await _vcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
                 }
-                return new { autoApproved, newlyAddedPaths = newlyAdded, revision };
+
+                long? escalatedToParentTaskId = !autoApproved ? t?.ParentTaskId : null;
+                string? nextStepHint = autoApproved
+                    ? null
+                    : escalatedToParentTaskId.HasValue
+                        ? $"已自动通知父工单 #{escalatedToParentTaskId.Value} 的设计师会话评估此申请。请调用 board_wait_tasks(callerTaskId={taskId}, targetTaskIds=[], reason=\"等待父单设计师裁决扩范围申请 #{revision.Id}\") 释放并发槽并等待裁决回复，不要直接调用 board_report_blocked 标记失败。"
+                        : "扩范围申请已进入待审批状态，请等待审批或按指引处理。";
+                return new { autoApproved, newlyAddedPaths = newlyAdded, revision, escalatedToParentTaskId, nextStepHint };
             }
 
             case "approve_expand":
@@ -1081,6 +1085,25 @@ public sealed class BoardMcpToolDispatcher
                     }
                 }
                 return new { revision, newlyAddedPaths = newlyAdded };
+            }
+
+            case "reject_expand":
+            {
+                long? pendingId = McpJsonArgReader.GetLong(args, "pendingRevisionId");
+                string reason = McpJsonArgReader.GetString(args, "reason")
+                    ?? McpJsonArgReader.GetString(args, "approvalText")
+                    ?? string.Empty;
+                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                string rejectionSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
+                string rejectedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
+                TaskScopeRevision revision = _governanceService.RejectExpandScope(
+                    taskId,
+                    pendingId,
+                    reason,
+                    rejectedBy,
+                    rejectionSource,
+                    fromTaskId);
+                return new { revision };
             }
 
             case "record_review":

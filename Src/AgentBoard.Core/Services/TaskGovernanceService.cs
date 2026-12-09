@@ -22,6 +22,9 @@ public sealed class TaskGovernanceService
     private readonly TaskMessageService? _messageService;
     private readonly BoardChangeNotifier _notifier;
 
+    /// <summary>当子工单向父单上报需要裁决的升级事件（如扩范围申请、阻塞上报）时触发。</summary>
+    public event Action<ParentEscalationEvent>? ParentEscalationRaised;
+
     public TaskGovernanceService(
         ITaskRepository taskRepository,
         ITaskGovernanceRepository govRepository,
@@ -500,7 +503,11 @@ public sealed class TaskGovernanceService
 
         NotifyParentEscalation(
             task,
-            $"子工单 #{task.Id}《{task.Title}》申请扩大修改范围（申请 #{pending.Id}）：{string.Join("、", normalizedNew.Take(6))}；原因：{reason.Trim()}");
+            $"子工单 #{task.Id}《{task.Title}》申请扩大修改范围（申请 #{pending.Id}）：{string.Join("、", normalizedNew.Take(6))}；原因：{reason.Trim()}",
+            escalationKind: "ScopeExpandPending",
+            pendingScopeRevisionId: pending.Id,
+            requestedPaths: normalizedNew,
+            reason: reason.Trim());
         _notifier.NotifyChanged($"task_scope_pending:{taskId}");
         return (pending, false, []);
     }
@@ -613,7 +620,80 @@ public sealed class TaskGovernanceService
         });
 
         _notifier.NotifyChanged($"task_scope_updated:{taskId}");
+        NotifyChildScopeDecision(
+            taskId,
+            callerFromTaskId,
+            isUserChannel,
+            Enum_MessageKind.Reply,
+            $"扩范围申请已批准（Scope Rev.{nextRev}，审批方：{resultRevision.ApprovedBy}）：新增允许范围 {string.Join("、", resultRevision.AddedPaths)}。审批意见：{resultRevision.ApprovalText}");
         return (resultRevision, addedPaths);
+    }
+
+    public TaskScopeRevision RejectExpandScope(
+        long taskId,
+        long? pendingRevisionId,
+        string reason,
+        string rejectedBy = "user",
+        string rejectionSource = "user:ui",
+        long? callerFromTaskId = null)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            throw new ArgumentException("驳回扩大范围申请必须填写理由或替代方案指导（reason）。", nameof(reason));
+        }
+
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        bool isUserChannel = string.Equals(rejectionSource, "user:ui", StringComparison.OrdinalIgnoreCase);
+        if (!isUserChannel && !_config.AllowAgentSelfExpandScope && callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
+        {
+            throw new InvalidOperationException("仓库未允许施工会话自审自身范围申请（AllowAgentSelfExpandScope=false）。");
+        }
+
+        IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
+        TaskScopeRevision? targetPending = pendingRevisionId.HasValue && pendingRevisionId.Value > 0
+            ? allRevisions.FirstOrDefault(r => r.Id == pendingRevisionId.Value)
+                ?? throw new KeyNotFoundException($"找不到范围申请记录 #{pendingRevisionId.Value}。")
+            : allRevisions.LastOrDefault(r => r.Status == Enum_ScopeRevisionStatus.Pending);
+
+        if (targetPending is null)
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 当前没有待处理的扩范围申请。");
+        }
+
+        if (targetPending.Status != Enum_ScopeRevisionStatus.Pending)
+        {
+            throw new InvalidOperationException($"范围记录 #{targetPending.Id} 当前状态为 {targetPending.Status}，不可驳回。");
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string trimmedReason = reason.Trim();
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            targetPending.ApprovedBy = string.IsNullOrWhiteSpace(rejectedBy) ? "user" : rejectedBy.Trim();
+            targetPending.ApprovalSource = rejectionSource;
+            targetPending.ApprovalText = trimmedReason;
+            targetPending.Status = Enum_ScopeRevisionStatus.Rejected;
+            _govRepository.UpdateScopeRevision(targetPending);
+
+            task.UpdatedAtUtc = now;
+            _taskRepository.UpdateTask(task);
+            _taskRepository.AppendEvent(
+                taskId,
+                Enum_EventKind.SystemNotice,
+                $"已驳回扩大修改范围申请 #{targetPending.Id}（裁决方：{targetPending.ApprovedBy} / {targetPending.ApprovalSource}）：{trimmedReason}",
+                string.Join(", ", targetPending.AddedPaths));
+        });
+
+        _notifier.NotifyChanged($"task_scope_rejected:{taskId}");
+        NotifyChildScopeDecision(
+            taskId,
+            callerFromTaskId,
+            isUserChannel,
+            Enum_MessageKind.Instruction,
+            $"扩范围申请 #{targetPending.Id}（{string.Join("、", targetPending.AddedPaths)}）已被驳回（裁决方：{targetPending.ApprovedBy}）。请勿修改上述范围外文件，按以下指导继续处理：{trimmedReason}");
+        return targetPending;
     }
 
     public TaskReviewRecord RecordReview(
@@ -843,7 +923,13 @@ public sealed class TaskGovernanceService
                                  string.Equals(r.TriggerEvent, "SubmittedForDelivery", StringComparison.Ordinal));
     }
 
-    public void NotifyParentEscalation(TaskItem childTask, string message)
+    public void NotifyParentEscalation(
+        TaskItem childTask,
+        string message,
+        string escalationKind = "Notice",
+        long? pendingScopeRevisionId = null,
+        IReadOnlyList<string>? requestedPaths = null,
+        string? reason = null)
     {
         if (!childTask.ParentTaskId.HasValue || _messageService is null || string.IsNullOrWhiteSpace(message))
         {
@@ -851,26 +937,77 @@ public sealed class TaskGovernanceService
         }
 
         long parentId = childTask.ParentTaskId.Value;
+        string trimmed = message.Trim();
+        bool sentNewMessage = false;
         try
         {
             IReadOnlyList<TaskMessage> unread = _messageService.GetMessages(parentId, unreadOnly: true);
-            string trimmed = message.Trim();
-            if (unread.Any(m => m.FromTaskId == childTask.Id && string.Equals(m.Content, trimmed, StringComparison.Ordinal)))
+            if (!unread.Any(m => m.FromTaskId == childTask.Id && string.Equals(m.Content, trimmed, StringComparison.Ordinal)))
             {
-                return;
+                _messageService.SendMessage(parentId, new SendTaskMessageRequest
+                {
+                    FromTaskId = childTask.Id,
+                    SenderRole = Enum_MessageSenderRole.System,
+                    Kind = Enum_MessageKind.Notice,
+                    Content = trimmed
+                });
+                sentNewMessage = true;
             }
-
-            _messageService.SendMessage(parentId, new SendTaskMessageRequest
-            {
-                FromTaskId = childTask.Id,
-                SenderRole = Enum_MessageSenderRole.System,
-                Kind = Enum_MessageKind.Notice,
-                Content = trimmed
-            });
         }
         catch
         {
             // 父单不存在或写入失败时不阻断主流程。
+            return;
+        }
+
+        if (sentNewMessage && ParentEscalationRaised is not null)
+        {
+            try
+            {
+                ParentEscalationRaised.Invoke(new ParentEscalationEvent
+                {
+                    ParentTaskId = parentId,
+                    ChildTaskId = childTask.Id,
+                    ChildTaskTitle = childTask.Title,
+                    EscalationKind = escalationKind,
+                    Summary = trimmed,
+                    PendingScopeRevisionId = pendingScopeRevisionId,
+                    RequestedPaths = requestedPaths is null ? [] : [.. requestedPaths],
+                    Reason = reason
+                });
+            }
+            catch
+            {
+                // 自动唤醒父单失败不阻断核心治理落库。
+            }
+        }
+    }
+
+    private void NotifyChildScopeDecision(
+        long childTaskId,
+        long? fromTaskId,
+        bool isUserChannel,
+        Enum_MessageKind kind,
+        string content)
+    {
+        if (_messageService is null || string.IsNullOrWhiteSpace(content))
+        {
+            return;
+        }
+
+        try
+        {
+            _messageService.SendMessage(childTaskId, new SendTaskMessageRequest
+            {
+                FromTaskId = fromTaskId,
+                SenderRole = isUserChannel ? Enum_MessageSenderRole.User : Enum_MessageSenderRole.Agent,
+                Kind = kind,
+                Content = content
+            });
+        }
+        catch
+        {
+            // 子单消息投递失败不影响范围审批状态。
         }
     }
 
