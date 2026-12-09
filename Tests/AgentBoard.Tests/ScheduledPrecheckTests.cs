@@ -267,13 +267,30 @@ public sealed class ScheduledPrecheckTests : IDisposable
     public async Task ProcessScheduledPrecheckRunner_SupportsUtf8OutputAndKillsTimedOutProcessTree()
     {
         ProcessScheduledPrecheckRunner runner = new();
+
+        // 验证 Windows PowerShell 参数包装统一注入无 BOM UTF-8 输出编码，不依赖宿主控制台默认代码页（如 GBK 936）
+        string[] pwshArgs = ProcessRunner.BuildWindowsShellArguments("pwsh.exe", "Write-Output '健康检查通过'");
+        Assert.Equal("-NoProfile", pwshArgs[0]);
+        Assert.Equal("-Command", pwshArgs[1]);
+        Assert.Contains("[Console]::OutputEncoding", pwshArgs[2]);
+        Assert.Contains("$OutputEncoding", pwshArgs[2]);
+        Assert.EndsWith("\nWrite-Output '健康检查通过'", pwshArgs[2]);
+
+        string[] cmdArgs = ProcessRunner.BuildWindowsShellArguments("cmd.exe", "echo ok");
+        Assert.Equal(["/c", "echo ok"], cmdArgs);
+
         string okScript = OperatingSystem.IsWindows()
-            ? "Write-Output '[LOG] start'; Write-Output '{\"hasIssues\":false,\"summary\":\"健康检查通过\",\"tasks\":[]}'"
+            ? "Write-Output \"[CP] $([Console]::OutputEncoding.CodePage)/$($OutputEncoding.CodePage)\"; Write-Output '{\"hasIssues\":false,\"summary\":\"健康检查通过\",\"tasks\":[]}'"
             : "echo '[LOG] start'; echo '{\"hasIssues\":false,\"summary\":\"健康检查通过\",\"tasks\":[]}'";
         ScheduledPrecheckExecutionResult okRes = await runner.RunAsync(okScript, _tempDir, TimeSpan.FromSeconds(15), CancellationToken.None);
 
         Assert.Equal(0, okRes.ExitCode);
         Assert.False(okRes.TimedOut);
+        Assert.False(okRes.StandardOutput.StartsWith('\uFEFF'));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Contains("[CP] 65001/65001", okRes.StandardOutput);
+        }
         Assert.True(ScheduledPrecheckReportParser.TryParse(okRes.StandardOutput, out ScheduledPrecheckReport? report, out _));
         Assert.False(report!.HasIssues);
         Assert.Equal("健康检查通过", report.Summary);

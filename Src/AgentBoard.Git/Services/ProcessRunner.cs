@@ -90,6 +90,13 @@ public sealed class ProcessRunner : IProcessRunner
         CancellationToken cancellationToken) =>
         RunShellCommandAsync(shellCommand, workingDirectory, timeout, options: null, cancellationToken);
 
+    /// <summary>
+    /// Windows 下在 PowerShell 子进程执行用户命令前显式统一切换为无 BOM 的 UTF-8 输出编码，
+    /// 避免在默认 GBK（代码页 936）控制台的中文 Windows 机器上与父进程 StandardOutputEncoding=UTF8 错配导致中文乱码。
+    /// </summary>
+    private const string PowerShellUtf8Preamble =
+        "$__abUtf8 = [System.Text.UTF8Encoding]::new($false); try { [Console]::OutputEncoding = $__abUtf8 } catch {}; $OutputEncoding = $__abUtf8";
+
     public Task<CommandExecutionResult> RunShellCommandAsync(
         string shellCommand,
         string workingDirectory,
@@ -101,13 +108,22 @@ public sealed class ProcessRunner : IProcessRunner
         if (OperatingSystem.IsWindows())
         {
             string shellExe = ResolveWindowsShell();
-            string[] args = string.Equals(shellExe, "cmd.exe", StringComparison.OrdinalIgnoreCase)
-                ? ["/c", effectiveCommand]
-                : ["-NoProfile", "-Command", effectiveCommand];
+            string[] args = BuildWindowsShellArguments(shellExe, effectiveCommand);
             return RunAsync(shellExe, args, workingDirectory, timeout, options, cancellationToken);
         }
 
         return RunAsync("/bin/bash", ["-lc", effectiveCommand], workingDirectory, timeout, options, cancellationToken);
+    }
+
+    public static string[] BuildWindowsShellArguments(string shellExe, string effectiveCommand)
+    {
+        if (string.Equals(shellExe, "cmd.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return ["/c", effectiveCommand];
+        }
+
+        string wrappedCommand = $"{PowerShellUtf8Preamble}\n{effectiveCommand}";
+        return ["-NoProfile", "-Command", wrappedCommand];
     }
 
     private static string ResolveWindowsShell()

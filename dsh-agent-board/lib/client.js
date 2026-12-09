@@ -105,7 +105,7 @@
         return {
           text: 'MCP 未挂载',
           state: 'warn',
-          title: status.mcpError || '未检测到 AgentBoard MCP 客户端挂载，请检查 cordis.patch.yml 并重启 DSH',
+          title: status.mcpError || '未检测到 AgentBoard MCP 客户端挂载，请检查 cordis.patch.yml 及 MCP 服务状态',
         };
       }
 

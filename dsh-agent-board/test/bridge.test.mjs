@@ -545,7 +545,7 @@ test('index: 路由遵循 DSH 无尾斜杠 prefix 匹配规则且卸载自动清
 test('mcp-status: 识别 dsh-mcp-client、失败诊断与无 mcpManager 时显式报错不静默', () => {
   const cfg = { serverUrl: 'http://127.0.0.1:18490' };
 
-  // 1. 宿主既无 dsh-mcp-client 也无 mcpManager：不得静默返回 error=null
+  // 1. 宿主既无 dsh-mcp-client 也无 mcpManager：不得静默返回 error=null，且列出各探测途径结论
   const missingCtx = {
     get: () => null,
     logger: { info() {}, warn() {}, error() {} },
@@ -556,8 +556,152 @@ test('mcp-status: 识别 dsh-mcp-client、失败诊断与无 mcpManager 时显�
   assert.equal(missingStatus.registered, false);
   assert.equal(missingStatus.state, 'unmounted');
   assert.ok(typeof missingStatus.error === 'string' && missingStatus.error.includes('mcp-agent-board'));
+  assert.ok(missingStatus.error.includes('configEditor:不可用'));
+  assert.ok(missingStatus.error.includes('tools:不可用'));
+  assert.ok(missingStatus.error.includes('loader:不可用'));
+  missingTracker.stop();
 
-  // 2. 通过 cordis.patch.yml 挂载 @deepseek-ai/dsh-mcp-client 且活跃
+  // 2. DSH 0.2.1-rc.5 真实宿主形态：无 loader、无 mcpManager，仅提供 configEditor.entries()（id 为 include:mcp-agent-board，使用 fiber.state）
+  const dshConfigEditorCtx = {
+    get: (key) => (key === 'configEditor'
+      ? {
+          entries() {
+            return [
+              {
+                id: 'include:dsh-agent-board',
+                disabled: false,
+                options: { id: 'dsh-agent-board', name: 'dsh-agent-board' },
+                fiber: { state: 2, uid: 10 },
+              },
+              {
+                id: 'include:mcp-agent-board',
+                disabled: false,
+                options: {
+                  id: 'mcp-agent-board',
+                  name: '@deepseek-ai/dsh-mcp-client',
+                  config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
+                },
+                fiber: { state: 2, uid: 11 },
+                moduleNamespace: {
+                  connectionStatusOf: () => ({ current: () => ({ state: 'connected', toolCount: 25 }) }),
+                },
+              },
+            ];
+          },
+        }
+      : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const dshTracker = createMcpStatusTracker(dshConfigEditorCtx, cfg);
+  dshTracker.start();
+  const dshStatus = dshTracker.getStatus();
+  assert.equal(dshStatus.registered, true);
+  assert.equal(dshStatus.state, 'connected');
+  assert.equal(dshStatus.mode, 'dsh-mcp-client');
+  assert.equal(dshStatus.url, 'http://127.0.0.1:18490/mcp');
+  assert.equal(dshStatus.error, null);
+
+  // 2b. configEditor 命中但 dsh-mcp-client 连接状态为 reconnecting / failed / disabled 时准确反映
+  const makeConnCtx = (connState, extraEntry = {}) => ({
+    get: (key) => (key === 'configEditor'
+      ? {
+          entries: () => [
+            {
+              id: 'include:mcp-agent-board',
+              disabled: false,
+              options: {
+                id: 'mcp-agent-board',
+                name: '@deepseek-ai/dsh-mcp-client',
+                config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
+              },
+              fiber: { state: 2, uid: 12 },
+              moduleNamespace: connState
+                ? { connectionStatusOf: () => ({ current: () => connState }) }
+                : undefined,
+              ...extraEntry,
+            },
+          ],
+        }
+      : null),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  const reconnectingStatus = createMcpStatusTracker(
+    makeConnCtx({ state: 'reconnecting', attempt: 2, maxAttempts: 5, lastError: 'ECONNREFUSED' }),
+    cfg,
+  ).getStatus();
+  assert.equal(reconnectingStatus.registered, false);
+  assert.equal(reconnectingStatus.state, 'pending');
+  assert.match(reconnectingStatus.error || '', /ECONNREFUSED/);
+
+  const connFailedStatus = createMcpStatusTracker(
+    makeConnCtx({ state: 'failed', reason: 'gave-up', lastError: 'HTTP 503' }),
+    cfg,
+  ).getStatus();
+  assert.equal(connFailedStatus.registered, false);
+  assert.equal(connFailedStatus.state, 'failed');
+  assert.match(connFailedStatus.error || '', /HTTP 503/);
+
+  const disabledStatus = createMcpStatusTracker(
+    makeConnCtx(null, { disabled: true }),
+    cfg,
+  ).getStatus();
+  assert.equal(disabledStatus.registered, false);
+  assert.equal(disabledStatus.state, 'unmounted');
+  assert.match(disabledStatus.error || '', /已被禁用/);
+
+  // 2c. 通过 DSH 官方 tools 服务（tools.get / tools.definitions）反查已注册的 MCP 工具
+  const toolsByGetCtx = {
+    get: (key) => (key === 'tools'
+      ? {
+          get: (name) => (name === 'mcp__agent-board__board_get_snapshot' ? { name } : undefined),
+          definitions: () => [],
+        }
+      : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const toolsByGetStatus = createMcpStatusTracker(toolsByGetCtx, cfg).getStatus();
+  assert.equal(toolsByGetStatus.registered, true);
+  assert.equal(toolsByGetStatus.state, 'connected');
+  assert.equal(toolsByGetStatus.mode, 'dsh-mcp-client');
+
+  const toolsByDefsCtx = {
+    get: (key) => (key === 'tools'
+      ? {
+          get: () => undefined,
+          definitions: () => [{ name: 'mcp__agent-board__open_agent_board' }],
+        }
+      : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const toolsByDefsStatus = createMcpStatusTracker(toolsByDefsCtx, cfg).getStatus();
+  assert.equal(toolsByDefsStatus.registered, true);
+  assert.equal(toolsByDefsStatus.state, 'connected');
+
+  // 2d. 兼容 Cordis loader.entries() 为生成器方法，以及旧版 loader.entries 为 Map
+  const activeLoaderMethodCtx = {
+    get: (key) => (key === 'loader'
+      ? {
+          *entries() {
+            yield {
+              id: 'include:mcp-agent-board',
+              disabled: false,
+              options: {
+                id: 'mcp-agent-board',
+                name: '@deepseek-ai/dsh-mcp-client',
+                config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
+              },
+              fiber: { state: 2, uid: 21 },
+            };
+          },
+        }
+      : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const loaderMethodStatus = createMcpStatusTracker(activeLoaderMethodCtx, cfg).getStatus();
+  assert.equal(loaderMethodStatus.registered, true);
+  assert.equal(loaderMethodStatus.state, 'connected');
+
   const activeCtx = {
     get: (key) => (key === 'loader'
       ? {

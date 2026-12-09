@@ -38,6 +38,13 @@ function iterateCollection(collection) {
   if (collection instanceof Set || Array.isArray(collection)) {
     return Array.from(collection).map((value, idx) => [String(idx), value]);
   }
+  if (typeof collection[Symbol.iterator] === 'function') {
+    try {
+      return Array.from(collection).map((value, idx) => [String(idx), value]);
+    } catch {
+      return [];
+    }
+  }
   try {
     return Object.entries(collection);
   } catch {
@@ -46,7 +53,12 @@ function iterateCollection(collection) {
 }
 
 function isDisposedStatus(status) {
-  return status === 4 || status === 'disposed' || status === 'DISPOSED';
+  return status === 4
+    || status === 5
+    || status === 'disposed'
+    || status === 'DISPOSED'
+    || status === 'unloading'
+    || status === 'UNLOADING';
 }
 
 function isFailedStatus(status) {
@@ -63,8 +75,13 @@ function formatError(err) {
   return String(err?.message || err);
 }
 
-function isTargetMcpConfig(cfg, pluginId, pluginName, expectedUrl) {
-  if (pluginId === MCP_CLIENT_PLUGIN_ID) return true;
+function matchesPluginId(pluginId) {
+  if (!pluginId) return false;
+  return pluginId === MCP_CLIENT_PLUGIN_ID || pluginId.endsWith(`:${MCP_CLIENT_PLUGIN_ID}`);
+}
+
+function isTargetMcpConfig(cfg, pluginId, pluginName, expectedUrl, extraPluginId = '') {
+  if (matchesPluginId(pluginId) || matchesPluginId(extraPluginId)) return true;
   if (cfg && typeof cfg === 'object') {
     if (cfg.serverName === MCP_SERVER_NAME) return true;
     if (typeof cfg.url === 'string' && expectedUrl && cfg.url.replace(/\/+$/, '') === expectedUrl.replace(/\/+$/, '')) {
@@ -77,17 +94,109 @@ function isTargetMcpConfig(cfg, pluginId, pluginName, expectedUrl) {
   return false;
 }
 
-function evaluateForkRecord(fork, configObj, fallbackUrl) {
-  const url = typeof configObj?.url === 'string' && configObj.url.trim()
+function matchesAgentBoardToolName(name) {
+  if (!name) return false;
+  if (name.startsWith(`mcp__${MCP_SERVER_NAME}__`)) return true;
+  return AGENT_BOARD_TOOL_MARKERS.some(
+    (marker) => name === marker || name.endsWith(`__${marker}`) || name.endsWith(`_${marker}`) || name.endsWith(`:${marker}`),
+  );
+}
+
+function resolveEntryUrl(configObj, fallbackUrl) {
+  return typeof configObj?.url === 'string' && configObj.url.trim()
     ? configObj.url.trim()
     : fallbackUrl;
-  const status = fork?.status;
+}
 
-  if (isDisposedStatus(status)) {
+/**
+ * 若 @deepseek-ai/dsh-mcp-client 模块命名空间暴露了官方 connectionStatusOf(fiber)，
+ * 优先读取真实的 MCP 连接状态（connected / connecting / reconnecting / failed / closed）。
+ */
+function evaluateConnectionStatus(entry, runtimeNode, url) {
+  const fn = entry?.moduleNamespace?.connectionStatusOf;
+  if (typeof fn !== 'function' || !runtimeNode) return null;
+
+  let conn = null;
+  try {
+    const handle = fn(runtimeNode);
+    conn = typeof handle?.current === 'function' ? handle.current() : null;
+  } catch {
+    return null;
+  }
+  if (!conn || typeof conn !== 'object' || typeof conn.state !== 'string') return null;
+
+  switch (conn.state) {
+    case 'connected':
+      return {
+        registered: true,
+        state: 'connected',
+        mode: 'dsh-mcp-client',
+        url,
+        error: null,
+      };
+    case 'connecting':
+      return {
+        registered: false,
+        state: 'pending',
+        mode: 'dsh-mcp-client',
+        url,
+        error: `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 正在连接 AgentBoard MCP 服务...`,
+      };
+    case 'reconnecting': {
+      const detail = formatError(conn.lastError);
+      return {
+        registered: false,
+        state: 'pending',
+        mode: 'dsh-mcp-client',
+        url,
+        error: detail
+          ? `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 正在重连：${detail}`
+          : `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 正在重连...`,
+      };
+    }
+    case 'waiting-credentials': {
+      const detail = formatError(conn.lastError);
+      return {
+        registered: false,
+        state: 'failed',
+        mode: 'dsh-mcp-client',
+        url,
+        error: `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 等待凭据${detail ? `：${detail}` : ''}`,
+      };
+    }
+    case 'failed': {
+      const detail = formatError(conn.lastError) || String(conn.reason || 'failed');
+      return {
+        registered: false,
+        state: 'failed',
+        mode: 'dsh-mcp-client',
+        url,
+        error: `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 连接失败：${detail}`,
+      };
+    }
+    case 'closed':
+      return {
+        registered: false,
+        state: 'unmounted',
+        mode: 'dsh-mcp-client',
+        url,
+        error: `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 连接已关闭`,
+      };
+    default:
+      return null;
+  }
+}
+
+function evaluateRuntimeRecord(node, configObj, fallbackUrl) {
+  const url = resolveEntryUrl(configObj, fallbackUrl);
+  // Cordis Fiber 使用 state（FiberState: 0..5），旧版或自定义 fork 使用 status
+  const status = node?.state ?? node?.status;
+
+  if (isDisposedStatus(status) || (node && node.uid === null)) {
     return null;
   }
 
-  const errText = formatError(fork?.error);
+  const errText = formatError(node?.error ?? node?._error);
   if (errText || isFailedStatus(status)) {
     return {
       registered: false,
@@ -108,7 +217,7 @@ function evaluateForkRecord(fork, configObj, fallbackUrl) {
     };
   }
 
-  if (fork && fork.active === false) {
+  if (node && node.active === false) {
     return {
       registered: false,
       state: 'failed',
@@ -127,43 +236,190 @@ function evaluateForkRecord(fork, configObj, fallbackUrl) {
   };
 }
 
+function evaluateEntryRecord(entry, key, expectedUrl) {
+  if (!entry || typeof entry !== 'object') return null;
+
+  const optionId = String(entry.options?.id || '').trim();
+  const fullId = String(entry.id || key || '').trim();
+  const pluginName = String(entry.options?.name || entry.name || '').trim();
+  const cfg = entry.options?.config
+    ?? entry.config
+    ?? entry.fiber?.effectiveConfig
+    ?? entry.fiber?.config
+    ?? entry.fork?.config
+    ?? null;
+
+  if (!isTargetMcpConfig(cfg, optionId || fullId, pluginName, expectedUrl, fullId)) {
+    return null;
+  }
+
+  const url = resolveEntryUrl(cfg, expectedUrl);
+
+  if (entry.disabled === true || entry.options?.disabled === true) {
+    return {
+      registered: false,
+      state: 'unmounted',
+      mode: 'dsh-mcp-client',
+      url,
+      error: `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 已被禁用，请在 DSH 插件配置中启用`,
+    };
+  }
+
+  const runtimeNode = entry.fiber ?? entry.fork ?? null;
+  const connEvaluated = evaluateConnectionStatus(entry, runtimeNode, url);
+  if (connEvaluated) return connEvaluated;
+
+  if (!runtimeNode && entry._initTask) {
+    return {
+      registered: false,
+      state: 'pending',
+      mode: 'dsh-mcp-client',
+      url,
+      error: `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 正在初始化...`,
+    };
+  }
+
+  return evaluateRuntimeRecord(runtimeNode ?? entry, cfg, expectedUrl);
+}
+
 /**
- * 从 Cordis loader.entries 中探测 mcp-agent-board 插件实例状态。
+ * 从 DSH 官方 configEditor.entries() 中探测 mcp-agent-board 插件实例状态。
+ * 在 DSH 0.2.1-rc.5+ 中 configEditor 是公开宿主服务，返回的 Entry 包含 options / disabled / fiber / moduleNamespace。
  */
-function inspectFromLoaderEntries(ctx, expectedUrl) {
-  const loader = getServiceSafe(ctx, 'loader') ?? ctx?.root?.loader ?? null;
-  const entries = loader?.entries ?? loader?.scopes ?? null;
-  if (!entries) return null;
+function inspectFromConfigEditor(ctx, expectedUrl, probes) {
+  const configEditor = getServiceSafe(ctx, 'configEditor');
+  if (!configEditor) {
+    probes.push('configEditor:不可用');
+    return null;
+  }
 
-  for (const [key, entry] of iterateCollection(entries)) {
-    if (!entry || typeof entry !== 'object') continue;
-    const pluginId = String(entry.id || entry.options?.id || key || '').trim();
-    const pluginName = String(entry.options?.name || entry.name || '').trim();
-    const cfg = entry.options?.config ?? entry.config ?? entry.fork?.config ?? null;
-    if (!isTargetMcpConfig(cfg, pluginId, pluginName, expectedUrl)) continue;
+  let rawEntries = null;
+  try {
+    rawEntries = typeof configEditor.entries === 'function'
+      ? configEditor.entries()
+      : configEditor.entries ?? null;
+  } catch (err) {
+    probes.push(`configEditor:异常(${formatError(err) || 'error'})`);
+    return null;
+  }
 
-    if (entry.options?.disabled === true || entry.disabled === true) {
-      return {
-        registered: false,
-        state: 'unmounted',
-        mode: 'dsh-mcp-client',
-        url: typeof cfg?.url === 'string' ? cfg.url : expectedUrl,
-        error: `MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}" 已被禁用，请在 DSH 插件配置中启用`,
-      };
-    }
+  if (!rawEntries) {
+    probes.push('configEditor:无entries');
+    return null;
+  }
 
-    const fork = entry.fork ?? entry;
-    const evaluated = evaluateForkRecord(fork, cfg, expectedUrl);
+  let count = 0;
+  for (const [key, entry] of iterateCollection(rawEntries)) {
+    count += 1;
+    const evaluated = evaluateEntryRecord(entry, key, expectedUrl);
     if (evaluated) return evaluated;
   }
 
+  probes.push(`configEditor:未命中(${count}项)`);
   return null;
 }
 
 /**
- * 从 Cordis registry / scope 树中探测 @deepseek-ai/dsh-mcp-client 实例。
+ * 从 DSH 工具注册表（@deepseek-ai/dsh-tools 的 tools 服务）反查 AgentBoard MCP 工具是否已就绪。
+ * 官方公开 API 为 tools.get(name) 与 tools.definitions()，MCP 工具命名规范为 mcp__<serverName>__<rawName>。
  */
-function inspectFromCordisRegistry(ctx, expectedUrl) {
+function inspectFromHostTools(ctx, expectedUrl, probes) {
+  let foundAnyService = false;
+
+  for (const serviceKey of ['tools', 'toolRegistry']) {
+    const svc = getServiceSafe(ctx, serviceKey);
+    if (!svc) continue;
+    foundAnyService = true;
+
+    try {
+      // 1. 直接按官方文档 tools.get(name) 探测 mcp__agent-board__<tool> 及裸工具名
+      if (typeof svc.get === 'function') {
+        for (const marker of AGENT_BOARD_TOOL_MARKERS) {
+          if (svc.get(`mcp__${MCP_SERVER_NAME}__${marker}`) || svc.get(marker)) {
+            return {
+              registered: true,
+              state: 'connected',
+              mode: 'dsh-mcp-client',
+              url: expectedUrl,
+              error: null,
+            };
+          }
+        }
+      }
+
+      // 2. 枚举 tools.definitions() / schemas() 或兼容旧版 list() / getAll() / tools 字段
+      const rawTools = typeof svc.definitions === 'function'
+        ? svc.definitions()
+        : typeof svc.schemas === 'function'
+          ? svc.schemas()
+          : typeof svc.list === 'function'
+            ? svc.list()
+            : typeof svc.getAll === 'function'
+              ? svc.getAll()
+              : svc.tools ?? null;
+
+      if (rawTools) {
+        for (const [key, item] of iterateCollection(rawTools)) {
+          const name = String(item?.name || item?.id || key || '');
+          if (matchesAgentBoardToolName(name)) {
+            return {
+              registered: true,
+              state: 'connected',
+              mode: 'dsh-mcp-client',
+              url: expectedUrl,
+              error: null,
+            };
+          }
+        }
+      }
+    } catch {
+      // 忽略只读探测异常
+    }
+  }
+
+  probes.push(foundAnyService ? 'tools:未发现board_*工具' : 'tools:不可用');
+  return null;
+}
+
+/**
+ * 从 Cordis loader.entries() / loader.entries 中探测 mcp-agent-board 插件实例状态。
+ * 兼容 Cordis Loader 的方法形式 loader.entries()（返回迭代器）以及旧版/Mock 的集合属性形式。
+ */
+function inspectFromLoaderEntries(ctx, expectedUrl, probes) {
+  const loader = getServiceSafe(ctx, 'loader') ?? ctx?.root?.loader ?? null;
+  if (!loader) {
+    probes.push('loader:不可用');
+    return null;
+  }
+
+  let rawEntries = null;
+  try {
+    rawEntries = typeof loader.entries === 'function'
+      ? loader.entries()
+      : loader.entries ?? loader.scopes ?? null;
+  } catch (err) {
+    probes.push(`loader:异常(${formatError(err) || 'error'})`);
+    return null;
+  }
+
+  if (!rawEntries) {
+    probes.push('loader:无entries');
+    return null;
+  }
+
+  for (const [key, entry] of iterateCollection(rawEntries)) {
+    const evaluated = evaluateEntryRecord(entry, key, expectedUrl);
+    if (evaluated) return evaluated;
+  }
+
+  probes.push('loader:未命中');
+  return null;
+}
+
+/**
+ * 从 Cordis registry / scope / fiber 树中探测 @deepseek-ai/dsh-mcp-client 实例。
+ */
+function inspectFromCordisRegistry(ctx, expectedUrl, probes) {
   const root = ctx?.root ?? ctx;
   const seeds = [];
 
@@ -174,6 +430,14 @@ function inspectFromCordisRegistry(ctx, expectedUrl) {
   }
   if (root?.scope) {
     seeds.push(root.scope);
+  }
+  if (root?.fiber) {
+    seeds.push(root.fiber);
+  }
+
+  if (seeds.length === 0) {
+    probes.push('registry:不可用');
+    return null;
   }
 
   const visited = new Set();
@@ -186,12 +450,17 @@ function inspectFromCordisRegistry(ctx, expectedUrl) {
     visited.add(node);
     walked += 1;
 
-    const pluginId = String(node.id || node.options?.id || '').trim();
-    const pluginName = String(node.runtime?.name || node.name || node.plugin?.name || '').trim();
-    const cfg = node.config ?? node.options?.config ?? null;
+    if (node.entry && typeof node.entry === 'object') {
+      const evaluatedEntry = evaluateEntryRecord(node.entry, '', expectedUrl);
+      if (evaluatedEntry) return evaluatedEntry;
+    }
 
-    if (isTargetMcpConfig(cfg, pluginId, pluginName, expectedUrl)) {
-      const evaluated = evaluateForkRecord(node, cfg, expectedUrl);
+    const pluginId = String(node.options?.id || node.id || '').trim();
+    const pluginName = String(node.runtime?.name || node.name || node.plugin?.name || '').trim();
+    const cfg = node.effectiveConfig ?? node.config ?? node.options?.config ?? null;
+
+    if (isTargetMcpConfig(cfg, pluginId, pluginName, expectedUrl, String(node.id || '').trim())) {
+      const evaluated = evaluateRuntimeRecord(node, cfg, expectedUrl);
       if (evaluated) return evaluated;
     }
 
@@ -204,63 +473,41 @@ function inspectFromCordisRegistry(ctx, expectedUrl) {
     }
   }
 
+  probes.push('registry:未命中');
   return null;
 }
 
 /**
- * 从 DSH 工具目录或 MCP 资源注册表反查 AgentBoard MCP 工具是否已就绪。
+ * 从 MCP 资源注册表反查 AgentBoard MCP 服务是否已就绪（兼容层）。
  */
-function inspectFromHostServices(ctx, expectedUrl) {
-  for (const serviceKey of ['toolRegistry', 'tools']) {
-    const svc = getServiceSafe(ctx, serviceKey);
-    if (!svc) continue;
-    try {
-      const rawTools = typeof svc.list === 'function'
-        ? svc.list()
-        : typeof svc.getAll === 'function'
-          ? svc.getAll()
-          : svc.tools ?? svc;
-      for (const [key, item] of iterateCollection(rawTools)) {
-        const name = String(item?.name || item?.id || key || '');
-        if (AGENT_BOARD_TOOL_MARKERS.some((marker) => name === marker || name.endsWith(`_${marker}`) || name.endsWith(`:${marker}`))) {
-          return {
-            registered: true,
-            state: 'connected',
-            mode: 'dsh-mcp-client',
-            url: expectedUrl,
-            error: null,
-          };
-        }
-      }
-    } catch {
-      // 忽略只读探测异常
-    }
-  }
-
+function inspectFromMcpResources(ctx, expectedUrl, probes) {
   const mcpResources = getServiceSafe(ctx, 'mcpResources');
-  if (mcpResources && typeof mcpResources === 'object') {
-    for (const prop of ['servers', 'providers', 'registry']) {
-      for (const [key, value] of iterateCollection(mcpResources[prop])) {
-        if (key === MCP_SERVER_NAME || value?.serverName === MCP_SERVER_NAME) {
-          return {
-            registered: true,
-            state: 'connected',
-            mode: 'dsh-mcp-client',
-            url: expectedUrl,
-            error: null,
-          };
-        }
+  if (!mcpResources || typeof mcpResources !== 'object') {
+    probes.push('mcpResources:不可用');
+    return null;
+  }
+
+  for (const prop of ['servers', 'providers', 'registry']) {
+    for (const [key, value] of iterateCollection(mcpResources[prop])) {
+      if (key === MCP_SERVER_NAME || value?.serverName === MCP_SERVER_NAME) {
+        return {
+          registered: true,
+          state: 'connected',
+          mode: 'dsh-mcp-client',
+          url: expectedUrl,
+          error: null,
+        };
       }
     }
   }
 
+  probes.push('mcpResources:未命中');
   return null;
 }
 
 /**
  * 创建 MCP 挂载状态追踪器。
- * 优先探测由 cordis.patch.yml 插入的 @deepseek-ai/dsh-mcp-client 实例；
- * 仅在宿主实际提供 mcpManager 且未通过 dsh-mcp-client 挂载时才回退调用 mcpManager.register；
+ * 优先按 DSH 标准探测 configEditor.entries() 与 tools 工具注册表，并兼容 Cordis loader / registry 与旧版 mcpManager；
  * 绝不通过无反馈的 ctx.inject(['mcpManager']) 静默失效。
  * @param {any} ctx
  * @param {{ serverUrl: string }} config
@@ -273,10 +520,21 @@ export function createMcpStatusTracker(ctx, config) {
   /** @type {{ registered: boolean, state: string, mode: string, url: string, error: string | null } | null} */
   let legacyState = null;
 
-  function detectClientMount() {
-    return inspectFromLoaderEntries(ctx, expectedUrl)
-      || inspectFromCordisRegistry(ctx, expectedUrl)
-      || inspectFromHostServices(ctx, expectedUrl);
+  function detectClientMountWithTrace() {
+    /** @type {string[]} */
+    const probes = [];
+    const detected = inspectFromConfigEditor(ctx, expectedUrl, probes)
+      || inspectFromHostTools(ctx, expectedUrl, probes)
+      || inspectFromLoaderEntries(ctx, expectedUrl, probes)
+      || inspectFromCordisRegistry(ctx, expectedUrl, probes)
+      || inspectFromMcpResources(ctx, expectedUrl, probes);
+    return { detected, probes };
+  }
+
+  function formatUnmountedError(probes) {
+    const mcpManager = getServiceSafe(ctx, 'mcpManager');
+    const summary = [...probes, mcpManager ? 'mcpManager:未注册' : 'mcpManager:不可用'].join('，');
+    return `未检测到 MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}"（${MCP_CLIENT_PACKAGE_NAME}）（探测结论：${summary}）；请检查 cordis.patch.yml 及 MCP 服务状态`;
   }
 
   function logDetected(detected) {
@@ -296,7 +554,7 @@ export function createMcpStatusTracker(ctx, config) {
 
   function start() {
     disposed = false;
-    const detected = detectClientMount();
+    const { detected } = detectClientMountWithTrace();
     if (detected) {
       logDetected(detected);
       return;
@@ -341,16 +599,12 @@ export function createMcpStatusTracker(ctx, config) {
     deferredCheckTimer = setTimeout(() => {
       deferredCheckTimer = null;
       if (disposed) return;
-      const lateDetected = detectClientMount();
+      const { detected: lateDetected, probes } = detectClientMountWithTrace();
       if (lateDetected) {
         logDetected(lateDetected);
         return;
       }
-      logMessage(
-        ctx,
-        'warn',
-        `[${PLUGIN_NAME}] 未检测到 ${MCP_CLIENT_PACKAGE_NAME}（id: ${MCP_CLIENT_PLUGIN_ID}）挂载且宿主无 mcpManager 服务；请确认 cordis.patch.yml 已生效并完整重启 DeepSeek Harness Desktop`,
-      );
+      logMessage(ctx, 'warn', `[${PLUGIN_NAME}] ${formatUnmountedError(probes)}`);
     }, 1500);
     if (typeof deferredCheckTimer.unref === 'function') {
       deferredCheckTimer.unref();
@@ -381,7 +635,7 @@ export function createMcpStatusTracker(ctx, config) {
   }
 
   function getStatus() {
-    const detected = detectClientMount();
+    const { detected, probes } = detectClientMountWithTrace();
     if (detected) {
       return detected;
     }
@@ -393,7 +647,7 @@ export function createMcpStatusTracker(ctx, config) {
       state: 'unmounted',
       mode: 'none',
       url: expectedUrl,
-      error: `未检测到 MCP 客户端插件 "${MCP_CLIENT_PLUGIN_ID}"（${MCP_CLIENT_PACKAGE_NAME}），请确认 cordis.patch.yml 已生效并完整重启 DSH`,
+      error: formatUnmountedError(probes),
     };
   }
 
