@@ -1,6 +1,7 @@
 import type {
   AdapterModelOption,
   AdapterModelsRefreshResult,
+  AddOrCreateRepositoryPayload,
   AntigravityProbeResult,
   ArchivedTasksPage,
   BoardLogFileContentResult,
@@ -26,6 +27,7 @@ import type {
   TaskDetailPayload,
   TaskStorageFileInfo,
   TimelineReport,
+  UpdateRepositorySettingsPayload,
   UserBoardConfigPayload
 } from './types';
 
@@ -108,19 +110,10 @@ export interface BoardTransport {
   probeAdapter(adapterName: string): Promise<HarnessProbeResult>;
   refreshAdapterModels(adapterName: string): Promise<AdapterModelsRefreshResult>;
   listRepositories(): Promise<RepositoriesListResponse>;
-  addOrCreateRepository(payload: {
-    path: string;
-    name?: string;
-    baseBranch?: string;
-    createDirectory?: boolean;
-    initializeGit?: boolean;
-    createInitialCommit?: boolean;
-    activate?: boolean;
-    requireWalkthrough?: boolean;
-  }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
+  addOrCreateRepository(payload: AddOrCreateRepositoryPayload): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
   updateRepositorySettings(
     repoId: string,
-    payload: { requireWalkthrough?: boolean; name?: string; baseBranch?: string }
+    payload: UpdateRepositorySettingsPayload
   ): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
   switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
   removeRepository(repoId: string, force?: boolean): Promise<RepositoriesListResponse & { removed: boolean }>;
@@ -571,16 +564,7 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<RepositoriesListResponse>('/api/repos');
   }
 
-  addOrCreateRepository(payload: {
-    path: string;
-    name?: string;
-    baseBranch?: string;
-    createDirectory?: boolean;
-    initializeGit?: boolean;
-    createInitialCommit?: boolean;
-    activate?: boolean;
-    requireWalkthrough?: boolean;
-  }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+  addOrCreateRepository(payload: AddOrCreateRepositoryPayload): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
     return apiJson<RepositoriesListResponse & { repository: BoardRepositorySummary }>('/api/repos', {
       method: 'POST',
       body: JSON.stringify(payload)
@@ -589,7 +573,7 @@ export class WebBoardTransport implements BoardTransport {
 
   updateRepositorySettings(
     repoId: string,
-    payload: { requireWalkthrough?: boolean; name?: string; baseBranch?: string }
+    payload: UpdateRepositorySettingsPayload
   ): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
     return apiJson<RepositoriesListResponse & { repository: BoardRepositorySummary }>(`/api/repos/${encodeURIComponent(repoId)}`, {
       method: 'PUT',

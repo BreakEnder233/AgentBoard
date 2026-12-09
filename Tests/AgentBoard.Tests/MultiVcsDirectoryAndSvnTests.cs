@@ -146,7 +146,24 @@ public sealed class MultiVcsDirectoryAndSvnTests : IDisposable
         MergeConflictPrecheckResult precheck = await testQueue.CheckMergeConflictsBeforeTestAsync(claimed.Id, "default", null, CancellationToken.None);
         Assert.False(precheck.HasConflicts);
 
-        // 5. 测试主目录基线漂移预检拦截 + 无损保护
+        // 5. 测试默认 ReviewPolicy.Agent 门禁与主目录基线漂移预检拦截 + 无损保护
+        GovernanceGateException missingReviewEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            coordinator.SubmitTaskDeliverableAsync(claimed.Id, "submit before review", CancellationToken.None));
+        Assert.Equal("REVIEW_REQUIRED", missingReviewEx.Code);
+
+        VcsCandidateSnapshot snapshot = await dirProvider.CaptureCandidateAsync(board.GetTaskDetail(claimed.Id)!.Task, CancellationToken.None);
+        govSvc.RecordReview(
+            claimed.Id,
+            Enum_ReviewVerdict.Passed,
+            snapshot.BaselineId,
+            snapshot.Fingerprint,
+            snapshot.Files,
+            reportPath: null,
+            reportContent: "directory snapshot review ok",
+            findings: null,
+            reviewer: "agent-reviewer",
+            reviewerRole: "agent");
+
         File.WriteAllText(Path.Combine(repoDir, "docs", "guide.md"), "# Concurrent Direct Edit On Main\n", Encoding.UTF8);
         TaskItem submittedForDrift = await coordinator.SubmitTaskDeliverableAsync(claimed.Id, "submit before drift check", CancellationToken.None);
         Assert.Equal(Enum_TaskStatus.MergeQueued, submittedForDrift.Status);

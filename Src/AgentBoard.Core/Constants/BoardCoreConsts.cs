@@ -3,6 +3,7 @@ namespace AgentBoard.Core.Constants;
 public static class BoardCoreConsts
 {
     public const string DEFAULT_CONFIG_FILE_NAME = ".agentboard.json";
+    public const string ALT_CONFIG_FILE_NAME = "agentboard.config.json";
     public const string DEFAULT_DATA_RELATIVE_DIR = "local/agent-board";
     public const string DEFAULT_DATABASE_FILE_NAME = "agent-board.db";
     public const string DEFAULT_WORKTREE_ROOT_RELATIVE = "../.agentboard-worktrees";

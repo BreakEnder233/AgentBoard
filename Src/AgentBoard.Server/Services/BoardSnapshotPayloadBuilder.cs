@@ -92,6 +92,7 @@ public sealed class BoardSnapshotPayloadBuilder
                 scopeEnforcement = _boardService.Config.ScopeEnforcement,
                 reviewPolicy = _boardService.Config.ReviewPolicy,
                 allowAgentSelfExpandScope = _boardService.Config.AllowAgentSelfExpandScope,
+                defaultAllowedScopes = _boardService.Config.DefaultAllowedScopes,
                 verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList(),
                 antigravitySyncScriptPath = ResolveAntigravitySyncScriptPath(snapshot.RepositoryRoot)
             }

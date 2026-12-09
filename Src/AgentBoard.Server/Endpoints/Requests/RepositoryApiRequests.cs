@@ -16,6 +16,7 @@ public sealed class AddRepositoryApiRequest
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }
+    public List<string>? DefaultAllowedScopes { get; set; }
 }
 
 public sealed class UpdateRepositorySettingsApiRequest
@@ -27,6 +28,7 @@ public sealed class UpdateRepositorySettingsApiRequest
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }
+    public List<string>? DefaultAllowedScopes { get; set; }
 }
 
 public sealed class SwitchActiveRepositoryApiRequest

@@ -3,6 +3,7 @@ import type { BoardTransport } from './transport';
 import type {
   AdapterModelOption,
   AdapterModelsRefreshResult,
+  AddOrCreateRepositoryPayload,
   AntigravityProbeResult,
   ArchivedTasksPage,
   BoardLogFileContentResult,
@@ -28,6 +29,7 @@ import type {
   TaskDetailPayload,
   TaskStorageFileInfo,
   TimelineReport,
+  UpdateRepositorySettingsPayload,
   UserBoardConfigPayload
 } from './types';
 import { setHostThemeHint } from './utils/theme';
@@ -541,16 +543,7 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<RepositoriesListResponse>('board_manage_repositories', { action: 'list' });
   }
 
-  addOrCreateRepository(payload: {
-    path: string;
-    name?: string;
-    baseBranch?: string;
-    createDirectory?: boolean;
-    initializeGit?: boolean;
-    createInitialCommit?: boolean;
-    activate?: boolean;
-    requireWalkthrough?: boolean;
-  }): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+  addOrCreateRepository(payload: AddOrCreateRepositoryPayload): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
     return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
       action: payload.createDirectory ? 'create' : 'add',
       ...payload
@@ -559,7 +552,7 @@ export class McpBoardTransport implements BoardTransport {
 
   updateRepositorySettings(
     repoId: string,
-    payload: { requireWalkthrough?: boolean; name?: string; baseBranch?: string }
+    payload: UpdateRepositorySettingsPayload
   ): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
     return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
       action: 'update',

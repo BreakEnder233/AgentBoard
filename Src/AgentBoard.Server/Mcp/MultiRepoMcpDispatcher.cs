@@ -259,6 +259,11 @@ public sealed class MultiRepoMcpDispatcher
                     ? parsedReview
                     : null;
                 bool? allowAgentSelfExpandScope = McpJsonArgReader.GetBool(args, "allowAgentSelfExpandScope");
+                List<string>? defaultAllowedScopes = args.ValueKind == JsonValueKind.Object &&
+                    args.TryGetProperty("defaultAllowedScopes", out JsonElement addScopesProp) &&
+                    addScopesProp.ValueKind == JsonValueKind.Array
+                        ? McpJsonArgReader.GetStringList(args, "defaultAllowedScopes")
+                        : null;
 
                 BoardRepositorySummary summary = await _repoManager.AddOrCreateRepositoryAsync(
                     path: path,
@@ -273,7 +278,8 @@ public sealed class MultiRepoMcpDispatcher
                     vcsKind: vcsKind,
                     scopeEnforcement: scopeEnforcement,
                     reviewPolicy: reviewPolicy,
-                    allowAgentSelfExpandScope: allowAgentSelfExpandScope).ConfigureAwait(false);
+                    allowAgentSelfExpandScope: allowAgentSelfExpandScope,
+                    defaultAllowedScopes: defaultAllowedScopes).ConfigureAwait(false);
                 return new
                 {
                     repository = summary,
@@ -298,6 +304,11 @@ public sealed class MultiRepoMcpDispatcher
                     ? parsedReview
                     : null;
                 bool? allowAgentSelfExpandScope = McpJsonArgReader.GetBool(args, "allowAgentSelfExpandScope");
+                List<string>? defaultAllowedScopes = args.ValueKind == JsonValueKind.Object &&
+                    args.TryGetProperty("defaultAllowedScopes", out JsonElement updateScopesProp) &&
+                    updateScopesProp.ValueKind == JsonValueKind.Array
+                        ? McpJsonArgReader.GetStringList(args, "defaultAllowedScopes")
+                        : null;
 
                 BoardRepositorySummary updated = await _repoManager.UpdateRepositorySettingsAsync(
                     repoId: repoId,
@@ -308,6 +319,7 @@ public sealed class MultiRepoMcpDispatcher
                     scopeEnforcement: scopeEnforcement,
                     reviewPolicy: reviewPolicy,
                     allowAgentSelfExpandScope: allowAgentSelfExpandScope,
+                    defaultAllowedScopes: defaultAllowedScopes,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 return new
                 {

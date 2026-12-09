@@ -18,6 +18,7 @@ public sealed class RegisteredRepositoryEntry
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }
+    public List<string>? DefaultAllowedScopes { get; set; }
     public DateTimeOffset AddedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastOpenedAtUtc { get; set; }
 }

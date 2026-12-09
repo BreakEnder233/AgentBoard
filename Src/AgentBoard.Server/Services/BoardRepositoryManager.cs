@@ -292,8 +292,9 @@ public sealed class BoardRepositoryManager : IHostedService
                     IsGitRepository = isGit,
                     VcsKind = summaryVcs,
                     ScopeEnforcement = ctx?.Config.ScopeEnforcement ?? entry.ScopeEnforcement ?? Enum_ScopeEnforcementMode.EnforceWhenDeclared,
-                    ReviewPolicy = ctx?.Config.ReviewPolicy ?? entry.ReviewPolicy ?? Enum_ReviewPolicy.None,
+                    ReviewPolicy = ctx?.Config.ReviewPolicy ?? entry.ReviewPolicy ?? Enum_ReviewPolicy.Agent,
                     AllowAgentSelfExpandScope = ctx?.Config.AllowAgentSelfExpandScope ?? entry.AllowAgentSelfExpandScope ?? false,
+                    DefaultAllowedScopes = ctx?.Config.DefaultAllowedScopes ?? entry.DefaultAllowedScopes ?? [],
                     IsLoaded = isLoaded,
                     IsActive = string.Equals(userConfig.ActiveRepositoryId, entry.Id, StringComparison.OrdinalIgnoreCase),
                     RequireWalkthroughByDefault = ctx?.Config.RequireWalkthroughByDefault ?? (entry.RequireWalkthrough ?? false),
@@ -325,12 +326,17 @@ public sealed class BoardRepositoryManager : IHostedService
         Enum_VcsKind? vcsKind = null,
         Enum_ScopeEnforcementMode? scopeEnforcement = null,
         Enum_ReviewPolicy? reviewPolicy = null,
-        bool? allowAgentSelfExpandScope = null)
+        bool? allowAgentSelfExpandScope = null,
+        List<string>? defaultAllowedScopes = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
             throw new ArgumentException("请提供本地仓库目录路径。");
         }
+
+        List<string>? normalizedAllowedScopes = defaultAllowedScopes is null
+            ? null
+            : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes);
 
         string fullPath = UserBoardConfigStore.NormalizeRepositoryPath(path);
         bool dirExists = Directory.Exists(fullPath);
@@ -384,7 +390,8 @@ public sealed class BoardRepositoryManager : IHostedService
             vcsKind: vcsKind,
             scopeEnforcement: scopeEnforcement,
             reviewPolicy: reviewPolicy,
-            allowAgentSelfExpandScope: allowAgentSelfExpandScope);
+            allowAgentSelfExpandScope: allowAgentSelfExpandScope,
+            defaultAllowedScopes: normalizedAllowedScopes);
 
         UserBoardConfig userConfig = _userConfigStore.Load();
         BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
@@ -462,12 +469,17 @@ public sealed class BoardRepositoryManager : IHostedService
         Enum_ScopeEnforcementMode? scopeEnforcement = null,
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
+        List<string>? defaultAllowedScopes = null,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(repoId))
         {
             throw new ArgumentException("请提供目标仓库 ID。");
         }
+
+        List<string>? normalizedAllowedScopes = defaultAllowedScopes is null
+            ? null
+            : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes);
 
         string trimmedId = repoId.Trim();
         BoardRepositoryContext? oldCtx;
@@ -502,7 +514,8 @@ public sealed class BoardRepositoryManager : IHostedService
             vcsKind: vcsKind,
             scopeEnforcement: scopeEnforcement,
             reviewPolicy: reviewPolicy,
-            allowAgentSelfExpandScope: allowAgentSelfExpandScope);
+            allowAgentSelfExpandScope: allowAgentSelfExpandScope,
+            defaultAllowedScopes: normalizedAllowedScopes);
 
         bool needReloadContext = false;
         lock (_syncRoot)
@@ -529,6 +542,10 @@ public sealed class BoardRepositoryManager : IHostedService
                 if (updated.AllowAgentSelfExpandScope.HasValue)
                 {
                     ctx.Config.AllowAgentSelfExpandScope = updated.AllowAgentSelfExpandScope.Value;
+                }
+                if (updated.DefaultAllowedScopes is not null)
+                {
+                    ctx.Config.DefaultAllowedScopes = updated.DefaultAllowedScopes.ToList();
                 }
 
                 if (vcsKind.HasValue)
@@ -863,6 +880,11 @@ public sealed class BoardRepositoryManager : IHostedService
             if (entry.AllowAgentSelfExpandScope.HasValue)
             {
                 projectConfig.AllowAgentSelfExpandScope = entry.AllowAgentSelfExpandScope.Value;
+            }
+
+            if (entry.DefaultAllowedScopes is not null)
+            {
+                projectConfig.DefaultAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(entry.DefaultAllowedScopes);
             }
 
             if (!string.IsNullOrWhiteSpace(entry.WorktreeRootOverride))

@@ -424,6 +424,186 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         return (manager, mcp);
     }
 
+    // 行为: BoardConfigLoader优先读取.agentboard.json并兼容回退读取agentboard.config.json
+    [Fact]
+    public void BoardConfigLoader_PrefersDotAgentboardAndFallsBackToAgentboardConfigJson()
+    {
+        string repoFallback = Path.Combine(_tempRoot, "cfg-fallback");
+        Directory.CreateDirectory(repoFallback);
+        File.WriteAllText(
+            Path.Combine(repoFallback, BoardCoreConsts.ALT_CONFIG_FILE_NAME),
+            """
+            {
+              "reviewPolicy": "RequiredHuman",
+              "defaultAllowedScopes": ["src/", "docs/*.md"],
+              "smartTest": {
+                "shards": [
+                  { "name": "core", "watchPatterns": ["src/**"], "commandTemplate": "pytest tests/core" }
+                ]
+              }
+            }
+            """);
+
+        BoardProjectConfig fallbackCfg = BoardConfigLoader.Load(repoFallback);
+        Assert.Equal(Enum_ReviewPolicy.RequiredHuman, fallbackCfg.ReviewPolicy);
+        Assert.True(fallbackCfg.HasExplicitReviewPolicy);
+        Assert.True(fallbackCfg.HasExplicitDefaultAllowedScopes);
+        Assert.Equal(["src/", "docs/*.md"], fallbackCfg.DefaultAllowedScopes);
+        Assert.NotNull(fallbackCfg.SmartTest);
+        Assert.Single(fallbackCfg.SmartTest!.Shards);
+
+        File.WriteAllText(
+            Path.Combine(repoFallback, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME),
+            """
+            {
+              "reviewPolicy": "None",
+              "defaultAllowedScopes": []
+            }
+            """);
+        BoardProjectConfig primaryCfg = BoardConfigLoader.Load(repoFallback);
+        Assert.Equal(Enum_ReviewPolicy.None, primaryCfg.ReviewPolicy);
+        Assert.True(primaryCfg.HasExplicitDefaultAllowedScopes);
+        Assert.Empty(primaryCfg.DefaultAllowedScopes);
+        Assert.Null(primaryCfg.SmartTest);
+    }
+
+    // 行为: 仓库级defaultAllowedScopes(默认空不限制)与最低ReviewPolicy(默认Agent)按仓库持久化并作用于新建工单
+    [Fact]
+    public async Task RepoGovernanceSettings_DefaultToAgentReviewAndUnrestrictedScope_PersistAndApply()
+    {
+        string userHome = Path.Combine(_tempRoot, "gov-user-home");
+        string repoAPath = Path.Combine(_tempRoot, "gov-repo-a");
+        string repoBPath = Path.Combine(_tempRoot, "gov-repo-b");
+        (BoardRepositoryManager manager, MultiRepoMcpDispatcher mcp) = CreateManagerAndDispatcher(
+            userHome,
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, isAvailable: true));
+        manager.InitializeFromStartup(explicitRepoPath: null);
+
+        BoardRepositorySummary sumA = await manager.AddOrCreateRepositoryAsync(repoAPath, "GovRepoA", "main", true, true, true, activate: true);
+        BoardRepositorySummary sumB = await manager.AddOrCreateRepositoryAsync(repoBPath, "GovRepoB", "main", true, true, true, activate: false);
+
+        Assert.Equal(Enum_ReviewPolicy.Agent, sumA.ReviewPolicy);
+        Assert.Equal(Enum_ScopeEnforcementMode.EnforceWhenDeclared, sumA.ScopeEnforcement);
+        Assert.False(sumA.AllowAgentSelfExpandScope);
+        Assert.Empty(sumA.DefaultAllowedScopes);
+        Assert.Empty(manager.ResolveRequiredContext(sumA.Id).BoardService.CreateTask(new CreateTaskRequest { Title = "UnrestrictedByDefault" }).AllowedScopes);
+
+        string updateReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 31,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_manage_repositories",
+                arguments = new
+                {
+                    action = "update",
+                    repoId = sumA.Id,
+                    reviewPolicy = "RequiredHuman",
+                    scopeEnforcement = "RequireScope",
+                    allowAgentSelfExpandScope = true,
+                    defaultAllowedScopes = new[] { "./Src/", "docs/*.md" }
+                }
+            }
+        });
+        string? updateResp = await mcp.HandleJsonRpcAsync(updateReq, CancellationToken.None);
+        Assert.NotNull(updateResp);
+        using (JsonDocument doc = JsonDocument.Parse(updateResp!))
+        {
+            Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+
+        BoardRepositoryContext ctxA = manager.ResolveRequiredContext(sumA.Id);
+        Assert.Equal(Enum_ReviewPolicy.RequiredHuman, ctxA.Config.ReviewPolicy);
+        Assert.Equal(Enum_ScopeEnforcementMode.RequireScope, ctxA.Config.ScopeEnforcement);
+        Assert.True(ctxA.Config.AllowAgentSelfExpandScope);
+        Assert.Equal(["Src/", "docs/*.md"], ctxA.Config.DefaultAllowedScopes);
+
+        TaskItem inheritedTask = ctxA.BoardService.CreateTask(new CreateTaskRequest { Title = "InheritedScopeTask" });
+        Assert.Equal(["Src/", "docs/*.md"], inheritedTask.AllowedScopes);
+
+        TaskItem overrideTask = ctxA.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "ExplicitOverrideTask",
+            AllowedScopes = ["Tests/"]
+        });
+        Assert.Equal(["Tests/"], overrideTask.AllowedScopes);
+
+        Assert.Empty(manager.ResolveRequiredContext(sumB.Id).BoardService.CreateTask(new CreateTaskRequest { Title = "RepoBStillUnrestricted" }).AllowedScopes);
+
+        using (JsonDocument boardDoc = JsonDocument.Parse(JsonSerializer.Serialize(
+            manager.BuildBoardPayload(null, sumA.Id),
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            {
+                Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+            })))
+        {
+            JsonElement cfgEl = boardDoc.RootElement.GetProperty("config");
+            Assert.Equal("RequiredHuman", cfgEl.GetProperty("reviewPolicy").GetString());
+            Assert.Equal("RequireScope", cfgEl.GetProperty("scopeEnforcement").GetString());
+            Assert.True(cfgEl.GetProperty("allowAgentSelfExpandScope").GetBoolean());
+            Assert.Equal(2, cfgEl.GetProperty("defaultAllowedScopes").GetArrayLength());
+        }
+
+        // 在 repoB 写入 .agentboard.json 默认范围，再通过 MCP 显式清为空数组 [] 覆盖为不限制
+        File.WriteAllText(
+            Path.Combine(repoBPath, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME),
+            """
+            {
+              "defaultAllowedScopes": ["packages/"],
+              "reviewPolicy": "None"
+            }
+            """);
+
+        foreach (BoardRepositoryContext ctx in manager.GetAllLoadedContexts())
+        {
+            await ctx.DisposeAsync();
+        }
+
+        (BoardRepositoryManager reloadedMgr, MultiRepoMcpDispatcher reloadedMcp) = CreateManagerAndDispatcher(
+            userHome,
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, isAvailable: true));
+        reloadedMgr.InitializeFromStartup(explicitRepoPath: null);
+
+        Assert.Equal(["Src/", "docs/*.md"], reloadedMgr.ResolveRequiredContext(sumA.Id).Config.DefaultAllowedScopes);
+        Assert.Equal(["packages/"], reloadedMgr.ResolveRequiredContext(sumB.Id).Config.DefaultAllowedScopes);
+        Assert.Equal(Enum_ReviewPolicy.None, reloadedMgr.ResolveRequiredContext(sumB.Id).Config.ReviewPolicy);
+
+        string clearReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 32,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_manage_repositories",
+                arguments = new
+                {
+                    action = "update",
+                    repoId = sumB.Id,
+                    defaultAllowedScopes = Array.Empty<string>(),
+                    reviewPolicy = "Agent"
+                }
+            }
+        });
+        string? clearResp = await reloadedMcp.HandleJsonRpcAsync(clearReq, CancellationToken.None);
+        Assert.NotNull(clearResp);
+        using (JsonDocument doc = JsonDocument.Parse(clearResp!))
+        {
+            Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+
+        Assert.Empty(reloadedMgr.ResolveRequiredContext(sumB.Id).Config.DefaultAllowedScopes);
+        Assert.Equal(Enum_ReviewPolicy.Agent, reloadedMgr.ResolveRequiredContext(sumB.Id).Config.ReviewPolicy);
+        Assert.Empty(reloadedMgr.ResolveRequiredContext(sumB.Id).BoardService.CreateTask(new CreateTaskRequest { Title = "ClearedToUnrestricted" }).AllowedScopes);
+
+        foreach (BoardRepositoryContext ctx in reloadedMgr.GetAllLoadedContexts())
+        {
+            await ctx.DisposeAsync();
+        }
+    }
+
     private sealed class StubHarnessAdapter : IHarnessAdapter
     {
         public StubHarnessAdapter(string name, bool isAvailable)

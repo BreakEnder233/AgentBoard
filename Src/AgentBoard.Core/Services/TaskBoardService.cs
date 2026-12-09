@@ -2298,7 +2298,10 @@ public sealed class TaskBoardService
                 ? false
                 : inheritedRequireWalkthrough ?? _config.RequireWalkthroughByDefault);
 
-        List<string> validatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes);
+        List<string> effectiveAllowedScopes = request.AllowedScopes is { Count: > 0 }
+            ? request.AllowedScopes
+            : _config.DefaultAllowedScopes;
+        List<string> validatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(effectiveAllowedScopes);
 
         TaskItem item = new()
         {

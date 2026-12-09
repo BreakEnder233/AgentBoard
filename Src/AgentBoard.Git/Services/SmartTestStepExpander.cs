@@ -192,7 +192,7 @@ public static class SmartTestStepExpander
         if (!hasDotnetTarget)
         {
             throw new InvalidOperationException(
-                "当前仓库未在 .agentboard.json 中配置 smartTest 规则，无法展开 @smart-test（请在 .agentboard.json 配置 smartTest，或为 .NET 仓库设置 DefaultTestTarget）。");
+                "当前仓库未在 .agentboard.json（或 agentboard.config.json）中配置 smartTest 规则，无法展开 @smart-test（请在 .agentboard.json 配置 smartTest，或为 .NET 仓库设置 DefaultTestTarget）。");
         }
 
         List<ExpandedVerifyStep> steps = [];

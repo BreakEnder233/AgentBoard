@@ -17,9 +17,7 @@ public static class BoardConfigLoader
     public static BoardProjectConfig Load(string repositoryRoot, string? explicitConfigPath = null)
     {
         string fullRepoRoot = Path.GetFullPath(repositoryRoot);
-        string configPath = string.IsNullOrWhiteSpace(explicitConfigPath)
-            ? Path.Combine(fullRepoRoot, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME)
-            : Path.GetFullPath(explicitConfigPath);
+        string configPath = ResolveConfigFilePath(fullRepoRoot, explicitConfigPath);
 
         BoardProjectConfig config;
         if (File.Exists(configPath))
@@ -94,7 +92,28 @@ public static class BoardConfigLoader
             config.DefaultModel = BoardCoreConsts.DEFAULT_MODEL_NAME;
         }
 
+        config.DefaultAllowedScopes = config.DefaultAllowedScopes is { Count: > 0 }
+            ? AgentBoard.Core.Services.TaskGovernanceService.ValidateAndNormalizeScopePatterns(config.DefaultAllowedScopes)
+            : [];
+
         return config;
+    }
+
+    private static string ResolveConfigFilePath(string fullRepoRoot, string? explicitConfigPath)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitConfigPath))
+        {
+            return Path.GetFullPath(explicitConfigPath);
+        }
+
+        string primaryPath = Path.Combine(fullRepoRoot, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME);
+        if (File.Exists(primaryPath))
+        {
+            return primaryPath;
+        }
+
+        string alternatePath = Path.Combine(fullRepoRoot, BoardCoreConsts.ALT_CONFIG_FILE_NAME);
+        return File.Exists(alternatePath) ? alternatePath : primaryPath;
     }
 
     private static SmartTestConfig? TryLoadExternalSmartTestConfig(string repoRoot, string rawRelativePath)
@@ -187,6 +206,10 @@ public static class BoardConfigLoader
                 else if (string.Equals(prop.Name, "allowAgentSelfExpandScope", StringComparison.OrdinalIgnoreCase))
                 {
                     config.HasExplicitAllowAgentSelfExpandScope = true;
+                }
+                else if (string.Equals(prop.Name, "defaultAllowedScopes", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitDefaultAllowedScopes = true;
                 }
             }
         }

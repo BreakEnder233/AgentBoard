@@ -28,12 +28,15 @@ public sealed class BoardProjectConfig
     public bool HasExplicitReviewPolicy { get; set; }
     [JsonIgnore]
     public bool HasExplicitAllowAgentSelfExpandScope { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitDefaultAllowedScopes { get; set; }
     public string BaseBranch { get; set; } = BoardCoreConsts.DEFAULT_BASE_BRANCH;
     public string RemoteName { get; set; } = BoardCoreConsts.DEFAULT_REMOTE_NAME;
     public Enum_VcsKind VcsKind { get; set; } = Enum_VcsKind.Auto;
     public Enum_ScopeEnforcementMode ScopeEnforcement { get; set; } = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
     public bool AllowAgentSelfExpandScope { get; set; } = false;
-    public Enum_ReviewPolicy ReviewPolicy { get; set; } = Enum_ReviewPolicy.None;
+    public Enum_ReviewPolicy ReviewPolicy { get; set; } = Enum_ReviewPolicy.Agent;
+    public List<string> DefaultAllowedScopes { get; set; } = [];
     public bool BlockPushOnAutoMergedByteDrift { get; set; } = false;
     public List<string> ScopeExemptPatterns { get; set; } = [];
     public List<string> VcsIgnorePatterns { get; set; } = [];

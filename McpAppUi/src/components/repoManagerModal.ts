@@ -1,5 +1,25 @@
 import type { BoardTransport } from '../transport';
-import type { BoardPayload, BoardRepositorySummary, UserBoardConfigPayload } from '../types';
+import type {
+  BoardPayload,
+  BoardRepositorySummary,
+  ReviewPolicy,
+  ScopeEnforcementMode,
+  UserBoardConfigPayload,
+  VcsKind
+} from '../types';
+
+function parseScopePatterns(raw: string): string[] {
+  return raw
+    .split(/[\r\n,，]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function renderVcsTag(vcsKind?: VcsKind): string {
+  if (vcsKind === 'Svn') return '<span class="tag">SVN</span>';
+  if (vcsKind === 'Directory') return '<span class="tag">目录</span>';
+  return '';
+}
 import { confirmAction, esc, showToast } from '../utils';
 import { svgIcon } from '../utils/icons';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
@@ -40,6 +60,8 @@ export function renderRepoSwitcherPopover(
           <div class="repo-switcher-item-top">
             <span class="repo-switcher-name">${isActive ? '✓ ' : ''}${esc(repo.name)} <span class="text-muted" style="font-weight:400;">· ${esc(repo.baseBranch || 'main')}</span></span>
             <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
+              ${renderVcsTag(repo.vcsKind)}
+              ${(repo.defaultAllowedScopes?.length ?? 0) > 0 ? `<span class="tag" title="默认允许范围：${esc(repo.defaultAllowedScopes!.join(', '))}">限范围</span>` : ''}
               ${repo.requireWalkthroughByDefault ? '<span class="tag tag-warn" title="该仓库已开启强制 Walkthrough">需WT</span>' : ''}
               ${statusPill}
             </div>
@@ -352,6 +374,7 @@ export function createRepoManagerModal(
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <strong>${esc(repo.name)}</strong>
                 <span class="tag">${esc(repo.baseBranch || 'main')}</span>
+                ${renderVcsTag(repo.vcsKind)}
                 ${isActive ? '<span class="tag tag-hash">当前活跃</span>' : ''}
                 ${!repo.exists ? '<span class="tag tag-warn">目录不存在</span>' : ''}
                 ${repo.loadError ? `<span class="tag tag-warn" title="${esc(repo.loadError)}">异常</span>` : ''}
@@ -363,6 +386,36 @@ export function createRepoManagerModal(
                 <input type="checkbox" data-mgr-wt-toggle="${esc(repo.id)}" ${repo.requireWalkthroughByDefault ? 'checked' : ''} />
                 <span>强制要求 Walkthrough（关闭工单前必交总结文档，默认关闭）</span>
               </label>
+              <div class="field-row" style="margin-top:6px;gap:8px;align-items:end;flex-wrap:wrap;">
+                <label class="field" style="flex:1;min-width:140px;font-size:11.5px;">
+                  <span>最低审阅策略（ReviewPolicy）</span>
+                  <select data-mgr-review-policy="${esc(repo.id)}">
+                    <option value="Agent"${(repo.reviewPolicy || 'Agent') === 'Agent' ? ' selected' : ''}>Agent（仅需 AI 审阅 · 默认）</option>
+                    <option value="None"${repo.reviewPolicy === 'None' ? ' selected' : ''}>None（无需审阅）</option>
+                    <option value="RequiredHuman"${repo.reviewPolicy === 'RequiredHuman' ? ' selected' : ''}>RequiredHuman（必须人工审阅）</option>
+                  </select>
+                </label>
+                <label class="field" style="flex:1;min-width:150px;font-size:11.5px;">
+                  <span>范围校验模式</span>
+                  <select data-mgr-scope-mode="${esc(repo.id)}">
+                    <option value="EnforceWhenDeclared"${(repo.scopeEnforcement || 'EnforceWhenDeclared') === 'EnforceWhenDeclared' ? ' selected' : ''}>EnforceWhenDeclared（声明即强制 · 默认）</option>
+                    <option value="RequireScope"${repo.scopeEnforcement === 'RequireScope' ? ' selected' : ''}>RequireScope（全员必须声明范围）</option>
+                    <option value="WarnOnly"${repo.scopeEnforcement === 'WarnOnly' ? ' selected' : ''}>WarnOnly（仅警告不阻断）</option>
+                    <option value="Off"${repo.scopeEnforcement === 'Off' ? ' selected' : ''}>Off（关闭范围校验）</option>
+                  </select>
+                </label>
+              </div>
+              <label class="checkbox-inline" style="margin-top:4px;font-size:11.5px;">
+                <input type="checkbox" data-mgr-self-expand="${esc(repo.id)}" ${repo.allowAgentSelfExpandScope ? 'checked' : ''} />
+                <span>允许子代理/MCP 自批扩范围（AllowAgentSelfExpandScope，默认关闭）</span>
+              </label>
+              <div style="display:flex;gap:6px;align-items:end;margin-top:6px;">
+                <label class="field" style="flex:1;font-size:11.5px;">
+                  <span>默认允许修改范围（defaultAllowedScopes，留空即不限制）</span>
+                  <input type="text" class="mono" data-mgr-scopes-input="${esc(repo.id)}" value="${esc((repo.defaultAllowedScopes || []).join(', '))}" placeholder="留空不设限制；例如 Src/, docs/*.md（逗号分隔）" />
+                </label>
+                <button type="button" class="btn btn-sm" data-mgr-save-scopes="${esc(repo.id)}">保存范围</button>
+              </div>
             </div>
             <div style="display:flex;gap:6px;flex-shrink:0;align-items:center;">
               ${isActive ? '' : `<button type="button" class="btn btn-sm btn-primary" data-mgr-switch="${esc(repo.id)}">切换</button>`}
@@ -394,6 +447,15 @@ export function createRepoManagerModal(
             <label class="field" style="flex:0.8;">
               <span>主分支（可选）</span>
               <input id="mgrRepoBranch" type="text" placeholder="自动检测 / main" />
+            </label>
+            <label class="field" style="flex:0.9;">
+              <span>VCS 模式</span>
+              <select id="mgrVcsKind">
+                <option value="Auto" selected>自动识别 (Auto)</option>
+                <option value="Git">Git (Worktree)</option>
+                <option value="Svn">SVN (工作副本)</option>
+                <option value="Directory">Directory (纯目录)</option>
+              </select>
             </label>
           </div>
           <div style="display:flex;gap:14px;flex-wrap:wrap;">
@@ -434,6 +496,105 @@ export function createRepoManagerModal(
           cb.disabled = false;
         });
       };
+    });
+
+    bodyEl.querySelectorAll<HTMLSelectElement>('[data-mgr-review-policy]').forEach(sel => {
+      const repoId = sel.dataset.mgrReviewPolicy || '';
+      const initialVal = sel.value as ReviewPolicy;
+      sel.dataset.prev = initialVal;
+      sel.onchange = () => {
+        if (!repoId) return;
+        const nextVal = sel.value as ReviewPolicy;
+        const prevVal = (sel.dataset.prev || 'Agent') as ReviewPolicy;
+        sel.disabled = true;
+        void transport.updateRepositorySettings(repoId, { reviewPolicy: nextVal }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          sel.dataset.prev = nextVal;
+          showToast(`已将「${res.repository.name}」最低审阅策略设为 ${nextVal}`);
+          await callbacks.onUserConfigUpdated();
+        }).catch(err => {
+          sel.value = prevVal;
+          showToast(`更新审阅策略失败：${(err as Error).message}`);
+        }).finally(() => {
+          sel.disabled = false;
+        });
+      };
+    });
+
+    bodyEl.querySelectorAll<HTMLSelectElement>('[data-mgr-scope-mode]').forEach(sel => {
+      const repoId = sel.dataset.mgrScopeMode || '';
+      const initialVal = sel.value as ScopeEnforcementMode;
+      sel.dataset.prev = initialVal;
+      sel.onchange = () => {
+        if (!repoId) return;
+        const nextVal = sel.value as ScopeEnforcementMode;
+        const prevVal = (sel.dataset.prev || 'EnforceWhenDeclared') as ScopeEnforcementMode;
+        sel.disabled = true;
+        void transport.updateRepositorySettings(repoId, { scopeEnforcement: nextVal }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          sel.dataset.prev = nextVal;
+          showToast(`已将「${res.repository.name}」范围校验模式设为 ${nextVal}`);
+          await callbacks.onUserConfigUpdated();
+        }).catch(err => {
+          sel.value = prevVal;
+          showToast(`更新范围校验模式失败：${(err as Error).message}`);
+        }).finally(() => {
+          sel.disabled = false;
+        });
+      };
+    });
+
+    bodyEl.querySelectorAll<HTMLInputElement>('[data-mgr-self-expand]').forEach(cb => {
+      cb.onchange = () => {
+        const repoId = cb.dataset.mgrSelfExpand || '';
+        if (!repoId) return;
+        const enabled = cb.checked;
+        cb.disabled = true;
+        void transport.updateRepositorySettings(repoId, { allowAgentSelfExpandScope: enabled }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          showToast(`已为「${res.repository.name}」${enabled ? '允许' : '禁止'}代理自批扩范围`);
+          await callbacks.onUserConfigUpdated();
+        }).catch(err => {
+          cb.checked = !enabled;
+          showToast(`更新自批扩范围开关失败：${(err as Error).message}`);
+        }).finally(() => {
+          cb.disabled = false;
+        });
+      };
+    });
+
+    bodyEl.querySelectorAll<HTMLButtonElement>('[data-mgr-save-scopes]').forEach(btn => {
+      const repoId = btn.dataset.mgrSaveScopes || '';
+      const input = bodyEl.querySelector<HTMLInputElement>(`[data-mgr-scopes-input="${CSS.escape(repoId)}"]`);
+      const saveScopes = () => {
+        if (!repoId || !input) return;
+        const scopes = parseScopePatterns(input.value);
+        btn.disabled = true;
+        btn.textContent = '保存中...';
+        void transport.updateRepositorySettings(repoId, { defaultAllowedScopes: scopes }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          const saved = res.repository.defaultAllowedScopes || [];
+          input.value = saved.join(', ');
+          showToast(saved.length > 0
+            ? `已保存「${res.repository.name}」默认允许范围（${saved.length} 条）`
+            : `已清空「${res.repository.name}」默认修改范围限制`);
+          await callbacks.onUserConfigUpdated();
+        }).catch(err => {
+          showToast(`保存默认范围失败：${(err as Error).message}`);
+        }).finally(() => {
+          btn.disabled = false;
+          btn.textContent = '保存范围';
+        });
+      };
+      btn.onclick = saveScopes;
+      if (input) {
+        input.onkeydown = (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            saveScopes();
+          }
+        };
+      }
     });
 
     bodyEl.querySelectorAll<HTMLButtonElement>('[data-mgr-switch]').forEach(btn => {
@@ -501,8 +662,9 @@ export function createRepoManagerModal(
       const path = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoPath')!).value.trim();
       const name = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoName')!).value.trim();
       const baseBranch = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoBranch')!).value.trim();
+      const vcsKind = ((bodyEl.querySelector<HTMLSelectElement>('#mgrVcsKind')?.value || 'Auto') as VcsKind);
       const createDirectory = (bodyEl.querySelector<HTMLInputElement>('#mgrCreateDir')!).checked;
-      const initializeGit = (bodyEl.querySelector<HTMLInputElement>('#mgrInitGit')!).checked || createDirectory;
+      const initializeGit = (bodyEl.querySelector<HTMLInputElement>('#mgrInitGit')!).checked || (createDirectory && (vcsKind === 'Auto' || vcsKind === 'Git'));
       const createInitialCommit = (bodyEl.querySelector<HTMLInputElement>('#mgrInitCommit')!).checked;
       if (!path) return;
 
@@ -512,6 +674,7 @@ export function createRepoManagerModal(
         path,
         name: name || undefined,
         baseBranch: baseBranch || undefined,
+        vcsKind,
         createDirectory,
         initializeGit,
         createInitialCommit,

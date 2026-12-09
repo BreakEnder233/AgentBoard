@@ -399,6 +399,37 @@ export interface SessionActivityStatus {
   detail?: string | null;
 }
 
+export type VcsKind = 'Auto' | 'Git' | 'Svn' | 'Directory';
+export type ScopeEnforcementMode = 'Off' | 'WarnOnly' | 'EnforceWhenDeclared' | 'RequireScope';
+export type ReviewPolicy = 'None' | 'Agent' | 'RequiredHuman';
+
+export interface AddOrCreateRepositoryPayload {
+  path: string;
+  name?: string;
+  baseBranch?: string;
+  createDirectory?: boolean;
+  initializeGit?: boolean;
+  createInitialCommit?: boolean;
+  activate?: boolean;
+  requireWalkthrough?: boolean;
+  vcsKind?: VcsKind;
+  scopeEnforcement?: ScopeEnforcementMode;
+  reviewPolicy?: ReviewPolicy;
+  allowAgentSelfExpandScope?: boolean;
+  defaultAllowedScopes?: string[];
+}
+
+export interface UpdateRepositorySettingsPayload {
+  requireWalkthrough?: boolean;
+  name?: string;
+  baseBranch?: string;
+  vcsKind?: VcsKind;
+  scopeEnforcement?: ScopeEnforcementMode;
+  reviewPolicy?: ReviewPolicy;
+  allowAgentSelfExpandScope?: boolean;
+  defaultAllowedScopes?: string[];
+}
+
 export interface BoardRepositorySummary {
   id: string;
   name: string;
@@ -408,6 +439,11 @@ export interface BoardRepositorySummary {
   worktreeRoot: string;
   exists: boolean;
   isGitRepository: boolean;
+  vcsKind?: VcsKind;
+  scopeEnforcement?: ScopeEnforcementMode;
+  reviewPolicy?: ReviewPolicy;
+  allowAgentSelfExpandScope?: boolean;
+  defaultAllowedScopes?: string[];
   isLoaded: boolean;
   isActive: boolean;
   requireWalkthroughByDefault?: boolean;
@@ -485,6 +521,11 @@ export interface BoardPayload {
     autoMergeByDefault: boolean;
     autoPush: boolean;
     requireWalkthroughByDefault?: boolean;
+    vcsKind?: VcsKind;
+    scopeEnforcement?: ScopeEnforcementMode;
+    reviewPolicy?: ReviewPolicy;
+    allowAgentSelfExpandScope?: boolean;
+    defaultAllowedScopes?: string[];
     defaultWaitTimeoutSeconds: number;
     maxWaitTimeoutSeconds: number;
     verifyPresets: string[];

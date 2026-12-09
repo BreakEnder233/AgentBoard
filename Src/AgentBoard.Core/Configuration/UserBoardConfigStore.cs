@@ -265,7 +265,8 @@ public sealed class UserBoardConfigStore
         Enum_VcsKind? vcsKind = null,
         Enum_ScopeEnforcementMode? scopeEnforcement = null,
         Enum_ReviewPolicy? reviewPolicy = null,
-        bool? allowAgentSelfExpandScope = null)
+        bool? allowAgentSelfExpandScope = null,
+        List<string>? defaultAllowedScopes = null)
     {
         string normalizedPath = NormalizeRepositoryPath(repositoryPath);
         lock (_syncRoot)
@@ -299,6 +300,7 @@ public sealed class UserBoardConfigStore
                     ScopeEnforcement = scopeEnforcement,
                     ReviewPolicy = reviewPolicy,
                     AllowAgentSelfExpandScope = allowAgentSelfExpandScope,
+                    DefaultAllowedScopes = defaultAllowedScopes is null ? null : NormalizeScopeList(defaultAllowedScopes),
                     AddedAtUtc = now,
                     LastOpenedAtUtc = setActive ? now : null
                 };
@@ -356,6 +358,11 @@ public sealed class UserBoardConfigStore
                     existing.AllowAgentSelfExpandScope = allowAgentSelfExpandScope.Value;
                 }
 
+                if (defaultAllowedScopes is not null)
+                {
+                    existing.DefaultAllowedScopes = NormalizeScopeList(defaultAllowedScopes);
+                }
+
                 if (setActive)
                 {
                     existing.LastOpenedAtUtc = now;
@@ -382,7 +389,8 @@ public sealed class UserBoardConfigStore
         Enum_VcsKind? vcsKind = null,
         Enum_ScopeEnforcementMode? scopeEnforcement = null,
         Enum_ReviewPolicy? reviewPolicy = null,
-        bool? allowAgentSelfExpandScope = null)
+        bool? allowAgentSelfExpandScope = null,
+        List<string>? defaultAllowedScopes = null)
     {
         lock (_syncRoot)
         {
@@ -427,6 +435,11 @@ public sealed class UserBoardConfigStore
             if (allowAgentSelfExpandScope.HasValue)
             {
                 target.AllowAgentSelfExpandScope = allowAgentSelfExpandScope.Value;
+            }
+
+            if (defaultAllowedScopes is not null)
+            {
+                target.DefaultAllowedScopes = NormalizeScopeList(defaultAllowedScopes);
             }
 
             NormalizeConfig(config);
@@ -625,6 +638,11 @@ public sealed class UserBoardConfigStore
                 entry.Name = new DirectoryInfo(normalizedPath).Name;
             }
 
+            if (entry.DefaultAllowedScopes is not null)
+            {
+                entry.DefaultAllowedScopes = NormalizeScopeList(entry.DefaultAllowedScopes);
+            }
+
             deduplicated.Add(entry);
         }
 
@@ -667,8 +685,18 @@ public sealed class UserBoardConfigStore
             ScopeEnforcement = source.ScopeEnforcement,
             ReviewPolicy = source.ReviewPolicy,
             AllowAgentSelfExpandScope = source.AllowAgentSelfExpandScope,
+            DefaultAllowedScopes = source.DefaultAllowedScopes?.ToList(),
             AddedAtUtc = source.AddedAtUtc,
             LastOpenedAtUtc = source.LastOpenedAtUtc
         };
+    }
+
+    private static List<string> NormalizeScopeList(IEnumerable<string> raw)
+    {
+        return raw
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 }

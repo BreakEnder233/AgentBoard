@@ -7,8 +7,8 @@ description: 使用 AgentBoard 看板 MCP 工具管理开发工单：和用户�
 
 ## 连接检查、多仓库管理、本地更新与运行日志排查
 
-- **多仓库、非 Git 仓库与用户配置**：AgentBoard 将个人配置保存在 `~/.agentboard/user-config.json`（不污染代码仓库），支持 `Git`（Worktree 隔离）、`Svn`（工作副本快照隔离）、`Directory`（纯本地目录原子写回隔离）与 `Auto` 自动识别，支持无仓库启动及多仓库隔离切换。可通过看板仓库切换器或 MCP 工具 `board_manage_repositories`（支持 `vcsKind`/`scopeEnforcement`/`reviewPolicy`/`allowAgentSelfExpandScope`）管理本地仓库。
-- **仓库级可配置智能测试（`SmartTest`）**：在项目 `agentboard.config.json` 中通过 `smartTest`（Tier 1 声明式 `shards` / `zeroImpactPatterns` / `filterCommandTemplate` 或 Tier 2 `suiteSharding`）、`nonCodeDocPatterns`、`stepLabelRules` 配置多语言（Python / Node / Go / Rust / .NET 等）增量/全量分片测试；测试前缀支持通用 `@smart-test` / `@smart-test:full`。
+- **多仓库、非 Git 仓库与用户配置**：AgentBoard 将个人配置保存在 `~/.agentboard/user-config.json`（不污染代码仓库），支持 `Git`（Worktree 隔离）、`Svn`（工作副本快照隔离）、`Directory`（纯本地目录原子写回隔离）与 `Auto` 自动识别，支持无仓库启动及多仓库隔离切换。可通过看板仓库切换器或 MCP 工具 `board_manage_repositories`（支持 `vcsKind`/`scopeEnforcement`/`reviewPolicy`/`allowAgentSelfExpandScope`/`defaultAllowedScopes`）管理本地仓库。默认最低审阅策略为 `Agent`（仅需 AI review，如需关闭可改为 `None`），默认修改范围不设限制（`defaultAllowedScopes: []`）。
+- **仓库级可配置智能测试（`SmartTest`）**：在项目根目录 `.agentboard.json`（同时兼容读取 `agentboard.config.json`）中通过 `smartTest`（Tier 1 声明式 `shards` / `zeroImpactPatterns` / `filterCommandTemplate` 或 Tier 2 `suiteSharding`）、`nonCodeDocPatterns`、`stepLabelRules` 配置多语言（Python / Node / Go / Rust / .NET 等）增量/全量分片测试；测试前缀支持通用 `@smart-test` / `@smart-test:full`。
 - **Antigravity 连接同步（仅当使用 Antigravity Harness 时需要）**：如果 `antigravity` 运行环境显示“未连接 / 未就绪”，`ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 仅存在于 Antigravity 对话 Agent 的执行环境中（外部系统终端无法获取），可在当前 Antigravity 对话中以绝对路径执行 `SyncAntigravity.ps1`（安装后位于 `~/.agentboard/SyncAntigravity.ps1` 或本插件源码目录），然后探活确认。
 - **一键安装 / 热更新**：修改 `Tools/AgentBoard` 代码或首次分享部署时，统一运行单个脚本 `Install.ps1`（`HotUpdate.ps1` 为兼容转发入口）：
 
