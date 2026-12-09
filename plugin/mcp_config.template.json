@@ -103,6 +103,12 @@
         "board_get_logs": {
           "eager": true
         },
+        "board_manage_governance": {
+          "eager": true
+        },
+        "board_get_progress": {
+          "eager": true
+        },
         "board_manage_repositories": {
           "eager": true
         }

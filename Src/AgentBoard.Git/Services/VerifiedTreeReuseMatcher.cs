@@ -27,7 +27,8 @@ public static class VerifiedTreeReuseMatcher
         string mergedHeadHash,
         string baseHeadHash,
         ITestSlotCoordinator? testSlotCoordinator,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? customNonCodeDocPatterns = null)
     {
         if (testSlotCoordinator is null)
         {
@@ -62,7 +63,8 @@ public static class VerifiedTreeReuseMatcher
                 workingDirectory,
                 record.TreeHash,
                 taskTreeHash,
-                cancellationToken).ConfigureAwait(false))
+                cancellationToken,
+                customNonCodeDocPatterns).ConfigureAwait(false))
         {
             return new VerifiedTreeReuseDecision(true, true, record.RunId);
         }
@@ -73,7 +75,8 @@ public static class VerifiedTreeReuseMatcher
                 record.CommitHash,
                 mergedHeadHash,
                 baseHeadHash,
-                cancellationToken).ConfigureAwait(false))
+                cancellationToken,
+                customNonCodeDocPatterns).ConfigureAwait(false))
         {
             return new VerifiedTreeReuseDecision(true, true, record.RunId);
         }
@@ -86,7 +89,8 @@ public static class VerifiedTreeReuseMatcher
         string workingDirectory,
         string oldTreeHash,
         string newTreeHash,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? customNonCodeDocPatterns = null)
     {
         if (string.IsNullOrWhiteSpace(oldTreeHash) ||
             string.IsNullOrWhiteSpace(newTreeHash) ||
@@ -108,7 +112,7 @@ public static class VerifiedTreeReuseMatcher
             }
 
             string[] paths = SplitNonEmptyLines(result.StandardOutput);
-            return paths.Length > 0 && NonCodePathClassifier.AreAllNonCodeDocPaths(paths);
+            return paths.Length > 0 && NonCodePathClassifier.AreAllNonCodeDocPaths(paths, customNonCodeDocPatterns);
         }
         catch
         {
@@ -122,7 +126,8 @@ public static class VerifiedTreeReuseMatcher
         string? verifiedCommitHash,
         string mergedHeadHash,
         string baseHeadHash,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? customNonCodeDocPatterns = null)
     {
         if (string.IsNullOrWhiteSpace(verifiedCommitHash) ||
             string.IsNullOrWhiteSpace(mergedHeadHash) ||
@@ -155,7 +160,8 @@ public static class VerifiedTreeReuseMatcher
                 workingDirectory,
                 baseOfVerified,
                 verifiedCommitHash.Trim(),
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                customNonCodeDocPatterns).ConfigureAwait(false);
             if (verifiedNonDocEntries is null)
             {
                 return false;
@@ -166,7 +172,8 @@ public static class VerifiedTreeReuseMatcher
                 workingDirectory,
                 baseHeadHash.Trim(),
                 mergedHeadHash.Trim(),
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                customNonCodeDocPatterns).ConfigureAwait(false);
             if (mergedNonDocEntries is null)
             {
                 return false;
@@ -201,7 +208,8 @@ public static class VerifiedTreeReuseMatcher
         string workingDirectory,
         string fromCommit,
         string toCommit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? customNonCodeDocPatterns = null)
     {
         CommandExecutionResult result = await RunGitAsync(
             processRunner,
@@ -243,7 +251,7 @@ public static class VerifiedTreeReuseMatcher
                 return null;
             }
 
-            if (!NonCodePathClassifier.IsNonCodeDocPath(normalizedPath))
+            if (!NonCodePathClassifier.IsNonCodeDocPath(normalizedPath, customNonCodeDocPatterns))
             {
                 entries[normalizedPath] = new NonDocDiffEntry(status, dstBlobHash);
             }
@@ -257,7 +265,8 @@ public static class VerifiedTreeReuseMatcher
         string workingDirectory,
         string fromCommit,
         string toCommit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? customNonCodeDocPatterns = null)
     {
         CommandExecutionResult result = await RunGitAsync(
             processRunner,

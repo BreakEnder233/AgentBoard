@@ -85,8 +85,7 @@ public static class McpToolCatalog
                 {
                     props["repoId"] = new JsonObject
                     {
-                        ["type"] = "string",
-                        ["description"] = "目标仓库ID"
+                        ["type"] = "string"
                     };
                 }
             }
@@ -164,7 +163,10 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        launchNewSession = new { type = "boolean" }
+                        launchNewSession = new { type = "boolean" },
+                        approvedScopes = new { type = "array", items = new { type = "string" } },
+                        approvalText = new { type = "string" },
+                        expectedPlanSha256 = new { type = "string" }
                     }
                 },
                 _meta = appOnlyMeta
@@ -376,7 +378,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task",
-                description = "新建工单（先查 board_list_tasks(activeOnly=true) 填 dependencyIds 防冲突）。",
+                description = "新建工单（先查活跃工单填 dependencyIds 防冲突）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -394,9 +396,10 @@ public static class McpToolCatalog
                         tagIds = new { type = "array", items = new { type = "integer" } },
                         attachmentIds = new { type = "array", items = new { type = "string" } },
                         attachmentPaths = new { type = "array", items = new { type = "string" } },
-                        contextRefs = new { type = "array", items = new { type = "string" }, description = "代码上下文锚点（path:start-end / path#symbol / path，可用 | 附说明，派发时服务端实时切片）" },
-                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "已排除无需改动或翻查的目录/文件" },
-                        sharedContextContent = new { type = "string", description = "共享调研底稿 Markdown（写入 context.md，父单所有子单自动继承）" },
+                        contextRefs = new { type = "array", items = new { type = "string" }, description = "代码锚点(path:start-end/path#sym/path)" },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "黑名单目录/文件" },
+                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "允许改动路径" },
+                        sharedContextContent = new { type = "string", description = "父单共享调研底稿" },
                         publishImmediately = new { type = "boolean" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
@@ -407,7 +410,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task_batch",
-                description = "原子批量建单（先建草稿父单，子单挂 parentTaskId，设依赖后 bind_wait_session 并发布）。",
+                description = "原子批量建单（支持父子/依赖/范围）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -439,6 +442,7 @@ public static class McpToolCatalog
                                     attachmentPaths = new { type = "array", items = new { type = "string" } },
                                     contextRefs = new { type = "array", items = new { type = "string" } },
                                     excludedScopes = new { type = "array", items = new { type = "string" } },
+                                    allowedScopes = new { type = "array", items = new { type = "string" } },
                                     sharedContextContent = new { type = "string" },
                                     publishImmediately = new { type = "boolean" },
                                     adapterName = new { type = "string" },
@@ -496,12 +500,13 @@ public static class McpToolCatalog
                         verifyPreset = new { type = "string" },
                         dependencyIds = new { type = "array", items = new { type = "integer" } },
                         tagIds = new { type = "array", items = new { type = "integer" } },
-                        attachmentIds = new { type = "array", items = new { type = "string" }, description = "全量替换附件 ID" },
-                        addAttachmentPaths = new { type = "array", items = new { type = "string" }, description = "追加本地附件路径" },
+                        attachmentIds = new { type = "array", items = new { type = "string" } },
+                        addAttachmentPaths = new { type = "array", items = new { type = "string" } },
                         removeAttachmentIds = new { type = "array", items = new { type = "string" } },
-                        contextRefs = new { type = "array", items = new { type = "string" }, description = "全量替换代码上下文锚点" },
-                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "全量替换已排除区域" },
-                        sharedContextContent = new { type = "string", description = "写入/覆盖本工单共享调研底稿 context.md" }
+                        contextRefs = new { type = "array", items = new { type = "string" } },
+                        excludedScopes = new { type = "array", items = new { type = "string" } },
+                        allowedScopes = new { type = "array", items = new { type = "string" } },
+                        sharedContextContent = new { type = "string" }
                     }
                 }
             },
@@ -582,7 +587,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_plan",
-                description = "Plan-only 完成方案后切为 PlanReady 待审批（推荐传 planContent 落盘 plan.md）。",
+                description = "Plan-only 交方案切 PlanReady（建议传 planContent 与 proposedScopes）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -592,25 +597,32 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
                         planDocPath = new { type = "string", description = "默认 plan.md" },
-                        planContent = new { type = "string", description = "直接写入工单存储空间的 Markdown 正文" }
+                        planContent = new { type = "string" },
+                        proposedScopes = new { type = "array", items = new { type = "string" } }
                     }
                 }
             },
             new
             {
                 name = "board_start_implementation",
-                description = "Plan-only 获批后创建 Worktree 并切为开发中。",
+                description = "Plan-only 获批后创建隔离工作区并开工。",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "taskId" },
-                    properties = new { taskId = new { type = "integer" } }
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        approvedScopes = new { type = "array", items = new { type = "string" } },
+                        approvalText = new { type = "string" },
+                        expectedPlanSha256 = new { type = "string" }
+                    }
                 }
             },
             new
             {
                 name = "board_submit_for_merge",
-                description = "测试与 git commit 后交卷（AutoMerge=true 进合并队列，false 标记分支交付；开启 requireWalkthrough 时需先交 Walkthrough）。",
+                description = "测试后交卷送审（AutoMerge=true 进交付队列；开启 requireWalkthrough 需附 Walkthrough）。",
                 inputSchema = new
                 {
                     type = "object",
@@ -619,10 +631,11 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
-                        acknowledgeMessages = new { type = "boolean", description = "确认已处理未读消息并放行" },
-                        skipTestCheck = new { type = "boolean", description = "默认 false" },
-                        walkthroughDocPath = new { type = "string", description = "如 walkthrough.md" },
-                        walkthroughContent = new { type = "string", description = "直接写入并登记 Walkthrough 正文" }
+                        acknowledgeMessages = new { type = "boolean" },
+                        skipTestCheck = new { type = "boolean" },
+                        walkthroughDocPath = new { type = "string" },
+                        walkthroughContent = new { type = "string" },
+                        unresolved = new { type = "array", items = new { type = "string" } }
                     }
                 }
             },
@@ -936,8 +949,53 @@ public static class McpToolCatalog
             },
             new
             {
+                name = "board_manage_governance",
+                description = "治理门禁(get/check_scope/request_expand/approve_expand/record_review/export_report)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId", "action" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "record_review", "export_report" } },
+                        paths = new { type = "array", items = new { type = "string" } },
+                        reason = new { type = "string" },
+                        pendingRevisionId = new { type = "integer" },
+                        approvalText = new { type = "string" },
+                        fromTaskId = new { type = "integer" },
+                        planVersion = new { type = "integer" },
+                        verdict = new { type = "string", @enum = new[] { "Passed", "NeedsChanges", "Blocked" } },
+                        baseRef = new { type = "string" },
+                        candidateFingerprint = new { type = "string" },
+                        reportPath = new { type = "string" },
+                        reportContent = new { type = "string" },
+                        findings = new { type = "array", items = new { type = "string" } },
+                        reviewer = new { type = "string" },
+                        outputPath = new { type = "string" },
+                        writeWalkthroughSkeleton = new { type = "boolean" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_get_progress",
+                description = "获取工单定长低耗进度摘要(<=budgetBytes)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "taskId" },
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        budgetBytes = new { type = "integer", description = "默认 2048" }
+                    }
+                }
+            },
+            new
+            {
                 name = "board_manage_repositories",
-                description = "管理多本地 Git 仓库及逐用户配置。",
+                description = "管理多本地仓库(Git/Svn/Directory)及治理/用户配置。",
                 inputSchema = new
                 {
                     type = "object",
@@ -953,13 +1011,17 @@ public static class McpToolCatalog
                         createInitialCommit = new { type = "boolean" },
                         activate = new { type = "boolean" },
                         requireWalkthrough = new { type = "boolean" },
+                        vcsKind = new { type = "string", @enum = new[] { "Auto", "Git", "Svn", "Directory" } },
+                        scopeEnforcement = new { type = "string", @enum = new[] { "Off", "WarnOnly", "EnforceWhenDeclared", "RequireScope" } },
+                        reviewPolicy = new { type = "string", @enum = new[] { "None", "RequiredAny", "RequiredHuman" } },
+                        allowAgentSelfExpandScope = new { type = "boolean" },
                         force = new { type = "boolean" },
                         defaultAdapter = new { type = "string" },
                         defaultModel = new { type = "string" },
                         defaultWorktreeRoot = new { type = "string" },
                         serverHost = new { type = "string" },
                         serverPort = new { type = "integer" },
-                        mode = new { type = "string", description = "directory/all" },
+                        mode = new { type = "string" },
                         includeHidden = new { type = "boolean" },
                         parentPath = new { type = "string" },
                         folderName = new { type = "string" }

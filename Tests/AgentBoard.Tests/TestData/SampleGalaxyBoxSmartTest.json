@@ -1,0 +1,183 @@
+{
+  "commandPruneRules": [
+    {
+      "commandContains": "GalaxyBox.sln",
+      "skipWhenNoCoreTestsAndAllMatch": [
+        "Docs/**",
+        "Temp/**",
+        "*.md",
+        "Godot/**",
+        "Tools/AgentBoard/**",
+        "Tools/TestGuard/**"
+      ],
+      "ensurePresentBeforeCoreTests": true,
+      "defaultCommand": "dotnet build Engine/GalaxyBox.sln"
+    },
+    {
+      "commandContains": "GalaxyBox.csproj",
+      "skipWhenAllMatch": [
+        "Docs/**",
+        "Temp/**",
+        "*.md",
+        "Engine/src/GalaxyBox.Server/**",
+        "Engine/src/GalaxyBox.Server.Hosting/**",
+        "Engine/tests/**",
+        "Tools/AgentBoard/**",
+        "Tools/TestGuard/**"
+      ]
+    },
+    {
+      "commandContains": "RunTestGuard.ps1",
+      "skipWhenAnyMatchAndNoCoreTests": [
+        "Tools/AgentBoard/**",
+        "Tools/TestGuard/**"
+      ]
+    }
+  ],
+  "parallelBatchRule": {
+    "firstCommandContains": "dotnet build",
+    "secondCommandContains": "RunTestGuard.ps1",
+    "batchId": "build-and-guard"
+  },
+  "suiteSharding": {
+    "runner": {
+      "executable": "dotnet",
+      "argumentsTemplate": [
+        "test",
+        "Engine/tests/GalaxyBox.Core.Tests/GalaxyBox.Core.Tests.csproj",
+        "--no-build",
+        "--filter",
+        "{filter}"
+      ],
+      "suiteFilterTemplate": "FullyQualifiedName~GalaxyBox.Core.Tests.{suite}.",
+      "suiteExcludeTemplate": "FullyQualifiedName!~GalaxyBox.Core.Tests.{suite}.",
+      "classFilterTemplate": "FullyQualifiedName~{className}",
+      "architectureFilter": "FullyQualifiedName~ArchitectureTests",
+      "architectureLabel": "架构"
+    },
+    "testDiscovery": {
+      "testRootPath": "Engine/tests/GalaxyBox.Core.Tests",
+      "requiredProjectPath": "Engine/tests/GalaxyBox.Core.Tests/GalaxyBox.Core.Tests.csproj",
+      "coreTestsPrefix": "Engine/tests/GalaxyBox.Core.Tests/",
+      "testFileSuffix": "Tests.cs",
+      "fallbackOnFolderNames": [ "Harness", "Fixtures", "Helpers", "TestData" ]
+    },
+    "affinityFilePath": "Tools/Testing/TestAffinity.json",
+    "pathRules": [
+      {
+        "matchPrefix": "Godot/",
+        "zeroCoreImpact": true
+      },
+      {
+        "matchPrefix": "Tools/AgentBoard/",
+        "zeroCoreImpact": true,
+        "extraStep": {
+          "label": "AgentBoard",
+          "shellCommand": "dotnet test Tools/AgentBoard/AgentBoard.sln --no-build"
+        }
+      },
+      {
+        "matchPrefix": "Tools/TestGuard/",
+        "zeroCoreImpact": true,
+        "extraStep": {
+          "label": "TestGuard",
+          "shellCommand": "dotnet test Tools/TestGuard/TestGuard.sln --no-build"
+        }
+      },
+      {
+        "matchPrefix": "Engine/tests/GalaxyBox.Core.Tests/",
+        "marksCoreImpact": true,
+        "marksSourceChange": false
+      },
+      {
+        "matchPrefix": "Engine/src/GalaxyBox.Core/",
+        "extractSubdirSegment": 3,
+        "matchKnownTestDir": true,
+        "affinitySection": "aliases",
+        "fallbackToFullIfUnmatched": true
+      },
+      {
+        "matchPrefix": "Engine/src/GalaxyBox.Server.Hosting/",
+        "extractSubdirSegment": 3,
+        "matchKnownTestDir": false,
+        "affinitySection": "serverHostingSubdirAliases",
+        "fallbackToFullIfUnmatched": true
+      },
+      {
+        "matchPrefix": "Engine/src/GalaxyBox.Server/",
+        "targetSuites": [ "Server" ]
+      },
+      {
+        "matchPrefix": "Engine/src/GalaxyBox.Physics/",
+        "targetSuites": [ "Physics", "EnvironmentPhysics", "Server" ]
+      },
+      {
+        "matchPrefix": "Engine/src/GalaxyBox.Modding/",
+        "fallbackToFullIfUnmatched": true
+      }
+    ],
+    "isolationDimension": {
+      "exclusiveTagFilter": "Isolation=Physics",
+      "notExclusiveTagFilter": "Isolation!=Physics",
+      "exclusiveLabel": "物理隔离 [Physics]",
+      "exclusiveBearingSuites": [ "Physics", "EnvironmentPhysics", "Subgrids", "Projectiles" ],
+      "fullExclusiveTriggerSuites": [ "Physics" ],
+      "serialGroupSuite": "Server",
+      "serialTagFilter": "Isolation=Server",
+      "notSerialTagFilter": "Isolation!=Server",
+      "serialBearingSuites": [ "Server", "Net" ]
+    },
+    "logicFullShards": [
+      {
+        "label": "Logic-A",
+        "suites": [ "Rpg", "Content", "Modding" ],
+        "parallelPolicy": "LogicFast",
+        "pairWithExclusive": false
+      },
+      {
+        "label": "Logic-B",
+        "suites": [ "Net", "Physics", "EnvironmentPhysics" ],
+        "parallelPolicy": "LogicFast",
+        "pairWithExclusive": false
+      },
+      {
+        "label": "Logic-Other",
+        "catchAll": true,
+        "parallelPolicy": "LogicFast",
+        "pairWithExclusive": true
+      }
+    ],
+    "serialGroupShards": [
+      {
+        "label": "Server-Host-1",
+        "filter": "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHost&Isolation=Server&Isolation!=Physics",
+        "parallelPolicy": "ServerSafe"
+      },
+      {
+        "label": "Server-Host-2",
+        "filter": "FullyQualifiedName~GalaxyBox.Core.Tests.Server.&FullyQualifiedName!~ServerHost&FullyQualifiedName!~E2ETests&Isolation=Server&Isolation!=Physics",
+        "parallelPolicy": "ServerSafe"
+      },
+      {
+        "label": "Server-E2E",
+        "filter": "FullyQualifiedName~E2ETests&Isolation=Server&Isolation!=Physics",
+        "parallelPolicy": "ServerSafe"
+      },
+      {
+        "label": "Server-NonIso",
+        "filter": "FullyQualifiedName~GalaxyBox.Core.Tests.Server.&Isolation!=Server&Isolation!=Physics",
+        "parallelPolicy": "ServerSafe"
+      },
+      {
+        "label": "Server-OtherIso",
+        "filter": "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.&Isolation=Server&Isolation!=Physics",
+        "parallelPolicy": "ServerSafe"
+      }
+    ],
+    "minCoresForParallelPair": 6,
+    "exclusivePairDedicatedCores": 2,
+    "parallelPairBatchId": "physics-and-logic",
+    "exclusivePairStartOffset": 0,
+    "logicPairStartOffset": 2
+  }
+}

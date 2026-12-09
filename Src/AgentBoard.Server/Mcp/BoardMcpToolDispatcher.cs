@@ -9,6 +9,7 @@ using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
@@ -46,6 +47,10 @@ public sealed class BoardMcpToolDispatcher
     private readonly BoardMcpPerformanceHandler _performanceHandler;
     private readonly BoardMcpAdapterHandler _adapterHandler;
     private readonly BoardLogStore? _logStore;
+    private readonly IVcsWorkspaceProvider? _vcsProvider;
+    private readonly TaskGovernanceService? _governanceService;
+    private readonly ProgressSummaryService? _progressService;
+    private readonly TaskReportExportService? _reportExportService;
     private readonly ILogger<BoardMcpToolDispatcher> _logger;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
@@ -71,7 +76,11 @@ public sealed class BoardMcpToolDispatcher
         AdapterPromptProfileResolver? promptProfileResolver = null,
         BoardMcpAdapterHandler? adapterHandler = null,
         BoardLogStore? logStore = null,
-        ILogger<BoardMcpToolDispatcher>? logger = null)
+        ILogger<BoardMcpToolDispatcher>? logger = null,
+        IVcsWorkspaceProvider? vcsProvider = null,
+        TaskGovernanceService? governanceService = null,
+        ProgressSummaryService? progressService = null,
+        TaskReportExportService? reportExportService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -82,6 +91,10 @@ public sealed class BoardMcpToolDispatcher
         _collabWaitHub = collabWaitHub;
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
+        _vcsProvider = vcsProvider;
+        _governanceService = governanceService;
+        _progressService = progressService;
+        _reportExportService = reportExportService;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _payloadBuilder = new BoardSnapshotPayloadBuilder(
             boardService,
@@ -92,7 +105,8 @@ public sealed class BoardMcpToolDispatcher
             mergeWaitHub,
             testQueueService,
             mergeProgressTracker,
-            performancePlanService);
+            performancePlanService,
+            vcsProvider);
         _collabHandler = new BoardMcpCollaborationHandler(
             boardService,
             coordinator,
@@ -289,6 +303,8 @@ public sealed class BoardMcpToolDispatcher
                 "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_test_queue" => _testHandler.HandleGetTestQueue(args),
                 "board_get_logs" => HandleGetLogs(args),
+                "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken).ConfigureAwait(false),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
 
@@ -300,13 +316,25 @@ public sealed class BoardMcpToolDispatcher
 
             string textContent = string.Equals(toolName, "open_agent_board", StringComparison.Ordinal)
                 ? BuildBoardSummaryText()
-                : JsonSerializer.Serialize(payload, JsonOptions);
+                : JsonSerializer.Serialize(payload, string.Equals(toolName, "board_get_progress", StringComparison.Ordinal) ? BoardJsonOptions.McpCompact : JsonOptions);
 
             return new
             {
                 content = new[] { new { type = "text", text = textContent } },
                 structuredContent = payload,
                 isError = false
+            };
+        }
+        catch (GovernanceGateException gex)
+        {
+            sw.Stop();
+            _logger.LogWarning("MCP 工具 {ToolName} 被治理门禁拦截：{Code} - {Message}", toolName, gex.Code, gex.Message);
+            object errorPayload = gex.ToPayload();
+            return new
+            {
+                content = new[] { new { type = "text", text = JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact) } },
+                structuredContent = errorPayload,
+                isError = true
             };
         }
         catch (Exception ex)
@@ -394,14 +422,29 @@ public sealed class BoardMcpToolDispatcher
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         bool launchNewSession = McpJsonArgReader.GetBool(args, "launchNewSession") ?? true;
-        TaskItem updated = await _coordinator.StartImplementationAsync(taskId, launchNewSession, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
+            ? McpJsonArgReader.GetStringList(args, "approvedScopes")
+            : null;
+        string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
+        string? expectedPlanSha256 = McpJsonArgReader.GetString(args, "expectedPlanSha256");
+        TaskItem updated = await _coordinator.StartImplementationAsync(
+            taskId,
+            launchNewSession,
+            cancellationToken,
+            approvedScopes,
+            approvalText,
+            expectedPlanSha256,
+            approvedBy: "user",
+            approvalSource: "user:mcp_ui").ConfigureAwait(false);
         return new
         {
             updated.Id,
             status = updated.Status.ToString(),
             updated.BranchName,
             updated.WorktreePath,
-            updated.SessionId
+            updated.SessionId,
+            updated.CurrentScopeRevision,
+            updated.AllowedScopes
         };
     }
 
@@ -615,6 +658,7 @@ public sealed class BoardMcpToolDispatcher
             RemoveAttachmentIds = McpJsonArgReader.HasProperty(args, "removeAttachmentIds") ? McpJsonArgReader.GetStringList(args, "removeAttachmentIds") : null,
             ContextRefs = McpJsonArgReader.HasProperty(args, "contextRefs") ? McpJsonArgReader.GetStringList(args, "contextRefs") : null,
             ExcludedScopes = McpJsonArgReader.HasProperty(args, "excludedScopes") ? McpJsonArgReader.GetStringList(args, "excludedScopes") : null,
+            AllowedScopes = McpJsonArgReader.HasProperty(args, "allowedScopes") ? McpJsonArgReader.GetStringList(args, "allowedScopes") : null,
             SharedContextContent = McpJsonArgReader.GetString(args, "sharedContextContent")
         };
 
@@ -634,7 +678,9 @@ public sealed class BoardMcpToolDispatcher
             updated.TagIds,
             updated.DependencyIds,
             updated.ContextRefs,
-            updated.ExcludedScopes
+            updated.ExcludedScopes,
+            updated.AllowedScopes,
+            updated.CurrentScopeRevision
         };
     }
 
@@ -682,6 +728,7 @@ public sealed class BoardMcpToolDispatcher
             AttachmentPaths = McpJsonArgReader.GetStringList(args, "attachmentPaths"),
             ContextRefs = McpJsonArgReader.GetStringList(args, "contextRefs"),
             ExcludedScopes = McpJsonArgReader.GetStringList(args, "excludedScopes"),
+            AllowedScopes = McpJsonArgReader.GetStringList(args, "allowedScopes"),
             SharedContextContent = McpJsonArgReader.GetString(args, "sharedContextContent"),
             PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? false,
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
@@ -706,7 +753,9 @@ public sealed class BoardMcpToolDispatcher
             created.TagIds,
             created.DependencyIds,
             created.ContextRefs,
-            created.ExcludedScopes
+            created.ExcludedScopes,
+            created.AllowedScopes,
+            created.CurrentScopeRevision
         };
     }
 
@@ -738,6 +787,7 @@ public sealed class BoardMcpToolDispatcher
                 AttachmentPaths = McpJsonArgReader.GetStringList(itemEl, "attachmentPaths"),
                 ContextRefs = McpJsonArgReader.GetStringList(itemEl, "contextRefs"),
                 ExcludedScopes = McpJsonArgReader.GetStringList(itemEl, "excludedScopes"),
+                AllowedScopes = McpJsonArgReader.GetStringList(itemEl, "allowedScopes"),
                 SharedContextContent = McpJsonArgReader.GetString(itemEl, "sharedContextContent"),
                 PublishImmediately = McpJsonArgReader.GetBool(itemEl, "publishImmediately") ?? false,
                 AdapterName = McpJsonArgReader.GetString(itemEl, "adapterName"),
@@ -766,7 +816,9 @@ public sealed class BoardMcpToolDispatcher
                 item.TagIds,
                 item.DependencyIds,
                 item.ContextRefs,
-                item.ExcludedScopes
+                item.ExcludedScopes,
+                item.AllowedScopes,
+                item.CurrentScopeRevision
             }).ToList()
         };
     }
@@ -795,23 +847,51 @@ public sealed class BoardMcpToolDispatcher
         string summary = McpJsonArgReader.RequireString(args, "summary");
         string? planDocPath = McpJsonArgReader.GetString(args, "planDocPath");
         string? planContent = McpJsonArgReader.GetString(args, "planContent");
-        TaskItem updated = _boardService.MarkPlanSubmitted(taskId, summary, planDocPath, planContent);
+        IReadOnlyList<string>? proposedScopes = McpJsonArgReader.HasProperty(args, "proposedScopes")
+            ? McpJsonArgReader.GetStringList(args, "proposedScopes")
+            : null;
+        TaskItem updated = _boardService.MarkPlanSubmitted(taskId, summary, planDocPath, planContent, proposedScopes);
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
-        return new { updated.Id, status = updated.Status.ToString(), updated.PlanDocPath, unreadMessages = unread };
+        return new
+        {
+            updated.Id,
+            status = updated.Status.ToString(),
+            updated.PlanDocPath,
+            updated.CurrentPlanVersion,
+            updated.CurrentPlanSha256,
+            unreadMessages = unread
+        };
     }
 
     private async Task<object> HandleStartImplementationAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
-        TaskItem updated = await _coordinator.StartImplementationAsync(taskId, launchNewSession: false, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
+            ? McpJsonArgReader.GetStringList(args, "approvedScopes")
+            : null;
+        string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
+        string? expectedPlanSha256 = McpJsonArgReader.GetString(args, "expectedPlanSha256");
+        TaskItem updated = await _coordinator.StartImplementationAsync(
+            taskId,
+            launchNewSession: false,
+            cancellationToken,
+            approvedScopes,
+            approvalText,
+            expectedPlanSha256,
+            approvedBy: "agent",
+            approvalSource: "agent:mcp").ConfigureAwait(false);
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         HarnessPromptProfile implProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
+        bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
         string walkthroughNote = updated.RequireWalkthrough
-            ? "（本工单要求提交 Walkthrough：提交合并前请将 walkthrough.md 写入工单存储空间并登记）"
+            ? "（本工单要求提交 Walkthrough：提交前请将 walkthrough.md 写入工单存储空间并登记）"
             : string.Empty;
+        string workAction = supportsLocalCommit
+            ? $"在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit"
+            : $"在隔离目录 {updated.WorktreePath}（VCS={_boardService.Config.VcsKind}）内完成修改（无需 git 命令）";
         string implInstruction = _boardService.Config.RequireWaitMergeAfterSubmit
-            ? $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}以等待合入结果或冲突修复通知。{walkthroughNote}"
-            : $"请仅在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入串行合并队列即可结束本轮（无需常驻等待合入，如遇冲突或验证失败看板会自动拉起轻量化修复会话并记录在同一工单下）。{walkthroughNote}";
+            ? $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}。{walkthroughNote}"
+            : $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入交付队列即可结束本轮（如遇问题看板会自动拉起修复会话）。{walkthroughNote}";
 
         return new
         {
@@ -819,6 +899,9 @@ public sealed class BoardMcpToolDispatcher
             status = updated.Status.ToString(),
             updated.BranchName,
             updated.WorktreePath,
+            updated.BaselineCommitHash,
+            updated.CurrentScopeRevision,
+            updated.AllowedScopes,
             unreadMessages = unread,
             instruction = implInstruction
         };
@@ -832,6 +915,9 @@ public sealed class BoardMcpToolDispatcher
         bool skipTestCheck = McpJsonArgReader.GetBool(args, "skipTestCheck") ?? false;
         string? walkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath");
         string? walkthroughContent = McpJsonArgReader.GetString(args, "walkthroughContent");
+        IReadOnlyList<string>? unresolved = McpJsonArgReader.HasProperty(args, "unresolved")
+            ? McpJsonArgReader.GetStringList(args, "unresolved")
+            : null;
 
         if (_messageService is not null)
         {
@@ -881,7 +967,9 @@ public sealed class BoardMcpToolDispatcher
             summary,
             cancellationToken,
             walkthroughDocPath,
-            walkthroughContent).ConfigureAwait(false);
+            walkthroughContent,
+            unresolved).ConfigureAwait(false);
+        bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
         string? waitMergeCommand = null;
         string? instruction = null;
         if (updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)
@@ -903,15 +991,17 @@ public sealed class BoardMcpToolDispatcher
             }
             else
             {
-                instruction = "已成功送入串行合并与验证队列。请直接简明向用户汇报本次提交并结束本轮，无需运行后台等待命令；合入成功后看板会自动标记全部关联会话，若遇到合并冲突或验证失败将自动拉起轻量化修复会话处理（新旧会话均记录在本工单下，归档时一起归档）。";
+                instruction = "已成功送入串行校验与交付队列。请直接简明向用户汇报本次提交并结束本轮，无需运行后台等待命令；交付成功后看板会自动标记全部关联会话。";
             }
         }
 
         string msg = updated.AutoMerge
             ? (_boardService.Config.RequireWaitMergeAfterSubmit
-                ? "已进入串行合并与验证队列，请执行 waitMergeCommand 等待合入通知后再结束任务。"
-                : "已进入串行合并与验证队列，可直接结束本会话；若合入失败看板将自动拉起轻量化修复会话处理。")
-            : $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），分支与 Worktree 已保留供母单或人工验收。";
+                ? "已进入串行交付队列，请执行 waitMergeCommand 等待交付通知后再结束任务。"
+                : "已进入串行交付队列，可直接结束本会话；若校验失败看板将自动处理或通知。")
+            : (supportsLocalCommit
+                ? $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），分支与 Worktree 已保留供母单或人工验收。"
+                : $"已完成非 Git 隔离交付（{_boardService.Config.VcsKind} @ {updated.DeliveredBranchHash}），隔离目录已保留供母单或人工验收。");
         return new
         {
             updated.Id,
@@ -923,6 +1013,167 @@ public sealed class BoardMcpToolDispatcher
             instruction,
             message = msg
         };
+    }
+
+    private async Task<object> HandleManageGovernanceAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        if (_governanceService is null)
+        {
+            throw new InvalidOperationException("当前仓库未启用治理账本服务。");
+        }
+
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "get").Trim().ToLowerInvariant();
+        switch (action)
+        {
+            case "get":
+                return _governanceService.GetGovernanceDetail(taskId);
+
+            case "check_scope":
+            {
+                IReadOnlyList<string> paths = McpJsonArgReader.GetStringList(args, "paths");
+                return _governanceService.CheckPathsPreview(taskId, paths);
+            }
+
+            case "request_expand":
+            {
+                IReadOnlyList<string> paths = McpJsonArgReader.GetStringList(args, "paths");
+                string reason = McpJsonArgReader.GetString(args, "reason") ?? string.Empty;
+                int? planVersion = McpJsonArgReader.GetInt(args, "planVersion");
+                var (revision, autoApproved, newlyAdded) = _governanceService.RequestExpandScope(taskId, paths, reason, planVersion);
+                if (autoApproved && newlyAdded.Count > 0 && _vcsProvider is not null)
+                {
+                    TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
+                    if (t is not null)
+                    {
+                        await _vcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                return new { autoApproved, newlyAddedPaths = newlyAdded, revision };
+            }
+
+            case "approve_expand":
+            {
+                long? pendingId = McpJsonArgReader.GetLong(args, "pendingRevisionId");
+                IReadOnlyList<string>? paths = McpJsonArgReader.HasProperty(args, "paths")
+                    ? McpJsonArgReader.GetStringList(args, "paths")
+                    : null;
+                string? reason = McpJsonArgReader.GetString(args, "reason");
+                string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
+                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
+                string approvedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
+                var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
+                    taskId,
+                    pendingId,
+                    paths,
+                    reason,
+                    approvalText,
+                    approvedBy,
+                    approvalSource,
+                    fromTaskId);
+                if (newlyAdded.Count > 0 && _vcsProvider is not null)
+                {
+                    TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
+                    if (t is not null)
+                    {
+                        await _vcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                return new { revision, newlyAddedPaths = newlyAdded };
+            }
+
+            case "record_review":
+            {
+                string rawVerdict = McpJsonArgReader.RequireString(args, "verdict");
+                Enum_ReviewVerdict verdict = McpJsonArgReader.ParseEnum(rawVerdict, Enum_ReviewVerdict.None);
+                string? baseRef = McpJsonArgReader.GetString(args, "baseRef");
+                string? fingerprint = McpJsonArgReader.GetString(args, "candidateFingerprint");
+                IReadOnlyDictionary<string, VcsFileEntry>? candidateFiles = null;
+                if (_vcsProvider is not null)
+                {
+                    TaskItem t = _boardService.GetTaskDetail(taskId)?.Task
+                        ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(t, cancellationToken).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(fingerprint))
+                    {
+                        fingerprint = snap.Fingerprint;
+                    }
+                    candidateFiles = snap.Files;
+                    if (string.IsNullOrWhiteSpace(baseRef))
+                    {
+                        baseRef = snap.BaselineId;
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(fingerprint))
+                {
+                    throw new ArgumentException("缺少 candidateFingerprint 且无法从工作区自动采集。");
+                }
+                IReadOnlyList<string>? findings = McpJsonArgReader.HasProperty(args, "findings")
+                    ? McpJsonArgReader.GetStringList(args, "findings")
+                    : null;
+                string reviewer = McpJsonArgReader.GetString(args, "reviewer") ?? "agent";
+                // 安全约束：MCP 通道始终钳制 reviewerRole 为 "agent"，人工审阅仅由看板 UI 签发。
+                return _governanceService.RecordReview(
+                    taskId,
+                    verdict,
+                    baseRef,
+                    fingerprint,
+                    candidateFiles,
+                    McpJsonArgReader.GetString(args, "reportPath"),
+                    McpJsonArgReader.GetString(args, "reportContent"),
+                    findings,
+                    reviewer,
+                    reviewerRole: "agent");
+            }
+
+            case "export_report":
+            {
+                if (_reportExportService is null)
+                {
+                    throw new InvalidOperationException("报告导出服务未启用。");
+                }
+                string? outputPath = McpJsonArgReader.GetString(args, "outputPath");
+                bool writeSkeleton = McpJsonArgReader.GetBool(args, "writeWalkthroughSkeleton") ?? false;
+                var (reportFile, walkthroughFile) = _reportExportService.ExportReport(taskId, outputPath, writeSkeleton);
+                return new { reportFile, walkthroughSkeletonFile = walkthroughFile };
+            }
+
+            default:
+                throw new ArgumentException($"不支持的治理操作：{action}。");
+        }
+    }
+
+    private async Task<object> HandleGetProgressAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        if (_progressService is null)
+        {
+            throw new InvalidOperationException("进度摘要服务未启用。");
+        }
+
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        int budgetBytes = McpJsonArgReader.GetInt(args, "budgetBytes") ?? ProgressSummaryService.DEFAULT_BUDGET_BYTES;
+
+        IReadOnlySet<string>? liveChangedPaths = null;
+        string? liveFingerprint = null;
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
+        if (detail is not null && !string.IsNullOrWhiteSpace(detail.Task.WorktreePath) && _vcsProvider is not null)
+        {
+            try
+            {
+                liveChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 实时采集失败时降级使用账本缓存数据。
+            }
+        }
+
+        string? latestVerifyStatus = _testQueueService?.GetLatestRunForTask(taskId) is { } latestRun
+            ? $"{latestRun.VerifyPreset}:{latestRun.Status}"
+            : null;
+
+        return _progressService.BuildProgress(taskId, budgetBytes, liveChangedPaths, liveFingerprint, latestVerifyStatus);
     }
 
     private async Task<object> HandleArchiveTaskAsync(JsonElement args, CancellationToken cancellationToken)

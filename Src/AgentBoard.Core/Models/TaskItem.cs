@@ -41,7 +41,13 @@ public sealed class TaskItem
     public List<long> TagIds { get; set; } = [];
     public List<string> ContextRefs { get; set; } = [];
     public List<string> ExcludedScopes { get; set; } = [];
+    public List<string> AllowedScopes { get; set; } = [];
     public List<string> ChangedFiles { get; set; } = [];
+    public int CurrentPlanVersion { get; set; }
+    public string? CurrentPlanSha256 { get; set; }
+    public int CurrentScopeRevision { get; set; }
+    public Enum_ReviewVerdict LatestReviewVerdict { get; set; } = Enum_ReviewVerdict.None;
+    public string? LatestReviewCandidateHash { get; set; }
     public DateTimeOffset? WaitingSinceUtc { get; set; }
     public DateTimeOffset? WaitTimeoutAtUtc { get; set; }
     public List<long> WaitingForTaskIds { get; set; } = [];

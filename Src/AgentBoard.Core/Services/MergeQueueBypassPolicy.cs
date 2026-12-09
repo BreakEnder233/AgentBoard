@@ -28,7 +28,7 @@ public static class MergeQueueBypassPolicy
         return normalized.TrimStart('/');
     }
 
-    public static bool IsSharedHighCouplingPath(string path)
+    public static bool IsSharedHighCouplingPath(string path, IReadOnlyList<string>? extraSharedPaths = null)
     {
         string normalized = NormalizePath(path);
         if (string.IsNullOrEmpty(normalized))
@@ -52,12 +52,19 @@ public static class MergeQueueBypassPolicy
             }
         }
 
+        if (extraSharedPaths is { Count: > 0 } &&
+            ScopePathMatcher.Compile(extraSharedPaths).IsMatch(normalized))
+        {
+            return true;
+        }
+
         return false;
     }
 
     public static bool CanBypassMergeLock(
         IReadOnlySet<string>? lockOwnerChangedPaths,
-        IReadOnlySet<string>? candidateChangedPaths)
+        IReadOnlySet<string>? candidateChangedPaths,
+        IReadOnlyList<string>? extraSharedPaths = null)
     {
         if (lockOwnerChangedPaths is null || lockOwnerChangedPaths.Count == 0 ||
             candidateChangedPaths is null || candidateChangedPaths.Count == 0)
@@ -80,6 +87,10 @@ public static class MergeQueueBypassPolicy
             return false;
         }
 
+        ScopePathMatcher.ScopeRuleSet? extraRules = extraSharedPaths is { Count: > 0 }
+            ? ScopePathMatcher.Compile(extraSharedPaths)
+            : null;
+
         bool hasValidCandidatePath = false;
         foreach (string path in candidateChangedPaths)
         {
@@ -90,7 +101,9 @@ public static class MergeQueueBypassPolicy
             }
 
             hasValidCandidatePath = true;
-            if (IsSharedHighCouplingPath(normalized) || normalizedOwnerPaths.Contains(normalized))
+            if (IsSharedHighCouplingPath(normalized) ||
+                (extraRules is not null && extraRules.IsMatch(normalized)) ||
+                normalizedOwnerPaths.Contains(normalized))
             {
                 return false;
             }

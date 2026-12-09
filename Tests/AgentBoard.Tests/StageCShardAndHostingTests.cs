@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Git.Constants;
@@ -45,15 +47,28 @@ public sealed class StageCShardAndHostingTests
         Assert.Contains("xUnit.MaxParallelThreads=6", logicArgs);
     }
 
+    private static SmartTestConfig LoadSampleSmartTestConfig()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestData", "SampleGalaxyBoxSmartTest.json");
+        JsonSerializerOptions options = new()
+        {
+            PropertyNameCaseInsensitive = true,
+            Converters = { new JsonStringEnumConverter() }
+        };
+        return JsonSerializer.Deserialize<SmartTestConfig>(File.ReadAllText(path), options)!;
+    }
+
     // 行为: AgentBoard/核预算>=6时Physics与纯逻辑核心分片3配对并跑，Server分片全串行；<6自动退化全串行
     [Fact]
     public void CoreShardPlanner_PairsPhysicsAndLogicAtBudgetGe6_AndDegradesSerialBelow6()
     {
         string[] dirs = ["Rpg", "Server", "Net", "Content", "Physics"];
+        SmartTestConfig smartTest = LoadSampleSmartTestConfig();
 
         List<ExpandedVerifyStep> paired8 = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
-            dirs, new Dictionary<string, string[]>(), null, forceFullSharded: true,
+            smartTest,
+            dirs, TestAffinityConfig.Empty, null, forceFullSharded: true,
             effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
 
         Assert.Equal(9, paired8.Count);
@@ -75,13 +90,15 @@ public sealed class StageCShardAndHostingTests
 
         List<ExpandedVerifyStep> paired12 = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
-            dirs, new Dictionary<string, string[]>(), null, forceFullSharded: true,
+            smartTest,
+            dirs, TestAffinityConfig.Empty, null, forceFullSharded: true,
             effectiveCpuCoresOverride: 12, totalLogicalProcessorsOverride: 16);
         Assert.Equal(10, paired12[1].OverrideMaxCpuCores);
 
         List<ExpandedVerifyStep> serial4 = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
-            dirs, new Dictionary<string, string[]>(), null, forceFullSharded: true,
+            smartTest,
+            dirs, TestAffinityConfig.Empty, null, forceFullSharded: true,
             effectiveCpuCoresOverride: 4, totalLogicalProcessorsOverride: 16);
         Assert.Equal(9, serial4.Count);
         Assert.All(serial4, s => Assert.Null(s.ParallelBatchId));
@@ -94,7 +111,8 @@ public sealed class StageCShardAndHostingTests
         string[] dirs = ["Rpg", "Server", "Net", "Content", "Physics"];
         List<ExpandedVerifyStep> physicsAffected = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Physics/Body.cs"],
-            dirs, new Dictionary<string, string[]>(), null, forceFullSharded: false,
+            LoadSampleSmartTestConfig(),
+            dirs, TestAffinityConfig.Empty, null, forceFullSharded: false,
             effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
 
         Assert.Equal(7, physicsAffected.Count);
@@ -118,13 +136,15 @@ public sealed class StageCShardAndHostingTests
     public void ServerHostingSubdirAliases_AllTenStrongBoundarySubdirsMapWithoutFallback(string subDir, string expectedTestDir)
     {
         string repoRoot = FindRepoRoot();
-        TestAffinityConfig affinity = SmartTestScopeClassifier.LoadAffinityConfig(repoRoot);
-        HashSet<string> knownDirs = SmartTestScopeClassifier.DiscoverCoreTestDirectories(repoRoot);
+        SmartTestConfig smartTest = LoadSampleSmartTestConfig();
+        TestAffinityConfig affinity = SmartTestScopeClassifier.LoadAffinityConfig(repoRoot, smartTest.SuiteSharding!.AffinityFilePath);
+        HashSet<string> knownDirs = SmartTestScopeClassifier.DiscoverTestDirectories(repoRoot, smartTest.SuiteSharding.TestDiscovery);
 
         List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
             [$"Engine/src/GalaxyBox.Server.Hosting/{subDir}/DomainService.cs"],
-            knownDirs, affinity.CoreSubdirAliases, repoRoot, forceFullSharded: false,
-            affinity.ServerHostingSubdirAliases, effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
+            smartTest,
+            knownDirs, affinity, repoRoot, forceFullSharded: false,
+            effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
 
         Assert.True(steps.Count < 9);
         Assert.Contains(steps, s => s.Arguments![^1].Contains($"GalaxyBox.Core.Tests.{expectedTestDir}."));
@@ -137,16 +157,18 @@ public sealed class StageCShardAndHostingTests
     public void ServerHostingSubdirAliases_MatchesRealTestAffinityAndFallsBackForCoreHostingDirs()
     {
         string repoRoot = FindRepoRoot();
-        TestAffinityConfig affinity = SmartTestScopeClassifier.LoadAffinityConfig(repoRoot);
-        HashSet<string> knownDirs = SmartTestScopeClassifier.DiscoverCoreTestDirectories(repoRoot);
+        SmartTestConfig smartTest = LoadSampleSmartTestConfig();
+        TestAffinityConfig affinity = SmartTestScopeClassifier.LoadAffinityConfig(repoRoot, smartTest.SuiteSharding!.AffinityFilePath);
+        HashSet<string> knownDirs = SmartTestScopeClassifier.DiscoverTestDirectories(repoRoot, smartTest.SuiteSharding.TestDiscovery);
 
-        Assert.True(affinity.ServerHostingSubdirAliases.ContainsKey("Audio"));
-        Assert.True(affinity.ServerHostingSubdirAliases.ContainsKey("Persistence"));
+        Assert.True(affinity.GetSection("serverHostingSubdirAliases").ContainsKey("Audio"));
+        Assert.True(affinity.GetSection("serverHostingSubdirAliases").ContainsKey("Persistence"));
 
         List<ExpandedVerifyStep> audioSteps = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Server.Hosting/Audio/ServerAudioBroadcaster.cs"],
-            knownDirs, affinity.CoreSubdirAliases, repoRoot, forceFullSharded: false,
-            affinity.ServerHostingSubdirAliases, effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
+            smartTest,
+            knownDirs, affinity, repoRoot, forceFullSharded: false,
+            effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
         Assert.True(audioSteps.Count < 9);
         Assert.Contains(audioSteps, s => s.Arguments![^1].Contains("GalaxyBox.Core.Tests.Audio."));
         Assert.DoesNotContain(audioSteps, s => s.Arguments![^1].Contains("GalaxyBox.Core.Tests.Generation."));
@@ -162,8 +184,8 @@ public sealed class StageCShardAndHostingTests
         })
         {
             List<ExpandedVerifyStep> full = SmartTestStepExpander.BuildStepsForChangedPaths(
-                [fallbackPath], knownDirs, affinity.CoreSubdirAliases, repoRoot, forceFullSharded: false,
-                affinity.ServerHostingSubdirAliases, effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
+                [fallbackPath], smartTest, knownDirs, affinity, repoRoot, forceFullSharded: false,
+                effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
             Assert.Equal(9, full.Count);
         }
     }

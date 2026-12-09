@@ -1,7 +1,9 @@
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Services;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Server.Services;
 
@@ -22,6 +24,7 @@ public sealed class BoardSnapshotPayloadBuilder
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly MergeProgressTracker? _mergeProgressTracker;
     private readonly PerformancePlanService? _performancePlanService;
+    private readonly IVcsWorkspaceProvider? _vcsProvider;
 
     public BoardSnapshotPayloadBuilder(
         TaskBoardService boardService,
@@ -32,7 +35,8 @@ public sealed class BoardSnapshotPayloadBuilder
         MergeWaitHub? mergeWaitHub = null,
         TestExecutionQueueService? testQueueService = null,
         MergeProgressTracker? mergeProgressTracker = null,
-        PerformancePlanService? performancePlanService = null)
+        PerformancePlanService? performancePlanService = null,
+        IVcsWorkspaceProvider? vcsProvider = null)
     {
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
@@ -43,6 +47,7 @@ public sealed class BoardSnapshotPayloadBuilder
         _testQueueService = testQueueService;
         _mergeProgressTracker = mergeProgressTracker;
         _performancePlanService = performancePlanService;
+        _vcsProvider = vcsProvider;
     }
 
     public object Build(
@@ -82,6 +87,11 @@ public sealed class BoardSnapshotPayloadBuilder
                 _boardService.Config.RequireWalkthroughByDefault,
                 _boardService.Config.DefaultWaitTimeoutSeconds,
                 _boardService.Config.MaxWaitTimeoutSeconds,
+                vcsKind = _boardService.Config.VcsKind,
+                vcsCapabilities = _vcsProvider?.Capabilities ?? ResolveFallbackCapabilities(_boardService.Config.VcsKind),
+                scopeEnforcement = _boardService.Config.ScopeEnforcement,
+                reviewPolicy = _boardService.Config.ReviewPolicy,
+                allowAgentSelfExpandScope = _boardService.Config.AllowAgentSelfExpandScope,
                 verifyPresets = _boardService.Config.VerifyPresets.Keys.ToList(),
                 antigravitySyncScriptPath = ResolveAntigravitySyncScriptPath(snapshot.RepositoryRoot)
             }
@@ -202,6 +212,16 @@ public sealed class BoardSnapshotPayloadBuilder
         }
 
         return Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "Tools", "AgentBoard", "SyncAntigravity.ps1"));
+    }
+
+    private static VcsCapabilities ResolveFallbackCapabilities(Enum_VcsKind vcsKind)
+    {
+        return vcsKind switch
+        {
+            Enum_VcsKind.Directory => VcsCapabilities.DirectoryDefault,
+            Enum_VcsKind.Svn => VcsCapabilities.SvnDefault,
+            _ => VcsCapabilities.GitDefault
+        };
     }
 
     public MergeQueueSnapshot BuildMergeQueueSnapshot(TestQueueSnapshot? testQueue = null)

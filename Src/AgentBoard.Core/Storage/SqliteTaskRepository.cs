@@ -5,7 +5,7 @@ using Microsoft.Data.Sqlite;
 
 namespace AgentBoard.Core.Storage;
 
-public sealed class SqliteTaskRepository : ITaskRepository
+public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionScope
 {
     private const string TASK_SELECT_COLUMNS = """
         Id, ParentTaskId, Title, Description, Priority, ExecutionMode, DispatchMode, Status, AutoMerge,
@@ -16,7 +16,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
         LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
         RequireWalkthrough, WalkthroughDocPath,
-        ContextRefsJson, ExcludedScopesJson, ChangedFilesJson
+        ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
+        AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash
         """;
 
     private readonly string _connectionString;
@@ -241,6 +242,96 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 CREATE INDEX IF NOT EXISTS IX_TaskMessages_Unread ON TaskMessages(TaskId, ReadAtUtc);
                 CREATE INDEX IF NOT EXISTS IX_TaskAttachments_TaskId ON TaskAttachments(TaskId, OwnerKind, CreatedAtUtc ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskAttachments_MessageId ON TaskAttachments(MessageId, CreatedAtUtc ASC);
+
+                CREATE TABLE IF NOT EXISTS TaskPlanVersions (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    Version INTEGER NOT NULL,
+                    PlanDocPath TEXT NULL,
+                    Sha256 TEXT NOT NULL,
+                    Summary TEXT NOT NULL DEFAULT '',
+                    ProposedScopesJson TEXT NULL,
+                    SubmittedBySessionId TEXT NULL,
+                    CreatedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskScopeRevisions (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    Revision INTEGER NOT NULL,
+                    PlanVersionId INTEGER NULL,
+                    AddedPathsJson TEXT NOT NULL DEFAULT '[]',
+                    CumulativePathsJson TEXT NOT NULL DEFAULT '[]',
+                    ApprovedBy TEXT NOT NULL DEFAULT '',
+                    ApprovalSource TEXT NOT NULL DEFAULT '',
+                    ApprovalText TEXT NULL,
+                    Reason TEXT NULL,
+                    Status INTEGER NOT NULL DEFAULT 0,
+                    CreatedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskReviews (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    ScopeRevision INTEGER NOT NULL DEFAULT 0,
+                    BaseRef TEXT NULL,
+                    CandidateFingerprint TEXT NOT NULL,
+                    CandidateFilesJson TEXT NULL,
+                    PlanSha256 TEXT NULL,
+                    Verdict INTEGER NOT NULL,
+                    ReportPath TEXT NULL,
+                    ReportSha256 TEXT NULL,
+                    Reviewer TEXT NOT NULL DEFAULT '',
+                    ReviewerRole TEXT NOT NULL DEFAULT 'agent',
+                    FindingsJson TEXT NULL,
+                    ReviewedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskDeliveredChangeSets (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    VcsKind INTEGER NOT NULL DEFAULT 1,
+                    BaselineId TEXT NULL,
+                    DeliveredRef TEXT NOT NULL,
+                    TreeOrManifestHash TEXT NOT NULL,
+                    FilesJson TEXT NOT NULL DEFAULT '{}',
+                    SubmittedFilesJson TEXT NULL,
+                    AutoMergedFilesJson TEXT NULL,
+                    ByteVerified INTEGER NOT NULL DEFAULT 0,
+                    VerificationNote TEXT NULL,
+                    DeliveredAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskRoundRecords (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    RoundNumber INTEGER NOT NULL,
+                    TriggerEvent TEXT NOT NULL DEFAULT '',
+                    PlanVersion INTEGER NOT NULL DEFAULT 0,
+                    ScopeRevision INTEGER NOT NULL DEFAULT 0,
+                    CandidateFingerprint TEXT NULL,
+                    SubmittedBaselineId TEXT NULL,
+                    SubmittedCandidateFilesJson TEXT NULL,
+                    OutOfScopeCount INTEGER NOT NULL DEFAULT 0,
+                    ReviewVerdict INTEGER NOT NULL DEFAULT 0,
+                    TestRunId TEXT NULL,
+                    TestStatus TEXT NULL,
+                    DeliveredRef TEXT NULL,
+                    UnresolvedJson TEXT NULL,
+                    OpenedAtUtc TEXT NOT NULL,
+                    ClosedAtUtc TEXT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS IX_TaskPlanVersions_TaskId ON TaskPlanVersions(TaskId, Version DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskScopeRevisions_TaskId ON TaskScopeRevisions(TaskId, Revision DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskReviews_TaskId ON TaskReviews(TaskId, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskDeliveredChangeSets_TaskId ON TaskDeliveredChangeSets(TaskId, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskRoundRecords_TaskId ON TaskRoundRecords(TaskId, RoundNumber DESC);
                 """;
             command.ExecuteNonQuery();
 
@@ -280,6 +371,12 @@ public sealed class SqliteTaskRepository : ITaskRepository
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ContextRefsJson", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ExcludedScopesJson", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ChangedFilesJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "AllowedScopesJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CurrentPlanVersion", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CurrentPlanSha256", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CurrentScopeRevision", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "LatestReviewVerdict", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "LatestReviewCandidateHash", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
 
@@ -447,7 +544,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         WaitMode, WaitResumeStatus, WaitReason, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc, ScheduledTaskId, IsArchived, ArchivedAtUtc, SessionIdsJson,
                         LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
                         RequireWalkthrough, WalkthroughDocPath,
-                        ContextRefsJson, ExcludedScopesJson, ChangedFilesJson
+                        ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
+                        AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -457,7 +555,8 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         $waitMode, $waitResumeStatus, $waitReason, $createdAtUtc, $updatedAtUtc, $completedAtUtc, $scheduledTaskId, $isArchived, $archivedAtUtc, $sessionIdsJson,
                         $lastMergeConflictBaseHash, $upstreamConflictRetryCount, $scheduledIssueKey,
                         $requireWalkthrough, $walkthroughDocPath,
-                        $contextRefsJson, $excludedScopesJson, $changedFilesJson
+                        $contextRefsJson, $excludedScopesJson, $changedFilesJson,
+                        $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -524,7 +623,13 @@ public sealed class SqliteTaskRepository : ITaskRepository
                         WalkthroughDocPath = $walkthroughDocPath,
                         ContextRefsJson = $contextRefsJson,
                         ExcludedScopesJson = $excludedScopesJson,
-                        ChangedFilesJson = $changedFilesJson
+                        ChangedFilesJson = $changedFilesJson,
+                        AllowedScopesJson = $allowedScopesJson,
+                        CurrentPlanVersion = $currentPlanVersion,
+                        CurrentPlanSha256 = $currentPlanSha256,
+                        CurrentScopeRevision = $currentScopeRevision,
+                        LatestReviewVerdict = $latestReviewVerdict,
+                        LatestReviewCandidateHash = $latestReviewCandidateHash
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -607,6 +712,20 @@ public sealed class SqliteTaskRepository : ITaskRepository
                 RecordStageTransitionInternal(connection, taskId, newStatus, atUtc, note);
                 return 0;
             });
+        }
+    }
+
+    public T ExecuteWithConnection<T>(Func<SqliteConnection, SqliteTransaction?, T> callback)
+    {
+        lock (_syncRoot)
+        {
+            if (_activeTransactionConnection is not null)
+            {
+                return callback(_activeTransactionConnection, _activeTransaction);
+            }
+
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            return callback(connection, null);
         }
     }
 
@@ -899,6 +1018,13 @@ public sealed class SqliteTaskRepository : ITaskRepository
         command.Parameters.AddWithValue("$excludedScopesJson", (object?)excludedScopesJson ?? DBNull.Value);
         string? changedFilesJson = item.ChangedFiles.Count > 0 ? JsonSerializer.Serialize(item.ChangedFiles) : null;
         command.Parameters.AddWithValue("$changedFilesJson", (object?)changedFilesJson ?? DBNull.Value);
+        string? allowedScopesJson = item.AllowedScopes.Count > 0 ? JsonSerializer.Serialize(item.AllowedScopes) : null;
+        command.Parameters.AddWithValue("$allowedScopesJson", (object?)allowedScopesJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("$currentPlanVersion", item.CurrentPlanVersion);
+        command.Parameters.AddWithValue("$currentPlanSha256", (object?)item.CurrentPlanSha256 ?? DBNull.Value);
+        command.Parameters.AddWithValue("$currentScopeRevision", item.CurrentScopeRevision);
+        command.Parameters.AddWithValue("$latestReviewVerdict", (int)item.LatestReviewVerdict);
+        command.Parameters.AddWithValue("$latestReviewCandidateHash", (object?)item.LatestReviewCandidateHash ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -995,7 +1121,13 @@ public sealed class SqliteTaskRepository : ITaskRepository
             WalkthroughDocPath = reader.IsDBNull(42) ? null : reader.GetString(42),
             ContextRefs = ReadStringListJson(reader, 43),
             ExcludedScopes = ReadStringListJson(reader, 44),
-            ChangedFiles = ReadStringListJson(reader, 45)
+            ChangedFiles = ReadStringListJson(reader, 45),
+            AllowedScopes = ReadStringListJson(reader, 46),
+            CurrentPlanVersion = reader.GetInt32(47),
+            CurrentPlanSha256 = reader.IsDBNull(48) ? null : reader.GetString(48),
+            CurrentScopeRevision = reader.GetInt32(49),
+            LatestReviewVerdict = (Enum_ReviewVerdict)reader.GetInt32(50),
+            LatestReviewCandidateHash = reader.IsDBNull(51) ? null : reader.GetString(51)
         };
     }
 

@@ -1,0 +1,385 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using AgentBoard.Core.Enums;
+
+namespace AgentBoard.Core.Services;
+
+/// <summary>
+/// 高性能仓库路径范围归一化与匹配器（支持精确文件、目录前缀 `/` 与 glob `*` / `**` / `?`）。
+/// </summary>
+public static class ScopePathMatcher
+{
+    public static string NormalizePath(string? rawPath, bool allowTrailingSlash = false)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return string.Empty;
+        }
+
+        string normalized = rawPath.Trim().Trim('"').Replace('\\', '/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+        {
+            normalized = normalized[2..];
+        }
+
+        normalized = normalized.TrimStart('/');
+        while (normalized.Contains("//", StringComparison.Ordinal))
+        {
+            normalized = normalized.Replace("//", "/", StringComparison.Ordinal);
+        }
+
+        if (!allowTrailingSlash && normalized.Length > 1)
+        {
+            normalized = normalized.TrimEnd('/');
+        }
+
+        return normalized;
+    }
+
+    public static string NormalizeAndValidateScopePattern(string? rawPattern)
+    {
+        if (string.IsNullOrWhiteSpace(rawPattern))
+        {
+            throw new ArgumentException("范围路径模式不能为空。");
+        }
+
+        string rawTrimmed = rawPattern.Trim().Trim('"').Replace('\\', '/');
+        if (rawTrimmed.StartsWith('/') ||
+            rawTrimmed.StartsWith("//", StringComparison.Ordinal) ||
+            (rawTrimmed.Length >= 2 && char.IsAsciiLetter(rawTrimmed[0]) && rawTrimmed[1] == ':'))
+        {
+            throw new ArgumentException($"范围路径必须为仓库根相对路径，不能使用绝对路径：{rawPattern}");
+        }
+
+        string normalized = NormalizePath(rawTrimmed, allowTrailingSlash: true);
+        if (string.IsNullOrWhiteSpace(normalized) || string.Equals(normalized, "/", StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"范围路径模式无效：{rawPattern}");
+        }
+
+        // 逐段检查 `..`，允许诸如 `foo..bar.txt` 的合法文件名，拦截真正的路径穿越段 `..`。
+        ReadOnlySpan<char> span = normalized.AsSpan().TrimEnd('/');
+        int start = 0;
+        while (start < span.Length)
+        {
+            int slash = span[start..].IndexOf('/');
+            ReadOnlySpan<char> segment = slash < 0 ? span[start..] : span.Slice(start, slash);
+            if (segment.Equals("..", StringComparison.Ordinal) || segment.Equals(".", StringComparison.Ordinal))
+            {
+                throw new ArgumentException($"范围路径不允许包含 '.' 或 '..' 目录穿越段：{rawPattern}");
+            }
+
+            if (slash < 0)
+            {
+                break;
+            }
+            start += slash + 1;
+        }
+
+        return normalized;
+    }
+
+    public static ScopeRuleSet Compile(IEnumerable<string>? patterns)
+    {
+        if (patterns is null)
+        {
+            return ScopeRuleSet.Empty;
+        }
+
+        HashSet<string> exact = new(StringComparer.OrdinalIgnoreCase);
+        TrieNode prefixRoot = new();
+        List<Regex> globs = [];
+        List<string> normalizedPatterns = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string raw in patterns)
+        {
+            string normalized = NormalizePath(raw, allowTrailingSlash: true);
+            if (string.IsNullOrWhiteSpace(normalized) || !seen.Add(normalized))
+            {
+                continue;
+            }
+
+            normalizedPatterns.Add(normalized);
+            if (ContainsWildcard(normalized))
+            {
+                globs.Add(CompileGlob(normalized));
+            }
+            else if (normalized.EndsWith('/'))
+            {
+                InsertPrefix(prefixRoot, normalized.AsSpan().TrimEnd('/'));
+            }
+            else
+            {
+                exact.Add(normalized);
+            }
+        }
+
+        return normalizedPatterns.Count == 0
+            ? ScopeRuleSet.Empty
+            : new ScopeRuleSet(exact, prefixRoot, globs, normalizedPatterns);
+    }
+
+    public static ScopeEvaluationResult Evaluate(
+        IEnumerable<string> changedPaths,
+        IReadOnlyList<string> allowedPatterns,
+        IReadOnlyList<string> excludedPatterns,
+        IReadOnlyList<string>? exemptPatterns,
+        Enum_ScopeEnforcementMode mode)
+    {
+        ScopeRuleSet excludedRules = Compile(excludedPatterns);
+        ScopeRuleSet exemptRules = Compile(exemptPatterns);
+        ScopeRuleSet allowedRules = Compile(allowedPatterns);
+
+        List<string> outOfScope = [];
+        List<string> excludedViolations = [];
+        HashSet<string> seenOut = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenExcluded = new(StringComparer.OrdinalIgnoreCase);
+        bool hasAllowedScope = !allowedRules.IsEmpty;
+        int checkedCount = 0;
+
+        foreach (string rawPath in changedPaths)
+        {
+            string normalized = NormalizePath(rawPath, allowTrailingSlash: false);
+            if (string.IsNullOrEmpty(normalized))
+            {
+                continue;
+            }
+
+            checkedCount++;
+            if (!excludedRules.IsEmpty && excludedRules.IsMatch(normalized))
+            {
+                if (seenExcluded.Add(normalized))
+                {
+                    excludedViolations.Add(normalized);
+                }
+                continue;
+            }
+
+            if (!exemptRules.IsEmpty && exemptRules.IsMatch(normalized))
+            {
+                continue;
+            }
+
+            if (hasAllowedScope && !allowedRules.IsMatch(normalized))
+            {
+                if (seenOut.Add(normalized))
+                {
+                    outOfScope.Add(normalized);
+                }
+            }
+        }
+
+        bool missingRequiredScope = mode == Enum_ScopeEnforcementMode.RequireScope && !hasAllowedScope;
+        bool isViolation = excludedViolations.Count > 0 || outOfScope.Count > 0 || missingRequiredScope;
+        bool shouldBlock = isViolation && mode is Enum_ScopeEnforcementMode.EnforceWhenDeclared or Enum_ScopeEnforcementMode.RequireScope;
+
+        return new ScopeEvaluationResult
+        {
+            CheckedFileCount = checkedCount,
+            HasAllowedScope = hasAllowedScope,
+            MissingRequiredScope = missingRequiredScope,
+            OutOfScopeFiles = outOfScope,
+            ExcludedViolations = excludedViolations,
+            IsViolation = isViolation,
+            ShouldBlock = shouldBlock
+        };
+    }
+
+    private static bool ContainsWildcard(string pattern) =>
+        pattern.IndexOfAny(['*', '?']) >= 0;
+
+    private static void InsertPrefix(TrieNode root, ReadOnlySpan<char> prefixNoTrailingSlash)
+    {
+        TrieNode current = root;
+        int start = 0;
+        while (start < prefixNoTrailingSlash.Length)
+        {
+            int slash = prefixNoTrailingSlash[start..].IndexOf('/');
+            ReadOnlySpan<char> seg = slash < 0
+                ? prefixNoTrailingSlash[start..]
+                : prefixNoTrailingSlash.Slice(start, slash);
+            if (!seg.IsEmpty)
+            {
+                string key = seg.ToString();
+                current.Children ??= new Dictionary<string, TrieNode>(StringComparer.OrdinalIgnoreCase);
+                if (!current.Children.TryGetValue(key, out TrieNode? next))
+                {
+                    next = new TrieNode();
+                    current.Children[key] = next;
+                }
+                current = next;
+            }
+
+            if (slash < 0)
+            {
+                break;
+            }
+            start += slash + 1;
+        }
+
+        current.IsTerminal = true;
+    }
+
+    private static Regex CompileGlob(string pattern)
+    {
+        StringBuilder sb = new("^");
+        int i = 0;
+        while (i < pattern.Length)
+        {
+            char c = pattern[i];
+            if (c == '*')
+            {
+                if (i + 1 < pattern.Length && pattern[i + 1] == '*')
+                {
+                    if (i + 2 < pattern.Length && pattern[i + 2] == '/')
+                    {
+                        sb.Append("(?:.*/)?");
+                        i += 3;
+                    }
+                    else
+                    {
+                        sb.Append(".*");
+                        i += 2;
+                    }
+                }
+                else
+                {
+                    sb.Append("[^/]*");
+                    i++;
+                }
+            }
+            else if (c == '?')
+            {
+                sb.Append("[^/]");
+                i++;
+            }
+            else
+            {
+                sb.Append(Regex.Escape(c.ToString()));
+                i++;
+            }
+        }
+
+        if (pattern.EndsWith('/'))
+        {
+            sb.Append(".*");
+        }
+
+        sb.Append('$');
+        return new Regex(sb.ToString(), RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    }
+
+    public sealed class ScopeRuleSet
+    {
+        private readonly HashSet<string> _exactPaths;
+        private readonly TrieNode? _prefixRoot;
+        private readonly List<Regex> _globs;
+
+        public static ScopeRuleSet Empty { get; } = new(
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            null,
+            [],
+            []);
+
+        internal ScopeRuleSet(
+            HashSet<string> exactPaths,
+            TrieNode? prefixRoot,
+            List<Regex> globs,
+            IReadOnlyList<string> patterns)
+        {
+            _exactPaths = exactPaths;
+            _prefixRoot = prefixRoot;
+            _globs = globs;
+            Patterns = patterns;
+        }
+
+        public IReadOnlyList<string> Patterns { get; }
+        public bool IsEmpty => Patterns.Count == 0;
+
+        public bool IsMatch(string normalizedPath)
+        {
+            if (string.IsNullOrEmpty(normalizedPath))
+            {
+                return false;
+            }
+
+            if (_exactPaths.Count > 0 && _exactPaths.Contains(normalizedPath))
+            {
+                return true;
+            }
+
+            if (_prefixRoot?.Children is not null && MatchesPrefixTrie(_prefixRoot, normalizedPath.AsSpan()))
+            {
+                return true;
+            }
+
+            foreach (Regex regex in _globs)
+            {
+                if (regex.IsMatch(normalizedPath))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool MatchesPrefixTrie(TrieNode root, ReadOnlySpan<char> path)
+        {
+            TrieNode current = root;
+            int start = 0;
+            while (start < path.Length)
+            {
+                if (current.IsTerminal)
+                {
+                    return true;
+                }
+
+                if (current.Children is null)
+                {
+                    return false;
+                }
+
+                int slash = path[start..].IndexOf('/');
+                ReadOnlySpan<char> seg = slash < 0 ? path[start..] : path.Slice(start, slash);
+                var lookup = current.Children.GetAlternateLookup<ReadOnlySpan<char>>();
+                if (!lookup.TryGetValue(seg, out TrieNode? next))
+                {
+                    return false;
+                }
+
+                current = next;
+                if (current.IsTerminal)
+                {
+                    return true;
+                }
+
+                if (slash < 0)
+                {
+                    break;
+                }
+                start += slash + 1;
+            }
+
+            return current.IsTerminal;
+        }
+    }
+
+    internal sealed class TrieNode
+    {
+        public bool IsTerminal { get; set; }
+        public Dictionary<string, TrieNode>? Children { get; set; }
+    }
+}
+
+public sealed class ScopeEvaluationResult
+{
+    public int CheckedFileCount { get; init; }
+    public bool HasAllowedScope { get; init; }
+    public bool MissingRequiredScope { get; init; }
+    public IReadOnlyList<string> OutOfScopeFiles { get; init; } = [];
+    public IReadOnlyList<string> ExcludedViolations { get; init; } = [];
+    public bool IsViolation { get; init; }
+    public bool ShouldBlock { get; init; }
+}

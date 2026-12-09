@@ -9,7 +9,8 @@ public sealed record FileSystemEntry(
     string FullPath,
     bool IsDirectory,
     bool IsGitRepository,
-    long? SizeBytes);
+    long? SizeBytes,
+    string VcsKind = "Directory");
 
 public sealed record FileSystemBrowseResult(
     string CurrentPath,
@@ -20,7 +21,8 @@ public sealed record FileSystemBrowseResult(
     IReadOnlyList<FileSystemBreadcrumb> Breadcrumbs,
     IReadOnlyList<FileSystemQuickAccessItem> QuickAccess,
     IReadOnlyList<FileSystemEntry> Entries,
-    bool Truncated);
+    bool Truncated,
+    string VcsKind = "Directory");
 
 public sealed record CreateDirectoryResult(string FullPath, string Name);
 
@@ -80,7 +82,8 @@ public static class FileSystemBrowseService
         DirectoryInfo dirInfo = new(normalized);
         string? parentPath = dirInfo.Parent?.FullName;
         List<FileSystemBreadcrumb> breadcrumbs = BuildBreadcrumbs(dirInfo);
-        bool currentIsGit = IsGitDir(dirInfo.FullName);
+        string currentVcs = SafeDetectVcsKind(dirInfo.FullName);
+        bool currentIsGit = string.Equals(currentVcs, "Git", StringComparison.Ordinal);
 
         List<FileSystemEntry> entries = [];
         bool truncated = false;
@@ -99,12 +102,14 @@ public static class FileSystemBrowseService
                     break;
                 }
 
+                string subVcs = SafeDetectVcsKind(sub.FullName);
                 entries.Add(new FileSystemEntry(
                     Name: sub.Name,
                     FullPath: sub.FullName,
                     IsDirectory: true,
-                    IsGitRepository: SafeIsGitDir(sub.FullName),
-                    SizeBytes: null));
+                    IsGitRepository: string.Equals(subVcs, "Git", StringComparison.Ordinal),
+                    SizeBytes: null,
+                    VcsKind: subVcs));
             }
 
             if (includeFiles && !truncated)
@@ -158,7 +163,8 @@ public static class FileSystemBrowseService
             Breadcrumbs: breadcrumbs,
             QuickAccess: quickAccess,
             Entries: entries,
-            Truncated: truncated);
+            Truncated: truncated,
+            VcsKind: currentVcs);
     }
 
     public static CreateDirectoryResult CreateDirectory(string parentPath, string folderName)
@@ -355,6 +361,33 @@ public static class FileSystemBrowseService
         catch
         {
             return false;
+        }
+    }
+
+    private static string DetectVcsKind(string dirPath)
+    {
+        if (IsGitDir(dirPath))
+        {
+            return "Git";
+        }
+
+        if (Directory.Exists(Path.Combine(dirPath, ".svn")))
+        {
+            return "Svn";
+        }
+
+        return "Directory";
+    }
+
+    private static string SafeDetectVcsKind(string dirPath)
+    {
+        try
+        {
+            return DetectVcsKind(dirPath);
+        }
+        catch
+        {
+            return "Directory";
         }
     }
 

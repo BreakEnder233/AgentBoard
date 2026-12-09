@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
 
 namespace AgentBoard.Core.Configuration;
@@ -9,7 +10,8 @@ public static class BoardConfigLoader
     {
         PropertyNameCaseInsensitive = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true
+        AllowTrailingCommas = true,
+        Converters = { new JsonStringEnumConverter() }
     };
 
     public static BoardProjectConfig Load(string repositoryRoot, string? explicitConfigPath = null)
@@ -62,6 +64,21 @@ public static class BoardConfigLoader
             config.WorktreePoolMaxSize = BoardCoreConsts.DEFAULT_WORKTREE_POOL_MAX_SIZE;
         }
 
+        if (config.SnapshotMaxFiles < 1)
+        {
+            config.SnapshotMaxFiles = 50_000;
+        }
+
+        if (config.SnapshotMaxTotalBytes < 1024)
+        {
+            config.SnapshotMaxTotalBytes = 512L * 1024 * 1024;
+        }
+
+        if (config.SmartTest is null && !string.IsNullOrWhiteSpace(config.SmartTestConfigPath))
+        {
+            config.SmartTest = TryLoadExternalSmartTestConfig(fullRepoRoot, config.SmartTestConfigPath);
+        }
+
         if (string.IsNullOrWhiteSpace(config.BaseBranch))
         {
             config.BaseBranch = BoardCoreConsts.DEFAULT_BASE_BRANCH;
@@ -78,6 +95,35 @@ public static class BoardConfigLoader
         }
 
         return config;
+    }
+
+    private static SmartTestConfig? TryLoadExternalSmartTestConfig(string repoRoot, string rawRelativePath)
+    {
+        string trimmed = rawRelativePath.Trim();
+        if (Path.IsPathRooted(trimmed))
+        {
+            return null;
+        }
+
+        string fullRoot = Path.GetFullPath(repoRoot);
+        string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string candidate = Path.GetFullPath(Path.Combine(fullRoot, trimmed));
+        if (!candidate.StartsWith(rootPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
+            !File.Exists(candidate))
+        {
+            return null;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(candidate);
+            return JsonSerializer.Deserialize<SmartTestConfig>(json, SerializerOptions);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static void PopulateExplicitFlags(string rawJson, BoardProjectConfig config)
@@ -125,6 +171,22 @@ public static class BoardConfigLoader
                 else if (string.Equals(prop.Name, "baseBranch", StringComparison.OrdinalIgnoreCase))
                 {
                     config.HasExplicitBaseBranch = true;
+                }
+                else if (string.Equals(prop.Name, "vcsKind", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitVcsKind = true;
+                }
+                else if (string.Equals(prop.Name, "scopeEnforcement", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitScopeEnforcement = true;
+                }
+                else if (string.Equals(prop.Name, "reviewPolicy", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitReviewPolicy = true;
+                }
+                else if (string.Equals(prop.Name, "allowAgentSelfExpandScope", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitAllowAgentSelfExpandScope = true;
                 }
             }
         }

@@ -1,7 +1,9 @@
+using AgentBoard.Core.Enums;
+
 namespace AgentBoard.Core.Configuration;
 
 /// <summary>
-/// 用户级配置中登记的单个 Git 仓库条目。
+/// 用户级配置中登记的单个仓库条目（支持 Git / SVN / Directory）。
 /// </summary>
 public sealed class RegisteredRepositoryEntry
 {
@@ -12,6 +14,10 @@ public sealed class RegisteredRepositoryEntry
     public string? DataDirectoryOverride { get; set; }
     public string? WorktreeRootOverride { get; set; }
     public bool? RequireWalkthrough { get; set; }
+    public Enum_VcsKind? VcsKind { get; set; }
+    public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
+    public Enum_ReviewPolicy? ReviewPolicy { get; set; }
+    public bool? AllowAgentSelfExpandScope { get; set; }
     public DateTimeOffset AddedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastOpenedAtUtc { get; set; }
 }

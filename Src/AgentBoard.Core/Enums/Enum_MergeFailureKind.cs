@@ -7,5 +7,6 @@ public enum Enum_MergeFailureKind
     VerifyFailed = 2,
     PushRejected = 3,
     WorkspaceInvalid = 4,
-    InternalError = 5
+    InternalError = 5,
+    DeliveryVerificationFailed = 6
 }

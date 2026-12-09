@@ -1,9 +1,12 @@
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using Microsoft.Data.Sqlite;
@@ -63,6 +66,18 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         StorageService = new TaskStorageService(TaskRepository, config, notifier, AttachmentService);
         MessageService = new TaskMessageService(TaskRepository, MessageRepository, notifier);
         TimelineService = new TimelineAnalyticsService(TaskRepository, TimelineRepository, TagService, RuntimeController);
+
+        GovernanceRepository = new SqliteTaskGovernanceRepository(taskRepo);
+        GovernanceService = new TaskGovernanceService(
+            TaskRepository,
+            GovernanceRepository,
+            config,
+            StorageService,
+            notifier,
+            MessageService);
+        ProgressSummaryService = new ProgressSummaryService(TaskRepository, GovernanceRepository, GovernanceService);
+        ReportExportService = new TaskReportExportService(TaskRepository, GovernanceService, StorageService);
+
         BoardService = new TaskBoardService(
             TaskRepository,
             config,
@@ -73,7 +88,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             RuntimeController,
             ScheduledTaskRepository,
             AttachmentService,
-            StorageService);
+            StorageService,
+            GovernanceService);
 
         PrecheckRunner = new ProcessScheduledPrecheckRunner(processRunner);
         ScheduledTaskService = new ScheduledTaskService(
@@ -97,13 +113,35 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             TestQueueStateRepository,
             TestDurationStats);
 
-        GitWorkspaceManager = new GitWorkspaceManager(
-            config,
-            processRunner,
-            TestQueueService,
-            RuntimeController,
-            MergeProgressTracker,
-            BoardService);
+        Enum_VcsKind effectiveVcsKind = config.VcsKind == Enum_VcsKind.Auto
+            ? BoardRepositoryManager.DetectVcsKind(config.RepositoryRoot)
+            : config.VcsKind;
+        config.VcsKind = effectiveVcsKind;
+        EffectiveVcsKind = effectiveVcsKind;
+
+        if (effectiveVcsKind == Enum_VcsKind.Git)
+        {
+            GitWorkspaceManager = new GitWorkspaceManager(
+                config,
+                processRunner,
+                TestQueueService,
+                RuntimeController,
+                MergeProgressTracker,
+                BoardService);
+            VcsProvider = new GitVcsWorkspaceProvider(GitWorkspaceManager, config, processRunner);
+        }
+        else if (effectiveVcsKind == Enum_VcsKind.Svn)
+        {
+            GitWorkspaceManager = null;
+            VcsProvider = new SvnWorkspaceProvider(config, processRunner);
+        }
+        else
+        {
+            GitWorkspaceManager = null;
+            VcsProvider = new DirectorySnapshotWorkspaceProvider(config);
+        }
+
+        TestQueueService.SetVcsProvider(VcsProvider);
 
         ModelCatalog = new ModelCatalogService(adapterRegistry, config, AdapterModelRepository, notifier);
         PromptProfileResolver = new AdapterPromptProfileResolver(adapterRegistry, BoardService);
@@ -122,7 +160,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             MergeWaitHub,
             TestQueueService,
             MergeProgressTracker,
-            performancePlanService);
+            performancePlanService,
+            VcsProvider);
 
         Coordinator = new TaskExecutionCoordinator(
             BoardService,
@@ -135,7 +174,10 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             MergeWaitHub,
             MessageService,
             MergeProgressTracker,
-            PromptProfileResolver);
+            PromptProfileResolver,
+            VcsProvider,
+            GovernanceService,
+            processRunner);
 
         McpDispatcher = new BoardMcpToolDispatcher(
             BoardService,
@@ -156,7 +198,11 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             PromptProfileResolver,
             AdapterHandler,
             LogStore,
-            scopedLoggerFactory.CreateLogger<BoardMcpToolDispatcher>());
+            scopedLoggerFactory.CreateLogger<BoardMcpToolDispatcher>(),
+            VcsProvider,
+            GovernanceService,
+            ProgressSummaryService,
+            ReportExportService);
 
         _workers =
         [
@@ -174,7 +220,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 notifier,
                 scopedLoggerFactory.CreateLogger<MergeQueueBackgroundService>(),
                 TestQueueService,
-                GitWorkspaceManager),
+                GitWorkspaceManager,
+                VcsProvider),
             new ExternalSessionMonitorBackgroundService(
                 BoardService,
                 Coordinator,
@@ -183,18 +230,21 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 MergeWaitHub,
                 TestQueueService,
                 scopedLoggerFactory.CreateLogger<ExternalSessionMonitorBackgroundService>(),
-                WakeHub)
+                WakeHub,
+                VcsProvider)
         ];
 
         scopedLoggerFactory.CreateLogger<BoardRepositoryContext>().LogInformation(
-            "已初始化仓库上下文 {RepoName}（{RepoId}）| 目录：{RepoPath} | 数据目录：{DataDir}",
+            "已初始化仓库上下文 {RepoName}（{RepoId} | VCS={VcsKind}）| 目录：{RepoPath} | 数据目录：{DataDir}",
             config.RepositoryName,
             RepoId,
+            EffectiveVcsKind,
             config.RepositoryRoot,
             config.ResolveDataDirectoryPath());
     }
 
     public string RepoId { get; }
+    public Enum_VcsKind EffectiveVcsKind { get; }
     public RegisteredRepositoryEntry Registration { get; private set; }
     public BoardProjectConfig Config { get; }
     public BoardLogStore LogStore { get; }
@@ -218,7 +268,12 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public MergeProgressTracker MergeProgressTracker { get; }
     public TestDurationStatsService TestDurationStats { get; }
     public TestExecutionQueueService TestQueueService { get; }
-    public IGitWorkspaceManager GitWorkspaceManager { get; }
+    public IGitWorkspaceManager? GitWorkspaceManager { get; }
+    public IVcsWorkspaceProvider VcsProvider { get; }
+    public ITaskGovernanceRepository GovernanceRepository { get; }
+    public TaskGovernanceService GovernanceService { get; }
+    public ProgressSummaryService ProgressSummaryService { get; }
+    public TaskReportExportService ReportExportService { get; }
     public ModelCatalogService ModelCatalog { get; }
     public AdapterPromptProfileResolver PromptProfileResolver { get; }
     public BoardMcpAdapterHandler AdapterHandler { get; }

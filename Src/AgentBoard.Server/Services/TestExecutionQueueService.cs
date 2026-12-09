@@ -6,6 +6,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
@@ -30,6 +31,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private readonly ITaskTimelineRepository? _timelineRepository;
     private readonly ITestQueueStateRepository? _stateRepository;
     private readonly TestDurationStatsService? _durationStats;
+    private IVcsWorkspaceProvider? _vcsProvider;
     private readonly Lock _syncRoot = new();
     private readonly List<TestQueueEntry> _queued = [];
     private readonly Dictionary<string, TestQueueEntry> _running = new(StringComparer.OrdinalIgnoreCase);
@@ -44,7 +46,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         ILogger<TestExecutionQueueService> logger,
         ITaskTimelineRepository? timelineRepository = null,
         ITestQueueStateRepository? stateRepository = null,
-        TestDurationStatsService? durationStats = null)
+        TestDurationStatsService? durationStats = null,
+        IVcsWorkspaceProvider? vcsProvider = null)
     {
         _boardService = boardService;
         _processRunner = processRunner;
@@ -53,7 +56,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         _timelineRepository = timelineRepository;
         _stateRepository = stateRepository;
         _durationStats = durationStats;
+        _vcsProvider = vcsProvider;
         RestorePersistedState();
+    }
+
+    public void SetVcsProvider(IVcsWorkspaceProvider vcsProvider)
+    {
+        _vcsProvider = vcsProvider;
     }
 
     public async Task<MergeConflictPrecheckResult> CheckMergeConflictsBeforeTestAsync(
@@ -63,6 +72,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         CancellationToken cancellationToken)
     {
         if (!string.IsNullOrWhiteSpace(filter))
+        {
+            return MergeConflictPrecheckResult.NoConflict();
+        }
+
+        if (_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsMerge)
         {
             return MergeConflictPrecheckResult.NoConflict();
         }
@@ -119,7 +133,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 _boardService.Config,
                 _processRunner,
                 cancellationToken,
-                _boardService.Runtime.EffectiveTestMaxCpuCores).ConfigureAwait(false);
+                _boardService.Runtime.EffectiveTestMaxCpuCores,
+                vcsProvider: _vcsProvider,
+                task: task).ConfigureAwait(false);
             steps = expanded
                 .Select(TestRunStepSpec.FromExpandedVerifyStep)
                 .ToList();
@@ -187,7 +203,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             enqueuedAtUtc,
             isExternalSlotLease: false,
             testTarget: normalizedTarget,
-            stepsExpanded: stepsExpanded);
+            stepsExpanded: stepsExpanded,
+            stepLabelRules: _boardService.Config.StepLabelRules);
 
         TestRunRecord snapshot;
         List<TestQueueEntry> cancelledOld = [];
@@ -254,7 +271,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             priority: BoardCoreConsts.TEST_PRIORITY_MERGE_VERIFY,
             steps: plannedSteps,
             enqueuedAtUtc: DateTimeOffset.UtcNow,
-            isExternalSlotLease: true);
+            isExternalSlotLease: true,
+            stepLabelRules: _boardService.Config.StepLabelRules);
 
         lock (_syncRoot)
         {
@@ -400,7 +418,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             return new SubmitTestVerificationCheckResult(IsAllowed: true);
         }
 
-        (bool clean, _, string? treeHash) = await CaptureWorktreeTreeStateAsync(task.WorktreePath).ConfigureAwait(false);
+        (bool clean, _, string? treeHash) = await CaptureWorktreeTreeStateAsync(task.WorktreePath, task).ConfigureAwait(false);
         if (!clean || string.IsNullOrWhiteSpace(treeHash))
         {
             // 留给后续 git 交付校验给出标准的工作区未提交报错。
@@ -423,21 +441,23 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
             }
 
-            if (await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
+            if ((_vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit) &&
+                await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
                     _processRunner,
                     task.WorktreePath,
                     record.TreeHash,
                     treeHash,
-                    cancellationToken).ConfigureAwait(false))
+                    cancellationToken,
+                    _boardService.Config.NonCodeDocPatterns).ConfigureAwait(false))
             {
                 return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
             }
         }
 
         IReadOnlyList<string> changedPaths = await SmartTestStepExpander
-            .CollectChangedPathsAsync(task.WorktreePath, _boardService.Config, _processRunner, cancellationToken)
+            .CollectChangedPathsAsync(task.WorktreePath, _boardService.Config, _processRunner, cancellationToken, _vcsProvider, task)
             .ConfigureAwait(false);
-        if (changedPaths.Count > 0 && changedPaths.All(NonCodePathClassifier.IsNonCodeDocPath))
+        if (changedPaths.Count > 0 && NonCodePathClassifier.AreAllNonCodeDocPaths(changedPaths, _boardService.Config.NonCodeDocPatterns))
         {
             return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
         }
@@ -981,6 +1001,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         _notifier.NotifyChanged($"test_queue_started:{entry.TaskId}");
         StringBuilder fullLog = entry.LogBuffer;
 
+        TaskItem? entryTask = _boardService.GetTaskDetail(entry.TaskId)?.Task;
+
         if (!entry.PreStateCaptured)
         {
             fullLog.AppendLine($"[TestRun] RunId={entry.RunId} Task=#{entry.TaskId} Kind={entry.Kind} Preset={entry.VerifyPreset} Filter={entry.Filter ?? "-"}");
@@ -988,7 +1010,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
             if (entry.Kind == Enum_TestRunKind.Preset)
             {
-                (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory).ConfigureAwait(false);
+                (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask).ConfigureAwait(false);
                 entry.PreClean = preClean;
                 entry.CommitHash = preCommitHash;
                 entry.TreeHash = preTreeHash;
@@ -1006,7 +1028,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                     _boardService.Config,
                     _processRunner,
                     CancellationToken.None,
-                    _boardService.Runtime.EffectiveTestMaxCpuCores).ConfigureAwait(false);
+                    _boardService.Runtime.EffectiveTestMaxCpuCores,
+                    vcsProvider: _vcsProvider,
+                    task: entryTask).ConfigureAwait(false);
                 List<TestRunStepSpec> expandedSpecs = expanded
                     .Select(TestRunStepSpec.FromExpandedVerifyStep)
                     .ToList();
@@ -1110,7 +1134,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? verifiedCommitHash = null;
         if (allSucceeded && entry.Kind == Enum_TestRunKind.Preset && entry.PreClean && !string.IsNullOrWhiteSpace(entry.TreeHash))
         {
-            (bool postClean, string? postCommitHash, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory).ConfigureAwait(false);
+            (bool postClean, string? postCommitHash, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask).ConfigureAwait(false);
             if (postClean && !string.IsNullOrWhiteSpace(postTreeHash))
             {
                 if (string.Equals(entry.TreeHash, postTreeHash, StringComparison.OrdinalIgnoreCase))
@@ -1119,12 +1143,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                     verifiedTreeHash = postTreeHash;
                     verifiedCommitHash = !string.IsNullOrWhiteSpace(postCommitHash) ? postCommitHash : entry.CommitHash;
                 }
-                else if (await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
+                else if ((_vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit) &&
+                         await VerifiedTreeReuseMatcher.AreDiffTreeChangesOnlyNonCodeDocsAsync(
                              _processRunner,
                              entry.WorkingDirectory,
                              entry.TreeHash,
                              postTreeHash,
-                             CancellationToken.None).ConfigureAwait(false))
+                             CancellationToken.None,
+                             _boardService.Config.NonCodeDocPatterns).ConfigureAwait(false))
                 {
                     reusableForMerge = true;
                     verifiedTreeHash = postTreeHash;
@@ -1257,8 +1283,22 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
     }
 
-    private async Task<(bool IsClean, string? CommitHash, string? TreeHash)> CaptureWorktreeTreeStateAsync(string worktreePath)
+    private async Task<(bool IsClean, string? CommitHash, string? TreeHash)> CaptureWorktreeTreeStateAsync(string worktreePath, TaskItem? task = null)
     {
+        if (_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsLocalCommit)
+        {
+            try
+            {
+                TaskItem targetTask = task ?? new TaskItem { WorktreePath = worktreePath };
+                VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(targetTask, CancellationToken.None).ConfigureAwait(false);
+                return (true, snap.CommitOrRevision, snap.Fingerprint);
+            }
+            catch
+            {
+                return (false, null, null);
+            }
+        }
+
         try
         {
             CommandExecutionResult statusRes = await _processRunner.RunAsync(
@@ -1393,7 +1433,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 ? step.ShellCommand
                 : step.DisplayCommand;
             if (commandText.Contains("dotnet build", StringComparison.OrdinalIgnoreCase) ||
-                commandText.Contains("dotnet test", StringComparison.OrdinalIgnoreCase))
+                commandText.Contains("dotnet test", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("pytest", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("vitest", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("jest", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("cargo test", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("cargo build", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("go test", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("npm test", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("pnpm test", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("yarn test", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("mvn test", StringComparison.OrdinalIgnoreCase) ||
+                commandText.Contains("gradle test", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1410,6 +1461,28 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     {
         if (normalizedFilter is not null)
         {
+            string? customTemplate = _boardService.Config.SmartTest?.FilterCommandTemplate;
+            if (!string.IsNullOrWhiteSpace(customTemplate))
+            {
+                string renderedTarget = !string.IsNullOrWhiteSpace(normalizedTarget)
+                    ? normalizedTarget
+                    : (!string.IsNullOrWhiteSpace(_boardService.Config.DefaultTestTarget)
+                        ? _boardService.Config.DefaultTestTarget.Trim()
+                        : string.Empty);
+                string cmd = customTemplate.Trim()
+                    .Replace("{filter}", normalizedFilter, StringComparison.OrdinalIgnoreCase)
+                    .Replace("{target}", renderedTarget, StringComparison.OrdinalIgnoreCase)
+                    .Trim();
+                return (Enum_TestRunKind.Filtered,
+                [
+                    new TestRunStepSpec
+                    {
+                        DisplayCommand = cmd,
+                        ShellCommand = cmd
+                    }
+                ]);
+            }
+
             string target = ResolveDefaultFilterTestTarget(normalizedTarget, workingDirectory);
             return (Enum_TestRunKind.Filtered,
             [
@@ -1575,7 +1648,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                             steps,
                             persisted.EnqueuedAtUtc,
                             isExternalSlotLease: false,
-                            testTarget: persisted.TestTarget);
+                            testTarget: persisted.TestTarget,
+                            stepLabelRules: _boardService.Config.StepLabelRules);
                         _allRuns[entry.RunId] = entry;
                         InsertQueuedSortedUnderLock(entry);
                         TryRecordSpanEnqueued(entry);

@@ -1,0 +1,1018 @@
+using System.Security.Cryptography;
+using System.Text;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
+
+namespace AgentBoard.Core.Services;
+
+/// <summary>
+/// 研发过程治理账本与三大门禁核心服务：
+/// 负责方案指纹版本、批准修改范围累计与扩范围审批、评审与候选树绑定、交付字节校验与轮次记录。
+/// </summary>
+public sealed class TaskGovernanceService
+{
+    private readonly ITaskRepository _taskRepository;
+    private readonly ITaskGovernanceRepository _govRepository;
+    private readonly BoardProjectConfig _config;
+    private readonly TaskStorageService _storageService;
+    private readonly TaskMessageService? _messageService;
+    private readonly BoardChangeNotifier _notifier;
+
+    public TaskGovernanceService(
+        ITaskRepository taskRepository,
+        ITaskGovernanceRepository govRepository,
+        BoardProjectConfig config,
+        TaskStorageService storageService,
+        BoardChangeNotifier notifier,
+        TaskMessageService? messageService = null)
+    {
+        _taskRepository = taskRepository;
+        _govRepository = govRepository;
+        _config = config;
+        _storageService = storageService;
+        _notifier = notifier;
+        _messageService = messageService;
+    }
+
+    public static string ComputeBytesSha256(ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(bytes, hash);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    public static string ComputeFileSha256(string filePath)
+    {
+        using FileStream stream = new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        byte[] hash = SHA256.HashData(stream);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    public static List<string> ValidateAndNormalizeScopePatterns(IEnumerable<string>? patterns)
+    {
+        if (patterns is null)
+        {
+            return [];
+        }
+
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in patterns)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string normalized = ScopePathMatcher.NormalizeAndValidateScopePattern(raw);
+            if (seen.Add(normalized))
+            {
+                result.Add(normalized);
+            }
+        }
+
+        return result;
+    }
+
+    public (bool Exists, string? Sha256, string? ResolvedPath) ResolvePlanHash(long taskId, string? planDocPath, string? planSummary)
+    {
+        if (!string.IsNullOrWhiteSpace(planDocPath))
+        {
+            string? storageRel = _storageService.TryNormalizeTaskStoragePath(taskId, planDocPath);
+            string? fullPath = null;
+            if (!string.IsNullOrWhiteSpace(storageRel))
+            {
+                string storageDir = Path.GetFullPath(_storageService.GetTaskStorageDir(taskId, createIfMissing: false));
+                fullPath = TaskAttachmentService.ResolvePathWithinTaskDir(storageDir, storageRel);
+            }
+            else if (!string.IsNullOrWhiteSpace(_config.RepositoryRoot))
+            {
+                string trimmed = planDocPath.Trim().Trim('"');
+                if (!Path.IsPathRooted(trimmed))
+                {
+                    string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+                    string repoPrefix = repoRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        + Path.DirectorySeparatorChar;
+                    string candidate = Path.GetFullPath(Path.Combine(repoRoot, trimmed));
+                    StringComparison cmp = OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal;
+                    if (candidate.StartsWith(repoPrefix, cmp))
+                    {
+                        fullPath = candidate;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(fullPath) || !File.Exists(fullPath))
+            {
+                byte[] fallbackBytes = Encoding.UTF8.GetBytes($"{planDocPath.Trim()}\n{planSummary ?? string.Empty}");
+                return (false, $"summary:{ComputeBytesSha256(fallbackBytes)}", storageRel ?? planDocPath.Trim());
+            }
+
+            return (true, ComputeFileSha256(fullPath), storageRel ?? planDocPath);
+        }
+
+        byte[] summaryBytes = Encoding.UTF8.GetBytes($"\n{planSummary ?? string.Empty}");
+        return (false, $"summary:{ComputeBytesSha256(summaryBytes)}", null);
+    }
+
+    public void RecordCreatorInitialScopeUnderTransaction(
+        TaskItem task,
+        IReadOnlyList<string> allowedScopes,
+        string? reason = null)
+    {
+        List<string> normalized = ValidateAndNormalizeScopePatterns(allowedScopes);
+        if (normalized.Count == 0)
+        {
+            return;
+        }
+
+        List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, normalized, out List<string> added);
+        if (added.Count == 0 && task.CurrentScopeRevision > 0)
+        {
+            return;
+        }
+
+        int nextRevision = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
+        task.AllowedScopes = cumulative;
+        task.CurrentScopeRevision = nextRevision;
+        _taskRepository.UpdateTask(task);
+
+        _govRepository.InsertScopeRevision(new TaskScopeRevision
+        {
+            TaskId = task.Id,
+            Revision = nextRevision,
+            PlanVersionId = null,
+            AddedPaths = added.Count > 0 ? added : [.. cumulative],
+            CumulativePaths = cumulative,
+            ApprovedBy = "creator",
+            ApprovalSource = "task_creator",
+            ApprovalText = reason ?? "建单时指定的允许改动范围",
+            Reason = reason ?? "建单范围约束",
+            Status = Enum_ScopeRevisionStatus.Approved,
+            CreatedAtUtc = DateTimeOffset.UtcNow
+        });
+    }
+
+    public TaskPlanVersion RecordPlanVersionUnderTransaction(
+        TaskItem task,
+        string summary,
+        string? planDocPath,
+        IReadOnlyList<string>? proposedScopes,
+        string? submittedBySessionId)
+    {
+        (bool _, string? sha256, string? resolvedPath) = ResolvePlanHash(task.Id, planDocPath, summary);
+        if (string.IsNullOrWhiteSpace(sha256))
+        {
+            throw new InvalidOperationException($"工单 #{task.Id} 提交方案时无法计算方案指纹：{planDocPath}");
+        }
+
+        List<string> normalizedProposed = ValidateAndNormalizeScopePatterns(proposedScopes);
+        IReadOnlyList<TaskPlanVersion> existingVersions = _govRepository.GetPlanVersions(task.Id);
+        int maxVersion = existingVersions.Count > 0 ? existingVersions.Max(v => v.Version) : 0;
+        int nextVersion = Math.Max(task.CurrentPlanVersion, maxVersion) + 1;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        TaskPlanVersion version = new()
+        {
+            TaskId = task.Id,
+            Version = nextVersion,
+            PlanDocPath = resolvedPath,
+            Sha256 = sha256,
+            Summary = summary.Trim(),
+            ProposedScopes = normalizedProposed,
+            SubmittedBySessionId = string.IsNullOrWhiteSpace(submittedBySessionId) ? task.SessionId : submittedBySessionId.Trim(),
+            CreatedAtUtc = now
+        };
+
+        _govRepository.InsertPlanVersion(version);
+        task.CurrentPlanVersion = nextVersion;
+        task.CurrentPlanSha256 = sha256;
+        _taskRepository.UpdateTask(task);
+
+        IReadOnlyList<TaskRoundRecord> rounds = _govRepository.GetRounds(task.Id);
+        int nextRound = (rounds.Count > 0 ? rounds.Max(r => r.RoundNumber) : 0) + 1;
+        _govRepository.InsertOrUpdateRound(new TaskRoundRecord
+        {
+            TaskId = task.Id,
+            RoundNumber = nextRound,
+            TriggerEvent = "PlanSubmitted",
+            PlanVersion = nextVersion,
+            ScopeRevision = task.CurrentScopeRevision,
+            ReviewVerdict = task.LatestReviewVerdict,
+            OpenedAtUtc = now,
+            ClosedAtUtc = now
+        });
+
+        return version;
+    }
+
+    public (List<string> EffectiveScopes, long? PlanVersionId) ValidatePlanAndResolveStartScope(
+        TaskItem task,
+        IReadOnlyList<string>? approvedScopes = null,
+        string? expectedPlanSha256 = null)
+    {
+        TaskPlanVersion? latestPlan = _govRepository.GetLatestPlanVersion(task.Id);
+
+        if (task.CurrentPlanVersion > 0 && !string.IsNullOrWhiteSpace(task.CurrentPlanSha256))
+        {
+            bool expectedPhysicalFile = !task.CurrentPlanSha256.StartsWith("summary:", StringComparison.Ordinal);
+            (bool exists, string? actualSha256, _) = ResolvePlanHash(task.Id, task.PlanDocPath, task.PlanSummary);
+            bool stale = expectedPhysicalFile
+                ? (!exists || !string.Equals(actualSha256, task.CurrentPlanSha256, StringComparison.OrdinalIgnoreCase))
+                : ((exists && !string.IsNullOrWhiteSpace(task.PlanDocPath)) ||
+                   !string.Equals(actualSha256, task.CurrentPlanSha256, StringComparison.OrdinalIgnoreCase));
+            if (stale)
+            {
+                string oldShort = task.CurrentPlanSha256[..Math.Min(12, task.CurrentPlanSha256.Length)];
+                string curShort = string.IsNullOrWhiteSpace(actualSha256)
+                    ? "文件缺失"
+                    : actualSha256[..Math.Min(12, actualSha256.Length)];
+                throw new GovernanceGateException(
+                    "PLAN_MODIFIED",
+                    task.Id,
+                    $"方案已变更，请重新提交方案后再开工（已提交指纹 {oldShort}，当前 {curShort}）。",
+                    suggestedActions: ["board_submit_plan"]);
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedPlanSha256) &&
+                !string.Equals(expectedPlanSha256.Trim(), actualSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new GovernanceGateException(
+                    "PLAN_MODIFIED",
+                    task.Id,
+                    "方案已变更（期望指纹与当前方案不一致），请重新审阅并提交方案。",
+                    suggestedActions: ["board_submit_plan"]);
+            }
+        }
+
+        List<string> explicitNormalized = ValidateAndNormalizeScopePatterns(approvedScopes);
+        List<string> resolvedScopes = explicitNormalized.Count > 0
+            ? explicitNormalized
+            : (latestPlan?.ProposedScopes is { Count: > 0 }
+                ? [.. latestPlan.ProposedScopes]
+                : [.. task.AllowedScopes]);
+
+        if (_config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope && resolvedScopes.Count == 0)
+        {
+            throw new GovernanceGateException(
+                "SCOPE_REQUIRED",
+                task.Id,
+                $"仓库开启了强制范围校验（RequireScope），工单 #{task.Id} 开工前必须至少批准一条允许改动路径。",
+                suggestedActions: ["board_submit_plan", "board_approve_plan"]);
+        }
+
+        return (resolvedScopes, latestPlan?.Id);
+    }
+
+    public void CommitStartScopeUnderTransaction(
+        TaskItem task,
+        long? planVersionId,
+        IReadOnlyList<string> resolvedScopes,
+        string? approvalText,
+        string approvedBy,
+        string approvalSource)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (resolvedScopes.Count > 0 || !string.IsNullOrWhiteSpace(approvalText))
+        {
+            List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, resolvedScopes, out List<string> added);
+            if (added.Count > 0 || task.CurrentScopeRevision == 0)
+            {
+                int nextRevision = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
+                task.AllowedScopes = cumulative;
+                task.CurrentScopeRevision = nextRevision;
+                _govRepository.InsertScopeRevision(new TaskScopeRevision
+                {
+                    TaskId = task.Id,
+                    Revision = nextRevision,
+                    PlanVersionId = planVersionId,
+                    AddedPaths = added.Count > 0 ? added : [.. cumulative],
+                    CumulativePaths = cumulative,
+                    ApprovedBy = approvedBy,
+                    ApprovalSource = approvalSource,
+                    ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? "方案批准开工" : approvalText.Trim(),
+                    Reason = "方案获批开工固化范围",
+                    Status = Enum_ScopeRevisionStatus.Approved,
+                    CreatedAtUtc = now
+                });
+            }
+        }
+
+        IReadOnlyList<TaskRoundRecord> rounds = _govRepository.GetRounds(task.Id);
+        int nextRound = (rounds.Count > 0 ? rounds.Max(r => r.RoundNumber) : 0) + 1;
+        _govRepository.InsertOrUpdateRound(new TaskRoundRecord
+        {
+            TaskId = task.Id,
+            RoundNumber = nextRound,
+            TriggerEvent = "ImplementationStarted",
+            PlanVersion = task.CurrentPlanVersion,
+            ScopeRevision = task.CurrentScopeRevision,
+            ReviewVerdict = task.LatestReviewVerdict,
+            OpenedAtUtc = now
+        });
+    }
+
+    public ScopeEvaluationResult EvaluateChangedPaths(TaskItem task, IEnumerable<string> changedPaths)
+    {
+        return ScopePathMatcher.Evaluate(
+            changedPaths,
+            task.AllowedScopes,
+            task.ExcludedScopes,
+            _config.ScopeExemptPatterns,
+            _config.ScopeEnforcement);
+    }
+
+    public ScopeEvaluationResult CheckPathsPreview(long taskId, IReadOnlyList<string> paths)
+    {
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        List<string> normalized = paths
+            .Select(p => ScopePathMatcher.NormalizePath(p, allowTrailingSlash: false))
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .ToList();
+        return EvaluateChangedPaths(task, normalized);
+    }
+
+    public ScopeEvaluationResult EnsureScopeAllowedForDelivery(
+        TaskItem task,
+        IEnumerable<string> changedPaths,
+        string? candidateFingerprint = null,
+        bool notifyParentOnBlock = true)
+    {
+        ScopeEvaluationResult eval = EvaluateChangedPaths(task, changedPaths);
+        if (!eval.IsViolation)
+        {
+            return eval;
+        }
+
+        StringBuilder msg = new();
+        if (eval.MissingRequiredScope)
+        {
+            msg.Append($"工单 #{task.Id} 未设置批准范围（仓库已启用 RequireScope）。");
+        }
+        if (eval.ExcludedViolations.Count > 0)
+        {
+            msg.Append($"触犯已排除黑名单文件（{eval.ExcludedViolations.Count} 个）：{string.Join("、", eval.ExcludedViolations.Take(8))}。");
+        }
+        if (eval.OutOfScopeFiles.Count > 0)
+        {
+            msg.Append($"存在超出批准范围的改动文件（{eval.OutOfScopeFiles.Count} 个）：{string.Join("、", eval.OutOfScopeFiles.Take(8))}。");
+        }
+
+        string messageText = msg.ToString();
+        _taskRepository.AppendEvent(
+            task.Id,
+            Enum_EventKind.ScopeViolation,
+            messageText,
+            $"Enforcement={_config.ScopeEnforcement}; Fingerprint={candidateFingerprint ?? "-"}");
+
+        if (!eval.ShouldBlock)
+        {
+            return eval;
+        }
+
+        UpdateLatestRoundOutOfScopeCount(task, eval.OutOfScopeFiles.Count + eval.ExcludedViolations.Count, candidateFingerprint);
+
+        if (notifyParentOnBlock)
+        {
+            NotifyParentEscalation(task, $"子工单 #{task.Id}《{task.Title}》交卷时被范围门禁拦截：{messageText}");
+        }
+
+        List<string> actions = eval.ExcludedViolations.Count > 0
+            ? ["回退黑名单文件改动（ExcludedScopes 不可申请扩大）"]
+            : ["回退越界文件改动", $"board_manage_governance(action=\"request_expand\", taskId={task.Id}, paths=[...], reason=\"...\")"];
+
+        throw new GovernanceGateException(
+            eval.ExcludedViolations.Count > 0 ? "EXCLUDED_SCOPE_VIOLATION" : (eval.MissingRequiredScope ? "SCOPE_REQUIRED" : "SCOPE_VIOLATION"),
+            task.Id,
+            messageText,
+            outOfScopeFiles: eval.OutOfScopeFiles,
+            excludedViolations: eval.ExcludedViolations,
+            candidateFingerprint: candidateFingerprint,
+            suggestedActions: actions);
+    }
+
+    public (TaskScopeRevision Revision, bool AutoApproved, IReadOnlyList<string> NewlyAddedPaths) RequestExpandScope(
+        long taskId,
+        IReadOnlyList<string> paths,
+        string reason,
+        int? planVersion = null,
+        string? requestedBy = null)
+    {
+        if (paths is null || paths.Count == 0)
+        {
+            throw new ArgumentException("申请扩大范围时 paths 不能为空。", nameof(paths));
+        }
+
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            throw new ArgumentException("申请扩大范围必须填写理由（reason）。", nameof(reason));
+        }
+
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        List<string> normalizedNew = ValidateAndNormalizeScopePatterns(paths);
+        if (normalizedNew.Count == 0)
+        {
+            throw new ArgumentException("未提供有效的相对路径模式。", nameof(paths));
+        }
+
+        if (planVersion.HasValue && task.CurrentPlanVersion > 0 && planVersion.Value != task.CurrentPlanVersion)
+        {
+            throw new GovernanceGateException(
+                "PLAN_VERSION_MISMATCH",
+                task.Id,
+                $"传入的方案版本 v{planVersion.Value} 与当前最新方案 v{task.CurrentPlanVersion} 不一致。");
+        }
+
+        EnsureNoExcludedIntersection(task, normalizedNew);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (_config.AllowAgentSelfExpandScope)
+        {
+            TaskScopeRevision approved = null!;
+            List<string> addedPaths = [];
+            _taskRepository.ExecuteInTransaction(() =>
+            {
+                List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, normalizedNew, out addedPaths);
+                int nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
+                task.AllowedScopes = cumulative;
+                task.CurrentScopeRevision = nextRev;
+                task.UpdatedAtUtc = now;
+                _taskRepository.UpdateTask(task);
+
+                approved = new TaskScopeRevision
+                {
+                    TaskId = task.Id,
+                    Revision = nextRev,
+                    PlanVersionId = _govRepository.GetLatestPlanVersion(task.Id)?.Id,
+                    AddedPaths = addedPaths.Count > 0 ? addedPaths : normalizedNew,
+                    CumulativePaths = cumulative,
+                    ApprovedBy = string.IsNullOrWhiteSpace(requestedBy) ? "agent:self" : requestedBy.Trim(),
+                    ApprovalSource = "agent:self_expand",
+                    ApprovalText = reason.Trim(),
+                    Reason = reason.Trim(),
+                    Status = Enum_ScopeRevisionStatus.Approved,
+                    CreatedAtUtc = now
+                };
+                _govRepository.InsertScopeRevision(approved);
+                _taskRepository.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.ScopeUpdated,
+                    $"已自动批准扩范围至 Rev.{nextRev}（新增 {approved.AddedPaths.Count} 项）：{reason.Trim()}",
+                    string.Join(", ", approved.AddedPaths));
+            });
+
+            _notifier.NotifyChanged($"task_scope_updated:{taskId}");
+            return (approved, true, addedPaths);
+        }
+
+        TaskScopeRevision pending = new()
+        {
+            TaskId = task.Id,
+            Revision = 0,
+            PlanVersionId = _govRepository.GetLatestPlanVersion(task.Id)?.Id,
+            AddedPaths = normalizedNew,
+            CumulativePaths = [.. task.AllowedScopes],
+            ApprovedBy = string.IsNullOrWhiteSpace(requestedBy) ? "agent" : requestedBy.Trim(),
+            ApprovalSource = "pending_request",
+            Reason = reason.Trim(),
+            Status = Enum_ScopeRevisionStatus.Pending,
+            CreatedAtUtc = now
+        };
+
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            _govRepository.InsertScopeRevision(pending);
+            _taskRepository.AppendEvent(
+                task.Id,
+                Enum_EventKind.SystemNotice,
+                $"已提交扩大修改范围申请 #{pending.Id}（共 {normalizedNew.Count} 项，等待父单或人工批准）：{reason.Trim()}",
+                string.Join(", ", normalizedNew));
+        });
+
+        NotifyParentEscalation(
+            task,
+            $"子工单 #{task.Id}《{task.Title}》申请扩大修改范围（申请 #{pending.Id}）：{string.Join("、", normalizedNew.Take(6))}；原因：{reason.Trim()}");
+        _notifier.NotifyChanged($"task_scope_pending:{taskId}");
+        return (pending, false, []);
+    }
+
+    public (TaskScopeRevision Revision, IReadOnlyList<string> NewlyAddedPaths) ApproveExpandScope(
+        long taskId,
+        long? pendingRevisionId = null,
+        IReadOnlyList<string>? paths = null,
+        string? reason = null,
+        string? approvalText = null,
+        string approvedBy = "user",
+        string approvalSource = "user:ui",
+        long? callerFromTaskId = null)
+    {
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        bool isUserChannel = string.Equals(approvalSource, "user:ui", StringComparison.OrdinalIgnoreCase);
+        if (!isUserChannel && !_config.AllowAgentSelfExpandScope)
+        {
+            if (callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
+            {
+                throw new InvalidOperationException("仓库未允许施工会话自批扩范围（AllowAgentSelfExpandScope=false），不能自批自身工单。");
+            }
+
+            if (string.IsNullOrWhiteSpace(approvalText))
+            {
+                throw new InvalidOperationException("通过 MCP 批准扩范围必须提供非空的 approvalText（审批依据/用户或父单裁决原文）。");
+            }
+        }
+
+        IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
+        TaskScopeRevision? targetPending = null;
+        if (pendingRevisionId.HasValue && pendingRevisionId.Value > 0)
+        {
+            targetPending = allRevisions.FirstOrDefault(r => r.Id == pendingRevisionId.Value)
+                ?? throw new KeyNotFoundException($"找不到范围申请记录 #{pendingRevisionId.Value}。");
+            if (targetPending.Status != Enum_ScopeRevisionStatus.Pending)
+            {
+                throw new InvalidOperationException($"范围记录 #{pendingRevisionId.Value} 当前状态为 {targetPending.Status}，不可重复审批。");
+            }
+        }
+        else if (paths is null || paths.Count == 0)
+        {
+            targetPending = allRevisions.LastOrDefault(r => r.Status == Enum_ScopeRevisionStatus.Pending);
+        }
+
+        List<string> pathsToAdd = paths is { Count: > 0 }
+            ? ValidateAndNormalizeScopePatterns(paths)
+            : targetPending?.AddedPaths ?? throw new ArgumentException("请指定 pendingRevisionId 或 paths。");
+
+        if (pathsToAdd.Count == 0)
+        {
+            throw new ArgumentException("批准的路径列表不能为空。");
+        }
+
+        EnsureNoExcludedIntersection(task, pathsToAdd);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, pathsToAdd, out List<string> addedPaths);
+        int nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
+        TaskScopeRevision resultRevision = null!;
+
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            task.AllowedScopes = cumulative;
+            task.CurrentScopeRevision = nextRev;
+            task.UpdatedAtUtc = now;
+            _taskRepository.UpdateTask(task);
+
+            if (targetPending is not null)
+            {
+                targetPending.Revision = nextRev;
+                targetPending.CumulativePaths = cumulative;
+                targetPending.ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim();
+                targetPending.ApprovalSource = approvalSource;
+                targetPending.ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? targetPending.Reason : approvalText.Trim();
+                if (!string.IsNullOrWhiteSpace(reason))
+                {
+                    targetPending.Reason = reason.Trim();
+                }
+                targetPending.Status = Enum_ScopeRevisionStatus.Approved;
+                _govRepository.UpdateScopeRevision(targetPending);
+                resultRevision = targetPending;
+            }
+            else
+            {
+                resultRevision = new TaskScopeRevision
+                {
+                    TaskId = taskId,
+                    Revision = nextRev,
+                    PlanVersionId = _govRepository.GetLatestPlanVersion(taskId)?.Id,
+                    AddedPaths = addedPaths.Count > 0 ? addedPaths : pathsToAdd,
+                    CumulativePaths = cumulative,
+                    ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim(),
+                    ApprovalSource = approvalSource,
+                    ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? (reason ?? "批准追加改动范围") : approvalText.Trim(),
+                    Reason = reason ?? "显式追加改动范围",
+                    Status = Enum_ScopeRevisionStatus.Approved,
+                    CreatedAtUtc = now
+                };
+                _govRepository.InsertScopeRevision(resultRevision);
+            }
+
+            _taskRepository.AppendEvent(
+                taskId,
+                Enum_EventKind.ScopeUpdated,
+                $"已批准扩大修改范围至 Rev.{nextRev}（审批方：{resultRevision.ApprovedBy} / {resultRevision.ApprovalSource}）",
+                string.Join(", ", resultRevision.AddedPaths));
+        });
+
+        _notifier.NotifyChanged($"task_scope_updated:{taskId}");
+        return (resultRevision, addedPaths);
+    }
+
+    public TaskReviewRecord RecordReview(
+        long taskId,
+        Enum_ReviewVerdict verdict,
+        string? baseRef,
+        string candidateFingerprint,
+        IReadOnlyDictionary<string, VcsFileEntry>? candidateFiles,
+        string? reportPath,
+        string? reportContent,
+        IReadOnlyList<string>? findings,
+        string reviewer,
+        string reviewerRole)
+    {
+        if (verdict == Enum_ReviewVerdict.None)
+        {
+            throw new ArgumentException("评审结论不能为 None（请使用 Passed / NeedsChanges / Blocked）。", nameof(verdict));
+        }
+
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        string? normalizedReportPath = string.IsNullOrWhiteSpace(reportPath) ? null : reportPath.Trim();
+        string? reportSha256 = null;
+        if (!string.IsNullOrWhiteSpace(reportContent))
+        {
+            string targetRel = !string.IsNullOrWhiteSpace(normalizedReportPath)
+                ? (_storageService.TryNormalizeTaskStoragePath(taskId, normalizedReportPath) ?? "review-report.md")
+                : "review-report.md";
+            _storageService.WriteTextDocument(taskId, targetRel, reportContent, "代码/产物评审报告");
+            normalizedReportPath = targetRel;
+            byte[] bytes = Encoding.UTF8.GetBytes(reportContent);
+            reportSha256 = ComputeBytesSha256(bytes);
+        }
+        else if (!string.IsNullOrWhiteSpace(normalizedReportPath))
+        {
+            string? storageRel = _storageService.TryNormalizeTaskStoragePath(taskId, normalizedReportPath);
+            if (!string.IsNullOrWhiteSpace(storageRel))
+            {
+                string full = TaskAttachmentService.ResolvePathWithinTaskDir(
+                    _storageService.GetTaskStorageDir(taskId, createIfMissing: false),
+                    storageRel);
+                if (File.Exists(full))
+                {
+                    reportSha256 = ComputeFileSha256(full);
+                    normalizedReportPath = storageRel;
+                }
+            }
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        TaskReviewRecord record = new()
+        {
+            TaskId = taskId,
+            ScopeRevision = task.CurrentScopeRevision,
+            BaseRef = string.IsNullOrWhiteSpace(baseRef) ? task.BaselineCommitHash : baseRef.Trim(),
+            CandidateFingerprint = candidateFingerprint,
+            CandidateFiles = candidateFiles is null
+                ? new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, VcsFileEntry>(candidateFiles, StringComparer.OrdinalIgnoreCase),
+            PlanSha256 = task.CurrentPlanSha256,
+            Verdict = verdict,
+            ReportPath = normalizedReportPath,
+            ReportSha256 = reportSha256,
+            Reviewer = string.IsNullOrWhiteSpace(reviewer) ? "agent" : reviewer.Trim(),
+            ReviewerRole = string.IsNullOrWhiteSpace(reviewerRole) ? "agent" : reviewerRole.Trim(),
+            Findings = findings?.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f.Trim()).ToList() ?? [],
+            ReviewedAtUtc = now
+        };
+
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            _govRepository.InsertReview(record);
+            task.LatestReviewVerdict = verdict;
+            task.LatestReviewCandidateHash = candidateFingerprint;
+            task.UpdatedAtUtc = now;
+            _taskRepository.UpdateTask(task);
+            _taskRepository.AppendEvent(
+                taskId,
+                Enum_EventKind.ReviewRecorded,
+                $"已记录评审结论：{verdict}（角色：{record.ReviewerRole}，候选指纹：{candidateFingerprint[..Math.Min(12, candidateFingerprint.Length)]}）",
+                normalizedReportPath);
+        });
+
+        _notifier.NotifyChanged($"task_review_recorded:{taskId}");
+        return record;
+    }
+
+    public void ValidateReviewForSubmit(TaskItem task, string currentCandidateFingerprint)
+    {
+        if (_config.ReviewPolicy == Enum_ReviewPolicy.None)
+        {
+            return;
+        }
+
+        TaskReviewRecord? latest = _govRepository.GetLatestReview(task.Id);
+        if (latest is null)
+        {
+            throw new GovernanceGateException(
+                "REVIEW_REQUIRED",
+                task.Id,
+                $"仓库评审策略为 {_config.ReviewPolicy}，工单 #{task.Id} 交卷前必须先完成评审并记录通过结论。",
+                candidateFingerprint: currentCandidateFingerprint,
+                suggestedActions: [$"board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"Passed\")"]);
+        }
+
+        if (latest.Verdict != Enum_ReviewVerdict.Passed)
+        {
+            throw new GovernanceGateException(
+                "REVIEW_NOT_PASSED",
+                task.Id,
+                $"工单 #{task.Id} 最近评审结论为 {latest.Verdict}（非 Passed），不能交卷。",
+                candidateFingerprint: currentCandidateFingerprint,
+                suggestedActions: [$"修复评审意见后重新调用 board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"Passed\")"]);
+        }
+
+        if (!string.Equals(latest.CandidateFingerprint, currentCandidateFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            string reviewedShort = latest.CandidateFingerprint[..Math.Min(12, latest.CandidateFingerprint.Length)];
+            string currentShort = currentCandidateFingerprint[..Math.Min(12, currentCandidateFingerprint.Length)];
+            throw new GovernanceGateException(
+                "REVIEW_STALE",
+                task.Id,
+                $"工单 #{task.Id} 在评审通过后出现了新改动，旧评审已失效（已评审指纹 {reviewedShort}，当前指纹 {currentShort}），请针对最新候选版本重新评审。",
+                candidateFingerprint: currentCandidateFingerprint,
+                suggestedActions: [$"board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"Passed\")"]);
+        }
+
+        if (_config.ReviewPolicy == Enum_ReviewPolicy.RequiredHuman &&
+            !string.Equals(latest.ReviewerRole, "user", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new GovernanceGateException(
+                "HUMAN_REVIEW_REQUIRED",
+                task.Id,
+                $"仓库要求必须由人工签发评审通过结论（RequiredHuman），当前最新评审角色为 {latest.ReviewerRole}。",
+                candidateFingerprint: currentCandidateFingerprint,
+                suggestedActions: ["请在看板界面由人工确认评审通过"]);
+        }
+    }
+
+    public TaskRoundRecord RecordSubmittedCandidate(
+        TaskItem task,
+        VcsCandidateSnapshot candidate,
+        IReadOnlyList<string>? unresolved = null)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        IReadOnlyList<TaskRoundRecord> rounds = _govRepository.GetRounds(task.Id);
+        int nextRound = (rounds.Count > 0 ? rounds.Max(r => r.RoundNumber) : 0) + 1;
+        TaskRoundRecord round = new()
+        {
+            TaskId = task.Id,
+            RoundNumber = nextRound,
+            TriggerEvent = "SubmittedForDelivery",
+            PlanVersion = task.CurrentPlanVersion,
+            ScopeRevision = task.CurrentScopeRevision,
+            CandidateFingerprint = candidate.Fingerprint,
+            SubmittedBaselineId = candidate.BaselineId,
+            SubmittedCandidateFiles = new Dictionary<string, VcsFileEntry>(candidate.Files, StringComparer.OrdinalIgnoreCase),
+            OutOfScopeCount = 0,
+            ReviewVerdict = task.LatestReviewVerdict,
+            Unresolved = unresolved?.Where(u => !string.IsNullOrWhiteSpace(u)).Select(u => u.Trim()).ToList() ?? [],
+            OpenedAtUtc = now
+        };
+        _govRepository.InsertOrUpdateRound(round);
+        return round;
+    }
+
+    public TaskDeliveredChangeSet RecordDeliveredChangeSet(
+        TaskItem task,
+        Enum_VcsKind vcsKind,
+        VcsApplyResult applyResult,
+        VcsCandidateSnapshot? submittedCandidate)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string note = applyResult.AutoMergedFiles.Count > 0
+            ? $"主干并行推进触发 Git 自动三方合并 {applyResult.AutoMergedFiles.Count} 个文件：{string.Join("、", applyResult.AutoMergedFiles.Take(6))}"
+            : "交付文件哈希校验与交卷候选版本完全一致。";
+
+        TaskDeliveredChangeSet record = new()
+        {
+            TaskId = task.Id,
+            VcsKind = vcsKind,
+            BaselineId = task.BaselineCommitHash ?? submittedCandidate?.BaselineId,
+            DeliveredRef = applyResult.DeliveredRef ?? string.Empty,
+            TreeOrManifestHash = applyResult.TreeOrManifestHash ?? string.Empty,
+            Files = new Dictionary<string, VcsFileEntry>(applyResult.DeliveredFiles, StringComparer.OrdinalIgnoreCase),
+            SubmittedFiles = submittedCandidate is not null
+                ? new Dictionary<string, VcsFileEntry>(submittedCandidate.Files, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase),
+            AutoMergedFiles = [.. applyResult.AutoMergedFiles],
+            ByteVerified = true,
+            VerificationNote = note,
+            DeliveredAtUtc = now
+        };
+
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            _govRepository.InsertDeliveredChangeSet(record);
+            _taskRepository.AppendEvent(
+                task.Id,
+                Enum_EventKind.DeliveryVerified,
+                $"已完成交付字节校验（共 {record.Files.Count} 个文件，引用：{record.DeliveredRef[..Math.Min(12, record.DeliveredRef.Length)]}）。",
+                note);
+
+            TaskRoundRecord? latestRound = _govRepository.GetLatestRound(task.Id);
+            if (latestRound is not null && latestRound.ClosedAtUtc is null)
+            {
+                latestRound.DeliveredRef = record.DeliveredRef;
+                latestRound.ClosedAtUtc = now;
+                _govRepository.InsertOrUpdateRound(latestRound);
+            }
+        });
+
+        return record;
+    }
+
+    public void RecordDeliveryMismatch(TaskItem task, string reason, string? detail = null)
+    {
+        _taskRepository.AppendEvent(task.Id, Enum_EventKind.DeliveryMismatch, reason, detail);
+        NotifyParentEscalation(task, $"子工单 #{task.Id}《{task.Title}》交付校验失败：{reason}");
+    }
+
+    public TaskRoundRecord? GetLatestSubmittedRound(long taskId)
+    {
+        return _govRepository.GetRounds(taskId)
+            .FirstOrDefault(r => !string.IsNullOrWhiteSpace(r.CandidateFingerprint) &&
+                                 string.Equals(r.TriggerEvent, "SubmittedForDelivery", StringComparison.Ordinal));
+    }
+
+    public void NotifyParentEscalation(TaskItem childTask, string message)
+    {
+        if (!childTask.ParentTaskId.HasValue || _messageService is null || string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        long parentId = childTask.ParentTaskId.Value;
+        try
+        {
+            IReadOnlyList<TaskMessage> unread = _messageService.GetMessages(parentId, unreadOnly: true);
+            string trimmed = message.Trim();
+            if (unread.Any(m => m.FromTaskId == childTask.Id && string.Equals(m.Content, trimmed, StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            _messageService.SendMessage(parentId, new SendTaskMessageRequest
+            {
+                FromTaskId = childTask.Id,
+                SenderRole = Enum_MessageSenderRole.System,
+                Kind = Enum_MessageKind.Notice,
+                Content = trimmed
+            });
+        }
+        catch
+        {
+            // 父单不存在或写入失败时不阻断主流程。
+        }
+    }
+
+    public TaskGovernanceDetail GetGovernanceDetail(long taskId)
+    {
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        IReadOnlyList<TaskPlanVersion> planVersions = _govRepository.GetPlanVersions(taskId);
+        IReadOnlyList<TaskScopeRevision> scopeRevisions = _govRepository.GetScopeRevisions(taskId);
+        IReadOnlyList<TaskReviewRecord> reviews = _govRepository.GetReviews(taskId);
+        TaskDeliveredChangeSet? latestDelivery = _govRepository.GetLatestDeliveredChangeSet(taskId);
+        IReadOnlyList<TaskRoundRecord> rounds = _govRepository.GetRounds(taskId);
+
+        return new TaskGovernanceDetail
+        {
+            TaskId = taskId,
+            ScopeEnforcement = _config.ScopeEnforcement,
+            ReviewPolicy = _config.ReviewPolicy,
+            AllowAgentSelfExpandScope = _config.AllowAgentSelfExpandScope,
+            LatestPlanVersion = planVersions.FirstOrDefault(),
+            PlanVersions = planVersions,
+            CumulativeAllowedScopes = [.. task.AllowedScopes],
+            ExcludedScopes = [.. task.ExcludedScopes],
+            ScopeRevisions = scopeRevisions,
+            LatestReview = reviews.FirstOrDefault(),
+            Reviews = reviews,
+            LatestDelivery = latestDelivery,
+            Rounds = rounds
+        };
+    }
+
+    public TaskGovernanceSummary BuildCompactSummary(TaskItem task, string? currentCandidateFingerprint = null)
+    {
+        TaskReviewRecord? latestReview = _govRepository.GetLatestReview(task.Id);
+        bool stale = latestReview is not null &&
+            !string.IsNullOrWhiteSpace(currentCandidateFingerprint) &&
+            !string.Equals(latestReview.CandidateFingerprint, currentCandidateFingerprint, StringComparison.OrdinalIgnoreCase);
+
+        IReadOnlyDictionary<long, int> pendingMap = _govRepository.GetPendingExpandCountsByTask();
+        pendingMap.TryGetValue(task.Id, out int pendingCount);
+        TaskDeliveredChangeSet? delivery = _govRepository.GetLatestDeliveredChangeSet(task.Id);
+
+        return new TaskGovernanceSummary
+        {
+            PlanVersion = task.CurrentPlanVersion,
+            PlanSha256 = task.CurrentPlanSha256,
+            ScopeRevision = task.CurrentScopeRevision,
+            AllowedScopeCount = task.AllowedScopes.Count,
+            ExcludedScopeCount = task.ExcludedScopes.Count,
+            PendingExpandCount = pendingCount,
+            LatestReviewVerdict = task.LatestReviewVerdict,
+            LatestReviewStale = stale,
+            DeliveredByteVerified = delivery?.ByteVerified ?? false
+        };
+    }
+
+    private void UpdateLatestRoundOutOfScopeCount(TaskItem task, int count, string? candidateFingerprint)
+    {
+        TaskRoundRecord? latest = _govRepository.GetLatestRound(task.Id);
+        if (latest is not null && latest.ClosedAtUtc is null)
+        {
+            latest.OutOfScopeCount = count;
+            if (!string.IsNullOrWhiteSpace(candidateFingerprint))
+            {
+                latest.CandidateFingerprint = candidateFingerprint;
+            }
+            _govRepository.InsertOrUpdateRound(latest);
+        }
+    }
+
+    private int GetMaxRevisionNumber(long taskId)
+    {
+        IReadOnlyList<TaskScopeRevision> revisions = _govRepository.GetScopeRevisions(taskId);
+        return revisions.Count > 0 ? revisions.Max(r => r.Revision) : 0;
+    }
+
+    private static void EnsureNoExcludedIntersection(TaskItem task, IReadOnlyList<string> candidatePatterns)
+    {
+        if (task.ExcludedScopes.Count == 0)
+        {
+            return;
+        }
+
+        ScopeRuleSetProxy excludedCheck = new(task.ExcludedScopes);
+        List<string> hits = [];
+        foreach (string pattern in candidatePatterns)
+        {
+            string probe = pattern.TrimEnd('/');
+            if (excludedCheck.Matches(probe) ||
+                task.ExcludedScopes.Any(ex => string.Equals(
+                    ScopePathMatcher.NormalizePath(ex, allowTrailingSlash: true),
+                    ScopePathMatcher.NormalizePath(pattern, allowTrailingSlash: true),
+                    StringComparison.OrdinalIgnoreCase)))
+            {
+                hits.Add(pattern);
+            }
+        }
+
+        if (hits.Count > 0)
+        {
+            throw new GovernanceGateException(
+                "EXCLUDED_SCOPE_FORBIDDEN",
+                task.Id,
+                $"申请的路径与已排除黑名单（ExcludedScopes）冲突，不允许扩范围：{string.Join("、", hits)}",
+                excludedViolations: hits);
+        }
+    }
+
+    private static List<string> MergeCumulativePaths(
+        IReadOnlyList<string> existing,
+        IReadOnlyList<string> additions,
+        out List<string> newlyAdded)
+    {
+        List<string> cumulative = new(existing.Count + additions.Count);
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        newlyAdded = [];
+
+        foreach (string item in existing)
+        {
+            string norm = ScopePathMatcher.NormalizePath(item, allowTrailingSlash: true);
+            if (!string.IsNullOrWhiteSpace(norm) && seen.Add(norm))
+            {
+                cumulative.Add(norm);
+            }
+        }
+
+        foreach (string item in additions)
+        {
+            string norm = ScopePathMatcher.NormalizePath(item, allowTrailingSlash: true);
+            if (!string.IsNullOrWhiteSpace(norm) && seen.Add(norm))
+            {
+                cumulative.Add(norm);
+                newlyAdded.Add(norm);
+            }
+        }
+
+        return cumulative;
+    }
+
+    private sealed class ScopeRuleSetProxy(IReadOnlyList<string> patterns)
+    {
+        private readonly ScopePathMatcher.ScopeRuleSet _rules = ScopePathMatcher.Compile(patterns);
+        public bool Matches(string normalizedPath) => _rules.IsMatch(normalizedPath);
+    }
+}

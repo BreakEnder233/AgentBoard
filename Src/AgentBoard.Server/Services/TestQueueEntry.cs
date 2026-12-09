@@ -1,4 +1,5 @@
 using System.Text;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -23,6 +24,7 @@ internal sealed class TestQueueEntry
     public int Priority { get; }
     public IReadOnlyList<TestRunStepSpec> Steps { get; private set; }
     public bool StepsExpanded { get; private set; }
+    public IReadOnlyList<StepLabelRule>? StepLabelRules { get; }
     public DateTimeOffset EnqueuedAtUtc { get; }
     public bool IsExternalSlotLease { get; }
     public TaskCompletionSource<bool>? SlotGrantedTcs { get; }
@@ -77,7 +79,8 @@ internal sealed class TestQueueEntry
         DateTimeOffset enqueuedAtUtc,
         bool isExternalSlotLease = false,
         string? testTarget = null,
-        bool stepsExpanded = false)
+        bool stepsExpanded = false,
+        IReadOnlyList<StepLabelRule>? stepLabelRules = null)
     {
         RunId = runId;
         SpanRunId = runId;
@@ -91,6 +94,7 @@ internal sealed class TestQueueEntry
         Priority = priority;
         Steps = steps;
         StepsExpanded = stepsExpanded;
+        StepLabelRules = stepLabelRules;
         TotalStepCount = steps.Count;
         EnqueuedAtUtc = enqueuedAtUtc;
         IsExternalSlotLease = isExternalSlotLease;
@@ -335,7 +339,7 @@ internal sealed class TestQueueEntry
             {
                 Index = i + 1,
                 Command = cmd,
-                ShortLabel = TestStepLabelHelper.BuildShortLabel(cmd),
+                ShortLabel = TestStepLabelHelper.BuildShortLabel(cmd, StepLabelRules),
                 Status = stepStatus,
                 ActualDurationMs = done?.DurationMs,
                 EstimatedDurationMs = estMs,

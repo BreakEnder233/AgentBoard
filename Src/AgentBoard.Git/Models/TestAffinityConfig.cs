@@ -1,14 +1,26 @@
 namespace AgentBoard.Git.Models;
 
 /// <summary>
-/// 从 Tools/Testing/TestAffinity.json 加载的目录亲和与 Server.Hosting 子域映射配置。
+/// 从仓库配置指定的 Affinity JSON 文件加载的通用映射节集合。
 /// </summary>
 public sealed class TestAffinityConfig
 {
-    public IReadOnlyDictionary<string, string[]> CoreSubdirAliases { get; init; } =
-        new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, IReadOnlyDictionary<string, string[]>> AliasSections { get; init; } =
+        new Dictionary<string, IReadOnlyDictionary<string, string[]>>(StringComparer.OrdinalIgnoreCase);
 
-    public IReadOnlyDictionary<string, string[]> ServerHostingSubdirAliases { get; init; } =
+    public IReadOnlyDictionary<string, string[]> GetSection(string? sectionName)
+    {
+        if (string.IsNullOrWhiteSpace(sectionName))
+        {
+            return EmptySection;
+        }
+
+        return AliasSections.TryGetValue(sectionName.Trim(), out IReadOnlyDictionary<string, string[]>? section)
+            ? section
+            : EmptySection;
+    }
+
+    private static readonly IReadOnlyDictionary<string, string[]> EmptySection =
         new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
     public static TestAffinityConfig Empty { get; } = new();

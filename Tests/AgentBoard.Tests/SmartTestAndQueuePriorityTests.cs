@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -39,16 +41,34 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         }
     }
 
+    private static SmartTestConfig LoadSampleSmartTestConfig()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestData", "SampleGalaxyBoxSmartTest.json");
+        JsonSerializerOptions options = new()
+        {
+            PropertyNameCaseInsensitive = true,
+            Converters = { new JsonStringEnumConverter() }
+        };
+        return JsonSerializer.Deserialize<SmartTestConfig>(File.ReadAllText(path), options)!;
+    }
+
     [Fact]
     public void SmartExpander_DocsAndGodotOnlyChanges_SkipsCoreTests()
     {
         string[] knownDirs = ["Rpg", "Server", "Net", "Content", "Physics"];
-        Dictionary<string, string[]> aliases = new() { ["Items"] = ["Server"] };
+        TestAffinityConfig affinity = new()
+        {
+            AliasSections = new Dictionary<string, IReadOnlyDictionary<string, string[]>>
+            {
+                ["aliases"] = new Dictionary<string, string[]> { ["Items"] = ["Server"] }
+            }
+        };
 
         List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Docs/DESIGN.md", "Godot/galaxy-box/scripts/Hud.cs"],
+            LoadSampleSmartTestConfig(),
             knownDirs,
-            aliases,
+            affinity,
             workingDirectory: null,
             forceFullSharded: false);
 
@@ -59,12 +79,19 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
     public void SmartExpander_LocalCoreModuleChange_SelectsOnlyAffectedDirsWithoutServer()
     {
         string[] knownDirs = ["Rpg", "Server", "Net", "Content", "Physics"];
-        Dictionary<string, string[]> aliases = new() { ["Items"] = ["Server"] };
+        TestAffinityConfig affinity = new()
+        {
+            AliasSections = new Dictionary<string, IReadOnlyDictionary<string, string[]>>
+            {
+                ["aliases"] = new Dictionary<string, string[]> { ["Items"] = ["Server"] }
+            }
+        };
 
         List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Core/Rpg/QuestService.cs", "Docs/Core/Rpg/README.md"],
+            LoadSampleSmartTestConfig(),
             knownDirs,
-            aliases,
+            affinity,
             workingDirectory: null,
             forceFullSharded: false);
 
@@ -83,8 +110,9 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         string[] knownDirs = ["Rpg", "Server", "Net"];
         List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/tests/GalaxyBox.Core.Tests/Server/ServerHostGravityTests.cs"],
+            LoadSampleSmartTestConfig(),
             knownDirs,
-            new Dictionary<string, string[]>(),
+            TestAffinityConfig.Empty,
             workingDirectory: null,
             forceFullSharded: false);
 
@@ -98,8 +126,9 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
         string[] knownDirs = ["Rpg", "Server", "Net", "Content", "Physics"];
         List<ExpandedVerifyStep> steps = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
+            LoadSampleSmartTestConfig(),
             knownDirs,
-            new Dictionary<string, string[]>(),
+            TestAffinityConfig.Empty,
             workingDirectory: null,
             forceFullSharded: false);
 
@@ -245,7 +274,8 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
             RepositoryRoot = _tempDir,
             DataDirectory = _tempDir,
             MaxConcurrentTestRuns = 1,
-            VerifyCommands = [.. verifyCommands]
+            VerifyCommands = [.. verifyCommands],
+            SmartTest = LoadSampleSmartTestConfig()
         };
         SqliteTaskRepository taskRepo = new(_dbPath);
         taskRepo.Initialize();
@@ -329,9 +359,9 @@ public sealed class SmartTestAndQueuePriorityTests : IDisposable
             TimeSpan timeout,
             CancellationToken cancellationToken)
         {
-            string output = arguments.Count > 0 && arguments[0] == "status"
+            string output = arguments.Contains("status", StringComparer.OrdinalIgnoreCase)
                 ? string.Empty
-                : arguments.Count > 0 && arguments[0] == "diff"
+                : arguments.Contains("diff", StringComparer.OrdinalIgnoreCase)
                     ? GitDiffOutput
                     : "mock-hash";
             return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = output });

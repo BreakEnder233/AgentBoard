@@ -1,0 +1,373 @@
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
+using AgentBoard.Git.Constants;
+using AgentBoard.Git.Models;
+using AgentBoard.Git.Services;
+
+namespace AgentBoard.Git.Vcs;
+
+/// <summary>
+/// Git 仓库的 VCS 中立层适配器：复用既有 <see cref="IGitWorkspaceManager"/>（Worktree 池与合并锁不变），
+/// 补充候选版本哈希采集（工作区实读防 CRLF 偏差）与变基后推送前字节/范围双门禁。
+/// </summary>
+public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
+{
+    private readonly IGitWorkspaceManager _gitManager;
+    private readonly BoardProjectConfig _config;
+    private readonly IProcessRunner _processRunner;
+
+    public GitVcsWorkspaceProvider(
+        IGitWorkspaceManager gitManager,
+        BoardProjectConfig config,
+        IProcessRunner processRunner)
+    {
+        _gitManager = gitManager;
+        _config = config;
+        _processRunner = processRunner;
+    }
+
+    public VcsCapabilities Capabilities => VcsCapabilities.GitDefault;
+
+    public IGitWorkspaceManager GitManager => _gitManager;
+
+    public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken)
+    {
+        return _gitManager.GetBaseBranchHeadHashAsync(refreshRemote, cancellationToken);
+    }
+
+    public async Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
+        return new VcsWorkspaceLease
+        {
+            WorkspacePath = lease.WorktreePath,
+            BaselineId = lease.BaseCommitHash,
+            BranchName = lease.BranchName
+        };
+    }
+
+    public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
+    {
+        return _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch, cancellationToken);
+    }
+
+    public async Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(task.BranchName) || string.IsNullOrWhiteSpace(_config.RepositoryRoot))
+        {
+            return null;
+        }
+
+        string? baseRef = await GitTaskChangedPathsCollector.ResolveLocalBaseRefAsync(_processRunner, _config, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(baseRef))
+        {
+            return null;
+        }
+
+        HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
+        CommandExecutionResult diffRes = await RunGitAsync(
+            ["-c", "core.quotepath=false", "diff", "--name-status", "--no-renames", $"{baseRef}...{task.BranchName.Trim()}"],
+            _config.RepositoryRoot,
+            cancellationToken).ConfigureAwait(false);
+        if (!diffRes.Succeeded)
+        {
+            return await _gitManager.GetTaskChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (string rawLine in diffRes.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            int tab = rawLine.IndexOf('\t');
+            string pathPart = tab >= 0 ? rawLine[(tab + 1)..] : rawLine;
+            string norm = ScopePathMatcher.NormalizePath(pathPart.Trim('"'));
+            if (!string.IsNullOrEmpty(norm))
+            {
+                paths.Add(norm);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath))
+        {
+            CommandExecutionResult statusRes = await RunGitAsync(
+                ["-c", "core.quotepath=false", "status", "--porcelain"],
+                task.WorktreePath,
+                cancellationToken).ConfigureAwait(false);
+            if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))
+            {
+                AddPorcelainPaths(paths, statusRes.StandardOutput);
+            }
+        }
+
+        return paths;
+    }
+
+    public async Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        List<string> dirtyFiles = [];
+        bool isClean = true;
+        string workDir = !string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath)
+            ? task.WorktreePath
+            : _config.RepositoryRoot;
+
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath))
+        {
+            CommandExecutionResult statusRes = await RunGitAsync(
+                ["-c", "core.quotepath=false", "status", "--porcelain"],
+                task.WorktreePath,
+                cancellationToken).ConfigureAwait(false);
+            if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))
+            {
+                dirtyFiles = statusRes.StandardOutput
+                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                    .Select(line => line.TrimEnd())
+                    .ToList();
+                isClean = dirtyFiles.Count == 0;
+            }
+        }
+
+        string branchOrHead = string.IsNullOrWhiteSpace(task.BranchName) ? "HEAD" : task.BranchName.Trim();
+        CommandExecutionResult commitRes = await RunGitAsync(["rev-parse", branchOrHead], workDir, cancellationToken).ConfigureAwait(false);
+        CommandExecutionResult treeRes = await RunGitAsync(["rev-parse", $"{branchOrHead}^{{tree}}"], workDir, cancellationToken).ConfigureAwait(false);
+        string commitHash = commitRes.Succeeded ? commitRes.StandardOutput.Trim() : string.Empty;
+        string treeHash = treeRes.Succeeded ? treeRes.StandardOutput.Trim() : commitHash;
+
+        string? localBaseRef = await GitTaskChangedPathsCollector.ResolveLocalBaseRefAsync(_processRunner, _config, cancellationToken).ConfigureAwait(false);
+        string? baseRef = !string.IsNullOrWhiteSpace(localBaseRef)
+            ? localBaseRef
+            : task.BaselineCommitHash;
+
+        Dictionary<string, VcsFileEntry> files = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> changedPaths = new(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(baseRef) && !string.IsNullOrWhiteSpace(task.BranchName))
+        {
+            CommandExecutionResult diffRes = await RunGitAsync(
+                ["-c", "core.quotepath=false", "diff", "--name-status", "--no-renames", $"{baseRef}...{task.BranchName.Trim()}"],
+                _config.RepositoryRoot,
+                cancellationToken).ConfigureAwait(false);
+
+            List<(string RelPath, VcsFileChangeKind Kind, string FullPath)> toHash = [];
+            if (diffRes.Succeeded)
+            {
+                if (!string.IsNullOrWhiteSpace(diffRes.StandardOutput))
+                {
+                    foreach (string rawLine in diffRes.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int tab = rawLine.IndexOf('\t');
+                        if (tab <= 0)
+                        {
+                            continue;
+                        }
+
+                        string status = rawLine[..tab].Trim();
+                        string relPath = ScopePathMatcher.NormalizePath(rawLine[(tab + 1)..].Trim('"'));
+                        if (string.IsNullOrEmpty(relPath))
+                        {
+                            continue;
+                        }
+
+                        changedPaths.Add(relPath);
+                        VcsFileChangeKind kind = status.StartsWith("D", StringComparison.OrdinalIgnoreCase)
+                            ? VcsFileChangeKind.Deleted
+                            : (status.StartsWith("A", StringComparison.OrdinalIgnoreCase) ? VcsFileChangeKind.Added : VcsFileChangeKind.Modified);
+
+                        if (kind == VcsFileChangeKind.Deleted)
+                        {
+                            files[relPath] = new VcsFileEntry
+                            {
+                                RelativePath = relPath,
+                                ChangeKind = VcsFileChangeKind.Deleted,
+                                Sha256 = null,
+                                SizeBytes = 0
+                            };
+                        }
+                        else
+                        {
+                            string fullPath = Path.Combine(workDir, relPath.Replace('/', Path.DirectorySeparatorChar));
+                            toHash.Add((relPath, kind, fullPath));
+                        }
+                    }
+                }
+            }
+            else
+            {
+                IReadOnlySet<string>? fallbackPaths = await _gitManager.GetTaskChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
+                if (fallbackPaths is not null)
+                {
+                    foreach (string path in fallbackPaths)
+                    {
+                        string norm = ScopePathMatcher.NormalizePath(path);
+                        if (!string.IsNullOrEmpty(norm))
+                        {
+                            changedPaths.Add(norm);
+                            string fullPath = Path.Combine(workDir, norm.Replace('/', Path.DirectorySeparatorChar));
+                            toHash.Add((norm, File.Exists(fullPath) ? VcsFileChangeKind.Modified : VcsFileChangeKind.Deleted, fullPath));
+                        }
+                    }
+                }
+            }
+
+            if (toHash.Count > 0)
+            {
+                VcsFileEntry[] computed = new VcsFileEntry[toHash.Count];
+                Parallel.For(
+                    0,
+                    toHash.Count,
+                    new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken },
+                    i =>
+                    {
+                        var (relPath, kind, fullPath) = toHash[i];
+                        if (File.Exists(fullPath))
+                        {
+                            FileInfo fi = new(fullPath);
+                            computed[i] = new VcsFileEntry
+                            {
+                                RelativePath = relPath,
+                                ChangeKind = kind,
+                                Sha256 = TaskGovernanceService.ComputeFileSha256(fullPath),
+                                SizeBytes = fi.Length
+                            };
+                        }
+                        else
+                        {
+                            computed[i] = new VcsFileEntry
+                            {
+                                RelativePath = relPath,
+                                ChangeKind = VcsFileChangeKind.Deleted,
+                                Sha256 = null,
+                                SizeBytes = 0
+                            };
+                        }
+                    });
+                foreach (VcsFileEntry entry in computed)
+                {
+                    files[entry.RelativePath] = entry;
+                }
+            }
+        }
+
+        foreach (string dirty in dirtyFiles)
+        {
+            if (dirty.Length > 3)
+            {
+                AddPorcelainPaths(changedPaths, dirty);
+            }
+        }
+
+        return new VcsCandidateSnapshot
+        {
+            BaselineId = baseRef ?? string.Empty,
+            Fingerprint = treeHash,
+            CommitOrRevision = commitHash,
+            Files = files,
+            ChangedPaths = changedPaths,
+            IsClean = isClean,
+            DirtyFiles = dirtyFiles
+        };
+    }
+
+    public async Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+    {
+        string normalized = ScopePathMatcher.NormalizePath(relativePath);
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath))
+        {
+            string localPath = Path.Combine(task.WorktreePath, normalized.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(localPath))
+            {
+                return await File.ReadAllBytesAsync(localPath, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        string repoFile = Path.Combine(_config.RepositoryRoot, normalized.Replace('/', Path.DirectorySeparatorChar));
+        if (File.Exists(repoFile))
+        {
+            return await File.ReadAllBytesAsync(repoFile, cancellationToken).ConfigureAwait(false);
+        }
+
+        return null;
+    }
+
+    public async Task<VcsApplyResult> ApplyToBaselineAsync(
+        TaskItem task,
+        VcsCandidateSnapshot? expectedSubmittedCandidate,
+        Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+        CancellationToken cancellationToken)
+    {
+        MergeExecutionResult mergeResult = _gitManager is GitWorkspaceManager concreteManager
+            ? await concreteManager.RebaseVerifyAndMergeAsync(
+                task,
+                expectedSubmittedCandidate?.Fingerprint,
+                preCommitGuard,
+                cancellationToken).ConfigureAwait(false)
+            : await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
+
+        return new VcsApplyResult
+        {
+            Succeeded = mergeResult.Succeeded,
+            DeliveredRef = mergeResult.MergedCommitHash,
+            TreeOrManifestHash = mergeResult.MergedTreeHash ?? mergeResult.MergedCommitHash,
+            BaseHeadHash = mergeResult.BaseHeadHash,
+            DeliveredFiles = mergeResult.DeliveredFiles,
+            AutoMergedFiles = mergeResult.AutoMergedFiles,
+            FailureKind = mergeResult.FailureKind,
+            FailureReason = mergeResult.FailureReason,
+            OutputLog = mergeResult.OutputLog,
+            PushedToRemote = mergeResult.PushedToRemote,
+            LocalBaseBranchUpdated = mergeResult.LocalBaseBranchUpdated,
+            LocalBaseBranchSyncMessage = mergeResult.LocalBaseBranchSyncMessage
+        };
+    }
+
+    public async Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
+        {
+            return true;
+        }
+
+        CommandExecutionResult statusRes = await RunGitAsync(["status", "--porcelain"], task.WorktreePath, cancellationToken).ConfigureAwait(false);
+        return statusRes.Succeeded && string.IsNullOrWhiteSpace(statusRes.StandardOutput);
+    }
+
+    private Task<CommandExecutionResult> RunGitAsync(IReadOnlyList<string> args, string workingDir, CancellationToken cancellationToken)
+    {
+        return _processRunner.RunAsync(
+            GitConsts.GIT_EXECUTABLE,
+            args,
+            workingDir,
+            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            cancellationToken);
+    }
+
+    private static void AddPorcelainPaths(HashSet<string> paths, string output)
+    {
+        foreach (string rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawLine.Length <= 3)
+            {
+                continue;
+            }
+
+            string payload = rawLine[3..].Trim();
+            int renameIdx = payload.IndexOf(" -> ", StringComparison.Ordinal);
+            if (renameIdx >= 0)
+            {
+                string oldPath = ScopePathMatcher.NormalizePath(payload[..renameIdx].Trim('"'));
+                string newPath = ScopePathMatcher.NormalizePath(payload[(renameIdx + 4)..].Trim('"'));
+                if (!string.IsNullOrEmpty(oldPath)) paths.Add(oldPath);
+                if (!string.IsNullOrEmpty(newPath)) paths.Add(newPath);
+            }
+            else
+            {
+                string norm = ScopePathMatcher.NormalizePath(payload.Trim('"'));
+                if (!string.IsNullOrEmpty(norm)) paths.Add(norm);
+            }
+        }
+    }
+}

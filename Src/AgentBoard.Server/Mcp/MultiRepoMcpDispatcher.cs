@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Logging;
@@ -245,16 +246,34 @@ public sealed class MultiRepoMcpDispatcher
             {
                 string path = McpJsonArgReader.RequireString(args, "path");
                 bool isCreate = action == "create";
+                string? rawVcsKind = McpJsonArgReader.GetString(args, "vcsKind");
+                Enum_VcsKind? vcsKind = !string.IsNullOrWhiteSpace(rawVcsKind) && Enum.TryParse(rawVcsKind, true, out Enum_VcsKind parsedVcs)
+                    ? parsedVcs
+                    : null;
+                string? rawScopeMode = McpJsonArgReader.GetString(args, "scopeEnforcement");
+                Enum_ScopeEnforcementMode? scopeEnforcement = !string.IsNullOrWhiteSpace(rawScopeMode) && Enum.TryParse(rawScopeMode, true, out Enum_ScopeEnforcementMode parsedScope)
+                    ? parsedScope
+                    : null;
+                string? rawReviewPolicy = McpJsonArgReader.GetString(args, "reviewPolicy");
+                Enum_ReviewPolicy? reviewPolicy = !string.IsNullOrWhiteSpace(rawReviewPolicy) && Enum.TryParse(rawReviewPolicy, true, out Enum_ReviewPolicy parsedReview)
+                    ? parsedReview
+                    : null;
+                bool? allowAgentSelfExpandScope = McpJsonArgReader.GetBool(args, "allowAgentSelfExpandScope");
+
                 BoardRepositorySummary summary = await _repoManager.AddOrCreateRepositoryAsync(
                     path: path,
                     name: McpJsonArgReader.GetString(args, "name"),
                     baseBranch: McpJsonArgReader.GetString(args, "baseBranch"),
                     createDirectory: McpJsonArgReader.GetBool(args, "createDirectory") ?? isCreate,
-                    initializeGit: McpJsonArgReader.GetBool(args, "initializeGit") ?? isCreate,
+                    initializeGit: McpJsonArgReader.GetBool(args, "initializeGit") ?? (isCreate && vcsKind is null or Enum_VcsKind.Git),
                     createInitialCommit: McpJsonArgReader.GetBool(args, "createInitialCommit") ?? true,
                     activate: McpJsonArgReader.GetBool(args, "activate") ?? true,
                     requireWalkthrough: McpJsonArgReader.GetBool(args, "requireWalkthrough"),
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken,
+                    vcsKind: vcsKind,
+                    scopeEnforcement: scopeEnforcement,
+                    reviewPolicy: reviewPolicy,
+                    allowAgentSelfExpandScope: allowAgentSelfExpandScope).ConfigureAwait(false);
                 return new
                 {
                     repository = summary,
@@ -266,11 +285,30 @@ public sealed class MultiRepoMcpDispatcher
             case "update":
             {
                 string repoId = McpJsonArgReader.RequireString(args, "repoId");
-                BoardRepositorySummary updated = _repoManager.UpdateRepositorySettings(
+                string? rawVcsKind = McpJsonArgReader.GetString(args, "vcsKind");
+                Enum_VcsKind? vcsKind = !string.IsNullOrWhiteSpace(rawVcsKind) && Enum.TryParse(rawVcsKind, true, out Enum_VcsKind parsedVcs)
+                    ? parsedVcs
+                    : null;
+                string? rawScopeMode = McpJsonArgReader.GetString(args, "scopeEnforcement");
+                Enum_ScopeEnforcementMode? scopeEnforcement = !string.IsNullOrWhiteSpace(rawScopeMode) && Enum.TryParse(rawScopeMode, true, out Enum_ScopeEnforcementMode parsedScope)
+                    ? parsedScope
+                    : null;
+                string? rawReviewPolicy = McpJsonArgReader.GetString(args, "reviewPolicy");
+                Enum_ReviewPolicy? reviewPolicy = !string.IsNullOrWhiteSpace(rawReviewPolicy) && Enum.TryParse(rawReviewPolicy, true, out Enum_ReviewPolicy parsedReview)
+                    ? parsedReview
+                    : null;
+                bool? allowAgentSelfExpandScope = McpJsonArgReader.GetBool(args, "allowAgentSelfExpandScope");
+
+                BoardRepositorySummary updated = await _repoManager.UpdateRepositorySettingsAsync(
                     repoId: repoId,
                     requireWalkthrough: McpJsonArgReader.GetBool(args, "requireWalkthrough"),
                     name: McpJsonArgReader.GetString(args, "name"),
-                    baseBranch: McpJsonArgReader.GetString(args, "baseBranch"));
+                    baseBranch: McpJsonArgReader.GetString(args, "baseBranch"),
+                    vcsKind: vcsKind,
+                    scopeEnforcement: scopeEnforcement,
+                    reviewPolicy: reviewPolicy,
+                    allowAgentSelfExpandScope: allowAgentSelfExpandScope,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
                 return new
                 {
                     repository = updated,

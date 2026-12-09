@@ -1,3 +1,4 @@
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
@@ -5,219 +6,195 @@ using AgentBoard.Git.Models;
 namespace AgentBoard.Git.Services;
 
 /// <summary>
-/// GalaxyBox.Core.Tests 分片规划器：生成全量 9 分片或受影响目录分片，并按可用核预算规划物理与纯逻辑 2 路无重叠核配对。
+/// 配置驱动的测试套件分片规划器：支持多路逻辑分片、隔离维度拆分、串行组与无重叠物理核配对。
 /// </summary>
 public static class CoreTestShardPlanner
 {
-    private const string NON_SERVER_SHARD1_LABEL = "Logic 1/3 · Net/Client/Localization";
-    private const string NON_SERVER_SHARD2_LABEL = "Logic 2/3 · Content/Modding/Profiles/Generation";
-    private const string NON_SERVER_SHARD3_LABEL = "Logic 3/3 · 核心单测/存档/根测试兜底";
-    private const string PHYSICS_SHARD_LABEL = "Physics · 独占物理隔离";
-
-    private static readonly (string Label, string Filter)[] ServerBalancedShards =
-    [
-        (
-            "Server 1/5 (ServerHost[A-D])",
-            "(FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostA|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostB|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostC|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostD)&" +
-            $"{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}"
-        ),
-        (
-            "Server 2/5 (ServerHost[E-I])",
-            "(FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostE|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostF|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostG|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostH|" +
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHostI)&" +
-            $"{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}"
-        ),
-        (
-            "Server 3/5 (ServerHost[其他])",
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.ServerHost&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostA&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostB&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostC&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostD&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostE&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostF&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostG&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostH&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHostI&" +
-            $"{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}"
-        ),
-        (
-            "Server 4/5 (Server[E2E与跨域宿主])",
-            "(FullyQualifiedName~GalaxyBox.Core.Tests.Server.&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHost&" +
-            "(FullyQualifiedName~E2ETests|FullyQualifiedName~LocalServerHostTests|" +
-            "FullyQualifiedName~AccountPermissionsAndMultiCharTests|FullyQualifiedName~ServerPostProcessImpulseTests|" +
-            "FullyQualifiedName~AcceptanceTests)&" +
-            $"{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER})|" +
-            $"({SmartTestConsts.ISOLATION_SERVER_FILTER}&{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER})"
-        ),
-        (
-            "Server 5/5 (Server[其他常规])",
-            "FullyQualifiedName~GalaxyBox.Core.Tests.Server.&" +
-            "FullyQualifiedName!~GalaxyBox.Core.Tests.Server.ServerHost&" +
-            "FullyQualifiedName!~E2ETests&" +
-            "FullyQualifiedName!~LocalServerHostTests&" +
-            "FullyQualifiedName!~AccountPermissionsAndMultiCharTests&" +
-            "FullyQualifiedName!~ServerPostProcessImpulseTests&" +
-            "FullyQualifiedName!~AcceptanceTests&" +
-            $"{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}"
-        )
-    ];
-
     public static List<ExpandedVerifyStep> BuildFullShardedSteps(
-        HashSet<string> priorityDirs,
+        SuiteShardingConfig suiteConfig,
+        HashSet<string> prioritySuites,
         int effectiveCpuCores,
         int totalLogicalProcessors)
     {
-        string shard1Or = string.Join('|', SmartTestConsts.NON_SERVER_SHARD1_DIRS.Select(BuildDirFilter));
-        string shard1Filter = $"({shard1Or})&{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}";
+        SuiteRunnerConfig runner = suiteConfig.Runner;
+        IsolationDimensionConfig? iso = suiteConfig.IsolationDimension;
+        bool hasExclusiveTag = iso is not null && !string.IsNullOrWhiteSpace(iso.ExclusiveTagFilter);
+        bool hasSerialTag = iso is not null && !string.IsNullOrWhiteSpace(iso.SerialTagFilter);
 
-        string shard2Or = string.Join('|', SmartTestConsts.NON_SERVER_SHARD2_DIRS.Select(BuildDirFilter));
-        string shard2Filter = $"({shard2Or})&{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}";
+        string notExclusive = hasExclusiveTag ? iso!.NotExclusiveTagFilter : string.Empty;
+        string notSerial = hasSerialTag ? (iso!.NotSerialTagFilter ?? string.Empty) : string.Empty;
 
-        List<string> excludedFromCatchAll =
-        [
-            SmartTestConsts.SERVER_DIR_NAME,
-            .. SmartTestConsts.NON_SERVER_SHARD1_DIRS,
-            .. SmartTestConsts.NON_SERVER_SHARD2_DIRS
-        ];
-        string shard3Filter = string.Join('&', excludedFromCatchAll.Select(BuildDirExcludeFilter))
-            + $"&{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}";
-
-        ExpandedVerifyStep physicsStep = CreateCoreShardStep(
-            PHYSICS_SHARD_LABEL,
-            SmartTestConsts.ISOLATION_PHYSICS_FILTER,
-            Enum_TestParallelPolicy.StrictSingleThread);
-
-        ExpandedVerifyStep shard1Step = CreateCoreShardStep(
-            NON_SERVER_SHARD1_LABEL,
-            shard1Filter,
-            Enum_TestParallelPolicy.LogicFast);
-
-        ExpandedVerifyStep shard2Step = CreateCoreShardStep(
-            NON_SERVER_SHARD2_LABEL,
-            shard2Filter,
-            Enum_TestParallelPolicy.LogicFast);
-
-        ExpandedVerifyStep shard3Step = CreateCoreShardStep(
-            NON_SERVER_SHARD3_LABEL,
-            shard3Filter,
-            Enum_TestParallelPolicy.LogicFast);
-
-        List<(bool Prioritized, ExpandedVerifyStep Step)> remainingLogic =
-        [
-            (priorityDirs.Overlaps(SmartTestConsts.NON_SERVER_SHARD1_DIRS), shard1Step),
-            (priorityDirs.Overlaps(SmartTestConsts.NON_SERVER_SHARD2_DIRS), shard2Step)
-        ];
-
-        List<ExpandedVerifyStep> serverSteps = ServerBalancedShards
-            .Select(s => CreateCoreShardStep(s.Label, s.Filter, Enum_TestParallelPolicy.ServerSafe))
-            .ToList();
-
-        int budgetCores = ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors);
-        if (budgetCores >= ProcessPolicyConsts.MIN_PARALLEL_PAIR_BUDGET_CORES)
+        List<(bool Prioritized, bool PairWithExclusive, ExpandedVerifyStep Step)> logicSteps = [];
+        HashSet<string> explicitLogicSuites = new(StringComparer.OrdinalIgnoreCase);
+        if (iso is not null && !string.IsNullOrWhiteSpace(iso.SerialGroupSuite))
         {
-            (ExpandedVerifyStep pairedPhysics, ExpandedVerifyStep pairedLogic) = CreatePairedSteps(
-                physicsStep,
-                shard3Step,
-                budgetCores);
-
-            List<ExpandedVerifyStep> pairedOrder = [pairedPhysics, pairedLogic];
-            pairedOrder.AddRange(remainingLogic
-                .OrderByDescending(item => item.Prioritized ? 1 : 0)
-                .Select(item => item.Step));
-            pairedOrder.AddRange(serverSteps);
-            return LabelFullShards(pairedOrder);
+            explicitLogicSuites.Add(iso.SerialGroupSuite);
         }
 
-        // 低核预算模式下退化为严格串行，优先跑命中改动目录的纯逻辑分片。
-        List<(bool Prioritized, ExpandedVerifyStep Step)> allLogic =
-        [
-            .. remainingLogic,
-            (priorityDirs.Any(d => !excludedFromCatchAll.Contains(d, StringComparer.OrdinalIgnoreCase)), shard3Step)
-        ];
-        List<ExpandedVerifyStep> serialOrder = [physicsStep];
-        serialOrder.AddRange(allLogic
-            .OrderByDescending(item => item.Prioritized ? 1 : 0)
-            .Select(item => item.Step));
-        serialOrder.AddRange(serverSteps);
-        return LabelFullShards(serialOrder);
+        foreach (LogicShardConfig logicCfg in suiteConfig.LogicFullShards.Where(s => !s.CatchAll))
+        {
+            foreach (string s in logicCfg.Suites)
+            {
+                explicitLogicSuites.Add(s);
+            }
+        }
+
+        foreach (LogicShardConfig logicCfg in suiteConfig.LogicFullShards)
+        {
+            string baseClause;
+            bool isPrioritized;
+            if (logicCfg.CatchAll)
+            {
+                List<string> excludes = explicitLogicSuites
+                    .Select(s => BuildSuiteExcludeFilter(runner, s))
+                    .ToList();
+                baseClause = string.Join(runner.FilterAndJoiner, excludes);
+                isPrioritized = prioritySuites.Any(s => !explicitLogicSuites.Contains(s));
+            }
+            else
+            {
+                List<string> includes = logicCfg.Suites
+                    .Select(s => BuildSuiteFilter(runner, s))
+                    .ToList();
+                string joined = string.Join(runner.FilterJoiner, includes);
+                baseClause = includes.Count > 1 ? $"({joined})" : joined;
+                isPrioritized = prioritySuites.Overlaps(logicCfg.Suites);
+            }
+
+            string fullFilter = CombineAndFilters(runner.FilterAndJoiner, baseClause, notExclusive, notSerial);
+            ExpandedVerifyStep step = CreateSuiteStep(suiteConfig, logicCfg.Label, fullFilter, logicCfg.ParallelPolicy);
+            logicSteps.Add((isPrioritized, logicCfg.PairWithExclusive, step));
+        }
+
+        ExpandedVerifyStep? exclusiveStep = hasExclusiveTag
+            ? CreateSuiteStep(suiteConfig, iso!.ExclusiveLabel, iso.ExclusiveTagFilter, Enum_TestParallelPolicy.StrictSingleThread)
+            : null;
+
+        List<ExpandedVerifyStep> serialSteps = suiteConfig.SerialGroupShards
+            .Select(s => CreateSuiteStep(suiteConfig, s.Label, s.Filter, s.ParallelPolicy))
+            .ToList();
+
+        int pairIndex = logicSteps.FindIndex(item => item.PairWithExclusive);
+        if (pairIndex < 0 && logicSteps.Count > 0)
+        {
+            pairIndex = logicSteps.Count - 1;
+        }
+
+        int budgetCores = ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors);
+        List<ExpandedVerifyStep> ordered = [];
+
+        if (exclusiveStep is not null &&
+            pairIndex >= 0 &&
+            budgetCores >= suiteConfig.MinCoresForParallelPair)
+        {
+            ExpandedVerifyStep pairTarget = logicSteps[pairIndex].Step;
+            (ExpandedVerifyStep pairedExclusive, ExpandedVerifyStep pairedLogic) = CreatePairedSteps(
+                exclusiveStep,
+                pairTarget,
+                suiteConfig,
+                budgetCores);
+
+            ordered.Add(pairedExclusive);
+            ordered.Add(pairedLogic);
+            ordered.AddRange(logicSteps
+                .Where((_, idx) => idx != pairIndex)
+                .OrderByDescending(item => item.Prioritized ? 1 : 0)
+                .Select(item => item.Step));
+        }
+        else
+        {
+            if (exclusiveStep is not null)
+            {
+                ordered.Add(exclusiveStep);
+            }
+
+            ordered.AddRange(logicSteps
+                .OrderByDescending(item => item.Prioritized ? 1 : 0)
+                .Select(item => item.Step));
+        }
+
+        ordered.AddRange(serialSteps);
+        return LabelFullShards(suiteConfig, ordered);
     }
 
     public static List<ExpandedVerifyStep> BuildAffectedSteps(
+        SuiteShardingConfig suiteConfig,
         ChangedScopeClassification scope,
         int effectiveCpuCores,
         int totalLogicalProcessors)
     {
+        SuiteRunnerConfig runner = suiteConfig.Runner;
+        IsolationDimensionConfig? iso = suiteConfig.IsolationDimension;
         List<ExpandedVerifyStep> result = [];
 
-        if (scope.TestOnlyClassNames.Count > 0
-            && !scope.HasEngineSourceOrContentChange
-            && !scope.HasBroadTestSupportChange)
+        if (scope.TestOnlyClassNames.Count > 0 &&
+            !scope.HasSourceChange &&
+            !scope.HasBroadTestSupportChange)
         {
-            string classFilter = string.Join('|', scope.TestOnlyClassNames
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                .Select(name => $"FullyQualifiedName~{name}"));
+            string classFilter = string.Join(
+                runner.FilterJoiner,
+                scope.TestOnlyClassNames
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                    .Select(name => runner.ClassFilterTemplate.Replace("{className}", name, StringComparison.OrdinalIgnoreCase)));
             string label = scope.TestOnlyClassNames.Count <= 3
                 ? string.Join(", ", scope.TestOnlyClassNames.OrderBy(name => name, StringComparer.OrdinalIgnoreCase))
                 : $"{scope.TestOnlyClassNames.Count} 个变更测试类";
 
-            Enum_TestParallelPolicy classPolicy = ResolvePolicyForDirs(scope.SelectedDirs);
-            result.Add(CreateCoreShardStep($"定向测试 [{label}]", classFilter, classPolicy));
+            Enum_TestParallelPolicy classPolicy = ResolvePolicyForSuites(iso, scope.SelectedSuites);
+            result.Add(CreateSuiteStep(suiteConfig, $"定向测试 [{label}]", classFilter, classPolicy));
             return result;
         }
 
-        List<string> nonServerDirs = scope.SelectedDirs
-            .Where(dir => !string.Equals(dir, SmartTestConsts.SERVER_DIR_NAME, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(dir => dir, StringComparer.OrdinalIgnoreCase)
+        string? serialSuiteName = iso?.SerialGroupSuite;
+        List<string> nonSerialSuites = scope.SelectedSuites
+            .Where(s => string.IsNullOrWhiteSpace(serialSuiteName) || !string.Equals(s, serialSuiteName, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        bool includeServer = scope.SelectedDirs.Contains(SmartTestConsts.SERVER_DIR_NAME);
+        bool includeSerialGroup = !string.IsNullOrWhiteSpace(serialSuiteName) &&
+            scope.SelectedSuites.Contains(serialSuiteName) &&
+            suiteConfig.SerialGroupShards.Count > 0;
 
-        if (!includeServer)
+        if (!includeSerialGroup)
         {
-            if (nonServerDirs.Count > 0)
+            if (nonSerialSuites.Count > 0)
             {
-                List<string> clauses = nonServerDirs.Select(BuildDirFilter).ToList();
-                if (scope.HasEngineSourceOrContentChange)
+                List<string> clauses = nonSerialSuites.Select(s => BuildSuiteFilter(runner, s)).ToList();
+                if (scope.HasSourceChange && !string.IsNullOrWhiteSpace(runner.ArchitectureFilter))
                 {
-                    clauses.Add(SmartTestConsts.ARCHITECTURE_TESTS_FILTER);
+                    clauses.Add(runner.ArchitectureFilter);
                 }
 
-                // 未包含 Server 时不追加 Isolation!= 排除，确保受影响非 Server 目录内的物理/宿主测试 100% 零漏测。
-                Enum_TestParallelPolicy nonServerPolicy = ResolvePolicyForDirs(nonServerDirs);
-                result.Add(CreateCoreShardStep(
-                    $"受影响目录 [{FormatDirSummary(nonServerDirs)}]",
-                    string.Join('|', clauses),
-                    nonServerPolicy));
+                Enum_TestParallelPolicy policy = ResolvePolicyForSuites(iso, nonSerialSuites);
+                result.Add(CreateSuiteStep(
+                    suiteConfig,
+                    $"受影响目录 [{FormatSuiteSummary(nonSerialSuites)}]",
+                    string.Join(runner.FilterJoiner, clauses),
+                    policy));
             }
             return result;
         }
 
-        // 包含 Server 时，Server 5 个串行分片会排除 Isolation=Physics，因此必须把命中目录中的物理测试精准拆出。
-        ExpandedVerifyStep? physicsStep = BuildAffectedPhysicsStep(scope.SelectedDirs);
-        ExpandedVerifyStep? logicStep = BuildAffectedLogicStep(nonServerDirs, scope.HasEngineSourceOrContentChange);
+        ExpandedVerifyStep? exclusiveStep = BuildAffectedExclusiveStep(suiteConfig, scope.SelectedSuites);
+        ExpandedVerifyStep? logicStep = BuildAffectedLogicStep(suiteConfig, nonSerialSuites, scope.HasSourceChange);
 
         int budgetCores = ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors);
-        if (physicsStep is not null && logicStep is not null && budgetCores >= ProcessPolicyConsts.MIN_PARALLEL_PAIR_BUDGET_CORES)
+        if (exclusiveStep is not null &&
+            logicStep is not null &&
+            budgetCores >= suiteConfig.MinCoresForParallelPair)
         {
-            (ExpandedVerifyStep pairedPhysics, ExpandedVerifyStep pairedLogic) = CreatePairedSteps(
-                physicsStep,
+            (ExpandedVerifyStep pairedExclusive, ExpandedVerifyStep pairedLogic) = CreatePairedSteps(
+                exclusiveStep,
                 logicStep,
+                suiteConfig,
                 budgetCores);
-            result.Add(pairedPhysics);
+            result.Add(pairedExclusive);
             result.Add(pairedLogic);
         }
         else
         {
-            if (physicsStep is not null)
+            if (exclusiveStep is not null)
             {
-                result.Add(physicsStep);
+                result.Add(exclusiveStep);
             }
             if (logicStep is not null)
             {
@@ -225,68 +202,97 @@ public static class CoreTestShardPlanner
             }
         }
 
-        foreach ((string label, string filter) in ServerBalancedShards)
+        foreach (SerialShardConfig serialCfg in suiteConfig.SerialGroupShards)
         {
-            result.Add(CreateCoreShardStep(label, filter, Enum_TestParallelPolicy.ServerSafe));
+            result.Add(CreateSuiteStep(suiteConfig, serialCfg.Label, serialCfg.Filter, serialCfg.ParallelPolicy));
         }
 
         return result;
     }
 
-    public static bool IsCoreTestStep(ExpandedVerifyStep step)
+    public static bool IsCoreTestStep(ExpandedVerifyStep step, SuiteShardingConfig? suiteConfig = null)
     {
-        if (step.Arguments is { Count: > 1 } &&
-            string.Equals(step.Executable, GitConsts.DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(step.Arguments[0], SmartTestConsts.DOTNET_TEST_SUBCOMMAND, StringComparison.OrdinalIgnoreCase) &&
-            step.Arguments.Any(a => a.Contains(SmartTestConsts.CORE_TESTS_PROJECT_REL, StringComparison.OrdinalIgnoreCase)
-                || a.Contains(SmartTestConsts.ENGINE_SLN_REL, StringComparison.OrdinalIgnoreCase)))
+        if (!string.IsNullOrWhiteSpace(step.DisplayCommand) &&
+            (step.DisplayCommand.StartsWith("智能测试 [全量分片", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [受影响", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [定向测试", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [物理隔离", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [架构约束", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [Server", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [Logic", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [Physics", StringComparison.Ordinal) ||
+             step.DisplayCommand.StartsWith("智能测试 [", StringComparison.Ordinal)))
         {
-            return true;
+            if (suiteConfig is null)
+            {
+                return true;
+            }
         }
 
-        return !string.IsNullOrWhiteSpace(step.ShellCommand)
-            && step.ShellCommand.Contains(SmartTestConsts.CORE_TESTS_PROJECT_REL, StringComparison.OrdinalIgnoreCase);
+        if (suiteConfig is not null)
+        {
+            string? projectPath = suiteConfig.TestDiscovery.RequiredProjectPath;
+            if (!string.IsNullOrWhiteSpace(projectPath))
+            {
+                if (step.Arguments?.Any(a => a.Contains(projectPath, StringComparison.OrdinalIgnoreCase)) == true ||
+                    (!string.IsNullOrWhiteSpace(step.ShellCommand) && step.ShellCommand.Contains(projectPath, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(step.DisplayCommand) && step.DisplayCommand.Contains(projectPath, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return step.Arguments is { Count: > 1 } &&
+               string.Equals(step.Executable, GitConsts.DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(step.Arguments[0], SmartTestConsts.DOTNET_TEST_SUBCOMMAND, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static ExpandedVerifyStep? BuildAffectedPhysicsStep(HashSet<string> selectedDirs)
+    private static ExpandedVerifyStep? BuildAffectedExclusiveStep(
+        SuiteShardingConfig suiteConfig,
+        HashSet<string> selectedSuites)
     {
-        if (!selectedDirs.Overlaps(SmartTestConsts.PHYSICS_BEARING_DIRS))
+        IsolationDimensionConfig? iso = suiteConfig.IsolationDimension;
+        if (iso is null ||
+            string.IsNullOrWhiteSpace(iso.ExclusiveTagFilter) ||
+            !selectedSuites.Overlaps(iso.ExclusiveBearingSuites))
         {
             return null;
         }
 
-        if (selectedDirs.Contains(SmartTestConsts.PHYSICS_DIR_NAME)
-            || selectedDirs.Contains(SmartTestConsts.ENVIRONMENT_PHYSICS_DIR_NAME))
+        if (iso.FullExclusiveTriggerSuites.Count > 0 &&
+            selectedSuites.Any(s => iso.FullExclusiveTriggerSuites.Contains(s, StringComparer.OrdinalIgnoreCase)))
         {
-            return CreateCoreShardStep(
-                PHYSICS_SHARD_LABEL,
-                SmartTestConsts.ISOLATION_PHYSICS_FILTER,
-                Enum_TestParallelPolicy.StrictSingleThread);
+            return CreateSuiteStep(suiteConfig, iso.ExclusiveLabel, iso.ExclusiveTagFilter, Enum_TestParallelPolicy.StrictSingleThread);
         }
 
-        List<string> physicsDirs = selectedDirs
-            .Where(d => SmartTestConsts.PHYSICS_BEARING_DIRS.Contains(d, StringComparer.OrdinalIgnoreCase))
-            .OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
+        List<string> exclusiveSuites = selectedSuites
+            .Where(s => iso.ExclusiveBearingSuites.Contains(s, StringComparer.OrdinalIgnoreCase))
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        string dirOr = string.Join('|', physicsDirs.Select(BuildDirFilter));
-        string filter = physicsDirs.Count > 1
-            ? $"({dirOr})&{SmartTestConsts.ISOLATION_PHYSICS_FILTER}"
-            : $"{dirOr}&{SmartTestConsts.ISOLATION_PHYSICS_FILTER}";
+        string suiteOr = string.Join(suiteConfig.Runner.FilterJoiner, exclusiveSuites.Select(s => BuildSuiteFilter(suiteConfig.Runner, s)));
+        string filter = exclusiveSuites.Count > 1
+            ? $"({suiteOr}){suiteConfig.Runner.FilterAndJoiner}{iso.ExclusiveTagFilter}"
+            : $"{suiteOr}{suiteConfig.Runner.FilterAndJoiner}{iso.ExclusiveTagFilter}";
 
-        return CreateCoreShardStep(
-            $"物理隔离 [{FormatDirSummary(physicsDirs)}]",
+        return CreateSuiteStep(
+            suiteConfig,
+            $"物理隔离 [{FormatSuiteSummary(exclusiveSuites)}]",
             filter,
             Enum_TestParallelPolicy.StrictSingleThread);
     }
 
     private static ExpandedVerifyStep? BuildAffectedLogicStep(
-        List<string> nonServerDirs,
-        bool hasEngineSourceOrContentChange)
+        SuiteShardingConfig suiteConfig,
+        List<string> nonSerialSuites,
+        bool hasSourceChange)
     {
-        List<string> clauses = nonServerDirs.Select(BuildDirFilter).ToList();
-        if (hasEngineSourceOrContentChange)
+        SuiteRunnerConfig runner = suiteConfig.Runner;
+        IsolationDimensionConfig? iso = suiteConfig.IsolationDimension;
+        List<string> clauses = nonSerialSuites.Select(s => BuildSuiteFilter(runner, s)).ToList();
+        if (hasSourceChange && !string.IsNullOrWhiteSpace(runner.ArchitectureFilter))
         {
-            clauses.Add(SmartTestConsts.ARCHITECTURE_TESTS_FILTER);
+            clauses.Add(runner.ArchitectureFilter);
         }
 
         if (clauses.Count == 0)
@@ -294,36 +300,47 @@ public static class CoreTestShardPlanner
             return null;
         }
 
-        string dirFilter = clauses.Count > 1 ? $"({string.Join('|', clauses)})" : clauses[0];
-        string filter = $"{dirFilter}&{SmartTestConsts.ISOLATION_NOT_PHYSICS_FILTER}&{SmartTestConsts.ISOLATION_NOT_SERVER_FILTER}";
-        string label = nonServerDirs.Count > 0
-            ? $"受影响逻辑 [{FormatDirSummary(nonServerDirs)}]"
-            : "架构约束 [ArchitectureTests]";
+        string suiteFilter = clauses.Count > 1
+            ? $"({string.Join(runner.FilterJoiner, clauses)})"
+            : clauses[0];
+        string fullFilter = CombineAndFilters(
+            runner.FilterAndJoiner,
+            suiteFilter,
+            iso?.NotExclusiveTagFilter,
+            iso?.NotSerialTagFilter);
+        string label = nonSerialSuites.Count > 0
+            ? $"受影响逻辑 [{FormatSuiteSummary(nonSerialSuites)}]"
+            : $"架构约束 [{runner.ArchitectureLabel}]";
 
-        return CreateCoreShardStep(label, filter, Enum_TestParallelPolicy.LogicFast);
+        return CreateSuiteStep(suiteConfig, label, fullFilter, Enum_TestParallelPolicy.LogicFast);
     }
 
-    private static (ExpandedVerifyStep Physics, ExpandedVerifyStep Logic) CreatePairedSteps(
-        ExpandedVerifyStep physicsStep,
+    private static (ExpandedVerifyStep Exclusive, ExpandedVerifyStep Logic) CreatePairedSteps(
+        ExpandedVerifyStep exclusiveStep,
         ExpandedVerifyStep logicStep,
+        SuiteShardingConfig suiteConfig,
         int budgetCores)
     {
-        int logicCores = Math.Max(1, budgetCores - ProcessPolicyConsts.PHYSICS_PAIR_DEDICATED_CORES);
-        ExpandedVerifyStep pairedPhysics = CloneStepWithBatch(
-            physicsStep,
-            ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC,
+        int dedicatedCores = Math.Clamp(suiteConfig.ExclusivePairDedicatedCores, 1, Math.Max(1, budgetCores - 1));
+        int logicCores = Math.Max(1, budgetCores - dedicatedCores);
+        int exclusiveOffset = Math.Max(0, suiteConfig.ExclusivePairStartOffset);
+        int logicOffset = suiteConfig.LogicPairStartOffset > 0 ? suiteConfig.LogicPairStartOffset : exclusiveOffset + dedicatedCores;
+
+        ExpandedVerifyStep pairedExclusive = CloneStepWithBatch(
+            exclusiveStep,
+            suiteConfig.ParallelPairBatchId,
             Enum_TestParallelPolicy.StrictSingleThread,
-            ProcessPolicyConsts.PHYSICS_PAIR_DEDICATED_CORES,
-            ProcessPolicyConsts.PHYSICS_PAIR_START_OFFSET);
+            dedicatedCores,
+            exclusiveOffset);
 
         ExpandedVerifyStep pairedLogic = CloneStepWithBatch(
             logicStep,
-            ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC,
+            suiteConfig.ParallelPairBatchId,
             Enum_TestParallelPolicy.LogicFast,
             logicCores,
-            ProcessPolicyConsts.LOGIC_PAIR_START_OFFSET);
+            logicOffset);
 
-        return (pairedPhysics, pairedLogic);
+        return (pairedExclusive, pairedLogic);
     }
 
     private static int ResolveBudgetCores(int effectiveCpuCores, int totalLogicalProcessors)
@@ -346,16 +363,21 @@ public static class CoreTestShardPlanner
         return Math.Max(1, CpuTopologyHelper.BuildFallbackTopology(total).Count);
     }
 
-    private static Enum_TestParallelPolicy ResolvePolicyForDirs(IEnumerable<string> dirs)
+    private static Enum_TestParallelPolicy ResolvePolicyForSuites(IsolationDimensionConfig? iso, IEnumerable<string> suites)
     {
-        List<string> dirList = dirs.ToList();
-        if (dirList.Any(d => SmartTestConsts.SERVER_ISOLATION_BEARING_DIRS.Contains(d, StringComparer.OrdinalIgnoreCase)
-            || string.Equals(d, SmartTestConsts.SERVER_DIR_NAME, StringComparison.OrdinalIgnoreCase)))
+        if (iso is null)
+        {
+            return Enum_TestParallelPolicy.LogicFast;
+        }
+
+        List<string> suiteList = suites.ToList();
+        if (suiteList.Any(s => iso.SerialBearingSuites.Contains(s, StringComparer.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(iso.SerialGroupSuite) && string.Equals(s, iso.SerialGroupSuite, StringComparison.OrdinalIgnoreCase))))
         {
             return Enum_TestParallelPolicy.ServerSafe;
         }
 
-        if (dirList.Any(d => SmartTestConsts.PHYSICS_BEARING_DIRS.Contains(d, StringComparer.OrdinalIgnoreCase)))
+        if (suiteList.Any(s => iso.ExclusiveBearingSuites.Contains(s, StringComparer.OrdinalIgnoreCase)))
         {
             return Enum_TestParallelPolicy.StrictSingleThread;
         }
@@ -363,9 +385,10 @@ public static class CoreTestShardPlanner
         return Enum_TestParallelPolicy.LogicFast;
     }
 
-    private static List<ExpandedVerifyStep> LabelFullShards(List<ExpandedVerifyStep> steps)
+    private static List<ExpandedVerifyStep> LabelFullShards(SuiteShardingConfig suiteConfig, List<ExpandedVerifyStep> steps)
     {
         int total = steps.Count;
+        string targetDisplay = suiteConfig.TestDiscovery.RequiredProjectPath ?? suiteConfig.Runner.Executable;
         List<ExpandedVerifyStep> labeled = new(total);
         for (int i = 0; i < total; i++)
         {
@@ -373,7 +396,7 @@ public static class CoreTestShardPlanner
             string existingLabel = ExtractLabelFromDisplayCommand(s.DisplayCommand);
             labeled.Add(new ExpandedVerifyStep
             {
-                DisplayCommand = $"智能测试 [全量分片 {i + 1}/{total} · {existingLabel}] dotnet test {SmartTestConsts.CORE_TESTS_PROJECT_REL} --no-build",
+                DisplayCommand = $"智能测试 [全量分片 {i + 1}/{total} · {existingLabel}] {suiteConfig.Runner.Executable} {targetDisplay}".Trim(),
                 ShellCommand = s.ShellCommand,
                 Executable = s.Executable,
                 Arguments = s.Arguments,
@@ -407,28 +430,64 @@ public static class CoreTestShardPlanner
         };
     }
 
-    private static ExpandedVerifyStep CreateCoreShardStep(
+    private static ExpandedVerifyStep CreateSuiteStep(
+        SuiteShardingConfig suiteConfig,
         string label,
         string filter,
         Enum_TestParallelPolicy parallelPolicy)
     {
+        SuiteRunnerConfig runner = suiteConfig.Runner;
+        string targetPath = suiteConfig.TestDiscovery.RequiredProjectPath ?? string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(runner.ShellCommandTemplate))
+        {
+            string cmd = runner.ShellCommandTemplate
+                .Replace("{filter}", filter, StringComparison.OrdinalIgnoreCase)
+                .Replace("{target}", targetPath, StringComparison.OrdinalIgnoreCase);
+            return new ExpandedVerifyStep
+            {
+                DisplayCommand = $"智能测试 [{label}] {cmd}",
+                ShellCommand = cmd,
+                ParallelPolicy = parallelPolicy
+            };
+        }
+
+        List<string> args = runner.ArgumentsTemplate
+            .Select(arg => arg
+                .Replace("{filter}", filter, StringComparison.OrdinalIgnoreCase)
+                .Replace("{target}", targetPath, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (args.Count == 0 && !string.IsNullOrWhiteSpace(targetPath))
+        {
+            args = [SmartTestConsts.DOTNET_TEST_SUBCOMMAND, targetPath, "--no-build", "--filter", filter];
+        }
+
         return new ExpandedVerifyStep
         {
-            DisplayCommand = $"智能测试 [{label}] dotnet test {SmartTestConsts.CORE_TESTS_PROJECT_REL} --no-build",
-            Executable = GitConsts.DOTNET_EXECUTABLE,
-            Arguments = [SmartTestConsts.DOTNET_TEST_SUBCOMMAND, SmartTestConsts.CORE_TESTS_PROJECT_REL, "--no-build", "--filter", filter],
+            DisplayCommand = $"智能测试 [{label}] {runner.Executable} {string.Join(' ', args.Where(a => a != filter))}".Trim(),
+            Executable = runner.Executable,
+            Arguments = args,
             ParallelPolicy = parallelPolicy
         };
     }
 
-    private static string BuildDirFilter(string dir) =>
-        $"FullyQualifiedName~{SmartTestConsts.CORE_TESTS_NAMESPACE_PREFIX}{dir}.";
+    private static string BuildSuiteFilter(SuiteRunnerConfig runner, string suite) =>
+        runner.SuiteFilterTemplate.Replace("{suite}", suite, StringComparison.OrdinalIgnoreCase);
 
-    private static string BuildDirExcludeFilter(string dir) =>
-        $"FullyQualifiedName!~{SmartTestConsts.CORE_TESTS_NAMESPACE_PREFIX}{dir}.";
+    private static string BuildSuiteExcludeFilter(SuiteRunnerConfig runner, string suite) =>
+        runner.SuiteExcludeTemplate.Replace("{suite}", suite, StringComparison.OrdinalIgnoreCase);
 
-    private static string FormatDirSummary(IReadOnlyList<string> dirs) =>
-        dirs.Count <= 5 ? string.Join('/', dirs) : $"{string.Join('/', dirs.Take(4))} 等 {dirs.Count} 目录";
+    private static string CombineAndFilters(string andJoiner, params string?[] parts)
+    {
+        List<string> nonEmpty = parts
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p!.Trim())
+            .ToList();
+        return string.Join(andJoiner, nonEmpty);
+    }
+
+    private static string FormatSuiteSummary(IReadOnlyList<string> suites) =>
+        suites.Count <= 5 ? string.Join('/', suites) : $"{string.Join('/', suites.Take(4))} 等 {suites.Count} 目录";
 
     private static string ExtractLabelFromDisplayCommand(string displayCommand)
     {

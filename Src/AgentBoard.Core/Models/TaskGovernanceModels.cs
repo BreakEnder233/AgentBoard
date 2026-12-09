@@ -1,0 +1,36 @@
+using AgentBoard.Core.Enums;
+
+namespace AgentBoard.Core.Models;
+
+/// <summary>
+/// 附挂在 board_get_task 中的紧凑治理摘要（固定仅含少量标量，避免上下文膨胀）。
+/// </summary>
+public sealed class TaskGovernanceSummary
+{
+    public int PlanVersion { get; set; }
+    public string? PlanSha256 { get; set; }
+    public int ScopeRevision { get; set; }
+    public int AllowedScopeCount { get; set; }
+    public int ExcludedScopeCount { get; set; }
+    public int PendingExpandCount { get; set; }
+    public Enum_ReviewVerdict LatestReviewVerdict { get; set; } = Enum_ReviewVerdict.None;
+    public bool LatestReviewStale { get; set; }
+    public bool DeliveredByteVerified { get; set; }
+}
+
+public sealed class TaskGovernanceDetail
+{
+    public long TaskId { get; set; }
+    public Enum_ScopeEnforcementMode ScopeEnforcement { get; set; }
+    public Enum_ReviewPolicy ReviewPolicy { get; set; }
+    public bool AllowAgentSelfExpandScope { get; set; }
+    public TaskPlanVersion? LatestPlanVersion { get; set; }
+    public IReadOnlyList<TaskPlanVersion> PlanVersions { get; set; } = [];
+    public List<string> CumulativeAllowedScopes { get; set; } = [];
+    public List<string> ExcludedScopes { get; set; } = [];
+    public IReadOnlyList<TaskScopeRevision> ScopeRevisions { get; set; } = [];
+    public TaskReviewRecord? LatestReview { get; set; }
+    public IReadOnlyList<TaskReviewRecord> Reviews { get; set; } = [];
+    public TaskDeliveredChangeSet? LatestDelivery { get; set; }
+    public IReadOnlyList<TaskRoundRecord> Rounds { get; set; } = [];
+}

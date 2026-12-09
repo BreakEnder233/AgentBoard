@@ -237,13 +237,20 @@ public sealed class CollaborationWaitHub
             return BuildSignal("TIMEOUT", callerTaskId, reason, targetIds, consumeMessages: true);
         }
 
-        // 未超时前收到新消息立即唤醒，确保紧急协调指令即时送达。
+        // 未超时前收到新消息立即唤醒；当 WaitMode.All 等待特定子单时，忽略例行系统自身通知，避免提前打断。
         IReadOnlyList<TaskMessage> unreadMessages = _messageService.GetMessages(callerTaskId, unreadOnly: true);
         if (unreadMessages.Count > 0)
         {
-            string reason = $"收到 {unreadMessages.Count} 条未读工单消息，提前唤醒会话处理。";
-            _boardService.ResumeFromWaiting(callerTaskId, reason);
-            return BuildSignal("MESSAGE_RECEIVED", callerTaskId, reason, targetIds, consumeMessages: true);
+            bool filterRoutineSystemNotices = targetIds.Count > 0 && caller.WaitMode == Enum_WaitMode.All;
+            List<TaskMessage> actionableMessages = filterRoutineSystemNotices
+                ? unreadMessages.Where(IsActionableWakeMessage).ToList()
+                : [.. unreadMessages];
+            if (actionableMessages.Count > 0)
+            {
+                string reason = $"收到 {actionableMessages.Count} 条待处理工单消息，提前唤醒会话处理。";
+                _boardService.ResumeFromWaiting(callerTaskId, reason);
+                return BuildSignal("MESSAGE_RECEIVED", callerTaskId, reason, targetIds, consumeMessages: true);
+            }
         }
 
         // 检查目标工单进度。
@@ -322,6 +329,21 @@ public sealed class CollaborationWaitHub
             Targets = targetSummaries,
             UnreadMessages = messages
         };
+    }
+
+    private static bool IsActionableWakeMessage(TaskMessage message)
+    {
+        if (message.Kind is Enum_MessageKind.Instruction or Enum_MessageKind.Question or Enum_MessageKind.Reply)
+        {
+            return true;
+        }
+
+        if (message.SenderRole == Enum_MessageSenderRole.User)
+        {
+            return true;
+        }
+
+        return message.Kind == Enum_MessageKind.Notice && message.FromTaskId.HasValue;
     }
 
     private sealed record ActiveWaitRegistration(Guid WaiterId, TaskCompletionSource<CollaborationWakeSignal> CompletionSource);

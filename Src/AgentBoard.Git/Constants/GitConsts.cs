@@ -3,8 +3,11 @@ namespace AgentBoard.Git.Constants;
 public static class GitConsts
 {
     public const string GIT_EXECUTABLE = "git";
+    public const string SVN_EXECUTABLE = "svn";
     public const string DOTNET_EXECUTABLE = "dotnet";
     public const string MERGE_WORKTREE_FOLDER = "_merge";
+    public const string SMART_TEST_TOKEN = "@smart-test";
+    public const string SMART_TEST_FULL_TOKEN = "@smart-test:full";
     public const string SMART_DOTNET_TEST_TOKEN = "@smart-dotnet-test";
     public const string SMART_DOTNET_TEST_FULL_TOKEN = "@smart-dotnet-test:full";
     public const string VERIFY_PRESET_DOCS_ONLY = "docs-only";

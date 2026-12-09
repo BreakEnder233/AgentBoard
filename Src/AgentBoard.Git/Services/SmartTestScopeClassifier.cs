@@ -1,23 +1,35 @@
 using System.Text.Json;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Services;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 
 namespace AgentBoard.Git.Services;
 
 /// <summary>
-/// 智能测试改动面分类器：读取 TestAffinity.json 并将 Git 变更文件归类为构建裁剪标志与受影响测试目录。
+/// 智能测试改动面分类器：完全由仓库级 <see cref="SmartTestConfig"/> 与亲和配置驱动，无任何特定仓库硬编码。
 /// </summary>
 public static class SmartTestScopeClassifier
 {
-    public static TestAffinityConfig LoadAffinityConfig(string? workingDirectory)
+    public static TestAffinityConfig LoadAffinityConfig(string? workingDirectory, string? affinityRelativePath)
     {
-        if (string.IsNullOrWhiteSpace(workingDirectory))
+        if (string.IsNullOrWhiteSpace(workingDirectory) || string.IsNullOrWhiteSpace(affinityRelativePath))
         {
             return TestAffinityConfig.Empty;
         }
 
-        string affinityPath = Path.Combine(workingDirectory, SmartTestConsts.TEST_AFFINITY_REL);
-        if (!File.Exists(affinityPath))
+        string trimmedRel = affinityRelativePath.Trim();
+        if (Path.IsPathRooted(trimmedRel))
+        {
+            return TestAffinityConfig.Empty;
+        }
+
+        string fullRoot = Path.GetFullPath(workingDirectory);
+        string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string affinityPath = Path.GetFullPath(Path.Combine(fullRoot, trimmedRel));
+        if (!affinityPath.StartsWith(rootPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
+            !File.Exists(affinityPath))
         {
             return TestAffinityConfig.Empty;
         }
@@ -25,39 +37,56 @@ public static class SmartTestScopeClassifier
         try
         {
             using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(affinityPath));
-            Dictionary<string, string[]> coreAliases = ReadAliasObject(doc.RootElement, SmartTestConsts.JSON_ALIASES);
-            Dictionary<string, string[]> hostingAliases = ReadAliasObject(doc.RootElement, SmartTestConsts.JSON_SERVER_HOSTING_SUBDIR_ALIASES);
-            return new TestAffinityConfig
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
-                CoreSubdirAliases = coreAliases,
-                ServerHostingSubdirAliases = hostingAliases
-            };
+                return TestAffinityConfig.Empty;
+            }
+
+            Dictionary<string, IReadOnlyDictionary<string, string[]>> sections = new(StringComparer.OrdinalIgnoreCase);
+            foreach (JsonProperty sectionProp in doc.RootElement.EnumerateObject())
+            {
+                if (sectionProp.Value.ValueKind == JsonValueKind.Object)
+                {
+                    Dictionary<string, string[]> sectionMap = ReadAliasObject(sectionProp.Value);
+                    if (sectionMap.Count > 0)
+                    {
+                        sections[sectionProp.Name] = sectionMap;
+                    }
+                }
+            }
+
+            return new TestAffinityConfig { AliasSections = sections };
         }
         catch
         {
-            // 映射表损坏时安全退回空表，上层按保守策略回退全量分片。
             return TestAffinityConfig.Empty;
         }
     }
 
-    public static HashSet<string> DiscoverCoreTestDirectories(string? workingDirectory)
+    public static HashSet<string> DiscoverTestDirectories(string? workingDirectory, SuiteTestDiscoveryConfig? discovery)
     {
         HashSet<string> dirs = new(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(workingDirectory))
+        if (string.IsNullOrWhiteSpace(workingDirectory) ||
+            discovery is null ||
+            string.IsNullOrWhiteSpace(discovery.TestRootPath))
         {
             return dirs;
         }
 
-        string testRoot = Path.Combine(workingDirectory, SmartTestConsts.CORE_TESTS_ROOT_REL);
+        string testRoot = Path.Combine(workingDirectory, discovery.TestRootPath);
         if (!Directory.Exists(testRoot))
         {
             return dirs;
         }
 
+        HashSet<string> ignored = new(
+            discovery.IgnoredFolders.Count > 0 ? discovery.IgnoredFolders : SmartTestConsts.DEFAULT_IGNORED_TEST_FOLDERS,
+            StringComparer.OrdinalIgnoreCase);
+
         foreach (string dir in Directory.GetDirectories(testRoot))
         {
             string name = Path.GetFileName(dir);
-            if (!SmartTestConsts.IGNORED_TEST_FOLDERS.Contains(name, StringComparer.OrdinalIgnoreCase))
+            if (!ignored.Contains(name))
             {
                 dirs.Add(name);
             }
@@ -68,8 +97,10 @@ public static class SmartTestScopeClassifier
 
     public static ChangedScopeClassification ClassifyChangedPaths(
         IReadOnlyList<string> changedPaths,
-        HashSet<string> knownTestDirs,
-        TestAffinityConfig affinity)
+        HashSet<string> knownTestSuites,
+        TestAffinityConfig affinity,
+        SmartTestConfig? smartTest,
+        IReadOnlyList<string>? customNonCodeDocPatterns = null)
     {
         ChangedScopeClassification result = new();
         List<string> normalizedPaths = changedPaths
@@ -78,251 +109,302 @@ public static class SmartTestScopeClassifier
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        result.NormalizedPaths.AddRange(normalizedPaths);
         if (normalizedPaths.Count == 0)
         {
             result.FallbackToFull = true;
             return result;
         }
 
-        ComputeNarrowScopeFlags(normalizedPaths, result);
-
-        foreach (string normalized in normalizedPaths)
+        result.IsPureDocsOnly = normalizedPaths.All(p => NonCodePathClassifier.IsNonCodeDocPath(p, customNonCodeDocPatterns));
+        if (smartTest is null)
         {
-            if (IsZeroCoreImpactPath(normalized))
-            {
-                if (IsAgentBoardPath(normalized))
-                {
-                    result.NeedsAgentBoardTests = true;
-                }
-                else if (IsTestGuardPath(normalized))
-                {
-                    result.NeedsTestGuardTests = true;
-                }
-                continue;
-            }
-
-            if (IsBuildTopologyFile(normalized))
-            {
-                result.FallbackToFull = true;
-                continue;
-            }
-
-            if (normalized.StartsWith(SmartTestConsts.ENGINE_CORE_TESTS_PREFIX, StringComparison.OrdinalIgnoreCase))
-            {
-                ClassifyCoreTestFilePath(normalized, knownTestDirs, result);
-                continue;
-            }
-
-            if (normalized.StartsWith(SmartTestConsts.ENGINE_MODDING_TESTMOD_PREFIX, StringComparison.OrdinalIgnoreCase))
-            {
-                result.HasCoreTestImpact = true;
-                result.HasEngineSourceOrContentChange = true;
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Modding", "TestContent", SmartTestConsts.SERVER_DIR_NAME]);
-                continue;
-            }
-
-            if (normalized.StartsWith(SmartTestConsts.CONTENT_VANILLA_PREFIX, StringComparison.OrdinalIgnoreCase) ||
-                normalized.StartsWith(SmartTestConsts.ENGINE_VANILLA_PREFIX, StringComparison.OrdinalIgnoreCase))
-            {
-                result.HasCoreTestImpact = true;
-                result.HasEngineSourceOrContentChange = true;
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Content", "TestContent", SmartTestConsts.SERVER_DIR_NAME]);
-                continue;
-            }
-
-            if (normalized.StartsWith(SmartTestConsts.ENGINE_SRC_PREFIX, StringComparison.OrdinalIgnoreCase))
-            {
-                result.HasCoreTestImpact = true;
-                result.HasEngineSourceOrContentChange = true;
-                ClassifyEngineSourcePath(normalized, knownTestDirs, affinity, result);
-                continue;
-            }
-
-            result.FallbackToFull = true;
+            result.FallbackToFull = !result.IsPureDocsOnly;
+            return result;
         }
 
+        ScopePathMatcher.ScopeRuleSet zeroImpactRules = ScopePathMatcher.Compile(
+            smartTest.ZeroImpactPatterns.Concat(SmartTestConsts.DEFAULT_ZERO_IMPACT_FILES));
+        ScopePathMatcher.ScopeRuleSet fallbackFullRules = ScopePathMatcher.Compile(smartTest.FallbackFullPatterns);
+
+        if (smartTest.SuiteSharding is not null)
+        {
+            ClassifyForSuiteSharding(normalizedPaths, knownTestSuites, affinity, smartTest.SuiteSharding, zeroImpactRules, fallbackFullRules, customNonCodeDocPatterns, result);
+            return result;
+        }
+
+        ClassifyForDeclarativeShards(normalizedPaths, smartTest, zeroImpactRules, fallbackFullRules, customNonCodeDocPatterns, result);
         return result;
     }
 
-    private static void ComputeNarrowScopeFlags(
+    private static void ClassifyForDeclarativeShards(
         IReadOnlyList<string> normalizedPaths,
+        SmartTestConfig smartTest,
+        ScopePathMatcher.ScopeRuleSet zeroImpactRules,
+        ScopePathMatcher.ScopeRuleSet fallbackFullRules,
+        IReadOnlyList<string>? customNonCodeDocPatterns,
         ChangedScopeClassification result)
     {
-        bool anyDoc = normalizedPaths.Any(NonCodePathClassifier.IsNonCodeDocPath);
-        bool anyGodot = normalizedPaths.Any(IsGodotPath);
-        bool anyAgentBoard = normalizedPaths.Any(IsAgentBoardPath);
-        bool anyTestGuard = normalizedPaths.Any(IsTestGuardPath);
-        bool anyNonGodotEngine = normalizedPaths.Any(IsNonGodotEnginePath);
+        List<(DeclarativeTestShardConfig Shard, ScopePathMatcher.ScopeRuleSet Rules)> compiledShards = smartTest.Shards
+            .Select(s => (s, ScopePathMatcher.Compile(s.MatchPatterns)))
+            .ToList();
 
-        result.IsPureDocsOnly = anyDoc && normalizedPaths.All(NonCodePathClassifier.IsNonCodeDocPath);
-        result.IsGodotAndDocsOnly = anyGodot && normalizedPaths.All(p => IsGodotPath(p) || NonCodePathClassifier.IsNonCodeDocPath(p));
-        result.IsAgentBoardAndDocsOnly = anyAgentBoard && normalizedPaths.All(p => IsAgentBoardPath(p) || NonCodePathClassifier.IsNonCodeDocPath(p));
-        result.IsTestGuardAndDocsOnly = anyTestGuard && normalizedPaths.All(p => IsTestGuardPath(p) || NonCodePathClassifier.IsNonCodeDocPath(p));
-        result.IsToolsOnly = (anyAgentBoard || anyTestGuard)
-            && normalizedPaths.All(p => IsAgentBoardPath(p) || IsTestGuardPath(p) || NonCodePathClassifier.IsNonCodeDocPath(p));
-        result.IsNonGodotEngineAndDocsOnly = anyNonGodotEngine
-            && normalizedPaths.All(p => IsNonGodotEnginePath(p) || NonCodePathClassifier.IsNonCodeDocPath(p));
+        HashSet<DeclarativeTestShardConfig> matched = [];
+        foreach (var (shard, _) in compiledShards)
+        {
+            if (shard.AlwaysRun)
+            {
+                matched.Add(shard);
+            }
+        }
+
+        foreach (string path in normalizedPaths)
+        {
+            if (NonCodePathClassifier.IsNonCodeDocPath(path, customNonCodeDocPatterns) || zeroImpactRules.IsMatch(path))
+            {
+                continue;
+            }
+
+            if (fallbackFullRules.IsMatch(path) || IsBuildTopologyFile(path))
+            {
+                result.FallbackToFull = true;
+                continue;
+            }
+
+            bool hitAnyShard = false;
+            foreach (var (shard, rules) in compiledShards)
+            {
+                if (!rules.IsEmpty && rules.IsMatch(path))
+                {
+                    matched.Add(shard);
+                    hitAnyShard = true;
+                }
+            }
+
+            if (!hitAnyShard)
+            {
+                result.FallbackToFull = true;
+            }
+            else
+            {
+                result.HasCoreTestImpact = true;
+                result.HasSourceChange = true;
+            }
+        }
+
+        foreach (var (shard, _) in compiledShards)
+        {
+            if (matched.Contains(shard))
+            {
+                result.MatchedDeclarativeShards.Add(shard);
+            }
+        }
     }
 
-    private static void ClassifyCoreTestFilePath(
-        string normalizedPath,
-        HashSet<string> knownTestDirs,
+    private static void ClassifyForSuiteSharding(
+        IReadOnlyList<string> normalizedPaths,
+        HashSet<string> knownTestSuites,
+        TestAffinityConfig affinity,
+        SuiteShardingConfig suiteConfig,
+        ScopePathMatcher.ScopeRuleSet zeroImpactRules,
+        ScopePathMatcher.ScopeRuleSet fallbackFullRules,
+        IReadOnlyList<string>? customNonCodeDocPatterns,
         ChangedScopeClassification result)
     {
-        result.HasCoreTestImpact = true;
-        string rel = normalizedPath[SmartTestConsts.ENGINE_CORE_TESTS_PREFIX.Length..];
-        string[] parts = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length < 2 || string.Equals(parts[0], SmartTestConsts.HARNESS_DIR_NAME, StringComparison.OrdinalIgnoreCase))
+        List<(SmartTestPathRuleConfig Rule, ScopePathMatcher.ScopeRuleSet PatternRules)> compiledRules = suiteConfig.PathRules
+            .Select(r => (r, ScopePathMatcher.Compile(r.MatchPatterns)))
+            .ToList();
+        HashSet<string> addedExtraLabels = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string path in normalizedPaths)
         {
+            if (NonCodePathClassifier.IsNonCodeDocPath(path, customNonCodeDocPatterns))
+            {
+                continue;
+            }
+
+            bool handledByRule = false;
+            foreach (var (rule, patternRules) in compiledRules)
+            {
+                if (!MatchesPathRule(path, rule, patternRules))
+                {
+                    continue;
+                }
+
+                handledByRule = true;
+                if (rule.ExtraStep is not null && addedExtraLabels.Add(rule.ExtraStep.Label))
+                {
+                    result.MatchedExtraSteps.Add(rule.ExtraStep);
+                }
+
+                if (rule.ZeroCoreImpact)
+                {
+                    break;
+                }
+
+                if (IsBuildTopologyFile(path))
+                {
+                    result.FallbackToFull = true;
+                    break;
+                }
+
+                if (rule.MarksCoreImpact)
+                {
+                    result.HasCoreTestImpact = true;
+                }
+
+                if (rule.MarksSourceChange)
+                {
+                    result.HasSourceChange = true;
+                }
+
+                ApplySuiteRuleMatch(path, rule, suiteConfig, knownTestSuites, affinity, result);
+                break;
+            }
+
+            if (handledByRule)
+            {
+                continue;
+            }
+
+            if (zeroImpactRules.IsMatch(path))
+            {
+                continue;
+            }
+
+            if (IsBuildTopologyFile(path) || fallbackFullRules.IsMatch(path))
+            {
+                result.FallbackToFull = true;
+                continue;
+            }
+
             result.FallbackToFull = true;
-            return;
-        }
-
-        string testDir = parts[0];
-        string fileName = parts[^1];
-        AddIfKnown(result.SelectedDirs, knownTestDirs, testDir);
-
-        if (fileName.EndsWith(SmartTestConsts.TEST_FILE_SUFFIX, StringComparison.OrdinalIgnoreCase))
-        {
-            string stem = Path.GetFileNameWithoutExtension(fileName);
-            int dotIndex = stem.IndexOf('.');
-            string className = dotIndex > 0 ? stem[..dotIndex] : stem;
-            result.TestOnlyClassNames.Add(className);
-        }
-        else
-        {
-            result.HasBroadTestSupportChange = true;
         }
     }
 
-    private static void ClassifyEngineSourcePath(
+    private static void ApplySuiteRuleMatch(
         string normalizedPath,
-        HashSet<string> knownTestDirs,
+        SmartTestPathRuleConfig rule,
+        SuiteShardingConfig suiteConfig,
+        HashSet<string> knownTestSuites,
         TestAffinityConfig affinity,
         ChangedScopeClassification result)
     {
-        string[] segments = normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length < 4)
+        SuiteTestDiscoveryConfig discovery = suiteConfig.TestDiscovery;
+        bool isTestSuiteRule = !rule.MarksSourceChange &&
+            !string.IsNullOrWhiteSpace(discovery.CoreTestsPrefix) &&
+            normalizedPath.StartsWith(NormalizePrefix(discovery.CoreTestsPrefix), StringComparison.OrdinalIgnoreCase);
+
+        if (isTestSuiteRule)
         {
-            result.FallbackToFull = true;
+            string prefix = NormalizePrefix(discovery.CoreTestsPrefix!);
+            string rel = normalizedPath[prefix.Length..];
+            string[] parts = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2 ||
+                discovery.FallbackOnFolderNames.Contains(parts[0], StringComparer.OrdinalIgnoreCase))
+            {
+                result.FallbackToFull = true;
+                return;
+            }
+
+            string testSuiteDir = parts[0];
+            string fileName = parts[^1];
+            AddIfKnown(result.SelectedSuites, knownTestSuites, testSuiteDir);
+
+            if (!string.IsNullOrWhiteSpace(discovery.TestFileSuffix) &&
+                fileName.EndsWith(discovery.TestFileSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                string stem = Path.GetFileNameWithoutExtension(fileName);
+                int dotIndex = stem.IndexOf('.');
+                string className = dotIndex > 0 ? stem[..dotIndex] : stem;
+                result.TestOnlyClassNames.Add(className);
+            }
+            else
+            {
+                result.HasBroadTestSupportChange = true;
+            }
             return;
         }
 
-        string project = segments[2];
-        string subDir = segments.Length >= 5 ? segments[3] : string.Empty;
-
-        switch (project)
+        bool matched = false;
+        if (rule.TargetSuites.Count > 0)
         {
-            case SmartTestConsts.PROJECT_CORE:
+            AddManyIfKnown(result.SelectedSuites, knownTestSuites, rule.TargetSuites);
+            matched = true;
+        }
+
+        string subDir = string.Empty;
+        if (rule.ExtractSubdirSegment.HasValue)
+        {
+            string[] segments = normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            int idx = rule.ExtractSubdirSegment.Value;
+            if (idx >= 0 && idx < segments.Length)
             {
-                bool matched = false;
-                if (!string.IsNullOrWhiteSpace(subDir) && knownTestDirs.Contains(subDir))
-                {
-                    result.SelectedDirs.Add(subDir);
-                    matched = true;
-                }
-
-                if (!string.IsNullOrWhiteSpace(subDir) && affinity.CoreSubdirAliases.TryGetValue(subDir, out string[]? extras))
-                {
-                    AddManyIfKnown(result.SelectedDirs, knownTestDirs, extras);
-                    matched = true;
-                }
-
-                if (!matched)
-                {
-                    result.FallbackToFull = true;
-                }
-                break;
+                subDir = segments[idx];
             }
-            case SmartTestConsts.PROJECT_PHYSICS:
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, [SmartTestConsts.PHYSICS_DIR_NAME, SmartTestConsts.ENVIRONMENT_PHYSICS_DIR_NAME, SmartTestConsts.SERVER_DIR_NAME]);
-                break;
-            case SmartTestConsts.PROJECT_NET:
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Net", SmartTestConsts.SERVER_DIR_NAME, "Client"]);
-                break;
-            case SmartTestConsts.PROJECT_LOCALIZATION:
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Localization", "Client", "Content"]);
-                break;
-            case SmartTestConsts.PROJECT_CLIENT_TEXT:
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Client", "Localization"]);
-                break;
-            case SmartTestConsts.PROJECT_EDITOR_CORE:
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["Editor"]);
-                break;
-            case SmartTestConsts.PROJECT_VANILLA_TEST_CONTENT:
-            case SmartTestConsts.PROJECT_CONTENT_CLI:
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, ["TestContent", "Content"]);
-                break;
-            case SmartTestConsts.PROJECT_SERVER:
-                AddManyIfKnown(result.SelectedDirs, knownTestDirs, [SmartTestConsts.SERVER_DIR_NAME]);
-                break;
-            case SmartTestConsts.PROJECT_SERVER_HOSTING:
-                if (!string.IsNullOrWhiteSpace(subDir)
-                    && !subDir.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
-                    && affinity.ServerHostingSubdirAliases.TryGetValue(subDir, out string[]? hostingTargets)
-                    && hostingTargets.Length > 0)
-                {
-                    AddManyIfKnown(result.SelectedDirs, knownTestDirs, hostingTargets);
-                }
-                else
-                {
-                    // Hosting/Configuration/ServerComponent 及根目录文件或未登记新子目录一律安全回退全量分片。
-                    result.FallbackToFull = true;
-                }
-                break;
-            default:
-                result.FallbackToFull = true;
-                break;
+        }
+
+        bool subDirLooksLikeFile = !string.IsNullOrEmpty(subDir) &&
+            (subDir.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ||
+             subDir.EndsWith(".py", StringComparison.OrdinalIgnoreCase) ||
+             subDir.EndsWith(".ts", StringComparison.OrdinalIgnoreCase) ||
+             subDir.EndsWith(".js", StringComparison.OrdinalIgnoreCase));
+
+        if (rule.MatchKnownTestDir && !string.IsNullOrWhiteSpace(subDir) && !subDirLooksLikeFile && knownTestSuites.Contains(subDir))
+        {
+            result.SelectedSuites.Add(subDir);
+            matched = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rule.AffinitySection) && !string.IsNullOrWhiteSpace(subDir) && !subDirLooksLikeFile)
+        {
+            IReadOnlyDictionary<string, string[]> section = affinity.GetSection(rule.AffinitySection);
+            if (section.TryGetValue(subDir, out string[]? extras) && extras.Length > 0)
+            {
+                AddManyIfKnown(result.SelectedSuites, knownTestSuites, extras);
+                matched = true;
+            }
+        }
+
+        if (!matched && rule.FallbackToFullIfUnmatched)
+        {
+            result.FallbackToFull = true;
         }
     }
 
-    private static bool IsGodotPath(string path) =>
-        path.StartsWith(SmartTestConsts.GODOT_PATH_PREFIX, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsAgentBoardPath(string path) =>
-        path.StartsWith(SmartTestConsts.TOOLS_AGENTBOARD_PREFIX, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsTestGuardPath(string path) =>
-        path.StartsWith(SmartTestConsts.TOOLS_TESTGUARD_PREFIX, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsNonGodotEnginePath(string path) =>
-        path.StartsWith(SmartTestConsts.ENGINE_TESTS_PREFIX, StringComparison.OrdinalIgnoreCase)
-        || path.StartsWith(SmartTestConsts.ENGINE_SERVER_PREFIX, StringComparison.OrdinalIgnoreCase)
-        || path.StartsWith(SmartTestConsts.ENGINE_CONTENT_CLI_PREFIX, StringComparison.OrdinalIgnoreCase)
-        || path.StartsWith(SmartTestConsts.ENGINE_TEST_CONTENT_PREFIX, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsBuildTopologyFile(string path) =>
-        path.EndsWith(SmartTestConsts.CSPROJ_EXTENSION, StringComparison.OrdinalIgnoreCase)
-        || path.EndsWith(SmartTestConsts.SLN_EXTENSION, StringComparison.OrdinalIgnoreCase)
-        || path.EndsWith(SmartTestConsts.XUNIT_RUNNER_FILE, StringComparison.OrdinalIgnoreCase)
-        || Path.GetFileName(path).StartsWith(SmartTestConsts.DIRECTORY_BUILD_PREFIX, StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsZeroCoreImpactPath(string normalizedPath)
+    private static bool MatchesPathRule(
+        string normalizedPath,
+        SmartTestPathRuleConfig rule,
+        ScopePathMatcher.ScopeRuleSet patternRules)
     {
-        if (NonCodePathClassifier.IsNonCodeDocPath(normalizedPath))
+        if (!string.IsNullOrWhiteSpace(rule.MatchPrefix))
         {
-            return true;
-        }
-
-        foreach (string prefix in SmartTestConsts.ZERO_CORE_IMPACT_ROOT_PREFIXES)
-        {
+            string prefix = NormalizePrefix(rule.MatchPrefix);
             if (normalizedPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
 
-        return SmartTestConsts.ZERO_CORE_IMPACT_ROOT_FILES.Contains(normalizedPath, StringComparer.OrdinalIgnoreCase);
+        return !patternRules.IsEmpty && patternRules.IsMatch(normalizedPath);
     }
 
-    private static Dictionary<string, string[]> ReadAliasObject(JsonElement root, string propertyName)
+    private static string NormalizePrefix(string prefix)
+    {
+        string normalized = NonCodePathClassifier.NormalizePath(prefix);
+        return normalized.EndsWith('/') ? normalized : $"{normalized}/";
+    }
+
+    private static bool IsBuildTopologyFile(string path) =>
+        path.EndsWith(SmartTestConsts.CSPROJ_EXTENSION, StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(SmartTestConsts.SLN_EXTENSION, StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(SmartTestConsts.SLNX_EXTENSION, StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(SmartTestConsts.XUNIT_RUNNER_FILE, StringComparison.OrdinalIgnoreCase)
+        || Path.GetFileName(path).StartsWith(SmartTestConsts.DIRECTORY_BUILD_PREFIX, StringComparison.OrdinalIgnoreCase);
+
+    private static Dictionary<string, string[]> ReadAliasObject(JsonElement objEl)
     {
         Dictionary<string, string[]> result = new(StringComparer.OrdinalIgnoreCase);
-        if (!root.TryGetProperty(propertyName, out JsonElement objEl) || objEl.ValueKind != JsonValueKind.Object)
-        {
-            return result;
-        }
-
         foreach (JsonProperty prop in objEl.EnumerateObject())
         {
             if (prop.Value.ValueKind != JsonValueKind.Array)

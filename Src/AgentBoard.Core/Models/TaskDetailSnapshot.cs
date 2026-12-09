@@ -17,4 +17,5 @@ public sealed class TaskDetailSnapshot
     public string StorageDirPath { get; init; } = string.Empty;
     public IReadOnlyList<TaskStorageFileInfo> WorkspaceFiles { get; init; } = [];
     public int UnreadMessageCount { get; init; }
+    public TaskGovernanceSummary? Governance { get; init; }
 }

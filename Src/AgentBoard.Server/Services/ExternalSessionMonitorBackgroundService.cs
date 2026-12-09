@@ -2,6 +2,7 @@ using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Constants;
 
@@ -13,7 +14,8 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
     private readonly TaskBoardService _boardService;
     private readonly TaskExecutionCoordinator _coordinator;
-    private readonly IGitWorkspaceManager _gitManager;
+    private readonly IGitWorkspaceManager? _gitManager;
+    private readonly IVcsWorkspaceProvider? _vcsProvider;
     private readonly CollaborationWaitHub _collaborationWaitHub;
     private readonly MergeWaitHub _mergeWaitHub;
     private readonly TestExecutionQueueService _testQueueService;
@@ -27,16 +29,18 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
     public ExternalSessionMonitorBackgroundService(
         TaskBoardService boardService,
         TaskExecutionCoordinator coordinator,
-        IGitWorkspaceManager gitManager,
+        IGitWorkspaceManager? gitManager,
         CollaborationWaitHub collaborationWaitHub,
         MergeWaitHub mergeWaitHub,
         TestExecutionQueueService testQueueService,
         ILogger<ExternalSessionMonitorBackgroundService> logger,
-        SessionWakeHub? wakeHub = null)
+        SessionWakeHub? wakeHub = null,
+        IVcsWorkspaceProvider? vcsProvider = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
         _gitManager = gitManager;
+        _vcsProvider = vcsProvider;
         _collaborationWaitHub = collaborationWaitHub;
         _mergeWaitHub = mergeWaitHub;
         _testQueueService = testQueueService;
@@ -115,7 +119,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             {
                 if (!baseHashChecked)
                 {
-                    cachedBaseHash = await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false);
+                    cachedBaseHash = _vcsProvider is not null
+                        ? await _vcsProvider.GetBaselineIdAsync(refreshRemote: true, cancellationToken).ConfigureAwait(false)
+                        : (_gitManager is not null
+                            ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false)
+                            : null);
                     baseHashChecked = true;
                 }
 

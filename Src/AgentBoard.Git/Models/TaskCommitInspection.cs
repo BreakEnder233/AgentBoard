@@ -16,4 +16,7 @@ public sealed class TaskCommitInspection
     public IReadOnlyList<TaskCommitInfo> Commits { get; set; } = [];
     public string? DiffStat { get; set; }
     public string? Note { get; set; }
+    public IReadOnlyList<string> OutOfScopeFiles { get; set; } = [];
+    public IReadOnlyList<string> ExcludedViolations { get; set; } = [];
+    public string? CandidateFingerprint { get; set; }
 }

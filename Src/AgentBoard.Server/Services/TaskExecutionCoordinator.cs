@@ -6,15 +6,19 @@ using AgentBoard.Adapters.Prompts;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Server.Services;
 
 public sealed class TaskExecutionCoordinator
 {
     private readonly TaskBoardService _boardService;
-    private readonly IGitWorkspaceManager _gitManager;
+    private readonly IGitWorkspaceManager? _gitManager;
+    private readonly IVcsWorkspaceProvider _vcsProvider;
+    private readonly TaskGovernanceService? _governanceService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
     private readonly TagService? _tagService;
@@ -38,7 +42,7 @@ public sealed class TaskExecutionCoordinator
 
     public TaskExecutionCoordinator(
         TaskBoardService boardService,
-        IGitWorkspaceManager gitManager,
+        IGitWorkspaceManager? gitManager,
         HarnessAdapterRegistry adapterRegistry,
         SessionWakeHub wakeHub,
         ILogger<TaskExecutionCoordinator> logger,
@@ -47,10 +51,17 @@ public sealed class TaskExecutionCoordinator
         MergeWaitHub? mergeWaitHub = null,
         TaskMessageService? messageService = null,
         IMergeProgressObserver? mergeProgressObserver = null,
-        AdapterPromptProfileResolver? promptProfileResolver = null)
+        AdapterPromptProfileResolver? promptProfileResolver = null,
+        IVcsWorkspaceProvider? vcsProvider = null,
+        TaskGovernanceService? governanceService = null,
+        IProcessRunner? processRunner = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
+        _vcsProvider = vcsProvider ?? (gitManager is not null
+            ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, processRunner ?? new ProcessRunner())
+            : new DirectorySnapshotWorkspaceProvider(boardService.Config));
+        _governanceService = governanceService;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
         _logger = logger;
@@ -60,7 +71,7 @@ public sealed class TaskExecutionCoordinator
         _messageService = messageService;
         _mergeProgressObserver = mergeProgressObserver;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
-        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager);
+        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager, _vcsProvider);
         _mergeRetryCoordinator = new MergeRetryCoordinator(boardService, adapterRegistry, mergeWaitHub, messageService, logger);
     }
 
@@ -134,19 +145,21 @@ public sealed class TaskExecutionCoordinator
         {
             if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
             {
+                _governanceService?.ValidatePlanAndResolveStartScope(task);
+
                 int worktreeTimeoutSeconds = Math.Max(1, _boardService.Config.DispatchWorktreeTimeoutSeconds);
                 using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
                 try
                 {
-                    WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, worktreeCts.Token).ConfigureAwait(false);
+                    VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
                     branchName = lease.BranchName;
-                    worktreePath = lease.WorktreePath;
-                    _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath);
+                    worktreePath = lease.WorkspacePath;
+                    _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    throw new TimeoutException($"创建专属 Worktree 超时（超过 {worktreeTimeoutSeconds} 秒）。");
+                    throw new TimeoutException($"创建专属隔离工作区超时（超过 {worktreeTimeoutSeconds} 秒）。");
                 }
             }
 
@@ -171,7 +184,8 @@ public sealed class TaskExecutionCoordinator
                 branchName,
                 tagHints,
                 promptProfile,
-                hydratedContext);
+                hydratedContext,
+                _vcsProvider.Capabilities);
 
             if (hydratedContext.HasContent || !string.IsNullOrWhiteSpace(detail.ParentContext?.SharedContextInlineContent))
             {
@@ -257,6 +271,11 @@ public sealed class TaskExecutionCoordinator
             _boardService.BindExecutionContext(task.Id, launchResult.SessionId, launchResult.SessionTitle, branchName, worktreePath);
             _logger.LogInformation("工单 #{TaskId} 已派发至 {Adapter}，会话 {SessionId}", task.Id, adapter.Name, launchResult.SessionId);
         }
+        catch (GovernanceGateException gex)
+        {
+            _logger.LogWarning("工单 #{TaskId} 派发被治理门禁拦截：{Reason}", task.Id, gex.Message);
+            _boardService.MarkBlockedOrFailed(task.Id, gex.Message, isBlockedReport: true);
+        }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning("工单 #{TaskId} 在派发过程中因服务停机被中断，正在退回排队", task.Id);
@@ -323,7 +342,7 @@ public sealed class TaskExecutionCoordinator
             }
         }
 
-        string? baselineHash = await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: true, cancellationToken).ConfigureAwait(false);
+        string? baselineHash = await _vcsProvider.GetBaselineIdAsync(refreshRemote: true, cancellationToken).ConfigureAwait(false);
         return _boardService.AttachExistingSession(request, resolvedTitle, baselineHash);
     }
 
@@ -343,7 +362,7 @@ public sealed class TaskExecutionCoordinator
             walkthroughContent);
 
         string? resolvedHash = string.IsNullOrWhiteSpace(commitHash)
-            ? await _gitManager.GetBaseBranchHeadHashAsync(fetchRemote: false, cancellationToken).ConfigureAwait(false)
+            ? await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false)
             : commitHash.Trim();
 
         TaskItem updated = _boardService.MarkCompletedManually(
@@ -534,13 +553,41 @@ public sealed class TaskExecutionCoordinator
         }
     }
 
-    public async Task<TaskItem> StartImplementationAsync(long taskId, bool launchNewSession, CancellationToken cancellationToken)
+    public async Task<TaskItem> StartImplementationAsync(
+        long taskId,
+        bool launchNewSession,
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? approvedScopes = null,
+        string? approvalText = null,
+        string? expectedPlanSha256 = null,
+        string approvedBy = "user",
+        string approvalSource = "user:ui")
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
-        WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(taskId, cancellationToken).ConfigureAwait(false);
-        TaskItem updated = _boardService.MarkImplementationStarted(taskId, lease.BranchName, lease.WorktreePath);
+        List<string>? resolvedScopes = approvedScopes is not null ? [.. approvedScopes] : null;
+        long? planVersionId = null;
+        if (_governanceService is not null)
+        {
+            (resolvedScopes, planVersionId) = _governanceService.ValidatePlanAndResolveStartScope(
+                detail.Task,
+                approvedScopes,
+                expectedPlanSha256);
+        }
+
+        TaskItem isolationTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
+        VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
+        TaskItem updated = _boardService.MarkImplementationStarted(
+            taskId,
+            lease.BranchName,
+            lease.WorkspacePath,
+            lease.BaselineId,
+            planVersionId,
+            resolvedScopes,
+            approvalText,
+            approvedBy,
+            approvalSource);
 
         if (launchNewSession)
         {
@@ -556,6 +603,7 @@ public sealed class TaskExecutionCoordinator
             {
                 Task = autoModeClone,
                 ParentTask = latestDetail.ParentTask,
+                ParentContext = latestDetail.ParentContext,
                 Subtasks = latestDetail.Subtasks,
                 SubtaskProgress = latestDetail.SubtaskProgress,
                 Tags = latestDetail.Tags,
@@ -565,16 +613,18 @@ public sealed class TaskExecutionCoordinator
                 Messages = latestDetail.Messages,
                 Attachments = latestDetail.Attachments,
                 StorageDirPath = latestDetail.StorageDirPath,
-                WorkspaceFiles = latestDetail.WorkspaceFiles
+                WorkspaceFiles = latestDetail.WorkspaceFiles,
+                Governance = latestDetail.Governance
             };
 
             string basePrompt = TaskPromptBuilder.BuildInitialPrompt(
                 autoDetail,
                 _boardService.Config,
-                lease.WorktreePath,
+                lease.WorkspacePath,
                 lease.BranchName,
                 _tagService?.CollectPromptHints(updated.TagIds),
-                adapter.Capabilities.PromptProfile);
+                adapter.Capabilities.PromptProfile,
+                vcsCapabilities: _vcsProvider.Capabilities);
             string fullPrompt = string.IsNullOrWhiteSpace(updated.PlanSummary)
                 ? basePrompt
                 : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
@@ -587,11 +637,11 @@ public sealed class TaskExecutionCoordinator
                 Prompt = fullPrompt,
                 ExecutionMode = Enum_ExecutionMode.AutoImplement,
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
-                WorktreePath = lease.WorktreePath,
+                WorktreePath = lease.WorkspacePath,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
             }, cancellationToken).ConfigureAwait(false);
 
-            updated = _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, lease.BranchName, lease.WorktreePath);
+            updated = _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, lease.BranchName, lease.WorkspacePath);
         }
 
         return updated;
@@ -629,12 +679,12 @@ public sealed class TaskExecutionCoordinator
             {
                 try
                 {
-                    await _gitManager.RemoveTaskWorktreeAsync(item.Id, item.BranchName, item.WorktreePath, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                    await _vcsProvider.ReleaseIsolationAsync(item, deleteBranch: false, cancellationToken).ConfigureAwait(false);
                     _boardService.ClearWorktreeLocation(item.Id);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "清理工单 #{TaskId} 的 Worktree 时发生异常", item.Id);
+                    _logger.LogWarning(ex, "清理工单 #{TaskId} 的工作区时发生异常", item.Id);
                 }
             }
         }
@@ -644,67 +694,89 @@ public sealed class TaskExecutionCoordinator
 
     public async Task ProcessMergeAsync(TaskItem task, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("开始处理工单 #{TaskId} 的串行合并与验证", task.Id);
+        _logger.LogInformation("开始处理工单 #{TaskId} 的串行校验与交付", task.Id);
         _mergeProgressObserver?.BeginMerge(task.Id, task.Title);
         try
         {
             IReadOnlySet<string>? preMergeChangedPaths = null;
             try
             {
-                preMergeChangedPaths = await _gitManager.GetTaskChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
+                preMergeChangedPaths = await _vcsProvider.ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 _logger.LogDebug(ex, "工单 #{TaskId} 合并前采集改动文件列表失败（不影响合入）", task.Id);
             }
 
-            MergeExecutionResult result = await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
+            TaskRoundRecord? submittedRound = _governanceService?.GetLatestSubmittedRound(task.Id);
+            VcsCandidateSnapshot? expectedSubmitted = BuildExpectedCandidateSnapshot(task, submittedRound);
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = BuildPreCommitGuard(task, expectedSubmitted);
 
-            if (result.Succeeded && !string.IsNullOrWhiteSpace(result.MergedCommitHash))
+            VcsApplyResult applyResult = await _vcsProvider.ApplyToBaselineAsync(
+                task,
+                expectedSubmitted,
+                preCommitGuard,
+                cancellationToken).ConfigureAwait(false);
+
+            if (applyResult.Succeeded && !string.IsNullOrWhiteSpace(applyResult.DeliveredRef))
             {
-                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CleaningWorktree, "归还或清理任务工作树与分支");
+                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.CleaningWorktree, "归还或清理任务工作区");
                 bool worktreeCleaned = true;
                 string? cleanupWarning = null;
                 try
                 {
-                    await _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch: true, cancellationToken).ConfigureAwait(false);
+                    await _vcsProvider.ReleaseIsolationAsync(
+                        task,
+                        deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
+                        cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     worktreeCleaned = false;
                     cleanupWarning = ex.Message;
-                    _logger.LogWarning(ex, "工单 #{TaskId} 合入成功，但清理 Worktree 时出现警告", task.Id);
+                    _logger.LogWarning(ex, "工单 #{TaskId} 交付成功，但清理隔离工作区时出现警告", task.Id);
                 }
+
+                _governanceService?.RecordDeliveredChangeSet(task, _boardService.Config.VcsKind, applyResult, expectedSubmitted);
+
+                IReadOnlySet<string>? deliveredChangedPaths = applyResult.DeliveredFiles.Count > 0
+                    ? applyResult.DeliveredFiles.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                    : preMergeChangedPaths;
 
                 _boardService.MarkMergeSucceeded(
                     task.Id,
-                    result.MergedCommitHash,
-                    result.OutputLog,
+                    applyResult.DeliveredRef,
+                    applyResult.OutputLog,
                     clearWorktreeLocation: worktreeCleaned,
-                    changedFiles: preMergeChangedPaths);
+                    changedFiles: deliveredChangedPaths);
 
-                if (result.PushedToRemote && !result.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(result.LocalBaseBranchSyncMessage))
+                if (applyResult.PushedToRemote && !applyResult.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(applyResult.LocalBaseBranchSyncMessage))
                 {
-                    _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{result.LocalBaseBranchSyncMessage}");
+                    _boardService.AppendTaskNotice(task.Id, $"远端合入已完成，但本地主分支暂未快进：{applyResult.LocalBaseBranchSyncMessage}");
                 }
 
                 if (!worktreeCleaned && !string.IsNullOrWhiteSpace(cleanupWarning))
                 {
-                    _boardService.AppendTaskNotice(task.Id, $"合入已完成，但清理 Worktree 失败，请稍后手动清理：{cleanupWarning}");
+                    _boardService.AppendTaskNotice(task.Id, $"交付已完成，但清理隔离工作区失败，请稍后手动清理：{cleanupWarning}");
                 }
 
-                await NotifyOriginalSessionMergedAsync(task, result.MergedCommitHash, worktreeCleaned, cancellationToken).ConfigureAwait(false);
-                _logger.LogInformation("工单 #{TaskId} 已成功合入主分支，Commit={Commit}", task.Id, result.MergedCommitHash);
+                await NotifyOriginalSessionMergedAsync(task, applyResult.DeliveredRef, worktreeCleaned, cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation("工单 #{TaskId} 已成功交付，Ref={Commit}", task.Id, applyResult.DeliveredRef);
                 return;
             }
 
-            string failureReason = result.FailureReason ?? "未知合并错误";
+            string failureReason = applyResult.FailureReason ?? "未知交付错误";
+            if (applyResult.FailureKind == Enum_MergeFailureKind.DeliveryVerificationFailed)
+            {
+                _governanceService?.RecordDeliveryMismatch(task, failureReason, applyResult.OutputLog);
+            }
+
             MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
                 task.Id,
                 failureReason,
-                result.OutputLog,
-                result.FailureKind,
-                result.BaseHeadHash);
+                applyResult.OutputLog,
+                applyResult.FailureKind,
+                applyResult.BaseHeadHash);
             TaskItem updated = retryOutcome.Task;
 
             if (updated.Status == Enum_TaskStatus.Running)
@@ -713,10 +785,11 @@ public sealed class TaskExecutionCoordinator
                 string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
                     updated,
                     failureReason,
-                    result.OutputLog,
-                    result.FailureKind,
+                    applyResult.OutputLog,
+                    applyResult.FailureKind,
                     retryProfile,
-                    _boardService.Config);
+                    _boardService.Config,
+                    _vcsProvider.Capabilities);
                 await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
             }
             else if (updated.Status == Enum_TaskStatus.Failed)
@@ -814,7 +887,8 @@ public sealed class TaskExecutionCoordinator
         string? completionSummary,
         CancellationToken cancellationToken,
         string? walkthroughDocPath = null,
-        string? walkthroughContent = null)
+        string? walkthroughContent = null,
+        IReadOnlyList<string>? unresolved = null)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -826,30 +900,131 @@ public sealed class TaskExecutionCoordinator
             walkthroughContent);
 
         _mergeWaitHub?.ClearPendingRetry(taskId);
+
+        bool isParentWrapUpWithoutWorktree = detail.Subtasks.Count > 0 &&
+            string.IsNullOrWhiteSpace(detail.Task.WorktreePath) &&
+            string.IsNullOrWhiteSpace(detail.Task.BranchName);
+        bool isUnscopedExternal = detail.Task.ExecutionMode == Enum_ExecutionMode.ExternalSession &&
+            detail.Task.AllowedScopes.Count == 0 &&
+            _boardService.Config.ScopeEnforcement != Enum_ScopeEnforcementMode.RequireScope &&
+            _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.None;
+        bool applyCodeGates = !isParentWrapUpWithoutWorktree && !isUnscopedExternal;
+
+        VcsCandidateSnapshot? candidate = null;
+        IReadOnlySet<string>? preChangedPaths = null;
+
+        if (applyCodeGates && (_governanceService is not null || !_vcsProvider.Capabilities.SupportsLocalCommit))
+        {
+            preChangedPaths = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            if (_governanceService is not null && preChangedPaths is not null)
+            {
+                _governanceService.EnsureScopeAllowedForDelivery(detail.Task, preChangedPaths, notifyParentOnBlock: true);
+            }
+
+            if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null && !detail.Task.AutoMerge)
+            {
+                // 分支交付模式先跑 Git 分支/干净度校验，保留原有标准报错信息。
+                await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            }
+
+            candidate = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            if (_vcsProvider.Capabilities.SupportsLocalCommit &&
+                candidate.Files.Count == 0 &&
+                preChangedPaths is { Count: > 0 })
+            {
+                // 兼容仅存在 mock Git manager 返回路径列表的场景。
+                Dictionary<string, VcsFileEntry> synthesized = new(StringComparer.OrdinalIgnoreCase);
+                foreach (string p in preChangedPaths)
+                {
+                    synthesized[p] = new VcsFileEntry
+                    {
+                        RelativePath = p,
+                        ChangeKind = VcsFileChangeKind.Modified
+                    };
+                }
+                candidate = new VcsCandidateSnapshot
+                {
+                    BaselineId = candidate.BaselineId,
+                    Fingerprint = !string.IsNullOrWhiteSpace(candidate.Fingerprint) ? candidate.Fingerprint : (detail.Task.BranchName ?? $"branch-{taskId}"),
+                    CommitOrRevision = candidate.CommitOrRevision,
+                    Files = synthesized,
+                    ChangedPaths = new HashSet<string>(preChangedPaths, StringComparer.OrdinalIgnoreCase),
+                    IsClean = candidate.IsClean,
+                    DirtyFiles = candidate.DirtyFiles
+                };
+            }
+
+            if (_governanceService is not null)
+            {
+                IReadOnlySet<string> changedForScope = candidate.ChangedPaths.Count > 0
+                    ? candidate.ChangedPaths
+                    : (preChangedPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                _governanceService.EnsureScopeAllowedForDelivery(detail.Task, changedForScope, candidate.Fingerprint, notifyParentOnBlock: true);
+                _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
+                _governanceService.RecordSubmittedCandidate(detail.Task, candidate, unresolved);
+            }
+        }
+
         if (!detail.Task.AutoMerge)
         {
-            string branchCommitHash = await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
-            IReadOnlySet<string>? branchChangedPaths = null;
-            try
+            string deliveredRef;
+            if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null)
             {
-                branchChangedPaths = await _gitManager.GetTaskChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                deliveredRef = await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex)
+            else
             {
-                _logger.LogDebug(ex, "工单 #{TaskId} 分支交付前采集改动文件列表失败（不影响交付）", taskId);
+                deliveredRef = !string.IsNullOrWhiteSpace(candidate?.CommitOrRevision)
+                    ? candidate.CommitOrRevision
+                    : (candidate?.Fingerprint ?? $"snap-{taskId}");
             }
-            return _boardService.MarkDeliveredOnBranch(
+
+            IReadOnlySet<string>? branchChangedPaths = candidate?.ChangedPaths is { Count: > 0 }
+                ? candidate.ChangedPaths
+                : preChangedPaths;
+            if (branchChangedPaths is null && _gitManager is not null)
+            {
+                try
+                {
+                    branchChangedPaths = await _gitManager.GetTaskChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "工单 #{TaskId} 分支交付前采集改动文件列表失败（不影响交付）", taskId);
+                }
+            }
+
+            TaskItem deliveredTask = _boardService.MarkDeliveredOnBranch(
                 taskId,
-                branchCommitHash,
+                deliveredRef,
                 completionSummary,
                 validatedWalkthrough,
                 changedFiles: branchChangedPaths);
+
+            if (applyCodeGates && _governanceService is not null && candidate is not null)
+            {
+                _governanceService.RecordDeliveredChangeSet(
+                    deliveredTask,
+                    _boardService.Config.VcsKind,
+                    new VcsApplyResult
+                    {
+                        Succeeded = true,
+                        DeliveredRef = deliveredRef,
+                        TreeOrManifestHash = candidate.Fingerprint,
+                        BaseHeadHash = candidate.BaselineId,
+                        DeliveredFiles = candidate.Files,
+                        OutputLog = "已通过范围与审阅门禁（保留隔离分支/目录交付）。"
+                    },
+                    candidate);
+            }
+
+            return deliveredTask;
         }
 
         return _boardService.MarkSubmittedForMerge(taskId, completionSummary, validatedWalkthrough);
     }
 
-    public Task<TaskCommitInspection> InspectTaskCommitsAsync(
+    public async Task<TaskCommitInspection> InspectTaskCommitsAsync(
         long taskId,
         int maxCommits,
         bool includeDiffStat,
@@ -857,11 +1032,77 @@ public sealed class TaskExecutionCoordinator
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
-        return _gitManager.InspectTaskCommitsAsync(detail.Task, maxCommits, includeDiffStat, cancellationToken);
+
+        TaskCommitInspection inspection;
+        IReadOnlyList<string> changedPaths = [];
+        string? fingerprint = null;
+        if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null)
+        {
+            inspection = await _gitManager.InspectTaskCommitsAsync(detail.Task, maxCommits, includeDiffStat, cancellationToken).ConfigureAwait(false);
+            IReadOnlySet<string>? listed = await _vcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            if (listed is not null && listed.Count > 0)
+            {
+                changedPaths = listed.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
+            if (_governanceService is not null)
+            {
+                try
+                {
+                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                    fingerprint = snap.Fingerprint;
+                    if (changedPaths.Count == 0 && snap.ChangedPaths.Count > 0)
+                    {
+                        changedPaths = snap.ChangedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+                    }
+                }
+                catch
+                {
+                    // 仅附加指纹，不影响已有分支检查结果。
+                }
+            }
+        }
+        else
+        {
+            VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+            fingerprint = snap.Fingerprint;
+            changedPaths = snap.ChangedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+            inspection = new TaskCommitInspection
+            {
+                TaskId = detail.Task.Id,
+                BranchName = detail.Task.BranchName ?? string.Empty,
+                WorktreePath = detail.Task.WorktreePath,
+                WorktreeExists = !string.IsNullOrWhiteSpace(detail.Task.WorktreePath) && Directory.Exists(detail.Task.WorktreePath),
+                BranchExists = false,
+                BaseRef = snap.BaselineId,
+                MergedCommitHash = detail.Task.MergedCommitHash,
+                DeliveredBranchHash = detail.Task.DeliveredBranchHash,
+                DirtyFiles = changedPaths,
+                Note = $"非 Git 隔离模式（{_vcsProvider.Capabilities.VcsKind}），已对比基线检测 {changedPaths.Count} 个改动文件。"
+            };
+        }
+
+        if (_governanceService is not null)
+        {
+            IReadOnlyList<string> pathsForEval = changedPaths.Count > 0
+                ? changedPaths
+                : inspection.DirtyFiles;
+            ScopeEvaluationResult eval = _governanceService.EvaluateChangedPaths(detail.Task, pathsForEval);
+            inspection.OutOfScopeFiles = [.. eval.OutOfScopeFiles];
+            inspection.ExcludedViolations = [.. eval.ExcludedViolations];
+            inspection.CandidateFingerprint = fingerprint;
+        }
+
+        return inspection;
     }
 
     public Task<IReadOnlyList<OrphanWorktreeInfo>> ListOrphanWorktreesAsync(CancellationToken cancellationToken)
     {
+        if (_gitManager is null)
+        {
+            return Task.FromResult<IReadOnlyList<OrphanWorktreeInfo>>([]);
+        }
+
         Dictionary<long, TaskItem> taskById = _boardService.ListTasks().ToDictionary(t => t.Id);
         return _gitManager.ListOrphanWorktreesAsync(taskById, cancellationToken);
     }
@@ -871,6 +1112,11 @@ public sealed class TaskExecutionCoordinator
         bool deleteBranches,
         CancellationToken cancellationToken)
     {
+        if (_gitManager is null)
+        {
+            return 0;
+        }
+
         IReadOnlyList<OrphanWorktreeInfo> orphans = await ListOrphanWorktreesAsync(cancellationToken).ConfigureAwait(false);
         IReadOnlyList<OrphanWorktreeInfo> selected = targetPaths is not null && targetPaths.Count > 0
             ? orphans.Where(o => targetPaths.Any(p => string.Equals(Path.GetFullPath(p), Path.GetFullPath(o.WorktreePath), StringComparison.OrdinalIgnoreCase))).ToList()
@@ -888,6 +1134,16 @@ public sealed class TaskExecutionCoordinator
         bool cleanUntracked,
         CancellationToken cancellationToken)
     {
+        if (_gitManager is null)
+        {
+            return Task.FromResult(new FastForwardMainResult
+            {
+                Succeeded = true,
+                BaseBranch = _boardService.Config.BaseBranch,
+                Message = "当前仓库为非 Git 模式，无需快进本地主分支。"
+            });
+        }
+
         return _gitManager.ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken);
     }
 
@@ -911,6 +1167,118 @@ public sealed class TaskExecutionCoordinator
         return claimed;
     }
 
+    private static VcsCandidateSnapshot? BuildExpectedCandidateSnapshot(TaskItem task, TaskRoundRecord? submittedRound)
+    {
+        if (submittedRound is null || string.IsNullOrWhiteSpace(submittedRound.CandidateFingerprint))
+        {
+            return null;
+        }
+
+        return new VcsCandidateSnapshot
+        {
+            BaselineId = submittedRound.SubmittedBaselineId ?? task.BaselineCommitHash ?? string.Empty,
+            Fingerprint = submittedRound.CandidateFingerprint,
+            Files = new Dictionary<string, VcsFileEntry>(submittedRound.SubmittedCandidateFiles, StringComparer.OrdinalIgnoreCase),
+            ChangedPaths = new HashSet<string>(submittedRound.SubmittedCandidateFiles.Keys, StringComparer.OrdinalIgnoreCase),
+            IsClean = true
+        };
+    }
+
+    private Func<VcsPreCommitGuardContext, Task<string?>>? BuildPreCommitGuard(
+        TaskItem task,
+        VcsCandidateSnapshot? expectedSubmitted)
+    {
+        if (_governanceService is null)
+        {
+            return null;
+        }
+
+        return ctx =>
+        {
+            ScopeEvaluationResult eval = _governanceService.EvaluateChangedPaths(task, ctx.CandidateFiles.Keys);
+            if (eval.ShouldBlock)
+            {
+                if (eval.ExcludedViolations.Count > 0)
+                {
+                    return Task.FromResult<string?>($"推送前门禁拦截：存在触犯已排除黑名单的文件改动：{string.Join("、", eval.ExcludedViolations.Take(8))}");
+                }
+                if (eval.OutOfScopeFiles.Count > 0)
+                {
+                    return Task.FromResult<string?>($"推送前门禁拦截：存在超出批准范围的文件改动：{string.Join("、", eval.OutOfScopeFiles.Take(8))}");
+                }
+                return Task.FromResult<string?>("推送前门禁拦截：工单未声明批准改动范围（RequireScope）。");
+            }
+
+            if (expectedSubmitted is not null && expectedSubmitted.Files.Count > 0)
+            {
+                foreach ((string relPath, VcsFileEntry actualEntry) in ctx.CandidateFiles)
+                {
+                    if (!expectedSubmitted.Files.TryGetValue(relPath, out VcsFileEntry? expectedEntry))
+                    {
+                        if (ctx.IsGitRebase && ctx.UpstreamChangedPaths.Contains(relPath))
+                        {
+                            ctx.AutoMergedFiles.Add(relPath);
+                            continue;
+                        }
+
+                        return Task.FromResult<string?>($"交付字节校验失败：推送前出现了交卷清单之外的文件改动 {relPath}（当前 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。");
+                    }
+
+                    bool hasExpectedSha = !string.IsNullOrWhiteSpace(expectedEntry.Sha256) || expectedEntry.ChangeKind == VcsFileChangeKind.Deleted;
+                    if (actualEntry.ChangeKind != expectedEntry.ChangeKind ||
+                        (hasExpectedSha && !string.Equals(actualEntry.Sha256, expectedEntry.Sha256, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (ctx.IsGitRebase && ctx.UpstreamChangedPaths.Contains(relPath))
+                        {
+                            ctx.AutoMergedFiles.Add(relPath);
+                            if (_boardService.Config.BlockPushOnAutoMergedByteDrift)
+                            {
+                                return Task.FromResult<string?>($"交付字节校验失败：文件 {relPath} 因并发变基自动合并导致内容偏移（策略 BlockPushOnAutoMergedByteDrift=true）。");
+                            }
+                            continue;
+                        }
+
+                        return Task.FromResult<string?>($"交付字节校验失败：文件 {relPath} 交付内容与交卷版本不一致（期望 {expectedEntry.Sha256 ?? expectedEntry.ChangeKind.ToString()}，实测 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。");
+                    }
+                }
+            }
+
+            return Task.FromResult<string?>(null);
+        };
+    }
+
+    private static TaskItem CloneTaskForIsolation(TaskItem source, IReadOnlyList<string>? overrideAllowedScopes)
+    {
+        return new TaskItem
+        {
+            Id = source.Id,
+            ParentTaskId = source.ParentTaskId,
+            Title = source.Title,
+            Description = source.Description,
+            Priority = source.Priority,
+            ExecutionMode = source.ExecutionMode,
+            DispatchMode = source.DispatchMode,
+            Status = source.Status,
+            AutoMerge = source.AutoMerge,
+            RequireWalkthrough = source.RequireWalkthrough,
+            WalkthroughDocPath = source.WalkthroughDocPath,
+            PlanDocPath = source.PlanDocPath,
+            PlanSummary = source.PlanSummary,
+            BaselineCommitHash = source.BaselineCommitHash,
+            AdapterName = source.AdapterName,
+            Model = source.Model,
+            VerifyPreset = source.VerifyPreset,
+            DependencyIds = [.. source.DependencyIds],
+            TagIds = [.. source.TagIds],
+            ContextRefs = [.. source.ContextRefs],
+            ExcludedScopes = [.. source.ExcludedScopes],
+            AllowedScopes = overrideAllowedScopes is not null ? [.. overrideAllowedScopes] : [.. source.AllowedScopes],
+            CurrentPlanVersion = source.CurrentPlanVersion,
+            CurrentPlanSha256 = source.CurrentPlanSha256,
+            CurrentScopeRevision = source.CurrentScopeRevision
+        };
+    }
+
     private static TaskItem CloneAsAutoImplement(TaskItem source)
     {
         return new TaskItem
@@ -921,16 +1289,29 @@ public sealed class TaskExecutionCoordinator
             Description = source.Description,
             Priority = source.Priority,
             ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            DispatchMode = source.DispatchMode,
             Status = source.Status,
             AutoMerge = source.AutoMerge,
             RequireWalkthrough = source.RequireWalkthrough,
             WalkthroughDocPath = source.WalkthroughDocPath,
             PlanDocPath = source.PlanDocPath,
+            PlanSummary = source.PlanSummary,
+            CompletionSummary = source.CompletionSummary,
+            BaselineCommitHash = source.BaselineCommitHash,
             AdapterName = source.AdapterName,
             Model = source.Model,
             VerifyPreset = source.VerifyPreset,
+            SessionIds = [.. source.SessionIds],
             DependencyIds = [.. source.DependencyIds],
-            TagIds = [.. source.TagIds]
+            TagIds = [.. source.TagIds],
+            ContextRefs = [.. source.ContextRefs],
+            ExcludedScopes = [.. source.ExcludedScopes],
+            AllowedScopes = [.. source.AllowedScopes],
+            CurrentPlanVersion = source.CurrentPlanVersion,
+            CurrentPlanSha256 = source.CurrentPlanSha256,
+            CurrentScopeRevision = source.CurrentScopeRevision,
+            LatestReviewVerdict = source.LatestReviewVerdict,
+            LatestReviewCandidateHash = source.LatestReviewCandidateHash
         };
     }
 }

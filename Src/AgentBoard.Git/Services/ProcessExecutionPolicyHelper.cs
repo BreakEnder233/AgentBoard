@@ -465,14 +465,8 @@ public static partial class ProcessExecutionPolicyHelper
         }
 
         int removedCount = 0;
-        foreach (string relativeRoot in new[] { Path.Combine("Engine", "tests"), Path.Combine("Tools", "AgentBoard", "Tests") })
+        foreach (string testsRoot in DiscoverTestDirectoriesForCleanup(workingDirectory))
         {
-            string testsRoot = Path.Combine(workingDirectory, relativeRoot);
-            if (!Directory.Exists(testsRoot))
-            {
-                continue;
-            }
-
             foreach (string exeName in ProcessPolicyConsts.TEST_HOST_EXE_NAMES)
             {
                 IEnumerable<string> matches;
@@ -501,6 +495,61 @@ public static partial class ProcessExecutionPolicyHelper
         }
 
         return removedCount;
+    }
+
+    private static IEnumerable<string> DiscoverTestDirectoriesForCleanup(string workingDirectory)
+    {
+        HashSet<string> results = new(StringComparer.OrdinalIgnoreCase);
+        Queue<(string Dir, int Depth)> queue = new();
+        queue.Enqueue((workingDirectory, 0));
+
+        while (queue.Count > 0)
+        {
+            (string current, int depth) = queue.Dequeue();
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(current);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string subDir in subDirs)
+            {
+                DirectoryInfo di = new(subDir);
+                if (!string.IsNullOrEmpty(di.LinkTarget) ||
+                    (di.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                string name = di.Name;
+                if (name.StartsWith('.') ||
+                    string.Equals(name, "bin", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "obj", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "node_modules", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (string.Equals(name, "tests", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "test", StringComparison.OrdinalIgnoreCase) ||
+                    name.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase))
+                {
+                    results.Add(subDir);
+                    continue;
+                }
+
+                if (depth < 2)
+                {
+                    queue.Enqueue((subDir, depth + 1));
+                }
+            }
+        }
+
+        return results;
     }
 
     private static List<string> BuildMissingMsbuildFlags(

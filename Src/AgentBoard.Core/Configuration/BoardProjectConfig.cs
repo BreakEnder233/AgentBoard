@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 
 namespace AgentBoard.Core.Configuration;
 
@@ -19,8 +20,31 @@ public sealed class BoardProjectConfig
     public bool HasExplicitDefaultAdapter { get; set; }
     [JsonIgnore]
     public bool HasExplicitDefaultModel { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitVcsKind { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitScopeEnforcement { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitReviewPolicy { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitAllowAgentSelfExpandScope { get; set; }
     public string BaseBranch { get; set; } = BoardCoreConsts.DEFAULT_BASE_BRANCH;
     public string RemoteName { get; set; } = BoardCoreConsts.DEFAULT_REMOTE_NAME;
+    public Enum_VcsKind VcsKind { get; set; } = Enum_VcsKind.Auto;
+    public Enum_ScopeEnforcementMode ScopeEnforcement { get; set; } = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
+    public bool AllowAgentSelfExpandScope { get; set; } = false;
+    public Enum_ReviewPolicy ReviewPolicy { get; set; } = Enum_ReviewPolicy.None;
+    public bool BlockPushOnAutoMergedByteDrift { get; set; } = false;
+    public List<string> ScopeExemptPatterns { get; set; } = [];
+    public List<string> VcsIgnorePatterns { get; set; } = [];
+    public int SnapshotMaxFiles { get; set; } = 50_000;
+    public long SnapshotMaxTotalBytes { get; set; } = 512L * 1024 * 1024;
+    public bool SvnAutoCommit { get; set; } = false;
+    public SmartTestConfig? SmartTest { get; set; }
+    public string? SmartTestConfigPath { get; set; }
+    public List<StepLabelRule> StepLabelRules { get; set; } = [];
+    public List<string> NonCodeDocPatterns { get; set; } = [];
+    public List<string> SharedHighCouplingPaths { get; set; } = [];
     public bool AutoPush { get; set; } = true;
     public bool AutoMergeByDefault { get; set; } = true;
     public int MaxConcurrency { get; set; } = BoardCoreConsts.DEFAULT_MAX_CONCURRENCY;

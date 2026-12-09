@@ -4,6 +4,7 @@ using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Adapters.Prompts;
 
@@ -33,9 +34,11 @@ public static class TaskPromptBuilder
         string? branchName,
         IReadOnlyList<string>? tagPromptHints = null,
         HarnessPromptProfile? promptProfile = null,
-        HydratedContextPack? hydratedContext = null)
+        HydratedContextPack? hydratedContext = null,
+        VcsCapabilities? vcsCapabilities = null)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
+        VcsCapabilities vcs = vcsCapabilities ?? VcsCapabilities.GitDefault;
         TaskItem task = detail.Task;
         string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId);
         string repoIdMeta = string.IsNullOrWhiteSpace(config.RepositoryId) ? string.Empty : $"ID：`{config.RepositoryId}`，";
@@ -84,7 +87,10 @@ public static class TaskPromptBuilder
 
         sb.AppendLine($"- 优先级：{task.Priority}");
         sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发（AutoImplement）")}");
-        sb.AppendLine($"- 交付方式：{(task.AutoMerge ? "通过串行合并队列验证并合入主分支" : "保留在任务分支待母单或人工验收（不自动推送主分支）")}");
+        string deliveryModeText = task.AutoMerge
+            ? (vcs.SupportsLocalCommit ? "通过串行合并队列验证并合入主分支" : "通过串行校验并原子写回主目录")
+            : (vcs.SupportsLocalCommit ? "保留在任务分支待母单或人工验收（不自动推送主分支）" : "保留在隔离目录待母单或人工验收（不自动写回主目录）");
+        sb.AppendLine($"- 交付方式：{deliveryModeText}");
         if (shouldPromptWalkthrough)
         {
             sb.AppendLine("- Walkthrough 要求：【必须提供】未将 Walkthrough 写入工单存储空间前不允许关闭工单");
@@ -123,6 +129,8 @@ public static class TaskPromptBuilder
         {
             AppendHydratedContextSection(sb, hydratedContext, profile);
         }
+
+        AppendGovernanceSection(sb, task, config, repoArgSuffix);
 
         if (task.ExcludedScopes.Count > 0)
         {
@@ -253,11 +261,11 @@ public static class TaskPromptBuilder
         sb.AppendLine();
         if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
         {
-            AppendPlanOnlyInstructions(sb, detail, config, hasPreloadedContext);
+            AppendPlanOnlyInstructions(sb, detail, config, vcs, hasPreloadedContext);
         }
         else
         {
-            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName, profile, hasPreloadedContext);
+            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName, profile, vcs, hasPreloadedContext);
         }
 
         AppendCollaborationInstructions(sb, task, profile);
@@ -270,9 +278,11 @@ public static class TaskPromptBuilder
         string outputLog,
         Enum_MergeFailureKind failureKind = Enum_MergeFailureKind.None,
         HarnessPromptProfile? promptProfile = null,
-        BoardProjectConfig? config = null)
+        BoardProjectConfig? config = null,
+        VcsCapabilities? vcsCapabilities = null)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
+        VcsCapabilities vcs = vcsCapabilities ?? VcsCapabilities.GitDefault;
         string baseBranch = string.IsNullOrWhiteSpace(config?.BaseBranch) ? "main" : config.BaseBranch.Trim();
         string remoteName = string.IsNullOrWhiteSpace(config?.RemoteName) ? "origin" : config.RemoteName.Trim();
         string repoArgSuffix = BuildRepoIdArgSuffix(config?.RepositoryId);
@@ -283,8 +293,11 @@ public static class TaskPromptBuilder
         {
             sb.AppendLine($"- 所属仓库：{config.RepositoryName}（`repoId=\"{config.RepositoryId}\"`，调用看板 MCP 工具时请始终携带该 `repoId`）");
         }
-        sb.AppendLine($"- 专属 Worktree 目录：`{task.WorktreePath}`");
-        sb.AppendLine($"- 专属分支：`{task.BranchName}`");
+        sb.AppendLine($"- 专属隔离目录：`{task.WorktreePath}`");
+        if (vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(task.BranchName))
+        {
+            sb.AppendLine($"- 专属分支：`{task.BranchName}`");
+        }
         sb.AppendLine($"- 失败原因：{failureReason}");
         IReadOnlyList<string> failedTests = failureKind == Enum_MergeFailureKind.PushRejected
             ? []
@@ -307,6 +320,12 @@ public static class TaskPromptBuilder
         sb.AppendLine();
         sb.AppendLine("## 处理步骤");
         sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
+        if (!vcs.SupportsLocalCommit)
+        {
+            sb.AppendLine("2. 当前仓库为非 Git 隔离模式（无需执行 `git` 命令）。请直接检查失败日志并在隔离目录内完成修复。");
+            sb.AppendLine($"3. 若项目配置了测试，请调用 `board_run_tests(taskId={task.Id}{repoArgSuffix})` 等待通过后，直接调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=...)` 重新送审交付。");
+            return sb.ToString();
+        }
         if (failureKind == Enum_MergeFailureKind.PushRejected)
         {
             sb.AppendLine($"2. 本次仅因远端主干推进导致推送被拒（**并非代码或测试失败**）。请在 Worktree 内同步主干：{rebaseCmdHint}。");
@@ -333,6 +352,7 @@ public static class TaskPromptBuilder
         StringBuilder sb,
         TaskDetailSnapshot detail,
         BoardProjectConfig config,
+        VcsCapabilities vcs,
         bool hasPreloadedContext = false)
     {
         TaskItem task = detail.Task;
@@ -345,37 +365,45 @@ public static class TaskPromptBuilder
                 string commitPart = !string.IsNullOrWhiteSpace(sub.MergedCommitHash)
                     ? $"合入提交 `{sub.MergedCommitHash[..Math.Min(12, sub.MergedCommitHash.Length)]}`"
                     : !string.IsNullOrWhiteSpace(sub.DeliveredBranchHash)
-                        ? $"分支交付 `{sub.BranchName}@{sub.DeliveredBranchHash[..Math.Min(12, sub.DeliveredBranchHash.Length)]}`"
+                        ? $"交付 `{sub.DeliveredBranchHash[..Math.Min(12, sub.DeliveredBranchHash.Length)]}`"
                         : "无提交哈希";
+                string govSuffix = sub.CurrentScopeRevision > 0 || sub.LatestReviewVerdict != Enum_ReviewVerdict.None
+                    ? $"，范围Rev.{sub.CurrentScopeRevision}，评审={sub.LatestReviewVerdict}"
+                    : string.Empty;
                 string summaryText = string.IsNullOrWhiteSpace(sub.CompletionSummary) ? "已完成" : sub.CompletionSummary;
-                sb.AppendLine($"- 子工单 #{sub.Id}《{sub.Title}》[{sub.Status}]（{commitPart}）：{summaryText}");
+                sb.AppendLine($"- 子工单 #{sub.Id}《{sub.Title}》[{sub.Status}]（{commitPart}{govSuffix}）：{summaryText}");
             }
             sb.AppendLine();
 
             sb.AppendLine("## 执行要求（统筹父单自动收尾）");
             sb.AppendLine("1. 你所依赖的全部子工单均已终结（上方已汇总各子单的提交哈希与交付摘要）。");
             sb.AppendLine("2. 请根据本总单的任务目标与设计文档完成收尾工作（例如验收成果、产出汇总示意图/文档、或简明向用户汇报全部子单完成情况）。");
-            sb.AppendLine($"3. 若无需改代码合入主分支，收尾完成后直接调用 `board_complete_task(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 结束父单。");
-            sb.AppendLine($"4. 若收尾需要修改仓库代码或文档并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取专属 Worktree 与分支；**若仅修改文档等非代码文件，提交 commit 后直接调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 即可（无需调用 `board_run_tests` 排队）**；若修改了代码，则在测试通过并提交后调用 `board_submit_for_merge` 结束本轮（无需常驻等待合入）。");
+            sb.AppendLine($"3. 若无需改代码合入主目录，收尾完成后直接调用 `board_complete_task(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 结束父单。");
+            string workspaceStep = vcs.SupportsLocalCommit
+                ? $"若收尾需要修改仓库代码或文档并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取专属 Worktree 与分支；**若仅修改文档等非代码文件，提交 commit 后直接调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 即可（无需调用 `board_run_tests` 排队）**；若修改了代码，则在测试通过并提交后调用 `board_submit_for_merge` 结束本轮（无需常驻等待合入）。"
+                : $"若收尾需要修改仓库文件，请先调用 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取专属隔离目录；完成修改并按需通过 `board_run_tests` 后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 结束本轮（无需执行 git 命令）。";
+            sb.AppendLine($"4. {workspaceStep}");
             return;
         }
 
         sb.AppendLine("## 执行要求（仅制定方案模式）");
-        sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行 git 提交。**");
+        sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行提交。**");
+        string commitWord = vcs.SupportsLocalCommit ? "工作区与本地提交" : "隔离目录修改";
+        string scopeTip = "方案中请给出清晰的实现步骤、涉及文件（可同步传入 `proposedScopes`）、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。";
         if (hasPreloadedContext)
         {
             sb.AppendLine("2. **优先复用预加载上下文**：上方已提供父单调研底稿或实时代码切片，请直接基于已给锚点深入分析，避免重复全仓目录扫描。");
-            sb.AppendLine("3. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
-            sb.AppendLine($"4. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
+            sb.AppendLine($"3. {scopeTip}");
+            sb.AppendLine($"4. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"...\", proposedScopes=[...])`，然后停下来等待用户亲自审阅并回复。");
             sb.AppendLine("5. **不要自行进入开发，也不要将任务标记为完成。**");
-            sb.AppendLine($"6. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");
+            sb.AppendLine($"6. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取为你新分配的专属隔离目录，再完成开发、测试与{commitWord}，最后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 送入交付队列后即可结束本轮。");
         }
         else
         {
-            sb.AppendLine("2. 请给出清晰的实现步骤、涉及文件、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。");
-            sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"...\")`，然后停下来等待用户亲自审阅并回复。");
+            sb.AppendLine($"2. {scopeTip}");
+            sb.AppendLine($"3. 方案完成后，调用 MCP 工具 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"...\", proposedScopes=[...])`，然后停下来等待用户亲自审阅并回复。");
             sb.AppendLine("4. **不要自行进入开发，也不要将任务标记为完成。**");
-            sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取为你新分配的专属 Worktree 路径与分支，再在该 Worktree 中完成开发、测试与本地提交，最后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 送入串行合并队列后即可结束本轮。");
+            sb.AppendLine($"5. 当用户在当前会话中明确批准开工后，请先调用 MCP 工具 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取为你新分配的专属隔离目录，再完成开发、测试与{commitWord}，最后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 送入交付队列后即可结束本轮。");
         }
     }
 
@@ -386,6 +414,7 @@ public static class TaskPromptBuilder
         string? worktreePath,
         string? branchName,
         HarnessPromptProfile profile,
+        VcsCapabilities vcs,
         bool hasPreloadedContext = false)
     {
         string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId);
@@ -393,24 +422,33 @@ public static class TaskPromptBuilder
             ? $"（当前项目可用预设：{string.Join(" / ", config.VerifyPresets.Keys)}）"
             : string.Empty;
         sb.AppendLine("## 执行要求（自动开发模式）");
-        sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
-        sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
+        if (vcs.SupportsLocalCommit)
+        {
+            sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
+            sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
+        }
+        else
+        {
+            sb.AppendLine($"1. 你的专属隔离目录是：`{worktreePath}`（VCS 模式：{vcs.VcsKind}）。**所有文件修改、构建与测试都必须在该隔离目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件；无需执行 `git` 命令。**");
+            sb.AppendLine("2. 如需确认当前相对基线改了哪些文件，或遇到需要调整范围的情况，请调用 `board_manage_governance` 检查或申请扩范围。");
+        }
         sb.AppendLine($"3. **同步定位并更新受影响的旧测试**：修改既有系统的接口、规则、默认值或状态机时，必须先检索引用了被改符号的测试文件，同步修复或更新受影响的旧测试（区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，严禁靠删除测试或放宽断言绕过）。");
-        sb.AppendLine($"4. 完成功能与旧测试更新并提交 `git add` / `git commit` 确保工作区干净后，若项目配置了验证命令，请调用 MCP 工具 `board_run_tests(taskId={task.Id}{repoArgSuffix})`{presetHint}（**若本次改动全部为文档等非代码文件，可跳过 `board_run_tests` 并直接调用 `board_submit_for_merge`**）将构建与测试交由 AgentBoard 托管队列统一限流执行，拿到返回的 `waitTestCommand` 后请{FormatWaitGuidance(profile)}（避免在终端直接并发跑全量测试抢占多核 CPU；开发期仅建议运行精确定向测试）。");
+        string commitClause = vcs.SupportsLocalCommit ? "并提交 `git add` / `git commit` 确保工作区干净后" : "并自查修改无误后";
+        sb.AppendLine($"4. 完成功能与旧测试更新{commitClause}，若项目配置了验证命令，请调用 MCP 工具 `board_run_tests(taskId={task.Id}{repoArgSuffix})`{presetHint}（**若本次改动全部为文档等非代码文件，可跳过 `board_run_tests` 并直接调用 `board_submit_for_merge`**）将构建与测试交由 AgentBoard 托管队列统一限流执行，拿到返回的 `waitTestCommand` 后请{FormatWaitGuidance(profile)}（避免在终端直接并发跑全量测试抢占多核 CPU；开发期仅建议运行精确定向测试）。");
         if (task.AutoMerge)
         {
             if (config.RequireWaitMergeAfterSubmit)
             {
-                sb.AppendLine($"5. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列；收到返回的 `waitMergeCommand` 后，请{FormatWaitGuidance(profile)}。");
+                sb.AppendLine($"5. 验证完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行校验与交付队列；收到返回的 `waitMergeCommand` 后，请{FormatWaitGuidance(profile)}。");
             }
             else
             {
-                sb.AppendLine($"5. 提交完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行合并与验证队列。**提交成功后直接向用户简明汇报并结束本轮即可，无需再挂起等待合入**；合入成功后看板会自动标记会话，若遇变基冲突或验证失败，看板会自动拉起轻量化修复会话处理（新旧会话均记录在本工单下）。");
+                sb.AppendLine($"5. 验证完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行校验与交付队列。**提交成功后直接向用户简明汇报并结束本轮即可，无需再挂起等待合入**；交付成功后看板会自动标记会话，若遇冲突或验证失败，看板会自动拉起轻量化修复会话处理（新旧会话均记录在本工单下）。");
             }
         }
         else
         {
-            sb.AppendLine($"5. 本工单采用**分支交付模式（AutoMerge=false）**：交付前同样必须先通过受影响测试验证并修复旧测试，提交完成后调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")`，看板会校验分支干净、提交存在与测试验证记录并标记为已完成，保留分支与 Worktree 供母单或人工验收。");
+            sb.AppendLine($"5. 本工单采用**保留隔离交付模式（AutoMerge=false）**：交付前同样必须先通过受影响测试验证并修复旧测试，调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")`，看板会校验工作区、范围与测试验证记录并标记为已完成，保留隔离目录供母单或人工验收。");
         }
         sb.AppendLine($"6. 如遇无法自行决断的阻塞问题，请调用 `board_report_blocked(taskId={task.Id}{repoArgSuffix}, reason=\"...\")` 通知人工介入。");
         sb.AppendLine();
@@ -423,7 +461,47 @@ public static class TaskPromptBuilder
         {
             sb.AppendLine($"- **隔离大范围只读调研**：{profile.SubagentGuidance}");
         }
-        sb.AppendLine($"- **分段阅读与截断检索**：对超过 250 行的文件先用精准检索定位行号再按区间使用{FormatFileReadToolInline(profile)}分段读取；使用 `git grep` / PowerShell 搜索时加上结果数量上限（如 `Select-Object -First 60`），防止单轮注入数万 Token 拖慢后续所有轮次。");
+        sb.AppendLine($"- **分段阅读与截断检索**：对超过 250 行的文件先用精准检索定位行号再按区间使用{FormatFileReadToolInline(profile)}分段读取；使用搜索工具时加上结果数量上限（如 `Select-Object -First 60`），防止单轮注入数万 Token 拖慢后续所有轮次。");
+    }
+
+    private static void AppendGovernanceSection(
+        StringBuilder sb,
+        TaskItem task,
+        BoardProjectConfig config,
+        string repoArgSuffix)
+    {
+        if (task.AllowedScopes.Count == 0 &&
+            config.ScopeEnforcement != Enum_ScopeEnforcementMode.RequireScope &&
+            config.ReviewPolicy == Enum_ReviewPolicy.None)
+        {
+            return;
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 批准修改范围与治理约束");
+        if (task.AllowedScopes.Count > 0)
+        {
+            const int maxScopePreview = 20;
+            sb.AppendLine($"- **仅允许修改以下批准范围（Scope Rev.{task.CurrentScopeRevision}）**，越界文件将在交卷或交付门禁被拦截：");
+            foreach (string scope in task.AllowedScopes.Take(maxScopePreview))
+            {
+                sb.AppendLine($"  - `{scope}`");
+            }
+            if (task.AllowedScopes.Count > maxScopePreview)
+            {
+                sb.AppendLine($"  - ... 等共 {task.AllowedScopes.Count} 项");
+            }
+            sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 申请扩范围。");
+        }
+        else if (config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope)
+        {
+            sb.AppendLine("- **仓库已开启强制范围校验（RequireScope）**：开工前或交卷前必须通过方案审批或扩范围获得明确批准路径。");
+        }
+
+        if (config.ReviewPolicy != Enum_ReviewPolicy.None)
+        {
+            sb.AppendLine($"- **交付前需完成代码审阅记录（ReviewPolicy={config.ReviewPolicy}）**：在提交 `board_submit_for_merge` 前调用 `board_manage_governance(action=\"record_review\", taskId={task.Id}{repoArgSuffix}, verdict=\"Passed\", candidateFingerprint=\"...\")` 绑定最新候选版本。");
+        }
     }
 
     private static void AppendParentReferenceFiles(StringBuilder sb, ParentContextSnapshot parentCtx, HarnessPromptProfile profile)

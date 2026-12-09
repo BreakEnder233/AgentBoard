@@ -1,3 +1,5 @@
+using AgentBoard.Core.Enums;
+
 namespace AgentBoard.Server.Endpoints.Requests;
 
 public sealed class AddRepositoryApiRequest
@@ -10,6 +12,10 @@ public sealed class AddRepositoryApiRequest
     public bool CreateInitialCommit { get; set; } = true;
     public bool Activate { get; set; } = true;
     public bool? RequireWalkthrough { get; set; }
+    public Enum_VcsKind? VcsKind { get; set; }
+    public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
+    public Enum_ReviewPolicy? ReviewPolicy { get; set; }
+    public bool? AllowAgentSelfExpandScope { get; set; }
 }
 
 public sealed class UpdateRepositorySettingsApiRequest
@@ -17,6 +23,10 @@ public sealed class UpdateRepositorySettingsApiRequest
     public bool? RequireWalkthrough { get; set; }
     public string? Name { get; set; }
     public string? BaseBranch { get; set; }
+    public Enum_VcsKind? VcsKind { get; set; }
+    public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
+    public Enum_ReviewPolicy? ReviewPolicy { get; set; }
+    public bool? AllowAgentSelfExpandScope { get; set; }
 }
 
 public sealed class SwitchActiveRepositoryApiRequest

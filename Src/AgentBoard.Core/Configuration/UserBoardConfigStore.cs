@@ -1,7 +1,9 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 
 namespace AgentBoard.Core.Configuration;
 
@@ -16,7 +18,8 @@ public sealed class UserBoardConfigStore
         PropertyNameCaseInsensitive = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
-        WriteIndented = true
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
     };
 
     private readonly Lock _syncRoot = new();
@@ -258,7 +261,11 @@ public sealed class UserBoardConfigStore
         string? dataDirectoryOverride = null,
         string? worktreeRootOverride = null,
         bool setActive = true,
-        bool? requireWalkthrough = null)
+        bool? requireWalkthrough = null,
+        Enum_VcsKind? vcsKind = null,
+        Enum_ScopeEnforcementMode? scopeEnforcement = null,
+        Enum_ReviewPolicy? reviewPolicy = null,
+        bool? allowAgentSelfExpandScope = null)
     {
         string normalizedPath = NormalizeRepositoryPath(repositoryPath);
         lock (_syncRoot)
@@ -288,6 +295,10 @@ public sealed class UserBoardConfigStore
                     DataDirectoryOverride = string.IsNullOrWhiteSpace(dataDirectoryOverride) ? null : dataDirectoryOverride.Trim(),
                     WorktreeRootOverride = string.IsNullOrWhiteSpace(worktreeRootOverride) ? null : worktreeRootOverride.Trim(),
                     RequireWalkthrough = requireWalkthrough,
+                    VcsKind = vcsKind,
+                    ScopeEnforcement = scopeEnforcement,
+                    ReviewPolicy = reviewPolicy,
+                    AllowAgentSelfExpandScope = allowAgentSelfExpandScope,
                     AddedAtUtc = now,
                     LastOpenedAtUtc = setActive ? now : null
                 };
@@ -325,6 +336,26 @@ public sealed class UserBoardConfigStore
                     existing.RequireWalkthrough = requireWalkthrough.Value;
                 }
 
+                if (vcsKind.HasValue)
+                {
+                    existing.VcsKind = vcsKind.Value;
+                }
+
+                if (scopeEnforcement.HasValue)
+                {
+                    existing.ScopeEnforcement = scopeEnforcement.Value;
+                }
+
+                if (reviewPolicy.HasValue)
+                {
+                    existing.ReviewPolicy = reviewPolicy.Value;
+                }
+
+                if (allowAgentSelfExpandScope.HasValue)
+                {
+                    existing.AllowAgentSelfExpandScope = allowAgentSelfExpandScope.Value;
+                }
+
                 if (setActive)
                 {
                     existing.LastOpenedAtUtc = now;
@@ -347,7 +378,11 @@ public sealed class UserBoardConfigStore
         string repoId,
         bool? requireWalkthrough = null,
         string? displayName = null,
-        string? baseBranch = null)
+        string? baseBranch = null,
+        Enum_VcsKind? vcsKind = null,
+        Enum_ScopeEnforcementMode? scopeEnforcement = null,
+        Enum_ReviewPolicy? reviewPolicy = null,
+        bool? allowAgentSelfExpandScope = null)
     {
         lock (_syncRoot)
         {
@@ -372,6 +407,26 @@ public sealed class UserBoardConfigStore
             if (!string.IsNullOrWhiteSpace(baseBranch))
             {
                 target.BaseBranch = baseBranch.Trim();
+            }
+
+            if (vcsKind.HasValue)
+            {
+                target.VcsKind = vcsKind.Value;
+            }
+
+            if (scopeEnforcement.HasValue)
+            {
+                target.ScopeEnforcement = scopeEnforcement.Value;
+            }
+
+            if (reviewPolicy.HasValue)
+            {
+                target.ReviewPolicy = reviewPolicy.Value;
+            }
+
+            if (allowAgentSelfExpandScope.HasValue)
+            {
+                target.AllowAgentSelfExpandScope = allowAgentSelfExpandScope.Value;
             }
 
             NormalizeConfig(config);
@@ -494,6 +549,16 @@ public sealed class UserBoardConfigStore
         }
         catch
         {
+            try
+            {
+                string backupPath = $"{ConfigFilePath}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmss}.bak";
+                File.Copy(ConfigFilePath, backupPath, overwrite: true);
+            }
+            catch
+            {
+                // 备份损坏配置文件失败时不阻断启动。
+            }
+
             UserBoardConfig fallback = new();
             NormalizeConfig(fallback);
             return fallback;
@@ -598,6 +663,10 @@ public sealed class UserBoardConfigStore
             DataDirectoryOverride = source.DataDirectoryOverride,
             WorktreeRootOverride = source.WorktreeRootOverride,
             RequireWalkthrough = source.RequireWalkthrough,
+            VcsKind = source.VcsKind,
+            ScopeEnforcement = source.ScopeEnforcement,
+            ReviewPolicy = source.ReviewPolicy,
+            AllowAgentSelfExpandScope = source.AllowAgentSelfExpandScope,
             AddedAtUtc = source.AddedAtUtc,
             LastOpenedAtUtc = source.LastOpenedAtUtc
         };

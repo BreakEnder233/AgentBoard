@@ -5,6 +5,7 @@ using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 
@@ -213,7 +214,16 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         }
     }
 
-    public async Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken)
+    public Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        return RebaseVerifyAndMergeAsync(task, expectedSubmittedTreeHash: null, prePushGuard: null, cancellationToken);
+    }
+
+    public async Task<MergeExecutionResult> RebaseVerifyAndMergeAsync(
+        TaskItem task,
+        string? expectedSubmittedTreeHash,
+        Func<VcsPreCommitGuardContext, Task<string?>>? prePushGuard,
+        CancellationToken cancellationToken)
     {
         StringBuilder logBuilder = new();
 
@@ -226,6 +236,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         string? mergeWorktreePath = null;
         bool mergeSucceeded = false;
         string? mergedCommitHash = null;
+        string? mergedTreeHash = null;
+        Dictionary<string, VcsFileEntry> deliveredFiles = new(StringComparer.OrdinalIgnoreCase);
+        List<string> autoMergedFiles = [];
         try
         {
             string baseRef;
@@ -233,6 +246,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             string taskHeadHash;
             string taskTreeHash;
             string baseHeadHash;
+            string? forkPointHash = task.BaselineCommitHash;
 
             await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -247,6 +261,25 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 if (string.Equals(taskHeadHash, baseHeadHash, StringComparison.OrdinalIgnoreCase))
                 {
                     return Fail(Enum_MergeFailureKind.WorkspaceInvalid, "任务分支相对主分支没有任何新提交。", logBuilder.ToString(), baseHeadHash);
+                }
+
+                if (!string.IsNullOrWhiteSpace(expectedSubmittedTreeHash) &&
+                    !string.Equals(taskTreeHash, expectedSubmittedTreeHash.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return Fail(
+                        Enum_MergeFailureKind.DeliveryVerificationFailed,
+                        $"工单 #{task.Id} 在交卷后分支出现未校验的新提交（交卷树 {ShortHash(expectedSubmittedTreeHash)}，当前 {ShortHash(taskTreeHash)}），请重新交卷验证。",
+                        logBuilder.ToString(),
+                        baseHeadHash);
+                }
+
+                CommandExecutionResult mergeBaseRes = await RunGitAsync(
+                    ["merge-base", taskHeadHash, baseHeadHash],
+                    _config.RepositoryRoot,
+                    cancellationToken).ConfigureAwait(false);
+                if (mergeBaseRes.Succeeded && !string.IsNullOrWhiteSpace(mergeBaseRes.StandardOutput))
+                {
+                    forkPointHash = mergeBaseRes.StandardOutput.Trim();
                 }
 
                 _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.Rebasing, $"变基到 {baseRef}");
@@ -301,8 +334,34 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     return verifyFailure;
                 }
 
-                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.PushingAndFastForwarding, hasRemote && _config.AutoPush ? $"推送到 {_config.RemoteName}/{_config.BaseBranch}" : $"快进本地 {_config.BaseBranch}");
                 mergedCommitHash = await RequireGitOutputAsync(["rev-parse", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+                mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
+                deliveredFiles = await CollectDiffFileEntriesAsync(mergeWorktreePath, baseHeadHash, "HEAD", cancellationToken).ConfigureAwait(false);
+
+                if (prePushGuard is not null)
+                {
+                    IReadOnlySet<string> upstreamChanged = await CollectChangedPathSetAsync(
+                        _config.RepositoryRoot,
+                        forkPointHash,
+                        baseHeadHash,
+                        cancellationToken).ConfigureAwait(false);
+                    VcsPreCommitGuardContext guardCtx = new()
+                    {
+                        TaskId = task.Id,
+                        CandidateFiles = deliveredFiles,
+                        UpstreamChangedPaths = upstreamChanged,
+                        IsGitRebase = true
+                    };
+                    string? guardError = await prePushGuard(guardCtx).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(guardError))
+                    {
+                        logBuilder.AppendLine($"[PrePushGuard] 拦截：{guardError}");
+                        return Fail(Enum_MergeFailureKind.DeliveryVerificationFailed, guardError, logBuilder.ToString(), baseHeadHash);
+                    }
+                    autoMergedFiles = [.. guardCtx.AutoMergedFiles];
+                }
+
+                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.PushingAndFastForwarding, hasRemote && _config.AutoPush ? $"推送到 {_config.RemoteName}/{_config.BaseBranch}" : $"快进本地 {_config.BaseBranch}");
 
                 if (!(hasRemote && _config.AutoPush))
                 {
@@ -393,11 +452,14 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             {
                 Succeeded = true,
                 MergedCommitHash = mergedCommitHash,
+                MergedTreeHash = mergedTreeHash,
                 BaseHeadHash = baseHeadHash,
                 OutputLog = TrimSnippet(logBuilder.ToString()),
                 PushedToRemote = pushedToRemote,
                 LocalBaseBranchUpdated = localBaseBranchUpdated,
-                LocalBaseBranchSyncMessage = localSyncMessage
+                LocalBaseBranchSyncMessage = localSyncMessage,
+                DeliveredFiles = deliveredFiles,
+                AutoMergedFiles = autoMergedFiles
             };
         }
         finally
@@ -528,7 +590,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             mergedHeadHash,
             baseHeadHash,
             _testSlotCoordinator,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            _config.NonCodeDocPatterns).ConfigureAwait(false);
 
         if (reuseDecision.Matched)
         {
@@ -832,6 +895,135 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         {
             _gitMutationLock.Release();
         }
+    }
+
+    private async Task<Dictionary<string, VcsFileEntry>> CollectDiffFileEntriesAsync(
+        string workingDirectory,
+        string fromRef,
+        string toRef,
+        CancellationToken cancellationToken)
+    {
+        CommandExecutionResult diffRes = await RunGitAsync(
+            ["-c", "core.quotepath=false", "diff", "--name-status", "--no-renames", $"{fromRef}..{toRef}"],
+            workingDirectory,
+            cancellationToken).ConfigureAwait(false);
+        Dictionary<string, VcsFileEntry> entries = new(StringComparer.OrdinalIgnoreCase);
+        if (!diffRes.Succeeded || string.IsNullOrWhiteSpace(diffRes.StandardOutput))
+        {
+            return entries;
+        }
+
+        List<(string RelPath, VcsFileChangeKind Kind, string FullPath)> workItems = [];
+        foreach (string rawLine in diffRes.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            int tab = rawLine.IndexOf('\t');
+            if (tab <= 0)
+            {
+                continue;
+            }
+
+            string status = rawLine[..tab].Trim();
+            string relPath = ScopePathMatcher.NormalizePath(rawLine[(tab + 1)..]);
+            if (string.IsNullOrWhiteSpace(relPath))
+            {
+                continue;
+            }
+
+            VcsFileChangeKind kind = status.StartsWith("D", StringComparison.OrdinalIgnoreCase)
+                ? VcsFileChangeKind.Deleted
+                : (status.StartsWith("A", StringComparison.OrdinalIgnoreCase) ? VcsFileChangeKind.Added : VcsFileChangeKind.Modified);
+
+            if (kind == VcsFileChangeKind.Deleted)
+            {
+                entries[relPath] = new VcsFileEntry
+                {
+                    RelativePath = relPath,
+                    ChangeKind = VcsFileChangeKind.Deleted,
+                    Sha256 = null,
+                    SizeBytes = 0
+                };
+            }
+            else
+            {
+                string fullPath = Path.Combine(workingDirectory, relPath.Replace('/', Path.DirectorySeparatorChar));
+                workItems.Add((relPath, kind, fullPath));
+            }
+        }
+
+        if (workItems.Count > 0)
+        {
+            VcsFileEntry[] computed = new VcsFileEntry[workItems.Count];
+            Parallel.For(
+                0,
+                workItems.Count,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken },
+                i =>
+                {
+                    var (relPath, kind, fullPath) = workItems[i];
+                    if (File.Exists(fullPath))
+                    {
+                        FileInfo fi = new(fullPath);
+                        computed[i] = new VcsFileEntry
+                        {
+                            RelativePath = relPath,
+                            ChangeKind = kind,
+                            Sha256 = TaskGovernanceService.ComputeFileSha256(fullPath),
+                            SizeBytes = fi.Length
+                        };
+                    }
+                    else
+                    {
+                        computed[i] = new VcsFileEntry
+                        {
+                            RelativePath = relPath,
+                            ChangeKind = VcsFileChangeKind.Deleted,
+                            Sha256 = null,
+                            SizeBytes = 0
+                        };
+                    }
+                });
+
+            foreach (VcsFileEntry entry in computed)
+            {
+                entries[entry.RelativePath] = entry;
+            }
+        }
+
+        return entries;
+    }
+
+    private async Task<IReadOnlySet<string>> CollectChangedPathSetAsync(
+        string workingDirectory,
+        string? fromRef,
+        string? toRef,
+        CancellationToken cancellationToken)
+    {
+        HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(fromRef) || string.IsNullOrWhiteSpace(toRef) ||
+            string.Equals(fromRef, toRef, StringComparison.OrdinalIgnoreCase))
+        {
+            return paths;
+        }
+
+        CommandExecutionResult diffRes = await RunGitAsync(
+            ["-c", "core.quotepath=false", "diff", "--name-only", $"{fromRef}..{toRef}"],
+            workingDirectory,
+            cancellationToken).ConfigureAwait(false);
+        if (!diffRes.Succeeded || string.IsNullOrWhiteSpace(diffRes.StandardOutput))
+        {
+            return paths;
+        }
+
+        foreach (string line in diffRes.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string norm = ScopePathMatcher.NormalizePath(line);
+            if (!string.IsNullOrWhiteSpace(norm))
+            {
+                paths.Add(norm);
+            }
+        }
+
+        return paths;
     }
 
     private static string ShortHash(string hash) => hash.Length <= 8 ? hash : hash[..8];

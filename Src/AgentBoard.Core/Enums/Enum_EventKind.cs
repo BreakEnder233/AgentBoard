@@ -22,5 +22,10 @@ public enum Enum_EventKind
     BranchDelivered = 17,
     ScheduleOverlapWarning = 18,
     Archived = 19,
-    Unarchived = 20
+    Unarchived = 20,
+    ScopeUpdated = 21,
+    ScopeViolation = 22,
+    ReviewRecorded = 23,
+    DeliveryVerified = 24,
+    DeliveryMismatch = 25
 }

@@ -25,5 +25,6 @@ public sealed class UpdateTaskRequest
     public List<string>? RemoveAttachmentIds { get; set; }
     public List<string>? ContextRefs { get; set; }
     public List<string>? ExcludedScopes { get; set; }
+    public List<string>? AllowedScopes { get; set; }
     public string? SharedContextContent { get; set; }
 }

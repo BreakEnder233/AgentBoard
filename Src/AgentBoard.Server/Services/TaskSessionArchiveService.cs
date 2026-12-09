@@ -3,6 +3,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 
 namespace AgentBoard.Server.Services;
@@ -19,17 +20,20 @@ public sealed partial class TaskSessionArchiveService
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly ILogger _logger;
     private readonly IGitWorkspaceManager? _gitManager;
+    private readonly IVcsWorkspaceProvider? _vcsProvider;
 
     public TaskSessionArchiveService(
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
         ILogger logger,
-        IGitWorkspaceManager? gitManager = null)
+        IGitWorkspaceManager? gitManager = null,
+        IVcsWorkspaceProvider? vcsProvider = null)
     {
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
         _logger = logger;
         _gitManager = gitManager;
+        _vcsProvider = vcsProvider;
     }
 
     public async Task<TaskArchiveResult> ArchiveTaskAsync(
@@ -397,7 +401,7 @@ public sealed partial class TaskSessionArchiveService
         IReadOnlyList<TaskDetailSnapshot> targetDetails,
         CancellationToken cancellationToken)
     {
-        if (_gitManager is null)
+        if (_gitManager is null && _vcsProvider is null)
         {
             return;
         }
@@ -412,17 +416,28 @@ public sealed partial class TaskSessionArchiveService
 
             try
             {
-                await _gitManager.RemoveTaskWorktreeAsync(
-                    task.Id,
-                    task.BranchName,
-                    task.WorktreePath,
-                    deleteBranch: false,
-                    cancellationToken).ConfigureAwait(false);
+                if (_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsLocalCommit)
+                {
+                    await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                }
+                else if (_gitManager is not null)
+                {
+                    await _gitManager.RemoveTaskWorktreeAsync(
+                        task.Id,
+                        task.BranchName,
+                        task.WorktreePath,
+                        deleteBranch: false,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                else if (_vcsProvider is not null)
+                {
+                    await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                }
                 _boardService.ClearWorktreeLocation(task.Id);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "归档工单 #{TaskId} 时归还 Worktree 发生异常", task.Id);
+                _logger.LogWarning(ex, "归档工单 #{TaskId} 时归还工作区发生异常", task.Id);
             }
         }
     }

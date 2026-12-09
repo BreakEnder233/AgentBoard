@@ -33,7 +33,11 @@ public static class RepositoryApiEndpoints
                     createInitialCommit: request.CreateInitialCommit,
                     activate: request.Activate,
                     requireWalkthrough: request.RequireWalkthrough,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken,
+                    vcsKind: request.VcsKind,
+                    scopeEnforcement: request.ScopeEnforcement,
+                    reviewPolicy: request.ReviewPolicy,
+                    allowAgentSelfExpandScope: request.AllowAgentSelfExpandScope).ConfigureAwait(false);
                 return Results.Created($"/api/repos/{summary.Id}", new
                 {
                     repository = summary,
@@ -42,24 +46,30 @@ public static class RepositoryApiEndpoints
                 });
             }).ConfigureAwait(false));
 
-        app.MapPut("/api/repos/{repoId}", (
+        app.MapPut("/api/repos/{repoId}", async (
             string repoId,
             UpdateRepositorySettingsApiRequest request,
-            BoardRepositoryManager manager) =>
-            BoardApiEndpoints.ExecuteSafe(() =>
+            BoardRepositoryManager manager,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                BoardRepositorySummary updated = manager.UpdateRepositorySettings(
+                BoardRepositorySummary updated = await manager.UpdateRepositorySettingsAsync(
                     repoId,
                     requireWalkthrough: request.RequireWalkthrough,
                     name: request.Name,
-                    baseBranch: request.BaseBranch);
+                    baseBranch: request.BaseBranch,
+                    vcsKind: request.VcsKind,
+                    scopeEnforcement: request.ScopeEnforcement,
+                    reviewPolicy: request.ReviewPolicy,
+                    allowAgentSelfExpandScope: request.AllowAgentSelfExpandScope,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
                 return Results.Ok(new
                 {
                     repository = updated,
                     activeRepositoryId = manager.GetActiveRepositoryId(),
                     repositories = manager.ListRepositories()
                 });
-            }));
+            }).ConfigureAwait(false));
 
         app.MapPost("/api/repos/{repoId}/activate", (
             string repoId,

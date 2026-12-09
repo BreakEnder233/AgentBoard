@@ -277,6 +277,9 @@ public sealed class BoardRepositoryManager : IHostedService
                     dataDir = _userConfigStore.ResolveIsolatedRepositoryDataDirectory(entry.Id);
                 }
 
+                Enum_VcsKind summaryVcs = ctx?.EffectiveVcsKind
+                    ?? entry.VcsKind
+                    ?? (exists ? DetectVcsKind(entry.Path) : Enum_VcsKind.Directory);
                 result.Add(new BoardRepositorySummary
                 {
                     Id = entry.Id,
@@ -287,6 +290,10 @@ public sealed class BoardRepositoryManager : IHostedService
                     WorktreeRoot = worktreeRoot,
                     Exists = exists,
                     IsGitRepository = isGit,
+                    VcsKind = summaryVcs,
+                    ScopeEnforcement = ctx?.Config.ScopeEnforcement ?? entry.ScopeEnforcement ?? Enum_ScopeEnforcementMode.EnforceWhenDeclared,
+                    ReviewPolicy = ctx?.Config.ReviewPolicy ?? entry.ReviewPolicy ?? Enum_ReviewPolicy.None,
+                    AllowAgentSelfExpandScope = ctx?.Config.AllowAgentSelfExpandScope ?? entry.AllowAgentSelfExpandScope ?? false,
                     IsLoaded = isLoaded,
                     IsActive = string.Equals(userConfig.ActiveRepositoryId, entry.Id, StringComparison.OrdinalIgnoreCase),
                     RequireWalkthroughByDefault = ctx?.Config.RequireWalkthroughByDefault ?? (entry.RequireWalkthrough ?? false),
@@ -314,7 +321,11 @@ public sealed class BoardRepositoryManager : IHostedService
         bool createInitialCommit = true,
         bool activate = true,
         bool? requireWalkthrough = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Enum_VcsKind? vcsKind = null,
+        Enum_ScopeEnforcementMode? scopeEnforcement = null,
+        Enum_ReviewPolicy? reviewPolicy = null,
+        bool? allowAgentSelfExpandScope = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -328,11 +339,14 @@ public sealed class BoardRepositoryManager : IHostedService
         {
             if (!createDirectory)
             {
-                throw new DirectoryNotFoundException($"目录不存在：{fullPath}。如需自动新建目录并初始化 Git 仓库，请使用「新建仓库」模式。");
+                throw new DirectoryNotFoundException($"目录不存在：{fullPath}。如需自动新建目录并初始化仓库，请使用「新建仓库」模式。");
             }
 
             Directory.CreateDirectory(fullPath);
-            initializeGit = true;
+            if (vcsKind is null or Enum_VcsKind.Git)
+            {
+                initializeGit = true;
+            }
         }
 
         string desiredBranch = string.IsNullOrWhiteSpace(baseBranch)
@@ -342,15 +356,22 @@ public sealed class BoardRepositoryManager : IHostedService
         bool isGitRepo = IsGitRepositoryDirectory(fullPath);
         if (!isGitRepo)
         {
-            if (!initializeGit)
+            if (initializeGit)
             {
-                throw new InvalidOperationException($"目录 {fullPath} 尚不是 Git 仓库（缺少 .git）。请勾选「自动初始化 Git 仓库」后重试。");
+                await InitializeGitRepositoryAsync(fullPath, desiredBranch, createInitialCommit, cancellationToken).ConfigureAwait(false);
+                isGitRepo = true;
             }
-
-            await InitializeGitRepositoryAsync(fullPath, desiredBranch, createInitialCommit, cancellationToken).ConfigureAwait(false);
+            else if (vcsKind == Enum_VcsKind.Git)
+            {
+                throw new InvalidOperationException($"目录 {fullPath} 尚不是 Git 仓库（缺少 .git）。请勾选「自动初始化 Git 仓库」或改用 Directory/Auto 模式。");
+            }
         }
 
-        string? detectedBranch = string.IsNullOrWhiteSpace(baseBranch)
+        Enum_VcsKind resolvedInitialVcs = vcsKind is null or Enum_VcsKind.Auto
+            ? DetectVcsKind(fullPath)
+            : vcsKind.Value;
+
+        string? detectedBranch = string.IsNullOrWhiteSpace(baseBranch) && resolvedInitialVcs == Enum_VcsKind.Git
             ? await TryDetectDefaultBranchAsync(fullPath, cancellationToken).ConfigureAwait(false)
             : desiredBranch;
 
@@ -359,7 +380,11 @@ public sealed class BoardRepositoryManager : IHostedService
             displayName: name,
             baseBranch: detectedBranch ?? desiredBranch,
             setActive: activate,
-            requireWalkthrough: requireWalkthrough);
+            requireWalkthrough: requireWalkthrough,
+            vcsKind: vcsKind,
+            scopeEnforcement: scopeEnforcement,
+            reviewPolicy: reviewPolicy,
+            allowAgentSelfExpandScope: allowAgentSelfExpandScope);
 
         UserBoardConfig userConfig = _userConfigStore.Load();
         BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
@@ -425,6 +450,119 @@ public sealed class BoardRepositoryManager : IHostedService
             updated.Name,
             updated.Id,
             updated.RequireWalkthrough);
+        return ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public async Task<BoardRepositorySummary> UpdateRepositorySettingsAsync(
+        string repoId,
+        bool? requireWalkthrough = null,
+        string? name = null,
+        string? baseBranch = null,
+        Enum_VcsKind? vcsKind = null,
+        Enum_ScopeEnforcementMode? scopeEnforcement = null,
+        Enum_ReviewPolicy? reviewPolicy = null,
+        bool? allowAgentSelfExpandScope = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(repoId))
+        {
+            throw new ArgumentException("请提供目标仓库 ID。");
+        }
+
+        string trimmedId = repoId.Trim();
+        BoardRepositoryContext? oldCtx;
+        lock (_syncRoot)
+        {
+            _contexts.TryGetValue(trimmedId, out oldCtx);
+        }
+
+        if (vcsKind.HasValue && oldCtx is not null)
+        {
+            Enum_VcsKind targetResolved = vcsKind.Value == Enum_VcsKind.Auto
+                ? DetectVcsKind(oldCtx.Config.RepositoryRoot)
+                : vcsKind.Value;
+            if (targetResolved != oldCtx.EffectiveVcsKind)
+            {
+                int busyCount = oldCtx.BoardService
+                    .ListTasks(new TaskFilterQuery { IncludeArchived = false })
+                    .Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued);
+                if (busyCount > 0)
+                {
+                    throw new InvalidOperationException(
+                        $"仓库 {oldCtx.Config.RepositoryName} 当前仍有 {busyCount} 个运行或合并中工单，暂不可在线切换 VCS 类型（需待清空后切换）。");
+                }
+            }
+        }
+
+        RegisteredRepositoryEntry updated = _userConfigStore.UpdateRepositorySettings(
+            trimmedId,
+            requireWalkthrough: requireWalkthrough,
+            displayName: name,
+            baseBranch: baseBranch,
+            vcsKind: vcsKind,
+            scopeEnforcement: scopeEnforcement,
+            reviewPolicy: reviewPolicy,
+            allowAgentSelfExpandScope: allowAgentSelfExpandScope);
+
+        bool needReloadContext = false;
+        lock (_syncRoot)
+        {
+            if (_contexts.TryGetValue(updated.Id, out BoardRepositoryContext? ctx))
+            {
+                ctx.UpdateRegistrationMetadata(updated);
+                if (updated.RequireWalkthrough.HasValue)
+                {
+                    ctx.Config.RequireWalkthroughByDefault = updated.RequireWalkthrough.Value;
+                }
+                if (!string.IsNullOrWhiteSpace(baseBranch))
+                {
+                    ctx.Config.BaseBranch = baseBranch.Trim();
+                }
+                if (updated.ScopeEnforcement.HasValue)
+                {
+                    ctx.Config.ScopeEnforcement = updated.ScopeEnforcement.Value;
+                }
+                if (updated.ReviewPolicy.HasValue)
+                {
+                    ctx.Config.ReviewPolicy = updated.ReviewPolicy.Value;
+                }
+                if (updated.AllowAgentSelfExpandScope.HasValue)
+                {
+                    ctx.Config.AllowAgentSelfExpandScope = updated.AllowAgentSelfExpandScope.Value;
+                }
+
+                if (vcsKind.HasValue)
+                {
+                    Enum_VcsKind targetResolved = vcsKind.Value == Enum_VcsKind.Auto
+                        ? DetectVcsKind(ctx.Config.RepositoryRoot)
+                        : vcsKind.Value;
+                    needReloadContext = targetResolved != ctx.EffectiveVcsKind;
+                    if (needReloadContext)
+                    {
+                        _contexts.Remove(updated.Id);
+                        oldCtx = ctx;
+                    }
+                }
+            }
+        }
+
+        if (needReloadContext && oldCtx is not null)
+        {
+            await oldCtx.DisposeAsync().ConfigureAwait(false);
+            UserBoardConfig userConfig = _userConfigStore.Load();
+            BoardRepositoryContext? reloaded = TryLoadRepositoryLockedSafe(updated, userConfig, explicitConfigPath: null);
+            bool shouldStartWorkers;
+            lock (_syncRoot)
+            {
+                shouldStartWorkers = _hostStarted;
+            }
+            if (reloaded is not null && shouldStartWorkers)
+            {
+                await reloaded.StartWorkersAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        _notifier.NotifyChanged($"repository_settings_updated:{updated.Id}");
         return ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -707,6 +845,26 @@ public sealed class BoardRepositoryManager : IHostedService
                 projectConfig.RequireWalkthroughByDefault = entry.RequireWalkthrough.Value;
             }
 
+            if (entry.VcsKind.HasValue)
+            {
+                projectConfig.VcsKind = entry.VcsKind.Value;
+            }
+
+            if (entry.ScopeEnforcement.HasValue)
+            {
+                projectConfig.ScopeEnforcement = entry.ScopeEnforcement.Value;
+            }
+
+            if (entry.ReviewPolicy.HasValue)
+            {
+                projectConfig.ReviewPolicy = entry.ReviewPolicy.Value;
+            }
+
+            if (entry.AllowAgentSelfExpandScope.HasValue)
+            {
+                projectConfig.AllowAgentSelfExpandScope = entry.AllowAgentSelfExpandScope.Value;
+            }
+
             if (!string.IsNullOrWhiteSpace(entry.WorktreeRootOverride))
             {
                 projectConfig.WorktreeRoot = entry.WorktreeRootOverride;
@@ -864,6 +1022,26 @@ public sealed class BoardRepositoryManager : IHostedService
     public static bool IsGitRepositoryDirectory(string path)
     {
         return Directory.Exists(Path.Combine(path, ".git")) || File.Exists(Path.Combine(path, ".git"));
+    }
+
+    public static Enum_VcsKind DetectVcsKind(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            return Enum_VcsKind.Directory;
+        }
+
+        if (IsGitRepositoryDirectory(path))
+        {
+            return Enum_VcsKind.Git;
+        }
+
+        if (Directory.Exists(Path.Combine(path, ".svn")))
+        {
+            return Enum_VcsKind.Svn;
+        }
+
+        return Enum_VcsKind.Directory;
     }
 
     private static string? TryNormalizePath(string raw)

@@ -298,6 +298,22 @@ public static class BoardApiEndpoints
                 return Results.Ok(updated);
             }).ConfigureAwait(false));
 
+        app.MapPost("/api/tasks/{taskId:long}/submit-plan", (
+            long taskId,
+            SubmitPlanApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.MarkPlanSubmitted(
+                    taskId,
+                    request.Summary,
+                    request.PlanDocPath,
+                    request.PlanContent,
+                    request.ProposedScopes));
+            }));
+
         app.MapPost("/api/tasks/{taskId:long}/approve-plan", async (
             long taskId,
             ApprovePlanApiRequest? request,
@@ -310,7 +326,12 @@ public static class BoardApiEndpoints
                 TaskItem updated = await ctx.Coordinator.StartImplementationAsync(
                     taskId,
                     request?.LaunchNewSession ?? true,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    request?.ApprovedScopes,
+                    request?.ApprovalText,
+                    request?.ExpectedPlanSha256,
+                    approvedBy: "user",
+                    approvalSource: "user:ui").ConfigureAwait(false);
                 return Results.Ok(updated);
             }).ConfigureAwait(false));
 
@@ -328,7 +349,8 @@ public static class BoardApiEndpoints
                     request?.CompletionSummary,
                     cancellationToken,
                     request?.WalkthroughDocPath,
-                    request?.WalkthroughContent).ConfigureAwait(false));
+                    request?.WalkthroughContent,
+                    request?.Unresolved).ConfigureAwait(false));
             }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/retry", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
@@ -373,6 +395,174 @@ public static class BoardApiEndpoints
                     payload.Reason,
                     cancellationToken).ConfigureAwait(false);
                 return Results.Ok(new { cancelled });
+            }).ConfigureAwait(false));
+
+        app.MapGet("/api/tasks/{taskId:long}/governance", (
+            long taskId,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.GovernanceService.GetGovernanceDetail(taskId));
+            }));
+
+        app.MapPost("/api/tasks/{taskId:long}/governance/check-scope", (
+            long taskId,
+            CheckScopeApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.GovernanceService.CheckPathsPreview(taskId, request.Paths));
+            }));
+
+        app.MapPost("/api/tasks/{taskId:long}/governance/request-expand", async (
+            long taskId,
+            RequestExpandScopeApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (revision, autoApproved, newlyAdded) = ctx.GovernanceService.RequestExpandScope(
+                    taskId,
+                    request.Paths,
+                    request.Reason,
+                    request.PlanVersion);
+                if (autoApproved && newlyAdded.Count > 0)
+                {
+                    TaskItem? t = ctx.BoardService.GetTaskDetail(taskId)?.Task;
+                    if (t is not null)
+                    {
+                        await ctx.VcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                return Results.Ok(new { autoApproved, newlyAddedPaths = newlyAdded, revision });
+            }).ConfigureAwait(false));
+
+        app.MapPost("/api/tasks/{taskId:long}/governance/expand-scope", async (
+            long taskId,
+            ApproveExpandScopeApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (revision, newlyAdded) = ctx.GovernanceService.ApproveExpandScope(
+                    taskId,
+                    request.PendingRevisionId,
+                    request.Paths,
+                    request.Reason,
+                    request.ApprovalText,
+                    approvedBy: "user",
+                    approvalSource: "user:ui");
+                if (newlyAdded.Count > 0)
+                {
+                    TaskItem? t = ctx.BoardService.GetTaskDetail(taskId)?.Task;
+                    if (t is not null)
+                    {
+                        await ctx.VcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                return Results.Ok(new { revision, newlyAddedPaths = newlyAdded });
+            }).ConfigureAwait(false));
+
+        app.MapPost("/api/tasks/{taskId:long}/governance/review", async (
+            long taskId,
+            RecordReviewApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                string? fingerprint = request.CandidateFingerprint;
+                string? baseRef = request.BaseRef;
+                IReadOnlyDictionary<string, AgentBoard.Core.Vcs.VcsFileEntry>? candidateFiles = null;
+                TaskItem t = ctx.BoardService.GetTaskDetail(taskId)?.Task
+                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                AgentBoard.Core.Vcs.VcsCandidateSnapshot snap = await ctx.VcsProvider
+                    .CaptureCandidateAsync(t, cancellationToken)
+                    .ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(fingerprint))
+                {
+                    fingerprint = snap.Fingerprint;
+                }
+                if (string.IsNullOrWhiteSpace(baseRef))
+                {
+                    baseRef = snap.BaselineId;
+                }
+                candidateFiles = snap.Files;
+                if (string.IsNullOrWhiteSpace(fingerprint))
+                {
+                    throw new ArgumentException("缺少 candidateFingerprint 且无法从工作区自动采集。");
+                }
+                TaskReviewRecord record = ctx.GovernanceService.RecordReview(
+                    taskId,
+                    request.Verdict,
+                    baseRef,
+                    fingerprint,
+                    candidateFiles,
+                    request.ReportPath,
+                    request.ReportContent,
+                    request.Findings,
+                    request.Reviewer ?? "user",
+                    reviewerRole: "user");
+                return Results.Ok(record);
+            }).ConfigureAwait(false));
+
+        app.MapPost("/api/tasks/{taskId:long}/governance/export-report", (
+            long taskId,
+            ExportReportApiRequest? request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (reportFile, walkthroughFile) = ctx.ReportExportService.ExportReport(
+                    taskId,
+                    request?.OutputPath,
+                    request?.WriteWalkthroughSkeleton ?? false,
+                    request?.TestSummary);
+                return Results.Ok(new { reportFile, walkthroughSkeletonFile = walkthroughFile });
+            }));
+
+        app.MapGet("/api/tasks/{taskId:long}/progress", async (
+            long taskId,
+            int? budgetBytes,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                IReadOnlySet<string>? liveChangedPaths = null;
+                TaskDetailSnapshot? detail = ctx.BoardService.GetTaskDetail(taskId);
+                if (detail is not null && !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
+                {
+                    try
+                    {
+                        liveChangedPaths = await ctx.VcsProvider.ListChangedPathsAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 降级使用账本缓存数据。
+                    }
+                }
+                string? latestVerifyStatus = ctx.TestQueueService.GetLatestRunForTask(taskId) is { } latestRun
+                    ? $"{latestRun.VerifyPreset}:{latestRun.Status}"
+                    : null;
+                TaskProgressSummary summary = ctx.ProgressSummaryService.BuildProgress(
+                    taskId,
+                    budgetBytes ?? ProgressSummaryService.DEFAULT_BUDGET_BYTES,
+                    liveChangedPaths,
+                    liveCandidateFingerprint: null,
+                    latestVerifyStatus);
+                return Results.Ok(summary);
             }).ConfigureAwait(false));
 
         app.MapPost(ServerConsts.ROUTE_ANTIGRAVITY_HANDSHAKE, (
@@ -538,6 +728,10 @@ public static class BoardApiEndpoints
         {
             return action();
         }
+        catch (GovernanceGateException ex)
+        {
+            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
+        }
         catch (NoActiveRepositoryException ex)
         {
             return Results.Conflict(new { error = ex.Message, code = "NO_ACTIVE_REPOSITORY" });
@@ -561,6 +755,10 @@ public static class BoardApiEndpoints
         try
         {
             return await action().ConfigureAwait(false);
+        }
+        catch (GovernanceGateException ex)
+        {
+            return Results.Json(ex.ToPayload(), statusCode: StatusCodes.Status409Conflict);
         }
         catch (NoActiveRepositoryException ex)
         {

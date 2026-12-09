@@ -1,7 +1,9 @@
+using AgentBoard.Core.Enums;
+
 namespace AgentBoard.Server.Services;
 
 /// <summary>
-/// 面向 UI / HTTP API / MCP 展示的已登记 Git 仓库摘要。
+/// 面向 UI / HTTP API / MCP 展示的已登记仓库摘要。
 /// </summary>
 public sealed class BoardRepositorySummary
 {
@@ -13,6 +15,10 @@ public sealed class BoardRepositorySummary
     public string WorktreeRoot { get; init; } = string.Empty;
     public bool Exists { get; init; }
     public bool IsGitRepository { get; init; }
+    public Enum_VcsKind VcsKind { get; init; } = Enum_VcsKind.Directory;
+    public Enum_ScopeEnforcementMode ScopeEnforcement { get; init; } = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
+    public Enum_ReviewPolicy ReviewPolicy { get; init; } = Enum_ReviewPolicy.None;
+    public bool AllowAgentSelfExpandScope { get; init; }
     public bool IsLoaded { get; init; }
     public bool IsActive { get; init; }
     public bool RequireWalkthroughByDefault { get; init; }

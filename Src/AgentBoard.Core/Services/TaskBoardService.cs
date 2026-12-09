@@ -18,6 +18,7 @@ public sealed class TaskBoardService
     private readonly TaskAttachmentService? _attachmentService;
     private readonly TaskStorageService _storageService;
     private readonly BoardRuntimeController _runtimeController;
+    private readonly TaskGovernanceService? _governanceService;
     private readonly Lock _mutationLock = new();
 
     public TaskBoardService(
@@ -30,7 +31,8 @@ public sealed class TaskBoardService
         BoardRuntimeController? runtimeController = null,
         IScheduledTaskRepository? scheduledTaskRepository = null,
         TaskAttachmentService? attachmentService = null,
-        TaskStorageService? storageService = null)
+        TaskStorageService? storageService = null,
+        TaskGovernanceService? governanceService = null)
     {
         _repository = repository;
         _config = config;
@@ -42,11 +44,26 @@ public sealed class TaskBoardService
         _attachmentService = attachmentService;
         _storageService = storageService ?? new TaskStorageService(repository, config, notifier, attachmentService);
         _runtimeController = runtimeController ?? new BoardRuntimeController(config, notifier);
+        if (governanceService is not null)
+        {
+            _governanceService = governanceService;
+        }
+        else if (repository is ISqliteTransactionScope txScope)
+        {
+            _governanceService = new TaskGovernanceService(
+                repository,
+                new SqliteTaskGovernanceRepository(txScope),
+                config,
+                _storageService,
+                notifier,
+                messageService);
+        }
     }
 
     public BoardProjectConfig Config => _config;
     public BoardRuntimeController Runtime => _runtimeController;
     public TaskStorageService Storage => _storageService;
+    public TaskGovernanceService? Governance => _governanceService;
 
     public BoardSnapshot GetBoardSnapshot(TaskFilterQuery? filter = null)
     {
@@ -219,7 +236,8 @@ public sealed class TaskBoardService
             Attachments = attachments,
             StorageDirPath = storageDirPath,
             WorkspaceFiles = workspaceFiles,
-            UnreadMessageCount = unreadCount
+            UnreadMessageCount = unreadCount,
+            Governance = _governanceService?.BuildCompactSummary(target)
         };
     }
 
@@ -316,6 +334,7 @@ public sealed class TaskBoardService
                         TagIds = [.. spec.TagIds],
                         ContextRefs = [.. spec.ContextRefs],
                         ExcludedScopes = [.. spec.ExcludedScopes],
+                        AllowedScopes = [.. spec.AllowedScopes],
                         SharedContextContent = spec.SharedContextContent,
                         PublishImmediately = spec.PublishImmediately
                     });
@@ -508,7 +527,35 @@ public sealed class TaskBoardService
 
             if (request.ExcludedScopes is not null)
             {
-                task.ExcludedScopes = NormalizeStringList(request.ExcludedScopes);
+                List<string> nextExcluded = NormalizeStringList(request.ExcludedScopes);
+                bool preExecution = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
+                if (!preExecution)
+                {
+                    HashSet<string> nextSet = new(nextExcluded, StringComparer.OrdinalIgnoreCase);
+                    List<string> removedExcluded = task.ExcludedScopes
+                        .Where(oldItem => !nextSet.Contains(oldItem))
+                        .ToList();
+                    if (removedExcluded.Count > 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"工单 #{taskId} 已进入规划/执行阶段，不能直接移除排除黑名单（ExcludedScopes）：{string.Join("、", removedExcluded)}。");
+                    }
+                }
+                task.ExcludedScopes = nextExcluded;
+            }
+
+            List<string>? normalizedUpdatedAllowedScopes = null;
+            if (request.AllowedScopes is not null)
+            {
+                bool preExecution = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
+                if (!preExecution)
+                {
+                    throw new InvalidOperationException(
+                        $"工单 #{taskId} 已进入规划/执行阶段（{task.Status}），不能直接通过 board_update_task 放宽 AllowedScopes；请调用 board_manage_governance(action=\"request_expand\") 申请扩范围。");
+                }
+
+                normalizedUpdatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes);
+                task.AllowedScopes = normalizedUpdatedAllowedScopes;
             }
 
             Enum_TaskStatus previousStatus = task.Status;
@@ -535,6 +582,10 @@ public sealed class TaskBoardService
             _repository.ExecuteInTransaction(() =>
             {
                 _repository.UpdateTask(task);
+                if (normalizedUpdatedAllowedScopes is not null && normalizedUpdatedAllowedScopes.Count > 0)
+                {
+                    _governanceService?.RecordCreatorInitialScopeUnderTransaction(task, normalizedUpdatedAllowedScopes, "更新预执行工单修改范围");
+                }
                 if (request.DependencyIds is not null)
                 {
                     _repository.ReplaceDependencies(task.Id, task.DependencyIds);
@@ -873,7 +924,8 @@ public sealed class TaskBoardService
     public TaskItem BindWorktreeLocation(
         long taskId,
         string? branchName,
-        string? worktreePath)
+        string? worktreePath,
+        string? baselineId = null)
     {
         TaskItem updated;
         lock (_mutationLock)
@@ -891,6 +943,13 @@ public sealed class TaskBoardService
                 !string.Equals(task.WorktreePath, worktreePath, StringComparison.Ordinal))
             {
                 task.WorktreePath = worktreePath;
+                changed = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(baselineId) &&
+                !string.Equals(task.BaselineCommitHash, baselineId, StringComparison.Ordinal))
+            {
+                task.BaselineCommitHash = baselineId.Trim();
                 changed = true;
             }
 
@@ -987,7 +1046,13 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem MarkPlanSubmitted(long taskId, string summary, string? planDocPath, string? planContent = null)
+    public TaskItem MarkPlanSubmitted(
+        long taskId,
+        string summary,
+        string? planDocPath,
+        string? planContent = null,
+        IReadOnlyList<string>? proposedScopes = null,
+        string? submittedBySessionId = null)
     {
         string? resolvedPlanPath = string.IsNullOrWhiteSpace(planDocPath) ? null : planDocPath.Trim();
         if (!string.IsNullOrWhiteSpace(planContent))
@@ -1027,12 +1092,14 @@ public sealed class TaskBoardService
             _repository.ExecuteInTransaction(() =>
             {
                 _repository.UpdateTask(task);
+                _governanceService?.RecordPlanVersionUnderTransaction(task, task.PlanSummary, resolvedPlanPath, proposedScopes, submittedBySessionId);
                 _repository.RecordStageTransition(task.Id, task.Status, now, "方案提交等待审批");
                 _repository.AppendEvent(task.Id, Enum_EventKind.PlanSubmitted, "AI 已提交方案，等待人工审阅并决定是否开始开发。", task.PlanDocPath);
             });
             updated = task;
         }
 
+        _governanceService?.NotifyParentEscalation(updated, $"子工单 #{updated.Id}《{updated.Title}》已提交方案（v{updated.CurrentPlanVersion}），进入 PlanReady 等待审阅批准。");
         _notifier.NotifyChanged($"task_plan_ready:{updated.Id}");
         return updated;
     }
@@ -1095,7 +1162,16 @@ public sealed class TaskBoardService
         return null;
     }
 
-    public TaskItem MarkImplementationStarted(long taskId, string branchName, string worktreePath)
+    public TaskItem MarkImplementationStarted(
+        long taskId,
+        string? branchName,
+        string worktreePath,
+        string? baselineId = null,
+        long? planVersionId = null,
+        IReadOnlyList<string>? resolvedScopes = null,
+        string? approvalText = null,
+        string approvedBy = "user",
+        string approvalSource = "user:ui")
     {
         TaskItem updated;
         lock (_mutationLock)
@@ -1110,19 +1186,33 @@ public sealed class TaskBoardService
             task.Status = Enum_TaskStatus.Running;
             task.BranchName = branchName;
             task.WorktreePath = worktreePath;
+            if (!string.IsNullOrWhiteSpace(baselineId))
+            {
+                task.BaselineCommitHash = baselineId.Trim();
+            }
             task.LastError = null;
             ClearWaitingFields(task);
             task.UpdatedAtUtc = now;
 
             _repository.ExecuteInTransaction(() =>
             {
+                if (_governanceService is not null)
+                {
+                    _governanceService.CommitStartScopeUnderTransaction(
+                        task,
+                        planVersionId,
+                        resolvedScopes ?? task.AllowedScopes,
+                        approvalText,
+                        approvedBy,
+                        approvalSource);
+                }
                 _repository.UpdateTask(task);
                 _repository.RecordStageTransition(task.Id, task.Status, now, "方案获批开始开发");
                 _repository.AppendEvent(
                     task.Id,
                     Enum_EventKind.ImplementationStarted,
-                    "方案已获批准，已分配最新 Worktree 并进入开发阶段。",
-                    $"Branch={branchName}; Worktree={worktreePath}");
+                    "方案已获批准，已分配隔离工作区并进入开发阶段。",
+                    $"Branch={branchName ?? "(非分支VCS)"}; Worktree={worktreePath}");
             });
             updated = task;
         }
@@ -1487,7 +1577,15 @@ public sealed class TaskBoardService
             string stageNote;
             string eventMessage;
 
-            if (isUpstreamConflict)
+            if (failureKind == Enum_MergeFailureKind.DeliveryVerificationFailed)
+            {
+                task.RetryCount++;
+                countedAsFailure = true;
+                canAutoRetry = false;
+                stageNote = "交付范围或字节校验失败需人工介入";
+                eventMessage = $"交付校验未通过（不自动循环修复，请人工复核）：{failureReason}";
+            }
+            else if (isUpstreamConflict)
             {
                 task.UpstreamConflictRetryCount++;
                 countedAsFailure = false;
@@ -1536,7 +1634,9 @@ public sealed class TaskBoardService
             {
                 _repository.UpdateTask(task);
                 _repository.RecordStageTransition(task.Id, task.Status, now, stageNote);
-                Enum_EventKind kind = canAutoRetry ? Enum_EventKind.MergeRetried : Enum_EventKind.MergeFailed;
+                Enum_EventKind kind = failureKind == Enum_MergeFailureKind.DeliveryVerificationFailed
+                    ? Enum_EventKind.DeliveryMismatch
+                    : (canAutoRetry ? Enum_EventKind.MergeRetried : Enum_EventKind.MergeFailed);
                 _repository.AppendEvent(task.Id, kind, eventMessage, outputLog);
             });
 
@@ -1547,6 +1647,11 @@ public sealed class TaskBoardService
                 CountedAsFailure = countedAsFailure,
                 IsUpstreamConflict = isUpstreamConflict
             };
+        }
+
+        if (outcome.Task.Status == Enum_TaskStatus.Failed)
+        {
+            _governanceService?.NotifyParentEscalation(outcome.Task, $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》合并失败需要介入：{failureReason}");
         }
 
         _notifier.NotifyChanged($"task_merge_failed:{outcome.Task.Id}");
@@ -1576,6 +1681,7 @@ public sealed class TaskBoardService
         }
 
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
+        _governanceService?.NotifyParentEscalation(updated, $"子工单 #{updated.Id}《{updated.Title}》已标记失败：{updated.LastError}");
         _notifier.NotifyChanged($"task_failed:{updated.Id}");
         return updated;
     }
@@ -2192,6 +2298,8 @@ public sealed class TaskBoardService
                 ? false
                 : inheritedRequireWalkthrough ?? _config.RequireWalkthroughByDefault);
 
+        List<string> validatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes);
+
         TaskItem item = new()
         {
             ParentTaskId = request.ParentTaskId,
@@ -2211,6 +2319,7 @@ public sealed class TaskBoardService
             TagIds = distinctTags,
             ContextRefs = NormalizeStringList(request.ContextRefs),
             ExcludedScopes = NormalizeStringList(request.ExcludedScopes),
+            AllowedScopes = validatedAllowedScopes,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
         };
@@ -2218,6 +2327,10 @@ public sealed class TaskBoardService
         _repository.ExecuteInTransaction(() =>
         {
             _repository.InsertTask(item);
+            if (validatedAllowedScopes.Count > 0)
+            {
+                _governanceService?.RecordCreatorInitialScopeUnderTransaction(item, validatedAllowedScopes);
+            }
             string msg = request.PublishImmediately
                 ? $"工单已创建并发布，初始状态：{item.Status}"
                 : "工单已创建为草稿。";

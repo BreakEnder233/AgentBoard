@@ -24,6 +24,7 @@ public sealed class BatchTaskSpec
     public List<string> AttachmentPaths { get; set; } = [];
     public List<string> ContextRefs { get; set; } = [];
     public List<string> ExcludedScopes { get; set; } = [];
+    public List<string> AllowedScopes { get; set; } = [];
     public string? SharedContextContent { get; set; }
     public bool PublishImmediately { get; set; }
 }

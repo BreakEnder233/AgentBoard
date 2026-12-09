@@ -7,7 +7,8 @@ description: 使用 AgentBoard 看板 MCP 工具管理开发工单：和用户�
 
 ## 连接检查、多仓库管理、本地更新与运行日志排查
 
-- **多仓库与用户配置**：AgentBoard 将个人配置保存在 `~/.agentboard/user-config.json`（不污染 Git 仓库），支持无仓库启动及多仓库隔离切换。可通过看板左上角仓库切换器或 MCP 工具 `board_manage_repositories`（`list`/`add`/`create`/`switch`/`remove`/`get_user_config`/`update_user_config`）管理本地 Git 仓库与默认 Harness（默认 `auto` 自动择优，不绑定 Antigravity）。
+- **多仓库、非 Git 仓库与用户配置**：AgentBoard 将个人配置保存在 `~/.agentboard/user-config.json`（不污染代码仓库），支持 `Git`（Worktree 隔离）、`Svn`（工作副本快照隔离）、`Directory`（纯本地目录原子写回隔离）与 `Auto` 自动识别，支持无仓库启动及多仓库隔离切换。可通过看板仓库切换器或 MCP 工具 `board_manage_repositories`（支持 `vcsKind`/`scopeEnforcement`/`reviewPolicy`/`allowAgentSelfExpandScope`）管理本地仓库。
+- **仓库级可配置智能测试（`SmartTest`）**：在项目 `agentboard.config.json` 中通过 `smartTest`（Tier 1 声明式 `shards` / `zeroImpactPatterns` / `filterCommandTemplate` 或 Tier 2 `suiteSharding`）、`nonCodeDocPatterns`、`stepLabelRules` 配置多语言（Python / Node / Go / Rust / .NET 等）增量/全量分片测试；测试前缀支持通用 `@smart-test` / `@smart-test:full`。
 - **Antigravity 连接同步（仅当使用 Antigravity Harness 时需要）**：如果 `antigravity` 运行环境显示“未连接 / 未就绪”，`ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN` 仅存在于 Antigravity 对话 Agent 的执行环境中（外部系统终端无法获取），可在当前 Antigravity 对话中以绝对路径执行 `SyncAntigravity.ps1`（安装后位于 `~/.agentboard/SyncAntigravity.ps1` 或本插件源码目录），然后探活确认。
 - **一键安装 / 热更新**：修改 `Tools/AgentBoard` 代码或首次分享部署时，统一运行单个脚本 `Install.ps1`（`HotUpdate.ps1` 为兼容转发入口）：
 
@@ -33,7 +34,8 @@ pwsh -File Tools/AgentBoard/Install.ps1
    - 当讨论完需求需要拆解出多个子任务，或由当前设计/规划会话统筹派单时，**必须按以下顺序编排父子工单与自动收尾链路**：
      1. **创建草稿父单（沉淀共享调研底稿 `context.md`）**：调用 `board_create_task(title="<总需求/统筹父单标题>", description="<总体目标、拆单说明与收尾要求>", sharedContextContent="<浓缩后的跨子单共享调研底稿：模块地图、核心调用链、公共类型/接口契约、全局约束>", executionMode="PlanOnly", autoMerge=false, publishImmediately=false, tagIds=[...])` 创建父单 `#P`（草稿状态不占执行槽，也允许随后设置前置依赖与登记原会话）。`sharedContextContent` 会自动落盘到父单存储空间的 `context.md`（建议控制在 2~6 KB，只写高密度结论不写探索流水账），派发该父单下所有子单时会自动以字节级一致的前缀注入首轮 Prompt（既省去子单重复调研，又利于命中模型 Prefix Cache）；
      2. **批量创建子单（精准填写 `contextRefs` / `excludedScopes`，分级指定模型，控制拆单粒度）**：将拆解出的所有执行工单通过 `board_create_task_batch`（每条填入 `parentTaskId=#P`、`publishImmediately=false`，并设置子单之间的 `dependsOnTempKeys` 与已有工单的 `existingDependencyIds`）或 `board_create_task(parentTaskId=#P, publishImmediately=false, ...)` **统一创建在父单 `#P` 下**，禁止平铺成无父单归属的孤立顶层工单。
-        - **上下文指针交接（防止子单重复全仓探索）**：每个子单应填写精准的 `contextRefs`（推荐 3~8 条，覆盖待改代码与受影响测试，支持 `path:start-end | 说明`、`path#Symbol | 说明` 或 `path | 说明`）与 `excludedScopes`（明确无需改动、禁止翻查的目录/文件），**无需在 `description` 里手抄大片源码**——AgentBoard 服务端会在派发子单切出最新 Worktree 的那一刻实时按指针切片内联（支持单段/总字节预算保护与重叠行段自动合并）。
+        - **上下文指针与修改范围约束（`allowedScopes`）**：每个子单应填写精准的 `contextRefs`（推荐 3~8 条，覆盖待改代码与受影响测试，支持 `path:start-end | 说明`、`path#Symbol | 说明` 或 `path | 说明`）、`excludedScopes`（黑名单目录/文件，**禁止翻查或修改**）以及推荐填入的 `allowedScopes`（**白名单路径或前缀**，由治理门禁在开工/交卷/交付前强制校验，不与 `excludedScopes` 取并集），**无需在 `description` 里手抄大片源码**——AgentBoard 服务端会在派发子单切出最新隔离工作区的那一刻实时按指针切片内联（支持单段/总字节预算保护与重叠行段自动合并）。
+        - **低耗定长进度查询与治理操作**：父单或协调者排查进度时优先调用 `board_get_progress(taskId, budgetBytes=2048)`（定长紧凑 JSON，默认 <=2KB）；查询/检查/申请或审批扩范围、记录审阅结论及导出单文件报告使用 `board_manage_governance`（`get`/`check_scope`/`request_expand`/`approve_expand`/`record_review`/`export_report`）。注意：通过 MCP 记录的审阅为 `agent` 角色，未开启 `allowAgentSelfExpandScope` 时工单不可自批扩范围。
         - **合理控制拆单粒度**：共享同一批核心文件、强串行的小改动优先合并为一个子单，避免拆得过碎导致多次冷启动重复加载同一批文件。
         - **模型分级与旧测试影响面**：建单前先调用 `board_list_models(action="list")` 查看可用模型档位，由父会话根据每个子单的复杂度分别指定合适的 `model`（核心引擎/物理/网络架构用高阶档位，文档/内容填充/常规 UI 与小改动用 `flash` 或更轻档位，避免一股脑全上最重模型）；涉及既有系统行为、接口或规则变更的子单，**必须在 `description` 中注明需同步排查并修复的既有测试目录或 `// 行为:` 前缀**；若跨模块大重构会产生跨子单旧测试冲突，应在末尾额外拆一个“跨模块回归测试修复与全量验证”子单（前置依赖相关系统修改子单）；
      3. **将父单的前置依赖设为全部子单**：核对子单编号列表 `[#C1, #C2, ...]`，调用 `board_update_task(taskId=#P, dependencyIds=[#C1, #C2, ...])`（若父单本身还依赖外部前置工单也一并并入）；
@@ -58,12 +60,12 @@ pwsh -File Tools/AgentBoard/Install.ps1
 
 ### PlanOnly（仅制定方案）
 1. 只读调研代码并输出详细方案，**严禁修改代码或执行 git 提交**。
-2. 推荐将详细方案文档写入工单专属存储空间（例如 `plan.md`，配套示意图放到 `./assets/` 并使用相对路径引用），完成后调用 `board_submit_plan(taskId, summary, planDocPath="plan.md", planContent?)`，然后停止等待用户在当前会话中回复。
-3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属 Worktree 路径与分支，开发过程中若发现方案细节调整应及时用 `board_manage_attachments(action="edit_text")` 维护工单内的 `plan.md`；开发、测试并提交 commit 后（仅当该工单显式开启 `requireWalkthrough=true` 且为最终交付时才需先写完 `walkthrough.md`），调用 `board_submit_for_merge(taskId, summary, walkthroughDocPath?)` 送入串行合并队列即可结束本轮（无需挂起等待合入，遇冲突或失败由看板自动拉起轻量化修复会话并记在同一工单下）。
+2. 推荐将详细方案文档写入工单专属存储空间（例如 `plan.md`，配套示意图放到 `./assets/` 并使用相对路径引用），完成后调用 `board_submit_plan(taskId, summary, planDocPath="plan.md", planContent?, proposedScopes?)`，然后停止等待用户在当前会话中回复（系统会绑定方案 SHA-256 指纹防止方案修改后未重审直接开工）。
+3. 当用户在会话中明确同意开工后，调用 `board_start_implementation(taskId)` 获取专属隔离工作区，开发过程中若发现方案细节调整应及时用 `board_manage_attachments(action="edit_text")` 维护工单内的 `plan.md`；需要超出 `allowedScopes` 改文件时必须先调用 `board_manage_governance(action="request_expand")`；开发、测试后（若仓库启用 `ReviewPolicy` 则先调用 `board_manage_governance(action="record_review")`，若开启 `requireWalkthrough=true` 且为最终交付则写完 `walkthrough.md`），调用 `board_submit_for_merge(taskId, summary, walkthroughDocPath?, unresolved?)` 交卷即可结束本轮。
 
 ### AutoImplement（自动开发）
-1. 仅在提示词指定的 Worktree 目录中读写代码、构建和提交 `git commit`，**严禁修改主仓库目录**。
-2. 严禁自行 `git merge main` 或 `git push`。
+1. 仅在提示词指定的隔离工作区（Git Worktree 或 `Directory`/`Svn` 隔离目录）内读写与构建测试，**严禁修改主仓库目录**；Git 仓库在 worktree 内提交 `git commit`，非 Git 仓库无需执行任何 `git` 命令。
+2. 严禁修改 `allowedScopes` 之外或 `excludedScopes` 之内的文件，严禁绕过规则；需扩范围时调用 `board_manage_governance(action="request_expand")` 等待父单/人工批准。 Git 模式严禁自行 `git merge main` 或 `git push`。
 3. **优先复用预加载上下文，禁止冗余全仓摸底**：若首轮提示词已附带父单共享调研底稿（`context.md` / `plan.md`）、服务端实时水合的代码切片（`contextRefs`）或 `excludedScopes`，应直接基于已给锚点与切片进入实现，严禁先做全仓目录遍历或宽泛全文检索，严禁翻查已排除区域；仅在行号漂移或涉及未覆盖符号时做最小范围的定点补读。
 4. **主动定位并更新旧测试**：修改既有系统的接口、规则或默认行为时，必须先检索引用了被改符号的测试文件与 `// 行为:` 标注，同步更新受影响的旧测试；遇到失败时严格区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，禁止靠删除测试或放宽断言绕过。
 5. **托管测试与防 CPU 争抢**：需要执行受影响测试、全量构建测试或质量检查时，**不要在终端直接无 `--filter` 运行全量 `dotnet test`**；在完成本地 `git commit` 后调用 `board_run_tests(taskId, verifyPreset?, filter?)`（可先用 `verifyPreset="affected"` 精准扫出受影响旧测试，再跑默认预设全量验证），立即以非守护后台命令运行返回的 `waitTestCommand`（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）并结束本轮等待。托管测试队列统一限制并发槽位（与合并队列共享槽位、合并队列高优先插队但不顶替运行中任务，重试工单自动提升优先级）；若在干净提交上通过完整预设，紧接着提交合并且变基到主干无代码文件冲突时，合并队列会直接复用结果跳过重复测试。

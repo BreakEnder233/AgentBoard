@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -39,6 +41,17 @@ public sealed class StageCBuildAndBatchTests : IDisposable
         }
     }
 
+    private static SmartTestConfig LoadSampleSmartTestConfig()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "TestData", "SampleGalaxyBoxSmartTest.json");
+        JsonSerializerOptions options = new()
+        {
+            PropertyNameCaseInsensitive = true,
+            Converters = { new JsonStringEnumConverter() }
+        };
+        return JsonSerializer.Deserialize<SmartTestConfig>(File.ReadAllText(path), options)!;
+    }
+
     // 行为: AgentBoard/纯文档、Godot、工具与非Godot引擎改动按安全规则裁剪无关构建并合并构建与守卫批次
     [Fact]
     public void ExpandFromChangedPaths_PrunesIrrelevantBuildsAndBatchesFirstBuildWithTestGuard()
@@ -51,27 +64,28 @@ public sealed class StageCBuildAndBatchTests : IDisposable
             "pwsh -File Tools/TestGuard/RunTestGuard.ps1 -CheckAll"
         ];
         string[] dirs = ["Rpg", "Server", "Net"];
+        SmartTestConfig smartTest = LoadSampleSmartTestConfig();
 
         List<ExpandedVerifyStep> docsOnly = SmartTestStepExpander.ExpandFromChangedPaths(
-            raw, ["Docs/DESIGN.md", "Temp/note.txt", "README.md"], dirs, TestAffinityConfig.Empty, null, 8, 16);
+            raw, ["Docs/DESIGN.md", "Temp/note.txt", "README.md"], smartTest, dirs, TestAffinityConfig.Empty, null, 8, 16);
         Assert.Single(docsOnly);
         Assert.Contains("RunTestGuard.ps1", docsOnly[0].DisplayCommand);
         Assert.Null(docsOnly[0].ParallelBatchId);
 
         List<ExpandedVerifyStep> godotOnly = SmartTestStepExpander.ExpandFromChangedPaths(
-            raw, ["Godot/galaxy-box/scripts/Hud.cs", "Docs/DESIGN.md"], dirs, TestAffinityConfig.Empty, null, 8, 16);
+            raw, ["Godot/galaxy-box/scripts/Hud.cs", "Docs/DESIGN.md"], smartTest, dirs, TestAffinityConfig.Empty, null, 8, 16);
         Assert.Equal(2, godotOnly.Count);
         Assert.All(godotOnly, s => Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_BUILD_AND_GUARD, s.ParallelBatchId));
 
         List<ExpandedVerifyStep> agentBoardOnly = SmartTestStepExpander.ExpandFromChangedPaths(
             raw, ["Tools/AgentBoard/Src/AgentBoard.Git/Services/SmartTestStepExpander.cs", "README.md"],
-            dirs, TestAffinityConfig.Empty, null, 8, 16);
+            smartTest, dirs, TestAffinityConfig.Empty, null, 8, 16);
         Assert.Single(agentBoardOnly);
         Assert.Contains("AgentBoard.sln", agentBoardOnly[0].DisplayCommand);
 
         List<ExpandedVerifyStep> testGuardOnly = SmartTestStepExpander.ExpandFromChangedPaths(
             raw, ["Tools/TestGuard/Services/IsolationTraitChecker.cs", "Docs/TEST.md"],
-            dirs, TestAffinityConfig.Empty, null, 8, 16);
+            smartTest, dirs, TestAffinityConfig.Empty, null, 8, 16);
         Assert.Single(testGuardOnly);
         Assert.Contains("TestGuard.sln", testGuardOnly[0].DisplayCommand);
     }
@@ -88,16 +102,17 @@ public sealed class StageCBuildAndBatchTests : IDisposable
             "pwsh -File Tools/TestGuard/RunTestGuard.ps1 -CheckAll"
         ];
         string[] dirs = ["Rpg", "Server", "Net"];
+        SmartTestConfig smartTest = LoadSampleSmartTestConfig();
 
         List<ExpandedVerifyStep> nonGodot = SmartTestStepExpander.ExpandFromChangedPaths(
             raw, ["Engine/src/GalaxyBox.Server/Program.cs", "Engine/tests/GalaxyBox.Core.Tests/Rpg/QuestTests.cs", "Docs/A.md"],
-            dirs, TestAffinityConfig.Empty, null, 8, 16);
+            smartTest, dirs, TestAffinityConfig.Empty, null, 8, 16);
         Assert.DoesNotContain(nonGodot, s => s.DisplayCommand.Contains("GalaxyBox.csproj"));
         Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_BUILD_AND_GUARD, nonGodot[0].ParallelBatchId);
         Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_BUILD_AND_GUARD, nonGodot[1].ParallelBatchId);
 
         List<ExpandedVerifyStep> coreChange = SmartTestStepExpander.ExpandFromChangedPaths(
-            raw, ["Engine/src/GalaxyBox.Core/Rpg/Quest.cs"], dirs, TestAffinityConfig.Empty, null, 8, 16);
+            raw, ["Engine/src/GalaxyBox.Core/Rpg/Quest.cs"], smartTest, dirs, TestAffinityConfig.Empty, null, 8, 16);
         Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_BUILD_AND_GUARD, coreChange[0].ParallelBatchId);
         Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_BUILD_AND_GUARD, coreChange[1].ParallelBatchId);
         Assert.Contains("GalaxyBox.csproj", coreChange[2].DisplayCommand);
@@ -110,9 +125,9 @@ public sealed class StageCBuildAndBatchTests : IDisposable
 
         string[] fullRaw = [raw[0], raw[1], "@smart-dotnet-test:full", raw[3]];
         List<ExpandedVerifyStep> fullDocs = SmartTestStepExpander.ExpandFromChangedPaths(
-            fullRaw, ["Docs/DESIGN.md"], dirs, TestAffinityConfig.Empty, null, 8, 16);
+            fullRaw, ["Docs/DESIGN.md"], smartTest, dirs, TestAffinityConfig.Empty, null, 8, 16);
         Assert.Contains("GalaxyBox.sln", fullDocs[0].DisplayCommand);
-        Assert.True(CoreTestShardPlanner.IsCoreTestStep(fullDocs[2]));
+        Assert.True(CoreTestShardPlanner.IsCoreTestStep(fullDocs[2], smartTest.SuiteSharding));
     }
 
     // 行为: AgentBoard/并行批次真实并发执行并在收尾后按固定声明顺序无交错归并日志与步骤结果
@@ -262,7 +277,8 @@ public sealed class StageCBuildAndBatchTests : IDisposable
             DataDirectory = _tempDir,
             MaxConcurrentTestRuns = 1,
             TestMaxCpuCores = 8,
-            VerifyCommands = [.. verifyCommands]
+            VerifyCommands = [.. verifyCommands],
+            SmartTest = LoadSampleSmartTestConfig()
         };
         SqliteTaskRepository taskRepo = new(_dbPath);
         taskRepo.Initialize();
@@ -334,9 +350,9 @@ public sealed class StageCBuildAndBatchTests : IDisposable
         {
             if (string.Equals(fileName, GitConsts.GIT_EXECUTABLE, StringComparison.OrdinalIgnoreCase))
             {
-                string outText = arguments.Count > 0 && arguments[0] == "diff"
+                string outText = arguments.Contains("diff", StringComparer.OrdinalIgnoreCase)
                     ? ChangedFilesDiffOutput
-                    : arguments.Count > 0 && arguments[0] == "status" ? string.Empty : "mock-hash";
+                    : arguments.Contains("status", StringComparer.OrdinalIgnoreCase) ? string.Empty : "mock-hash";
                 return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = outText });
             }
 
