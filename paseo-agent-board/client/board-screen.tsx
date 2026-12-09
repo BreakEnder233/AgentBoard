@@ -1,68 +1,130 @@
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import type { RpcInput } from "@getpaseo/plugin";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
+  type BoardTag,
   type BoardTask,
+  type SubtaskProgress,
   getBoardSnapshotRpc,
   runBoardActionRpc,
 } from "../shared/board";
 import { CreateTaskPanel } from "./create-task-panel";
+import {
+  AttachSessionPanel,
+  LogViewerPanel,
+  MaintenancePanel,
+  QueueLivePanel,
+  RepoManagerPanel,
+  ResourceAdaptersPanel,
+  ScheduleManagerPanel,
+  TagManagerPanel,
+} from "./management-panels";
 import { PerformancePlanPanel } from "./performance-panel";
+import { TaskDetailPanel } from "./task-detail-panel";
+import { TimelineView } from "./timeline-view";
+import {
+  BoardButton,
+  ChipButton,
+  STATUS_ACCENT,
+  StatusBadge,
+  TagChip,
+  buildFlatTagTree,
+  buildTaskForest,
+  collectParentIds,
+  flattenTaskForest,
+  getInputStyle,
+  shortHash,
+} from "./ui-primitives";
 import { openExternal } from "./web";
 
-type FilterKey = "all" | "active" | "plan_ready" | "merge" | "backlog" | "failed" | "done";
+type ActiveView = "board" | "timeline";
+type MainStatusFilter = "all" | "active" | "merge" | "backlog" | "done";
+type TimePreset = "all" | "24h" | "today" | "7d" | "30d";
+type ActiveToolPanel =
+  | null
+  | "resource"
+  | "queue"
+  | "create"
+  | "schedules"
+  | "perf"
+  | "tags"
+  | "attach"
+  | "repos"
+  | "logs"
+  | "maintenance"
+  | "fastForward"
+  | "archiveConfirm";
 
-const FILTERS: Array<{ key: FilterKey; label: string; statuses: string[] | null }> = [
+type ActionPayload = RpcInput<typeof runBoardActionRpc>;
+
+const MAIN_FILTERS: Array<{ key: MainStatusFilter; label: string; statuses: string[] | null }> = [
   { key: "all", label: "全部", statuses: null },
-  { key: "active", label: "执行中", statuses: ["Planning", "Running", "Waiting"] },
-  { key: "plan_ready", label: "待批方案", statuses: ["PlanReady"] },
+  { key: "active", label: "进行中", statuses: ["Planning", "Running", "Waiting"] },
   { key: "merge", label: "合并队列", statuses: ["MergeQueued"] },
-  { key: "backlog", label: "待派发", statuses: ["Queued", "Blocked", "Draft"] },
-  { key: "failed", label: "需介入", statuses: ["Failed"] },
+  { key: "backlog", label: "未开始", statuses: ["Queued", "Blocked", "Draft"] },
   { key: "done", label: "已完成", statuses: ["Done", "Cancelled"] },
 ];
 
-const STATUS_LABELS: Record<string, string> = {
-  Draft: "草稿",
-  Blocked: "等待前置",
-  Queued: "排队就绪",
-  Planning: "规划中",
-  PlanReady: "待批方案",
-  Running: "开发中",
-  Waiting: "协作等待",
-  MergeQueued: "等待合入",
-  Done: "已完成",
-  Failed: "需介入",
-  Cancelled: "已撤销",
-};
+const NOT_STARTED_SET = new Set(["Draft", "Blocked", "Queued"]);
+const IN_PROGRESS_SET = new Set(["Planning", "Running", "Waiting", "MergeQueued"]);
+const COMPLETED_SET = new Set(["Done", "Cancelled"]);
 
-function matchesFilter(task: BoardTask, filter: FilterKey): boolean {
-  const def = FILTERS.find((item) => item.key === filter);
-  if (!def || def.statuses === null) {
-    return true;
+function computeTimeFromUtc(preset: TimePreset): string | undefined {
+  if (preset === "all") return undefined;
+  const now = new Date();
+  if (preset === "today") {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return start.toISOString();
   }
-  return def.statuses.includes(task.status);
+  const hours = preset === "24h" ? 24 : preset === "7d" ? 24 * 7 : 24 * 30;
+  return new Date(now.getTime() - hours * 3600 * 1000).toISOString();
 }
 
-export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
+export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProps) {
   const queryClient = useQueryClient();
   const fetchSnapshot = useRpc(getBoardSnapshotRpc);
   const executeAction = useRpc(runBoardActionRpc);
-  const [filter, setFilter] = useState<FilterKey>("all");
-  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
-  const [createTaskOpen, setCreateTaskOpen] = useState(false);
-  const [archiveAllConfirmOpen, setArchiveAllConfirmOpen] = useState(false);
+
+  const [activeView, setActiveView] = useState<ActiveView>("board");
+  const [activeTool, setActiveTool] = useState<ActiveToolPanel>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
+  const [editingTask, setEditingTask] = useState<BoardTask | null>(null);
+  const [subtaskParentId, setSubtaskParentId] = useState<number | null>(null);
+  const [logsInitialTaskId, setLogsInitialTaskId] = useState<number | null>(null);
+
+  // 筛选状态（对齐 McpAppUi filterbar）
+  const [searchText, setSearchText] = useState("");
+  const [selectedTagId, setSelectedTagId] = useState<number | null>(null);
+  const [timePreset, setTimePreset] = useState<TimePreset>("all");
+  const [filterBarMoreOpen, setFilterBarMoreOpen] = useState(false);
+  const [mainFilter, setMainFilter] = useState<MainStatusFilter>("all");
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [collapsedTaskIds, setCollapsedTaskIds] = useState<Set<number>>(() => new Set());
+
+  // 归档/快进确认选项
   const [archiveIncludeCancelled, setArchiveIncludeCancelled] = useState(true);
-  const [perfPanelOpen, setPerfPanelOpen] = useState(false);
-  const [ffConfirmOpen, setFfConfirmOpen] = useState(false);
   const [ffCleanUntracked, setFfCleanUntracked] = useState(false);
+
+  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
   const lastPerfEventIdRef = useRef<string | null>(null);
   const perfEventInitRef = useRef(false);
 
+  const fromUtc = useMemo(() => computeTimeFromUtc(timePreset), [timePreset]);
+
   const boardQuery = useQuery({
-    queryKey: ["agentboard", "snapshot"],
-    queryFn: () => fetchSnapshot({}),
+    queryKey: ["agentboard", "snapshot", searchText.trim(), selectedTagId, timePreset, archivedExpanded],
+    queryFn: () =>
+      fetchSnapshot({
+        search: searchText.trim() || undefined,
+        tagIds: selectedTagId ? [selectedTagId] : undefined,
+        includeChildTags: true,
+        fromUtc,
+        filterTerminalOnly: true,
+        includeArchived: archivedExpanded,
+      }),
     refetchInterval: 5000,
   });
 
@@ -70,22 +132,38 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
     mutationFn: executeAction,
     onSuccess: (res, variables) => {
       setFeedback({ text: res.message, isError: !res.ok });
-      if (res.ok && variables.action === "create-task") {
-        setCreateTaskOpen(false);
+      if (res.ok && (variables.action === "create-task" || variables.action === "update-task")) {
+        setActiveTool(null);
+        setEditingTask(null);
+        setSubtaskParentId(null);
       }
       if (res.ok && variables.action === "archive-batch") {
-        setArchiveAllConfirmOpen(false);
+        setActiveTool(null);
       }
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "snapshot"] });
+      if (selectedTaskId) {
+        void queryClient.invalidateQueries({ queryKey: ["agentboard", "taskDetail", selectedTaskId] });
+      }
     },
     onError: (err) => {
       setFeedback({ text: err instanceof Error ? err.message : "执行失败", isError: true });
     },
   });
 
+  const runAction = (payload: ActionPayload, onDone?: () => void) => {
+    actionMutation.mutate(payload, {
+      onSuccess: (res) => {
+        if (res.ok && onDone) onDone();
+      },
+    });
+  };
+
   const data = boardQuery.data;
   const allTasks = data?.tasks ?? [];
   const taskById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
+  const tagById = useMemo(() => new Map((data?.tags ?? []).map((t) => [t.id, t])), [data?.tags]);
+  const flatTags = useMemo(() => buildFlatTagTree(data?.tags ?? []), [data?.tags]);
+  const staleSet = useMemo(() => new Set(data?.staleSessionTaskIds ?? []), [data?.staleSessionTaskIds]);
 
   useEffect(() => {
     const latest = data?.performancePlan?.recentEvents?.[0];
@@ -107,393 +185,309 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
     }
   }, [data?.performancePlan]);
 
-  const filterCounts = useMemo(() => {
-    const counts: Record<FilterKey, number> = {
-      all: allTasks.length,
-      active: 0,
-      plan_ready: 0,
-      merge: 0,
-      backlog: 0,
-      failed: 0,
-      done: 0,
-    };
-    for (const task of allTasks) {
-      for (const item of FILTERS) {
-        if (item.statuses !== null && item.statuses.includes(task.status)) {
-          counts[item.key] += 1;
-        }
-      }
-    }
-    return counts;
-  }, [allTasks]);
+  // 分区一：需介入、待审核 (Failed & PlanReady)
+  const attentionTasks = useMemo(() => {
+    const entered = data?.statusEnteredAtUtcByTaskId ?? {};
+    return allTasks
+      .filter((t) => !t.isArchived && (t.status === "Failed" || t.status === "PlanReady"))
+      .sort((a, b) => {
+        const ta = new Date(entered[String(a.id)] || a.updatedAtUtc || 0).getTime();
+        const tb = new Date(entered[String(b.id)] || b.updatedAtUtc || 0).getTime();
+        return ta - tb || a.id - b.id;
+      });
+  }, [allTasks, data?.statusEnteredAtUtcByTaskId]);
 
-  const filteredTasks = useMemo(
-    () => allTasks.filter((t) => matchesFilter(t, filter)),
-    [allTasks, filter],
+  // 分区二：主看板 (未开始、进行中、已完成)
+  const mainAllTasks = useMemo(
+    () => allTasks.filter((t) => !t.isArchived && t.status !== "Failed" && t.status !== "PlanReady"),
+    [allTasks],
+  );
+  const mainFilteredTasks = useMemo(() => {
+    const def = MAIN_FILTERS.find((f) => f.key === mainFilter);
+    if (!def || !def.statuses) return mainAllTasks;
+    return mainAllTasks.filter((t) => def.statuses!.includes(t.status));
+  }, [mainAllTasks, mainFilter]);
+
+  const mainForest = useMemo(() => buildTaskForest(mainFilteredTasks), [mainFilteredTasks]);
+  const mainParentIds = useMemo(() => collectParentIds(mainForest), [mainForest]);
+  const mainRows = useMemo(
+    () => flattenTaskForest(mainForest, collapsedTaskIds),
+    [mainForest, collapsedTaskIds],
+  );
+
+  const notStartedCount = useMemo(
+    () => mainAllTasks.filter((t) => NOT_STARTED_SET.has(t.status)).length,
+    [mainAllTasks],
+  );
+  const inProgressCount = useMemo(
+    () => mainAllTasks.filter((t) => IN_PROGRESS_SET.has(t.status)).length,
+    [mainAllTasks],
+  );
+  const completedCount = useMemo(
+    () => mainAllTasks.filter((t) => COMPLETED_SET.has(t.status)).length,
+    [mainAllTasks],
+  );
+
+  // 分区三：已归档
+  const archivedTasks = useMemo(() => allTasks.filter((t) => t.isArchived), [allTasks]);
+  const archivedForest = useMemo(
+    () => (archivedExpanded ? buildTaskForest(archivedTasks) : []),
+    [archivedExpanded, archivedTasks],
+  );
+  const archivedRows = useMemo(
+    () => flattenTaskForest(archivedForest, collapsedTaskIds),
+    [archivedForest, collapsedTaskIds],
   );
 
   const doneTaskIds = useMemo(
-    () => allTasks.filter((t) => t.status === "Done").map((t) => t.id),
-    [allTasks],
+    () => mainAllTasks.filter((t) => t.status === "Done").map((t) => t.id),
+    [mainAllTasks],
   );
   const cancelledTaskIds = useMemo(
-    () => allTasks.filter((t) => t.status === "Cancelled").map((t) => t.id),
-    [allTasks],
+    () => mainAllTasks.filter((t) => t.status === "Cancelled").map((t) => t.id),
+    [mainAllTasks],
   );
-  const allArchivableTaskIds = useMemo(
-    () => [...doneTaskIds, ...cancelledTaskIds],
-    [doneTaskIds, cancelledTaskIds],
-  );
+  const allArchivableIds = useMemo(() => [...doneTaskIds, ...cancelledTaskIds], [doneTaskIds, cancelledTaskIds]);
   const pendingArchiveIds = useMemo(
-    () => (archiveIncludeCancelled || doneTaskIds.length === 0 ? allArchivableTaskIds : doneTaskIds),
-    [archiveIncludeCancelled, doneTaskIds, allArchivableTaskIds],
+    () => (archiveIncludeCancelled || doneTaskIds.length === 0 ? allArchivableIds : doneTaskIds),
+    [archiveIncludeCancelled, doneTaskIds, allArchivableIds],
   );
 
+  const overlapWarningCount = useMemo(
+    () => (data?.scheduledTasks ?? []).filter((s) => s.hasOverlapWarning).length,
+    [data?.scheduledTasks],
+  );
+
+  const toggleTreeNode = (id: number) => {
+    setCollapsedTaskIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const setAllCollapsed = (collapsed: boolean) => {
+    setCollapsedTaskIds((prev) => {
+      const next = new Set(prev);
+      for (const pid of mainParentIds) {
+        if (collapsed) next.add(pid);
+        else next.delete(pid);
+      }
+      return next;
+    });
+  };
+
+  const toggleTool = (tool: ActiveToolPanel) => {
+    setMoreMenuOpen(false);
+    setActiveTool((cur) => (cur === tool ? null : tool));
+  };
+
+  const openCreateTask = (parentId: number | null = null) => {
+    setEditingTask(null);
+    setSubtaskParentId(parentId);
+    setMoreMenuOpen(false);
+    setActiveTool("create");
+  };
+
+  const openEditTask = (task: BoardTask) => {
+    setEditingTask(task);
+    setSubtaskParentId(null);
+    setSelectedTaskId(null);
+    setActiveTool("create");
+  };
+
   const colors = theme.colors;
-  const pad = layout.compact ? 12 : 20;
-  const maxCpu = Math.max(1, data?.totalLogicalProcessors ?? 16);
+  const pad = layout.compact ? 10 : 18;
+  const inputStyle = getInputStyle(theme);
+  const hasFilters = Boolean(searchText.trim() || selectedTagId !== null || timePreset !== "all");
+
+  const queuePillText = data?.activeMergeTaskId
+    ? `合入 #${data.activeMergeTaskId}`
+    : data?.activeTestCount
+      ? `测试 ${data.activeTestCount}/${data.maxConcurrentTestRuns}`
+      : (data?.mergeQueuedCount ?? 0) + (data?.testQueuedCount ?? 0) > 0
+        ? `排队 ${(data?.mergeQueuedCount ?? 0) + (data?.testQueuedCount ?? 0)}`
+        : "验证空闲";
 
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: colors.surface0 }}
-      contentContainerStyle={{ padding: pad, gap: 12 }}
+      contentContainerStyle={{ padding: pad, gap: 10 }}
     >
+      {/* ==================== 顶部栏 (对齐 McpAppUi topbar) ==================== */}
       <View
         style={{
-          flexDirection: layout.compact ? "column" : "row",
-          justifyContent: "space-between",
-          alignItems: layout.compact ? "flex-start" : "center",
-          gap: 10,
+          padding: 10,
+          borderRadius: 10,
+          backgroundColor: colors.surface1,
+          borderWidth: 1,
+          borderColor: colors.border,
+          gap: 8,
         }}
       >
-        <View style={{ gap: 2 }}>
-          <Text style={{ color: colors.foreground, fontSize: layout.compact ? 18 : 22, fontWeight: "700" }}>
-            {data?.repositoryName ? `${data.repositoryName} · AgentBoard` : "AgentBoard 看板"}
-          </Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-            {data?.online
-              ? data.hasActiveRepository
-                ? `默认环境：${data.defaultAdapter} / ${data.defaultModel} · 槽位 ${data.activeSlotCount}/${data.maxConcurrency}`
-                : `无仓库模式 · 请在浏览器看板 (${data.serverUrl}) 中添加或新建 Git 仓库`
-              : data?.error ?? "正在连接本地 AgentBoard 服务..."}
-          </Text>
-          {data?.online && data.repositories.length > 0 && (!data.hasActiveRepository || data.repositories.length > 1) ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
-              {data.repositories.map((repo) => (
-                <SmallButton
-                  key={repo.id}
-                  label={`${repo.isActive ? "✓ " : ""}${repo.name} (${repo.activeTaskCount})`}
-                  disabled={actionMutation.isPending || repo.isActive}
+        <View
+          style={{
+            flexDirection: layout.compact ? "column" : "row",
+            justifyContent: "space-between",
+            alignItems: layout.compact ? "flex-start" : "center",
+            gap: 8,
+          }}
+        >
+          {/* 左侧：品牌 + 仓库切换 + 视图切换 */}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "800" }}>AgentBoard</Text>
+            <ChipButton
+              label={`📁 ${data?.online ? data.repositoryName : "离线"}`}
+              active={activeTool === "repos"}
+              theme={theme}
+              onPress={() => toggleTool("repos")}
+            />
+            {data?.online && data.hasActiveRepository ? (
+              <View style={{ flexDirection: "row", gap: 4 }}>
+                <ChipButton
+                  label="看板"
+                  active={activeView === "board"}
                   theme={theme}
-                  onPress={() => actionMutation.mutate({ action: "switch-repo", repoId: repo.id })}
+                  onPress={() => setActiveView("board")}
                 />
-              ))}
-            </View>
-          ) : null}
-        </View>
+                <ChipButton
+                  label="时间线"
+                  active={activeView === "timeline"}
+                  theme={theme}
+                  onPress={() => setActiveView("timeline")}
+                />
+              </View>
+            ) : null}
+          </View>
 
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <SmallButton label="刷新" theme={theme} onPress={() => void boardQuery.refetch()} />
-
-          {data?.online && data.hasActiveRepository ? (
-            <>
-              <SmallButton
-                label={createTaskOpen ? "收起新建" : "+ 新建工单"}
-                disabled={actionMutation.isPending}
-                theme={theme}
-                onPress={() => setCreateTaskOpen((v) => !v)}
-              />
-              {allArchivableTaskIds.length > 0 ? (
-                <SmallButton
-                  label={`全部归档 (${allArchivableTaskIds.length})`}
+          {/* 右侧：槽位状态 + 队列状态 + 暂停 + 新建 + 更多 */}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+            {data?.online && data.hasActiveRepository ? (
+              <>
+                <ChipButton
+                  label={`槽位 ${data.activeSlotCount}/${data.maxConcurrency}`}
+                  active={activeTool === "resource"}
+                  accentColor={data.activeSlotCount > 0 ? "#22c55e" : undefined}
+                  theme={theme}
+                  onPress={() => toggleTool("resource")}
+                />
+                <ChipButton
+                  label={queuePillText}
+                  active={activeTool === "queue"}
+                  accentColor={data.activeMergeTaskId || data.activeTestCount > 0 ? "#06b6d4" : undefined}
+                  theme={theme}
+                  onPress={() => toggleTool("queue")}
+                />
+                <BoardButton
+                  label={data.dispatchPaused ? "恢复派发" : "暂停"}
+                  variant={data.dispatchPaused ? "warn" : "default"}
+                  size="xs"
                   disabled={actionMutation.isPending}
                   theme={theme}
-                  onPress={() => setArchiveAllConfirmOpen((v) => !v)}
+                  onPress={() => runAction({ action: "update-runtime", dispatchPaused: !data.dispatchPaused })}
                 />
-              ) : null}
-              <SmallButton
-                label={data.dispatchPaused ? "恢复派发" : "暂停派发"}
-                disabled={actionMutation.isPending}
-                theme={theme}
-                onPress={() =>
-                  actionMutation.mutate({
-                    action: "update-runtime",
-                    dispatchPaused: !data.dispatchPaused,
-                  })
-                }
-              />
-              <SmallButton
-                label={data.queuesPaused ? "恢复队列" : "暂停队列"}
-                disabled={actionMutation.isPending}
-                theme={theme}
-                onPress={() =>
-                  actionMutation.mutate({
-                    action: "update-runtime",
-                    queuesPaused: !data.queuesPaused,
-                  })
-                }
-              />
-              <SmallButton
-                label={perfPanelOpen ? "收起性能计划" : "性能计划"}
-                theme={theme}
-                onPress={() => setPerfPanelOpen((v) => !v)}
-              />
-              <SmallButton
-                label={`快进本地 ${data.baseBranch || "main"}`}
-                disabled={actionMutation.isPending}
-                theme={theme}
-                onPress={() => setFfConfirmOpen((v) => !v)}
-              />
-            </>
-          ) : null}
-
-          <SmallButton
-            label="浏览器打开完整看板"
-            theme={theme}
-            onPress={() => void openExternal(data?.serverUrl ?? "http://127.0.0.1:18490")}
-          />
+                <BoardButton
+                  label="+ 新建"
+                  variant="primary"
+                  size="xs"
+                  disabled={actionMutation.isPending}
+                  theme={theme}
+                  onPress={() => openCreateTask(null)}
+                />
+              </>
+            ) : null}
+            <BoardButton
+              label={overlapWarningCount > 0 ? `更多 (${overlapWarningCount})` : "更多"}
+              variant={moreMenuOpen ? "primary" : overlapWarningCount > 0 ? "warn" : "default"}
+              size="xs"
+              theme={theme}
+              onPress={() => setMoreMenuOpen((v) => !v)}
+            />
+          </View>
         </View>
+
+        {/* 更多工具菜单展开条 */}
+        {moreMenuOpen ? (
+          <View
+            style={{
+              paddingTop: 8,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            {data?.online && data.hasActiveRepository ? (
+              <>
+                <BoardButton
+                  label={`定时任务${overlapWarningCount > 0 ? ` (⚠${overlapWarningCount})` : ""}`}
+                  size="xs"
+                  theme={theme}
+                  onPress={() => toggleTool("schedules")}
+                />
+                <BoardButton label="性能计划" size="xs" theme={theme} onPress={() => toggleTool("perf")} />
+                <BoardButton label="标签管理" size="xs" theme={theme} onPress={() => toggleTool("tags")} />
+                <BoardButton label="绑定现有会话" size="xs" theme={theme} onPress={() => toggleTool("attach")} />
+                <BoardButton
+                  label={`快进本地 ${data.baseBranch || "main"}`}
+                  size="xs"
+                  theme={theme}
+                  onPress={() => toggleTool("fastForward")}
+                />
+                <BoardButton
+                  label="运行日志"
+                  size="xs"
+                  theme={theme}
+                  onPress={() => {
+                    setLogsInitialTaskId(null);
+                    toggleTool("logs");
+                  }}
+                />
+                <BoardButton label="模型与工作树" size="xs" theme={theme} onPress={() => toggleTool("maintenance")} />
+              </>
+            ) : null}
+            <BoardButton label="仓库管理" size="xs" theme={theme} onPress={() => toggleTool("repos")} />
+            <BoardButton
+              label="🌐 浏览器打开完整看板"
+              size="xs"
+              theme={theme}
+              onPress={() => void openExternal(data?.serverUrl ?? "http://127.0.0.1:18490")}
+            />
+          </View>
+        ) : null}
+
+        {/* 快捷性能预设条 */}
+        {data?.online && data.performancePlan && data.performancePlan.presets.length > 0 && activeTool !== "perf" ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+              性能{data.performancePlan.currentMaxCpuPerformancePercent !== null ? ` (${data.performancePlan.currentMaxCpuPerformancePercent}%)` : ""}：
+            </Text>
+            {data.performancePlan.presets.map((p) => {
+              const active = data.performancePlan?.activePresetId === p.id;
+              return (
+                <ChipButton
+                  key={p.id}
+                  label={active ? `● ${p.name}` : p.name}
+                  active={active}
+                  disabled={actionMutation.isPending}
+                  theme={theme}
+                  onPress={() => runAction({ action: "perf-apply-preset", presetId: p.id, notify: false })}
+                />
+              );
+            })}
+          </View>
+        ) : null}
       </View>
 
-      {data?.online && data.hasActiveRepository ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <StatCard label="活跃工单" value={String(data.activeTotalTaskCount)} theme={theme} />
-          <StatCard
-            label="合并队列"
-            value={
-              data.activeMergeTaskId
-                ? `#${data.activeMergeTaskId}（排队 ${data.mergeQueuedCount}）`
-                : `空闲（排队 ${data.mergeQueuedCount}）`
-            }
-            theme={theme}
-          />
-          <StatCard
-            label="测试队列"
-            value={
-              data.activeTestCount > 0
-                ? `运行 ${data.activeTestCount}/${data.maxConcurrentTestRuns}（排队 ${data.testQueuedCount}）`
-                : `空闲（排队 ${data.testQueuedCount}）`
-            }
-            theme={theme}
-          />
-          {data.performancePlan ? (
-            <StatCard
-              label="最大 CPU 性能"
-              value={
-                data.performancePlan.currentMaxCpuPerformancePercent !== null
-                  ? `${data.performancePlan.currentMaxCpuPerformancePercent}%${
-                      data.performancePlan.nextTrigger
-                        ? ` · 下次 ${data.performancePlan.nextTrigger.displayText}`
-                        : ""
-                    }`
-                  : data.performancePlan.nextTrigger
-                    ? `下次 ${data.performancePlan.nextTrigger.displayText}`
-                    : "未配置"
-              }
-              theme={theme}
-            />
-          ) : null}
-
-          <StepperCard
-            label="执行并发"
-            valueText={`${data.activeSlotCount} / ${data.maxConcurrency}`}
-            canDecrement={data.maxConcurrency > 1}
-            canIncrement={data.maxConcurrency < 32}
-            busy={actionMutation.isPending}
-            theme={theme}
-            onDecrement={() =>
-              actionMutation.mutate({
-                action: "update-runtime",
-                maxConcurrency: Math.max(1, data.maxConcurrency - 1),
-              })
-            }
-            onIncrement={() =>
-              actionMutation.mutate({
-                action: "update-runtime",
-                maxConcurrency: Math.min(32, data.maxConcurrency + 1),
-              })
-            }
-          />
-
-          <StepperCard
-            label="测试并发"
-            valueText={`${data.maxConcurrentTestRuns}`}
-            canDecrement={data.maxConcurrentTestRuns > 1}
-            canIncrement={data.maxConcurrentTestRuns < 16}
-            busy={actionMutation.isPending}
-            theme={theme}
-            onDecrement={() =>
-              actionMutation.mutate({
-                action: "update-runtime",
-                maxConcurrentTestRuns: Math.max(1, data.maxConcurrentTestRuns - 1),
-              })
-            }
-            onIncrement={() =>
-              actionMutation.mutate({
-                action: "update-runtime",
-                maxConcurrentTestRuns: Math.min(16, data.maxConcurrentTestRuns + 1),
-              })
-            }
-          />
-
-          <StepperCard
-            label={`测试核心数（共 ${maxCpu} 核）`}
-            valueText={data.testMaxCpuCores <= 0 ? "自动" : `${data.testMaxCpuCores} 核`}
-            canDecrement={data.testMaxCpuCores > 0}
-            canIncrement={data.testMaxCpuCores < maxCpu}
-            busy={actionMutation.isPending}
-            theme={theme}
-            onDecrement={() =>
-              actionMutation.mutate({
-                action: "update-runtime",
-                testMaxCpuCores: Math.max(0, data.testMaxCpuCores - 1),
-              })
-            }
-            onIncrement={() =>
-              actionMutation.mutate({
-                action: "update-runtime",
-                testMaxCpuCores: Math.min(maxCpu, data.testMaxCpuCores + 1),
-              })
-            }
-          />
-        </View>
-      ) : null}
-
-      {data?.online && createTaskOpen ? (
-        <CreateTaskPanel
-          snapshot={data}
-          theme={theme}
-          compact={layout.compact}
-          busy={actionMutation.isPending}
-          onCancel={() => setCreateTaskOpen(false)}
-          onSubmit={(createTask) =>
-            actionMutation.mutate({
-              action: "create-task",
-              createTask,
-            })
-          }
-        />
-      ) : null}
-
-      {data?.online && archiveAllConfirmOpen && allArchivableTaskIds.length > 0 ? (
-        <View
-          style={{
-            padding: 12,
-            borderRadius: 8,
-            backgroundColor: colors.surface1,
-            borderWidth: 1,
-            borderColor: colors.foreground,
-            gap: 8,
-          }}
-        >
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
-            确认全部归档 {pendingArchiveIds.length} 条已结束工单？
+      {/* ==================== 全局告警 / 反馈条 ==================== */}
+      {!data?.online ? (
+        <View style={{ padding: 10, borderRadius: 8, backgroundColor: "#ef444418", borderWidth: 1, borderColor: "#ef444466" }}>
+          <Text style={{ color: "#ef4444", fontSize: 12 }}>
+            {data?.error ?? "正在连接本地 AgentBoard 服务..."}
           </Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-            将把所选工单（含关联子单与会话）移入归档箱，当前共有已完成 {doneTaskIds.length} 条、已撤销 {cancelledTaskIds.length} 条。
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            {doneTaskIds.length > 0 && cancelledTaskIds.length > 0 ? (
-              <SmallButton
-                label={archiveIncludeCancelled ? `☑ 同时归档已撤销工单 (${cancelledTaskIds.length})` : `☐ 同时归档已撤销工单 (${cancelledTaskIds.length})`}
-                theme={theme}
-                onPress={() => setArchiveIncludeCancelled((v) => !v)}
-              />
-            ) : (
-              <View />
-            )}
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <SmallButton label="取消" theme={theme} onPress={() => setArchiveAllConfirmOpen(false)} />
-              <SmallButton
-                label={`确认归档 (${pendingArchiveIds.length})`}
-                disabled={actionMutation.isPending || pendingArchiveIds.length === 0}
-                theme={theme}
-                onPress={() =>
-                  actionMutation.mutate({
-                    action: "archive-batch",
-                    taskIds: pendingArchiveIds,
-                    archived: true,
-                  })
-                }
-              />
-            </View>
-          </View>
         </View>
-      ) : null}
-
-      {data?.online && ffConfirmOpen ? (
-        <View
-          style={{
-            padding: 12,
-            borderRadius: 8,
-            backgroundColor: colors.surface1,
-            borderWidth: 1,
-            borderColor: colors.foreground,
-            gap: 8,
-          }}
-        >
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
-            确认快进本地 {data.baseBranch || "main"} 到远端？
-          </Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-            将拉取远端最新提交并执行 git reset --hard，抛弃主仓库所有未提交改动及本地未推送提交。
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            <SmallButton
-              label={ffCleanUntracked ? "☑ 同时清理未跟踪文件 (git clean -fd)" : "☐ 同时清理未跟踪文件 (git clean -fd)"}
-              theme={theme}
-              onPress={() => setFfCleanUntracked((v) => !v)}
-            />
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <SmallButton label="取消" theme={theme} onPress={() => setFfConfirmOpen(false)} />
-              <SmallButton
-                label="确认快进"
-                disabled={actionMutation.isPending}
-                theme={theme}
-                onPress={() => {
-                  setFfConfirmOpen(false);
-                  actionMutation.mutate({
-                    action: "fast-forward-main",
-                    cleanUntracked: ffCleanUntracked,
-                  });
-                }}
-              />
-            </View>
-          </View>
-        </View>
-      ) : null}
-
-      {data?.online && data.performancePlan && data.performancePlan.presets.length > 0 && !perfPanelOpen ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>快捷性能预设：</Text>
-          {data.performancePlan.presets.map((p) => {
-            const active = data.performancePlan?.activePresetId === p.id;
-            return (
-              <SmallButton
-                key={p.id}
-                label={active ? `● ${p.name}` : p.name}
-                disabled={actionMutation.isPending}
-                theme={theme}
-                onPress={() =>
-                  actionMutation.mutate({
-                    action: "perf-apply-preset",
-                    presetId: p.id,
-                    notify: false,
-                  })
-                }
-              />
-            );
-          })}
-        </View>
-      ) : null}
-
-      {data?.online && data.performancePlan && perfPanelOpen ? (
-        <PerformancePlanPanel
-          plan={data.performancePlan}
-          theme={theme}
-          busy={actionMutation.isPending}
-          onAction={(payload) => actionMutation.mutate(payload)}
-        />
       ) : null}
 
       {feedback ? (
@@ -517,331 +511,688 @@ export function AgentBoardScreen({ theme, layout }: PluginScreenProps) {
         </View>
       ) : null}
 
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        {FILTERS.map((item) => {
-          const active = filter === item.key;
-          const count = filterCounts[item.key];
-          return (
-            <Pressable
-              key={item.key}
-              accessibilityRole="button"
-              onPress={() => setFilter(item.key)}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 5,
-                borderRadius: 999,
-                backgroundColor: active ? colors.foreground : colors.surface1,
-                borderWidth: 1,
-                borderColor: colors.border,
-              }}
-            >
-              <Text
-                style={{
-                  color: active ? colors.surface0 : colors.foreground,
-                  fontSize: 12,
-                  fontWeight: active ? "600" : "400",
-                }}
-              >
-                {item.label} ({count})
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-
-      {filteredTasks.length === 0 ? (
+      {/* ==================== 筛选栏 (对齐 McpAppUi filterbar) ==================== */}
+      {data?.online && data.hasActiveRepository && activeView === "board" ? (
         <View
           style={{
-            padding: 20,
+            padding: 8,
             borderRadius: 8,
             backgroundColor: colors.surface1,
             borderWidth: 1,
             borderColor: colors.border,
+            gap: 8,
           }}
         >
-          <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
-            {data?.online ? "当前筛选条件下没有工单。" : "AgentBoard 服务离线，启动后将自动刷新。"}
-          </Text>
-        </View>
-      ) : (
-        <View style={{ gap: 10 }}>
-          {filteredTasks.map((task) => {
-            const canStartNow =
-              task.status === "Queued" &&
-              (data?.activeSlotCount ?? 0) < (data?.maxConcurrency ?? 0) &&
-              task.dependencyIds.every((depId) => {
-                const dep = taskById.get(depId);
-                return !dep || dep.status === "Done" || dep.status === "Cancelled";
-              });
-            return (
-              <TaskCard
-                key={task.id}
-                task={task}
-                canStartNow={canStartNow}
+          <View style={{ flexDirection: layout.compact ? "column" : "row", alignItems: layout.compact ? "stretch" : "center", gap: 6 }}>
+            <TextInput
+              value={searchText}
+              onChangeText={setSearchText}
+              placeholder="搜索 #编号 / 标题 / Commit..."
+              placeholderTextColor={colors.foregroundMuted}
+              style={{ ...inputStyle, flex: 1, paddingVertical: 5 }}
+            />
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+              <BoardButton
+                label={filterBarMoreOpen ? "收起筛选" : `筛选${hasFilters ? " ●" : ""}`}
+                size="xs"
                 theme={theme}
-                busy={actionMutation.isPending}
-                onAction={(action) => actionMutation.mutate({ action, taskId: task.id })}
+                onPress={() => setFilterBarMoreOpen((v) => !v)}
               />
-            );
-          })}
+              {hasFilters ? (
+                <BoardButton
+                  label="重置"
+                  variant="ghost"
+                  size="xs"
+                  theme={theme}
+                  onPress={() => {
+                    setSearchText("");
+                    setSelectedTagId(null);
+                    setTimePreset("all");
+                  }}
+                />
+              ) : null}
+              <BoardButton
+                label={`已归档 (${data.archivedTaskCount})`}
+                variant={archivedExpanded ? "primary" : "default"}
+                size="xs"
+                theme={theme}
+                onPress={() => setArchivedExpanded((v) => !v)}
+              />
+              <BoardButton label="刷新" size="xs" theme={theme} onPress={() => void boardQuery.refetch()} />
+            </View>
+          </View>
+
+          {filterBarMoreOpen ? (
+            <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>时间：</Text>
+                {(
+                  [
+                    { key: "all", label: "全部" },
+                    { key: "24h", label: "近24h" },
+                    { key: "today", label: "今天" },
+                    { key: "7d", label: "近7天" },
+                    { key: "30d", label: "近30天" },
+                  ] as const
+                ).map((item) => (
+                  <ChipButton
+                    key={item.key}
+                    label={item.label}
+                    active={timePreset === item.key}
+                    theme={theme}
+                    onPress={() => setTimePreset(item.key)}
+                  />
+                ))}
+              </View>
+              {flatTags.length > 0 ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>标签：</Text>
+                  <ChipButton
+                    label="全部标签"
+                    active={selectedTagId === null}
+                    theme={theme}
+                    onPress={() => setSelectedTagId(null)}
+                  />
+                  {flatTags.map(({ tag }) => (
+                    <ChipButton
+                      key={tag.id}
+                      label={tag.name}
+                      active={selectedTagId === tag.id}
+                      accentColor={tag.color}
+                      theme={theme}
+                      onPress={() => setSelectedTagId((cur) => (cur === tag.id ? null : tag.id))}
+                    />
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
         </View>
-      )}
+      ) : null}
+
+      {/* ==================== 弹出工具面板区 ==================== */}
+      {data?.online && activeTool === "resource" ? (
+        <ResourceAdaptersPanel
+          snapshot={data}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "queue" ? (
+        <QueueLivePanel
+          snapshot={data}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onSelectTask={(id) => {
+            setActiveTool(null);
+            setSelectedTaskId(id);
+          }}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "create" ? (
+        <CreateTaskPanel
+          snapshot={data}
+          editingTask={editingTask}
+          initialParentTaskId={subtaskParentId}
+          theme={theme}
+          compact={layout.compact}
+          busy={actionMutation.isPending}
+          onCancel={() => {
+            setActiveTool(null);
+            setEditingTask(null);
+            setSubtaskParentId(null);
+          }}
+          onSubmit={(input, editId) => {
+            if (editId) {
+              runAction({ action: "update-task", taskId: editId, updateTask: input });
+            } else {
+              runAction({ action: "create-task", createTask: input });
+            }
+          }}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "schedules" ? (
+        <ScheduleManagerPanel
+          snapshot={data}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onSelectTask={(id) => {
+            setActiveTool(null);
+            setSelectedTaskId(id);
+          }}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && data.performancePlan && activeTool === "perf" ? (
+        <PerformancePlanPanel
+          plan={data.performancePlan}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "tags" ? (
+        <TagManagerPanel
+          snapshot={data}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "attach" ? (
+        <AttachSessionPanel
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "repos" ? (
+        <RepoManagerPanel
+          snapshot={data}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "logs" ? (
+        <LogViewerPanel
+          initialTaskId={logsInitialTaskId}
+          theme={theme}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "maintenance" ? (
+        <MaintenancePanel
+          snapshot={data}
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "fastForward" ? (
+        <View style={{ padding: 12, borderRadius: 8, backgroundColor: colors.surface1, borderWidth: 1, borderColor: "#ef4444", gap: 8 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+            确认快进本地 {data.baseBranch || "main"} 到远端？
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            将拉取远端最新提交并执行 git reset --hard，抛弃主仓库所有未提交改动及本地未推送提交。
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <ChipButton
+              label={ffCleanUntracked ? "☑ 同时清理未跟踪文件 (git clean -fd)" : "☐ 同时清理未跟踪文件"}
+              active={ffCleanUntracked}
+              theme={theme}
+              onPress={() => setFfCleanUntracked((v) => !v)}
+            />
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <BoardButton label="取消" size="xs" theme={theme} onPress={() => setActiveTool(null)} />
+              <BoardButton
+                label="确认快进"
+                variant="danger"
+                size="xs"
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() => {
+                  setActiveTool(null);
+                  runAction({ action: "fast-forward-main", cleanUntracked: ffCleanUntracked });
+                }}
+              />
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      {data?.online && activeTool === "archiveConfirm" && allArchivableIds.length > 0 ? (
+        <View style={{ padding: 12, borderRadius: 8, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.foreground, gap: 8 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+            确认批量归档 {pendingArchiveIds.length} 条已结束工单？
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            已完成 {doneTaskIds.length} 条、已撤销 {cancelledTaskIds.length} 条。
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            {doneTaskIds.length > 0 && cancelledTaskIds.length > 0 ? (
+              <ChipButton
+                label={archiveIncludeCancelled ? `☑ 同时归档已撤销 (${cancelledTaskIds.length})` : `☐ 同时归档已撤销 (${cancelledTaskIds.length})`}
+                active={archiveIncludeCancelled}
+                theme={theme}
+                onPress={() => setArchiveIncludeCancelled((v) => !v)}
+              />
+            ) : (
+              <View />
+            )}
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <BoardButton label="取消" size="xs" theme={theme} onPress={() => setActiveTool(null)} />
+              <BoardButton
+                label={`确认归档 (${pendingArchiveIds.length})`}
+                variant="primary"
+                size="xs"
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() => runAction({ action: "archive-batch", taskIds: pendingArchiveIds, archived: true })}
+              />
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      {/* ==================== 工单详情面板 ==================== */}
+      {data?.online && selectedTaskId !== null ? (
+        <TaskDetailPanel
+          taskId={selectedTaskId}
+          theme={theme}
+          compact={layout.compact}
+          busy={actionMutation.isPending}
+          navigation={navigation}
+          onAction={runAction}
+          onSelectTask={(nextId) => setSelectedTaskId(nextId)}
+          onEditTask={openEditTask}
+          onCreateSubtask={(parentId) => {
+            setSelectedTaskId(null);
+            openCreateTask(parentId);
+          }}
+          onOpenTaskLogs={(tid) => {
+            setLogsInitialTaskId(tid);
+            setSelectedTaskId(null);
+            setActiveTool("logs");
+          }}
+          onClose={() => setSelectedTaskId(null)}
+        />
+      ) : null}
+
+      {/* ==================== 主内容区：看板视图 / 时间线视图 ==================== */}
+      {data?.online && !data.hasActiveRepository ? (
+        <View style={{ padding: 20, borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, gap: 10 }}>
+          <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "700" }}>尚未选择活跃仓库</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+            请点击顶部「📁 未选择仓库」切换或添加本地 Git 仓库。
+          </Text>
+          <View style={{ flexDirection: "row" }}>
+            <BoardButton label="打开仓库管理" variant="primary" theme={theme} onPress={() => toggleTool("repos")} />
+          </View>
+        </View>
+      ) : data?.online && activeView === "timeline" ? (
+        <TimelineView
+          theme={theme}
+          compact={layout.compact}
+          onSelectTask={(id) => {
+            setSelectedTaskId(id);
+            setActiveView("board");
+          }}
+        />
+      ) : data?.online ? (
+        <View style={{ gap: 12 }}>
+          {/* 分区一：需介入、待审核 */}
+          {attentionTasks.length > 0 ? (
+            <View
+              style={{
+                padding: 10,
+                borderRadius: 10,
+                backgroundColor: colors.surface1,
+                borderWidth: 1,
+                borderColor: "#f59e0b88",
+                gap: 8,
+              }}
+            >
+              <Text style={{ color: "#f59e0b", fontSize: 13, fontWeight: "700" }}>
+                ⚠ 需介入 · 待审核 ({attentionTasks.length})
+              </Text>
+              {attentionTasks.map((task) => (
+                <TaskCard
+                  key={task.id}
+                  task={task}
+                  depth={0}
+                  hasChildren={false}
+                  isExpanded={false}
+                  tags={task.tagIds.map((id) => tagById.get(id)).filter((x): x is BoardTag => Boolean(x))}
+                  unreadCount={data.unreadMessageCounts[String(task.id)] ?? 0}
+                  isStale={staleSet.has(task.id)}
+                  subtaskProgress={data.subtaskProgressByTaskId[String(task.id)]}
+                  canStartNow={false}
+                  theme={theme}
+                  busy={actionMutation.isPending}
+                  onPress={() => setSelectedTaskId(task.id)}
+                  onToggleExpand={() => {}}
+                  onAction={(action) => runAction({ action, taskId: task.id })}
+                />
+              ))}
+            </View>
+          ) : null}
+
+          {/* 分区二：主看板（未开始 · 进行中 · 已完成，父子树形结构） */}
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 10,
+              backgroundColor: colors.surface1,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+              <View style={{ gap: 2 }}>
+                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                  任务树 ({mainAllTasks.length})
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                  未开始 {notStartedCount} · 进行中 {inProgressCount} · 已完成 {completedCount}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {mainParentIds.length > 0 ? (
+                  <>
+                    <BoardButton label="展开全部" size="xs" theme={theme} onPress={() => setAllCollapsed(false)} />
+                    <BoardButton label="折叠全部" size="xs" theme={theme} onPress={() => setAllCollapsed(true)} />
+                  </>
+                ) : null}
+                {allArchivableIds.length > 0 ? (
+                  <BoardButton
+                    label={`批量归档 (${allArchivableIds.length})`}
+                    size="xs"
+                    disabled={actionMutation.isPending}
+                    theme={theme}
+                    onPress={() => toggleTool("archiveConfirm")}
+                  />
+                ) : null}
+              </View>
+            </View>
+
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+              {MAIN_FILTERS.map((f) => (
+                <ChipButton
+                  key={f.key}
+                  label={f.label}
+                  active={mainFilter === f.key}
+                  theme={theme}
+                  onPress={() => setMainFilter(f.key)}
+                />
+              ))}
+            </View>
+
+            {mainRows.length === 0 ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, paddingVertical: 8 }}>
+                当前筛选条件下没有工单。
+              </Text>
+            ) : (
+              <View style={{ gap: 6 }}>
+                {mainRows.map((row) => {
+                  const t = row.task;
+                  const canStartNow =
+                    t.status === "Queued" &&
+                    data.activeSlotCount < data.maxConcurrency &&
+                    t.dependencyIds.every((depId) => {
+                      const dep = taskById.get(depId);
+                      return !dep || dep.status === "Done" || dep.status === "Cancelled";
+                    });
+                  return (
+                    <TaskCard
+                      key={t.id}
+                      task={t}
+                      depth={row.depth}
+                      hasChildren={row.hasChildren}
+                      isExpanded={row.isExpanded}
+                      tags={t.tagIds.map((id) => tagById.get(id)).filter((x): x is BoardTag => Boolean(x))}
+                      unreadCount={data.unreadMessageCounts[String(t.id)] ?? 0}
+                      isStale={staleSet.has(t.id)}
+                      subtaskProgress={data.subtaskProgressByTaskId[String(t.id)]}
+                      canStartNow={canStartNow}
+                      theme={theme}
+                      busy={actionMutation.isPending}
+                      onPress={() => setSelectedTaskId(t.id)}
+                      onToggleExpand={() => toggleTreeNode(t.id)}
+                      onAction={(action) => runAction({ action, taskId: t.id })}
+                    />
+                  );
+                })}
+              </View>
+            )}
+          </View>
+
+          {/* 分区三：已归档 */}
+          <View
+            style={{
+              padding: 10,
+              borderRadius: 10,
+              backgroundColor: colors.surface1,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: 8,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setArchivedExpanded((v) => !v)}
+              style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: 13, fontWeight: "700" }}>
+                {archivedExpanded ? "▾" : "▸"} 已归档 ({data.archivedTaskCount})
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                {archivedExpanded ? "点击收起" : "点击展开"}
+              </Text>
+            </Pressable>
+
+            {archivedExpanded ? (
+              archivedRows.length === 0 ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>暂无已归档工单。</Text>
+              ) : (
+                <View style={{ gap: 6 }}>
+                  {archivedRows.map((row) => (
+                    <TaskCard
+                      key={row.task.id}
+                      task={row.task}
+                      depth={row.depth}
+                      hasChildren={row.hasChildren}
+                      isExpanded={row.isExpanded}
+                      tags={row.task.tagIds.map((id) => tagById.get(id)).filter((x): x is BoardTag => Boolean(x))}
+                      unreadCount={0}
+                      isStale={false}
+                      subtaskProgress={data.subtaskProgressByTaskId[String(row.task.id)]}
+                      canStartNow={false}
+                      theme={theme}
+                      busy={actionMutation.isPending}
+                      onPress={() => setSelectedTaskId(row.task.id)}
+                      onToggleExpand={() => toggleTreeNode(row.task.id)}
+                      onAction={(action) =>
+                        runAction(
+                          action === "archive"
+                            ? { action: "archive", taskId: row.task.id, archived: false }
+                            : { action, taskId: row.task.id },
+                        )
+                      }
+                    />
+                  ))}
+                </View>
+              )
+            ) : null}
+          </View>
+        </View>
+      ) : null}
     </ScrollView>
-  );
-}
-
-function SmallButton({
-  label,
-  disabled,
-  theme,
-  onPress,
-}: {
-  label: string;
-  disabled?: boolean;
-  theme: PluginScreenProps["theme"];
-  onPress: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 6,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        opacity: disabled ? 0.5 : 1,
-      }}
-    >
-      <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{label}</Text>
-    </Pressable>
-  );
-}
-
-function StatCard({
-  label,
-  value,
-  theme,
-}: {
-  label: string;
-  value: string;
-  theme: PluginScreenProps["theme"];
-}) {
-  return (
-    <View
-      style={{
-        minWidth: 130,
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-        borderRadius: 8,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        gap: 2,
-      }}
-    >
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
-      <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>{value}</Text>
-    </View>
-  );
-}
-
-function StepperCard({
-  label,
-  valueText,
-  canDecrement,
-  canIncrement,
-  busy,
-  theme,
-  onDecrement,
-  onIncrement,
-}: {
-  label: string;
-  valueText: string;
-  canDecrement: boolean;
-  canIncrement: boolean;
-  busy: boolean;
-  theme: PluginScreenProps["theme"];
-  onDecrement: () => void;
-  onIncrement: () => void;
-}) {
-  const colors = theme.colors;
-  return (
-    <View
-      style={{
-        minWidth: 155,
-        paddingHorizontal: 12,
-        paddingVertical: 8,
-        borderRadius: 8,
-        backgroundColor: colors.surface1,
-        borderWidth: 1,
-        borderColor: colors.border,
-        gap: 4,
-      }}
-    >
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Pressable
-          accessibilityRole="button"
-          disabled={busy || !canDecrement}
-          onPress={onDecrement}
-          style={{
-            width: 26,
-            height: 24,
-            borderRadius: 6,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: colors.surface0,
-            borderWidth: 1,
-            borderColor: colors.border,
-            opacity: busy || !canDecrement ? 0.4 : 1,
-          }}
-        >
-          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>-</Text>
-        </Pressable>
-
-        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{valueText}</Text>
-
-        <Pressable
-          accessibilityRole="button"
-          disabled={busy || !canIncrement}
-          onPress={onIncrement}
-          style={{
-            width: 26,
-            height: 24,
-            borderRadius: 6,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: colors.surface0,
-            borderWidth: 1,
-            borderColor: colors.border,
-            opacity: busy || !canIncrement ? 0.4 : 1,
-          }}
-        >
-          <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>+</Text>
-        </Pressable>
-      </View>
-    </View>
   );
 }
 
 function TaskCard({
   task,
+  depth,
+  hasChildren,
+  isExpanded,
+  tags,
+  unreadCount,
+  isStale,
+  subtaskProgress,
   canStartNow,
   theme,
   busy,
+  onPress,
+  onToggleExpand,
   onAction,
 }: {
   task: BoardTask;
+  depth: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+  tags: BoardTag[];
+  unreadCount: number;
+  isStale: boolean;
+  subtaskProgress?: SubtaskProgress;
   canStartNow: boolean;
   theme: PluginScreenProps["theme"];
   busy: boolean;
-  onAction: (action: "publish" | "approve-plan" | "retry" | "start-now" | "cancel" | "archive") => void;
+  onPress: () => void;
+  onToggleExpand: () => void;
+  onAction: (action: "publish" | "approve-plan" | "retry" | "start-now" | "force-wake" | "archive") => void;
 }) {
   const colors = theme.colors;
-  const statusLabel = STATUS_LABELS[task.status] ?? task.status;
+  const accent = STATUS_ACCENT[task.status] ?? colors.border;
 
   return (
-    <View
+    <Pressable
+      accessibilityRole="button"
+      onPress={onPress}
       style={{
-        padding: 12,
+        marginLeft: Math.min(depth, 4) * 14,
+        padding: 10,
         borderRadius: 8,
-        backgroundColor: colors.surface1,
+        backgroundColor: colors.surface0,
         borderWidth: 1,
         borderColor: colors.border,
+        borderLeftWidth: 3,
+        borderLeftColor: accent,
         gap: 6,
       }}
     >
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "600", flex: 1 }}>
-          #{task.id} {task.title}
-        </Text>
-        <View
-          style={{
-            paddingHorizontal: 8,
-            paddingVertical: 2,
-            borderRadius: 999,
-            backgroundColor: colors.surface0,
-            borderWidth: 1,
-            borderColor: colors.border,
-          }}
-        >
-          <Text style={{ color: colors.foreground, fontSize: 11 }}>{statusLabel}</Text>
+      {/* 标题行 */}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+          {hasChildren ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={(e) => {
+                e.stopPropagation?.();
+                onToggleExpand();
+              }}
+              style={{
+                width: 22,
+                height: 22,
+                borderRadius: 4,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: colors.surface1,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "700" }}>
+                {isExpanded ? "▾" : "▸"}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", flex: 1 }} numberOfLines={2}>
+            #{task.id} {task.title}
+          </Text>
         </View>
+        <StatusBadge status={task.status} theme={theme} />
       </View>
 
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-        环境：{task.adapterName} / {task.model} · 模式：{task.executionMode} · 优先级：{task.priority}
-        {task.parentTaskId ? ` · 父单 #${task.parentTaskId}` : ""}
-      </Text>
-
-      {task.sessionId ? (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>会话：{task.sessionId}</Text>
+      {/* 标签 & 告警徽标 */}
+      {tags.length > 0 || unreadCount > 0 || isStale ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
+          {tags.map((tag) => (
+            <TagChip key={tag.id} tag={tag} />
+          ))}
+          {unreadCount > 0 ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#3b82f622" }}>
+              <Text style={{ color: "#3b82f6", fontSize: 10, fontWeight: "600" }}>💬 未读 {unreadCount}</Text>
+            </View>
+          ) : null}
+          {isStale ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#ef444422" }}>
+              <Text style={{ color: "#ef4444", fontSize: 10, fontWeight: "600" }}>⚠ 会话疑似失联</Text>
+            </View>
+          ) : null}
+        </View>
       ) : null}
 
+      {/* 子单进度条 */}
+      {subtaskProgress && subtaskProgress.effectiveTotalCount > 0 ? (
+        <View style={{ gap: 3 }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+              子单进度：{subtaskProgress.completedCount}/{subtaskProgress.effectiveTotalCount}（{subtaskProgress.completionPercent}%）
+            </Text>
+            {subtaskProgress.failedCount > 0 ? (
+              <Text style={{ color: "#ef4444", fontSize: 10 }}>失败 {subtaskProgress.failedCount}</Text>
+            ) : null}
+          </View>
+          <View style={{ height: 5, borderRadius: 3, backgroundColor: colors.surface1, overflow: "hidden" }}>
+            <View
+              style={{
+                width: `${Math.min(100, Math.max(0, subtaskProgress.completionPercent))}%`,
+                height: "100%",
+                backgroundColor: subtaskProgress.failedCount > 0 ? "#ef4444" : "#22c55e",
+              }}
+            />
+          </View>
+        </View>
+      ) : null}
+
+      {/* 元数据行 */}
+      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+        {task.adapterName}/{task.model} · P{task.priority}
+        {task.mergedCommitHash ? ` · ${shortHash(task.mergedCommitHash)}` : task.branchName ? ` · ${task.branchName}` : ""}
+        {task.dependencyIds.length > 0 ? ` · 依赖 ${task.dependencyIds.map((d) => `#${d}`).join(",")}` : ""}
+      </Text>
+
       {task.lastError ? (
-        <Text style={{ color: colors.foreground, fontSize: 12 }} numberOfLines={3}>
+        <Text style={{ color: "#ef4444", fontSize: 11 }} numberOfLines={2}>
           错误：{task.lastError}
         </Text>
       ) : null}
 
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 2 }}>
+      {/* 快捷操作按钮 */}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
         {canStartNow ? (
-          <ActionButton label="▶ 立即执行" disabled={busy} theme={theme} onPress={() => onAction("start-now")} />
+          <BoardButton label="▶ 立即执行" variant="primary" size="xs" disabled={busy} theme={theme} onPress={() => onAction("start-now")} />
         ) : null}
         {task.status === "Draft" ? (
-          <ActionButton label="发布" disabled={busy} theme={theme} onPress={() => onAction("publish")} />
+          <BoardButton label="发布" variant="primary" size="xs" disabled={busy} theme={theme} onPress={() => onAction("publish")} />
         ) : null}
         {task.status === "PlanReady" ? (
-          <ActionButton label="批准开工" disabled={busy} theme={theme} onPress={() => onAction("approve-plan")} />
+          <BoardButton label="✓ 批准开工" variant="success" size="xs" disabled={busy} theme={theme} onPress={() => onAction("approve-plan")} />
         ) : null}
-        {task.status === "Failed" ? (
-          <ActionButton label="重试" disabled={busy} theme={theme} onPress={() => onAction("retry")} />
+        {task.status === "Waiting" ? (
+          <BoardButton label="⚡ 强制唤醒" variant="warn" size="xs" disabled={busy} theme={theme} onPress={() => onAction("force-wake")} />
         ) : null}
-        {task.status === "Planning" ||
-        task.status === "Running" ||
-        task.status === "Waiting" ||
-        task.status === "Queued" ? (
-          <ActionButton label="取消" disabled={busy} theme={theme} onPress={() => onAction("cancel")} />
+        {task.status === "Failed" || task.status === "Cancelled" ? (
+          <BoardButton label="↻ 重新激活" variant="primary" size="xs" disabled={busy} theme={theme} onPress={() => onAction("retry")} />
         ) : null}
-        {task.status === "Done" || task.status === "Cancelled" ? (
-          <ActionButton label="归档" disabled={busy} theme={theme} onPress={() => onAction("archive")} />
+        {task.isArchived ? (
+          <BoardButton label="📤 取消归档" size="xs" disabled={busy} theme={theme} onPress={() => onAction("archive")} />
+        ) : task.status === "Done" || task.status === "Cancelled" ? (
+          <BoardButton label="📦 归档" size="xs" disabled={busy} theme={theme} onPress={() => onAction("archive")} />
         ) : null}
       </View>
-    </View>
-  );
-}
-
-function ActionButton({
-  label,
-  disabled,
-  theme,
-  onPress,
-}: {
-  label: string;
-  disabled: boolean;
-  theme: PluginScreenProps["theme"];
-  onPress: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        paddingHorizontal: 10,
-        paddingVertical: 4,
-        borderRadius: 6,
-        backgroundColor: theme.colors.surface0,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        opacity: disabled ? 0.5 : 1,
-      }}
-    >
-      <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{label}</Text>
     </Pressable>
   );
 }

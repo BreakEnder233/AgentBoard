@@ -1,14 +1,35 @@
 import type { RpcInput } from "@getpaseo/plugin";
+import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import type {
+  ActiveMergeStatus,
   BoardAdapter,
+  BoardLogEntry,
+  BoardLogFile,
   BoardModelOption,
   BoardRepositorySummary,
+  BoardSnapshotInput,
   BoardSnapshotOutput,
+  BoardTag,
   BoardTask,
+  MergeQueueEntry,
+  MergeQueueSnapshot,
+  OrphanWorktree,
   PerformancePlanEvent,
   PerformancePlanSnapshot,
   PerformancePreset,
   PerformanceScheduleRule,
+  ScheduledTask,
+  SubtaskProgress,
+  TaskCommitInspection,
+  TaskDetailOutput,
+  TaskEvent,
+  TaskMessage,
+  TaskStageSpan,
+  TaskStorageFile,
+  TestQueueSnapshot,
+  TestRunRecord,
+  TimelineReport,
+  queryBoardDataRpc,
   runBoardActionRpc,
 } from "../shared/board";
 
@@ -17,14 +38,6 @@ const AGENTBOARD_MCP_SERVER_NAME = "agent-board";
 const SUPPORTED_MCP_PROVIDER_PREFIXES = ["antigravity", "claude", "codex", "opencode", "omp"];
 
 declare const process: { env: Record<string, string | undefined> };
-
-export interface AgentOpenHookRequest {
-  provider: string;
-  background?: boolean;
-  purpose?: string;
-  mcpServers?: Record<string, unknown>;
-  [key: string]: unknown;
-}
 
 function isSupportedMcpProvider(provider: string): boolean {
   const normalized = provider.trim().toLowerCase();
@@ -36,7 +49,7 @@ function isSupportedMcpProvider(provider: string): boolean {
   );
 }
 
-export async function injectAgentBoardMcp({ request }: { request: AgentOpenHookRequest }) {
+export async function injectAgentBoardMcp({ request }: { request: PluginSessionOpenRequest }) {
   if (request.purpose === "history" || request.background) {
     return;
   }
@@ -70,7 +83,7 @@ export async function injectAgentBoardMcp({ request }: { request: AgentOpenHookR
     mcpServers: {
       ...existingServers,
       [AGENTBOARD_MCP_SERVER_NAME]: {
-        type: "http",
+        type: "http" as const,
         url: `${serverUrl}/mcp`,
       },
     },
@@ -90,6 +103,23 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: numbe
 function getServerUrl(): string {
   const configured = process.env.AGENTBOARD_SERVER_URL?.trim();
   return (configured && configured.length > 0 ? configured : DEFAULT_AGENTBOARD_URL).replace(/\/+$/, "");
+}
+
+function toQueryString(params: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      if (value.length > 0) {
+        parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value.join(","))}`);
+      }
+    } else {
+      parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+    }
+  }
+  return parts.length > 0 ? `?${parts.join("&")}` : "";
 }
 
 function asString(value: unknown, fallback = ""): string {
@@ -130,35 +160,54 @@ function asStringArray(value: unknown): string[] {
   return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
 function parseAdapters(raw: unknown): BoardAdapter[] {
   if (!Array.isArray(raw)) {
     return [];
   }
   return raw
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
-    .map((item) => ({
-      name: asString(item.name),
-      isAvailable: asBoolean(item.isAvailable, true),
-    }))
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null)
+    .map((item) => {
+      const caps = asRecord(item.capabilities);
+      const name = asString(item.name);
+      return {
+        name,
+        displayName: asString(item.displayName, name),
+        isAvailable: asBoolean(item.isAvailable, true),
+        statusSummary: asString(item.statusSummary),
+        supportsLiveProbe: asBoolean(caps?.supportsLiveProbe, false),
+        supportsDynamicModelSync: asBoolean(caps?.supportsDynamicModelSync, false),
+      };
+    })
     .filter((item) => item.name.length > 0);
 }
 
 function parseModelsByAdapter(raw: unknown): Record<string, BoardModelOption[]> {
-  if (!raw || typeof raw !== "object") {
+  const obj = asRecord(raw);
+  if (!obj) {
     return {};
   }
   const result: Record<string, BoardModelOption[]> = {};
-  for (const [adapterName, list] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [adapterName, list] of Object.entries(obj)) {
     if (!Array.isArray(list)) {
       continue;
     }
     result[adapterName] = list
-      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map(asRecord)
+      .filter((item): item is Record<string, unknown> => item !== null)
       .map((item) => {
         const modelId = asString(item.modelId);
         return {
           modelId,
           displayName: asString(item.displayName, modelId),
+          description: asString(item.description),
+          isCustom: asBoolean(item.isCustom, false),
         };
       })
       .filter((item) => item.modelId.length > 0);
@@ -166,45 +215,202 @@ function parseModelsByAdapter(raw: unknown): Record<string, BoardModelOption[]> 
   return result;
 }
 
-function parseTask(raw: unknown): BoardTask | null {
-  if (!raw || typeof raw !== "object") {
-    return null;
-  }
-  const obj = raw as Record<string, unknown>;
+function parseTag(raw: unknown): BoardTag | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
   const id = asNumber(obj.id, -1);
-  if (id <= 0) {
-    return null;
-  }
+  if (id <= 0) return null;
+  return {
+    id,
+    name: asString(obj.name, `Tag #${id}`),
+    parentId: asNullableNumber(obj.parentId),
+    color: asString(obj.color, "#6366f1"),
+    description: asString(obj.description),
+    defaultModel: asNullableString(obj.defaultModel),
+    defaultVerifyPreset: asNullableString(obj.defaultVerifyPreset),
+    defaultRequireWalkthrough: asNullableBoolean(obj.defaultRequireWalkthrough),
+    promptHint: asNullableString(obj.promptHint),
+    sortOrder: asNumber(obj.sortOrder, 0),
+  };
+}
+
+function parseSubtaskProgress(raw: unknown): SubtaskProgress | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  return {
+    totalCount: asNumber(obj.totalCount, 0),
+    effectiveTotalCount: asNumber(obj.effectiveTotalCount, 0),
+    completedCount: asNumber(obj.completedCount, 0),
+    cancelledCount: asNumber(obj.cancelledCount, 0),
+    activeCount: asNumber(obj.activeCount, 0),
+    failedCount: asNumber(obj.failedCount, 0),
+    completionPercent: asNumber(obj.completionPercent, 0),
+  };
+}
+
+function parseTask(raw: unknown): BoardTask | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asNumber(obj.id, -1);
+  if (id <= 0) return null;
   return {
     id,
     parentTaskId: asNullableNumber(obj.parentTaskId),
+    scheduledTaskId: asNullableNumber(obj.scheduledTaskId),
     title: asString(obj.title, `工单 #${id}`),
+    description: asString(obj.description),
     status: asString(obj.status, "Unknown"),
     executionMode: asString(obj.executionMode, "AutoImplement"),
+    dispatchMode: asString(obj.dispatchMode, "NewSession"),
     priority: asNumber(obj.priority, 50),
+    autoMerge: asBoolean(obj.autoMerge, true),
+    requireWalkthrough: asBoolean(obj.requireWalkthrough, false),
     adapterName: asString(obj.adapterName, "paseo"),
     model: asString(obj.model, "pro"),
+    verifyPreset: asString(obj.verifyPreset),
     sessionId: asNullableString(obj.sessionId),
+    sessionTitle: asNullableString(obj.sessionTitle),
     branchName: asNullableString(obj.branchName),
+    worktreePath: asNullableString(obj.worktreePath),
+    planSummary: asNullableString(obj.planSummary),
+    planDocPath: asNullableString(obj.planDocPath),
+    walkthroughDocPath: asNullableString(obj.walkthroughDocPath),
+    completionSummary: asNullableString(obj.completionSummary),
+    mergedCommitHash: asNullableString(obj.mergedCommitHash),
+    deliveredBranchHash: asNullableString(obj.deliveredBranchHash),
     lastError: asNullableString(obj.lastError),
+    retryCount: asNumber(obj.retryCount, 0),
     dependencyIds: asNumberArray(obj.dependencyIds),
+    tagIds: asNumberArray(obj.tagIds),
+    isArchived: asBoolean(obj.isArchived, false),
+    archivedAtUtc: asNullableString(obj.archivedAtUtc),
+    createdAtUtc: asString(obj.createdAtUtc),
+    updatedAtUtc: asString(obj.updatedAtUtc),
+    completedAtUtc: asNullableString(obj.completedAtUtc),
+  };
+}
+
+function parseTestRunRecord(raw: unknown): TestRunRecord | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const runId = asString(obj.runId);
+  if (!runId) return null;
+  return {
+    runId,
+    taskId: asNumber(obj.taskId, 0),
+    taskTitle: asString(obj.taskTitle),
+    kind: asString(obj.kind),
+    verifyPreset: asString(obj.verifyPreset),
+    status: asString(obj.status),
+    queuePosition: asNumber(obj.queuePosition, 0),
+    totalStepCount: asNumber(obj.totalStepCount, 0),
+    completedStepCount: asNumber(obj.completedStepCount, 0),
+    currentStepCommand: asNullableString(obj.currentStepCommand),
+    summary: asNullableString(obj.summary),
+    errorMessage: asNullableString(obj.errorMessage),
+  };
+}
+
+function parseMergeQueue(raw: unknown): MergeQueueSnapshot | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const activeObj = asRecord(obj.active);
+  const active: ActiveMergeStatus | null = activeObj
+    ? {
+        taskId: asNumber(activeObj.taskId, 0),
+        taskTitle: asString(activeObj.taskTitle),
+        stage: asString(activeObj.stage),
+        stageLabel: asString(activeObj.stageLabel),
+        stageIndex: asNumber(activeObj.stageIndex, 0),
+        totalStages: asNumber(activeObj.totalStages, 1),
+        detailNote: asNullableString(activeObj.detailNote),
+      }
+    : null;
+  const queued: MergeQueueEntry[] = Array.isArray(obj.queued)
+    ? obj.queued
+        .map(asRecord)
+        .filter((item): item is Record<string, unknown> => item !== null)
+        .map((item) => ({
+          taskId: asNumber(item.taskId, 0),
+          taskTitle: asString(item.taskTitle),
+          queuePosition: asNumber(item.queuePosition, 0),
+          priority: asNumber(item.priority, 50),
+          retryCount: asNumber(item.retryCount, 0),
+          blockedByMergeLock: asBoolean(item.blockedByMergeLock, false),
+        }))
+    : [];
+  return {
+    queuesPaused: asBoolean(obj.queuesPaused, false),
+    mergeLockTaskId: asNullableNumber(obj.mergeLockTaskId),
+    active,
+    queued,
+  };
+}
+
+function parseTestQueue(raw: unknown): TestQueueSnapshot | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const parseList = (list: unknown): TestRunRecord[] =>
+    Array.isArray(list) ? list.map(parseTestRunRecord).filter((x): x is TestRunRecord => x !== null) : [];
+  const running = parseList(obj.running ?? obj.activeRuns);
+  const queued = parseList(obj.queued);
+  const recentCompleted = parseList(obj.recentCompleted).slice(0, 8);
+  return {
+    maxConcurrentTestRuns: asNumber(obj.maxConcurrentTestRuns, 1),
+    activeCount: asNumber(obj.activeCount, running.length),
+    queuedCount: asNumber(obj.queuedCount, queued.length),
+    running,
+    queued,
+    recentCompleted,
+  };
+}
+
+function parseScheduledTask(raw: unknown): ScheduledTask | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const id = asNumber(obj.id, -1);
+  if (id <= 0) return null;
+  return {
+    id,
+    name: asString(obj.name, `定时任务 #${id}`),
+    enabled: asBoolean(obj.enabled, true),
+    scheduleKind: asString(obj.scheduleKind, "Interval"),
+    intervalMinutes: asNumber(obj.intervalMinutes, 60),
+    cronExpression: asNullableString(obj.cronExpression),
+    taskTitleTemplate: asString(obj.taskTitleTemplate),
+    taskDescription: asString(obj.taskDescription),
+    priority: asNumber(obj.priority, 50),
+    executionMode: asString(obj.executionMode, "AutoImplement"),
+    autoMerge: asBoolean(obj.autoMerge, true),
+    adapterName: asString(obj.adapterName, "paseo"),
+    model: asString(obj.model, "pro"),
+    verifyPreset: asString(obj.verifyPreset),
+    tagIds: asNumberArray(obj.tagIds),
+    publishImmediately: asBoolean(obj.publishImmediately, true),
+    precheckCommand: asNullableString(obj.precheckCommand),
+    precheckTimeoutSeconds: asNumber(obj.precheckTimeoutSeconds, 120),
+    lastPrecheckOutcome: asString(obj.lastPrecheckOutcome, "None"),
+    lastPrecheckSummary: asNullableString(obj.lastPrecheckSummary),
+    lastTaskId: asNullableNumber(obj.lastTaskId),
+    lastTaskStatus: asNullableString(obj.lastTaskStatus),
+    nextRunAtUtc: asNullableString(obj.nextRunAtUtc),
+    triggerCount: asNumber(obj.triggerCount, 0),
+    hasOverlapWarning: asBoolean(obj.hasOverlapWarning, false),
+    overlapWarningMessage: asNullableString(obj.overlapWarningMessage),
   };
 }
 
 function parsePerformancePlan(raw: unknown): PerformancePlanSnapshot | null {
-  if (!raw || typeof raw !== "object") {
-    return null;
-  }
-  const obj = raw as Record<string, unknown>;
+  const obj = asRecord(raw);
+  if (!obj) return null;
   const rawPresets = Array.isArray(obj.presets) ? obj.presets : [];
   const rawRules = Array.isArray(obj.rules) ? obj.rules : [];
   const rawEvents = Array.isArray(obj.recentEvents) ? obj.recentEvents : [];
-  const nextRaw = obj.nextTrigger && typeof obj.nextTrigger === "object"
-    ? (obj.nextTrigger as Record<string, unknown>)
-    : null;
+  const nextRaw = asRecord(obj.nextTrigger);
 
   const presets: PerformancePreset[] = rawPresets
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null)
     .map((p) => ({
       id: asString(p.id),
       name: asString(p.name),
@@ -218,7 +424,8 @@ function parsePerformancePlan(raw: unknown): PerformancePlanSnapshot | null {
     .filter((p) => p.id.length > 0);
 
   const rules: PerformanceScheduleRule[] = rawRules
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null)
     .map((r) => ({
       id: asString(r.id),
       name: asString(r.name),
@@ -232,7 +439,8 @@ function parsePerformancePlan(raw: unknown): PerformancePlanSnapshot | null {
     .filter((r) => r.id.length > 0);
 
   const recentEvents: PerformancePlanEvent[] = rawEvents
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null)
     .map((e) => ({
       eventId: asString(e.eventId),
       triggeredAtUtc: asString(e.triggeredAtUtc),
@@ -267,16 +475,60 @@ function parsePerformancePlan(raw: unknown): PerformancePlanSnapshot | null {
   };
 }
 
-export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
+function parseNumberRecord(raw: unknown): Record<string, number> {
+  const obj = asRecord(raw);
+  if (!obj) return {};
+  const result: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+function parseStringRecord(raw: unknown): Record<string, string> {
+  const obj = asRecord(raw);
+  if (!obj) return {};
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === "string") {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+function parseSubtaskProgressMap(raw: unknown): Record<string, SubtaskProgress> {
+  const obj = asRecord(raw);
+  if (!obj) return {};
+  const result: Record<string, SubtaskProgress> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const parsed = parseSubtaskProgress(v);
+    if (parsed) result[k] = parsed;
+  }
+  return result;
+}
+
+export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<BoardSnapshotOutput> {
   const serverUrl = getServerUrl();
   try {
+    const qs = toQueryString({
+      search: input.search,
+      tagIds: input.tagIds,
+      includeChildTags: input.includeChildTags,
+      fromUtc: input.fromUtc,
+      toUtc: input.toUtc,
+      filterTerminalOnly: input.filterTerminalOnly,
+      includeArchived: input.includeArchived,
+    });
     const response = await fetchWithTimeout(
-      `${serverUrl}/api/board`,
+      `${serverUrl}/api/board${qs}`,
       {
         method: "GET",
         headers: { Accept: "application/json" },
       },
-      4000,
+      5000,
     );
 
     if (!response.ok) {
@@ -284,11 +536,12 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
     }
 
     const data = (await response.json()) as Record<string, unknown>;
-    const hasActiveRepository = data.hasActiveRepository !== false && Boolean(data.snapshot && typeof data.snapshot === "object");
+    const hasActiveRepository = data.hasActiveRepository !== false && Boolean(asRecord(data.snapshot));
     const activeRepositoryId = asNullableString(data.activeRepositoryId);
     const repositories: BoardRepositorySummary[] = Array.isArray(data.repositories)
       ? data.repositories
-          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map(asRecord)
+          .filter((item): item is Record<string, unknown> => item !== null)
           .map((item) => ({
             id: asString(item.id),
             name: asString(item.name),
@@ -297,32 +550,45 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
             isActive: asBoolean(item.isActive, false),
             activeTaskCount: asNumber(item.activeTaskCount, 0),
             runningTaskCount: asNumber(item.runningTaskCount, 0),
+            mergeQueuedCount: asNumber(item.mergeQueuedCount, 0),
+            vcsKind: asString(item.vcsKind, "Git"),
           }))
           .filter((item) => item.id.length > 0)
       : [];
-    const snapshot = (data.snapshot && typeof data.snapshot === "object" ? data.snapshot : {}) as Record<string, unknown>;
-    const config = (data.config ?? {}) as Record<string, unknown>;
-    const mergeQueue = (data.mergeQueue && typeof data.mergeQueue === "object" ? data.mergeQueue : {}) as Record<string, unknown>;
-    const testQueue = (data.testQueue && typeof data.testQueue === "object" ? data.testQueue : {}) as Record<string, unknown>;
+    const userCfgObj = asRecord(data.userConfig);
+    const userConfig = userCfgObj
+      ? {
+          defaultAdapter: asString(userCfgObj.defaultAdapter || userCfgObj.effectiveDefaultAdapter, "paseo"),
+          defaultModel: asString(userCfgObj.defaultModel || userCfgObj.effectiveDefaultModel, "pro"),
+          defaultWorktreeRoot: asString(userCfgObj.defaultWorktreeRoot),
+        }
+      : null;
+
+    const snapshot = asRecord(data.snapshot) ?? {};
+    const config = asRecord(data.config) ?? {};
+    const mergeQueue = parseMergeQueue(data.mergeQueue);
+    const testQueue = parseTestQueue(data.testQueue);
 
     const rawTasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
     const tasks = rawTasks.map(parseTask).filter((item): item is BoardTask => item !== null);
-    const mergeQueued = Array.isArray(mergeQueue.queued) ? mergeQueue.queued.length : 0;
-    const testQueued = Array.isArray(testQueue.queued) ? testQueue.queued.length : 0;
-    const activeTest = (testQueue.active ?? null) as Record<string, unknown> | null;
-    const activeTests = Array.isArray(testQueue.activeRuns)
-      ? testQueue.activeRuns.length
-      : Array.isArray(testQueue.running)
-        ? testQueue.running.length
-        : activeTest
-          ? 1
-          : 0;
+    const tags = Array.isArray(snapshot.tags)
+      ? snapshot.tags.map(parseTag).filter((item): item is BoardTag => item !== null)
+      : [];
+    const scheduledTasks = Array.isArray(snapshot.scheduledTasks)
+      ? snapshot.scheduledTasks.map(parseScheduledTask).filter((item): item is ScheduledTask => item !== null)
+      : [];
+
+    const mergeQueued = mergeQueue?.queued.length ?? 0;
+    const testQueued = testQueue?.queuedCount ?? 0;
+    const activeTests = testQueue?.activeCount ?? 0;
+    const firstActiveTest = testQueue?.running[0] ?? null;
 
     return {
       online: true,
       hasActiveRepository,
       activeRepositoryId,
       repositories,
+      userConfig,
       serverUrl,
       error: null,
       repositoryName: hasActiveRepository ? asString(snapshot.repositoryName, "AgentBoard") : "未选择仓库",
@@ -334,25 +600,374 @@ export async function getBoardSnapshot(): Promise<BoardSnapshotOutput> {
       totalLogicalProcessors: asNumber(snapshot.totalLogicalProcessors, 16),
       dispatchPaused: asBoolean(snapshot.dispatchPaused, false),
       queuesPaused: asBoolean(snapshot.queuesPaused, false),
-      activeTotalTaskCount: asNumber(snapshot.activeTotalTaskCount, tasks.length),
+      activeTotalTaskCount: asNumber(snapshot.activeTotalTaskCount, tasks.filter((t) => !t.isArchived).length),
       archivedTaskCount: asNumber(snapshot.archivedTaskCount, 0),
-      activeMergeTaskId: asNullableNumber(snapshot.activeMergeTaskId),
+      activeMergeTaskId: asNullableNumber(snapshot.activeMergeTaskId) ?? mergeQueue?.active?.taskId ?? null,
+      mergeLockTaskId: asNullableNumber(snapshot.mergeLockTaskId) ?? mergeQueue?.mergeLockTaskId ?? null,
       mergeQueuedCount: mergeQueued,
-      activeTestTaskId: activeTest ? asNullableNumber(activeTest.taskId) : null,
+      activeTestTaskId: firstActiveTest ? firstActiveTest.taskId : null,
       activeTestCount: activeTests,
       testQueuedCount: testQueued,
       defaultAdapter: asString(config.defaultAdapter, "paseo"),
       defaultModel: asString(config.defaultModel, "pro"),
       autoMergeByDefault: asBoolean(config.autoMergeByDefault, true),
+      requireWalkthroughByDefault: asBoolean(config.requireWalkthroughByDefault, false),
       verifyPresets: asStringArray(config.verifyPresets),
       adapters: parseAdapters(data.adapters),
       modelsByAdapter: parseModelsByAdapter(data.modelsByAdapter),
       tasks,
+      tags,
+      scheduledTasks,
+      unreadMessageCounts: parseNumberRecord(snapshot.unreadMessageCounts),
+      staleSessionTaskIds: asNumberArray(snapshot.staleSessionTaskIds),
+      subtaskProgressByTaskId: parseSubtaskProgressMap(snapshot.subtaskProgressByTaskId),
+      statusEnteredAtUtcByTaskId: parseStringRecord(snapshot.statusEnteredAtUtcByTaskId),
+      mergeQueue,
+      testQueue,
       performancePlan: parsePerformancePlan(data.performancePlan),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : "无法连接到本地 AgentBoard 服务";
     return buildOfflineSnapshot(serverUrl, message);
+  }
+}
+
+export async function getTaskDetail(input: { taskId: number }): Promise<TaskDetailOutput> {
+  const serverUrl = getServerUrl();
+  try {
+    const response = await fetchWithTimeout(
+      `${serverUrl}/api/tasks/${input.taskId}`,
+      { method: "GET", headers: { Accept: "application/json" } },
+      6000,
+    );
+    if (!response.ok) {
+      return emptyTaskDetail(`获取工单 #${input.taskId} 详情失败（HTTP ${response.status}）`);
+    }
+    const raw = (await response.json()) as Record<string, unknown>;
+    const detail = asRecord(raw.detail) ?? {};
+    const task = parseTask(detail.task);
+    const parentTask = parseTask(detail.parentTask);
+    const subtasks = Array.isArray(detail.subtasks)
+      ? detail.subtasks.map(parseTask).filter((x): x is BoardTask => x !== null)
+      : [];
+    const tags = Array.isArray(detail.tags)
+      ? detail.tags.map(parseTag).filter((x): x is BoardTag => x !== null)
+      : [];
+    const prerequisites = Array.isArray(detail.prerequisites)
+      ? detail.prerequisites
+          .map(asRecord)
+          .filter((x): x is Record<string, unknown> => x !== null)
+          .map((p) => ({
+            taskId: asNumber(p.taskId, 0),
+            title: asString(p.title),
+            status: asString(p.status),
+            mergedCommitHash: asNullableString(p.mergedCommitHash),
+          }))
+          .filter((p) => p.taskId > 0)
+      : [];
+    const dependents = Array.isArray(detail.dependents)
+      ? detail.dependents.map(parseTask).filter((x): x is BoardTask => x !== null)
+      : [];
+    const events: TaskEvent[] = Array.isArray(detail.events)
+      ? detail.events
+          .map(asRecord)
+          .filter((x): x is Record<string, unknown> => x !== null)
+          .map((e) => ({
+            kind: asString(e.kind),
+            message: asString(e.message),
+            detail: asNullableString(e.detail),
+            createdAtUtc: asString(e.createdAtUtc),
+          }))
+      : [];
+    const stageSpans: TaskStageSpan[] = Array.isArray(detail.stageSpans)
+      ? detail.stageSpans
+          .map(asRecord)
+          .filter((x): x is Record<string, unknown> => x !== null)
+          .map((s) => ({
+            status: asString(s.status),
+            startedAtUtc: asString(s.startedAtUtc),
+            endedAtUtc: asNullableString(s.endedAtUtc),
+            attempt: asNumber(s.attempt, 1),
+          }))
+      : [];
+    const messages: TaskMessage[] = Array.isArray(detail.messages)
+      ? detail.messages
+          .map(asRecord)
+          .filter((x): x is Record<string, unknown> => x !== null)
+          .map((m) => ({
+            id: asNumber(m.id, 0),
+            senderRole: asString(m.senderRole, "User"),
+            kind: asString(m.kind, "Notice"),
+            content: asString(m.content),
+            createdAtUtc: asString(m.createdAtUtc),
+            readAtUtc: asNullableString(m.readAtUtc),
+            ackedAtUtc: asNullableString(m.ackedAtUtc),
+          }))
+      : [];
+    const workspaceFiles: TaskStorageFile[] = Array.isArray(detail.workspaceFiles)
+      ? detail.workspaceFiles
+          .map(asRecord)
+          .filter((x): x is Record<string, unknown> => x !== null)
+          .map((f) => ({
+            relativePath: asString(f.relativePath),
+            fileName: asString(f.fileName),
+            sizeBytes: asNumber(f.sizeBytes, 0),
+            isMarkdown: asBoolean(f.isMarkdown, false),
+            isText: asBoolean(f.isText, false),
+            isImage: asBoolean(f.isImage, false),
+            role: asString(f.role, "file"),
+            updatedAtUtc: asString(f.updatedAtUtc),
+          }))
+          .filter((f) => f.relativePath.length > 0)
+      : [];
+
+    return {
+      ok: true,
+      error: null,
+      task,
+      parentTask,
+      subtasks,
+      subtaskProgress: parseSubtaskProgress(detail.subtaskProgress),
+      tags,
+      prerequisites,
+      dependents,
+      events,
+      stageSpans,
+      messages,
+      workspaceFiles,
+      unreadMessageCount: asNumber(detail.unreadMessageCount, 0),
+      sessionOpenHint: asString(raw.sessionOpenHint),
+      liveSessionState: asNullableString(raw.liveSessionState),
+      isStaleSession: asBoolean(raw.isStaleSession, false),
+      pendingMergeRetry: asBoolean(raw.pendingMergeRetry, false),
+      latestTestRun: parseTestRunRecord(raw.latestTestRun),
+    };
+  } catch (err) {
+    return emptyTaskDetail(err instanceof Error ? err.message : "加载工单详情失败");
+  }
+}
+
+function emptyTaskDetail(error: string): TaskDetailOutput {
+  return {
+    ok: false,
+    error,
+    task: null,
+    parentTask: null,
+    subtasks: [],
+    subtaskProgress: null,
+    tags: [],
+    prerequisites: [],
+    dependents: [],
+    events: [],
+    stageSpans: [],
+    messages: [],
+    workspaceFiles: [],
+    unreadMessageCount: 0,
+    sessionOpenHint: "",
+    liveSessionState: null,
+    isStaleSession: false,
+    pendingMergeRetry: false,
+    latestTestRun: null,
+  };
+}
+
+function encodeTaskFilePath(relativePath: string): string {
+  return relativePath
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((s) => encodeURIComponent(s))
+    .join("/");
+}
+
+export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) {
+  const serverUrl = getServerUrl();
+  try {
+    switch (input.kind) {
+      case "timeline": {
+        const qs = toQueryString({
+          fromUtc: input.fromUtc,
+          toUtc: input.toUtc,
+          includeArchived: input.includeArchived,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/analytics/timeline${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `加载时间线失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as Record<string, unknown>;
+        const timeline: TimelineReport = {
+          windowStartUtc: asString(raw.windowStartUtc),
+          windowEndUtc: asString(raw.windowEndUtc),
+          maxConcurrency: asNumber(raw.maxConcurrency, 1),
+          peakActiveConcurrency: asNumber(raw.peakActiveConcurrency, 0),
+          averageActiveConcurrency: asNumber(raw.averageActiveConcurrency, 0),
+          excludedArchivedTaskCount: asNumber(raw.excludedArchivedTaskCount, 0),
+          stageSummaries: Array.isArray(raw.stageSummaries)
+            ? raw.stageSummaries
+                .map(asRecord)
+                .filter((x): x is Record<string, unknown> => x !== null)
+                .map((s) => ({
+                  status: asString(s.status),
+                  spanCount: asNumber(s.spanCount, 0),
+                  totalSeconds: asNumber(s.totalSeconds, 0),
+                  averageSeconds: asNumber(s.averageSeconds, 0),
+                  maxSeconds: asNumber(s.maxSeconds, 0),
+                }))
+            : [],
+          tasks: Array.isArray(raw.tasks)
+            ? raw.tasks
+                .map(asRecord)
+                .filter((x): x is Record<string, unknown> => x !== null)
+                .map((t) => ({
+                  taskId: asNumber(t.taskId, 0),
+                  parentTaskId: asNullableNumber(t.parentTaskId),
+                  title: asString(t.title),
+                  currentStatus: asString(t.currentStatus),
+                  model: asString(t.model),
+                  tagIds: asNumberArray(t.tagIds),
+                  createdAtUtc: asString(t.createdAtUtc),
+                  completedAtUtc: asNullableString(t.completedAtUtc),
+                  spans: Array.isArray(t.spans)
+                    ? t.spans
+                        .map(asRecord)
+                        .filter((x): x is Record<string, unknown> => x !== null)
+                        .map((sp) => ({
+                          status: asString(sp.status),
+                          startedAtUtc: asString(sp.startedAtUtc),
+                          endedAtUtc: asNullableString(sp.endedAtUtc),
+                          attempt: asNumber(sp.attempt, 1),
+                        }))
+                    : [],
+                }))
+            : [],
+        };
+        return { ok: true, error: null, timeline };
+      }
+
+      case "commits": {
+        if (!input.taskId) return { ok: false, error: "缺少 taskId" };
+        const res = await fetchWithTimeout(`${serverUrl}/api/tasks/${input.taskId}/commits`, { method: "GET" }, 10000);
+        if (!res.ok) return { ok: false, error: `检查提交失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as Record<string, unknown>;
+        const commits: TaskCommitInspection = {
+          taskId: asNumber(raw.taskId, input.taskId),
+          branchName: asNullableString(raw.branchName),
+          worktreePath: asNullableString(raw.worktreePath),
+          worktreeExists: asBoolean(raw.worktreeExists, false),
+          branchExists: asBoolean(raw.branchExists, false),
+          baseRef: asNullableString(raw.baseRef),
+          aheadCount: asNumber(raw.aheadCount, 0),
+          behindCount: asNumber(raw.behindCount, 0),
+          mergedCommitHash: asNullableString(raw.mergedCommitHash),
+          deliveredBranchHash: asNullableString(raw.deliveredBranchHash),
+          dirtyFiles: asStringArray(raw.dirtyFiles),
+          commits: Array.isArray(raw.commits)
+            ? raw.commits
+                .map(asRecord)
+                .filter((x): x is Record<string, unknown> => x !== null)
+                .map((c) => ({
+                  shortHash: asString(c.shortHash || asString(c.hash).slice(0, 7)),
+                  subject: asString(c.subject),
+                  author: asString(c.author),
+                  committedAtUtc: asString(c.committedAtUtc),
+                }))
+            : [],
+          diffStat: asNullableString(raw.diffStat),
+          note: asNullableString(raw.note),
+        };
+        return { ok: true, error: null, commits };
+      }
+
+      case "task-file": {
+        if (!input.taskId || !input.relativePath) return { ok: false, error: "缺少工单号或文件路径" };
+        const encoded = encodeTaskFilePath(input.relativePath);
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/tasks/${input.taskId}/files/${encoded}?asText=true`,
+          { method: "GET" },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `读取文件失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as Record<string, unknown>;
+        return { ok: true, error: null, taskFileContent: asString(raw.content) };
+      }
+
+      case "logs": {
+        const qs = toQueryString({
+          level: input.level,
+          search: input.search,
+          taskId: input.taskId,
+          limit: input.limit ?? 150,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/logs${qs}`, { method: "GET" }, 6000);
+        if (!res.ok) return { ok: false, error: `查询日志失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as Record<string, unknown>;
+        const logs: BoardLogEntry[] = Array.isArray(raw.entries)
+          ? raw.entries
+              .map(asRecord)
+              .filter((x): x is Record<string, unknown> => x !== null)
+              .map((e) => ({
+                id: asNumber(e.id, 0),
+                timestampUtc: asString(e.timestampUtc),
+                level: asString(e.level, "Information"),
+                category: asString(e.category),
+                message: asString(e.message),
+                exception: asNullableString(e.exception),
+                taskId: asNullableNumber(e.taskId),
+              }))
+          : [];
+        return { ok: true, error: null, logs };
+      }
+
+      case "log-files": {
+        const qs = toQueryString({ kind: input.logKind ?? "all" });
+        const res = await fetchWithTimeout(`${serverUrl}/api/logs/files${qs}`, { method: "GET" }, 6000);
+        if (!res.ok) return { ok: false, error: `获取日志文件列表失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as Record<string, unknown>;
+        const logFiles: BoardLogFile[] = Array.isArray(raw.files)
+          ? raw.files
+              .map(asRecord)
+              .filter((x): x is Record<string, unknown> => x !== null)
+              .map((f) => ({
+                kind: asString(f.kind, "server"),
+                fileName: asString(f.fileName),
+                fullPath: asString(f.fullPath),
+                sizeBytes: asNumber(f.sizeBytes, 0),
+                lastModifiedUtc: asString(f.lastModifiedUtc),
+              }))
+          : [];
+        return { ok: true, error: null, logFiles };
+      }
+
+      case "log-file-content": {
+        if (!input.file) return { ok: false, error: "缺少日志文件名" };
+        const qs = toQueryString({
+          kind: input.logKind === "test" ? "test" : "server",
+          file: input.file,
+          tailLines: input.tailLines ?? 300,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/logs/files/content${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `读取日志文件失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as Record<string, unknown>;
+        return { ok: true, error: null, logFileContent: asString(raw.content) };
+      }
+
+      case "worktrees": {
+        const res = await fetchWithTimeout(`${serverUrl}/api/maintenance/worktrees`, { method: "GET" }, 10000);
+        if (!res.ok) return { ok: false, error: `扫描工作树失败（HTTP ${res.status}）` };
+        const raw = await res.json();
+        const worktrees: OrphanWorktree[] = Array.isArray(raw)
+          ? raw
+              .map(asRecord)
+              .filter((x): x is Record<string, unknown> => x !== null)
+              .map((w) => ({
+                worktreePath: asString(w.worktreePath),
+                branchName: asNullableString(w.branchName),
+                parsedTaskId: asNullableNumber(w.parsedTaskId),
+                reason: asString(w.reason),
+              }))
+          : [];
+        return { ok: true, error: null, worktrees };
+      }
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "查询失败" };
   }
 }
 
@@ -368,25 +983,45 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     switch (input.action) {
       case "switch-repo": {
         const repoId = input.repoId?.trim() ?? "";
-        if (!repoId) {
-          return { ok: false, message: "缺少目标仓库 ID。" };
-        }
+        if (!repoId) return { ok: false, message: "缺少目标仓库 ID。" };
         url = `${serverUrl}/api/repos/${encodeURIComponent(repoId)}/activate`;
         method = "POST";
         defaultOkMessage = "已切换当前仓库。";
         break;
       }
 
+      case "add-repo": {
+        url = `${serverUrl}/api/repos`;
+        method = "POST";
+        body = JSON.stringify(input.repoPayload ?? {});
+        timeoutMs = 15000;
+        defaultOkMessage = "已添加仓库。";
+        break;
+      }
+
+      case "remove-repo": {
+        const repoId = input.repoId?.trim() ?? "";
+        if (!repoId) return { ok: false, message: "缺少目标仓库 ID。" };
+        url = `${serverUrl}/api/repos/${encodeURIComponent(repoId)}${input.force ? "?force=true" : ""}`;
+        method = "DELETE";
+        defaultOkMessage = "已移除仓库。";
+        break;
+      }
+
+      case "update-user-config": {
+        url = `${serverUrl}/api/user-config`;
+        method = "PUT";
+        body = JSON.stringify(input.userConfig ?? {});
+        defaultOkMessage = "已保存逐用户默认配置。";
+        break;
+      }
+
       case "create-task": {
         const req = input.createTask;
         const title = req?.title.trim() ?? "";
-        if (!req || title.length === 0) {
-          return { ok: false, message: "请输入工单标题。" };
-        }
+        if (!req || title.length === 0) return { ok: false, message: "请输入工单标题。" };
         const model = req.model.trim();
-        if (model.length === 0) {
-          return { ok: false, message: "请输入或选择有效的模型 ID。" };
-        }
+        if (model.length === 0) return { ok: false, message: "请输入或选择有效的模型 ID。" };
         url = `${serverUrl}/api/tasks`;
         method = "POST";
         const payload: Record<string, unknown> = {
@@ -399,7 +1034,8 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
           model,
           publishImmediately: req.publishImmediately,
           dependencyIds: req.dependencyIds ?? [],
-          tagIds: [],
+          tagIds: req.tagIds ?? [],
+          requireWalkthrough: Boolean(req.requireWalkthrough),
         };
         if (req.verifyPreset && req.verifyPreset.trim().length > 0) {
           payload.verifyPreset = req.verifyPreset.trim();
@@ -412,19 +1048,170 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         break;
       }
 
-      case "archive-batch": {
-        const taskIds = (input.taskIds ?? []).filter((id) => Number.isFinite(id) && id > 0);
-        if (taskIds.length === 0) {
-          return { ok: false, message: "没有可归档的工单。" };
+      case "update-task": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        const req = input.updateTask;
+        if (!req) return { ok: false, message: "缺少更新内容。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}`;
+        method = "PUT";
+        const payload: Record<string, unknown> = {};
+        if (req.title !== undefined) payload.title = req.title.trim();
+        if (req.description !== undefined) payload.description = req.description.trim();
+        if (req.executionMode !== undefined) payload.executionMode = req.executionMode;
+        if (req.priority !== undefined) payload.priority = Math.round(req.priority);
+        if (req.autoMerge !== undefined) payload.autoMerge = req.autoMerge;
+        if (req.adapterName !== undefined) payload.adapterName = req.adapterName.trim();
+        if (req.model !== undefined) payload.model = req.model.trim();
+        if (req.verifyPreset !== undefined) payload.verifyPreset = req.verifyPreset.trim();
+        if (req.parentTaskId !== undefined) {
+          if (req.parentTaskId === null) {
+            payload.clearParentTaskId = true;
+          } else {
+            payload.parentTaskId = Math.round(req.parentTaskId);
+          }
         }
-        url = `${serverUrl}/api/tasks/archive-batch`;
+        if (req.dependencyIds !== undefined) payload.dependencyIds = req.dependencyIds;
+        if (req.tagIds !== undefined) payload.tagIds = req.tagIds;
+        if (req.requireWalkthrough !== undefined) payload.requireWalkthrough = req.requireWalkthrough;
+        body = JSON.stringify(payload);
+        defaultOkMessage = `已更新工单 #${input.taskId}。`;
+        break;
+      }
+
+      case "attach-session": {
+        const sid = input.sessionId?.trim() ?? "";
+        if (!sid) return { ok: false, message: "请输入现有会话 ID。" };
+        url = `${serverUrl}/api/tasks/attach-session`;
         method = "POST";
         body = JSON.stringify({
-          taskIds,
-          archived: input.archived ?? true,
+          sessionId: sid,
+          title: input.title?.trim() || undefined,
+          description: input.description?.trim() || undefined,
+          autoCompleteOnIdlePush: input.autoCompleteOnIdlePush ?? true,
         });
+        defaultOkMessage = "已绑定现有会话为追踪工单。";
+        break;
+      }
+
+      case "archive-batch": {
+        const taskIds = (input.taskIds ?? []).filter((id) => Number.isFinite(id) && id > 0);
+        if (taskIds.length === 0) return { ok: false, message: "没有可归档的工单。" };
+        url = `${serverUrl}/api/tasks/archive-batch`;
+        method = "POST";
+        body = JSON.stringify({ taskIds, archived: input.archived ?? true });
         timeoutMs = 15000;
         defaultOkMessage = `已归档 ${taskIds.length} 条工单。`;
+        break;
+      }
+
+      case "archive": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/archive`;
+        method = "POST";
+        body = JSON.stringify({
+          archived: input.archived ?? true,
+          includeSubtasks: Boolean(input.includeSubtasks),
+        });
+        timeoutMs = 15000;
+        defaultOkMessage = input.archived === false ? `已恢复工单 #${input.taskId}。` : `已归档工单 #${input.taskId}。`;
+        break;
+      }
+
+      case "approve-plan": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/approve-plan`;
+        method = "POST";
+        body = JSON.stringify({ launchNewSession: input.launchNewSession ?? true });
+        defaultOkMessage = `已批准工单 #${input.taskId} 方案并开工。`;
+        break;
+      }
+
+      case "submit-merge": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/submit-merge`;
+        method = "POST";
+        body = JSON.stringify({ completionSummary: input.summary?.trim() || "手动送入交付队列" });
+        defaultOkMessage = `工单 #${input.taskId} 已送入交付队列。`;
+        break;
+      }
+
+      case "complete": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/complete`;
+        method = "POST";
+        body = JSON.stringify({ completionSummary: input.summary?.trim() || "手动标记完成" });
+        defaultOkMessage = `工单 #${input.taskId} 已标记完成。`;
+        break;
+      }
+
+      case "cancel": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/cancel`;
+        method = "POST";
+        body = JSON.stringify({
+          cascadePolicy: input.cascadePolicy || "KeepDependentsBlocked",
+          cleanupWorktree: Boolean(input.cleanupWorktree),
+        });
+        defaultOkMessage = `已撤销工单 #${input.taskId}。`;
+        break;
+      }
+
+      case "requeue": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/requeue`;
+        method = "POST";
+        body = JSON.stringify({ reason: input.reason?.trim() || "手动重置回排队" });
+        defaultOkMessage = `工单 #${input.taskId} 已重置回排队。`;
+        break;
+      }
+
+      case "force-wake": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/force-wake`;
+        method = "POST";
+        body = JSON.stringify({ reason: input.reason?.trim() || "用户手动强制唤醒" });
+        defaultOkMessage = `已强制唤醒工单 #${input.taskId}。`;
+        break;
+      }
+
+      case "send-message": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        const content = input.messageContent?.trim() ?? "";
+        if (!content) return { ok: false, message: "请输入消息内容。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/messages`;
+        method = "POST";
+        body = JSON.stringify({
+          senderRole: "User",
+          kind: input.messageKind || "Instruction",
+          content,
+          attachmentIds: [],
+        });
+        defaultOkMessage = "消息已发送。";
+        break;
+      }
+
+      case "ack-messages": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/messages/ack`;
+        method = "POST";
+        body = "{}";
+        defaultOkMessage = "已确认全部未读消息。";
+        break;
+      }
+
+      case "write-task-file": {
+        if (!input.taskId || !input.relativePath?.trim()) {
+          return { ok: false, message: "缺少工单编号或文件路径。" };
+        }
+        const encoded = encodeTaskFilePath(input.relativePath.trim());
+        url = `${serverUrl}/api/tasks/${input.taskId}/files/${encoded}`;
+        method = "PUT";
+        body = JSON.stringify({
+          content: input.fileContent ?? "",
+          markAsPlan: Boolean(input.markAsPlan),
+          markAsWalkthrough: Boolean(input.markAsWalkthrough),
+        });
+        defaultOkMessage = `已保存文档 ${input.relativePath.trim()}。`;
         break;
       }
 
@@ -438,7 +1225,9 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (typeof input.maxConcurrency === "number") payload.maxConcurrency = input.maxConcurrency;
         if (typeof input.maxConcurrentTestRuns === "number") payload.maxConcurrentTestRuns = input.maxConcurrentTestRuns;
         if (typeof input.testMaxCpuCores === "number") payload.testMaxCpuCores = input.testMaxCpuCores;
+        if (typeof input.clearMergeLock === "boolean") payload.clearMergeLock = input.clearMergeLock;
         body = JSON.stringify(payload);
+        defaultOkMessage = input.clearMergeLock ? "已解除合并独占锁。" : "运行配置已更新。";
         break;
       }
 
@@ -449,6 +1238,26 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         timeoutMs = 30000;
         defaultOkMessage = "已将本地 main 快进至远端。";
         break;
+
+      case "probe-adapter": {
+        const name = input.adapterName?.trim() ?? "";
+        if (!name) return { ok: false, message: "缺少运行环境名称。" };
+        url = `${serverUrl}/api/adapters/${encodeURIComponent(name)}/probe`;
+        method = "POST";
+        timeoutMs = 15000;
+        defaultOkMessage = `已检测 ${name} 连接状态。`;
+        break;
+      }
+
+      case "refresh-adapter-models": {
+        const name = input.adapterName?.trim() ?? "";
+        if (!name) return { ok: false, message: "缺少运行环境名称。" };
+        url = `${serverUrl}/api/adapters/${encodeURIComponent(name)}/models/refresh`;
+        method = "POST";
+        timeoutMs = 15000;
+        defaultOkMessage = `已刷新 ${name} 模型列表。`;
+        break;
+      }
 
       case "perf-set-enabled":
         url = `${serverUrl}/api/performance-plans/enabled`;
@@ -509,6 +1318,109 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         defaultOkMessage = "已载入推荐作息预设与定时规则。";
         break;
 
+      case "create-schedule":
+        url = `${serverUrl}/api/schedules`;
+        method = "POST";
+        body = JSON.stringify(input.schedule ?? {});
+        defaultOkMessage = "已创建定时任务。";
+        break;
+
+      case "update-schedule":
+        if (!input.scheduleId) return { ok: false, message: "缺少定时任务 ID。" };
+        url = `${serverUrl}/api/schedules/${input.scheduleId}`;
+        method = "PUT";
+        body = JSON.stringify(input.schedule ?? {});
+        defaultOkMessage = "已更新定时任务。";
+        break;
+
+      case "delete-schedule":
+        if (!input.scheduleId) return { ok: false, message: "缺少定时任务 ID。" };
+        url = `${serverUrl}/api/schedules/${input.scheduleId}`;
+        method = "DELETE";
+        defaultOkMessage = "已删除定时任务。";
+        break;
+
+      case "toggle-schedule":
+        if (!input.scheduleId) return { ok: false, message: "缺少定时任务 ID。" };
+        url = `${serverUrl}/api/schedules/${input.scheduleId}/toggle`;
+        method = "POST";
+        body = JSON.stringify({ enabled: Boolean(input.enabled) });
+        defaultOkMessage = input.enabled ? "已启用定时任务。" : "已停用定时任务。";
+        break;
+
+      case "trigger-schedule":
+        if (!input.scheduleId) return { ok: false, message: "缺少定时任务 ID。" };
+        url = `${serverUrl}/api/schedules/${input.scheduleId}/trigger`;
+        method = "POST";
+        timeoutMs = 20000;
+        defaultOkMessage = "已手动触发定时任务。";
+        break;
+
+      case "clear-schedule-warning":
+        if (!input.scheduleId) return { ok: false, message: "缺少定时任务 ID。" };
+        url = `${serverUrl}/api/schedules/${input.scheduleId}/clear-warning`;
+        method = "POST";
+        defaultOkMessage = "已清除重入告警。";
+        break;
+
+      case "create-tag":
+        url = `${serverUrl}/api/tags`;
+        method = "POST";
+        body = JSON.stringify(input.tag ?? {});
+        defaultOkMessage = "已创建标签。";
+        break;
+
+      case "update-tag":
+        if (!input.tagId) return { ok: false, message: "缺少标签 ID。" };
+        url = `${serverUrl}/api/tags/${input.tagId}`;
+        method = "PUT";
+        body = JSON.stringify(input.tag ?? {});
+        defaultOkMessage = "已更新标签。";
+        break;
+
+      case "delete-tag":
+        if (!input.tagId) return { ok: false, message: "缺少标签 ID。" };
+        url = `${serverUrl}/api/tags/${input.tagId}?policy=${encodeURIComponent(input.deletePolicy || "PromoteChildren")}`;
+        method = "DELETE";
+        defaultOkMessage = "已删除标签。";
+        break;
+
+      case "seed-default-tags":
+        url = `${serverUrl}/api/tags/seed-defaults`;
+        method = "POST";
+        defaultOkMessage = "已导入默认标签。";
+        break;
+
+      case "save-model":
+        url = `${serverUrl}/api/models`;
+        method = "POST";
+        body = JSON.stringify({
+          adapterName: input.adapterName?.trim() || "paseo",
+          modelId: input.modelId?.trim() || "",
+          displayName: input.displayName?.trim() || "",
+          description: input.description?.trim() || "",
+        });
+        defaultOkMessage = "已保存模型配置。";
+        break;
+
+      case "delete-model":
+        if (!input.adapterName || !input.modelId) return { ok: false, message: "缺少环境或模型 ID。" };
+        url = `${serverUrl}/api/models/${encodeURIComponent(input.adapterName)}/${encodeURIComponent(input.modelId)}`;
+        method = "DELETE";
+        defaultOkMessage = "已删除自定义模型。";
+        break;
+
+      case "cleanup-worktrees":
+        url = `${serverUrl}/api/maintenance/worktrees/cleanup`;
+        method = "POST";
+        body = JSON.stringify({
+          worktreePaths: input.worktreePaths ?? [],
+          deleteBranches: Boolean(input.deleteBranches),
+        });
+        timeoutMs = 20000;
+        defaultOkMessage = "已清理残留工作树。";
+        break;
+
       default:
         if (!input.taskId) {
           return { ok: false, message: "缺少工单编号 taskId。" };
@@ -545,9 +1457,7 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     }
 
     if (!response.ok) {
-      const errMsg = parsed && typeof parsed.error === "string"
-        ? parsed.error
-        : text.slice(0, 200);
+      const errMsg = parsed && typeof parsed.error === "string" ? parsed.error : text.slice(0, 200);
       return { ok: false, message: `操作失败（HTTP ${response.status}）：${errMsg}` };
     }
 
@@ -557,8 +1467,14 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     if (input.action === "create-task" && parsed && typeof parsed.id === "number" && parsed.id > 0) {
       return { ok: true, message: `已创建工单 #${parsed.id}。` };
     }
+    if (input.action === "attach-session" && parsed && typeof parsed.id === "number" && parsed.id > 0) {
+      return { ok: true, message: `已绑定会话为工单 #${parsed.id}。` };
+    }
     if (input.action === "archive-batch" && parsed && typeof parsed.archivedTaskCount === "number") {
       return { ok: true, message: `已归档 ${parsed.archivedTaskCount} 条工单。` };
+    }
+    if (input.action === "cleanup-worktrees" && parsed && typeof parsed.cleaned === "number") {
+      return { ok: true, message: `已清理 ${parsed.cleaned} 个残留工作树。` };
     }
     if (parsed && parsed.record && typeof parsed.record === "object") {
       const rec = parsed.record as Record<string, unknown>;
@@ -586,6 +1502,7 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     hasActiveRepository: false,
     activeRepositoryId: null,
     repositories: [],
+    userConfig: null,
     serverUrl,
     error,
     repositoryName: "AgentBoard",
@@ -600,6 +1517,7 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     activeTotalTaskCount: 0,
     archivedTaskCount: 0,
     activeMergeTaskId: null,
+    mergeLockTaskId: null,
     mergeQueuedCount: 0,
     activeTestTaskId: null,
     activeTestCount: 0,
@@ -607,10 +1525,19 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     defaultAdapter: "paseo",
     defaultModel: "pro",
     autoMergeByDefault: true,
+    requireWalkthroughByDefault: false,
     verifyPresets: [],
     adapters: [],
     modelsByAdapter: {},
     tasks: [],
+    tags: [],
+    scheduledTasks: [],
+    unreadMessageCounts: {},
+    staleSessionTaskIds: [],
+    subtaskProgressByTaskId: {},
+    statusEnteredAtUtcByTaskId: {},
+    mergeQueue: null,
+    testQueue: null,
     performancePlan: null,
   };
 }

@@ -1,22 +1,161 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const boardTagSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  parentId: z.number().nullable(),
+  color: z.string(),
+  description: z.string(),
+  defaultModel: z.string().nullable(),
+  defaultVerifyPreset: z.string().nullable(),
+  defaultRequireWalkthrough: z.boolean().nullable(),
+  promptHint: z.string().nullable(),
+  sortOrder: z.number(),
+});
+
+export type BoardTag = z.infer<typeof boardTagSchema>;
+
+export const subtaskProgressSchema = z.object({
+  totalCount: z.number(),
+  effectiveTotalCount: z.number(),
+  completedCount: z.number(),
+  cancelledCount: z.number(),
+  activeCount: z.number(),
+  failedCount: z.number(),
+  completionPercent: z.number(),
+});
+
+export type SubtaskProgress = z.infer<typeof subtaskProgressSchema>;
+
 export const boardTaskSchema = z.object({
   id: z.number(),
   parentTaskId: z.number().nullable(),
+  scheduledTaskId: z.number().nullable(),
   title: z.string(),
+  description: z.string(),
   status: z.string(),
   executionMode: z.string(),
+  dispatchMode: z.string(),
   priority: z.number(),
+  autoMerge: z.boolean(),
+  requireWalkthrough: z.boolean(),
   adapterName: z.string(),
   model: z.string(),
+  verifyPreset: z.string(),
   sessionId: z.string().nullable(),
+  sessionTitle: z.string().nullable(),
   branchName: z.string().nullable(),
+  worktreePath: z.string().nullable(),
+  planSummary: z.string().nullable(),
+  planDocPath: z.string().nullable(),
+  walkthroughDocPath: z.string().nullable(),
+  completionSummary: z.string().nullable(),
+  mergedCommitHash: z.string().nullable(),
+  deliveredBranchHash: z.string().nullable(),
   lastError: z.string().nullable(),
+  retryCount: z.number(),
   dependencyIds: z.array(z.number()),
+  tagIds: z.array(z.number()),
+  isArchived: z.boolean(),
+  archivedAtUtc: z.string().nullable(),
+  createdAtUtc: z.string(),
+  updatedAtUtc: z.string(),
+  completedAtUtc: z.string().nullable(),
 });
 
 export type BoardTask = z.infer<typeof boardTaskSchema>;
+
+export const activeMergeStatusSchema = z.object({
+  taskId: z.number(),
+  taskTitle: z.string(),
+  stage: z.string(),
+  stageLabel: z.string(),
+  stageIndex: z.number(),
+  totalStages: z.number(),
+  detailNote: z.string().nullable(),
+});
+
+export type ActiveMergeStatus = z.infer<typeof activeMergeStatusSchema>;
+
+export const mergeQueueEntrySchema = z.object({
+  taskId: z.number(),
+  taskTitle: z.string(),
+  queuePosition: z.number(),
+  priority: z.number(),
+  retryCount: z.number(),
+  blockedByMergeLock: z.boolean(),
+});
+
+export type MergeQueueEntry = z.infer<typeof mergeQueueEntrySchema>;
+
+export const mergeQueueSnapshotSchema = z.object({
+  queuesPaused: z.boolean(),
+  mergeLockTaskId: z.number().nullable(),
+  active: activeMergeStatusSchema.nullable(),
+  queued: z.array(mergeQueueEntrySchema),
+});
+
+export type MergeQueueSnapshot = z.infer<typeof mergeQueueSnapshotSchema>;
+
+export const testRunRecordSchema = z.object({
+  runId: z.string(),
+  taskId: z.number(),
+  taskTitle: z.string(),
+  kind: z.string(),
+  verifyPreset: z.string(),
+  status: z.string(),
+  queuePosition: z.number(),
+  totalStepCount: z.number(),
+  completedStepCount: z.number(),
+  currentStepCommand: z.string().nullable(),
+  summary: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+});
+
+export type TestRunRecord = z.infer<typeof testRunRecordSchema>;
+
+export const testQueueSnapshotSchema = z.object({
+  maxConcurrentTestRuns: z.number(),
+  activeCount: z.number(),
+  queuedCount: z.number(),
+  running: z.array(testRunRecordSchema),
+  queued: z.array(testRunRecordSchema),
+  recentCompleted: z.array(testRunRecordSchema),
+});
+
+export type TestQueueSnapshot = z.infer<typeof testQueueSnapshotSchema>;
+
+export const scheduledTaskSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  enabled: z.boolean(),
+  scheduleKind: z.string(),
+  intervalMinutes: z.number(),
+  cronExpression: z.string().nullable(),
+  taskTitleTemplate: z.string(),
+  taskDescription: z.string(),
+  priority: z.number(),
+  executionMode: z.string(),
+  autoMerge: z.boolean(),
+  adapterName: z.string(),
+  model: z.string(),
+  verifyPreset: z.string(),
+  tagIds: z.array(z.number()),
+  publishImmediately: z.boolean(),
+  precheckCommand: z.string().nullable(),
+  precheckTimeoutSeconds: z.number(),
+  lastPrecheckOutcome: z.string(),
+  lastPrecheckSummary: z.string().nullable(),
+  lastTaskId: z.number().nullable(),
+  lastTaskStatus: z.string().nullable(),
+  nextRunAtUtc: z.string().nullable(),
+  triggerCount: z.number(),
+  hasOverlapWarning: z.boolean(),
+  overlapWarningMessage: z.string().nullable(),
+});
+
+export type ScheduledTask = z.infer<typeof scheduledTaskSchema>;
 
 export const performancePresetSchema = z.object({
   id: z.string(),
@@ -82,7 +221,11 @@ export type PerformancePlanSnapshot = z.infer<typeof performancePlanSnapshotSche
 
 export const boardAdapterSchema = z.object({
   name: z.string(),
+  displayName: z.string(),
   isAvailable: z.boolean(),
+  statusSummary: z.string(),
+  supportsLiveProbe: z.boolean(),
+  supportsDynamicModelSync: z.boolean(),
 });
 
 export type BoardAdapter = z.infer<typeof boardAdapterSchema>;
@@ -90,6 +233,8 @@ export type BoardAdapter = z.infer<typeof boardAdapterSchema>;
 export const boardModelOptionSchema = z.object({
   modelId: z.string(),
   displayName: z.string(),
+  description: z.string(),
+  isCustom: z.boolean(),
 });
 
 export type BoardModelOption = z.infer<typeof boardModelOptionSchema>;
@@ -105,6 +250,8 @@ export const createTaskInputSchema = z.object({
   verifyPreset: z.string().optional(),
   parentTaskId: z.number().nullable().optional(),
   dependencyIds: z.array(z.number()).optional(),
+  tagIds: z.array(z.number()).optional(),
+  requireWalkthrough: z.boolean().optional(),
   publishImmediately: z.boolean(),
 });
 
@@ -118,15 +265,38 @@ export const boardRepositorySummarySchema = z.object({
   isActive: z.boolean(),
   activeTaskCount: z.number(),
   runningTaskCount: z.number(),
+  mergeQueuedCount: z.number(),
+  vcsKind: z.string(),
 });
 
 export type BoardRepositorySummary = z.infer<typeof boardRepositorySummarySchema>;
+
+export const userBoardConfigSchema = z.object({
+  defaultAdapter: z.string(),
+  defaultModel: z.string(),
+  defaultWorktreeRoot: z.string(),
+});
+
+export type UserBoardConfig = z.infer<typeof userBoardConfigSchema>;
+
+export const boardSnapshotInputSchema = z.object({
+  search: z.string().optional(),
+  tagIds: z.array(z.number()).optional(),
+  includeChildTags: z.boolean().optional(),
+  fromUtc: z.string().optional(),
+  toUtc: z.string().optional(),
+  filterTerminalOnly: z.boolean().optional(),
+  includeArchived: z.boolean().optional(),
+});
+
+export type BoardSnapshotInput = z.infer<typeof boardSnapshotInputSchema>;
 
 export const boardSnapshotOutputSchema = z.object({
   online: z.boolean(),
   hasActiveRepository: z.boolean(),
   activeRepositoryId: z.string().nullable(),
   repositories: z.array(boardRepositorySummarySchema),
+  userConfig: userBoardConfigSchema.nullable(),
   serverUrl: z.string(),
   error: z.string().nullable(),
   repositoryName: z.string(),
@@ -141,6 +311,7 @@ export const boardSnapshotOutputSchema = z.object({
   activeTotalTaskCount: z.number(),
   archivedTaskCount: z.number(),
   activeMergeTaskId: z.number().nullable(),
+  mergeLockTaskId: z.number().nullable(),
   mergeQueuedCount: z.number(),
   activeTestTaskId: z.number().nullable(),
   activeTestCount: z.number(),
@@ -148,19 +319,237 @@ export const boardSnapshotOutputSchema = z.object({
   defaultAdapter: z.string(),
   defaultModel: z.string(),
   autoMergeByDefault: z.boolean(),
+  requireWalkthroughByDefault: z.boolean(),
   verifyPresets: z.array(z.string()),
   adapters: z.array(boardAdapterSchema),
   modelsByAdapter: z.record(z.string(), z.array(boardModelOptionSchema)),
   tasks: z.array(boardTaskSchema),
+  tags: z.array(boardTagSchema),
+  scheduledTasks: z.array(scheduledTaskSchema),
+  unreadMessageCounts: z.record(z.string(), z.number()),
+  staleSessionTaskIds: z.array(z.number()),
+  subtaskProgressByTaskId: z.record(z.string(), subtaskProgressSchema),
+  statusEnteredAtUtcByTaskId: z.record(z.string(), z.string()),
+  mergeQueue: mergeQueueSnapshotSchema.nullable(),
+  testQueue: testQueueSnapshotSchema.nullable(),
   performancePlan: performancePlanSnapshotSchema.nullable(),
 });
 
 export type BoardSnapshotOutput = z.infer<typeof boardSnapshotOutputSchema>;
 
+export const taskMessageSchema = z.object({
+  id: z.number(),
+  senderRole: z.string(),
+  kind: z.string(),
+  content: z.string(),
+  createdAtUtc: z.string(),
+  readAtUtc: z.string().nullable(),
+  ackedAtUtc: z.string().nullable(),
+});
+
+export type TaskMessage = z.infer<typeof taskMessageSchema>;
+
+export const taskStorageFileSchema = z.object({
+  relativePath: z.string(),
+  fileName: z.string(),
+  sizeBytes: z.number(),
+  isMarkdown: z.boolean(),
+  isText: z.boolean(),
+  isImage: z.boolean(),
+  role: z.string(),
+  updatedAtUtc: z.string(),
+});
+
+export type TaskStorageFile = z.infer<typeof taskStorageFileSchema>;
+
+export const taskEventSchema = z.object({
+  kind: z.string(),
+  message: z.string(),
+  detail: z.string().nullable(),
+  createdAtUtc: z.string(),
+});
+
+export type TaskEvent = z.infer<typeof taskEventSchema>;
+
+export const taskStageSpanSchema = z.object({
+  status: z.string(),
+  startedAtUtc: z.string(),
+  endedAtUtc: z.string().nullable(),
+  attempt: z.number(),
+});
+
+export type TaskStageSpan = z.infer<typeof taskStageSpanSchema>;
+
+export const taskDetailOutputSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  task: boardTaskSchema.nullable(),
+  parentTask: boardTaskSchema.nullable(),
+  subtasks: z.array(boardTaskSchema),
+  subtaskProgress: subtaskProgressSchema.nullable(),
+  tags: z.array(boardTagSchema),
+  prerequisites: z.array(
+    z.object({
+      taskId: z.number(),
+      title: z.string(),
+      status: z.string(),
+      mergedCommitHash: z.string().nullable(),
+    }),
+  ),
+  dependents: z.array(boardTaskSchema),
+  events: z.array(taskEventSchema),
+  stageSpans: z.array(taskStageSpanSchema),
+  messages: z.array(taskMessageSchema),
+  workspaceFiles: z.array(taskStorageFileSchema),
+  unreadMessageCount: z.number(),
+  sessionOpenHint: z.string(),
+  liveSessionState: z.string().nullable(),
+  isStaleSession: z.boolean(),
+  pendingMergeRetry: z.boolean(),
+  latestTestRun: testRunRecordSchema.nullable(),
+});
+
+export type TaskDetailOutput = z.infer<typeof taskDetailOutputSchema>;
+
+export const timelineReportSchema = z.object({
+  windowStartUtc: z.string(),
+  windowEndUtc: z.string(),
+  maxConcurrency: z.number(),
+  peakActiveConcurrency: z.number(),
+  averageActiveConcurrency: z.number(),
+  excludedArchivedTaskCount: z.number(),
+  stageSummaries: z.array(
+    z.object({
+      status: z.string(),
+      spanCount: z.number(),
+      totalSeconds: z.number(),
+      averageSeconds: z.number(),
+      maxSeconds: z.number(),
+    }),
+  ),
+  tasks: z.array(
+    z.object({
+      taskId: z.number(),
+      parentTaskId: z.number().nullable(),
+      title: z.string(),
+      currentStatus: z.string(),
+      model: z.string(),
+      tagIds: z.array(z.number()),
+      createdAtUtc: z.string(),
+      completedAtUtc: z.string().nullable(),
+      spans: z.array(taskStageSpanSchema),
+    }),
+  ),
+});
+
+export type TimelineReport = z.infer<typeof timelineReportSchema>;
+
+export const taskCommitInspectionSchema = z.object({
+  taskId: z.number(),
+  branchName: z.string().nullable(),
+  worktreePath: z.string().nullable(),
+  worktreeExists: z.boolean(),
+  branchExists: z.boolean(),
+  baseRef: z.string().nullable(),
+  aheadCount: z.number(),
+  behindCount: z.number(),
+  mergedCommitHash: z.string().nullable(),
+  deliveredBranchHash: z.string().nullable(),
+  dirtyFiles: z.array(z.string()),
+  commits: z.array(
+    z.object({
+      shortHash: z.string(),
+      subject: z.string(),
+      author: z.string(),
+      committedAtUtc: z.string(),
+    }),
+  ),
+  diffStat: z.string().nullable(),
+  note: z.string().nullable(),
+});
+
+export type TaskCommitInspection = z.infer<typeof taskCommitInspectionSchema>;
+
+export const boardLogEntrySchema = z.object({
+  id: z.number(),
+  timestampUtc: z.string(),
+  level: z.string(),
+  category: z.string(),
+  message: z.string(),
+  exception: z.string().nullable(),
+  taskId: z.number().nullable(),
+});
+
+export type BoardLogEntry = z.infer<typeof boardLogEntrySchema>;
+
+export const boardLogFileSchema = z.object({
+  kind: z.string(),
+  fileName: z.string(),
+  fullPath: z.string(),
+  sizeBytes: z.number(),
+  lastModifiedUtc: z.string(),
+});
+
+export type BoardLogFile = z.infer<typeof boardLogFileSchema>;
+
+export const orphanWorktreeSchema = z.object({
+  worktreePath: z.string(),
+  branchName: z.string().nullable(),
+  parsedTaskId: z.number().nullable(),
+  reason: z.string(),
+});
+
+export type OrphanWorktree = z.infer<typeof orphanWorktreeSchema>;
+
 export const getBoardSnapshotRpc = defineRpc({
   name: "board.snapshot",
-  input: z.object({}),
+  input: boardSnapshotInputSchema,
   output: boardSnapshotOutputSchema,
+});
+
+export const getTaskDetailRpc = defineRpc({
+  name: "board.task_detail",
+  input: z.object({
+    taskId: z.number(),
+  }),
+  output: taskDetailOutputSchema,
+});
+
+export const queryBoardDataRpc = defineRpc({
+  name: "board.query",
+  input: z.object({
+    kind: z.enum([
+      "timeline",
+      "commits",
+      "task-file",
+      "logs",
+      "log-files",
+      "log-file-content",
+      "worktrees",
+    ]),
+    taskId: z.number().optional(),
+    relativePath: z.string().optional(),
+    fromUtc: z.string().optional(),
+    toUtc: z.string().optional(),
+    includeArchived: z.boolean().optional(),
+    level: z.string().optional(),
+    search: z.string().optional(),
+    limit: z.number().optional(),
+    logKind: z.enum(["all", "server", "test"]).optional(),
+    file: z.string().optional(),
+    tailLines: z.number().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().nullable(),
+    timeline: timelineReportSchema.nullable().optional(),
+    commits: taskCommitInspectionSchema.nullable().optional(),
+    taskFileContent: z.string().nullable().optional(),
+    logs: z.array(boardLogEntrySchema).optional(),
+    logFiles: z.array(boardLogFileSchema).optional(),
+    logFileContent: z.string().nullable().optional(),
+    worktrees: z.array(orphanWorktreeSchema).optional(),
+  }),
 });
 
 export const runBoardActionRpc = defineRpc({
@@ -168,16 +557,28 @@ export const runBoardActionRpc = defineRpc({
   input: z.object({
     action: z.enum([
       "create-task",
+      "update-task",
+      "attach-session",
       "archive-batch",
       "publish",
       "approve-plan",
       "retry",
       "start-now",
+      "requeue",
+      "force-wake",
+      "switch-new-session",
+      "submit-merge",
+      "complete",
       "cancel",
       "archive",
+      "send-message",
+      "ack-messages",
+      "write-task-file",
       "toggle-dispatch",
       "update-runtime",
       "fast-forward-main",
+      "probe-adapter",
+      "refresh-adapter-models",
       "perf-set-enabled",
       "perf-apply-preset",
       "perf-save-preset",
@@ -186,19 +587,56 @@ export const runBoardActionRpc = defineRpc({
       "perf-delete-rule",
       "perf-toggle-rule",
       "perf-apply-template",
+      "create-schedule",
+      "update-schedule",
+      "delete-schedule",
+      "toggle-schedule",
+      "trigger-schedule",
+      "clear-schedule-warning",
+      "create-tag",
+      "update-tag",
+      "delete-tag",
+      "seed-default-tags",
+      "save-model",
+      "delete-model",
+      "cleanup-worktrees",
       "switch-repo",
+      "add-repo",
+      "remove-repo",
+      "update-user-config",
     ]),
     repoId: z.string().optional(),
     taskId: z.number().optional(),
     taskIds: z.array(z.number()).optional(),
     archived: z.boolean().optional(),
+    includeSubtasks: z.boolean().optional(),
     createTask: createTaskInputSchema.optional(),
+    updateTask: createTaskInputSchema.partial().optional(),
+    sessionId: z.string().optional(),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    autoCompleteOnIdlePush: z.boolean().optional(),
+    launchNewSession: z.boolean().optional(),
+    summary: z.string().optional(),
+    reason: z.string().optional(),
+    cascadePolicy: z.string().optional(),
+    cleanupWorktree: z.boolean().optional(),
+    messageContent: z.string().optional(),
+    messageKind: z.string().optional(),
+    relativePath: z.string().optional(),
+    fileContent: z.string().optional(),
+    markAsPlan: z.boolean().optional(),
+    markAsWalkthrough: z.boolean().optional(),
     dispatchPaused: z.boolean().optional(),
     queuesPaused: z.boolean().optional(),
     maxConcurrency: z.number().optional(),
     maxConcurrentTestRuns: z.number().optional(),
     testMaxCpuCores: z.number().optional(),
+    clearMergeLock: z.boolean().optional(),
     cleanUntracked: z.boolean().optional(),
+    adapterName: z.string().optional(),
+    modelId: z.string().optional(),
+    displayName: z.string().optional(),
     enabled: z.boolean().optional(),
     presetId: z.string().optional(),
     ruleId: z.string().optional(),
@@ -206,6 +644,16 @@ export const runBoardActionRpc = defineRpc({
     replaceExisting: z.boolean().optional(),
     preset: performancePresetSchema.partial().optional(),
     rule: performanceScheduleRuleSchema.partial().optional(),
+    scheduleId: z.number().optional(),
+    schedule: z.record(z.string(), z.unknown()).optional(),
+    tagId: z.number().optional(),
+    tag: z.record(z.string(), z.unknown()).optional(),
+    deletePolicy: z.string().optional(),
+    worktreePaths: z.array(z.string()).optional(),
+    deleteBranches: z.boolean().optional(),
+    repoPayload: z.record(z.string(), z.unknown()).optional(),
+    force: z.boolean().optional(),
+    userConfig: z.record(z.string(), z.unknown()).optional(),
   }),
   output: z.object({
     ok: z.boolean(),

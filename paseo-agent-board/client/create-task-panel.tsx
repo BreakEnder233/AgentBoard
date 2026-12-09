@@ -1,7 +1,13 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import type { BoardSnapshotOutput, CreateTaskInput } from "../shared/board";
+import type { BoardSnapshotOutput, BoardTask, CreateTaskInput } from "../shared/board";
+import {
+  BoardButton,
+  ChipButton,
+  buildFlatTagTree,
+  getInputStyle,
+} from "./ui-primitives";
 
 function parseIdList(raw: string): number[] {
   return raw
@@ -12,15 +18,15 @@ function parseIdList(raw: string): number[] {
 
 function parseOptionalId(raw: string): number | null {
   const cleaned = raw.trim().replace(/^#/, "");
-  if (!cleaned) {
-    return null;
-  }
+  if (!cleaned) return null;
   const value = Number(cleaned);
   return Number.isInteger(value) && value > 0 ? value : null;
 }
 
 export function CreateTaskPanel({
   snapshot,
+  editingTask,
+  initialParentTaskId,
   theme,
   compact,
   busy,
@@ -28,33 +34,61 @@ export function CreateTaskPanel({
   onCancel,
 }: {
   snapshot: BoardSnapshotOutput;
+  editingTask?: BoardTask | null;
+  initialParentTaskId?: number | null;
   theme: PluginScreenProps["theme"];
   compact: boolean;
   busy: boolean;
-  onSubmit: (input: CreateTaskInput) => void;
+  onSubmit: (input: CreateTaskInput, editingTaskId?: number) => void;
   onCancel: () => void;
 }) {
   const colors = theme.colors;
+  const isEditing = Boolean(editingTask);
   const adapterList = useMemo(() => {
-    if (snapshot.adapters.length > 0) {
-      return snapshot.adapters;
-    }
-    return [{ name: snapshot.defaultAdapter || "paseo", isAvailable: true }];
+    if (snapshot.adapters.length > 0) return snapshot.adapters;
+    return [{
+      name: snapshot.defaultAdapter || "paseo",
+      displayName: snapshot.defaultAdapter || "paseo",
+      isAvailable: true,
+      statusSummary: "",
+      supportsLiveProbe: false,
+      supportsDynamicModelSync: false,
+    }];
   }, [snapshot.adapters, snapshot.defaultAdapter]);
 
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [executionMode, setExecutionMode] = useState<"AutoImplement" | "PlanOnly">("AutoImplement");
-  const [priorityText, setPriorityText] = useState("50");
-  const [adapterName, setAdapterName] = useState(snapshot.defaultAdapter || adapterList[0]?.name || "paseo");
-  const [model, setModel] = useState(snapshot.defaultModel || "pro");
+  const flatTags = useMemo(() => buildFlatTagTree(snapshot.tags), [snapshot.tags]);
+
+  const [title, setTitle] = useState(editingTask?.title ?? "");
+  const [description, setDescription] = useState(editingTask?.description ?? "");
+  const [executionMode, setExecutionMode] = useState<"AutoImplement" | "PlanOnly">(
+    editingTask?.executionMode === "PlanOnly" ? "PlanOnly" : "AutoImplement",
+  );
+  const [priorityText, setPriorityText] = useState(String(editingTask?.priority ?? 50));
+  const [adapterName, setAdapterName] = useState(
+    editingTask?.adapterName || snapshot.defaultAdapter || adapterList[0]?.name || "paseo",
+  );
+  const [model, setModel] = useState(editingTask?.model || snapshot.defaultModel || "pro");
   const [customModelMode, setCustomModelMode] = useState(false);
-  const [verifyPreset, setVerifyPreset] = useState("");
-  const [autoMerge, setAutoMerge] = useState(snapshot.autoMergeByDefault);
+  const [verifyPreset, setVerifyPreset] = useState(editingTask?.verifyPreset ?? "");
+  const [autoMerge, setAutoMerge] = useState(editingTask ? editingTask.autoMerge : snapshot.autoMergeByDefault);
+  const [requireWalkthrough, setRequireWalkthrough] = useState(
+    editingTask ? editingTask.requireWalkthrough : snapshot.requireWalkthroughByDefault,
+  );
   const [publishImmediately, setPublishImmediately] = useState(true);
-  const [parentTaskIdText, setParentTaskIdText] = useState("");
-  const [dependencyIdsText, setDependencyIdsText] = useState("");
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [selectedTagIds, setSelectedTagIds] = useState<number[]>(editingTask?.tagIds ?? []);
+  const [parentTaskIdText, setParentTaskIdText] = useState(
+    editingTask?.parentTaskId
+      ? String(editingTask.parentTaskId)
+      : initialParentTaskId
+        ? String(initialParentTaskId)
+        : "",
+  );
+  const [dependencyIdsText, setDependencyIdsText] = useState(
+    editingTask?.dependencyIds?.length ? editingTask.dependencyIds.join(", ") : "",
+  );
+  const [advancedOpen, setAdvancedOpen] = useState(
+    Boolean(editingTask?.parentTaskId || editingTask?.dependencyIds?.length || initialParentTaskId),
+  );
   const [localError, setLocalError] = useState<string | null>(null);
 
   const modelOptions = useMemo(
@@ -63,27 +97,43 @@ export function CreateTaskPanel({
   );
 
   useEffect(() => {
-    if (customModelMode) {
-      return;
-    }
-    if (modelOptions.length === 0) {
-      return;
-    }
+    if (customModelMode || modelOptions.length === 0) return;
     const matched = modelOptions.some((option) => option.modelId === model);
-    if (!matched) {
+    if (!matched && !isEditing) {
       setModel(modelOptions[0].modelId);
     }
-  }, [adapterName, modelOptions, model, customModelMode]);
+  }, [adapterName, modelOptions, model, customModelMode, isEditing]);
 
   const handleAdapterChange = (nextAdapter: string) => {
     setAdapterName(nextAdapter);
     const nextOptions = snapshot.modelsByAdapter[nextAdapter] ?? [];
     if (nextOptions.length > 0) {
-      const hasDefault = nextAdapter === snapshot.defaultAdapter
-        && nextOptions.some((option) => option.modelId === snapshot.defaultModel);
+      const hasDefault =
+        nextAdapter === snapshot.defaultAdapter &&
+        nextOptions.some((option) => option.modelId === snapshot.defaultModel);
       setCustomModelMode(false);
       setModel(hasDefault ? snapshot.defaultModel : nextOptions[0].modelId);
     }
+  };
+
+  const toggleTag = (tagId: number) => {
+    setSelectedTagIds((prev) => {
+      const exists = prev.includes(tagId);
+      const next = exists ? prev.filter((id) => id !== tagId) : [...prev, tagId];
+      if (!exists) {
+        const tag = snapshot.tags.find((t) => t.id === tagId);
+        if (tag?.defaultModel) {
+          setModel(tag.defaultModel);
+        }
+        if (tag?.defaultVerifyPreset) {
+          setVerifyPreset(tag.defaultVerifyPreset);
+        }
+        if (tag?.defaultRequireWalkthrough !== null && tag?.defaultRequireWalkthrough !== undefined) {
+          setRequireWalkthrough(tag.defaultRequireWalkthrough);
+        }
+      }
+      return next;
+    });
   };
 
   const handleSubmit = () => {
@@ -103,37 +153,33 @@ export function CreateTaskPanel({
     const dependencyIds = parseIdList(dependencyIdsText);
 
     setLocalError(null);
-    onSubmit({
-      title: trimmedTitle,
-      description: description.trim(),
-      executionMode,
-      priority,
-      autoMerge,
-      adapterName,
-      model: trimmedModel,
-      verifyPreset: verifyPreset || undefined,
-      parentTaskId,
-      dependencyIds,
-      publishImmediately,
-    });
+    onSubmit(
+      {
+        title: trimmedTitle,
+        description: description.trim(),
+        executionMode,
+        priority,
+        autoMerge,
+        adapterName,
+        model: trimmedModel,
+        verifyPreset: verifyPreset || undefined,
+        parentTaskId,
+        dependencyIds,
+        tagIds: selectedTagIds,
+        requireWalkthrough,
+        publishImmediately,
+      },
+      editingTask?.id,
+    );
   };
 
-  const inputStyle = {
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: 6,
-    backgroundColor: colors.surface0,
-    borderWidth: 1,
-    borderColor: colors.border,
-    color: colors.foreground,
-    fontSize: 13,
-  };
+  const inputStyle = getInputStyle(theme);
 
   return (
     <View
       style={{
         padding: 12,
-        borderRadius: 8,
+        borderRadius: 10,
         backgroundColor: colors.surface1,
         borderWidth: 1,
         borderColor: colors.border,
@@ -141,9 +187,15 @@ export function CreateTaskPanel({
       }}
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>新建工单</Text>
+        <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "700" }}>
+          {editingTask
+            ? `编辑工单 #${editingTask.id}`
+            : initialParentTaskId
+              ? `派发子单（父单 #${initialParentTaskId}）`
+              : "新建工单"}
+        </Text>
         <Pressable accessibilityRole="button" onPress={onCancel}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>收起</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>✕ 关闭</Text>
         </Pressable>
       </View>
 
@@ -173,7 +225,7 @@ export function CreateTaskPanel({
           numberOfLines={3}
           textAlignVertical="top"
           editable={!busy}
-          style={{ ...inputStyle, minHeight: 72 }}
+          style={{ ...inputStyle, minHeight: 74 }}
         />
       </View>
 
@@ -189,7 +241,7 @@ export function CreateTaskPanel({
               onPress={() => setExecutionMode("AutoImplement")}
             />
             <ChipButton
-              label="仅出方案"
+              label="仅出方案 (PlanOnly)"
               active={executionMode === "PlanOnly"}
               disabled={busy}
               theme={theme}
@@ -199,7 +251,7 @@ export function CreateTaskPanel({
         </View>
 
         <View style={{ width: compact ? undefined : 110, gap: 4 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>优先级</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>优先级 (0-1000)</Text>
           <TextInput
             value={priorityText}
             onChangeText={setPriorityText}
@@ -213,12 +265,12 @@ export function CreateTaskPanel({
       </View>
 
       <View style={{ gap: 4 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>执行环境</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>运行环境</Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           {adapterList.map((adapter) => (
             <ChipButton
               key={adapter.name}
-              label={adapter.isAvailable ? adapter.name : `${adapter.name} (不可用)`}
+              label={adapter.isAvailable ? adapter.displayName || adapter.name : `${adapter.name} (不可用)`}
               active={adapterName === adapter.name}
               disabled={busy}
               theme={theme}
@@ -264,27 +316,57 @@ export function CreateTaskPanel({
         ) : null}
       </View>
 
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      {flatTags.length > 0 ? (
+        <View style={{ gap: 4 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+            工单类型标签（勾选可自动套用默认模型与验证预设）
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {flatTags.map(({ tag, depth }) => (
+              <ChipButton
+                key={tag.id}
+                label={`${depth > 0 ? "└ " : ""}${tag.name}`}
+                active={selectedTagIds.includes(tag.id)}
+                accentColor={tag.color}
+                disabled={busy}
+                theme={theme}
+                onPress={() => toggleTag(tag.id)}
+              />
+            ))}
+          </View>
+        </View>
+      ) : null}
+
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {!isEditing ? (
+          <ChipButton
+            label={publishImmediately ? "☑ 创建后立即发布" : "☐ 存为草稿"}
+            active={publishImmediately}
+            disabled={busy}
+            theme={theme}
+            onPress={() => setPublishImmediately((v) => !v)}
+          />
+        ) : null}
         <ChipButton
-          label={publishImmediately ? "☑ 创建后立即发布" : "☐ 存为草稿"}
-          active={publishImmediately}
-          disabled={busy}
-          theme={theme}
-          onPress={() => setPublishImmediately((value) => !value)}
-        />
-        <ChipButton
-          label={autoMerge ? "☑ 自动合入" : "☐ 手动合入"}
+          label={autoMerge ? "☑ 验证并合入主分支" : "☐ 仅保留分支"}
           active={autoMerge}
           disabled={busy}
           theme={theme}
-          onPress={() => setAutoMerge((value) => !value)}
+          onPress={() => setAutoMerge((v) => !v)}
+        />
+        <ChipButton
+          label={requireWalkthrough ? "☑ 必须提交 Walkthrough" : "☐ 不强制 Walkthrough"}
+          active={requireWalkthrough}
+          disabled={busy}
+          theme={theme}
+          onPress={() => setRequireWalkthrough((v) => !v)}
         />
         <ChipButton
           label={advancedOpen ? "收起高级选项" : "高级选项（验证预设 / 父单 / 依赖）"}
           active={advancedOpen}
           disabled={busy}
           theme={theme}
-          onPress={() => setAdvancedOpen((value) => !value)}
+          onPress={() => setAdvancedOpen((v) => !v)}
         />
       </View>
 
@@ -315,25 +397,25 @@ export function CreateTaskPanel({
             </View>
           ) : null}
 
-          <View style={{ flexDirection: compact ? "column" : "row", gap: 10 }}>
+          <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
             <View style={{ flex: 1, gap: 4 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>父工单编号（可选）</Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>所属父工单编号（可选）</Text>
               <TextInput
                 value={parentTaskIdText}
                 onChangeText={setParentTaskIdText}
                 keyboardType="numeric"
-                placeholder="例如：120"
+                placeholder="例如：12"
                 placeholderTextColor={colors.foregroundMuted}
                 editable={!busy}
                 style={inputStyle}
               />
             </View>
             <View style={{ flex: 1, gap: 4 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>前置依赖工单（逗号分隔，可选）</Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>前置依赖工单（逗号分隔）</Text>
               <TextInput
                 value={dependencyIdsText}
                 onChangeText={setDependencyIdsText}
-                placeholder="例如：121, 122"
+                placeholder="例如：10, 11"
                 placeholderTextColor={colors.foregroundMuted}
                 editable={!busy}
                 style={inputStyle}
@@ -343,88 +425,18 @@ export function CreateTaskPanel({
         </View>
       ) : null}
 
-      {localError ? (
-        <Text style={{ color: "#ef4444", fontSize: 12 }}>{localError}</Text>
-      ) : null}
+      {localError ? <Text style={{ color: "#ef4444", fontSize: 12 }}>{localError}</Text> : null}
 
-      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-        <Pressable
-          accessibilityRole="button"
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
+        <BoardButton label="取消" disabled={busy} theme={theme} onPress={onCancel} />
+        <BoardButton
+          label={busy ? "提交中..." : isEditing ? "保存修改" : publishImmediately ? "创建并发布" : "存为草稿"}
+          variant="primary"
           disabled={busy}
-          onPress={onCancel}
-          style={{
-            paddingHorizontal: 12,
-            paddingVertical: 7,
-            borderRadius: 6,
-            backgroundColor: colors.surface0,
-            borderWidth: 1,
-            borderColor: colors.border,
-            opacity: busy ? 0.5 : 1,
-          }}
-        >
-          <Text style={{ color: colors.foreground, fontSize: 12 }}>取消</Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          disabled={busy || title.trim().length === 0}
+          theme={theme}
           onPress={handleSubmit}
-          style={{
-            paddingHorizontal: 14,
-            paddingVertical: 7,
-            borderRadius: 6,
-            backgroundColor: colors.foreground,
-            borderWidth: 1,
-            borderColor: colors.foreground,
-            opacity: busy || title.trim().length === 0 ? 0.5 : 1,
-          }}
-        >
-          <Text style={{ color: colors.surface0, fontSize: 12, fontWeight: "600" }}>
-            {busy ? "创建中..." : "创建工单"}
-          </Text>
-        </Pressable>
+        />
       </View>
     </View>
-  );
-}
-
-function ChipButton({
-  label,
-  active,
-  disabled,
-  theme,
-  onPress,
-}: {
-  label: string;
-  active: boolean;
-  disabled?: boolean;
-  theme: PluginScreenProps["theme"];
-  onPress: () => void;
-}) {
-  const colors = theme.colors;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={{
-        paddingHorizontal: 10,
-        paddingVertical: 5,
-        borderRadius: 6,
-        backgroundColor: active ? colors.foreground : colors.surface0,
-        borderWidth: 1,
-        borderColor: active ? colors.foreground : colors.border,
-        opacity: disabled ? 0.5 : 1,
-      }}
-    >
-      <Text
-        style={{
-          color: active ? colors.surface0 : colors.foreground,
-          fontSize: 12,
-          fontWeight: active ? "600" : "400",
-        }}
-      >
-        {label}
-      </Text>
-    </Pressable>
   );
 }
