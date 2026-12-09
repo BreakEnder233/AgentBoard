@@ -331,7 +331,53 @@ public sealed class GovernanceGatesAndLedgerTests : IDisposable
         TaskDetailSnapshot detailB = board.GetTaskDetail(claimedB.Id)!;
         Assert.Equal(Enum_TaskStatus.Failed, detailB.Task.Status);
         Assert.DoesNotContain(detailB.Events, e => e.Kind == Enum_EventKind.MergeRetried);
-        Assert.Contains(detailB.Events, e => e.Kind == Enum_EventKind.DeliveryMismatch);
+        Assert.Single(detailB.Events, e => e.Kind == Enum_EventKind.DeliveryMismatch);
+    }
+
+    [Fact]
+    public async Task Gate3_GitAttributesEolLfWithWorkingTreeCrlf_DoesNotFalseFailByteVerification()
+    {
+        (BoardProjectConfig config, TaskBoardService board, TaskGovernanceService gov, TaskExecutionCoordinator coordinator, GitWorkspaceManager gitManager) =
+            await CreateRealGitHarnessAsync();
+
+        string mainRepo = config.RepositoryRoot;
+        await RequireGitAsync(["config", "core.autocrlf", "false"], mainRepo);
+        await WriteAndCommitAsync(mainRepo, ".gitattributes", "*.cs text=auto eol=lf\n", "add gitattributes eol=lf");
+        await RequireGitAsync(["push", "origin", "main"], mainRepo);
+
+        TaskItem task = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "验证 .gitattributes eol=lf 与工作树 CRLF 混入不误报",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AllowedScopes = ["src/**"],
+            PublishImmediately = true
+        });
+        TaskItem claimed = board.TryClaimNextQueuedTask(_ => true)!;
+        WorktreeLease lease = await gitManager.CreateTaskWorktreeAsync(claimed.Id, CancellationToken.None);
+        board.BindExecutionContext(claimed.Id, "sess-eol", claimed.Title, lease.BranchName, lease.WorktreePath);
+        board.BindWorktreeLocation(claimed.Id, lease.BranchName, lease.WorktreePath, lease.BaseCommitHash);
+
+        // 模拟工作树磁盘文件中混入 1 个 \r\n（提交时 Git 按 eol=lf 规范化入库，但原工作树磁盘仍保留 \r\n）
+        string csFile = Path.Combine(lease.WorktreePath, "src", "DefaultContentLoader.cs");
+        Directory.CreateDirectory(Path.GetDirectoryName(csFile)!);
+        await File.WriteAllBytesAsync(csFile, Encoding.UTF8.GetBytes("namespace Demo;\npublic sealed class Loader\r\n{\n}\n"));
+        await RequireGitAsync(["add", "-A"], lease.WorktreePath);
+        await RequireGitAsync(["commit", "-m", "add loader with mixed eol"], lease.WorktreePath);
+
+        // 确认工作树磁盘仍含 \r，模拟 #401 现场
+        byte[] diskBytes = await File.ReadAllBytesAsync(csFile);
+        Assert.Contains((byte)'\r', diskBytes);
+
+        TaskItem submitted = await coordinator.SubmitTaskDeliverableAsync(claimed.Id, "submit eol task", CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.MergeQueued, submitted.Status);
+
+        await coordinator.ProcessMergeAsync(board.GetTaskDetail(claimed.Id)!.Task, CancellationToken.None);
+        TaskItem done = board.GetTaskDetail(claimed.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Done, done.Status);
+
+        TaskDeliveredChangeSet? delivered = gov.GetGovernanceDetail(claimed.Id).LatestDelivery;
+        Assert.NotNull(delivered);
+        Assert.True(delivered!.ByteVerified);
     }
 
     private async Task<(

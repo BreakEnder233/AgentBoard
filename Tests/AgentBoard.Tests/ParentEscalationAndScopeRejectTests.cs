@@ -168,6 +168,99 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
     }
 
     [Fact]
+    public async Task DeliveryVerificationFailed_MergeFailed_AndChildFailed_AutoWakeParentDesigner()
+    {
+        (BoardProjectConfig config, TaskBoardService board, TaskMessageService messageService, TaskGovernanceService gov, CollaborationWaitHub collabHub, SessionWakeHub wakeHub) =
+            CreateServices();
+        config.MaxMergeRetries = 0;
+
+        TaskItem parent = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "统筹父单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "fake",
+            PublishImmediately = false
+        });
+        board.RegisterAssociatedSession(parent.Id, "designer-session-001", "原设计师会话");
+
+        TaskItem childDelivery = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "交付校验失败子单",
+            ParentTaskId = parent.Id,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "fake",
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(_ => true);
+        board.MarkSubmittedForMerge(childDelivery.Id, "submit");
+
+        List<ParentEscalationEvent> captured = [];
+        gov.ParentEscalationRaised += ev => captured.Add(ev);
+
+        MergeRetryOutcome deliveryOutcome = board.MarkMergeRetryNeededWithOutcome(
+            childDelivery.Id,
+            "交付字节校验失败：文件 Foo.cs 不一致",
+            outputLog: "mismatch",
+            Enum_MergeFailureKind.DeliveryVerificationFailed,
+            baseHeadHash: null);
+
+        Assert.Equal(Enum_TaskStatus.Failed, deliveryOutcome.Task.Status);
+        Assert.Single(captured);
+        Assert.Equal("DeliveryVerificationFailed", captured[0].EscalationKind);
+        Assert.True(ParentEscalationCoordinator.ShouldAutoWakeDesigner(captured[0].EscalationKind));
+
+        // 验证父单信箱只收到 1 条通知，且自动唤醒原设计师会话审核
+        IReadOnlyList<TaskMessage> parentMsgs = messageService.GetMessages(parent.Id, unreadOnly: true);
+        Assert.Single(parentMsgs);
+        Assert.Contains("交付校验失败需要审核", parentMsgs[0].Content, StringComparison.Ordinal);
+
+        FakeHarnessAdapter adapter = new(sendPromptResult: true);
+        ParentEscalationCoordinator escalationCoordinator = new(
+            board,
+            new HarnessAdapterRegistry([adapter]),
+            collabHub,
+            wakeHub,
+            NullLogger.Instance);
+
+        bool woke = await escalationCoordinator.TryWakeParentDesignerAsync(captured[0], CancellationToken.None);
+        Assert.True(woke);
+        Assert.Single(adapter.SentPrompts);
+        Assert.Equal("designer-session-001", adapter.SentPrompts[0].SessionId);
+        Assert.Contains("交付校验失败", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.Contains("board_inspect_task_commits", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+
+        // 验证合并失败超上限（MergeFailed）与非阻塞失败（ChildFailed）同样纳入自动唤醒白名单，而普通 Notice 不触发自动唤醒
+        TaskItem childMerge = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "合并失败子单",
+            ParentTaskId = parent.Id,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "fake",
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(_ => true);
+        board.MarkSubmittedForMerge(childMerge.Id, "submit");
+        board.MarkMergeRetryNeededWithOutcome(childMerge.Id, "编译失败", null, Enum_MergeFailureKind.VerifyFailed, null);
+
+        TaskItem childFailed = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "执行异常子单",
+            ParentTaskId = parent.Id,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "fake",
+            PublishImmediately = true
+        });
+        board.MarkBlockedOrFailed(childFailed.Id, "派发任务失败", isBlockedReport: false);
+
+        Assert.Equal(3, captured.Count);
+        Assert.Equal("MergeFailed", captured[1].EscalationKind);
+        Assert.Equal("ChildFailed", captured[2].EscalationKind);
+        Assert.True(ParentEscalationCoordinator.ShouldAutoWakeDesigner("MergeFailed"));
+        Assert.True(ParentEscalationCoordinator.ShouldAutoWakeDesigner("ChildFailed"));
+        Assert.False(ParentEscalationCoordinator.ShouldAutoWakeDesigner("Notice"));
+    }
+
+    [Fact]
     public async Task McpGovernance_RequestExpandHintAndRejectExpandAction_WorkEndToEnd()
     {
         (BoardProjectConfig config, TaskBoardService board, TaskMessageService messageService, TaskGovernanceService gov, _, SessionWakeHub wakeHub) =

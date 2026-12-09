@@ -766,10 +766,6 @@ public sealed class TaskExecutionCoordinator
             }
 
             string failureReason = applyResult.FailureReason ?? "未知交付错误";
-            if (applyResult.FailureKind == Enum_MergeFailureKind.DeliveryVerificationFailed)
-            {
-                _governanceService?.RecordDeliveryMismatch(task, failureReason, applyResult.OutputLog);
-            }
 
             MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
                 task.Id,

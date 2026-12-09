@@ -10,7 +10,7 @@ using AgentBoard.Core.Services;
 namespace AgentBoard.Server.Services;
 
 /// <summary>
-/// 父单设计师升级仲裁协调器：当子工单申请扩大修改范围或主动上报阻塞时，
+/// 父单设计师升级仲裁协调器：当子工单申请扩大修改范围、主动上报阻塞或交付/合并/执行失败需介入时，
 /// 优先唤醒父单已登记的设计师会话进行评估裁决，避免直接升级到人工介入。
 /// </summary>
 public sealed class ParentEscalationCoordinator
@@ -159,9 +159,12 @@ public sealed class ParentEscalationCoordinator
         return true;
     }
 
-    internal static bool ShouldAutoWakeDesigner(string? escalationKind) =>
+    public static bool ShouldAutoWakeDesigner(string? escalationKind) =>
         string.Equals(escalationKind, "ScopeExpandPending", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(escalationKind, "ChildBlocked", StringComparison.OrdinalIgnoreCase);
+        string.Equals(escalationKind, "ChildBlocked", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(escalationKind, "ChildFailed", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(escalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(escalationKind, "MergeFailed", StringComparison.OrdinalIgnoreCase);
 
     internal static string? ResolveDesignerSessionId(TaskItem parent)
     {
@@ -206,8 +209,19 @@ public sealed class ParentEscalationCoordinator
 
         sb.AppendLine();
         sb.AppendLine("## 你的评估与裁决步骤");
-        sb.AppendLine($"1. 请先调用 `board_get_task(taskId={escalation.ChildTaskId}{repoArg})` 与 `board_manage_governance(action=\"get\", taskId={escalation.ChildTaskId}{repoArg})` 核对子工单上下文、测试输出与当前改动范围。");
-        sb.AppendLine("2. **独立审慎评价，不要盲目批准范围扩张**：若子工单是因为测试体量/预算超标、单文件过大或局部规范检查失败而想修改基线/配置/预算文件，应优先要求子工单合并重复用例、精简冗余断言或拆分至更细的分片，而不是放开配置修改权限。");
+        sb.AppendLine($"1. 请先调用 `board_get_task(taskId={escalation.ChildTaskId}{repoArg})`、`board_manage_governance(action=\"get\", taskId={escalation.ChildTaskId}{repoArg})` 与 `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})` 核对子工单上下文、失败原因、提交差异与改动范围。");
+        if (escalation.PendingScopeRevisionId.HasValue)
+        {
+            sb.AppendLine("2. **独立审慎评价，不要盲目批准范围扩张**：若子工单是因为测试体量/预算超标、单文件过大或局部规范检查失败而想修改基线/配置/预算文件，应优先要求子工单合并重复用例、精简冗余断言或拆分至更细的分片，而不是放开配置修改权限。");
+        }
+        else if (string.Equals(escalation.EscalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine("2. **重点核查交付校验失败原因**：确认是否存在交卷后未评审改动、范围越界/黑名单违规，或分支提交与期望快照不一致；切勿盲目重试，须先判定风险并明确修复动作。");
+        }
+        else
+        {
+            sb.AppendLine("2. **重点核查失败根因**：结合事件日志与测试输出判定属于可修复的代码/冲突/环境问题，还是需要调整任务拆分或需求边界。");
+        }
         sb.AppendLine("3. 根据评估结果执行以下裁决之一：");
         if (escalation.PendingScopeRevisionId.HasValue)
         {
@@ -216,9 +230,9 @@ public sealed class ParentEscalationCoordinator
         }
         else
         {
-            sb.AppendLine($"   - **给出设计指导并恢复子工单**：调用 `board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"具体替代方案或处理指导\"{repoArg})`，若子工单处于 Failed 状态请调用 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})` 恢复施工。");
+            sb.AppendLine($"   - **给出修复指导并恢复子工单**：调用 `board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"具体修复方案或处理指导\"{repoArg})`，若子工单处于 Failed 状态请调用 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})` 恢复施工或重新交卷。");
         }
-        sb.AppendLine("   - **确需人工拍板**：仅当你作为设计师也无法决断（如涉及重大需求变更或外部授权）时，在回复中明确列出权衡与建议交由人工介入。");
+        sb.AppendLine("   - **确需人工拍板**：仅当你作为设计师也无法决断（如涉及重大需求变更、恶意篡改或外部授权）时，在回复中明确列出权衡与建议交由人工介入。");
         sb.AppendLine("4. 本次仲裁仅做评估与工单调度，**禁止直接修改主仓库代码**；完成裁决工具调用后简明总结并结束本轮即可。");
         return sb.ToString();
     }
@@ -228,6 +242,9 @@ public sealed class ParentEscalationCoordinator
         {
             "ScopeExpandPending" => "扩大修改范围申请",
             "ChildBlocked" => "阻塞上报",
+            "ChildFailed" => "执行失败",
+            "DeliveryVerificationFailed" => "交付校验失败",
+            "MergeFailed" => "合并失败",
             _ => "治理升级事件"
         };
 }

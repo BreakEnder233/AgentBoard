@@ -142,56 +142,25 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
 
         if (!string.IsNullOrWhiteSpace(baseRef) && !string.IsNullOrWhiteSpace(task.BranchName))
         {
-            CommandExecutionResult diffRes = await RunGitAsync(
-                ["-c", "core.quotepath=false", "diff", "--name-status", "--no-renames", $"{baseRef}...{task.BranchName.Trim()}"],
-                _config.RepositoryRoot,
-                cancellationToken).ConfigureAwait(false);
+            (bool diffSucceeded, Dictionary<string, VcsFileEntry> committedEntries) =
+                await GitCommittedDiffCollector.CollectDiffFileEntriesAsync(
+                    _processRunner,
+                    _config.RepositoryRoot,
+                    $"{baseRef}...{task.BranchName.Trim()}",
+                    fallbackWorkingDirectory: workDir,
+                    cancellationToken).ConfigureAwait(false);
 
-            List<(string RelPath, VcsFileChangeKind Kind, string FullPath)> toHash = [];
-            if (diffRes.Succeeded)
+            if (diffSucceeded)
             {
-                if (!string.IsNullOrWhiteSpace(diffRes.StandardOutput))
+                foreach ((string relPath, VcsFileEntry entry) in committedEntries)
                 {
-                    foreach (string rawLine in diffRes.StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        int tab = rawLine.IndexOf('\t');
-                        if (tab <= 0)
-                        {
-                            continue;
-                        }
-
-                        string status = rawLine[..tab].Trim();
-                        string relPath = ScopePathMatcher.NormalizePath(rawLine[(tab + 1)..].Trim('"'));
-                        if (string.IsNullOrEmpty(relPath))
-                        {
-                            continue;
-                        }
-
-                        changedPaths.Add(relPath);
-                        VcsFileChangeKind kind = status.StartsWith("D", StringComparison.OrdinalIgnoreCase)
-                            ? VcsFileChangeKind.Deleted
-                            : (status.StartsWith("A", StringComparison.OrdinalIgnoreCase) ? VcsFileChangeKind.Added : VcsFileChangeKind.Modified);
-
-                        if (kind == VcsFileChangeKind.Deleted)
-                        {
-                            files[relPath] = new VcsFileEntry
-                            {
-                                RelativePath = relPath,
-                                ChangeKind = VcsFileChangeKind.Deleted,
-                                Sha256 = null,
-                                SizeBytes = 0
-                            };
-                        }
-                        else
-                        {
-                            string fullPath = Path.Combine(workDir, relPath.Replace('/', Path.DirectorySeparatorChar));
-                            toHash.Add((relPath, kind, fullPath));
-                        }
-                    }
+                    changedPaths.Add(relPath);
+                    files[relPath] = entry;
                 }
             }
             else
             {
+                List<(string RelPath, VcsFileChangeKind Kind, string FullPath)> toHash = [];
                 IReadOnlySet<string>? fallbackPaths = await _gitManager.GetTaskChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
                 if (fallbackPaths is not null)
                 {
@@ -206,43 +175,43 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                         }
                     }
                 }
-            }
 
-            if (toHash.Count > 0)
-            {
-                VcsFileEntry[] computed = new VcsFileEntry[toHash.Count];
-                Parallel.For(
-                    0,
-                    toHash.Count,
-                    new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken },
-                    i =>
-                    {
-                        var (relPath, kind, fullPath) = toHash[i];
-                        if (File.Exists(fullPath))
-                        {
-                            FileInfo fi = new(fullPath);
-                            computed[i] = new VcsFileEntry
-                            {
-                                RelativePath = relPath,
-                                ChangeKind = kind,
-                                Sha256 = TaskGovernanceService.ComputeFileSha256(fullPath),
-                                SizeBytes = fi.Length
-                            };
-                        }
-                        else
-                        {
-                            computed[i] = new VcsFileEntry
-                            {
-                                RelativePath = relPath,
-                                ChangeKind = VcsFileChangeKind.Deleted,
-                                Sha256 = null,
-                                SizeBytes = 0
-                            };
-                        }
-                    });
-                foreach (VcsFileEntry entry in computed)
+                if (toHash.Count > 0)
                 {
-                    files[entry.RelativePath] = entry;
+                    VcsFileEntry[] computed = new VcsFileEntry[toHash.Count];
+                    Parallel.For(
+                        0,
+                        toHash.Count,
+                        new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8), CancellationToken = cancellationToken },
+                        i =>
+                        {
+                            var (relPath, kind, fullPath) = toHash[i];
+                            if (File.Exists(fullPath))
+                            {
+                                FileInfo fi = new(fullPath);
+                                computed[i] = new VcsFileEntry
+                                {
+                                    RelativePath = relPath,
+                                    ChangeKind = kind,
+                                    Sha256 = TaskGovernanceService.ComputeFileSha256(fullPath),
+                                    SizeBytes = fi.Length
+                                };
+                            }
+                            else
+                            {
+                                computed[i] = new VcsFileEntry
+                                {
+                                    RelativePath = relPath,
+                                    ChangeKind = VcsFileChangeKind.Deleted,
+                                    Sha256 = null,
+                                    SizeBytes = 0
+                                };
+                            }
+                        });
+                    foreach (VcsFileEntry entry in computed)
+                    {
+                        files[entry.RelativePath] = entry;
+                    }
                 }
             }
         }

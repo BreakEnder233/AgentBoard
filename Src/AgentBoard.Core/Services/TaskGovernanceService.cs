@@ -913,7 +913,11 @@ public sealed class TaskGovernanceService
     public void RecordDeliveryMismatch(TaskItem task, string reason, string? detail = null)
     {
         _taskRepository.AppendEvent(task.Id, Enum_EventKind.DeliveryMismatch, reason, detail);
-        NotifyParentEscalation(task, $"子工单 #{task.Id}《{task.Title}》交付校验失败：{reason}");
+        NotifyParentEscalation(
+            task,
+            $"子工单 #{task.Id}《{task.Title}》交付校验失败需要审核：{reason}",
+            escalationKind: "DeliveryVerificationFailed",
+            reason: reason);
     }
 
     public TaskRoundRecord? GetLatestSubmittedRound(long taskId)

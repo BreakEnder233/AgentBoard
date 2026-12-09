@@ -1582,8 +1582,12 @@ public sealed class TaskBoardService
                 task.RetryCount++;
                 countedAsFailure = true;
                 canAutoRetry = false;
-                stageNote = "交付范围或字节校验失败需人工介入";
-                eventMessage = $"交付校验未通过（不自动循环修复，请人工复核）：{failureReason}";
+                stageNote = task.ParentTaskId.HasValue
+                    ? "交付范围或字节校验失败待父单审核"
+                    : "交付范围或字节校验失败需人工介入";
+                eventMessage = task.ParentTaskId.HasValue
+                    ? $"交付校验未通过（不自动循环修复，已升级至父单 #{task.ParentTaskId.Value} 审核）：{failureReason}"
+                    : $"交付校验未通过（不自动循环修复，请人工复核）：{failureReason}";
             }
             else if (isUpstreamConflict)
             {
@@ -1651,7 +1655,16 @@ public sealed class TaskBoardService
 
         if (outcome.Task.Status == Enum_TaskStatus.Failed)
         {
-            _governanceService?.NotifyParentEscalation(outcome.Task, $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》合并失败需要介入：{failureReason}");
+            bool isDeliveryVerification = failureKind == Enum_MergeFailureKind.DeliveryVerificationFailed;
+            string escalationKind = isDeliveryVerification ? "DeliveryVerificationFailed" : "MergeFailed";
+            string escalationMessage = isDeliveryVerification
+                ? $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》交付校验失败需要审核：{failureReason}"
+                : $"子工单 #{outcome.Task.Id}《{outcome.Task.Title}》合并失败需要介入：{failureReason}";
+            _governanceService?.NotifyParentEscalation(
+                outcome.Task,
+                escalationMessage,
+                escalationKind: escalationKind,
+                reason: failureReason);
         }
 
         _notifier.NotifyChanged($"task_merge_failed:{outcome.Task.Id}");
