@@ -50,7 +50,7 @@ pwsh -File Tools/AgentBoard/Install.ps1
 4. **标签 vs 父子关系与 Walkthrough 开关**：
    - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型、验证预设或默认 Walkthrough 要求（`defaultRequireWalkthrough`），建单未显式覆盖时会自动继承。
    - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立，看板父单会自动展示其下子单的完成进度条。
-   - **仓库级 Walkthrough 开关（默认关闭）**：Walkthrough 要求属于**仓库级开关**（默认关闭），由用户在看板「仓库与逐用户配置」或 `board_manage_repositories(action="update", repoId=..., requireWalkthrough=true|false)` 按仓库自行开关。**未开启仓库 Walkthrough 且工单未要求 `requireWalkthrough=true` 时，默认不写 Walkthrough**；当开启仓库 Walkthrough 或要求工单编写 Walkthrough 时，在多子单统筹模式下**仅由 `[收尾]` 会话负责统一编写 Walkthrough**（子单 `parentTaskId` 非空时默认不继承、不编写），仅无子单的独立工单在最终交付前编写。AI 建单时默认不传 `requireWalkthrough` 以尊重用户对该仓库的开关设置。
+   - **仓库级 Walkthrough 开关（默认关闭）**：Walkthrough 要求属于**仓库级开关**（默认关闭），由用户在看板「仓库与逐用户配置」或 `board_manage_repositories(action="update", repoId=..., requireWalkthrough=true|false)` 按仓库自行开关。**未开启仓库 Walkthrough 且工单未要求 `requireWalkthrough=true` 时，默认不写 Walkthrough**；当开启仓库 Walkthrough 或显式要求编写 Walkthrough 时，**大部分工作只需在父单开启**（多子单统筹模式下仅由 `[收尾]` 会话统一编写 Walkthrough，无子单的独立工单在最终交付前编写），普通子单（`parentTaskId` 非空）默认不继承、不单独编写；**仅极少数高复杂度子单**需要单独沉淀交付说明时，才在建单时显式传入 `requireWalkthrough: true`。其余情况 AI 建单默认不传 `requireWalkthrough`，以尊重仓库级开关设置。
 5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`。
 6. 若希望新工单等待某个**已在运行中的外部会话**，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 创建追踪工单。
 7. 若确需**工单解锁时直接唤醒当前原会话**（仅限短时等待场景）：调用 `board_bind_wait_session(taskId, sessionId, wakeExistingSession=true)`，并在后台运行返回的 `waitCommand`；默认不传 `wakeExistingSession` 时采用“登记原会话 + 自动新开干净收尾会话”模式以彻底省去 30 分钟空闲提醒开销。
@@ -100,7 +100,7 @@ pwsh -File Tools/AgentBoard/Install.ps1
 
 ### 强制规则
 - 默认不编写 Walkthrough；仅当仓库开启 Walkthrough 或工单明确设置了 `requireWalkthrough=true` 时生效。
-- 在多子单统筹模式下，**仅由统筹父单的 `[收尾]` 会话负责编写 Walkthrough**，子单与方案阶段不写；仅无子单的独立工单在最终关闭前（无论是 `board_submit_for_merge` 还是 `board_complete_task`）需要将非空的 Walkthrough 文档写入该工单的专属存储空间并记录到 `walkthroughDocPath` 字段（推荐相对路径：`walkthrough.md`）。
+- 在多子单统筹模式下，**大部分工作只需父单开启**（由统筹父单的 `[收尾]` 会话统一编写 Walkthrough），普通子单与方案阶段不写；**仅极少数显式设置了 `requireWalkthrough=true` 的高复杂度子单**，以及无子单的独立工单，需要在最终关闭前（无论是 `board_submit_for_merge` 还是 `board_complete_task`）将非空的 Walkthrough 文档写入该工单的专属存储空间并记录到 `walkthroughDocPath` 字段（推荐相对路径：`walkthrough.md`）。
 - 两种标准写入方式（任选其一）：
   1. 先调用 `board_manage_attachments(action="write_text", taskId=<ID>, relativePath="walkthrough.md", content="...", markAsWalkthrough=true)`，再调用 `board_submit_for_merge` 或 `board_complete_task`；
   2. 直接在调用 `board_submit_for_merge` / `board_complete_task` 时传入 `walkthroughDocPath="walkthrough.md"` 与 `walkthroughContent="..."`（系统自动写入工单存储空间并登记字段）。

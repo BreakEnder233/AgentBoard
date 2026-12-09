@@ -83,7 +83,7 @@ public static class TaskPromptBuilder
             (task.ExecutionMode == Enum_ExecutionMode.PlanOnly && detail.Subtasks.Count > 0) ||
             task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession;
         bool shouldPromptWalkthrough = task.RequireWalkthrough &&
-            (isWrapUpSession || (detail.ParentTask is null && detail.Subtasks.Count == 0 && task.ExecutionMode == Enum_ExecutionMode.AutoImplement));
+            (isWrapUpSession || (detail.Subtasks.Count == 0 && (task.ExecutionMode == Enum_ExecutionMode.AutoImplement || task.Status == Enum_TaskStatus.Running)));
 
         sb.AppendLine($"- 优先级：{task.Priority}");
         sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发（AutoImplement）")}");

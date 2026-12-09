@@ -646,7 +646,12 @@ try
                 foreach ($item in (Get-ChildItem -Path $pluginSource))
                 {
                     if ($item.Name -eq 'mcp_config.template.json' -or $item.Name -eq 'mcp_config.json') { continue }
-                    Copy-Item -Path $item.FullName -Destination (Join-Path $AntigravityPluginDir $item.Name) -Recurse -Force
+                    $destItemPath = Join-Path $AntigravityPluginDir $item.Name
+                    if ($item.PSIsContainer -and (Test-Path -LiteralPath $destItemPath))
+                    {
+                        Remove-Item -LiteralPath $destItemPath -Recurse -Force
+                    }
+                    Copy-Item -Path $item.FullName -Destination $destItemPath -Recurse -Force
                 }
 
                 $eagerTools = Get-AntigravityEagerMcpTools -ServerDllPath $serverDll

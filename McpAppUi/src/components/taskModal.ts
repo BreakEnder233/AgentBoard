@@ -243,9 +243,12 @@ export function createTaskModal(
       inPreset.value = defaultPreset;
     }
     if (!userTouchedWalkthrough) {
-      inRequireWalkthrough.checked = defaultRequireWt !== null
-        ? defaultRequireWt
-        : Boolean(currentBoard?.config?.requireWalkthroughByDefault);
+      const hasParent = Boolean(inParent.value);
+      inRequireWalkthrough.checked = hasParent
+        ? false
+        : (defaultRequireWt !== null
+            ? defaultRequireWt
+            : Boolean(currentBoard?.config?.requireWalkthroughByDefault));
     }
   };
 
@@ -337,6 +340,12 @@ export function createTaskModal(
     userTouchedPreset = true;
   };
 
+  inParent.onchange = () => {
+    if (!editingTask && currentBoard) {
+      applyInheritedTagDefaults(currentBoard.snapshot.tags);
+    }
+  };
+
   depSearchInput.oninput = renderDependencyPicker;
   depShowDone.onchange = renderDependencyPicker;
 
@@ -387,7 +396,7 @@ export function createTaskModal(
     inPriority.value = '50';
     inMode.value = 'AutoImplement';
     inAutoMerge.value = boardState.config.autoMergeByDefault ? 'true' : 'false';
-    inRequireWalkthrough.checked = Boolean(boardState.config.requireWalkthroughByDefault);
+    inRequireWalkthrough.checked = presetParentId ? false : Boolean(boardState.config.requireWalkthroughByDefault);
     inPublish.checked = true;
 
     populateCommon(

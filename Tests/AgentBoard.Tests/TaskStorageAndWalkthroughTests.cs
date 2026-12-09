@@ -323,6 +323,19 @@ public sealed class TaskStorageAndWalkthroughTests : IDisposable
 
         string wrapUpPrompt = TaskPromptBuilder.BuildInitialPrompt(_boardService.GetTaskDetail(parentTask.Id)!, _config, null, null);
         Assert.Contains("Walkthrough 交付硬性要求", wrapUpPrompt);
+
+        // 3. 极少数显式要求的高复杂度子单仍支持单独开启 Walkthrough，并在 Prompt 中明确提示
+        TaskItem complexSubtask = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "高复杂度核心子单",
+            ParentTaskId = parentTask.Id,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            RequireWalkthrough = true
+        });
+        Assert.True(complexSubtask.RequireWalkthrough);
+
+        string complexSubtaskPrompt = TaskPromptBuilder.BuildInitialPrompt(_boardService.GetTaskDetail(complexSubtask.Id)!, _config, "C:/wt-complex", "task/t-complex");
+        Assert.Contains("Walkthrough 交付硬性要求", complexSubtaskPrompt);
     }
 
     private async Task<JsonElement> CallMcpToolAsync(string toolName, object arguments)
