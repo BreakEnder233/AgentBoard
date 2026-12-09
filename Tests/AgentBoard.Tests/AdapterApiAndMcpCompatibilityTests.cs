@@ -188,6 +188,39 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.Contains("eager = $true", installScript, StringComparison.Ordinal);
     }
 
+    // 行为: AgentBoard/每个 MCP 工具 Schema 与全量工具声明总体积应控制在 Antigravity Eager 预算内，避免单工具过大或总量超限被静默丢弃
+    [Fact]
+    public void McpToolCatalog_KeepsSchemaSizesWithinAntigravityEagerBudget()
+    {
+        IReadOnlyList<object> definitions = McpToolCatalog.BuildToolDefinitions();
+        using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(definitions));
+
+        int totalParameterSchemaBytes = 0;
+        foreach (JsonElement tool in doc.RootElement.EnumerateArray())
+        {
+            string name = tool.GetProperty("name").GetString()!;
+            string description = tool.GetProperty("description").GetString() ?? string.Empty;
+            JsonElement inputSchema = tool.GetProperty("inputSchema");
+
+            string cachedToolJson = JsonSerializer.Serialize(new
+            {
+                name,
+                description,
+                parameters = inputSchema
+            });
+            int bytes = Encoding.UTF8.GetByteCount(cachedToolJson);
+            totalParameterSchemaBytes += bytes;
+
+            Assert.True(
+                bytes <= 2200,
+                $"MCP 工具 {name} 的 schema 体积为 {bytes} bytes，超过 2200 bytes 安全阈值，可能被 Antigravity 静默丢弃。");
+        }
+
+        Assert.True(
+            totalParameterSchemaBytes <= 28000,
+            $"全部 MCP 工具 schema 总体积为 {totalParameterSchemaBytes} bytes，超过 28000 bytes 安全阈值。");
+    }
+
     private static string ResolveRepoRoot()
     {
         DirectoryInfo? dir = new(AppContext.BaseDirectory);
