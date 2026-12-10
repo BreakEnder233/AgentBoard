@@ -89,12 +89,29 @@ public sealed class TaskExecutionCoordinator
 
     public bool CanDispatchTask(TaskItem task)
     {
+        SyncIsolationStateToRuntime();
+        if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
+            task.ExecutionMode == Enum_ExecutionMode.AutoImplement &&
+            _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out _))
+        {
+            return false;
+        }
+
         if (task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession)
         {
             return _wakeHub.HasActiveWaiter(task.Id);
         }
 
         return IsAdapterAvailable(task.AdapterName);
+    }
+
+    private void SyncIsolationStateToRuntime()
+    {
+        VcsCapabilities caps = _vcsProvider.Capabilities;
+        _boardService.Runtime.SetWorkspaceIsolationState(
+            caps.EffectiveIsolationMode,
+            caps.UsesInPlaceWorkspace,
+            caps.IsolationModeReason);
     }
 
     public bool IsDispatchInFlight(long taskId)
@@ -139,6 +156,7 @@ public sealed class TaskExecutionCoordinator
     {
         string? branchName = task.BranchName;
         string? worktreePath = task.WorktreePath;
+        bool acquiredInPlaceLease = false;
         EnterInFlightDispatch(task.Id);
 
         try
@@ -153,6 +171,8 @@ public sealed class TaskExecutionCoordinator
                 try
                 {
                     VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
+                    SyncIsolationStateToRuntime();
+                    acquiredInPlaceLease = lease.IsInPlace;
                     branchName = lease.BranchName;
                     worktreePath = lease.WorkspacePath;
                     _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
@@ -273,22 +293,56 @@ public sealed class TaskExecutionCoordinator
         }
         catch (GovernanceGateException gex)
         {
+            await ReleaseInPlaceOnDispatchFailureAsync(acquiredInPlaceLease, task.Id, branchName, worktreePath).ConfigureAwait(false);
             _logger.LogWarning("工单 #{TaskId} 派发被治理门禁拦截：{Reason}", task.Id, gex.Message);
             _boardService.MarkBlockedOrFailed(task.Id, gex.Message, isBlockedReport: true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            await ReleaseInPlaceOnDispatchFailureAsync(acquiredInPlaceLease, task.Id, branchName, worktreePath).ConfigureAwait(false);
             _logger.LogWarning("工单 #{TaskId} 在派发过程中因服务停机被中断，正在退回排队", task.Id);
             _boardService.ReturnClaimedTaskToQueued(task.Id, "服务停机导致派发中断，已退回排队等待重启后继续。");
         }
         catch (Exception ex)
         {
+            await ReleaseInPlaceOnDispatchFailureAsync(acquiredInPlaceLease, task.Id, branchName, worktreePath).ConfigureAwait(false);
             _logger.LogError(ex, "派发工单 #{TaskId} 失败", task.Id);
             _boardService.MarkBlockedOrFailed(task.Id, $"派发任务失败：{ex.Message}", isBlockedReport: false);
         }
         finally
         {
             ExitInFlightDispatch(task.Id);
+        }
+    }
+
+    private async Task ReleaseInPlaceOnDispatchFailureAsync(
+        bool acquiredInPlaceLease,
+        long taskId,
+        string? branchName,
+        string? worktreePath)
+    {
+        if (!acquiredInPlaceLease)
+        {
+            return;
+        }
+
+        try
+        {
+            await _vcsProvider.ReleaseIsolationAsync(
+                new TaskItem
+                {
+                    Id = taskId,
+                    BranchName = branchName,
+                    WorktreePath = worktreePath,
+                    Status = Enum_TaskStatus.Failed
+                },
+                deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
+                CancellationToken.None).ConfigureAwait(false);
+            _boardService.ClearWorktreeLocation(taskId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "工单 #{TaskId} 派发失败后回滚原地工作区失败", taskId);
         }
     }
 
@@ -576,8 +630,17 @@ public sealed class TaskExecutionCoordinator
                 expectedPlanSha256);
         }
 
+        SyncIsolationStateToRuntime();
+        if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
+            _boardService.HasActiveInPlaceWorkspaceHolder(taskId, out long holderTaskId))
+        {
+            throw new InvalidOperationException(
+                $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
+        }
+
         TaskItem isolationTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
         VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
+        SyncIsolationStateToRuntime();
         TaskItem updated = _boardService.MarkImplementationStarted(
             taskId,
             lease.BranchName,
@@ -1012,6 +1075,12 @@ public sealed class TaskExecutionCoordinator
                         OutputLog = "已通过范围与审阅门禁（保留隔离分支/目录交付）。"
                     },
                     candidate);
+            }
+
+            if (_vcsProvider.Capabilities.UsesInPlaceWorkspace)
+            {
+                await _vcsProvider.ReleaseIsolationAsync(deliveredTask, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                _boardService.ClearWorktreeLocation(taskId);
             }
 
             return deliveredTask;

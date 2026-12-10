@@ -297,6 +297,42 @@ public static class ScopePathMatcher
         public IReadOnlyList<string> Patterns { get; }
         public bool IsEmpty => Patterns.Count == 0;
 
+        public bool CouldMatchUnderDirectory(string normalizedDirWithTrailingSlash)
+        {
+            if (IsEmpty)
+            {
+                return false;
+            }
+
+            if (_globs.Count > 0)
+            {
+                return true;
+            }
+
+            string dirPrefix = normalizedDirWithTrailingSlash.EndsWith('/')
+                ? normalizedDirWithTrailingSlash
+                : normalizedDirWithTrailingSlash + "/";
+
+            foreach (string exact in _exactPaths)
+            {
+                if (exact.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (_prefixRoot?.Children is not null)
+            {
+                ReadOnlySpan<char> dirSpan = dirPrefix.AsSpan().TrimEnd('/');
+                if (MatchesOrIsPrefixOfTrie(_prefixRoot, dirSpan))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public bool IsMatch(string normalizedPath)
         {
             if (string.IsNullOrEmpty(normalizedPath))
@@ -363,6 +399,41 @@ public static class ScopePathMatcher
             }
 
             return current.IsTerminal;
+        }
+
+        private static bool MatchesOrIsPrefixOfTrie(TrieNode root, ReadOnlySpan<char> dirPath)
+        {
+            TrieNode current = root;
+            int start = 0;
+            while (start < dirPath.Length)
+            {
+                if (current.IsTerminal)
+                {
+                    return true;
+                }
+
+                if (current.Children is null)
+                {
+                    return false;
+                }
+
+                int slash = dirPath[start..].IndexOf('/');
+                ReadOnlySpan<char> seg = slash < 0 ? dirPath[start..] : dirPath.Slice(start, slash);
+                var lookup = current.Children.GetAlternateLookup<ReadOnlySpan<char>>();
+                if (!lookup.TryGetValue(seg, out TrieNode? next))
+                {
+                    return false;
+                }
+
+                current = next;
+                if (slash < 0)
+                {
+                    break;
+                }
+                start += slash + 1;
+            }
+
+            return current.IsTerminal || (current.Children is not null && current.Children.Count > 0);
         }
     }
 

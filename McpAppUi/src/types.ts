@@ -400,6 +400,7 @@ export interface SessionActivityStatus {
 }
 
 export type VcsKind = 'Auto' | 'Git' | 'Svn' | 'Directory';
+export type WorkspaceIsolationMode = 'Auto' | 'Isolated' | 'InPlaceBackup';
 export type ScopeEnforcementMode = 'Off' | 'WarnOnly' | 'EnforceWhenDeclared' | 'RequireScope';
 export type ReviewPolicy = 'None' | 'Agent' | 'RequiredHuman';
 
@@ -413,6 +414,7 @@ export interface AddOrCreateRepositoryPayload {
   activate?: boolean;
   requireWalkthrough?: boolean;
   vcsKind?: VcsKind;
+  workspaceIsolationMode?: WorkspaceIsolationMode;
   scopeEnforcement?: ScopeEnforcementMode;
   reviewPolicy?: ReviewPolicy;
   allowAgentSelfExpandScope?: boolean;
@@ -424,6 +426,7 @@ export interface UpdateRepositorySettingsPayload {
   name?: string;
   baseBranch?: string;
   vcsKind?: VcsKind;
+  workspaceIsolationMode?: WorkspaceIsolationMode;
   scopeEnforcement?: ScopeEnforcementMode;
   reviewPolicy?: ReviewPolicy;
   allowAgentSelfExpandScope?: boolean;
@@ -440,6 +443,9 @@ export interface BoardRepositorySummary {
   exists: boolean;
   isGitRepository: boolean;
   vcsKind?: VcsKind;
+  workspaceIsolationMode?: WorkspaceIsolationMode;
+  effectiveIsolationMode?: WorkspaceIsolationMode;
+  isolationModeReason?: string | null;
   scopeEnforcement?: ScopeEnforcementMode;
   reviewPolicy?: ReviewPolicy;
   allowAgentSelfExpandScope?: boolean;
@@ -522,6 +528,14 @@ export interface BoardPayload {
     autoPush: boolean;
     requireWalkthroughByDefault?: boolean;
     vcsKind?: VcsKind;
+    workspaceIsolationMode?: WorkspaceIsolationMode;
+    vcsCapabilities?: {
+      effectiveIsolationMode?: WorkspaceIsolationMode;
+      usesInPlaceWorkspace?: boolean;
+      supportsParallelExecution?: boolean;
+      supportsParallelTest?: boolean;
+      isolationModeReason?: string | null;
+    };
     scopeEnforcement?: ScopeEnforcementMode;
     reviewPolicy?: ReviewPolicy;
     allowAgentSelfExpandScope?: boolean;

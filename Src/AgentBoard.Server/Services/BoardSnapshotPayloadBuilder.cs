@@ -88,6 +88,7 @@ public sealed class BoardSnapshotPayloadBuilder
                 _boardService.Config.DefaultWaitTimeoutSeconds,
                 _boardService.Config.MaxWaitTimeoutSeconds,
                 vcsKind = _boardService.Config.VcsKind,
+                workspaceIsolationMode = _boardService.Config.WorkspaceIsolationMode,
                 vcsCapabilities = _vcsProvider?.Capabilities ?? ResolveFallbackCapabilities(_boardService.Config.VcsKind),
                 scopeEnforcement = _boardService.Config.ScopeEnforcement,
                 reviewPolicy = _boardService.Config.ReviewPolicy,

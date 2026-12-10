@@ -1,4 +1,5 @@
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
@@ -14,9 +15,14 @@ namespace AgentBoard.Git.Vcs;
 /// </summary>
 public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
 {
+    private static readonly TimeSpan ProbeCacheTtl = TimeSpan.FromSeconds(30);
+
     private readonly IGitWorkspaceManager _gitManager;
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
+    private readonly Lock _probeLock = new();
+    private WorkspaceSizeProbeResult? _cachedProbe;
+    private DateTimeOffset _cachedProbeAtUtc;
 
     public GitVcsWorkspaceProvider(
         IGitWorkspaceManager gitManager,
@@ -28,9 +34,24 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         _processRunner = processRunner;
     }
 
-    public VcsCapabilities Capabilities => VcsCapabilities.GitDefault;
+    public VcsCapabilities Capabilities
+    {
+        get
+        {
+            WorkspaceSizeProbeResult probe = GetEffectiveProbeSync();
+            return VcsCapabilities.GitDefault.WithIsolationMode(probe.EffectiveMode, probe.Reason);
+        }
+    }
 
     public IGitWorkspaceManager GitManager => _gitManager;
+
+    public void InvalidateIsolationModeCache()
+    {
+        lock (_probeLock)
+        {
+            _cachedProbe = null;
+        }
+    }
 
     public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken)
     {
@@ -39,6 +60,22 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
 
     public async Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
     {
+        WorkspaceSizeProbeResult probe = await ProbeAsync(forceRefresh: true, cancellationToken).ConfigureAwait(false);
+        if (probe.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup &&
+            _gitManager is GitWorkspaceManager concreteManager)
+        {
+            WorktreeLease inPlaceLease = await concreteManager.CreateInPlaceTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
+            return new VcsWorkspaceLease
+            {
+                WorkspacePath = inPlaceLease.WorktreePath,
+                BaselineId = inPlaceLease.BaseCommitHash,
+                BranchName = inPlaceLease.BranchName,
+                IsInPlace = true,
+                BackupPath = concreteManager.GetInPlaceBackupPath(task.Id),
+                IsolationReason = probe.Reason
+            };
+        }
+
         WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
         return new VcsWorkspaceLease
         {
@@ -50,6 +87,19 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
 
     public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
     {
+        if (_gitManager is GitWorkspaceManager concreteManager &&
+            (concreteManager.IsInPlaceTaskWorkspace(task.Id) ||
+             RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot)))
+        {
+            return concreteManager.RemoveTaskWorktreeAsync(
+                task.Id,
+                task.BranchName,
+                task.WorktreePath,
+                deleteBranch,
+                treatAsDelivered: task.Status == Enum_TaskStatus.Done,
+                cancellationToken);
+        }
+
         return _gitManager.RemoveTaskWorktreeAsync(task.Id, task.BranchName, task.WorktreePath, deleteBranch, cancellationToken);
     }
 
@@ -93,9 +143,12 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                 ["-c", "core.quotepath=false", "status", "--porcelain"],
                 task.WorktreePath,
                 cancellationToken).ConfigureAwait(false);
-            if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))
+            string effectiveStatus = statusRes.Succeeded
+                ? FilterInPlaceStatusIfNeeded(task.Id, statusRes.StandardOutput)
+                : string.Empty;
+            if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(effectiveStatus))
             {
-                AddPorcelainPaths(paths, statusRes.StandardOutput);
+                AddPorcelainPaths(paths, effectiveStatus);
             }
         }
 
@@ -116,9 +169,12 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                 ["-c", "core.quotepath=false", "status", "--porcelain"],
                 task.WorktreePath,
                 cancellationToken).ConfigureAwait(false);
-            if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))
+            string effectiveStatus = statusRes.Succeeded
+                ? FilterInPlaceStatusIfNeeded(task.Id, statusRes.StandardOutput)
+                : string.Empty;
+            if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(effectiveStatus))
             {
-                dirtyFiles = statusRes.StandardOutput
+                dirtyFiles = effectiveStatus
                     .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                     .Select(line => line.TrimEnd())
                     .ToList();
@@ -301,7 +357,117 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         CommandExecutionResult statusRes = await RunGitAsync(["status", "--porcelain"], task.WorktreePath, cancellationToken).ConfigureAwait(false);
-        return statusRes.Succeeded && string.IsNullOrWhiteSpace(statusRes.StandardOutput);
+        if (!statusRes.Succeeded)
+        {
+            return false;
+        }
+
+        string effectiveStatus = FilterInPlaceStatusIfNeeded(task.Id, statusRes.StandardOutput);
+        return string.IsNullOrWhiteSpace(effectiveStatus);
+    }
+
+    private string FilterInPlaceStatusIfNeeded(long taskId, string porcelainOutput)
+    {
+        if (string.IsNullOrWhiteSpace(porcelainOutput))
+        {
+            return string.Empty;
+        }
+
+        if (_gitManager is GitWorkspaceManager concreteManager && concreteManager.IsInPlaceTaskWorkspace(taskId))
+        {
+            return concreteManager.FilterInPlacePorcelainStatus(taskId, porcelainOutput);
+        }
+
+        return porcelainOutput;
+    }
+
+    private WorkspaceSizeProbeResult GetEffectiveProbeSync()
+    {
+        if (TryGetPinnedOrCachedProbe(forceRefresh: false, out WorkspaceSizeProbeResult? cached))
+        {
+            return cached!;
+        }
+
+        WorkspaceSizeProbeResult fresh = SynchronizationContext.Current is not null
+            ? Task.Run(() => RepositorySizeProber.ProbeGitRepositoryAsync(_config, _processRunner, CancellationToken.None)).GetAwaiter().GetResult()
+            : RepositorySizeProber.ProbeGitRepositoryAsync(_config, _processRunner, CancellationToken.None).GetAwaiter().GetResult();
+        UpdateCachedProbe(fresh);
+        return fresh;
+    }
+
+    private async Task<WorkspaceSizeProbeResult> ProbeAsync(bool forceRefresh, CancellationToken cancellationToken)
+    {
+        if (TryGetPinnedOrCachedProbe(forceRefresh, out WorkspaceSizeProbeResult? cached))
+        {
+            return cached!;
+        }
+
+        WorkspaceSizeProbeResult fresh = await RepositorySizeProber
+            .ProbeGitRepositoryAsync(_config, _processRunner, cancellationToken)
+            .ConfigureAwait(false);
+        UpdateCachedProbe(fresh);
+        return fresh;
+    }
+
+    private bool TryGetPinnedOrCachedProbe(bool forceRefresh, out WorkspaceSizeProbeResult? result)
+    {
+        if (_config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.Isolated)
+        {
+            result = new WorkspaceSizeProbeResult(
+                Enum_WorkspaceIsolationMode.Isolated,
+                ExceededLimit: false,
+                SampledFiles: 0,
+                SampledBytes: 0,
+                "配置强制使用完整 Git Worktree 隔离模式（WorkspaceIsolationMode=Isolated）。");
+            return true;
+        }
+
+        if (_config.WorkspaceIsolationMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+        {
+            result = new WorkspaceSizeProbeResult(
+                Enum_WorkspaceIsolationMode.InPlaceBackup,
+                ExceededLimit: false,
+                SampledFiles: 0,
+                SampledBytes: 0,
+                "配置强制使用 Git 原地局部备份模式（WorkspaceIsolationMode=InPlaceBackup）。");
+            return true;
+        }
+
+        lock (_probeLock)
+        {
+            if (_gitManager is GitWorkspaceManager concrete && concrete.HasActiveInPlaceHolder(out long holderTaskId))
+            {
+                result = _cachedProbe?.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup
+                    ? _cachedProbe
+                    : new WorkspaceSizeProbeResult(
+                        Enum_WorkspaceIsolationMode.InPlaceBackup,
+                        ExceededLimit: true,
+                        SampledFiles: 0,
+                        SampledBytes: 0,
+                        $"工单 #{holderTaskId} 正在使用 Git 原地局部备份模式。");
+                return true;
+            }
+
+            if (!forceRefresh &&
+                _cachedProbe is not null &&
+                DateTimeOffset.UtcNow - _cachedProbeAtUtc < ProbeCacheTtl)
+            {
+                result = _cachedProbe;
+                return true;
+            }
+        }
+
+        result = null;
+        return false;
+    }
+
+    private void UpdateCachedProbe(WorkspaceSizeProbeResult probe)
+    {
+        lock (_probeLock)
+        {
+            _cachedProbe = probe;
+            _cachedProbeAtUtc = DateTimeOffset.UtcNow;
+        }
     }
 
     private Task<CommandExecutionResult> RunGitAsync(IReadOnlyList<string> args, string workingDir, CancellationToken cancellationToken)

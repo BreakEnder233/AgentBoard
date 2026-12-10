@@ -16,6 +16,9 @@ public sealed class BoardRepositorySummary
     public bool Exists { get; init; }
     public bool IsGitRepository { get; init; }
     public Enum_VcsKind VcsKind { get; init; } = Enum_VcsKind.Directory;
+    public Enum_WorkspaceIsolationMode WorkspaceIsolationMode { get; init; } = Enum_WorkspaceIsolationMode.Auto;
+    public Enum_WorkspaceIsolationMode EffectiveIsolationMode { get; init; } = Enum_WorkspaceIsolationMode.Isolated;
+    public string? IsolationModeReason { get; init; }
     public Enum_ScopeEnforcementMode ScopeEnforcement { get; init; } = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
     public Enum_ReviewPolicy ReviewPolicy { get; init; } = Enum_ReviewPolicy.Agent;
     public bool AllowAgentSelfExpandScope { get; init; }

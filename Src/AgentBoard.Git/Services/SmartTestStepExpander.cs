@@ -474,7 +474,9 @@ public static class SmartTestStepExpander
         IVcsWorkspaceProvider? vcsProvider = null,
         Core.Models.TaskItem? task = null)
     {
-        if (vcsProvider is not null && !vcsProvider.Capabilities.SupportsMerge && task is not null)
+        if (vcsProvider is not null &&
+            (!vcsProvider.Capabilities.SupportsMerge || vcsProvider.Capabilities.UsesInPlaceWorkspace) &&
+            task is not null)
         {
             IReadOnlySet<string>? vcsPaths = await vcsProvider.ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
             return vcsPaths is null ? [] : vcsPaths.ToList();

@@ -73,6 +73,7 @@ public sealed class MultiVcsDirectoryAndSvnTests : IDisposable
             DataDirectory = dataDir,
             WorktreeRoot = wtDir,
             VcsKind = Enum_VcsKind.Directory,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.Isolated,
             SnapshotMaxFiles = 3,
             RequireTestBeforeSubmit = false,
             ScopeEnforcement = Enum_ScopeEnforcementMode.EnforceWhenDeclared

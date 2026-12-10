@@ -5,6 +5,7 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
+using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Git.Services;
 
@@ -62,6 +63,10 @@ internal sealed class WorktreeOrphanService
             }
 
             string fullPath = WorktreeGitCommandHelper.NormalizePath(dir);
+            if (RepositorySizeProber.IsSameOrAncestorPath(fullPath, _config.RepositoryRoot))
+            {
+                continue;
+            }
             branchByPath.TryGetValue(fullPath, out string? branchName);
 
             if (folderName.StartsWith(WorktreePoolConsts.POOL_FOLDER_PREFIX, StringComparison.OrdinalIgnoreCase))
@@ -128,6 +133,10 @@ internal sealed class WorktreeOrphanService
         foreach (OrphanWorktreeInfo target in targets)
         {
             string normalizedTarget = WorktreeGitCommandHelper.NormalizePath(target.WorktreePath);
+            if (RepositorySizeProber.IsSameOrAncestorPath(normalizedTarget, _config.RepositoryRoot))
+            {
+                continue;
+            }
             untrackLease(normalizedTarget);
 
             if (Directory.Exists(normalizedTarget))

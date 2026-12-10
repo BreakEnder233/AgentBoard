@@ -17,6 +17,9 @@ public sealed class BoardRuntimeController
     private int _effectiveMaxConcurrency;
     private int _effectiveMaxConcurrentTestRuns;
     private int _effectiveTestMaxCpuCores;
+    private Enum_WorkspaceIsolationMode _effectiveIsolationMode = Enum_WorkspaceIsolationMode.Isolated;
+    private bool _usesInPlaceWorkspace;
+    private string? _isolationModeReason;
     private readonly HashSet<long> _staleSessionTaskIds = [];
     private readonly Dictionary<long, SessionActivityStatus> _sessionActivities = [];
 
@@ -159,6 +162,61 @@ public sealed class BoardRuntimeController
     }
 
     public int TotalLogicalProcessors => Math.Max(1, Environment.ProcessorCount);
+
+    public Enum_WorkspaceIsolationMode EffectiveIsolationMode
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _effectiveIsolationMode;
+            }
+        }
+    }
+
+    public bool UsesInPlaceWorkspace
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _usesInPlaceWorkspace;
+            }
+        }
+    }
+
+    public string? IsolationModeReason
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _isolationModeReason;
+            }
+        }
+    }
+
+    public void SetWorkspaceIsolationState(
+        Enum_WorkspaceIsolationMode effectiveMode,
+        bool usesInPlaceWorkspace,
+        string? reason)
+    {
+        bool changed;
+        lock (_lock)
+        {
+            changed = _effectiveIsolationMode != effectiveMode ||
+                      _usesInPlaceWorkspace != usesInPlaceWorkspace ||
+                      !string.Equals(_isolationModeReason, reason, StringComparison.Ordinal);
+            _effectiveIsolationMode = effectiveMode;
+            _usesInPlaceWorkspace = usesInPlaceWorkspace;
+            _isolationModeReason = reason;
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("workspace_isolation_changed");
+        }
+    }
 
     public IReadOnlyList<long> GetStaleSessionTaskIds()
     {

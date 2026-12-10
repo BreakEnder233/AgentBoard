@@ -38,7 +38,8 @@ public static class RepositoryApiEndpoints
                     scopeEnforcement: request.ScopeEnforcement,
                     reviewPolicy: request.ReviewPolicy,
                     allowAgentSelfExpandScope: request.AllowAgentSelfExpandScope,
-                    defaultAllowedScopes: request.DefaultAllowedScopes).ConfigureAwait(false);
+                    defaultAllowedScopes: request.DefaultAllowedScopes,
+                    workspaceIsolationMode: request.WorkspaceIsolationMode).ConfigureAwait(false);
                 return Results.Created($"/api/repos/{summary.Id}", new
                 {
                     repository = summary,
@@ -64,7 +65,8 @@ public static class RepositoryApiEndpoints
                     reviewPolicy: request.ReviewPolicy,
                     allowAgentSelfExpandScope: request.AllowAgentSelfExpandScope,
                     defaultAllowedScopes: request.DefaultAllowedScopes,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken,
+                    workspaceIsolationMode: request.WorkspaceIsolationMode).ConfigureAwait(false);
                 return Results.Ok(new
                 {
                     repository = updated,

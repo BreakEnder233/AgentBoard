@@ -665,6 +665,17 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         return true;
     }
 
+    private int GetEffectiveMaxConcurrentTestRuns()
+    {
+        if ((_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsParallelTest) ||
+            _boardService.Runtime.UsesInPlaceWorkspace)
+        {
+            return 1;
+        }
+
+        return Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
+    }
+
     public TestQueueSnapshot GetSnapshot()
     {
         int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
@@ -692,7 +703,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
             return new TestQueueSnapshot
             {
-                MaxConcurrentTestRuns = _boardService.Runtime.EffectiveMaxConcurrentTestRuns,
+                MaxConcurrentTestRuns = GetEffectiveMaxConcurrentTestRuns(),
                 ActiveCount = running.Count,
                 QueuedCount = queued.Count,
                 Running = running,
@@ -710,7 +721,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             return result;
         }
 
-        int slots = Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
+        int slots = GetEffectiveMaxConcurrentTestRuns();
         List<long> slotFreeAtMs = [];
         foreach (TestQueueEntry runningItem in _running.Values)
         {
@@ -765,7 +776,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     private bool PumpQueueUnderLock()
     {
-        int limit = Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
+        int limit = GetEffectiveMaxConcurrentTestRuns();
         bool queuesPaused = _boardService.Runtime.QueuesPaused;
         long? activeMergeTaskId = _boardService.Runtime.ActiveMergeTaskId;
         long? mergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
@@ -976,7 +987,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
         lock (_syncRoot)
         {
-            int limit = Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
+            int limit = GetEffectiveMaxConcurrentTestRuns();
             bool queuesPaused = _boardService.Runtime.QueuesPaused;
             long? latestMergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
             if (latestMergeLockTaskId.HasValue && entry.TaskId == latestMergeLockTaskId.Value)
@@ -1285,13 +1296,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     private async Task<(bool IsClean, string? CommitHash, string? TreeHash)> CaptureWorktreeTreeStateAsync(string worktreePath, TaskItem? task = null)
     {
-        if (_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsLocalCommit)
+        if (_vcsProvider is not null && (!_vcsProvider.Capabilities.SupportsLocalCommit || _vcsProvider.Capabilities.UsesInPlaceWorkspace))
         {
             try
             {
                 TaskItem targetTask = task ?? new TaskItem { WorktreePath = worktreePath };
                 VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(targetTask, CancellationToken.None).ConfigureAwait(false);
-                return (true, snap.CommitOrRevision, snap.Fingerprint);
+                return (snap.IsClean, snap.CommitOrRevision, snap.Fingerprint);
             }
             catch
             {

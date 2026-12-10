@@ -883,12 +883,17 @@ public sealed class BoardMcpToolDispatcher
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         HarnessPromptProfile implProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
+        bool usesInPlaceWorkspace = _vcsProvider?.Capabilities.UsesInPlaceWorkspace ?? false;
         string walkthroughNote = updated.RequireWalkthrough
             ? "（本工单要求提交 Walkthrough：提交前请将 walkthrough.md 写入工单存储空间并登记）"
             : string.Empty;
         string workAction = supportsLocalCommit
-            ? $"在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit"
-            : $"在隔离目录 {updated.WorktreePath}（VCS={_boardService.Config.VcsKind}）内完成修改（无需 git 命令）";
+            ? (usesInPlaceWorkspace
+                ? $"在原地局部备份目录 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与精准 git commit"
+                : $"在 {updated.WorktreePath}（分支 {updated.BranchName}）内完成开发与 git commit")
+            : (usesInPlaceWorkspace
+                ? $"在原地受影响文件备份目录 {updated.WorktreePath}（VCS={_boardService.Config.VcsKind}）内完成修改（无需 git 命令）"
+                : $"在隔离目录 {updated.WorktreePath}（VCS={_boardService.Config.VcsKind}）内完成修改（无需 git 命令）");
         string implInstruction = _boardService.Config.RequireWaitMergeAfterSubmit
             ? $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}。{walkthroughNote}"
             : $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入交付队列即可结束本轮（如遇问题看板会自动拉起修复会话）。{walkthroughNote}";
@@ -970,6 +975,7 @@ public sealed class BoardMcpToolDispatcher
             walkthroughContent,
             unresolved).ConfigureAwait(false);
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
+        bool usesInPlaceWorkspace = _vcsProvider?.Capabilities.UsesInPlaceWorkspace ?? false;
         string? waitMergeCommand = null;
         string? instruction = null;
         if (updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)
@@ -1000,8 +1006,8 @@ public sealed class BoardMcpToolDispatcher
                 ? "已进入串行交付队列，请执行 waitMergeCommand 等待交付通知后再结束任务。"
                 : "已进入串行交付队列，可直接结束本会话；若校验失败看板将自动处理或通知。")
             : (supportsLocalCommit
-                ? $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），分支与 Worktree 已保留供母单或人工验收。"
-                : $"已完成非 Git 隔离交付（{_boardService.Config.VcsKind} @ {updated.DeliveredBranchHash}），隔离目录已保留供母单或人工验收。");
+                ? $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），{(usesInPlaceWorkspace ? "已保留分支并释放主工作区。" : "分支与 Worktree 已保留供母单或人工验收。")}"
+                : $"已完成非 Git {(usesInPlaceWorkspace ? "原地备份" : "隔离")}交付（{_boardService.Config.VcsKind} @ {updated.DeliveredBranchHash}），{(usesInPlaceWorkspace ? "已保留主目录交付成果并释放串行占用。" : "隔离目录已保留供母单或人工验收。")}");
         return new
         {
             updated.Id,

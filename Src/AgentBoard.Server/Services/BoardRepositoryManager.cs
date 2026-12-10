@@ -280,6 +280,7 @@ public sealed class BoardRepositoryManager : IHostedService
                 Enum_VcsKind summaryVcs = ctx?.EffectiveVcsKind
                     ?? entry.VcsKind
                     ?? (exists ? DetectVcsKind(entry.Path) : Enum_VcsKind.Directory);
+                Core.Vcs.VcsCapabilities? summaryCaps = ctx?.VcsProvider.Capabilities;
                 result.Add(new BoardRepositorySummary
                 {
                     Id = entry.Id,
@@ -291,6 +292,9 @@ public sealed class BoardRepositoryManager : IHostedService
                     Exists = exists,
                     IsGitRepository = isGit,
                     VcsKind = summaryVcs,
+                    WorkspaceIsolationMode = ctx?.Config.WorkspaceIsolationMode ?? entry.WorkspaceIsolationMode ?? Enum_WorkspaceIsolationMode.Auto,
+                    EffectiveIsolationMode = summaryCaps?.EffectiveIsolationMode ?? Enum_WorkspaceIsolationMode.Isolated,
+                    IsolationModeReason = summaryCaps?.IsolationModeReason,
                     ScopeEnforcement = ctx?.Config.ScopeEnforcement ?? entry.ScopeEnforcement ?? Enum_ScopeEnforcementMode.EnforceWhenDeclared,
                     ReviewPolicy = ctx?.Config.ReviewPolicy ?? entry.ReviewPolicy ?? Enum_ReviewPolicy.Agent,
                     AllowAgentSelfExpandScope = ctx?.Config.AllowAgentSelfExpandScope ?? entry.AllowAgentSelfExpandScope ?? false,
@@ -327,7 +331,8 @@ public sealed class BoardRepositoryManager : IHostedService
         Enum_ScopeEnforcementMode? scopeEnforcement = null,
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
-        List<string>? defaultAllowedScopes = null)
+        List<string>? defaultAllowedScopes = null,
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -391,7 +396,8 @@ public sealed class BoardRepositoryManager : IHostedService
             scopeEnforcement: scopeEnforcement,
             reviewPolicy: reviewPolicy,
             allowAgentSelfExpandScope: allowAgentSelfExpandScope,
-            defaultAllowedScopes: normalizedAllowedScopes);
+            defaultAllowedScopes: normalizedAllowedScopes,
+            workspaceIsolationMode: workspaceIsolationMode);
 
         UserBoardConfig userConfig = _userConfigStore.Load();
         BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
@@ -470,7 +476,8 @@ public sealed class BoardRepositoryManager : IHostedService
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
         List<string>? defaultAllowedScopes = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
     {
         if (string.IsNullOrWhiteSpace(repoId))
         {
@@ -506,6 +513,18 @@ public sealed class BoardRepositoryManager : IHostedService
             }
         }
 
+        if (workspaceIsolationMode.HasValue && oldCtx is not null && workspaceIsolationMode.Value != oldCtx.Config.WorkspaceIsolationMode)
+        {
+            int busyCount = oldCtx.BoardService
+                .ListTasks(new TaskFilterQuery { IncludeArchived = false })
+                .Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued);
+            if (busyCount > 0)
+            {
+                throw new InvalidOperationException(
+                    $"仓库 {oldCtx.Config.RepositoryName} 当前仍有 {busyCount} 个运行或合并中工单，暂不可在线切换工作区隔离策略（需待清空后切换）。");
+            }
+        }
+
         RegisteredRepositoryEntry updated = _userConfigStore.UpdateRepositorySettings(
             trimmedId,
             requireWalkthrough: requireWalkthrough,
@@ -515,7 +534,8 @@ public sealed class BoardRepositoryManager : IHostedService
             scopeEnforcement: scopeEnforcement,
             reviewPolicy: reviewPolicy,
             allowAgentSelfExpandScope: allowAgentSelfExpandScope,
-            defaultAllowedScopes: normalizedAllowedScopes);
+            defaultAllowedScopes: normalizedAllowedScopes,
+            workspaceIsolationMode: workspaceIsolationMode);
 
         bool needReloadContext = false;
         lock (_syncRoot)
@@ -546,6 +566,18 @@ public sealed class BoardRepositoryManager : IHostedService
                 if (updated.DefaultAllowedScopes is not null)
                 {
                     ctx.Config.DefaultAllowedScopes = updated.DefaultAllowedScopes.ToList();
+                }
+
+                if (updated.WorkspaceIsolationMode.HasValue)
+                {
+                    ctx.Config.WorkspaceIsolationMode = updated.WorkspaceIsolationMode.Value;
+                    ctx.Config.HasExplicitWorkspaceIsolationMode = true;
+                    ctx.VcsProvider.InvalidateIsolationModeCache();
+                    Core.Vcs.VcsCapabilities refreshedCaps = ctx.VcsProvider.Capabilities;
+                    ctx.RuntimeController.SetWorkspaceIsolationState(
+                        refreshedCaps.EffectiveIsolationMode,
+                        refreshedCaps.UsesInPlaceWorkspace,
+                        refreshedCaps.IsolationModeReason);
                 }
 
                 if (vcsKind.HasValue)
@@ -865,6 +897,12 @@ public sealed class BoardRepositoryManager : IHostedService
             if (entry.VcsKind.HasValue)
             {
                 projectConfig.VcsKind = entry.VcsKind.Value;
+            }
+
+            if (entry.WorkspaceIsolationMode.HasValue)
+            {
+                projectConfig.WorkspaceIsolationMode = entry.WorkspaceIsolationMode.Value;
+                projectConfig.HasExplicitWorkspaceIsolationMode = true;
             }
 
             if (entry.ScopeEnforcement.HasValue)

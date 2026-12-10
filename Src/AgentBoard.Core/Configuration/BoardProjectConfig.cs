@@ -30,6 +30,8 @@ public sealed class BoardProjectConfig
     public bool HasExplicitAllowAgentSelfExpandScope { get; set; }
     [JsonIgnore]
     public bool HasExplicitDefaultAllowedScopes { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitWorkspaceIsolationMode { get; set; }
     public string BaseBranch { get; set; } = BoardCoreConsts.DEFAULT_BASE_BRANCH;
     public string RemoteName { get; set; } = BoardCoreConsts.DEFAULT_REMOTE_NAME;
     public Enum_VcsKind VcsKind { get; set; } = Enum_VcsKind.Auto;
@@ -42,6 +44,10 @@ public sealed class BoardProjectConfig
     public List<string> VcsIgnorePatterns { get; set; } = [];
     public int SnapshotMaxFiles { get; set; } = 50_000;
     public long SnapshotMaxTotalBytes { get; set; } = 512L * 1024 * 1024;
+    public Enum_WorkspaceIsolationMode WorkspaceIsolationMode { get; set; } = Enum_WorkspaceIsolationMode.Auto;
+    public int GitWorktreeMaxFiles { get; set; } = 100_000;
+    public long GitWorktreeMaxTotalBytes { get; set; } = 2L * 1024 * 1024 * 1024;
+    public int InPlaceStatIndexMaxFiles { get; set; } = 500_000;
     public bool SvnAutoCommit { get; set; } = false;
     public SmartTestConfig? SmartTest { get; set; }
     public string? SmartTestConfigPath { get; set; }

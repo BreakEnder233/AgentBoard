@@ -72,6 +72,21 @@ public static class BoardConfigLoader
             config.SnapshotMaxTotalBytes = 512L * 1024 * 1024;
         }
 
+        if (config.GitWorktreeMaxFiles < 1)
+        {
+            config.GitWorktreeMaxFiles = 100_000;
+        }
+
+        if (config.GitWorktreeMaxTotalBytes < 1024)
+        {
+            config.GitWorktreeMaxTotalBytes = 2L * 1024 * 1024 * 1024;
+        }
+
+        if (config.InPlaceStatIndexMaxFiles < 1000)
+        {
+            config.InPlaceStatIndexMaxFiles = 500_000;
+        }
+
         if (config.SmartTest is null && !string.IsNullOrWhiteSpace(config.SmartTestConfigPath))
         {
             config.SmartTest = TryLoadExternalSmartTestConfig(fullRepoRoot, config.SmartTestConfigPath);
@@ -210,6 +225,10 @@ public static class BoardConfigLoader
                 else if (string.Equals(prop.Name, "defaultAllowedScopes", StringComparison.OrdinalIgnoreCase))
                 {
                     config.HasExplicitDefaultAllowedScopes = true;
+                }
+                else if (string.Equals(prop.Name, "workspaceIsolationMode", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitWorkspaceIsolationMode = true;
                 }
             }
         }

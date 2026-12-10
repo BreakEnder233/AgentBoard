@@ -13,6 +13,7 @@ public sealed class AddRepositoryApiRequest
     public bool Activate { get; set; } = true;
     public bool? RequireWalkthrough { get; set; }
     public Enum_VcsKind? VcsKind { get; set; }
+    public Enum_WorkspaceIsolationMode? WorkspaceIsolationMode { get; set; }
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }
@@ -25,6 +26,7 @@ public sealed class UpdateRepositorySettingsApiRequest
     public string? Name { get; set; }
     public string? BaseBranch { get; set; }
     public Enum_VcsKind? VcsKind { get; set; }
+    public Enum_WorkspaceIsolationMode? WorkspaceIsolationMode { get; set; }
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }
     public bool? AllowAgentSelfExpandScope { get; set; }

@@ -266,7 +266,8 @@ public sealed class UserBoardConfigStore
         Enum_ScopeEnforcementMode? scopeEnforcement = null,
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
-        List<string>? defaultAllowedScopes = null)
+        List<string>? defaultAllowedScopes = null,
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
     {
         string normalizedPath = NormalizeRepositoryPath(repositoryPath);
         lock (_syncRoot)
@@ -301,6 +302,7 @@ public sealed class UserBoardConfigStore
                     ReviewPolicy = reviewPolicy,
                     AllowAgentSelfExpandScope = allowAgentSelfExpandScope,
                     DefaultAllowedScopes = defaultAllowedScopes is null ? null : NormalizeScopeList(defaultAllowedScopes),
+                    WorkspaceIsolationMode = workspaceIsolationMode,
                     AddedAtUtc = now,
                     LastOpenedAtUtc = setActive ? now : null
                 };
@@ -363,6 +365,11 @@ public sealed class UserBoardConfigStore
                     existing.DefaultAllowedScopes = NormalizeScopeList(defaultAllowedScopes);
                 }
 
+                if (workspaceIsolationMode.HasValue)
+                {
+                    existing.WorkspaceIsolationMode = workspaceIsolationMode.Value;
+                }
+
                 if (setActive)
                 {
                     existing.LastOpenedAtUtc = now;
@@ -390,7 +397,8 @@ public sealed class UserBoardConfigStore
         Enum_ScopeEnforcementMode? scopeEnforcement = null,
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
-        List<string>? defaultAllowedScopes = null)
+        List<string>? defaultAllowedScopes = null,
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
     {
         lock (_syncRoot)
         {
@@ -440,6 +448,11 @@ public sealed class UserBoardConfigStore
             if (defaultAllowedScopes is not null)
             {
                 target.DefaultAllowedScopes = NormalizeScopeList(defaultAllowedScopes);
+            }
+
+            if (workspaceIsolationMode.HasValue)
+            {
+                target.WorkspaceIsolationMode = workspaceIsolationMode.Value;
             }
 
             NormalizeConfig(config);
@@ -686,6 +699,7 @@ public sealed class UserBoardConfigStore
             ReviewPolicy = source.ReviewPolicy,
             AllowAgentSelfExpandScope = source.AllowAgentSelfExpandScope,
             DefaultAllowedScopes = source.DefaultAllowedScopes?.ToList(),
+            WorkspaceIsolationMode = source.WorkspaceIsolationMode,
             AddedAtUtc = source.AddedAtUtc,
             LastOpenedAtUtc = source.LastOpenedAtUtc
         };

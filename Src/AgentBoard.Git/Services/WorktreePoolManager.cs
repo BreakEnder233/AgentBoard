@@ -4,6 +4,7 @@ using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
+using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Git.Services;
 
@@ -149,6 +150,11 @@ public sealed class WorktreePoolManager
 
         if (!WorktreeGitCommandHelper.IsPoolSlotPath(worktreeRoot, targetPath))
         {
+            if (RepositorySizeProber.IsSameOrAncestorPath(targetPath, _config.RepositoryRoot))
+            {
+                return;
+            }
+
             if (Directory.Exists(targetPath))
             {
                 await WorktreeGitCommandHelper

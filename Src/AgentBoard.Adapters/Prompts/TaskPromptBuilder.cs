@@ -88,9 +88,18 @@ public static class TaskPromptBuilder
         sb.AppendLine($"- 优先级：{task.Priority}");
         sb.AppendLine($"- 执行模式：{(task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "仅制定方案（PlanOnly）" : "自动开发（AutoImplement）")}");
         string deliveryModeText = task.AutoMerge
-            ? (vcs.SupportsLocalCommit ? "通过串行合并队列验证并合入主分支" : "通过串行校验并原子写回主目录")
-            : (vcs.SupportsLocalCommit ? "保留在任务分支待母单或人工验收（不自动推送主分支）" : "保留在隔离目录待母单或人工验收（不自动写回主目录）");
+            ? (vcs.UsesInPlaceWorkspace
+                ? (vcs.SupportsLocalCommit ? "在主目录原地串行校验并合入主分支" : "在主目录原地受影响文件备份模式下校验并保留主目录交付")
+                : (vcs.SupportsLocalCommit ? "通过串行合并队列验证并合入主分支" : "通过串行校验并原子写回主目录"))
+            : (vcs.UsesInPlaceWorkspace
+                ? (vcs.SupportsLocalCommit ? "在主目录原地开发并保留在任务分支待母单或人工验收（不自动推送主分支）" : "在主目录原地受影响文件备份模式下保留改动待母单或人工验收")
+                : (vcs.SupportsLocalCommit ? "保留在任务分支待母单或人工验收（不自动推送主分支）" : "保留在隔离目录待母单或人工验收（不自动写回主目录）"));
         sb.AppendLine($"- 交付方式：{deliveryModeText}");
+        if (vcs.UsesInPlaceWorkspace)
+        {
+            string reasonPart = string.IsNullOrWhiteSpace(vcs.IsolationModeReason) ? string.Empty : $" — {vcs.IsolationModeReason}";
+            sb.AppendLine($"- 工作区隔离策略：**原地受影响文件备份（串行执行与串行测试）**{reasonPart}");
+        }
         if (shouldPromptWalkthrough)
         {
             sb.AppendLine("- Walkthrough 要求：【必须提供】未将 Walkthrough 写入工单存储空间前不允许关闭工单");
@@ -319,10 +328,20 @@ public static class TaskPromptBuilder
         sb.AppendLine("```");
         sb.AppendLine();
         sb.AppendLine("## 处理步骤");
-        sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
+        if (vcs.UsesInPlaceWorkspace)
+        {
+            sb.AppendLine($"1. 本仓库处于**原地局部备份模式（串行执行与测试）**，请直接在工作目录 `{task.WorktreePath}` 内处理，切勿手动删除或切离当前工作分支。");
+        }
+        else
+        {
+            sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 目录内工作，切勿修改主仓库目录。");
+        }
         if (!vcs.SupportsLocalCommit)
         {
-            sb.AppendLine("2. 当前仓库为非 Git 隔离模式（无需执行 `git` 命令）。请直接检查失败日志并在隔离目录内完成修复。");
+            string nonGitModeText = vcs.UsesInPlaceWorkspace
+                ? "2. 当前仓库为非 Git 原地受影响文件备份模式（无需执行 `git` 命令）。请直接检查失败日志并在当前目录内完成修复。"
+                : "2. 当前仓库为非 Git 隔离模式（无需执行 `git` 命令）。请直接检查失败日志并在隔离目录内完成修复。";
+            sb.AppendLine(nonGitModeText);
             sb.AppendLine($"3. 若项目配置了测试，请调用 `board_run_tests(taskId={task.Id}{repoArgSuffix})` 等待通过后，直接调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=...)` 重新送审交付。");
             return sb.ToString();
         }
@@ -424,13 +443,29 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 执行要求（自动开发模式）");
         if (vcs.SupportsLocalCommit)
         {
-            sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
-            sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
+            if (vcs.UsesInPlaceWorkspace)
+            {
+                sb.AppendLine($"1. 本仓库体量较大，已自动启用**原地局部备份模式（串行执行与测试）**：工作目录为 `{worktreePath}`（已切至专属分支 `{branchName}`，原有脏改动已预备份、原有未跟踪文件已登记保护）。**请直接在当前目录修改、构建、测试，提交时请使用精准的 `git add <修改的文件>` + `git commit`（避免 `git add -A` 误提交无关的既有未跟踪文件，且严禁手动切换分支）。**");
+                sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
+            }
+            else
+            {
+                sb.AppendLine($"1. 你的专属开发目录是：`{worktreePath}`（分支：`{branchName}`）。**所有文件修改、构建、测试和 git 提交都必须在该 Worktree 目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件。**");
+                sb.AppendLine($"2. 严禁自行 `git merge {config.BaseBranch}` 或 `git push`。若该分支已有历史提交（例如重试恢复），请先运行 `git status` 与 `git log -n 5 --oneline` 检查已有进度，避免重复从零开发。");
+            }
         }
         else
         {
-            sb.AppendLine($"1. 你的专属隔离目录是：`{worktreePath}`（VCS 模式：{vcs.VcsKind}）。**所有文件修改、构建与测试都必须在该隔离目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件；无需执行 `git` 命令。**");
-            sb.AppendLine("2. 如需确认当前相对基线改了哪些文件，或遇到需要调整范围的情况，请调用 `board_manage_governance` 检查或申请扩范围。");
+            if (vcs.UsesInPlaceWorkspace)
+            {
+                sb.AppendLine($"1. 本仓库体量较大，已自动启用**原地受影响文件备份模式（串行执行与测试）**：工作目录为 `{worktreePath}`（VCS 模式：{vcs.VcsKind}；批准范围与参考文件已预先备份用于异常/取消回滚，无需执行 `git` 命令）。**请直接在当前目录内修改已批准范围的文件。**");
+                sb.AppendLine("2. 如需修改批准范围之外的文件，必须先调用 `board_manage_governance(action=\"request_expand\", ...)` 获批后再编辑，以便系统先备份新增受影响文件的原始版本。");
+            }
+            else
+            {
+                sb.AppendLine($"1. 你的专属隔离目录是：`{worktreePath}`（VCS 模式：{vcs.VcsKind}）。**所有文件修改、构建与测试都必须在该隔离目录内进行，严禁改动主目录 `{config.RepositoryRoot}` 中的文件；无需执行 `git` 命令。**");
+                sb.AppendLine("2. 如需确认当前相对基线改了哪些文件，或遇到需要调整范围的情况，请调用 `board_manage_governance` 检查或申请扩范围。");
+            }
         }
         sb.AppendLine($"3. **同步定位并更新受影响的旧测试**：修改既有系统的接口、规则、默认值或状态机时，必须先检索引用了被改符号的测试文件，同步修复或更新受影响的旧测试（区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，严禁靠删除测试或放宽断言绕过）。");
         string commitClause = vcs.SupportsLocalCommit ? "并提交 `git add` / `git commit` 确保工作区干净后" : "并自查修改无误后";

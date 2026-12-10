@@ -250,6 +250,10 @@ public sealed class MultiRepoMcpDispatcher
                 Enum_VcsKind? vcsKind = !string.IsNullOrWhiteSpace(rawVcsKind) && Enum.TryParse(rawVcsKind, true, out Enum_VcsKind parsedVcs)
                     ? parsedVcs
                     : null;
+                string? rawIsolationMode = McpJsonArgReader.GetString(args, "workspaceIsolationMode");
+                Enum_WorkspaceIsolationMode? workspaceIsolationMode = !string.IsNullOrWhiteSpace(rawIsolationMode) && Enum.TryParse(rawIsolationMode, true, out Enum_WorkspaceIsolationMode parsedIso)
+                    ? parsedIso
+                    : null;
                 string? rawScopeMode = McpJsonArgReader.GetString(args, "scopeEnforcement");
                 Enum_ScopeEnforcementMode? scopeEnforcement = !string.IsNullOrWhiteSpace(rawScopeMode) && Enum.TryParse(rawScopeMode, true, out Enum_ScopeEnforcementMode parsedScope)
                     ? parsedScope
@@ -279,7 +283,8 @@ public sealed class MultiRepoMcpDispatcher
                     scopeEnforcement: scopeEnforcement,
                     reviewPolicy: reviewPolicy,
                     allowAgentSelfExpandScope: allowAgentSelfExpandScope,
-                    defaultAllowedScopes: defaultAllowedScopes).ConfigureAwait(false);
+                    defaultAllowedScopes: defaultAllowedScopes,
+                    workspaceIsolationMode: workspaceIsolationMode).ConfigureAwait(false);
                 return new
                 {
                     repository = summary,
@@ -294,6 +299,10 @@ public sealed class MultiRepoMcpDispatcher
                 string? rawVcsKind = McpJsonArgReader.GetString(args, "vcsKind");
                 Enum_VcsKind? vcsKind = !string.IsNullOrWhiteSpace(rawVcsKind) && Enum.TryParse(rawVcsKind, true, out Enum_VcsKind parsedVcs)
                     ? parsedVcs
+                    : null;
+                string? rawIsolationMode = McpJsonArgReader.GetString(args, "workspaceIsolationMode");
+                Enum_WorkspaceIsolationMode? workspaceIsolationMode = !string.IsNullOrWhiteSpace(rawIsolationMode) && Enum.TryParse(rawIsolationMode, true, out Enum_WorkspaceIsolationMode parsedIso)
+                    ? parsedIso
                     : null;
                 string? rawScopeMode = McpJsonArgReader.GetString(args, "scopeEnforcement");
                 Enum_ScopeEnforcementMode? scopeEnforcement = !string.IsNullOrWhiteSpace(rawScopeMode) && Enum.TryParse(rawScopeMode, true, out Enum_ScopeEnforcementMode parsedScope)
@@ -320,7 +329,8 @@ public sealed class MultiRepoMcpDispatcher
                     reviewPolicy: reviewPolicy,
                     allowAgentSelfExpandScope: allowAgentSelfExpandScope,
                     defaultAllowedScopes: defaultAllowedScopes,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken,
+                    workspaceIsolationMode: workspaceIsolationMode).ConfigureAwait(false);
                 return new
                 {
                     repository = updated,

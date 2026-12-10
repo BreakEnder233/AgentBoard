@@ -776,6 +776,47 @@ public sealed class TaskBoardService
         return updated;
     }
 
+    public bool HasActiveInPlaceWorkspaceHolder(long? excludeTaskId, out long holderTaskId)
+    {
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            return HasActiveInPlaceWorkspaceHolder(allTasks, excludeTaskId, out holderTaskId);
+        }
+    }
+
+    private static bool HasActiveInPlaceWorkspaceHolder(
+        IReadOnlyList<TaskItem> allTasks,
+        long? excludeTaskId,
+        out long holderTaskId)
+    {
+        foreach (TaskItem other in allTasks)
+        {
+            if (excludeTaskId.HasValue && other.Id == excludeTaskId.Value)
+            {
+                continue;
+            }
+
+            if (TaskStateMachine.IsTerminal(other.Status))
+            {
+                continue;
+            }
+
+            bool isActiveWriteTask =
+                (other.ExecutionMode == Enum_ExecutionMode.AutoImplement &&
+                 other.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued) ||
+                !string.IsNullOrWhiteSpace(other.WorktreePath);
+            if (isActiveWriteTask)
+            {
+                holderTaskId = other.Id;
+                return true;
+            }
+        }
+
+        holderTaskId = 0;
+        return false;
+    }
+
     public TaskItem? TryClaimNextQueuedTask(Func<TaskItem, bool>? canDispatchTask = null)
     {
         if (_runtimeController.DispatchPaused)
@@ -794,6 +835,13 @@ public sealed class TaskBoardService
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             int activeCount = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
+            bool usesInPlaceWorkspace = _runtimeController.UsesInPlaceWorkspace;
+
+            bool CanDispatchWithInPlaceGate(TaskItem task) =>
+                (!usesInPlaceWorkspace ||
+                 task.ExecutionMode != Enum_ExecutionMode.AutoImplement ||
+                 !HasActiveInPlaceWorkspaceHolder(allTasks, task.Id, out _)) &&
+                (canDispatchTask is null || canDispatchTask(task));
 
             // 统筹父单收尾（已绑定原会话唤醒或有子单的 PlanOnly 收尾总单）不新开重型 Worktree/编译进程，
             // 只要全部前置与子单均已终结即可优先立即派发，不受开发并发槽位上限阻塞。
@@ -801,7 +849,7 @@ public sealed class TaskBoardService
                 .Where(task => task.Status == Enum_TaskStatus.Queued &&
                                IsPriorityWrapUpTask(task, allTasks) &&
                                AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
-                               (canDispatchTask is null || canDispatchTask(task)))
+                               CanDispatchWithInPlaceGate(task))
                 .OrderByDescending(task => task.Priority)
                 .ThenBy(task => task.Id)
                 .FirstOrDefault();
@@ -817,7 +865,7 @@ public sealed class TaskBoardService
                     .Where(task => task.Status == Enum_TaskStatus.Queued &&
                                    !IsPriorityWrapUpTask(task, allTasks) &&
                                    AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
-                                   (canDispatchTask is null || canDispatchTask(task)))
+                                   CanDispatchWithInPlaceGate(task))
                     .OrderByDescending(task => task.Priority)
                     .ThenBy(task => task.Id)
                     .FirstOrDefault();
@@ -887,6 +935,14 @@ public sealed class TaskBoardService
             {
                 throw new InvalidOperationException(
                     $"当前执行槽位已满（{activeCount}/{_runtimeController.EffectiveMaxConcurrency}），请等待空闲或调高运行槽上限后再试。");
+            }
+
+            if (_runtimeController.UsesInPlaceWorkspace &&
+                candidate.ExecutionMode == Enum_ExecutionMode.AutoImplement &&
+                HasActiveInPlaceWorkspaceHolder(allTasks, candidate.Id, out long holderId))
+            {
+                throw new InvalidOperationException(
+                    $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
             }
 
             if (canDispatchTask is not null && !canDispatchTask(candidate))

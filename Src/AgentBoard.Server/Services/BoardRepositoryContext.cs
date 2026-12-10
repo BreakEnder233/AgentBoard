@@ -142,6 +142,11 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         }
 
         TestQueueService.SetVcsProvider(VcsProvider);
+        VcsCapabilities initialVcsCaps = VcsProvider.Capabilities;
+        RuntimeController.SetWorkspaceIsolationState(
+            initialVcsCaps.EffectiveIsolationMode,
+            initialVcsCaps.UsesInPlaceWorkspace,
+            initialVcsCaps.IsolationModeReason);
 
         ModelCatalog = new ModelCatalogService(adapterRegistry, config, AdapterModelRepository, notifier);
         PromptProfileResolver = new AdapterPromptProfileResolver(adapterRegistry, BoardService);

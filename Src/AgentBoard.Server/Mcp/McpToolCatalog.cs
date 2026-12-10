@@ -1012,6 +1012,7 @@ public static class McpToolCatalog
                         activate = new { type = "boolean" },
                         requireWalkthrough = new { type = "boolean" },
                         vcsKind = new { type = "string", @enum = new[] { "Auto", "Git", "Svn", "Directory" } },
+                        workspaceIsolationMode = new { type = "string", @enum = new[] { "Auto", "Isolated", "InPlaceBackup" } },
                         scopeEnforcement = new { type = "string", @enum = new[] { "Off", "WarnOnly", "EnforceWhenDeclared", "RequireScope" } },
                         reviewPolicy = new { type = "string", @enum = new[] { "None", "Agent", "RequiredHuman" } },
                         allowAgentSelfExpandScope = new { type = "boolean" },

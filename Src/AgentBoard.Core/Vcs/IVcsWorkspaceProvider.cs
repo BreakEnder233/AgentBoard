@@ -28,4 +28,5 @@ public interface IVcsWorkspaceProvider
     Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken);
     Task HydrateExpandedScopesAsync(TaskItem task, IReadOnlyList<string> addedPaths, CancellationToken cancellationToken)
         => Task.CompletedTask;
+    void InvalidateIsolationModeCache() { }
 }

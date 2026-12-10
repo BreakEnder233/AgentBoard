@@ -5,7 +5,8 @@ import type {
   ReviewPolicy,
   ScopeEnforcementMode,
   UserBoardConfigPayload,
-  VcsKind
+  VcsKind,
+  WorkspaceIsolationMode
 } from '../types';
 
 function parseScopePatterns(raw: string): string[] {
@@ -18,6 +19,14 @@ function parseScopePatterns(raw: string): string[] {
 function renderVcsTag(vcsKind?: VcsKind): string {
   if (vcsKind === 'Svn') return '<span class="tag">SVN</span>';
   if (vcsKind === 'Directory') return '<span class="tag">目录</span>';
+  return '';
+}
+
+function renderIsolationTag(repo: BoardRepositorySummary): string {
+  if (repo.effectiveIsolationMode === 'InPlaceBackup') {
+    const title = repo.isolationModeReason || '仓库体量较大，已切换为原地受影响文件备份模式（串行执行与测试）';
+    return `<span class="tag tag-warn" title="${esc(title)}">原地备份</span>`;
+  }
   return '';
 }
 import { confirmAction, esc, showToast } from '../utils';
@@ -61,6 +70,7 @@ export function renderRepoSwitcherPopover(
             <span class="repo-switcher-name">${isActive ? '✓ ' : ''}${esc(repo.name)} <span class="text-muted" style="font-weight:400;">· ${esc(repo.baseBranch || 'main')}</span></span>
             <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
               ${renderVcsTag(repo.vcsKind)}
+              ${renderIsolationTag(repo)}
               ${(repo.defaultAllowedScopes?.length ?? 0) > 0 ? `<span class="tag" title="默认允许范围：${esc(repo.defaultAllowedScopes!.join(', '))}">限范围</span>` : ''}
               ${repo.requireWalkthroughByDefault ? '<span class="tag tag-warn" title="该仓库已开启强制 Walkthrough">需WT</span>' : ''}
               ${statusPill}
@@ -375,6 +385,7 @@ export function createRepoManagerModal(
                 <strong>${esc(repo.name)}</strong>
                 <span class="tag">${esc(repo.baseBranch || 'main')}</span>
                 ${renderVcsTag(repo.vcsKind)}
+                ${renderIsolationTag(repo)}
                 ${isActive ? '<span class="tag tag-hash">当前活跃</span>' : ''}
                 ${!repo.exists ? '<span class="tag tag-warn">目录不存在</span>' : ''}
                 ${repo.loadError ? `<span class="tag tag-warn" title="${esc(repo.loadError)}">异常</span>` : ''}
@@ -402,6 +413,14 @@ export function createRepoManagerModal(
                     <option value="RequireScope"${repo.scopeEnforcement === 'RequireScope' ? ' selected' : ''}>RequireScope（全员必须声明范围）</option>
                     <option value="WarnOnly"${repo.scopeEnforcement === 'WarnOnly' ? ' selected' : ''}>WarnOnly（仅警告不阻断）</option>
                     <option value="Off"${repo.scopeEnforcement === 'Off' ? ' selected' : ''}>Off（关闭范围校验）</option>
+                  </select>
+                </label>
+                <label class="field" style="flex:1;min-width:155px;font-size:11.5px;">
+                  <span>工作区隔离策略</span>
+                  <select data-mgr-isolation-mode="${esc(repo.id)}">
+                    <option value="Auto"${(repo.workspaceIsolationMode || 'Auto') === 'Auto' ? ' selected' : ''}>Auto（按体积自动选择 · 默认）</option>
+                    <option value="Isolated"${repo.workspaceIsolationMode === 'Isolated' ? ' selected' : ''}>Isolated（强制完整隔离）</option>
+                    <option value="InPlaceBackup"${repo.workspaceIsolationMode === 'InPlaceBackup' ? ' selected' : ''}>InPlaceBackup（原地备份 · 串行）</option>
                   </select>
                 </label>
               </div>
@@ -455,6 +474,14 @@ export function createRepoManagerModal(
                 <option value="Git">Git (Worktree)</option>
                 <option value="Svn">SVN (工作副本)</option>
                 <option value="Directory">Directory (纯目录)</option>
+              </select>
+            </label>
+            <label class="field" style="flex:1;">
+              <span>工作区隔离策略</span>
+              <select id="mgrIsolationMode">
+                <option value="Auto" selected>按体积自动 (Auto)</option>
+                <option value="Isolated">强制完整隔离 (Isolated)</option>
+                <option value="InPlaceBackup">原地备份 (InPlaceBackup)</option>
               </select>
             </label>
           </div>
@@ -538,6 +565,30 @@ export function createRepoManagerModal(
         }).catch(err => {
           sel.value = prevVal;
           showToast(`更新范围校验模式失败：${(err as Error).message}`);
+        }).finally(() => {
+          sel.disabled = false;
+        });
+      };
+    });
+
+    bodyEl.querySelectorAll<HTMLSelectElement>('[data-mgr-isolation-mode]').forEach(sel => {
+      const repoId = sel.dataset.mgrIsolationMode || '';
+      const initialVal = sel.value as WorkspaceIsolationMode;
+      sel.dataset.prev = initialVal;
+      sel.onchange = () => {
+        if (!repoId) return;
+        const nextVal = sel.value as WorkspaceIsolationMode;
+        const prevVal = (sel.dataset.prev || 'Auto') as WorkspaceIsolationMode;
+        sel.disabled = true;
+        void transport.updateRepositorySettings(repoId, { workspaceIsolationMode: nextVal }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          sel.dataset.prev = nextVal;
+          showToast(`已将「${res.repository.name}」隔离策略设为 ${nextVal}`);
+          await callbacks.onUserConfigUpdated();
+          await loadLatest(latestBoard);
+        }).catch(err => {
+          sel.value = prevVal;
+          showToast(`更新隔离策略失败：${(err as Error).message}`);
         }).finally(() => {
           sel.disabled = false;
         });
@@ -663,6 +714,7 @@ export function createRepoManagerModal(
       const name = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoName')!).value.trim();
       const baseBranch = (bodyEl.querySelector<HTMLInputElement>('#mgrRepoBranch')!).value.trim();
       const vcsKind = ((bodyEl.querySelector<HTMLSelectElement>('#mgrVcsKind')?.value || 'Auto') as VcsKind);
+      const workspaceIsolationMode = ((bodyEl.querySelector<HTMLSelectElement>('#mgrIsolationMode')?.value || 'Auto') as WorkspaceIsolationMode);
       const createDirectory = (bodyEl.querySelector<HTMLInputElement>('#mgrCreateDir')!).checked;
       const initializeGit = (bodyEl.querySelector<HTMLInputElement>('#mgrInitGit')!).checked || (createDirectory && (vcsKind === 'Auto' || vcsKind === 'Git'));
       const createInitialCommit = (bodyEl.querySelector<HTMLInputElement>('#mgrInitCommit')!).checked;
@@ -675,6 +727,7 @@ export function createRepoManagerModal(
         name: name || undefined,
         baseBranch: baseBranch || undefined,
         vcsKind,
+        workspaceIsolationMode,
         createDirectory,
         initializeGit,
         createInitialCommit,
