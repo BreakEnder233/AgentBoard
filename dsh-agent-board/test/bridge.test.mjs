@@ -180,6 +180,10 @@ test('bridge-routes: 鉴权拦截与全部 7 个桥接端点行为正确', async
     assert.equal(health.ok, true);
     assert.equal(health.models.length, 3);
     assert.equal(health.models[0].modelId, 'deepseek/deepseek-chat');
+    assert.ok(health.pluginVersion, 'health 应回报插件版本号');
+    assert.ok(health.pluginCodeHash, 'health 应回报插件代码指纹');
+    assert.ok(health.pluginLoadedAt, 'health 应回报插件加载时间');
+    assert.ok(health.statusSummary.includes(`v${health.pluginVersion}`), 'statusSummary 应包含插件版本号');
 
     // 2. POST /sessions（创建、只传 cwd、选模型、重命名、发 prompt）
     const createResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions`, {
@@ -354,6 +358,9 @@ test('board-registrar: 向 mock AgentBoard 注册并在首次失败后自动恢�
     assert.equal(receivedPath, '/api/adapters/deepseek-harness/register');
     assert.equal(receivedPayload.authToken, 'tok-abc');
     assert.equal(receivedPayload.baseUrl, 'http://127.0.0.1:3080/api/agent-board/bridge');
+    assert.ok(receivedPayload.pluginVersion, '注册请求应包含 pluginVersion');
+    assert.ok(receivedPayload.pluginCodeHash, '注册请求应包含 pluginCodeHash');
+    assert.ok(receivedPayload.pluginLoadedAt, '注册请求应包含 pluginLoadedAt');
 
     // 验证控制面 status 与 reconnect 处理器
     const controls = createControlRouteHandlers({
@@ -368,6 +375,9 @@ test('board-registrar: 向 mock AgentBoard 注册并在首次失败后自动恢�
       const st = await (await fetch(`${ctrlServer.baseUrl}/api/agent-board/status`)).json();
       assert.equal(st.registered, true);
       assert.equal(st.mcpRegistered, true);
+      assert.ok(st.pluginVersion, '/api/agent-board/status 应返回 pluginVersion');
+      assert.ok(st.pluginLoadedAt, '/api/agent-board/status 应返回 pluginLoadedAt');
+      assert.equal(typeof st.pendingRestart, 'boolean');
     } finally {
       await ctrlServer.close();
     }
@@ -857,5 +867,103 @@ test('cordis.patch.yml 与 client.js: 声明 dsh-mcp-client 且 sidebar.panellis
   assert.equal(renderedIcon.props.height, 16);
   assert.equal(renderedIcon.props.stroke, 'currentColor');
   assert.ok(!JSON.stringify(renderedIcon).includes('AgentBoard'), '图标组件内部不得重复绘制 AgentBoard 文字');
+});
+
+test('dsh-bridge: 严格契约（prompt/list 强校验 signal.throwIfAborted 且无 controller.state）全链路正常', async () => {
+  const sessions = new Map();
+  let seq = 1;
+  const signalChecks = { prompt: 0, list: 0 };
+
+  // 严格模拟真实 DSH sessionController：无 state() 方法，且 prompt/list 第一行就调 signal.throwIfAborted()
+  const strictController = {
+    async modelCatalog() {
+      return { groups: [] };
+    },
+    async create(args) {
+      const sessionId = `strict-${seq++}`;
+      sessions.set(sessionId, {
+        sessionId,
+        running: true,
+        updatedAt: 1796888000123,
+        cwd: args?.cwd || '',
+        projections: { values: { title: '' } },
+      });
+      return { sessionId };
+    },
+    async rename({ sessionId, title }) {
+      const row = sessions.get(sessionId);
+      if (row) row.projections.values.title = title;
+    },
+    async prompt(request, signal) {
+      signal.throwIfAborted();
+      signalChecks.prompt += 1;
+      const row = sessions.get(request.sessionId);
+      if (!row) {
+        const err = new Error(`session/not-found: ${request.sessionId}`);
+        err.code = 'session/not-found';
+        throw err;
+      }
+      row.lastPrompt = request.content?.[0]?.text || '';
+    },
+    async list(_filter, signal) {
+      signal.throwIfAborted();
+      signalChecks.list += 1;
+      return { items: Array.from(sessions.values()) };
+    },
+    async cancel({ sessionId }) {
+      const row = sessions.get(sessionId);
+      if (row) row.running = false;
+    },
+  };
+
+  const ctx = {
+    get: (k) => (k === 'sessionController' ? strictController : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const bridge = createDshBridge(ctx);
+
+  // 1. 开工创建会话并发送 prompt
+  const created = await bridge.createSession({
+    taskId: 99,
+    sessionTitle: '[#99][Dev] 修复信号校验',
+    prompt: '请执行工单 #99',
+  });
+  assert.equal(created.sessionId, 'strict-1');
+  assert.equal(signalChecks.prompt, 1);
+
+  // 2. 追发消息同样传入有效 AbortSignal
+  const sent = await bridge.sendPromptToSession('strict-1', '继续检查');
+  assert.equal(sent.accepted, true);
+  assert.equal(signalChecks.prompt, 2);
+
+  // 3. 无 controller.state() 时回退 list({}, signal)，正确转换数字 updatedAt 与运行态
+  const runningStatus = await bridge.getSessionStatus('strict-1');
+  assert.equal(runningStatus.runState, 'Running');
+  assert.equal(runningStatus.title, '[#99][Dev] 修复信号校验');
+  assert.equal(runningStatus.updateTimeUtc, new Date(1796888000123).toISOString());
+
+  await bridge.cancelSession('strict-1');
+  const idleStatus = await bridge.getSessionStatus('strict-1');
+  assert.equal(idleStatus.runState, 'Idle');
+
+  // 4. 不存在会话返回 404
+  await assert.rejects(
+    () => bridge.getSessionStatus('not-exist'),
+    (err) => err?.statusCode === 404,
+  );
+
+  // 5. listTaskSessions 与无缓存场景下 markSessionMerged 也能走 list({}, signal)
+  sessions.set('strict-ext', {
+    sessionId: 'strict-ext',
+    running: false,
+    updatedAt: 1796888001000,
+    projections: { values: { title: '[#99][Fix-1] 外部会话' } },
+  });
+  const listed = await bridge.listTaskSessions(99);
+  assert.deepEqual(listed.sessionIds.sort(), ['strict-1', 'strict-ext']);
+
+  const merged = await bridge.markSessionMerged('strict-ext', { taskId: 99 });
+  assert.equal(merged.title, '[已合入] [#99][Fix-1] 外部会话');
+  assert.ok(signalChecks.list >= 4);
 });
 

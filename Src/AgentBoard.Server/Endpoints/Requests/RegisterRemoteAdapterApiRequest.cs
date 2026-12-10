@@ -10,4 +10,8 @@ public sealed class RegisterRemoteAdapterApiRequest
     public string? AuthToken { get; init; }
     public string? OpenHintTemplate { get; init; }
     public List<RegisterRemoteAdapterModelItem>? Models { get; init; }
+    public string? PluginVersion { get; init; }
+    public string? PluginCodeHash { get; init; }
+    public string? PluginLoadedAt { get; init; }
+    public string? PluginBuildTime { get; init; }
 }

@@ -144,6 +144,69 @@ export function buildOpenHint(sessionId, template = DEFAULT_OPEN_HINT_TEMPLATE) 
 }
 
 /**
+ * 为桥接调用准备 AbortSignal：DSH 的 sessionController.prompt / list 把 signal 声明为必填，
+ * 传入 undefined 会在其内部 signal.throwIfAborted() 处抛 TypeError。
+ * 桥接层不承接上游取消，这里给一个不会取消的信号。
+ * @returns {AbortSignal}
+ */
+function createBridgeSignal() {
+  return new AbortController().signal;
+}
+
+/**
+ * 兼容 DSH 不同版本的 sessionController.list() 返回结构并提取数组项。
+ * @param {any} listed
+ * @returns {any[]}
+ */
+function extractSessionListItems(listed) {
+  if (Array.isArray(listed)) return listed;
+  if (Array.isArray(listed?.items)) return listed.items;
+  if (Array.isArray(listed?.sessions)) return listed.sessions;
+  return [];
+}
+
+/**
+ * 将数字毫秒时间戳或 ISO 字符串统一转换为 ISO-8601 字符串。
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+function normalizeTimestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return new Date(value).toISOString();
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value.trim();
+  }
+  return undefined;
+}
+
+/**
+ * 统一读取会话状态：优先调 state()，若当前 DSH 未提供 state 方法则回退到 list({}, signal)。
+ * @param {any} controller
+ * @param {string} sessionId
+ */
+async function readSessionState(controller, sessionId) {
+  if (typeof controller.state === 'function') {
+    return await controller.state({ sessionId });
+  }
+  if (typeof controller.list === 'function') {
+    const listed = await controller.list({}, createBridgeSignal());
+    const items = extractSessionListItems(listed);
+    const row = items.find((item) => item && String(item.sessionId || item.id || '').trim() === sessionId) || null;
+    if (!row) return null;
+    return {
+      running: Boolean(row.running),
+      title: row.projections?.values?.title || row.title,
+      updatedAt: normalizeTimestamp(row.updatedAt),
+      summary: row.summary,
+    };
+  }
+  const err = new Error('当前 DSH sessionController 不支持查询会话状态');
+  err.statusCode = 501;
+  throw err;
+}
+
+/**
  * 创建 DeepSeek Harness 运行时桥接服务。
  * @param {any} ctx
  * @param {{ openHintTemplate?: string }} [options]
@@ -288,7 +351,7 @@ export function createDshBridge(ctx, options = {}) {
         sessionId,
         mode: 'queue',
         content: [{ type: 'text', text: prompt }],
-      });
+      }, createBridgeSignal());
     }
 
     return {
@@ -313,7 +376,7 @@ export function createDshBridge(ctx, options = {}) {
 
     let state;
     try {
-      state = await controller.state({ sessionId: id });
+      state = await readSessionState(controller, id);
     } catch (err) {
       if (isSessionNotFoundError(err)) {
         const notFound = new Error(`会话不存在：${id}`);
@@ -337,7 +400,10 @@ export function createDshBridge(ctx, options = {}) {
       || id;
     const summary = state.summary
       || (state.running ? 'DeepSeek Harness 正在执行中' : 'DeepSeek Harness 空闲');
-    const updateTimeUtc = state.updatedAt || state.updateTimeUtc || cached?.updatedAt || new Date().toISOString();
+    const updateTimeUtc = normalizeTimestamp(state.updatedAt)
+      || normalizeTimestamp(state.updateTimeUtc)
+      || cached?.updatedAt
+      || new Date().toISOString();
 
     return {
       runState,
@@ -398,14 +464,8 @@ export function createDshBridge(ctx, options = {}) {
     const controller = getService(ctx, 'sessionController');
     if (key && controller && typeof controller.list === 'function') {
       try {
-        const listed = await controller.list({});
-        const items = Array.isArray(listed)
-          ? listed
-          : Array.isArray(listed?.items)
-            ? listed.items
-            : Array.isArray(listed?.sessions)
-              ? listed.sessions
-              : [];
+        const listed = await controller.list({}, createBridgeSignal());
+        const items = extractSessionListItems(listed);
         const needle = `[#${key}]`;
         for (const item of items) {
           if (!item || typeof item !== 'object') continue;
@@ -437,9 +497,9 @@ export function createDshBridge(ctx, options = {}) {
     if (!baseTitle && cached?.title) {
       baseTitle = cached.title;
     }
-    if (!baseTitle && controller && typeof controller.state === 'function') {
+    if (!baseTitle && controller) {
       try {
-        const st = await controller.state({ sessionId: id });
+        const st = await readSessionState(controller, id);
         baseTitle = String(st?.title || st?.projections?.values?.title || '').trim();
       } catch {
         // 忽略读取失败，退回默认标题
@@ -492,7 +552,7 @@ export function createDshBridge(ctx, options = {}) {
         sessionId: id,
         mode: 'queue',
         content: [{ type: 'text', text }],
-      });
+      }, createBridgeSignal());
     } catch (err) {
       if (isSessionNotFoundError(err)) {
         const notFound = new Error(`会话不存在：${id}`);

@@ -127,6 +127,10 @@ public static class AdapterApiEndpoints
                     AuthToken = string.IsNullOrWhiteSpace(request.AuthToken) ? null : request.AuthToken.Trim(),
                     OpenHintTemplate = string.IsNullOrWhiteSpace(request.OpenHintTemplate) ? null : request.OpenHintTemplate.Trim(),
                     Models = models,
+                    PluginVersion = NormalizeOptional(request.PluginVersion),
+                    PluginCodeHash = NormalizeOptional(request.PluginCodeHash),
+                    PluginLoadedAt = NormalizeOptional(request.PluginLoadedAt),
+                    PluginBuildTime = NormalizeOptional(request.PluginBuildTime),
                     RegisteredAtUtc = now,
                     LastSeenAtUtc = now
                 };
@@ -156,7 +160,11 @@ public static class AdapterApiEndpoints
                     baseUrl = snapshot.BaseUrl,
                     isAvailable = bridgeAdapter.IsAvailable,
                     statusSummary = bridgeAdapter.StatusSummary,
-                    modelCount = bridgeAdapter.GetBuiltInModels().Count
+                    modelCount = bridgeAdapter.GetBuiltInModels().Count,
+                    pluginVersion = snapshot.PluginVersion,
+                    pluginCodeHash = snapshot.PluginCodeHash,
+                    pluginLoadedAt = snapshot.PluginLoadedAt,
+                    pluginBuildTime = snapshot.PluginBuildTime
                 });
             }));
 
@@ -235,6 +243,9 @@ public static class AdapterApiEndpoints
             }
         };
     }
+
+    private static string? NormalizeOptional(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     private static List<AdapterModelOption> MapSubmittedModels(
         string adapterName,

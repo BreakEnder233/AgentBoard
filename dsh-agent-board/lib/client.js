@@ -172,6 +172,15 @@
             ? '桥接已连接'
             : '未连接 AgentBoard';
         const mcpBadge = resolveMcpBadge(status);
+        const versionLabel = status?.pluginVersion
+          ? `v${status.pluginVersion}${status?.pluginCodeHash ? ` #${status.pluginCodeHash}` : ''}`
+          : null;
+        const versionTitle = [
+          status?.pluginVersion ? `插件版本：${status.pluginVersion}` : '',
+          status?.pluginCodeHash ? `内存指纹：${status.pluginCodeHash}` : '',
+          status?.pluginLoadedAt ? `加载时间：${status.pluginLoadedAt}` : '',
+          status?.pluginBuildTime ? `文件时间：${status.pluginBuildTime}` : '',
+        ].filter(Boolean).join('\n');
 
         const baseUiUrl = resolveDocUrl('api/agent-board/ui/');
         const iframeSrc = frameSeq > 0 ? `${baseUiUrl}?_r=${frameSeq}` : baseUiUrl;
@@ -188,6 +197,18 @@
               h('span', { className: 'dab_dot', 'data-state': dotState }),
               h('span', { className: 'dab_title' }, 'AgentBoard'),
               h('span', { className: 'dab_badge' }, statusText),
+              versionLabel ? h('span', { className: 'dab_badge', title: versionTitle }, versionLabel) : null,
+              status?.pendingRestart
+                ? h(
+                    'span',
+                    {
+                      className: 'dab_badge',
+                      'data-state': 'warn',
+                      title: '检测到磁盘上的插件源码已更新，请完整重启 DeepSeek Harness Desktop 使新代码生效',
+                    },
+                    '代码已更新·待重启 DSH',
+                  )
+                : null,
               status?.serverUrl ? h('span', { className: 'dab_meta', title: status.serverUrl }, status.serverUrl) : null,
               typeof status?.modelCount === 'number'
                 ? h('span', { className: 'dab_badge' }, `模型 ${status.modelCount}`)

@@ -212,6 +212,46 @@ public sealed class RemoteBridgeHarnessAdapterTests : IDisposable
         Assert.Equal("m-refreshed", refreshed[0].ModelId);
     }
 
+    // 行为: AgentBoard/远程桥接插件版本与指纹随注册及探活透传展示
+    [Fact]
+    public async Task RemoteBridge_TracksPluginVersionAndCodeHash_FromRegistrationAndHealth()
+    {
+        StubHttpClientFactory factory = new(_ => JsonResponse(HttpStatusCode.OK, """
+            {
+              "ok": true,
+              "pluginVersion": "0.1.2",
+              "pluginCodeHash": "deadbeef",
+              "pluginLoadedAt": "2026-12-10T08:30:00.000Z",
+              "models": []
+            }
+            """));
+
+        RemoteBridgeHarnessAdapter adapter = new(
+            new RemoteBridgeRegistration
+            {
+                AdapterName = "deepseek-harness",
+                DisplayName = "DeepSeek Harness",
+                BaseUrl = "http://127.0.0.1:4321",
+                PluginVersion = "0.1.1",
+                PluginCodeHash = "12345678",
+                PluginLoadedAt = "2026-12-10T08:00:00.000Z"
+            },
+            factory,
+            initiallyAvailable: true);
+
+        Assert.Contains("v0.1.1", adapter.StatusSummary);
+        Assert.Contains("#12345678", adapter.StatusSummary);
+
+        HarnessProbeResult probe = await adapter.ProbeAsync(clearOnFailure: true, CancellationToken.None);
+        Assert.True(probe.Connected);
+        Assert.NotNull(probe.Details);
+        Assert.Contains("v0.1.2", probe.StatusSummary);
+        Assert.Contains("#deadbeef", probe.StatusSummary);
+        Assert.Equal("0.1.2", probe.Details["pluginVersion"]);
+        Assert.Equal("deadbeef", probe.Details["pluginCodeHash"]);
+        Assert.Equal("2026-12-10T08:30:00.000Z", probe.Details["pluginLoadedAt"]);
+    }
+
     private static HttpResponseMessage JsonResponse(HttpStatusCode statusCode, string json)
     {
         return new HttpResponseMessage(statusCode)

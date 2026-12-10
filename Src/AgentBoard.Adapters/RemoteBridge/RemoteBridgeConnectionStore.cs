@@ -116,6 +116,10 @@ public sealed class RemoteBridgeConnectionStore
                         AuthToken = string.IsNullOrWhiteSpace(item.AuthToken) ? null : item.AuthToken.Trim(),
                         OpenHintTemplate = string.IsNullOrWhiteSpace(item.OpenHintTemplate) ? null : item.OpenHintTemplate.Trim(),
                         Models = item.Models ?? [],
+                        PluginVersion = string.IsNullOrWhiteSpace(item.PluginVersion) ? null : item.PluginVersion.Trim(),
+                        PluginCodeHash = string.IsNullOrWhiteSpace(item.PluginCodeHash) ? null : item.PluginCodeHash.Trim(),
+                        PluginLoadedAt = string.IsNullOrWhiteSpace(item.PluginLoadedAt) ? null : item.PluginLoadedAt.Trim(),
+                        PluginBuildTime = string.IsNullOrWhiteSpace(item.PluginBuildTime) ? null : item.PluginBuildTime.Trim(),
                         RegisteredAtUtc = item.RegisteredAtUtc == default ? DateTimeOffset.UtcNow : item.RegisteredAtUtc,
                         LastSeenAtUtc = item.LastSeenAtUtc == default ? DateTimeOffset.UtcNow : item.LastSeenAtUtc
                     };

@@ -48,13 +48,17 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             AuthToken = string.IsNullOrWhiteSpace(registration.AuthToken) ? null : registration.AuthToken.Trim(),
             OpenHintTemplate = string.IsNullOrWhiteSpace(registration.OpenHintTemplate) ? null : registration.OpenHintTemplate.Trim(),
             Models = NormalizeModels(normalizedName, registration.Models),
+            PluginVersion = NormalizeOptional(registration.PluginVersion),
+            PluginCodeHash = NormalizeOptional(registration.PluginCodeHash),
+            PluginLoadedAt = NormalizeOptional(registration.PluginLoadedAt),
+            PluginBuildTime = NormalizeOptional(registration.PluginBuildTime),
             RegisteredAtUtc = registration.RegisteredAtUtc == default ? DateTimeOffset.UtcNow : registration.RegisteredAtUtc,
             LastSeenAtUtc = registration.LastSeenAtUtc == default ? DateTimeOffset.UtcNow : registration.LastSeenAtUtc
         };
         _cachedModels = _registration.Models.ToList();
         _isAvailable = initiallyAvailable;
         _statusSummary = initiallyAvailable
-            ? $"已连接远程插件（{_registration.BaseUrl}）"
+            ? FormatConnectedStatusSummary(_registration)
             : $"待检测远程插件连通性（{_registration.BaseUrl}）";
     }
 
@@ -116,6 +120,10 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 AuthToken = _registration.AuthToken,
                 OpenHintTemplate = _registration.OpenHintTemplate,
                 Models = _cachedModels.ToList(),
+                PluginVersion = _registration.PluginVersion,
+                PluginCodeHash = _registration.PluginCodeHash,
+                PluginLoadedAt = _registration.PluginLoadedAt,
+                PluginBuildTime = _registration.PluginBuildTime,
                 RegisteredAtUtc = _registration.RegisteredAtUtc,
                 LastSeenAtUtc = _registration.LastSeenAtUtc
             };
@@ -139,6 +147,10 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 AuthToken = string.IsNullOrWhiteSpace(registration.AuthToken) ? null : registration.AuthToken.Trim(),
                 OpenHintTemplate = string.IsNullOrWhiteSpace(registration.OpenHintTemplate) ? null : registration.OpenHintTemplate.Trim(),
                 Models = normalizedModels.Count > 0 ? normalizedModels : _cachedModels.ToList(),
+                PluginVersion = NormalizeOptional(registration.PluginVersion) ?? _registration.PluginVersion,
+                PluginCodeHash = NormalizeOptional(registration.PluginCodeHash) ?? _registration.PluginCodeHash,
+                PluginLoadedAt = NormalizeOptional(registration.PluginLoadedAt) ?? _registration.PluginLoadedAt,
+                PluginBuildTime = NormalizeOptional(registration.PluginBuildTime) ?? _registration.PluginBuildTime,
                 RegisteredAtUtc = _registration.RegisteredAtUtc,
                 LastSeenAtUtc = now
             };
@@ -150,7 +162,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
 
             _isAvailable = markAvailable;
             _statusSummary = markAvailable
-                ? $"已连接远程插件（{_registration.BaseUrl}）"
+                ? FormatConnectedStatusSummary(_registration)
                 : $"待检测远程插件连通性（{_registration.BaseUrl}）";
         }
     }
@@ -192,11 +204,14 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
 
             List<AdapterModelOption>? parsedModels = TryParseModelsFromJson(Name, body);
             string? remoteStatus = TryReadStringProperty(body, "statusSummary") ?? TryReadStringProperty(body, "message");
-            string okSummary = !string.IsNullOrWhiteSpace(remoteStatus)
-                ? remoteStatus
-                : $"已连接远程插件（{snapshot.BaseUrl}）";
+            string? remoteVersion = NormalizeOptional(TryReadStringProperty(body, "pluginVersion"));
+            string? remoteCodeHash = NormalizeOptional(TryReadStringProperty(body, "pluginCodeHash"));
+            string? remoteLoadedAt = NormalizeOptional(TryReadStringProperty(body, "pluginLoadedAt"));
+            string? remoteBuildTime = NormalizeOptional(TryReadStringProperty(body, "pluginBuildTime"));
 
+            string okSummary;
             int modelCount;
+            RemoteBridgeRegistration updatedSnapshot;
             lock (_stateLock)
             {
                 if (parsedModels is not null)
@@ -205,7 +220,6 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 }
 
                 _isAvailable = true;
-                _statusSummary = okSummary;
                 _registration = new RemoteBridgeRegistration
                 {
                     AdapterName = _registration.AdapterName,
@@ -214,10 +228,33 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                     AuthToken = _registration.AuthToken,
                     OpenHintTemplate = _registration.OpenHintTemplate,
                     Models = _cachedModels.ToList(),
+                    PluginVersion = remoteVersion ?? _registration.PluginVersion,
+                    PluginCodeHash = remoteCodeHash ?? _registration.PluginCodeHash,
+                    PluginLoadedAt = remoteLoadedAt ?? _registration.PluginLoadedAt,
+                    PluginBuildTime = remoteBuildTime ?? _registration.PluginBuildTime,
                     RegisteredAtUtc = _registration.RegisteredAtUtc,
                     LastSeenAtUtc = DateTimeOffset.UtcNow
                 };
+                okSummary = !string.IsNullOrWhiteSpace(remoteStatus)
+                    ? remoteStatus
+                    : FormatConnectedStatusSummary(_registration);
+                _statusSummary = okSummary;
                 modelCount = _cachedModels.Count;
+                updatedSnapshot = _registration;
+            }
+
+            Dictionary<string, string> details = new() { ["baseUrl"] = snapshot.BaseUrl };
+            if (!string.IsNullOrWhiteSpace(updatedSnapshot.PluginVersion))
+            {
+                details["pluginVersion"] = updatedSnapshot.PluginVersion;
+            }
+            if (!string.IsNullOrWhiteSpace(updatedSnapshot.PluginCodeHash))
+            {
+                details["pluginCodeHash"] = updatedSnapshot.PluginCodeHash;
+            }
+            if (!string.IsNullOrWhiteSpace(updatedSnapshot.PluginLoadedAt))
+            {
+                details["pluginLoadedAt"] = updatedSnapshot.PluginLoadedAt;
             }
 
             return new HarnessProbeResult
@@ -227,7 +264,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 StatusSummary = okSummary,
                 Message = okSummary,
                 SyncedModelCount = modelCount,
-                Details = new Dictionary<string, string> { ["baseUrl"] = snapshot.BaseUrl }
+                Details = details
             };
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -738,6 +775,25 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         return element.TryGetProperty(propertyName, out JsonElement prop) && prop.ValueKind == JsonValueKind.String
             ? prop.GetString()
             : null;
+    }
+
+    private static string? NormalizeOptional(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private static string FormatConnectedStatusSummary(RemoteBridgeRegistration registration)
+    {
+        List<string> versionParts = [];
+        if (!string.IsNullOrWhiteSpace(registration.PluginVersion))
+        {
+            versionParts.Add($"v{registration.PluginVersion}");
+        }
+        if (!string.IsNullOrWhiteSpace(registration.PluginCodeHash))
+        {
+            versionParts.Add($"#{registration.PluginCodeHash}");
+        }
+
+        string versionTag = versionParts.Count > 0 ? $"，{string.Join(" ", versionParts)}" : string.Empty;
+        return $"已连接远程插件（{registration.BaseUrl}{versionTag}）";
     }
 
     private static DateTimeOffset? TryParseTimestamp(string? raw)

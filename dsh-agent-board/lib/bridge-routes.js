@@ -1,5 +1,6 @@
 import { BRIDGE_PREFIX } from './config.js';
 import { isAuthorizedBearer, parseRequestUrl, readJsonBody, sendJson } from './http-utils.js';
+import { formatPluginTag, getLivePluginInfo } from './plugin-info.js';
 
 /**
  * 去除前缀得到桥接子路径（始终以 "/" 开头）。
@@ -22,6 +23,7 @@ function extractSubPath(pathname, prefix) {
  *   authToken: string,
  *   prefix?: string,
  *   getOrigin?: () => string,
+ *   getPluginInfo?: () => ReturnType<typeof getLivePluginInfo>,
  * }} options
  */
 export function createBridgeRouteHandler(options) {
@@ -30,6 +32,7 @@ export function createBridgeRouteHandler(options) {
     authToken,
     prefix = BRIDGE_PREFIX,
     getOrigin = () => 'http://127.0.0.1',
+    getPluginInfo = getLivePluginInfo,
   } = options;
 
   return async function handleBridgeRequest(req, res) {
@@ -46,9 +49,16 @@ export function createBridgeRouteHandler(options) {
       // 1. GET /health
       if (method === 'GET' && subPath === '/health') {
         const models = await bridge.listModels();
+        const pluginInfo = getPluginInfo() || {};
+        const tag = formatPluginTag(pluginInfo);
         sendJson(res, 200, {
           ok: true,
-          statusSummary: `已连接 DeepSeek Harness Desktop（${getOrigin()}，${models.length} 个模型）`,
+          statusSummary: `已连接 DeepSeek Harness Desktop（${getOrigin()}，${models.length} 个模型，${tag}）`,
+          pluginVersion: pluginInfo.pluginVersion ?? null,
+          pluginCodeHash: pluginInfo.codeHash ?? null,
+          pluginLoadedAt: pluginInfo.loadedAt ?? null,
+          pluginBuildTime: pluginInfo.buildTime ?? null,
+          pendingRestart: Boolean(pluginInfo.pendingRestart),
           models,
         });
         return;
@@ -141,11 +151,17 @@ export function createBridgeRouteHandler(options) {
  * 创建 /api/agent-board/status 与 /api/agent-board/reconnect 处理器。
  * @param {{ registrar: any, getMcpStatus: () => { registered: boolean, state?: string, mode?: string, url?: string, error: string | null } }} options
  */
-export function createControlRouteHandlers({ registrar, getMcpStatus }) {
+export function createControlRouteHandlers({ registrar, getMcpStatus, getPluginInfo = getLivePluginInfo }) {
   function buildSnapshot() {
     const reg = registrar.getStatus();
     const mcp = getMcpStatus();
+    const fallbackPlugin = getPluginInfo() || {};
     return {
+      pluginVersion: fallbackPlugin.pluginVersion ?? null,
+      pluginCodeHash: fallbackPlugin.codeHash ?? null,
+      pluginLoadedAt: fallbackPlugin.loadedAt ?? null,
+      pluginBuildTime: fallbackPlugin.buildTime ?? null,
+      pendingRestart: Boolean(fallbackPlugin.pendingRestart),
       ...reg,
       mcpRegistered: Boolean(mcp?.registered),
       mcpState: mcp?.state || (mcp?.registered ? 'connected' : 'unmounted'),

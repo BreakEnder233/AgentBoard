@@ -1,4 +1,5 @@
 import { DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_REGISTER_INTERVAL_MS } from './config.js';
+import { getLivePluginInfo } from './plugin-info.js';
 
 /**
  * 负责向本地 AgentBoard.Server 动态注册本机 DSH 桥接适配器，并定时保活重连。
@@ -10,6 +11,7 @@ import { DEFAULT_HTTP_TIMEOUT_MS, DEFAULT_REGISTER_INTERVAL_MS } from './config.
  *   authToken: string,
  *   openHintTemplate: string,
  *   getModels: () => Promise<Array<{ modelId: string, displayName: string, description?: string }>>,
+ *   getPluginInfo?: () => { pluginVersion?: string, codeHash?: string | null, buildTime?: string | null, loadedAt?: string, pendingRestart?: boolean },
  *   intervalMs?: number,
  *   timeoutMs?: number,
  *   fetchImpl?: typeof fetch,
@@ -25,6 +27,7 @@ export function createBoardRegistrar(options) {
     authToken,
     openHintTemplate,
     getModels,
+    getPluginInfo = getLivePluginInfo,
     intervalMs = DEFAULT_REGISTER_INTERVAL_MS,
     timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
     fetchImpl = globalThis.fetch,
@@ -72,6 +75,7 @@ export function createBoardRegistrar(options) {
       }
 
       const targetUrl = `${serverUrl}/api/adapters/${encodeURIComponent(adapterName)}/register`;
+      const pluginInfo = getPluginInfo() || {};
       const controller = new AbortController();
       const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -85,6 +89,10 @@ export function createBoardRegistrar(options) {
             authToken,
             openHintTemplate,
             models,
+            pluginVersion: pluginInfo.pluginVersion ?? null,
+            pluginCodeHash: pluginInfo.codeHash ?? null,
+            pluginLoadedAt: pluginInfo.loadedAt ?? null,
+            pluginBuildTime: pluginInfo.buildTime ?? null,
           }),
           signal: controller.signal,
         });
@@ -145,6 +153,7 @@ export function createBoardRegistrar(options) {
   }
 
   function getStatus() {
+    const pluginInfo = getPluginInfo() || {};
     return {
       serverUrl: state.serverUrl,
       adapterName: state.adapterName,
@@ -155,6 +164,11 @@ export function createBoardRegistrar(options) {
       lastError: state.lastError,
       bridgeBaseUrl: getBridgeBaseUrl(),
       modelCount: state.modelCount,
+      pluginVersion: pluginInfo.pluginVersion ?? null,
+      pluginCodeHash: pluginInfo.codeHash ?? null,
+      pluginLoadedAt: pluginInfo.loadedAt ?? null,
+      pluginBuildTime: pluginInfo.buildTime ?? null,
+      pendingRestart: Boolean(pluginInfo.pendingRestart),
     };
   }
 

@@ -12,6 +12,7 @@ import { createBridgeRouteHandler, createControlRouteHandlers } from './bridge-r
 import { createDshBridge } from './dsh-bridge.js';
 import { resolveWebServerOrigin } from './http-utils.js';
 import { createMcpStatusTracker } from './mcp-status.js';
+import { formatPluginTag } from './plugin-info.js';
 import { createUiProxyHandler } from './ui-proxy.js';
 
 export const name = PLUGIN_NAME;
@@ -95,7 +96,7 @@ export function apply(ctx) {
     logMessage(
       ctx,
       'info',
-      `[${PLUGIN_NAME}] 已挂载桥接路由 ${getBridgeBaseUrl()} 与看板代理 ${getOrigin()}${UI_PROXY_PREFIX}/`,
+      `[${PLUGIN_NAME}] (${formatPluginTag()}) 已挂载桥接路由 ${getBridgeBaseUrl()} 与看板代理 ${getOrigin()}${UI_PROXY_PREFIX}/`,
     );
 
     return () => {

@@ -13,6 +13,10 @@ public sealed class RemoteBridgeRegistration
     public string? AuthToken { get; init; }
     public string? OpenHintTemplate { get; init; }
     public List<AdapterModelOption> Models { get; init; } = [];
+    public string? PluginVersion { get; init; }
+    public string? PluginCodeHash { get; init; }
+    public string? PluginLoadedAt { get; init; }
+    public string? PluginBuildTime { get; init; }
     public DateTimeOffset RegisteredAtUtc { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset LastSeenAtUtc { get; init; } = DateTimeOffset.UtcNow;
 }
