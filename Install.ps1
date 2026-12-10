@@ -880,3 +880,6 @@ finally
         }
     }
 }
+
+$global:LASTEXITCODE = 0
+exit 0

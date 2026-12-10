@@ -782,3 +782,6 @@ else
     Write-Host "  版本联接    : $currentLink -> $releaseTargetDir" -ForegroundColor DarkGray
     Write-Host "  MCP 配置片段: $mcpSnippetPath" -ForegroundColor DarkGray
 }
+
+$global:LASTEXITCODE = 0
+exit 0
