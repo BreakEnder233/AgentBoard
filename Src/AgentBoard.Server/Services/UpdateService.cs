@@ -1672,7 +1672,7 @@ public sealed class UpdateService
             }
 
             string output = proc.StandardOutput.ReadToEnd();
-            if (!proc.WaitForExit(3000))
+            if (!proc.WaitForExit(5000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
                 return null;

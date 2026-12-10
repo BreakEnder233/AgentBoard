@@ -688,6 +688,7 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
 
         await RunGitAsync(runner, repoDir, ["config", "user.name", "AgentBoard Test"]);
         await RunGitAsync(runner, repoDir, ["config", "user.email", "test@agentboard.local"]);
+        await RunGitAsync(runner, repoDir, ["config", "core.autocrlf", "false"]);
     }
 
     private static Task<CommandExecutionResult> RunGitAsync(ProcessRunner runner, string workingDir, IReadOnlyList<string> args) =>

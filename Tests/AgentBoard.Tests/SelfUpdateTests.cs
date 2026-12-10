@@ -311,7 +311,7 @@ public sealed class SelfUpdateTests : IDisposable
         string localRepo = Path.Combine(_tempRoot, "local-repo");
 
         Directory.CreateDirectory(remoteBare);
-        RunGit(remoteBare, ["init", "--bare"]);
+        RunGit(remoteBare, ["init", "--bare", "-b", "main"]);
 
         // 在 seedClone 初始化 main 分支并推送到 bare remote
         Directory.CreateDirectory(seedClone);
@@ -325,7 +325,7 @@ public sealed class SelfUpdateTests : IDisposable
         RunGit(seedClone, ["push", "-u", "origin", "main"]);
 
         // 克隆到 localRepo
-        RunGit(_tempRoot, ["clone", remoteBare, localRepo]);
+        RunGit(_tempRoot, ["clone", "-c", "core.autocrlf=false", "-b", "main", remoteBare, localRepo]);
         ConfigureGitIdentity(localRepo);
 
         // 远端新增 1 个提交
@@ -646,6 +646,7 @@ public sealed class SelfUpdateTests : IDisposable
     {
         RunGit(repoDir, ["config", "user.email", "tester@agentboard.local"]);
         RunGit(repoDir, ["config", "user.name", "AgentBoard Tester"]);
+        RunGit(repoDir, ["config", "core.autocrlf", "false"]);
     }
 
     private static void RunGit(string workingDir, IReadOnlyList<string> args)

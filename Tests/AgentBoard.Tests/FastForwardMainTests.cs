@@ -41,7 +41,7 @@ public sealed class FastForwardMainTests : IDisposable
         string peerDir = Path.Combine(_rootDir, "peer");
 
         await RunGitAsync(_rootDir, ["init", "--bare", remoteDir]);
-        await RunGitAsync(_rootDir, ["clone", remoteDir, localDir]);
+        await RunGitAsync(_rootDir, ["clone", "-c", "core.autocrlf=false", remoteDir, localDir]);
         await ConfigureGitUserAsync(localDir);
 
         File.WriteAllText(Path.Combine(localDir, "README.md"), "v1\n");
@@ -52,7 +52,7 @@ public sealed class FastForwardMainTests : IDisposable
         await RunGitAsync(remoteDir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
 
         // 另一个克隆向远端推送新提交 v2
-        await RunGitAsync(_rootDir, ["clone", remoteDir, peerDir]);
+        await RunGitAsync(_rootDir, ["clone", "-c", "core.autocrlf=false", remoteDir, peerDir]);
         await ConfigureGitUserAsync(peerDir);
         File.WriteAllText(Path.Combine(peerDir, "README.md"), "v2-from-remote\n");
         await RunGitAsync(peerDir, ["add", "README.md"]);
@@ -104,6 +104,7 @@ public sealed class FastForwardMainTests : IDisposable
     {
         await RunGitAsync(repoDir, ["config", "user.name", "Tester"]);
         await RunGitAsync(repoDir, ["config", "user.email", "tester@example.com"]);
+        await RunGitAsync(repoDir, ["config", "core.autocrlf", "false"]);
     }
 
     private async Task<CommandExecutionResult> RunGitAsync(string workDir, IReadOnlyList<string> args)

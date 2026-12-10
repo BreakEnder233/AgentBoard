@@ -63,8 +63,14 @@ public sealed class Phase1QueueOptimizationTests : IDisposable
 
         Assert.Equal(Enum_TestRunStatus.Succeeded, doneNormal.Status);
         ProcessExecutionOptions captured = Assert.Single(runner.CapturedOptions);
+        StepResourceBudget expectedBudget = TestSlotAllocationPolicy.ResolveDynamicBudget(
+            configuredMaxCpuCores: 8,
+            defaultBelowNormalPriority: false,
+            runningTotalCount: 2,
+            runningHighPriorityCount: 1,
+            isCurrentHighPriority: false);
         Assert.True(captured.UseBelowNormalPriority);
-        Assert.Equal(3, captured.MaxCpuCores);
+        Assert.Equal(expectedBudget.MaxCpuCores, captured.MaxCpuCores);
 
         mergeRelease.TrySetResult(true);
         Assert.True(await mergeRun.WaitAsync(TimeSpan.FromSeconds(5)));

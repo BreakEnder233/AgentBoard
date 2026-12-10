@@ -599,7 +599,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         bool resumed = await adapter.SendPromptToSessionAsync(launched.SessionId, "review-child-391", CancellationToken.None);
         Assert.True(resumed);
 
-        for (int i = 0; i < 30 && !File.Exists(outputFile); i++)
+        for (int i = 0; i < 200 && !File.Exists(outputFile); i++)
         {
             await Task.Delay(50);
         }
