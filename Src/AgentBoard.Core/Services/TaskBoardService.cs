@@ -685,56 +685,155 @@ public sealed class TaskBoardService
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {root.Status}，不能撤销。");
             }
 
-            string cancelReason = string.IsNullOrWhiteSpace(reason) ? "用户主动撤销任务。" : reason.Trim();
+            string? trimmedReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
+            string cancelReason = trimmedReason ?? "用户主动撤销任务。";
             DateTimeOffset now = DateTimeOffset.UtcNow;
 
-            _repository.ExecuteInTransaction(() =>
+            Dictionary<long, List<TaskItem>> childrenByParent = [];
+            Dictionary<long, List<TaskItem>> dependentsByDep = [];
+            foreach (TaskItem item in allTasks)
             {
-                root.Status = Enum_TaskStatus.Cancelled;
-                root.LastError = cancelReason;
-                root.UpdatedAtUtc = now;
-                ClearWaitingFields(root);
-                _repository.UpdateTask(root);
-                _repository.RecordStageTransition(root.Id, root.Status, now, "撤销工单");
-                _repository.AppendEvent(root.Id, Enum_EventKind.Cancelled, cancelReason);
-                cancelledTasks.Add(root);
-
-                if (cascadePolicy == Enum_CancelCascadePolicy.CancelDependents)
+                if (item.ParentTaskId.HasValue)
                 {
-                    IReadOnlyList<long> descendants = DependencyGraphValidator.CollectTransitiveDependents(allTasks, root.Id);
-                    foreach (long childId in descendants)
+                    if (!childrenByParent.TryGetValue(item.ParentTaskId.Value, out List<TaskItem>? children))
                     {
-                        TaskItem child = taskById[childId];
-                        if (!TaskStateMachine.CanCancel(child.Status))
+                        children = [];
+                        childrenByParent[item.ParentTaskId.Value] = children;
+                    }
+                    children.Add(item);
+                }
+
+                foreach (long depId in item.DependencyIds)
+                {
+                    if (!dependentsByDep.TryGetValue(depId, out List<TaskItem>? dependents))
+                    {
+                        dependents = [];
+                        dependentsByDep[depId] = dependents;
+                    }
+                    dependents.Add(item);
+                }
+            }
+
+            // 收集全部待撤销工单（严格遵循同一撤销规则）：
+            // 1) 目标工单本身；
+            // 2) 任意被撤销父单下的全部递归子单（即使某中间层已终结，仍继续遍历其下未终结后代）；
+            // 3) 当 cascadePolicy == CancelDependents 时，任意被撤销工单的下游依赖工单（及其子树）一并连带撤销。
+            List<(TaskItem Task, string StageNote, string ErrorReason)> cancelPlan = [];
+            HashSet<long> plannedCancelIds = [root.Id];
+            HashSet<long> traversedSubtreeIds = [root.Id];
+            Queue<long> cancelQueue = new();
+            cancelQueue.Enqueue(root.Id);
+            cancelPlan.Add((root, "撤销工单", cancelReason));
+
+            void EnqueueSubtree(long cancelledAncestorId)
+            {
+                Queue<long> subQueue = new();
+                subQueue.Enqueue(cancelledAncestorId);
+                while (subQueue.Count > 0)
+                {
+                    long currentParentId = subQueue.Dequeue();
+                    if (!childrenByParent.TryGetValue(currentParentId, out List<TaskItem>? directChildren))
+                    {
+                        continue;
+                    }
+
+                    foreach (TaskItem sub in directChildren.OrderBy(c => c.Id))
+                    {
+                        if (traversedSubtreeIds.Add(sub.Id))
+                        {
+                            subQueue.Enqueue(sub.Id);
+                        }
+
+                        if (!TaskStateMachine.CanCancel(sub.Status) || !plannedCancelIds.Add(sub.Id))
                         {
                             continue;
                         }
 
-                        child.Status = Enum_TaskStatus.Cancelled;
-                        child.LastError = $"因前置工单 #{root.Id} 被撤销而连带取消。";
-                        child.UpdatedAtUtc = now;
-                        ClearWaitingFields(child);
-                        _repository.UpdateTask(child);
-                        _repository.RecordStageTransition(child.Id, child.Status, now, "级联撤销");
-                        _repository.AppendEvent(child.Id, Enum_EventKind.Cancelled, child.LastError);
-                        cancelledTasks.Add(child);
+                        bool directParentCancelled = plannedCancelIds.Contains(currentParentId);
+                        string parentRef = directParentCancelled
+                            ? $"父工单 #{currentParentId}"
+                            : $"上级父工单 #{cancelledAncestorId}";
+                        string subReason = trimmedReason is null
+                            ? $"因{parentRef}被撤销而连带取消。"
+                            : $"因{parentRef}被撤销而连带取消：{trimmedReason}";
+                        cancelPlan.Add((sub, "父单级联撤销", subReason));
+                        cancelQueue.Enqueue(sub.Id);
                     }
                 }
-                else if (cascadePolicy == Enum_CancelCascadePolicy.DetachDependents)
-                {
-                    foreach (TaskItem child in allTasks.Where(item => item.DependencyIds.Contains(root.Id)))
-                    {
-                        child.DependencyIds.Remove(root.Id);
-                        _repository.RemoveDependencyEdge(child.Id, root.Id);
-                        _repository.AppendEvent(child.Id, Enum_EventKind.SystemNotice, $"已移除被撤销的前置工单 #{root.Id}。");
+            }
 
-                        if (child.Status == Enum_TaskStatus.Blocked && AreAllDependenciesDone(child.DependencyIds, taskById))
+            while (cancelQueue.Count > 0)
+            {
+                long currentId = cancelQueue.Dequeue();
+                EnqueueSubtree(currentId);
+
+                if (cascadePolicy == Enum_CancelCascadePolicy.CancelDependents &&
+                    dependentsByDep.TryGetValue(currentId, out List<TaskItem>? dependents))
+                {
+                    foreach (TaskItem dep in dependents.OrderBy(d => d.Id))
+                    {
+                        if (!TaskStateMachine.CanCancel(dep.Status) || !plannedCancelIds.Add(dep.Id))
                         {
-                            child.Status = Enum_TaskStatus.Queued;
-                            child.UpdatedAtUtc = now;
-                            _repository.UpdateTask(child);
-                            _repository.RecordStageTransition(child.Id, child.Status, now, "解除前置阻塞进入排队");
-                            _repository.AppendEvent(child.Id, Enum_EventKind.StatusChanged, "所有前置依赖已解除或完成，进入排队就绪状态。");
+                            continue;
+                        }
+
+                        string depReason = $"因前置工单 #{currentId} 被撤销而连带取消。";
+                        cancelPlan.Add((dep, "级联撤销", depReason));
+                        cancelQueue.Enqueue(dep.Id);
+                    }
+                }
+            }
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                foreach (var (target, stageNote, errorReason) in cancelPlan)
+                {
+                    target.Status = Enum_TaskStatus.Cancelled;
+                    target.LastError = errorReason;
+                    target.UpdatedAtUtc = now;
+                    ClearWaitingFields(target);
+                    _repository.UpdateTask(target);
+                    _repository.RecordStageTransition(target.Id, target.Status, now, stageNote);
+                    _repository.AppendEvent(target.Id, Enum_EventKind.Cancelled, errorReason);
+                    cancelledTasks.Add(target);
+                }
+
+                if (cascadePolicy == Enum_CancelCascadePolicy.DetachDependents)
+                {
+                    HashSet<long> touchedDependentIds = [];
+                    foreach (TaskItem cancelled in cancelledTasks)
+                    {
+                        if (!dependentsByDep.TryGetValue(cancelled.Id, out List<TaskItem>? dependents))
+                        {
+                            continue;
+                        }
+
+                        foreach (TaskItem dep in dependents)
+                        {
+                            if (plannedCancelIds.Contains(dep.Id))
+                            {
+                                continue;
+                            }
+
+                            if (dep.DependencyIds.Remove(cancelled.Id))
+                            {
+                                _repository.RemoveDependencyEdge(dep.Id, cancelled.Id);
+                                _repository.AppendEvent(dep.Id, Enum_EventKind.SystemNotice, $"已移除被撤销的前置工单 #{cancelled.Id}。");
+                                touchedDependentIds.Add(dep.Id);
+                            }
+                        }
+                    }
+
+                    foreach (long depId in touchedDependentIds.OrderBy(id => id))
+                    {
+                        TaskItem dep = taskById[depId];
+                        if (dep.Status == Enum_TaskStatus.Blocked && AreAllDependenciesDone(dep.DependencyIds, taskById))
+                        {
+                            dep.Status = Enum_TaskStatus.Queued;
+                            dep.UpdatedAtUtc = now;
+                            _repository.UpdateTask(dep);
+                            _repository.RecordStageTransition(dep.Id, dep.Status, now, "解除前置阻塞进入排队");
+                            _repository.AppendEvent(dep.Id, Enum_EventKind.StatusChanged, "所有前置依赖已解除或完成，进入排队就绪状态。");
                         }
                     }
                 }

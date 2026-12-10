@@ -1024,78 +1024,86 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         CancellationToken cancellationToken)
     {
         EnsureAndAcquireInPlaceLock(task.Id);
-
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
-        string backupRoot = GetInPlaceBackupPath(task.Id);
-        CleanDirectoryIfExists(backupRoot);
-        Directory.CreateDirectory(backupRoot);
-
-        ScopePathMatcher.ScopeRuleSet ignoreRules = BuildEffectiveIgnoreRules();
-        List<string> preBackupPatterns = BuildPreBackupPatterns(task);
-        Dictionary<string, BaselineEntry> backedUpEntries = new(StringComparer.OrdinalIgnoreCase);
-
-        if (preBackupPatterns.Count > 0)
+        try
         {
-            ScopePathMatcher.ScopeRuleSet scopeRules = ScopePathMatcher.Compile(preBackupPatterns);
-            (List<ProbedFileInfo> scopeFiles, _) = RepositorySizeProber.ScanFiles(
+            string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+            string backupRoot = GetInPlaceBackupPath(task.Id);
+            CleanDirectoryIfExists(backupRoot);
+            Directory.CreateDirectory(backupRoot);
+
+            ScopePathMatcher.ScopeRuleSet ignoreRules = BuildEffectiveIgnoreRules();
+            List<string> preBackupPatterns = BuildPreBackupPatterns(task);
+            Dictionary<string, BaselineEntry> backedUpEntries = new(StringComparer.OrdinalIgnoreCase);
+
+            if (preBackupPatterns.Count > 0)
+            {
+                ScopePathMatcher.ScopeRuleSet scopeRules = ScopePathMatcher.Compile(preBackupPatterns);
+                (List<ProbedFileInfo> scopeFiles, _) = RepositorySizeProber.ScanFiles(
+                    repoRoot,
+                    ignoreRules,
+                    scopeRules,
+                    _config.SnapshotMaxFiles,
+                    _config.SnapshotMaxTotalBytes,
+                    throwOnLimit: false,
+                    cancellationToken);
+
+                CopyFilesToBackupMap(scopeFiles, backupRoot, backedUpEntries, cancellationToken);
+            }
+
+            (List<ProbedFileInfo> allFiles, bool statTruncated) = RepositorySizeProber.ScanFiles(
                 repoRoot,
                 ignoreRules,
-                scopeRules,
-                _config.SnapshotMaxFiles,
-                _config.SnapshotMaxTotalBytes,
+                scopeRules: null,
+                _config.InPlaceStatIndexMaxFiles,
+                long.MaxValue,
                 throwOnLimit: false,
                 cancellationToken);
 
-            CopyFilesToBackupMap(scopeFiles, backupRoot, backedUpEntries, cancellationToken);
-        }
-
-        (List<ProbedFileInfo> allFiles, bool statTruncated) = RepositorySizeProber.ScanFiles(
-            repoRoot,
-            ignoreRules,
-            scopeRules: null,
-            _config.InPlaceStatIndexMaxFiles,
-            long.MaxValue,
-            throwOnLimit: false,
-            cancellationToken);
-
-        Dictionary<string, StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ProbedFileInfo file in allFiles)
-        {
-            if (!backedUpEntries.ContainsKey(file.RelativePath))
+            Dictionary<string, StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
+            foreach (ProbedFileInfo file in allFiles)
             {
-                statIndex[file.RelativePath] = new StatIndexEntry
+                if (!backedUpEntries.ContainsKey(file.RelativePath))
                 {
-                    SizeBytes = file.SizeBytes,
-                    LastWriteTicksUtc = file.LastWriteTicksUtc
-                };
+                    statIndex[file.RelativePath] = new StatIndexEntry
+                    {
+                        SizeBytes = file.SizeBytes,
+                        LastWriteTicksUtc = file.LastWriteTicksUtc
+                    };
+                }
             }
+
+            string baselineId = BuildInPlaceBaselineId(probe);
+            BaselineManifest manifest = new()
+            {
+                BaselineId = baselineId,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+                IsInPlaceBackup = true,
+                BackupRootPath = backupRoot,
+                ScopedRoots = preBackupPatterns,
+                Entries = backedUpEntries,
+                StatIndex = statIndex,
+                StatIndexTruncated = statTruncated
+            };
+            SaveManifest(task.Id, manifest);
+
+            StartFileSystemWatcher(task.Id, repoRoot, ignoreRules);
+
+            return new VcsWorkspaceLease
+            {
+                WorkspacePath = repoRoot,
+                BaselineId = baselineId,
+                MetadataPath = GetManifestPath(task.Id),
+                IsInPlace = true,
+                BackupPath = backupRoot,
+                IsolationReason = probe.Reason
+            };
         }
-
-        string baselineId = BuildInPlaceBaselineId(probe);
-        BaselineManifest manifest = new()
+        catch
         {
-            BaselineId = baselineId,
-            CreatedAtUtc = DateTimeOffset.UtcNow,
-            IsInPlaceBackup = true,
-            BackupRootPath = backupRoot,
-            ScopedRoots = preBackupPatterns,
-            Entries = backedUpEntries,
-            StatIndex = statIndex,
-            StatIndexTruncated = statTruncated
-        };
-        SaveManifest(task.Id, manifest);
-
-        StartFileSystemWatcher(task.Id, repoRoot, ignoreRules);
-
-        return new VcsWorkspaceLease
-        {
-            WorkspacePath = repoRoot,
-            BaselineId = baselineId,
-            MetadataPath = GetManifestPath(task.Id),
-            IsInPlace = true,
-            BackupPath = backupRoot,
-            IsolationReason = probe.Reason
-        };
+            StopFileSystemWatcher(task.Id);
+            ReleaseInPlaceLockIfOwned(task.Id);
+            throw;
+        }
     }
 
     private void HydrateInPlaceExpandedScopes(
@@ -1603,7 +1611,11 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
                     }
 
                     string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(repoRoot, fullPath), allowTrailingSlash: false);
-                    if (!string.IsNullOrWhiteSpace(rel) && !ignoreRules.IsMatch(rel))
+                    if (!string.IsNullOrWhiteSpace(rel) &&
+                        !string.Equals(rel, ".", StringComparison.Ordinal) &&
+                        !string.Equals(rel, "..", StringComparison.Ordinal) &&
+                        !rel.StartsWith("../", StringComparison.Ordinal) &&
+                        !ignoreRules.IsMatch(rel))
                     {
                         dirtySet[rel] = 0;
                     }

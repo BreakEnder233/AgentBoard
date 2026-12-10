@@ -275,136 +275,143 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         CancellationToken cancellationToken)
     {
         EnsureAndAcquireInPlaceLock(task.Id);
-
-        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
-        string taskSnapshotDir = GetInPlaceTaskDir(task.Id);
-        string preExistingBackupDir = Path.Combine(taskSnapshotDir, "pre-existing");
-        string scopeBackupDir = Path.Combine(taskSnapshotDir, "scope-backup");
-        CleanDirectorySafe(preExistingBackupDir);
-        CleanDirectorySafe(scopeBackupDir);
-        Directory.CreateDirectory(preExistingBackupDir);
-        Directory.CreateDirectory(scopeBackupDir);
-
-        string? svnRev = await TryGetSvnRevisionAsync(cancellationToken).ConfigureAwait(false);
-        ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
-
-        Dictionary<string, SvnPreDirtyEntry> preExistingDirty = new(StringComparer.OrdinalIgnoreCase);
-        CommandExecutionResult? statusRes = await RunSvnSafeAsync(["status"], cancellationToken).ConfigureAwait(false);
-        if (statusRes is { Succeeded: true } && TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> statusEntries))
+        try
         {
-            foreach (SvnStatusEntry st in statusEntries)
-            {
-                string fullPath = ResolveSafeTargetPath(repoRoot, st.RelativePath);
-                if (File.Exists(fullPath))
-                {
-                    FileInfo fi = new(fullPath);
-                    string backupPath = Path.Combine(preExistingBackupDir, st.RelativePath.Replace('/', Path.DirectorySeparatorChar));
-                    string? parent = Path.GetDirectoryName(backupPath);
-                    if (!string.IsNullOrEmpty(parent))
-                    {
-                        Directory.CreateDirectory(parent);
-                    }
-                    File.Copy(fullPath, backupPath, overwrite: true);
-                    ClearReadOnlyAttribute(backupPath);
-                    File.SetLastWriteTimeUtc(backupPath, fi.LastWriteTimeUtc);
+            string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+            string taskSnapshotDir = GetInPlaceTaskDir(task.Id);
+            string preExistingBackupDir = Path.Combine(taskSnapshotDir, "pre-existing");
+            string scopeBackupDir = Path.Combine(taskSnapshotDir, "scope-backup");
+            CleanDirectorySafe(preExistingBackupDir);
+            CleanDirectorySafe(scopeBackupDir);
+            Directory.CreateDirectory(preExistingBackupDir);
+            Directory.CreateDirectory(scopeBackupDir);
 
-                    preExistingDirty[st.RelativePath] = new SvnPreDirtyEntry
-                    {
-                        RelativePath = st.RelativePath,
-                        StatusChar = st.StatusChar,
-                        ExistedOnDisk = true,
-                        SizeBytes = fi.Length,
-                        LastWriteTicksUtc = fi.LastWriteTimeUtc.Ticks,
-                        Sha256 = TaskGovernanceService.ComputeFileSha256(backupPath),
-                        BackupRelativePath = st.RelativePath
-                    };
-                }
-                else
+            string? svnRev = await TryGetSvnRevisionAsync(cancellationToken).ConfigureAwait(false);
+            ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
+
+            Dictionary<string, SvnPreDirtyEntry> preExistingDirty = new(StringComparer.OrdinalIgnoreCase);
+            CommandExecutionResult? statusRes = await RunSvnSafeAsync(["status"], cancellationToken).ConfigureAwait(false);
+            if (statusRes is { Succeeded: true } && TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> statusEntries))
+            {
+                foreach (SvnStatusEntry st in statusEntries)
                 {
-                    preExistingDirty[st.RelativePath] = new SvnPreDirtyEntry
+                    string fullPath = ResolveSafeTargetPath(repoRoot, st.RelativePath);
+                    if (File.Exists(fullPath))
                     {
-                        RelativePath = st.RelativePath,
-                        StatusChar = st.StatusChar,
-                        ExistedOnDisk = false
-                    };
+                        FileInfo fi = new(fullPath);
+                        string backupPath = Path.Combine(preExistingBackupDir, st.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+                        string? parent = Path.GetDirectoryName(backupPath);
+                        if (!string.IsNullOrEmpty(parent))
+                        {
+                            Directory.CreateDirectory(parent);
+                        }
+                        File.Copy(fullPath, backupPath, overwrite: true);
+                        ClearReadOnlyAttribute(backupPath);
+                        File.SetLastWriteTimeUtc(backupPath, fi.LastWriteTimeUtc);
+
+                        preExistingDirty[st.RelativePath] = new SvnPreDirtyEntry
+                        {
+                            RelativePath = st.RelativePath,
+                            StatusChar = st.StatusChar,
+                            ExistedOnDisk = true,
+                            SizeBytes = fi.Length,
+                            LastWriteTicksUtc = fi.LastWriteTimeUtc.Ticks,
+                            Sha256 = TaskGovernanceService.ComputeFileSha256(backupPath),
+                            BackupRelativePath = st.RelativePath
+                        };
+                    }
+                    else
+                    {
+                        preExistingDirty[st.RelativePath] = new SvnPreDirtyEntry
+                        {
+                            RelativePath = st.RelativePath,
+                            StatusChar = st.StatusChar,
+                            ExistedOnDisk = false
+                        };
+                    }
                 }
             }
-        }
 
-        List<string> preBackupPatterns = BuildPreBackupPatterns(task);
-        Dictionary<string, DirectorySnapshotWorkspaceProvider.BaselineEntry> scopeBackups = new(StringComparer.OrdinalIgnoreCase);
-        if (preBackupPatterns.Count > 0)
-        {
-            ScopePathMatcher.ScopeRuleSet scopeRules = ScopePathMatcher.Compile(preBackupPatterns);
-            (List<ProbedFileInfo> scopeFiles, _) = RepositorySizeProber.ScanFiles(
+            List<string> preBackupPatterns = BuildPreBackupPatterns(task);
+            Dictionary<string, DirectorySnapshotWorkspaceProvider.BaselineEntry> scopeBackups = new(StringComparer.OrdinalIgnoreCase);
+            if (preBackupPatterns.Count > 0)
+            {
+                ScopePathMatcher.ScopeRuleSet scopeRules = ScopePathMatcher.Compile(preBackupPatterns);
+                (List<ProbedFileInfo> scopeFiles, _) = RepositorySizeProber.ScanFiles(
+                    repoRoot,
+                    ignoreRules,
+                    scopeRules,
+                    _config.SnapshotMaxFiles,
+                    _config.SnapshotMaxTotalBytes,
+                    throwOnLimit: false,
+                    cancellationToken);
+
+                List<ProbedFileInfo> nonDirtyScopeFiles = scopeFiles
+                    .Where(f => !preExistingDirty.ContainsKey(f.RelativePath))
+                    .ToList();
+                CopyFilesToBackupMap(nonDirtyScopeFiles, scopeBackupDir, scopeBackups, cancellationToken);
+            }
+
+            (List<ProbedFileInfo> allFiles, bool statTruncated) = RepositorySizeProber.ScanFiles(
                 repoRoot,
                 ignoreRules,
-                scopeRules,
-                _config.SnapshotMaxFiles,
-                _config.SnapshotMaxTotalBytes,
+                scopeRules: null,
+                _config.InPlaceStatIndexMaxFiles,
+                long.MaxValue,
                 throwOnLimit: false,
                 cancellationToken);
 
-            List<ProbedFileInfo> nonDirtyScopeFiles = scopeFiles
-                .Where(f => !preExistingDirty.ContainsKey(f.RelativePath))
-                .ToList();
-            CopyFilesToBackupMap(nonDirtyScopeFiles, scopeBackupDir, scopeBackups, cancellationToken);
-        }
-
-        (List<ProbedFileInfo> allFiles, bool statTruncated) = RepositorySizeProber.ScanFiles(
-            repoRoot,
-            ignoreRules,
-            scopeRules: null,
-            _config.InPlaceStatIndexMaxFiles,
-            long.MaxValue,
-            throwOnLimit: false,
-            cancellationToken);
-
-        Dictionary<string, DirectorySnapshotWorkspaceProvider.StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ProbedFileInfo file in allFiles)
-        {
-            if (!preExistingDirty.ContainsKey(file.RelativePath) && !scopeBackups.ContainsKey(file.RelativePath))
+            Dictionary<string, DirectorySnapshotWorkspaceProvider.StatIndexEntry> statIndex = new(StringComparer.OrdinalIgnoreCase);
+            foreach (ProbedFileInfo file in allFiles)
             {
-                statIndex[file.RelativePath] = new DirectorySnapshotWorkspaceProvider.StatIndexEntry
+                if (!preExistingDirty.ContainsKey(file.RelativePath) && !scopeBackups.ContainsKey(file.RelativePath))
                 {
-                    SizeBytes = file.SizeBytes,
-                    LastWriteTicksUtc = file.LastWriteTicksUtc
-                };
+                    statIndex[file.RelativePath] = new DirectorySnapshotWorkspaceProvider.StatIndexEntry
+                    {
+                        SizeBytes = file.SizeBytes,
+                        LastWriteTicksUtc = file.LastWriteTicksUtc
+                    };
+                }
             }
+
+            string statusDigest = preExistingDirty.Count == 0
+                ? "clean"
+                : TaskGovernanceService.ComputeBytesSha256(
+                    Encoding.UTF8.GetBytes(string.Join('\n', preExistingDirty.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))))[..8];
+            string baselineId = string.IsNullOrWhiteSpace(svnRev)
+                ? $"svn-inplace:{statusDigest}"
+                : $"r{svnRev}:inplace:{statusDigest}";
+
+            SvnInPlaceManifest manifest = new()
+            {
+                BaselineId = baselineId,
+                SvnRevision = svnRev,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+                PreExistingBackupRootPath = preExistingBackupDir,
+                ScopeBackupRootPath = scopeBackupDir,
+                ScopedRoots = preBackupPatterns,
+                PreExistingDirty = preExistingDirty,
+                ScopeBackups = scopeBackups,
+                StatIndex = statIndex,
+                StatIndexTruncated = statTruncated
+            };
+            SaveInPlaceManifest(task.Id, manifest);
+
+            return new VcsWorkspaceLease
+            {
+                WorkspacePath = repoRoot,
+                BaselineId = baselineId,
+                MetadataPath = GetInPlaceManifestPath(task.Id),
+                IsInPlace = true,
+                BackupPath = taskSnapshotDir,
+                IsolationReason = probe.Reason
+            };
         }
-
-        string statusDigest = preExistingDirty.Count == 0
-            ? "clean"
-            : TaskGovernanceService.ComputeBytesSha256(
-                Encoding.UTF8.GetBytes(string.Join('\n', preExistingDirty.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))))[..8];
-        string baselineId = string.IsNullOrWhiteSpace(svnRev)
-            ? $"svn-inplace:{statusDigest}"
-            : $"r{svnRev}:inplace:{statusDigest}";
-
-        SvnInPlaceManifest manifest = new()
+        catch
         {
-            BaselineId = baselineId,
-            SvnRevision = svnRev,
-            CreatedAtUtc = DateTimeOffset.UtcNow,
-            PreExistingBackupRootPath = preExistingBackupDir,
-            ScopeBackupRootPath = scopeBackupDir,
-            ScopedRoots = preBackupPatterns,
-            PreExistingDirty = preExistingDirty,
-            ScopeBackups = scopeBackups,
-            StatIndex = statIndex,
-            StatIndexTruncated = statTruncated
-        };
-        SaveInPlaceManifest(task.Id, manifest);
-
-        return new VcsWorkspaceLease
-        {
-            WorkspacePath = repoRoot,
-            BaselineId = baselineId,
-            MetadataPath = GetInPlaceManifestPath(task.Id),
-            IsInPlace = true,
-            BackupPath = taskSnapshotDir,
-            IsolationReason = probe.Reason
-        };
+            ReleaseInPlaceLock(task.Id);
+            throw;
+        }
     }
 
     private void HydrateInPlaceExpandedScopes(
@@ -1259,6 +1266,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
             if (rawLine.StartsWith("Summary of conflicts", StringComparison.OrdinalIgnoreCase) ||
                 rawLine.StartsWith("---", StringComparison.Ordinal) ||
                 rawLine.StartsWith(">", StringComparison.Ordinal) ||
+                rawLine.StartsWith("Performing status on external item", StringComparison.OrdinalIgnoreCase) ||
+                rawLine.StartsWith("Status against revision:", StringComparison.OrdinalIgnoreCase) ||
                 rawLine.StartsWith("  Text conflicts:", StringComparison.OrdinalIgnoreCase) ||
                 rawLine.StartsWith("  Tree conflicts:", StringComparison.OrdinalIgnoreCase) ||
                 rawLine.StartsWith("  Property conflicts:", StringComparison.OrdinalIgnoreCase))
@@ -1288,32 +1297,41 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
             }
 
             sawAnyStatusLine = true;
+            if (col0 == 'X')
+            {
+                // svn:externals 定义目录本身不作为本仓文件改动项。
+                continue;
+            }
+
             string relRaw = rawLine[8..].Trim();
-            string norm = ScopePathMatcher.NormalizePath(relRaw, allowTrailingSlash: false);
-            if (string.IsNullOrWhiteSpace(norm) || ignoreRules.IsMatch(norm))
+            if (!TryNormalizeRepoRelativePath(repoRoot, relRaw, out string norm, out string fullPath) ||
+                ignoreRules.IsMatch(norm))
             {
                 continue;
             }
 
-            string fullPath = Path.Combine(repoRoot, norm.Replace('/', Path.DirectorySeparatorChar));
-            if (col0 == '?' && Directory.Exists(fullPath))
+            if (Directory.Exists(fullPath))
             {
-                ScopePathMatcher.ScopeRuleSet subRules = ScopePathMatcher.Compile([norm.EndsWith('/') ? norm : $"{norm}/"]);
-                (List<ProbedFileInfo> subFiles, _) = RepositorySizeProber.ScanFiles(
-                    repoRoot,
-                    ignoreRules,
-                    subRules,
-                    int.MaxValue,
-                    long.MaxValue,
-                    throwOnLimit: false,
-                    CancellationToken.None);
-                foreach (ProbedFileInfo f in subFiles)
+                if (col0 == '?')
                 {
-                    if (seen.Add(f.RelativePath))
+                    ScopePathMatcher.ScopeRuleSet subRules = ScopePathMatcher.Compile([norm.EndsWith('/') ? norm : $"{norm}/"]);
+                    (List<ProbedFileInfo> subFiles, _) = RepositorySizeProber.ScanFiles(
+                        repoRoot,
+                        ignoreRules,
+                        subRules,
+                        int.MaxValue,
+                        long.MaxValue,
+                        throwOnLimit: false,
+                        CancellationToken.None);
+                    foreach (ProbedFileInfo f in subFiles)
                     {
-                        entries.Add(new SvnStatusEntry('?', f.RelativePath));
+                        if (seen.Add(f.RelativePath))
+                        {
+                            entries.Add(new SvnStatusEntry('?', f.RelativePath));
+                        }
                     }
                 }
+                // 目录本身（例如目录属性修改 ` M      src` 或新增目录 `A       src/newdir`）不是文件，其下文件由各自状态行追踪。
                 continue;
             }
 
@@ -1323,6 +1341,61 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
             }
         }
 
+        return true;
+    }
+
+    private static bool TryNormalizeRepoRelativePath(
+        string repoRoot,
+        string rawPath,
+        out string normalizedRelative,
+        out string fullPath)
+    {
+        normalizedRelative = string.Empty;
+        fullPath = string.Empty;
+
+        string trimmed = rawPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        string fullRoot = Path.GetFullPath(repoRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string rootPrefix = fullRoot + Path.DirectorySeparatorChar;
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        string candidateFull;
+        try
+        {
+            string osPath = trimmed.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+            candidateFull = Path.IsPathRooted(osPath)
+                ? Path.GetFullPath(osPath)
+                : Path.GetFullPath(Path.Combine(fullRoot, osPath));
+        }
+        catch
+        {
+            return false;
+        }
+
+        // 仓库根目录本身（例如 ` M      .` 的属性修改）或越出仓库根的路径不作为文件项追踪。
+        if (!candidateFull.StartsWith(rootPrefix, cmp))
+        {
+            return false;
+        }
+
+        string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullRoot, candidateFull), allowTrailingSlash: false);
+        if (string.IsNullOrWhiteSpace(rel) ||
+            string.Equals(rel, ".", StringComparison.Ordinal) ||
+            string.Equals(rel, "..", StringComparison.Ordinal) ||
+            rel.StartsWith("../", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        normalizedRelative = rel;
+        fullPath = candidateFull;
         return true;
     }
 

@@ -570,7 +570,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_cancel_task",
-                description = "撤销未完成工单并处理下游依赖。",
+                description = "撤销未完成工单（父单将按相同规则连带撤销其下全部未终结子单）并处理下游依赖。",
                 inputSchema = new
                 {
                     type = "object",

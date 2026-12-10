@@ -325,6 +325,65 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
     }
 
     [Fact]
+    public async Task Svn_InPlaceBackup_IgnoresRootDotPropertyChanges_DirectoryEntries_AndExternals_DuringIsolateAndCapture()
+    {
+        string svnRepo = Path.Combine(_rootDir, "svn-root-dot");
+        string dataDir = Path.Combine(_rootDir, "svn-root-dot-data");
+        string wtDir = Path.Combine(_rootDir, "svn-root-dot-wt");
+        Directory.CreateDirectory(Path.Combine(svnRepo, ".svn"));
+        Directory.CreateDirectory(Path.Combine(svnRepo, "src"));
+        Directory.CreateDirectory(Path.Combine(svnRepo, "externals", "lib"));
+        Directory.CreateDirectory(Path.Combine(svnRepo, "assets"));
+
+        File.WriteAllText(Path.Combine(svnRepo, "src", "clean.txt"), "clean-v0\n", Encoding.UTF8);
+        File.WriteAllBytes(Path.Combine(svnRepo, "assets", "big.pak"), new byte[10_000]);
+
+        FakeSvnCliRunner fakeSvn = new();
+        // 模拟真实 SVN 工作副本常见的根目录属性变更（` M      .`）、目录属性变更、svn:externals 与状态摘要行
+        fakeSvn.ExtraRawStatusLines.AddRange([
+            " M      .",
+            " M      src",
+            "X       externals/lib",
+            "Performing status on external item at 'externals/lib':",
+            "Status against revision: 42"
+        ]);
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryRoot = svnRepo,
+            DataDirectory = dataDir,
+            WorktreeRoot = wtDir,
+            VcsKind = Enum_VcsKind.Svn,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.Auto,
+            SnapshotMaxFiles = 100,
+            SnapshotMaxTotalBytes = 2048,
+            SvnAutoCommit = false
+        };
+
+        SvnWorkspaceProvider svnProvider = new(cfg, fakeSvn);
+        TaskItem task = new() { Id = 11, Title = "SVN 根目录点号状态容错", AllowedScopes = ["src/"], ExecutionMode = Enum_ExecutionMode.AutoImplement };
+
+        // 派发隔离不应因 ` M      .` 抛出 `范围路径不允许包含 '.' 或 '..' 目录穿越段：.`
+        VcsWorkspaceLease lease = await svnProvider.IsolateAsync(task, CancellationToken.None);
+        Assert.True(lease.IsInPlace);
+        task.WorktreePath = lease.WorkspacePath;
+
+        // 仅修改合法文件，`.`、目录项 `src` 与外部项 `externals/lib` 均不得混入候选改动集
+        File.WriteAllText(Path.Combine(svnRepo, "src", "clean.txt"), "clean-v1\n", Encoding.UTF8);
+        fakeSvn.DirtyStatuses["src/clean.txt"] = 'M';
+
+        VcsCandidateSnapshot candidate = await svnProvider.CaptureCandidateAsync(task, CancellationToken.None);
+        Assert.Single(candidate.ChangedPaths);
+        Assert.Contains("src/clean.txt", candidate.ChangedPaths);
+        Assert.DoesNotContain(".", candidate.ChangedPaths);
+        Assert.DoesNotContain("src", candidate.ChangedPaths);
+        Assert.DoesNotContain("externals/lib", candidate.ChangedPaths);
+
+        VcsApplyResult applyRes = await svnProvider.ApplyToBaselineAsync(task, candidate, null, CancellationToken.None);
+        Assert.True(applyRes.Succeeded);
+    }
+
+    [Fact]
     public async Task Git_AutoOversized_SwitchesToInPlaceBackup_NoWorktreeOrMergeSlot_PreservesPreDirtyAndUntracked_MergesAndRollsBack()
     {
         string repoDir = Path.Combine(_rootDir, "git-large");
@@ -655,6 +714,7 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
         private int _rev = 42;
         public List<string> Commands { get; } = [];
         public Dictionary<string, char> DirtyStatuses { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> ExtraRawStatusLines { get; } = [];
 
         public Task<CommandExecutionResult> RunAsync(
             string fileName,
@@ -674,6 +734,10 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
             if (arguments.Count >= 1 && arguments[0] == "status")
             {
                 StringBuilder sb = new();
+                foreach (string rawLine in ExtraRawStatusLines)
+                {
+                    sb.AppendLine(rawLine);
+                }
                 foreach ((string path, char status) in DirtyStatuses)
                 {
                     sb.Append(status).Append("       ").AppendLine(path);

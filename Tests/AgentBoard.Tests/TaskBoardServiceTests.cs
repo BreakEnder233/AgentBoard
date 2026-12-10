@@ -160,4 +160,81 @@ public sealed class TaskBoardServiceTests : IDisposable
         Assert.Throws<InvalidOperationException>(() =>
             _service.CancelTask(planTask.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked));
     }
+
+    [Fact]
+    public void CancelTask_ParentTask_CascadesToAllRecursiveSubtasks_WithConsistentDependencyRules()
+    {
+        // 场景 1：KeepDependentsBlocked — 父单撤销连带撤销全部未终结子单与跨已终结中间层的孙单，已完成子单保持 Done，外部下游保持 Blocked
+        TaskItem parent1 = _service.CreateTask(new CreateTaskRequest { Title = "父单1", PublishImmediately = false });
+        TaskItem subActive = _service.CreateTask(new CreateTaskRequest { Title = "活跃子单", ParentTaskId = parent1.Id, PublishImmediately = true });
+        TaskItem grandChildActive = _service.CreateTask(new CreateTaskRequest { Title = "活跃孙单", ParentTaskId = subActive.Id, PublishImmediately = true });
+        TaskItem subDone = _service.CreateTask(new CreateTaskRequest { Title = "已完成子单", ParentTaskId = parent1.Id, PublishImmediately = true });
+        TaskItem grandChildUnderDone = _service.CreateTask(new CreateTaskRequest { Title = "已完成子单下的活跃孙单", ParentTaskId = subDone.Id, PublishImmediately = true });
+        TaskItem externalBlocked = _service.CreateTask(new CreateTaskRequest
+        {
+            Title = "依赖子单的外部工单",
+            DependencyIds = [subActive.Id],
+            PublishImmediately = true
+        });
+
+        TaskItem? claimedDone = _service.TryClaimNextQueuedTask(t => t.Id == subDone.Id);
+        Assert.Equal(subDone.Id, claimedDone!.Id);
+        _service.MarkCompletedManually(subDone.Id, "done-hash", "已完成", autoDetected: false);
+
+        IReadOnlyList<TaskItem> cancelled1 = _service.CancelTask(parent1.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, "需求取消");
+        Assert.Equal(4, cancelled1.Count);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(parent1.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(subActive.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(grandChildActive.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Done, _service.GetTaskDetail(subDone.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(grandChildUnderDone.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Blocked, _service.GetTaskDetail(externalBlocked.Id)!.Task.Status);
+
+        // 场景 2：DetachDependents — 父单及全部子单撤销后，子单间的依赖不回弹排队，外部同时依赖父单与子单的工单被统一解除阻塞进入 Queued
+        TaskItem parent2 = _service.CreateTask(new CreateTaskRequest { Title = "父单2", PublishImmediately = false });
+        TaskItem subA = _service.CreateTask(new CreateTaskRequest { Title = "子单A", ParentTaskId = parent2.Id, PublishImmediately = true });
+        TaskItem subB = _service.CreateTask(new CreateTaskRequest
+        {
+            Title = "依赖子单A的子单B",
+            ParentTaskId = parent2.Id,
+            DependencyIds = [subA.Id],
+            PublishImmediately = true
+        });
+        TaskItem externalMultiDep = _service.CreateTask(new CreateTaskRequest
+        {
+            Title = "同时依赖父单2与子单A的外部工单",
+            DependencyIds = [parent2.Id, subA.Id],
+            PublishImmediately = true
+        });
+
+        IReadOnlyList<TaskItem> cancelled2 = _service.CancelTask(parent2.Id, Enum_CancelCascadePolicy.DetachDependents, "作废");
+        Assert.Equal(3, cancelled2.Count);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(parent2.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(subA.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(subB.Id)!.Task.Status);
+        TaskItem detachedExternal = _service.GetTaskDetail(externalMultiDep.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Queued, detachedExternal.Status);
+        Assert.Empty(detachedExternal.DependencyIds);
+
+        // 场景 3：CancelDependents — 撤销上游工单连带取消下游父单时，下游父单的子单也必须按相同规则一并撤销
+        TaskItem upstream = _service.CreateTask(new CreateTaskRequest { Title = "上游工单", PublishImmediately = true });
+        TaskItem downstreamParent = _service.CreateTask(new CreateTaskRequest
+        {
+            Title = "下游父单",
+            DependencyIds = [upstream.Id],
+            PublishImmediately = true
+        });
+        TaskItem downstreamSub = _service.CreateTask(new CreateTaskRequest
+        {
+            Title = "下游父单的子单",
+            ParentTaskId = downstreamParent.Id,
+            PublishImmediately = true
+        });
+
+        IReadOnlyList<TaskItem> cancelled3 = _service.CancelTask(upstream.Id, Enum_CancelCascadePolicy.CancelDependents);
+        Assert.Equal(3, cancelled3.Count);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(upstream.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(downstreamParent.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _service.GetTaskDetail(downstreamSub.Id)!.Task.Status);
+    }
 }

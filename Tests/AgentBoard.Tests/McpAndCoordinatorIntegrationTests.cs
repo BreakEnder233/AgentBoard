@@ -269,6 +269,49 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
         Assert.Equal("CANCELLED", cancelSignal.Outcome);
     }
 
+    [Fact]
+    public async Task CancelTaskAsync_ParentTask_CancelsSubtaskSessionsAndReleasesSubtaskWorktrees()
+    {
+        TaskItem parent = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "父单协调撤销",
+            AdapterName = "fake",
+            PublishImmediately = false
+        });
+        TaskItem sub = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "运行中子单",
+            ParentTaskId = parent.Id,
+            AdapterName = "fake",
+            PublishImmediately = true
+        });
+
+        TaskItem? claimedSub = _boardService.TryClaimNextQueuedTask(t => t.Id == sub.Id);
+        Assert.NotNull(claimedSub);
+        await _coordinator.DispatchClaimedTaskAsync(claimedSub, CancellationToken.None);
+
+        TaskItem runningSub = _boardService.GetTaskDetail(sub.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Running, runningSub.Status);
+        Assert.False(string.IsNullOrWhiteSpace(runningSub.SessionId));
+        Assert.False(string.IsNullOrWhiteSpace(runningSub.WorktreePath));
+        string subSessionId = runningSub.SessionId!;
+
+        IReadOnlyList<TaskItem> cancelled = await _coordinator.CancelTaskAsync(
+            parent.Id,
+            Enum_CancelCascadePolicy.KeepDependentsBlocked,
+            cleanupWorktree: true,
+            reason: "撤销整棵父单任务树",
+            CancellationToken.None);
+
+        Assert.Equal(2, cancelled.Count);
+        Assert.Equal(Enum_TaskStatus.Cancelled, _boardService.GetTaskDetail(parent.Id)!.Task.Status);
+        TaskItem cancelledSub = _boardService.GetTaskDetail(sub.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Cancelled, cancelledSub.Status);
+        Assert.Null(cancelledSub.WorktreePath);
+        Assert.Contains(subSessionId, _fakeAdapter.CancelledSessionIds);
+        Assert.Contains(sub.Id, _fakeGit.RemovedWorktreeTaskIds);
+    }
+
     private async Task CallMcpToolAsync(string name, object arguments)
     {
         string rpc = JsonSerializer.Serialize(new
@@ -390,8 +433,11 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
             });
         }
 
+        public List<long> RemovedWorktreeTaskIds { get; } = [];
+
         public Task RemoveTaskWorktreeAsync(long taskId, string? branchName, string? worktreePath, bool deleteBranch, CancellationToken cancellationToken)
         {
+            RemovedWorktreeTaskIds.Add(taskId);
             return Task.CompletedTask;
         }
 
@@ -433,6 +479,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
     internal sealed class FakeHarnessAdapter(string name) : IHarnessAdapter
     {
         public List<AdapterLaunchRequest> LaunchRequests { get; } = [];
+        public List<string> CancelledSessionIds { get; } = [];
         public string? SessionTitle { get; set; }
         public Enum_SessionRunState SessionState { get; set; } = Enum_SessionRunState.Running;
         public int GetStatusCallCount { get; private set; }
@@ -470,6 +517,7 @@ public sealed class McpAndCoordinatorIntegrationTests : IDisposable
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
         {
+            CancelledSessionIds.Add(sessionId);
             return Task.FromResult(true);
         }
 

@@ -1273,8 +1273,13 @@ function bindDynamicSlotEvents(
   wire('actCancel', async () => {
     const policy = (document.getElementById('cancelPolicy') as HTMLSelectElement).value;
     const cleanWt = (document.getElementById('cancelCleanWt') as HTMLInputElement).checked;
-    await transport.cancelTask(task.id, policy, cleanWt);
-    showToast(`工单 #${task.id} 已撤销`);
+    const res = (await transport.cancelTask(task.id, policy, cleanWt)) as { cancelled?: unknown[]; cancelledIds?: unknown[] } | null;
+    const cancelledCount = Array.isArray(res?.cancelled)
+      ? res.cancelled.length
+      : Array.isArray(res?.cancelledIds)
+        ? res.cancelledIds.length
+        : 1;
+    showToast(cancelledCount > 1 ? `工单 #${task.id} 及关联的 ${cancelledCount - 1} 条工单已撤销` : `工单 #${task.id} 已撤销`);
     await callbacks.onRefresh();
   });
 
