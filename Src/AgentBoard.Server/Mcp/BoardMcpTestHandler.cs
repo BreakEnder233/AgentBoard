@@ -99,8 +99,13 @@ internal sealed class BoardMcpTestHandler
     {
         string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
             ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        string assemblyPath = typeof(BoardMcpTestHandler).Assembly.Location.Replace('\\', '/');
-        string repoSuffix = string.IsNullOrWhiteSpace(repoId) ? string.Empty : $" --repo-id {repoId}";
-        return $"dotnet \"{assemblyPath}\" --wait-test {runId} --server-url {serverUrl}{repoSuffix}";
+        List<string> args = ["--wait-test", runId, "--server-url", serverUrl];
+        if (!string.IsNullOrWhiteSpace(repoId))
+        {
+            args.Add("--repo-id");
+            args.Add(repoId);
+        }
+
+        return ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. args]);
     }
 }

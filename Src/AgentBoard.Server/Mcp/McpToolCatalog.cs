@@ -11,7 +11,8 @@ public static class McpToolCatalog
         "board_manage_repositories",
         "board_manage_adapter",
         "board_manage_antigravity",
-        "board_manage_performance_plans"
+        "board_manage_performance_plans",
+        "board_manage_update"
     };
 
     public static IReadOnlyList<object> BuildToolDefinitions()
@@ -338,6 +339,22 @@ public static class McpToolCatalog
                         csrfToken = new { type = "string" },
                         projectId = new { type = "string" },
                         environmentId = new { type = "string" }
+                    }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
+                name = "board_manage_update",
+                description = "检查与执行 AgentBoard 自动更新(UI)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "action" },
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "status", "check", "apply", "cancel", "dismiss_result" } },
+                        forceDuringMerge = new { type = "boolean" }
                     }
                 },
                 _meta = appOnlyMeta
@@ -1034,6 +1051,7 @@ public static class McpToolCatalog
                         defaultWorktreeRoot = new { type = "string" },
                         serverHost = new { type = "string" },
                         serverPort = new { type = "integer" },
+                        updateFeedUrl = new { type = "string" },
                         mode = new { type = "string" },
                         includeHidden = new { type = "boolean" },
                         parentPath = new { type = "string" },

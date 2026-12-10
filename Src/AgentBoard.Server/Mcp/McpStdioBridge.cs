@@ -1,9 +1,13 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Paseo;
+using AgentBoard.Core.Enums;
 using AgentBoard.Server.Constants;
+using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Mcp;
 
@@ -225,71 +229,69 @@ public static class McpStdioBridge
                 return;
             }
 
+            // 更新切换期间避让：若更新锁存在，禁止抢跑拉起旧版 daemon，改为每 300ms 轮询等待服务重新上线或锁消失（最多 30 秒）。
+            if (UpdateLockHelper.TryReadActiveLock(userHomePath, out _))
+            {
+                const int maxUpdateWaitAttempts = 100;
+                for (int attempt = 0; attempt < maxUpdateWaitAttempts && !cancellationToken.IsCancellationRequested; attempt++)
+                {
+                    await Task.Delay(300, cancellationToken).ConfigureAwait(false);
+                    if (await IsServerAliveAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
+                    if (!UpdateLockHelper.TryReadActiveLock(userHomePath, out _))
+                    {
+                        break;
+                    }
+                }
+
+                if (await IsServerAliveAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                if (UpdateLockHelper.TryReadActiveLock(userHomePath, out _))
+                {
+                    return;
+                }
+            }
+
             Uri uri = new(serverBaseUrl);
-            string entryDll = typeof(McpStdioBridge).Assembly.Location;
-            if (string.IsNullOrWhiteSpace(entryDll) || !File.Exists(entryDll))
+            ServerHostInvocation host = ServerHostCommandResolver.ResolveCurrent(userHomePath);
+            if (!IsHostExecutableAvailable(host))
             {
                 return;
             }
 
-            List<string> args =
+            List<string> daemonArgs =
             [
-                QuoteArg(entryDll),
                 "--daemon",
                 "--host",
                 uri.Host,
                 "--port",
-                uri.Port.ToString()
+                uri.Port.ToString(CultureInfo.InvariantCulture)
             ];
             if (!string.IsNullOrWhiteSpace(userHomePath))
             {
-                args.Add("--user-home");
-                args.Add(QuoteArg(userHomePath));
+                daemonArgs.Add("--user-home");
+                daemonArgs.Add(userHomePath);
             }
             if (!string.IsNullOrWhiteSpace(repoPath))
             {
-                args.Add("--repo");
-                args.Add(QuoteArg(repoPath));
+                daemonArgs.Add("--repo");
+                daemonArgs.Add(repoPath);
             }
 
-            ProcessStartInfo startInfo;
-            if (OperatingSystem.IsWindows())
+            // 清理瞬态 Paseo 会话上下文环境变量，防止拉起的 --daemon 继承调用方会话 ID。
+            PaseoCliRunner.ClearCurrentProcessTransientPaseoContextEnvVars();
+            ProcessStartInfo startInfo = host.CreateProcessStartInfo(daemonArgs, useShellExecuteHidden: true);
+            if (!startInfo.UseShellExecute)
             {
-                startInfo = new ProcessStartInfo
-                {
-                    FileName = "dotnet",
-                    Arguments = string.Join(' ', args),
-                    UseShellExecute = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-            }
-            else
-            {
-                startInfo = new ProcessStartInfo
-                {
-                    FileName = "dotnet",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                startInfo.ArgumentList.Add(entryDll);
-                startInfo.ArgumentList.Add("--daemon");
-                startInfo.ArgumentList.Add("--host");
-                startInfo.ArgumentList.Add(uri.Host);
-                startInfo.ArgumentList.Add("--port");
-                startInfo.ArgumentList.Add(uri.Port.ToString());
-                if (!string.IsNullOrWhiteSpace(userHomePath))
-                {
-                    startInfo.ArgumentList.Add("--user-home");
-                    startInfo.ArgumentList.Add(userHomePath);
-                }
-                if (!string.IsNullOrWhiteSpace(repoPath))
-                {
-                    startInfo.ArgumentList.Add("--repo");
-                    startInfo.ArgumentList.Add(repoPath);
-                }
+                startInfo.Environment.Remove(AdapterConsts.ENV_PASEO_AGENT_ID);
+                startInfo.Environment.Remove(AdapterConsts.ENV_PASEO_WORKSPACE_ID);
+                startInfo.Environment.Remove(AdapterConsts.ENV_PASEO_AGENT_CWD);
             }
 
             try
@@ -314,6 +316,18 @@ public static class McpStdioBridge
         {
             startupLock.Release();
         }
+    }
+
+    private static bool IsHostExecutableAvailable(ServerHostInvocation host)
+    {
+        if (host.InstallMode == Enum_UpdateInstallMode.ReleaseBundle)
+        {
+            return !string.IsNullOrWhiteSpace(host.FileName) && File.Exists(host.FileName);
+        }
+
+        return host.PrefixArguments.Count > 0 &&
+               !string.IsNullOrWhiteSpace(host.PrefixArguments[0]) &&
+               File.Exists(host.PrefixArguments[0]);
     }
 
     private static async Task<bool> IsServerAliveAsync(
@@ -373,11 +387,6 @@ public static class McpStdioBridge
         {
             return false;
         }
-    }
-
-    private static string QuoteArg(string value)
-    {
-        return value.Contains(' ') ? $"\"{value}\"" : value;
     }
 
     private static object? TryExtractRequestId(string requestJson)

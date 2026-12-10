@@ -47,6 +47,7 @@ public sealed class UpdateUserConfigApiRequest
     public string? DefaultWorktreeRoot { get; set; }
     public string? ServerHost { get; set; }
     public int? ServerPort { get; set; }
+    public string? UpdateFeedUrl { get; set; }
 }
 
 public sealed class CreateDirectoryApiRequest

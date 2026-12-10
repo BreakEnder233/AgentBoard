@@ -9,6 +9,7 @@ import { createRepoManagerModal, renderRepoSwitcherPopover, renderZeroRepoEmptyV
 import { createScheduleModal } from './components/scheduleModal';
 import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
+import { createUpdateModal, formatVersionTag } from './components/updateModal';
 import type { BoardTransport } from './transport';
 import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TestRunRecord, TimelineRangePreset, TimelineReport } from './types';
 import { buildFilterParams, buildFlatTagTree, confirmAction, esc, formatMsDuration, showToast } from './utils';
@@ -47,6 +48,8 @@ export function mountBoardApp(transport: BoardTransport): void {
   let lastTimelineSignature = '';
   let lastSeenPerfEventId: string | null = null;
   let perfEventInitialized = false;
+  let isUpdateReconnecting = false;
+  let updateReconnectMessage = '';
 
   const filterState: FilterState = {
     timePreset: 'all',
@@ -233,6 +236,27 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   const docViewer = createDocViewerModal(transport);
   const logViewer = createLogViewerModal(transport);
+  const updateModal = createUpdateModal(transport, {
+    onOpenUpdateFeedSettings: () => {
+      repoManagerModal.open(boardState, 'user');
+    },
+    onReconnectingChange: (reconnecting, message) => {
+      isUpdateReconnecting = reconnecting;
+      updateReconnectMessage = message || '新版服务正在重启，预计 2~10 秒自动重连...';
+      const warningSchedules = (boardState?.snapshot?.scheduledTasks || []).filter(s => s.hasOverlapWarning);
+      renderSystemAlertBar(warningSchedules);
+    },
+    onStatusLoaded: (status) => {
+      const metaEl = document.getElementById('menuUpdateMeta');
+      if (metaEl) {
+        const ver = formatVersionTag(status.currentVersion);
+        metaEl.textContent = status.lastCheck?.hasUpdate ? `${ver} · 有新版` : ver;
+      }
+    },
+    onUpdateCompleted: async () => {
+      await refreshAll(false, true);
+    }
+  });
 
   const scheduleModal = createScheduleModal(
     transport,
@@ -499,7 +523,11 @@ export function mountBoardApp(transport: BoardTransport): void {
       repoBadgeBtn.textContent = repos.length > 0 ? `选择仓库 (${repos.length}) ▾` : '+ 添加 / 新建仓库 ▾';
       viewSwitchEl.classList.add('hidden');
       filterBarEl.classList.add('hidden');
-      systemAlertBarEl.classList.add('hidden');
+      if (isUpdateReconnecting) {
+        renderSystemAlertBar([]);
+      } else {
+        systemAlertBarEl.classList.add('hidden');
+      }
       document.getElementById('slotLiveDot')!.className = 'live-dot';
       const readyCount = (boardState.adapters || []).filter(a => a.isAvailable).length;
       document.getElementById('resourcePillText')!.textContent = `运行环境 ${readyCount}/${(boardState.adapters || []).length}`;
@@ -656,7 +684,28 @@ export function mountBoardApp(transport: BoardTransport): void {
   }
 
   function renderSystemAlertBar(warningSchedules: NonNullable<BoardPayload['snapshot']['scheduledTasks']>): void {
-    if (!boardState) return;
+    if (isUpdateReconnecting) {
+      systemAlertBarEl.classList.add('is-reconnecting');
+      systemAlertBarEl.classList.remove('hidden');
+      systemAlertBarEl.innerHTML = `
+        <div class="alert-strip-items">
+          <span class="alert-chip alert-chip-info" style="cursor:default;">
+            ${svgIcon('refresh', 12)}<span>${esc(updateReconnectMessage || '新版服务正在重启，预计 2~10 秒自动重连...')}</span>
+          </span>
+        </div>
+        <button type="button" class="btn btn-xs" id="alertOpenUpdateModalBtn">查看更新进度</button>
+      `;
+      const openUpdBtn = systemAlertBarEl.querySelector<HTMLButtonElement>('#alertOpenUpdateModalBtn');
+      if (openUpdBtn) openUpdBtn.onclick = () => updateModal.open();
+      return;
+    }
+
+    systemAlertBarEl.classList.remove('is-reconnecting');
+    if (!boardState || !hasActiveRepo(boardState)) {
+      systemAlertBarEl.classList.add('hidden');
+      systemAlertBarEl.innerHTML = '';
+      return;
+    }
     const { snapshot } = boardState;
     const chips: string[] = [];
 
@@ -1016,6 +1065,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       cacheDetailPayload(taskId, payload);
       renderDetailPayload(payload);
     } catch (err) {
+      if (isUpdateReconnecting) return;
       if (!silent && reqSeq === detailRequestSeq && selectedTaskId === taskId) {
         showToast(`读取详情失败：${(err as Error).message}`);
       }
@@ -1056,6 +1106,7 @@ export function mountBoardApp(transport: BoardTransport): void {
         await openDetail(selectedTaskId, true);
       }
     } catch (err) {
+      if (isUpdateReconnecting) return;
       const msg = (err as Error).message || String(err);
       if (!boardState) {
         renderErrorState('暂时无法读取 AgentBoard 数据（将自动重试）', msg);
@@ -1157,6 +1208,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   document.getElementById('menuTagBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) tagManager.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
   document.getElementById('menuMaintBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) maintenanceModal.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
   document.getElementById('menuLogsBtn')!.onclick = () => { closeAllPopovers(); void logViewer.openLiveLogs(); };
+  document.getElementById('menuUpdateBtn')!.onclick = () => { closeAllPopovers(); updateModal.open(); };
   document.getElementById('menuAttachBtn')!.onclick = () => {
     closeAllPopovers();
     if (!hasActiveRepo(boardState)) {
@@ -1303,6 +1355,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     renderErrorState('看板脚本运行异常', ev.message || '未知脚本错误');
   });
   window.addEventListener('unhandledrejection', (ev) => {
+    if (isUpdateReconnecting) return;
     const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason ?? '未知异步错误');
     renderErrorState('看板异步请求异常', reason);
   });
@@ -1325,6 +1378,8 @@ export function mountBoardApp(transport: BoardTransport): void {
       if (!boardState) {
         await refreshAll(false, true);
       }
+      // 仅调用一次本地只读状态接口，用于展示当前版本号与上次热更新结果提示（零外网请求）
+      void updateModal.loadInitialStatus();
     } catch (err) {
       renderErrorState('连接 AgentBoard 失败', (err as Error).message || String(err));
     }

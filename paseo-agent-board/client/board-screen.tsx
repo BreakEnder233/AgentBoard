@@ -19,6 +19,7 @@ import {
   RepoManagerPanel,
   ResourceAdaptersPanel,
   ScheduleManagerPanel,
+  SoftwareUpdatePanel,
   TagManagerPanel,
 } from "./management-panels";
 import { PerformancePlanPanel } from "./performance-panel";
@@ -54,6 +55,7 @@ type ActiveToolPanel =
   | "repos"
   | "logs"
   | "maintenance"
+  | "update"
   | "fastForward"
   | "archiveConfirm";
 
@@ -449,6 +451,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
               </>
             ) : null}
             <BoardButton label="仓库管理" size="xs" theme={theme} onPress={() => toggleTool("repos")} />
+            <BoardButton label="软件更新" size="xs" theme={theme} onPress={() => toggleTool("update")} />
             <BoardButton
               label="🌐 浏览器打开完整看板"
               size="xs"
@@ -724,6 +727,13 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
           theme={theme}
           busy={actionMutation.isPending}
           onAction={runAction}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "update" ? (
+        <SoftwareUpdatePanel
+          theme={theme}
           onClose={() => setActiveTool(null)}
         />
       ) : null}

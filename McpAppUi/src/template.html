@@ -93,6 +93,10 @@
     <button type="button" id="menuFastForwardMainBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="git-branch">快进本地 main</span></button>
     <button type="button" id="menuLogsBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="file-text">运行日志</span><span class="text-muted">服务端/测试</span></button>
     <button type="button" id="menuMaintBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="terminal">模型与工作树维护</span></button>
+    <button type="button" id="menuUpdateBtn" class="menu-item">
+      <span class="menu-item-label" data-menu-icon="download">软件更新</span>
+      <span id="menuUpdateMeta" class="text-muted"></span>
+    </button>
   </div>
   <div id="filterPopover" class="popover-panel hidden" style="width:min(320px, 92vw);">
     <div class="stack-sm">
@@ -560,6 +564,20 @@
           <button type="button" id="confirmFastForwardBtn" class="btn btn-danger btn-sm">⚡ 确认快进本地 main</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 软件更新弹窗 -->
+  <div id="updateModal" class="overlay hidden">
+    <div class="modal-card" style="width:min(580px, 94vw);">
+      <div class="panel-header">
+        <div>
+          <h2 id="updateModalTitle" style="margin:0;font-size:15px;">软件更新</h2>
+          <div id="updateModalSub" class="text-muted" style="font-size:11.5px;margin-top:2px;">手动检查新版本并一键热更新本地服务</div>
+        </div>
+        <button type="button" id="closeUpdateModalBtn" class="btn btn-sm">✕</button>
+      </div>
+      <div id="updateModalBody" class="panel-body"></div>
     </div>
   </div>
 

@@ -30,6 +30,7 @@ import type {
   TaskStorageFileInfo,
   TimelineReport,
   UpdateRepositorySettingsPayload,
+  UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload
 } from './types';
@@ -599,6 +600,29 @@ export class McpBoardTransport implements BoardTransport {
       parentPath,
       folderName
     });
+  }
+
+  getUpdateStatus(): Promise<UpdateStatusPayload> {
+    return this.callTool<UpdateStatusPayload>('board_manage_update', { action: 'status' });
+  }
+
+  checkForUpdates(): Promise<UpdateStatusPayload> {
+    return this.callTool<UpdateStatusPayload>('board_manage_update', { action: 'check' });
+  }
+
+  applyUpdate(forceDuringMerge = false): Promise<UpdateStatusPayload> {
+    return this.callTool<UpdateStatusPayload>('board_manage_update', {
+      action: 'apply',
+      forceDuringMerge
+    });
+  }
+
+  cancelUpdate(): Promise<UpdateStatusPayload> {
+    return this.callTool<UpdateStatusPayload>('board_manage_update', { action: 'cancel' });
+  }
+
+  dismissUpdateResult(): Promise<UpdateStatusPayload> {
+    return this.callTool<UpdateStatusPayload>('board_manage_update', { action: 'dismiss_result' });
   }
 }
 

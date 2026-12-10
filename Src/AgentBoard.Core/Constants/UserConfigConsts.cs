@@ -9,6 +9,10 @@ public static class UserConfigConsts
     public const string GLOBAL_LOGS_SUBDIR = "logs";
     public const string GLOBAL_TEST_LOGS_SUBDIR = "test-logs";
     public const string OLD_RUNTIME_SUBDIR = "old-runtime";
+    public const string APP_SUBDIR = "app";
+    public const string UPDATES_SUBDIR = "updates";
+    public const string DEFAULT_UPDATE_REPO_SLUG = "BreakEnder233/AgentBoard";
+    public const string DEFAULT_UPDATE_FEED_URL = "https://github.com/BreakEnder233/AgentBoard/releases/latest/download/manifest.json";
     public const string ADAPTER_AUTO = "auto";
     public const string ADAPTER_TIER = "tier";
     public const string MODEL_TIER_PRO = "pro";

@@ -33,6 +33,8 @@ public sealed class UserBoardConfigStore
 
     public string UserHomeDirectory { get; }
     public string ConfigFilePath { get; }
+    public string AppDirectory => Path.Combine(UserHomeDirectory, UserConfigConsts.APP_SUBDIR);
+    public string UpdatesDirectory => Path.Combine(UserHomeDirectory, UserConfigConsts.UPDATES_SUBDIR);
 
     public static string ResolveUserHomeDirectory(string? explicitUserHomeDir = null)
     {
@@ -520,7 +522,8 @@ public sealed class UserBoardConfigStore
         string? defaultWorktreeRoot = null,
         string? serverHost = null,
         int? serverPort = null,
-        UserModelTiersPatch? modelTiers = null)
+        UserModelTiersPatch? modelTiers = null,
+        string? updateFeedUrl = null)
     {
         lock (_syncRoot)
         {
@@ -569,6 +572,22 @@ public sealed class UserBoardConfigStore
             if (serverPort.HasValue && serverPort.Value is >= 1024 and <= 65535)
             {
                 config.ServerPort = serverPort.Value;
+            }
+
+            if (updateFeedUrl is not null)
+            {
+                string trimmedFeedUrl = updateFeedUrl.Trim();
+                if (!string.IsNullOrEmpty(trimmedFeedUrl))
+                {
+                    if (!Uri.TryCreate(trimmedFeedUrl, UriKind.Absolute, out Uri? parsedUri) ||
+                        (!string.Equals(parsedUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(parsedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        throw new ArgumentException("更新源地址必须是合法的 http:// 或 https:// URL。", nameof(updateFeedUrl));
+                    }
+                }
+
+                config.UpdateFeedUrl = trimmedFeedUrl;
             }
 
             NormalizeConfig(config);
@@ -631,6 +650,7 @@ public sealed class UserBoardConfigStore
         config.ModelTiers ??= new UserModelTiersConfig();
         config.ModelTiers.Normalize();
         config.DefaultWorktreeRoot = config.DefaultWorktreeRoot?.Trim() ?? string.Empty;
+        config.UpdateFeedUrl = (config.UpdateFeedUrl ?? string.Empty).Trim();
         config.ServerHost = string.IsNullOrWhiteSpace(config.ServerHost)
             ? BoardCoreConsts.DEFAULT_HOST
             : config.ServerHost.Trim();
@@ -702,6 +722,7 @@ public sealed class UserBoardConfigStore
             DefaultWorktreeRoot = source.DefaultWorktreeRoot,
             ServerHost = source.ServerHost,
             ServerPort = source.ServerPort,
+            UpdateFeedUrl = source.UpdateFeedUrl,
             Repositories = source.Repositories.Select(CloneEntry).ToList()
         };
     }

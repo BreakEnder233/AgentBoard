@@ -14,6 +14,14 @@ using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 
+string? applyUpdatePlanPath = ReadArgValue(args, "--apply-update");
+if (!string.IsNullOrWhiteSpace(applyUpdatePlanPath))
+{
+    int exitCode = await UpdateApplier.RunAsync(applyUpdatePlanPath).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
 if (args.Contains("--print-mcp-tools", StringComparer.OrdinalIgnoreCase))
 {
     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(McpToolCatalog.GetModelVisibleToolNames()));
@@ -204,6 +212,12 @@ builder.Services.AddHttpClient(AdapterConsts.REMOTE_BRIDGE_HTTP_CLIENT_NAME, cli
     client.Timeout = TimeSpan.FromSeconds(AdapterConsts.HTTP_TIMEOUT_SECONDS);
 });
 
+builder.Services.AddHttpClient(UpdateService.HTTP_CLIENT_NAME, client =>
+{
+    client.Timeout = Timeout.InfiniteTimeSpan;
+    client.DefaultRequestHeaders.UserAgent.ParseAdd(UpdateService.USER_AGENT);
+});
+
 builder.Services.AddSingleton<IHarnessAdapter>(sp =>
 {
     IHttpClientFactory factory = sp.GetRequiredService<IHttpClientFactory>();
@@ -268,6 +282,7 @@ builder.Services.AddSingleton(sp =>
     repoManager.AttachPerformancePlanService(service);
     return service;
 });
+builder.Services.AddSingleton<UpdateService>();
 builder.Services.AddSingleton<MultiRepoMcpDispatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<BoardRepositoryManager>());
 builder.Services.AddHostedService<PerformancePlanBackgroundService>();
@@ -292,6 +307,7 @@ app.MapCollaborationApi();
 app.MapAttachmentApi();
 app.MapTestQueueApi();
 app.MapLogApi();
+app.MapUpdateApi();
 app.MapMcpEndpoints();
 
 // 恢复已持久化的远程插件桥接适配器（初始 IsAvailable=false，由后台异步探活确认可用后再放行派发）。

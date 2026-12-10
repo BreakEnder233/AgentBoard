@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
@@ -142,13 +143,16 @@ internal sealed class BoardMcpCollaborationHandler
         string? reason = McpJsonArgReader.GetString(args, "reason");
 
         TaskItem updated = _boardService.BeginWaitingForTasks(callerTaskId, targetTaskIds, mode, timeoutSeconds, reason);
-        string dllPath = typeof(BoardMcpCollaborationHandler).Assembly.Location.Replace('\\', '/');
         string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
             ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        string repoSuffix = string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
-            ? string.Empty
-            : $" --repo-id {_boardService.Config.RepositoryId}";
-        string waitCommand = $"dotnet \"{dllPath}\" --wait-collab {updated.Id} --server-url {serverUrl}{repoSuffix}";
+        List<string> waitArgs = ["--wait-collab", updated.Id.ToString(CultureInfo.InvariantCulture), "--server-url", serverUrl];
+        if (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId))
+        {
+            waitArgs.Add("--repo-id");
+            waitArgs.Add(_boardService.Config.RepositoryId);
+        }
+
+        string waitCommand = ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. waitArgs]);
         HarnessPromptProfile profile = _promptProfileResolver?.ResolveForAdapter(updated.AdapterName) ?? HarnessPromptProfile.Generic;
         string instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
             profile,

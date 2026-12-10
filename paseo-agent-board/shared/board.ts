@@ -275,9 +275,84 @@ export const userBoardConfigSchema = z.object({
   defaultAdapter: z.string(),
   defaultModel: z.string(),
   defaultWorktreeRoot: z.string(),
+  updateFeedUrl: z.string().optional(),
+  effectiveUpdateFeedUrl: z.string().optional(),
 });
 
 export type UserBoardConfig = z.infer<typeof userBoardConfigSchema>;
+
+export const updateInstallModeSchema = z.enum(["ReleaseBundle", "GitSource"]);
+export type UpdateInstallMode = z.infer<typeof updateInstallModeSchema>;
+
+export const updateOperationStateSchema = z.enum([
+  "Idle",
+  "Checking",
+  "Downloading",
+  "Verifying",
+  "Extracting",
+  "Pulling",
+  "Draining",
+  "Switching",
+  "Failed",
+]);
+export type UpdateOperationState = z.infer<typeof updateOperationStateSchema>;
+
+export const updateCheckResultSchema = z.object({
+  checkedAtUtc: z.string(),
+  hasUpdate: z.boolean(),
+  canApply: z.boolean(),
+  blockedReason: z.string().nullable(),
+  currentVersion: z.string(),
+  latestVersion: z.string(),
+  latestCommit: z.string().nullable(),
+  publishedAtUtc: z.string().nullable(),
+  releaseNotes: z.string(),
+  assetSizeBytes: z.number().nullable(),
+  behindCount: z.number(),
+  aheadCount: z.number(),
+  dirtyFileCount: z.number(),
+  gitBranch: z.string().nullable(),
+  gitUpstream: z.string().nullable(),
+});
+export type UpdateCheckResult = z.infer<typeof updateCheckResultSchema>;
+
+export const lastUpdateResultSchema = z.object({
+  finishedAtUtc: z.string(),
+  succeeded: z.boolean(),
+  rolledBack: z.boolean(),
+  fromVersion: z.string(),
+  toVersion: z.string(),
+  installMode: updateInstallModeSchema,
+  message: z.string(),
+});
+export type LastUpdateResult = z.infer<typeof lastUpdateResultSchema>;
+
+export const updateStatusSchema = z.object({
+  bootId: z.string(),
+  installMode: updateInstallModeSchema,
+  currentVersion: z.string(),
+  currentCommit: z.string(),
+  builtAtUtc: z.string().nullable(),
+  installDirectory: z.string(),
+  defaultFeedUrl: z.string(),
+  configuredFeedUrl: z.string(),
+  effectiveFeedUrl: z.string(),
+  gitBranch: z.string().nullable(),
+  gitUpstream: z.string().nullable(),
+  lastCheck: updateCheckResultSchema.nullable(),
+  state: updateOperationStateSchema,
+  stageMessage: z.string(),
+  progressPercent: z.number().nullable(),
+  downloadedBytes: z.number(),
+  totalBytes: z.number().nullable(),
+  bytesPerSecond: z.number().nullable(),
+  targetVersion: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  activeMergeCount: z.number(),
+  activeTestCount: z.number(),
+  lastResult: lastUpdateResultSchema.nullable(),
+});
+export type UpdateStatus = z.infer<typeof updateStatusSchema>;
 
 export const boardSnapshotInputSchema = z.object({
   search: z.string().optional(),
@@ -526,6 +601,7 @@ export const queryBoardDataRpc = defineRpc({
       "log-files",
       "log-file-content",
       "worktrees",
+      "update_status",
     ]),
     taskId: z.number().optional(),
     relativePath: z.string().optional(),
@@ -549,6 +625,7 @@ export const queryBoardDataRpc = defineRpc({
     logFiles: z.array(boardLogFileSchema).optional(),
     logFileContent: z.string().nullable().optional(),
     worktrees: z.array(orphanWorktreeSchema).optional(),
+    updateStatus: updateStatusSchema.nullable().optional(),
   }),
 });
 
@@ -604,6 +681,10 @@ export const runBoardActionRpc = defineRpc({
       "add-repo",
       "remove-repo",
       "update-user-config",
+      "update_check",
+      "update_apply",
+      "update_cancel",
+      "update_dismiss_result",
     ]),
     repoId: z.string().optional(),
     taskId: z.number().optional(),
@@ -653,10 +734,12 @@ export const runBoardActionRpc = defineRpc({
     deleteBranches: z.boolean().optional(),
     repoPayload: z.record(z.string(), z.unknown()).optional(),
     force: z.boolean().optional(),
+    forceDuringMerge: z.boolean().optional(),
     userConfig: z.record(z.string(), z.unknown()).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     message: z.string(),
+    updateStatus: updateStatusSchema.nullable().optional(),
   }),
 });

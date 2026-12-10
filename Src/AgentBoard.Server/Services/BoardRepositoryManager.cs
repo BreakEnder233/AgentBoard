@@ -700,7 +700,8 @@ public sealed class BoardRepositoryManager : IHostedService
         string? defaultWorktreeRoot = null,
         string? serverHost = null,
         int? serverPort = null,
-        UserModelTiersPatch? modelTiers = null)
+        UserModelTiersPatch? modelTiers = null,
+        string? updateFeedUrl = null)
     {
         UserBoardConfig updated = _userConfigStore.UpdatePreferences(
             defaultAdapter,
@@ -708,7 +709,8 @@ public sealed class BoardRepositoryManager : IHostedService
             defaultWorktreeRoot,
             serverHost,
             serverPort,
-            modelTiers);
+            modelTiers,
+            updateFeedUrl);
 
         foreach (BoardRepositoryContext ctx in GetAllLoadedContexts())
         {
@@ -738,7 +740,11 @@ public sealed class BoardRepositoryManager : IHostedService
             effectiveModelTiers,
             defaultWorktreeRoot = userConfig.DefaultWorktreeRoot,
             serverHost = userConfig.ServerHost,
-            serverPort = userConfig.ServerPort
+            serverPort = userConfig.ServerPort,
+            updateFeedUrl = userConfig.UpdateFeedUrl,
+            effectiveUpdateFeedUrl = string.IsNullOrWhiteSpace(userConfig.UpdateFeedUrl)
+                ? UserConfigConsts.DEFAULT_UPDATE_FEED_URL
+                : userConfig.UpdateFeedUrl
         };
     }
 

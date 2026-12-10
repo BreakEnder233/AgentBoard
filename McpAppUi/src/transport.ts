@@ -28,6 +28,7 @@ import type {
   TaskStorageFileInfo,
   TimelineReport,
   UpdateRepositorySettingsPayload,
+  UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload
 } from './types';
@@ -121,6 +122,11 @@ export interface BoardTransport {
   updateUserConfig(payload: UpdateUserConfigPayload): Promise<UserBoardConfigPayload>;
   browseFileSystem(params?: { path?: string; mode?: 'directory' | 'all'; includeHidden?: boolean }): Promise<FileSystemBrowseResult>;
   createDirectory(parentPath: string, folderName: string): Promise<{ fullPath: string; name: string }>;
+  getUpdateStatus(): Promise<UpdateStatusPayload>;
+  checkForUpdates(): Promise<UpdateStatusPayload>;
+  applyUpdate(forceDuringMerge?: boolean): Promise<UpdateStatusPayload>;
+  cancelUpdate(): Promise<UpdateStatusPayload>;
+  dismissUpdateResult(): Promise<UpdateStatusPayload>;
 }
 
 function toQueryString(params: Record<string, unknown>): string {
@@ -608,6 +614,38 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<{ fullPath: string; name: string }>('/api/fs/mkdir', {
       method: 'POST',
       body: JSON.stringify({ parentPath, folderName })
+    });
+  }
+
+  getUpdateStatus(): Promise<UpdateStatusPayload> {
+    return apiJson<UpdateStatusPayload>('/api/update/status');
+  }
+
+  checkForUpdates(): Promise<UpdateStatusPayload> {
+    return apiJson<UpdateStatusPayload>('/api/update/check', {
+      method: 'POST',
+      body: '{}'
+    });
+  }
+
+  applyUpdate(forceDuringMerge = false): Promise<UpdateStatusPayload> {
+    return apiJson<UpdateStatusPayload>('/api/update/apply', {
+      method: 'POST',
+      body: JSON.stringify({ forceDuringMerge })
+    });
+  }
+
+  cancelUpdate(): Promise<UpdateStatusPayload> {
+    return apiJson<UpdateStatusPayload>('/api/update/cancel', {
+      method: 'POST',
+      body: '{}'
+    });
+  }
+
+  dismissUpdateResult(): Promise<UpdateStatusPayload> {
+    return apiJson<UpdateStatusPayload>('/api/update/dismiss-result', {
+      method: 'POST',
+      body: '{}'
     });
   }
 }

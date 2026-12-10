@@ -870,6 +870,11 @@ export function createRepoManagerModal(
             <input id="ucServerPort" type="number" min="1024" max="65535" value="${cfg?.serverPort || 18490}" />
           </label>
         </div>
+        <label class="field">
+          <span>自定义更新源 URL（可选，预编译包模式生效）</span>
+          <input id="ucUpdateFeedUrl" type="text" class="mono" value="${esc(cfg?.updateFeedUrl || '')}" placeholder="留空默认使用 GitHub Releases，可填自定义 manifest.json 或镜像前缀" />
+          <span class="text-muted mono" style="font-size:11px;word-break:break-all;">当前实际生效地址：${esc(cfg?.effectiveUpdateFeedUrl || '默认 GitHub Releases')}</span>
+        </label>
         <div class="action-bar" style="justify-content:flex-end;margin-top:8px;">
           <button type="submit" id="ucSaveBtn" class="btn btn-primary btn-sm">保存用户配置</button>
         </div>
@@ -965,6 +970,7 @@ export function createRepoManagerModal(
       const defaultWorktreeRoot = (bodyEl.querySelector<HTMLInputElement>('#ucDefaultWorktreeRoot')!).value.trim();
       const serverHost = (bodyEl.querySelector<HTMLInputElement>('#ucServerHost')!).value.trim();
       const serverPort = Number((bodyEl.querySelector<HTMLInputElement>('#ucServerPort')!).value) || 18490;
+      const rawFeedUrl = (bodyEl.querySelector<HTMLInputElement>('#ucUpdateFeedUrl')!).value;
 
       const modelTiers: Record<ModelTierKey, UserModelTierConfig> = {
         pro: {
@@ -988,7 +994,8 @@ export function createRepoManagerModal(
         modelTiers,
         defaultWorktreeRoot,
         serverHost,
-        serverPort
+        serverPort,
+        updateFeedUrl: rawFeedUrl.trim()
       }).then(async (updated) => {
         latestUserCfg = updated;
         if (latestBoard) {

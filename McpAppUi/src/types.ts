@@ -498,6 +498,7 @@ export interface UpdateUserConfigPayload {
   defaultWorktreeRoot?: string;
   serverHost?: string;
   serverPort?: number;
+  updateFeedUrl?: string;
 }
 
 export interface UserBoardConfigPayload {
@@ -513,6 +514,8 @@ export interface UserBoardConfigPayload {
   defaultWorktreeRoot: string;
   serverHost: string;
   serverPort: number;
+  updateFeedUrl?: string;
+  effectiveUpdateFeedUrl?: string;
 }
 
 export interface RepositoriesListResponse {
@@ -819,4 +822,70 @@ export interface FileSystemBrowseResult {
   quickAccess: FileSystemQuickAccessItem[];
   entries: FileSystemEntry[];
   truncated: boolean;
+}
+
+export type UpdateInstallMode = 'ReleaseBundle' | 'GitSource';
+export type UpdateOperationState =
+  | 'Idle'
+  | 'Checking'
+  | 'Downloading'
+  | 'Verifying'
+  | 'Extracting'
+  | 'Pulling'
+  | 'Draining'
+  | 'Switching'
+  | 'Failed';
+
+export interface UpdateCheckResult {
+  checkedAtUtc: string;
+  hasUpdate: boolean;
+  canApply: boolean;
+  blockedReason: string | null;
+  currentVersion: string;
+  latestVersion: string;
+  latestCommit: string | null;
+  publishedAtUtc: string | null;
+  releaseNotes: string;
+  assetSizeBytes: number | null;
+  behindCount: number;
+  aheadCount: number;
+  dirtyFileCount: number;
+  gitBranch: string | null;
+  gitUpstream: string | null;
+}
+
+export interface LastUpdateResult {
+  finishedAtUtc: string;
+  succeeded: boolean;
+  rolledBack: boolean;
+  fromVersion: string;
+  toVersion: string;
+  installMode: UpdateInstallMode;
+  message: string;
+}
+
+export interface UpdateStatusPayload {
+  bootId: string;
+  installMode: UpdateInstallMode;
+  currentVersion: string;
+  currentCommit: string;
+  builtAtUtc: string | null;
+  installDirectory: string;
+  defaultFeedUrl: string;
+  configuredFeedUrl: string;
+  effectiveFeedUrl: string;
+  gitBranch: string | null;
+  gitUpstream: string | null;
+  lastCheck: UpdateCheckResult | null;
+  state: UpdateOperationState;
+  stageMessage: string;
+  progressPercent: number | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  bytesPerSecond: number | null;
+  targetVersion: string | null;
+  errorMessage: string | null;
+  activeMergeCount: number;
+  activeTestCount: number;
+  lastResult: LastUpdateResult | null;
 }

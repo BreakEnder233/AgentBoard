@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Adapters.Abstractions;
@@ -567,13 +568,16 @@ public sealed class BoardMcpToolDispatcher
         }
 
         TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle);
-        string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
         string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
             ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        string repoSuffix = string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
-            ? string.Empty
-            : $" --repo-id {_boardService.Config.RepositoryId}";
-        string waitCommand = $"dotnet \"{dllPath}\" --wait-task {updated.Id} --server-url {serverUrl}{repoSuffix}";
+        List<string> waitArgs = ["--wait-task", updated.Id.ToString(CultureInfo.InvariantCulture), "--server-url", serverUrl];
+        if (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId))
+        {
+            waitArgs.Add("--repo-id");
+            waitArgs.Add(_boardService.Config.RepositoryId);
+        }
+
+        string waitCommand = ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. waitArgs]);
         HarnessPromptProfile waitProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
 
         return new
@@ -984,13 +988,16 @@ public sealed class BoardMcpToolDispatcher
         {
             if (_boardService.Config.RequireWaitMergeAfterSubmit)
             {
-                string dllPath = typeof(BoardMcpToolDispatcher).Assembly.Location.Replace('\\', '/');
                 string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
                     ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-                string repoSuffix = string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
-                    ? string.Empty
-                    : $" --repo-id {_boardService.Config.RepositoryId}";
-                waitMergeCommand = $"dotnet \"{dllPath}\" --wait-merge {updated.Id} --server-url {serverUrl}{repoSuffix}";
+                List<string> waitMergeArgs = ["--wait-merge", updated.Id.ToString(CultureInfo.InvariantCulture), "--server-url", serverUrl];
+                if (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId))
+                {
+                    waitMergeArgs.Add("--repo-id");
+                    waitMergeArgs.Add(_boardService.Config.RepositoryId);
+                }
+
+                waitMergeCommand = ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. waitMergeArgs]);
                 HarnessPromptProfile mergeProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
                 instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
                     mergeProfile,

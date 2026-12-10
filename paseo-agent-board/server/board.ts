@@ -29,6 +29,9 @@ import type {
   TestQueueSnapshot,
   TestRunRecord,
   TimelineReport,
+  UpdateInstallMode,
+  UpdateOperationState,
+  UpdateStatus,
   queryBoardDataRpc,
   runBoardActionRpc,
 } from "../shared/board";
@@ -510,6 +513,85 @@ function parseSubtaskProgressMap(raw: unknown): Record<string, SubtaskProgress> 
   return result;
 }
 
+const VALID_UPDATE_STATES = new Set<UpdateOperationState>([
+  "Idle",
+  "Checking",
+  "Downloading",
+  "Verifying",
+  "Extracting",
+  "Pulling",
+  "Draining",
+  "Switching",
+  "Failed",
+]);
+
+function parseInstallMode(raw: unknown): UpdateInstallMode {
+  return raw === "GitSource" ? "GitSource" : "ReleaseBundle";
+}
+
+function parseUpdateStatus(raw: unknown): UpdateStatus | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const rawState = asString(obj.state, "Idle") as UpdateOperationState;
+  const state: UpdateOperationState = VALID_UPDATE_STATES.has(rawState) ? rawState : "Idle";
+  const lastCheckRaw = asRecord(obj.lastCheck);
+  const lastResultRaw = asRecord(obj.lastResult);
+
+  return {
+    bootId: asString(obj.bootId),
+    installMode: parseInstallMode(obj.installMode),
+    currentVersion: asString(obj.currentVersion),
+    currentCommit: asString(obj.currentCommit),
+    builtAtUtc: asNullableString(obj.builtAtUtc),
+    installDirectory: asString(obj.installDirectory),
+    defaultFeedUrl: asString(obj.defaultFeedUrl),
+    configuredFeedUrl: asString(obj.configuredFeedUrl),
+    effectiveFeedUrl: asString(obj.effectiveFeedUrl),
+    gitBranch: asNullableString(obj.gitBranch),
+    gitUpstream: asNullableString(obj.gitUpstream),
+    lastCheck: lastCheckRaw
+      ? {
+          checkedAtUtc: asString(lastCheckRaw.checkedAtUtc),
+          hasUpdate: asBoolean(lastCheckRaw.hasUpdate, false),
+          canApply: asBoolean(lastCheckRaw.canApply, false),
+          blockedReason: asNullableString(lastCheckRaw.blockedReason),
+          currentVersion: asString(lastCheckRaw.currentVersion),
+          latestVersion: asString(lastCheckRaw.latestVersion),
+          latestCommit: asNullableString(lastCheckRaw.latestCommit),
+          publishedAtUtc: asNullableString(lastCheckRaw.publishedAtUtc),
+          releaseNotes: asString(lastCheckRaw.releaseNotes),
+          assetSizeBytes: asNullableNumber(lastCheckRaw.assetSizeBytes),
+          behindCount: asNumber(lastCheckRaw.behindCount, 0),
+          aheadCount: asNumber(lastCheckRaw.aheadCount, 0),
+          dirtyFileCount: asNumber(lastCheckRaw.dirtyFileCount, 0),
+          gitBranch: asNullableString(lastCheckRaw.gitBranch),
+          gitUpstream: asNullableString(lastCheckRaw.gitUpstream),
+        }
+      : null,
+    state,
+    stageMessage: asString(obj.stageMessage),
+    progressPercent: asNullableNumber(obj.progressPercent),
+    downloadedBytes: asNumber(obj.downloadedBytes, 0),
+    totalBytes: asNullableNumber(obj.totalBytes),
+    bytesPerSecond: asNullableNumber(obj.bytesPerSecond),
+    targetVersion: asNullableString(obj.targetVersion),
+    errorMessage: asNullableString(obj.errorMessage),
+    activeMergeCount: asNumber(obj.activeMergeCount, 0),
+    activeTestCount: asNumber(obj.activeTestCount, 0),
+    lastResult: lastResultRaw
+      ? {
+          finishedAtUtc: asString(lastResultRaw.finishedAtUtc),
+          succeeded: asBoolean(lastResultRaw.succeeded, false),
+          rolledBack: asBoolean(lastResultRaw.rolledBack, false),
+          fromVersion: asString(lastResultRaw.fromVersion),
+          toVersion: asString(lastResultRaw.toVersion),
+          installMode: parseInstallMode(lastResultRaw.installMode),
+          message: asString(lastResultRaw.message),
+        }
+      : null,
+  };
+}
+
 export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<BoardSnapshotOutput> {
   const serverUrl = getServerUrl();
   try {
@@ -561,6 +643,8 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
           defaultAdapter: asString(userCfgObj.defaultAdapter || userCfgObj.effectiveDefaultAdapter, "paseo"),
           defaultModel: asString(userCfgObj.defaultModel || userCfgObj.effectiveDefaultModel, "pro"),
           defaultWorktreeRoot: asString(userCfgObj.defaultWorktreeRoot),
+          updateFeedUrl: asString(userCfgObj.updateFeedUrl),
+          effectiveUpdateFeedUrl: asString(userCfgObj.effectiveUpdateFeedUrl),
         }
       : null;
 
@@ -965,6 +1049,15 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
           : [];
         return { ok: true, error: null, worktrees };
       }
+
+      case "update_status": {
+        const res = await fetchWithTimeout(`${serverUrl}/api/update/status`, { method: "GET" }, 6000);
+        if (!res.ok) return { ok: false, error: `获取更新状态失败（HTTP ${res.status}）` };
+        const raw = await res.json();
+        const updateStatus = parseUpdateStatus(raw);
+        if (!updateStatus) return { ok: false, error: "更新状态返回格式异常" };
+        return { ok: true, error: null, updateStatus };
+      }
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "查询失败" };
@@ -1013,6 +1106,40 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         method = "PUT";
         body = JSON.stringify(input.userConfig ?? {});
         defaultOkMessage = "已保存逐用户默认配置。";
+        break;
+      }
+
+      case "update_check": {
+        url = `${serverUrl}/api/update/check`;
+        method = "POST";
+        body = "{}";
+        timeoutMs = 30000;
+        defaultOkMessage = "已完成更新检查。";
+        break;
+      }
+
+      case "update_apply": {
+        url = `${serverUrl}/api/update/apply`;
+        method = "POST";
+        body = JSON.stringify({ forceDuringMerge: Boolean(input.forceDuringMerge) });
+        timeoutMs = 30000;
+        defaultOkMessage = "已启动一键热更新。";
+        break;
+      }
+
+      case "update_cancel": {
+        url = `${serverUrl}/api/update/cancel`;
+        method = "POST";
+        body = "{}";
+        defaultOkMessage = "已取消更新。";
+        break;
+      }
+
+      case "update_dismiss_result": {
+        url = `${serverUrl}/api/update/dismiss-result`;
+        method = "POST";
+        body = "{}";
+        defaultOkMessage = "已关闭更新结果提示。";
         break;
       }
 
@@ -1459,6 +1586,32 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
     if (!response.ok) {
       const errMsg = parsed && typeof parsed.error === "string" ? parsed.error : text.slice(0, 200);
       return { ok: false, message: `操作失败（HTTP ${response.status}）：${errMsg}` };
+    }
+
+    if (
+      input.action === "update_check" ||
+      input.action === "update_apply" ||
+      input.action === "update_cancel" ||
+      input.action === "update_dismiss_result"
+    ) {
+      const updateStatus = parseUpdateStatus(parsed);
+      let msg = defaultOkMessage;
+      if (input.action === "update_check" && updateStatus) {
+        if (updateStatus.state === "Failed" && updateStatus.errorMessage) {
+          return { ok: false, message: `检查更新失败：${updateStatus.errorMessage}`, updateStatus };
+        }
+        if (updateStatus.lastCheck) {
+          msg = updateStatus.lastCheck.hasUpdate
+            ? `发现新版本 ${updateStatus.lastCheck.latestVersion}`
+            : "当前已是最新版本。";
+        }
+      } else if (input.action === "update_apply" && updateStatus) {
+        if (updateStatus.state === "Failed" && updateStatus.errorMessage) {
+          return { ok: false, message: `更新失败：${updateStatus.errorMessage}`, updateStatus };
+        }
+        msg = updateStatus.stageMessage || "已启动一键热更新。";
+      }
+      return { ok: true, message: msg, updateStatus };
     }
 
     if (parsed && typeof parsed.message === "string" && parsed.message.trim().length > 0) {

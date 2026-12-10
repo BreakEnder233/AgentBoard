@@ -29,6 +29,7 @@ public sealed class MultiRepoMcpDispatcher
     private readonly BoardRepositoryManager _repoManager;
     private readonly BoardMcpAdapterHandler _globalAdapterHandler;
     private readonly BoardMcpPerformanceHandler _globalPerformanceHandler;
+    private readonly UpdateService? _updateService;
     private readonly ILogger<MultiRepoMcpDispatcher> _logger;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
@@ -37,10 +38,12 @@ public sealed class MultiRepoMcpDispatcher
 
     public MultiRepoMcpDispatcher(
         BoardRepositoryManager repoManager,
-        ILogger<MultiRepoMcpDispatcher> logger)
+        ILogger<MultiRepoMcpDispatcher> logger,
+        UpdateService? updateService = null)
     {
         _repoManager = repoManager;
         _logger = logger;
+        _updateService = updateService;
         _globalAdapterHandler = new BoardMcpAdapterHandler(
             repoManager.AdapterRegistry,
             modelCatalog: null,
@@ -163,6 +166,12 @@ public sealed class MultiRepoMcpDispatcher
                 return WrapToolSuccess(payload);
             }
 
+            if (string.Equals(toolName, "board_manage_update", StringComparison.Ordinal))
+            {
+                object payload = await HandleManageUpdateAsync(args, cancellationToken).ConfigureAwait(false);
+                return WrapToolSuccess(payload);
+            }
+
             if (string.Equals(toolName, "board_list_models", StringComparison.Ordinal))
             {
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
@@ -227,6 +236,25 @@ public sealed class MultiRepoMcpDispatcher
         {
             return WrapToolError(ex.Message);
         }
+    }
+
+    private async Task<object> HandleManageUpdateAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        if (_updateService is null)
+        {
+            throw new InvalidOperationException("自动更新服务未初始化。");
+        }
+
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "status").Trim().ToLowerInvariant();
+        return action switch
+        {
+            "status" => _updateService.GetStatus(),
+            "check" => await _updateService.CheckForUpdatesAsync(cancellationToken).ConfigureAwait(false),
+            "apply" => _updateService.StartApplyUpdate(McpJsonArgReader.GetBool(args, "forceDuringMerge") ?? false),
+            "cancel" => _updateService.CancelUpdate(),
+            "dismiss_result" => _updateService.DismissLastResult(),
+            _ => throw new ArgumentException($"不支持的自动更新操作：{action}（支持 status / check / apply / cancel / dismiss_result）。")
+        };
     }
 
     private async Task<object> HandleManageRepositoriesAsync(JsonElement args, CancellationToken cancellationToken)
@@ -379,7 +407,8 @@ public sealed class MultiRepoMcpDispatcher
                     defaultWorktreeRoot: McpJsonArgReader.GetString(args, "defaultWorktreeRoot"),
                     serverHost: McpJsonArgReader.GetString(args, "serverHost"),
                     serverPort: McpJsonArgReader.GetInt(args, "serverPort"),
-                    modelTiers: modelTiersPatch);
+                    modelTiers: modelTiersPatch,
+                    updateFeedUrl: McpJsonArgReader.GetString(args, "updateFeedUrl"));
                 return _repoManager.BuildUserConfigPayload();
             }
 
