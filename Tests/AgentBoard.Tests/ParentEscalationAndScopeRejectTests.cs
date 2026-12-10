@@ -568,13 +568,26 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
     public async Task CliHarnessAdapter_SendPromptToSessionAsync_ExpandsResumeTemplateAndRunsProcess()
     {
         string outputFile = Path.Combine(_tempRoot, "cli-resume-args.txt");
-        string exe = OperatingSystem.IsWindows() ? "powershell" : "sh";
-        IReadOnlyList<string> launchArgs = OperatingSystem.IsWindows()
-            ? ["-NoProfile", "-Command", "exit 0"]
-            : ["-c", "exit 0"];
-        IReadOnlyList<string> resumeArgs = OperatingSystem.IsWindows()
-            ? ["-NoProfile", "-Command", $"Set-Content -Path '{outputFile}' -Value '{{sessionId}}|{{prompt}}'"]
-            : ["-c", $"printf '%s|%s' '{{sessionId}}' '{{prompt}}' > \"{outputFile}\""];
+        string exe;
+        IReadOnlyList<string> launchArgs;
+        IReadOnlyList<string> resumeArgs;
+        if (OperatingSystem.IsWindows())
+        {
+            string scriptPath = Path.Combine(_tempRoot, "cli-resume-stub.cmd");
+            await File.WriteAllTextAsync(
+                scriptPath,
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif /I \"%~1\"==\"resume\" (\r\n  > \"%~2\" echo %~3^|%~4\r\n)\r\nexit /b 0\r\n",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            exe = scriptPath;
+            launchArgs = ["launch"];
+            resumeArgs = ["resume", outputFile, "{sessionId}", "{prompt}"];
+        }
+        else
+        {
+            exe = "sh";
+            launchArgs = ["-c", "exit 0"];
+            resumeArgs = ["-c", $"printf '%s|%s' '{{sessionId}}' '{{prompt}}' > \"{outputFile}\""];
+        }
 
         CliHarnessAdapter adapter = new(new CliHarnessProfile
         {
@@ -599,12 +612,17 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         bool resumed = await adapter.SendPromptToSessionAsync(launched.SessionId, "review-child-391", CancellationToken.None);
         Assert.True(resumed);
 
-        for (int i = 0; i < 200 && !File.Exists(outputFile); i++)
+        for (int i = 0; i < 300; i++)
         {
+            AdapterSessionStatus status = await adapter.GetSessionStatusAsync(launched.SessionId, CancellationToken.None);
+            if (status.RunState == Enum_SessionRunState.Exited && File.Exists(outputFile))
+            {
+                break;
+            }
             await Task.Delay(50);
         }
 
-        Assert.True(File.Exists(outputFile));
+        Assert.True(File.Exists(outputFile), $"等待恢复 CLI 输出文件超时：{outputFile}");
         string recorded = (await File.ReadAllTextAsync(outputFile)).Trim();
         Assert.Contains(launched.SessionId, recorded, StringComparison.Ordinal);
         Assert.Contains("review-child-391", recorded, StringComparison.Ordinal);

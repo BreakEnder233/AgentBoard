@@ -90,18 +90,18 @@ public sealed class CliHarnessAdapterTests : IDisposable
         string longLaunchOut = Path.Combine(_tempRoot, "long-launch.txt");
         string longResumeOut = Path.Combine(_tempRoot, "long-resume.txt");
 
-        string exe = OperatingSystem.IsWindows() ? "powershell" : "sh";
+        string exe = OperatingSystem.IsWindows() ? ResolveWindowsPowerShellHost() : "sh";
         IReadOnlyList<string> shortArgs = OperatingSystem.IsWindows()
-            ? ["-NoProfile", "-Command", $"[System.IO.File]::WriteAllText('{EscapePsSingleQuoted(shortOut)}', '{{prompt}}', (New-Object System.Text.UTF8Encoding($false)))"]
+            ? ["-NoProfile", "-NonInteractive", "-Command", $"[System.IO.File]::WriteAllText('{EscapePsSingleQuoted(shortOut)}', '{{prompt}}', (New-Object System.Text.UTF8Encoding($false)))"]
             : ["-c", $"printf '%s' '{{prompt}}' > \"{shortOut}\""];
         IReadOnlyList<string> stdinLaunchArgs = OperatingSystem.IsWindows()
-            ? ["-NoProfile", "-Command", BuildPsReadStdinToFileCommand(longLaunchOut)]
+            ? ["-NoProfile", "-NonInteractive", "-Command", BuildPsReadStdinToFileCommand(longLaunchOut)]
             : ["-c", $"cat > \"{longLaunchOut}\""];
         IReadOnlyList<string> shortResumeArgs = OperatingSystem.IsWindows()
-            ? ["-NoProfile", "-Command", "exit 1"]
+            ? ["-NoProfile", "-NonInteractive", "-Command", "exit 1"]
             : ["-c", "exit 1"];
         IReadOnlyList<string> stdinResumeArgs = OperatingSystem.IsWindows()
-            ? ["-NoProfile", "-Command", BuildPsReadStdinToFileCommand(longResumeOut)]
+            ? ["-NoProfile", "-NonInteractive", "-Command", BuildPsReadStdinToFileCommand(longResumeOut)]
             : ["-c", $"cat > \"{longResumeOut}\""];
 
         CliHarnessAdapter adapter = new(new CliHarnessProfile
@@ -153,9 +153,27 @@ public sealed class CliHarnessAdapterTests : IDisposable
         Assert.Equal(longFollowUp, actualResume);
     }
 
+    private static string ResolveWindowsPowerShellHost()
+    {
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string candidate = Path.Combine(dir.Trim(), "pwsh.exe");
+                if (File.Exists(candidate))
+                {
+                    return "pwsh";
+                }
+            }
+        }
+
+        return "powershell";
+    }
+
     private static async Task WaitForProcessAndFileAsync(CliHarnessAdapter adapter, string sessionId, string filePath)
     {
-        for (int i = 0; i < 100; i++)
+        for (int i = 0; i < 400; i++)
         {
             AdapterSessionStatus status = await adapter.GetSessionStatusAsync(sessionId, CancellationToken.None);
             if (status.RunState == Enum_SessionRunState.Exited && File.Exists(filePath))

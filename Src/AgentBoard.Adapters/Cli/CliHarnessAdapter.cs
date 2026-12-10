@@ -142,7 +142,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         Process process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
-        process.Exited += (_, _) => _runningProcesses.TryRemove(sessionId, out _);
+        process.Exited += (_, _) => _runningProcesses.TryRemove(new KeyValuePair<string, Process>(sessionId, process));
         process.Start();
         _runningProcesses[sessionId] = process;
         _sessionWorkingDirs[sessionId] = workingDir;
@@ -219,7 +219,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             }
 
             process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-            process.Exited += (_, _) => _runningProcesses.TryRemove(trimmedId, out _);
+            process.Exited += (_, _) => _runningProcesses.TryRemove(new KeyValuePair<string, Process>(trimmedId, process));
             if (!process.Start())
             {
                 return false;

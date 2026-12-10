@@ -283,14 +283,25 @@ public sealed class ModelTiersAndDiscoveryTests : IDisposable
     public async Task CliHarnessAdapter_PassesModelFlagAndSupportsDynamicModelRefresh()
     {
         string outFile = Path.Combine(_tempRoot, "cli-args.txt");
-        string exe = OperatingSystem.IsWindows() ? "powershell" : "sh";
-        string scriptPath = Path.Combine(_tempRoot, "capture-args.ps1");
+        string exe;
+        IReadOnlyList<string> argTemplates;
+        int modelFlagInsertIndex;
         if (OperatingSystem.IsWindows())
         {
+            string scriptPath = Path.Combine(_tempRoot, "capture-args.cmd");
             await File.WriteAllTextAsync(
                 scriptPath,
-                $"[System.IO.File]::WriteAllText('{outFile.Replace("'", "''")}', ($args -join '|'), (New-Object System.Text.UTF8Encoding($false)))",
-                Encoding.UTF8);
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n> \"%~1\" echo %~2^|%~3^|%~4\r\nexit /b 0\r\n",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            exe = scriptPath;
+            argTemplates = [outFile, "{prompt}"];
+            modelFlagInsertIndex = 1;
+        }
+        else
+        {
+            exe = "sh";
+            argTemplates = ["-c", $"printf '%s|%s|%s' \"$1\" \"$2\" \"$3\" > \"{outFile}\"", "--", "{prompt}"];
+            modelFlagInsertIndex = 3;
         }
 
         int refreshCalls = 0;
@@ -298,11 +309,9 @@ public sealed class ModelTiersAndDiscoveryTests : IDisposable
         {
             Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
             Executable = exe,
-            ArgumentTemplates = OperatingSystem.IsWindows()
-                ? ["-NoProfile", "-File", scriptPath, "{prompt}"]
-                : ["-c", $"printf '%s|%s|%s' \"$1\" \"$2\" \"$3\" > \"{outFile}\"", "--", "{prompt}"],
+            ArgumentTemplates = argTemplates,
             ModelArgumentFlag = "--model",
-            ModelFlagInsertIndex = 3,
+            ModelFlagInsertIndex = modelFlagInsertIndex,
             ModelAliasMap = CliModelDiscovery.BuildClaudeCodeAliasMap(),
             BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
             DynamicModelDiscoverer = _ =>
@@ -337,13 +346,18 @@ public sealed class ModelTiersAndDiscoveryTests : IDisposable
             RepositoryRoot = _tempRoot
         }, CancellationToken.None);
 
-        for (int i = 0; i < 100 && !File.Exists(outFile); i++)
+        for (int i = 0; i < 300; i++)
         {
+            AdapterSessionStatus status = await adapter.GetSessionStatusAsync(launched.SessionId, CancellationToken.None);
+            if (status.RunState == Enum_SessionRunState.Exited && File.Exists(outFile))
+            {
+                break;
+            }
             await Task.Delay(50);
         }
 
         Assert.True(File.Exists(outFile), "CLI 模拟脚本未生成输出文件");
-        string content = await File.ReadAllTextAsync(outFile, Encoding.UTF8);
+        string content = (await File.ReadAllTextAsync(outFile, Encoding.UTF8)).Trim();
         Assert.Equal("--model|opus|hello-cli", content);
         _ = launched;
     }

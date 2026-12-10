@@ -531,3 +531,6 @@ Write-Host "  压缩包      : $zipPath ($sizeMb MB)" -ForegroundColor Cyan
 Write-Host "  Manifest    : $manifestPath" -ForegroundColor Cyan
 Write-Host "  SHA256      : $sha256" -ForegroundColor DarkGray
 Write-Host "  下载地址    : $downloadUrl" -ForegroundColor DarkGray
+
+$global:LASTEXITCODE = 0
+exit 0
