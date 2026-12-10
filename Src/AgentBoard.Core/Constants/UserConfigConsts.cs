@@ -10,6 +10,10 @@ public static class UserConfigConsts
     public const string GLOBAL_TEST_LOGS_SUBDIR = "test-logs";
     public const string OLD_RUNTIME_SUBDIR = "old-runtime";
     public const string ADAPTER_AUTO = "auto";
+    public const string ADAPTER_TIER = "tier";
+    public const string MODEL_TIER_PRO = "pro";
+    public const string MODEL_TIER_FLASH = "flash";
+    public const string MODEL_TIER_LITE = "lite";
     public const int REPO_ID_HASH_LENGTH = 8;
     public const int MAX_REPO_SLUG_LENGTH = 28;
     public const int CURRENT_CONFIG_VERSION = 1;

@@ -519,7 +519,8 @@ public sealed class UserBoardConfigStore
         string? defaultModel = null,
         string? defaultWorktreeRoot = null,
         string? serverHost = null,
-        int? serverPort = null)
+        int? serverPort = null,
+        UserModelTiersPatch? modelTiers = null)
     {
         lock (_syncRoot)
         {
@@ -534,6 +535,25 @@ public sealed class UserBoardConfigStore
             if (defaultModel is not null)
             {
                 config.DefaultModel = defaultModel.Trim();
+            }
+
+            if (modelTiers is not null)
+            {
+                config.ModelTiers ??= new UserModelTiersConfig();
+                if (modelTiers.Pro is not null)
+                {
+                    config.ModelTiers.Pro = modelTiers.Pro.Clone();
+                }
+
+                if (modelTiers.Flash is not null)
+                {
+                    config.ModelTiers.Flash = modelTiers.Flash.Clone();
+                }
+
+                if (modelTiers.Lite is not null)
+                {
+                    config.ModelTiers.Lite = modelTiers.Lite.Clone();
+                }
             }
 
             if (defaultWorktreeRoot is not null)
@@ -608,6 +628,8 @@ public sealed class UserBoardConfigStore
             ? UserConfigConsts.ADAPTER_AUTO
             : config.DefaultAdapter.Trim();
         config.DefaultModel = config.DefaultModel?.Trim() ?? string.Empty;
+        config.ModelTiers ??= new UserModelTiersConfig();
+        config.ModelTiers.Normalize();
         config.DefaultWorktreeRoot = config.DefaultWorktreeRoot?.Trim() ?? string.Empty;
         config.ServerHost = string.IsNullOrWhiteSpace(config.ServerHost)
             ? BoardCoreConsts.DEFAULT_HOST
@@ -676,6 +698,7 @@ public sealed class UserBoardConfigStore
             ActiveRepositoryId = source.ActiveRepositoryId,
             DefaultAdapter = source.DefaultAdapter,
             DefaultModel = source.DefaultModel,
+            ModelTiers = (source.ModelTiers ?? new UserModelTiersConfig()).Clone(),
             DefaultWorktreeRoot = source.DefaultWorktreeRoot,
             ServerHost = source.ServerHost,
             ServerPort = source.ServerPort,

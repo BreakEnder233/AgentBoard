@@ -112,7 +112,11 @@ internal sealed class BoardMcpCollaborationHandler
         return action switch
         {
             "list" => string.IsNullOrWhiteSpace(adapterName)
-                ? new { modelsByAdapter = catalog.GetAllModelsByAdapter() }
+                ? new
+                {
+                    modelsByAdapter = catalog.GetAllModelsByAdapter(),
+                    modelTiers = _boardService.Config.UserModelTiers
+                }
                 : new { adapterName, models = catalog.GetModelsForAdapter(adapterName) },
             "save" => catalog.SaveCustomModel(
                 adapterName ?? _boardService.Config.DefaultAdapter,

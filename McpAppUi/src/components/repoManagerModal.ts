@@ -2,12 +2,15 @@ import type { BoardTransport } from '../transport';
 import type {
   BoardPayload,
   BoardRepositorySummary,
+  ModelTierKey,
   ReviewPolicy,
   ScopeEnforcementMode,
   UserBoardConfigPayload,
+  UserModelTierConfig,
   VcsKind,
   WorkspaceIsolationMode
 } from '../types';
+import { MODEL_TIERS, mountModelSelector, type ModelSelectorController } from './modelSelector';
 
 function parseScopePatterns(raw: string): string[] {
   return raw
@@ -211,19 +214,19 @@ export function renderZeroRepoEmptyView(
 
       <div class="empty-workspace-card" style="margin-top:14px;">
         <div class="section-head" style="margin-bottom:8px;">
-          <h3 style="margin:0;font-size:13px;">${svgIcon('bot', 15)}<span>逐用户默认执行环境（Harness）</span></h3>
+          <h3 style="margin:0;font-size:13px;">${svgIcon('bot', 15)}<span>逐用户默认执行环境与模型档位（Harness）</span></h3>
           <div class="card-meta">${adapterBadgesHtml || '<span class="text-muted">暂无适配器</span>'}</div>
         </div>
         <form id="emptyUserPrefForm" class="field-row" style="align-items:flex-end;">
-          <label class="field" style="flex:1.4;">
+          <label class="field" style="flex:1.2;">
             <span>默认执行环境</span>
             <select id="emptyPrefAdapter">${adapterOptionsHtml}</select>
           </label>
-          <label class="field" style="flex:1;">
-            <span>默认模型（可选）</span>
-            <input id="emptyPrefModel" type="text" value="${esc(userCfg?.defaultModel || '')}" placeholder="留空按环境默认" />
-          </label>
-          <button type="submit" class="btn btn-sm">保存个人偏好</button>
+          <div class="field" style="flex:1.4;">
+            <span>默认模型（可选，支持 Pro / Flash / Lite 档位）</span>
+            <div id="emptyPrefModelHost"></div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">保存个人偏好</button>
         </form>
       </div>
     </div>
@@ -301,10 +304,26 @@ export function renderZeroRepoEmptyView(
   };
 
   const prefForm = mainEl.querySelector<HTMLFormElement>('#emptyUserPrefForm')!;
+  const emptyPrefAdapterEl = mainEl.querySelector<HTMLSelectElement>('#emptyPrefAdapter')!;
+  const emptyPrefModelHost = mainEl.querySelector<HTMLElement>('#emptyPrefModelHost')!;
+  const emptyModelSelector = mountModelSelector(emptyPrefModelHost, {
+    transport,
+    boardState,
+    adapterName: emptyPrefAdapterEl.value,
+    value: userCfg?.defaultModel || '',
+    allowEmpty: true,
+    emptyLabel: '（留空 / 按环境默认模型）',
+    includeTierOptions: true,
+    allowCustom: true
+  });
+  emptyPrefAdapterEl.onchange = () => {
+    emptyModelSelector.setState({ adapterName: emptyPrefAdapterEl.value });
+  };
+
   prefForm.onsubmit = (ev) => {
     ev.preventDefault();
-    const defaultAdapter = (mainEl.querySelector<HTMLSelectElement>('#emptyPrefAdapter')!).value;
-    const defaultModel = (mainEl.querySelector<HTMLInputElement>('#emptyPrefModel')!).value.trim();
+    const defaultAdapter = emptyPrefAdapterEl.value;
+    const defaultModel = emptyModelSelector.getValue();
     void transport.updateUserConfig({ defaultAdapter, defaultModel }).then(async () => {
       showToast('已保存逐用户默认执行环境配置');
       await callbacks.onUserConfigUpdated();
@@ -331,11 +350,22 @@ export function createRepoManagerModal(
   let latestRepos: BoardRepositorySummary[] = [];
   let latestActiveId: string | null = null;
   let latestUserCfg: UserBoardConfigPayload | null = null;
+  let mountedUserSelectors: ModelSelectorController[] = [];
 
-  const close = () => closeModal('repoManagerModal');
+  const cleanupMountedUserSelectors = () => {
+    for (const sel of mountedUserSelectors) {
+      sel.destroy();
+    }
+    mountedUserSelectors = [];
+  };
+
+  const close = () => {
+    cleanupMountedUserSelectors();
+    closeModal('repoManagerModal');
+  };
   registerModal({
     id: 'repoManagerModal',
-    onClose: () => closeModal('repoManagerModal')
+    onClose: close
   });
   document.getElementById('closeRepoManagerBtn')!.onclick = close;
 
@@ -374,6 +404,7 @@ export function createRepoManagerModal(
   }
 
   function renderReposTab(): void {
+    cleanupMountedUserSelectors();
     const repoRows = latestRepos.length === 0
       ? '<div class="text-muted" style="padding:12px 0;">当前尚未登记任何 Git 仓库，请在下方添加已有目录或新建仓库。</div>'
       : latestRepos.map(repo => {
@@ -746,6 +777,7 @@ export function createRepoManagerModal(
   }
 
   function renderUserConfigTab(): void {
+    cleanupMountedUserSelectors();
     const cfg = latestUserCfg;
     const adapters = latestBoard?.adapters || [];
     const currentDefault = cfg?.defaultAdapter || 'auto';
@@ -759,6 +791,41 @@ export function createRepoManagerModal(
       })
     ].join('');
 
+    const buildTierAdapterOptions = (selectedAdapter: string) => [
+      `<option value=""${!selectedAdapter || selectedAdapter === 'auto' ? ' selected' : ''}>跟随默认执行环境${effective ? `（${esc(effective)}）` : ''}</option>`,
+      ...adapters.map(a => {
+        const label = a.displayName || a.name;
+        return `<option value="${esc(a.name)}"${selectedAdapter.toLowerCase() === a.name.toLowerCase() ? ' selected' : ''}>${esc(label)}（${a.isAvailable ? '就绪' : '未连'}）</option>`;
+      })
+    ].join('');
+
+    const tierCardsHtml = MODEL_TIERS.map((meta) => {
+      const savedTier = cfg?.modelTiers?.[meta.key];
+      const tierAdapter = savedTier?.adapterName || '';
+      return `
+        <div class="tier-config-card">
+          <div class="tier-config-head">
+            <div class="tier-config-title">
+              <span class="ms-tier-tag ${meta.badgeClass}">${esc(meta.label.toUpperCase())}</span>
+              <strong>${esc(meta.label)} 档位</strong>
+              <span class="text-muted" style="font-size:11px;">${esc(meta.shortDesc)}</span>
+            </div>
+            <button type="button" class="btn btn-xs" data-clear-tier="${meta.key}" title="清空该档位自定义配置">重置</button>
+          </div>
+          <div class="field-row" style="margin-top:6px;">
+            <label class="field" style="flex:1;">
+              <span>实际运行环境（Harness）</span>
+              <select id="ucTierAdapter_${meta.key}">${buildTierAdapterOptions(tierAdapter)}</select>
+            </label>
+            <div class="field" style="flex:1.45;">
+              <span>实际模型</span>
+              <div id="ucTierModelHost_${meta.key}"></div>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
     bodyEl.innerHTML = `
       <form id="userConfigForm" class="stack-sm">
         <div class="info-callout" style="font-size:12px;">
@@ -766,21 +833,33 @@ export function createRepoManagerModal(
           <div class="text-muted mono" style="font-size:11px;margin-top:4px;word-break:break-all;">配置目录：${esc(cfg?.userHomeDirectory || '~/.agentboard')}</div>
           <div class="text-muted mono" style="font-size:11px;word-break:break-all;">配置文件：${esc(cfg?.configFilePath || '~/.agentboard/user-config.json')}</div>
         </div>
-        <label class="field">
-          <span>默认执行环境（Harness）</span>
-          <select id="ucDefaultAdapter">${optionsHtml}</select>
-          <span class="text-muted" style="font-size:11px;">仅对未在项目 .agentboard.json 中写死 defaultAdapter 的仓库生效；选「自动」会优先选用本机已连接/可用的 Harness，不再绑定 Antigravity。</span>
-        </label>
-        <div class="field-row">
-          <label class="field">
-            <span>默认模型（可选）</span>
-            <input id="ucDefaultModel" type="text" value="${esc(cfg?.defaultModel || '')}" placeholder="留空使用各环境默认模型" />
-          </label>
-          <label class="field">
-            <span>默认 Worktree 根目录（可选）</span>
-            <input id="ucDefaultWorktreeRoot" type="text" value="${esc(cfg?.defaultWorktreeRoot || '')}" placeholder="留空按项目默认 ../.agentboard-worktrees" />
-          </label>
+
+        <div class="tier-config-section">
+          <div class="section-head" style="margin-bottom:6px;">
+            <h3 style="margin:0;font-size:13px;">${svgIcon('bot', 14)}<span>用户级模型档位映射（Pro / Flash / Lite）</span></h3>
+          </div>
+          <div class="text-muted" style="font-size:11.5px;margin-bottom:8px;">
+            为 Pro / Flash / Lite 分别绑定实际的运行环境（Harness）与模型。工单、标签、定时任务或 Agent 拆单使用对应档位时会自动路由至此配置。
+          </div>
+          <div class="stack-sm">${tierCardsHtml}</div>
         </div>
+
+        <div class="field-row">
+          <label class="field" style="flex:1;">
+            <span>默认执行环境（Harness）</span>
+            <select id="ucDefaultAdapter">${optionsHtml}</select>
+          </label>
+          <div class="field" style="flex:1.45;">
+            <span>默认模型（可选，支持选 Pro / Flash / Lite）</span>
+            <div id="ucDefaultModelHost"></div>
+          </div>
+        </div>
+        <span class="text-muted" style="font-size:11px;margin-top:-4px;">仅对未在项目 .agentboard.json 中写死 defaultAdapter 的仓库生效；选「自动」会优先选用本机已连接/可用的 Harness。</span>
+
+        <label class="field">
+          <span>默认 Worktree 根目录（可选）</span>
+          <input id="ucDefaultWorktreeRoot" type="text" value="${esc(cfg?.defaultWorktreeRoot || '')}" placeholder="留空按项目默认 ../.agentboard-worktrees" />
+        </label>
         <div class="field-row">
           <label class="field">
             <span>默认监听主机（重启服务生效）</span>
@@ -797,6 +876,79 @@ export function createRepoManagerModal(
       </form>
     `;
 
+    const defaultAdapterSelect = bodyEl.querySelector<HTMLSelectElement>('#ucDefaultAdapter')!;
+    const defaultModelSelector = mountModelSelector(
+      bodyEl.querySelector<HTMLElement>('#ucDefaultModelHost')!,
+      {
+        transport,
+        boardState: latestBoard,
+        adapterName: defaultAdapterSelect.value,
+        value: cfg?.defaultModel || '',
+        allowEmpty: true,
+        emptyLabel: '（留空 / 使用各环境默认模型）',
+        includeTierOptions: true,
+        allowCustom: true
+      }
+    );
+    mountedUserSelectors.push(defaultModelSelector);
+
+    const tierControls: Record<ModelTierKey, { adapterSelect: HTMLSelectElement; modelSelector: ModelSelectorController }> = {} as Record<ModelTierKey, { adapterSelect: HTMLSelectElement; modelSelector: ModelSelectorController }>;
+
+    for (const meta of MODEL_TIERS) {
+      const adapterSelect = bodyEl.querySelector<HTMLSelectElement>(`#ucTierAdapter_${meta.key}`)!;
+      const modelHost = bodyEl.querySelector<HTMLElement>(`#ucTierModelHost_${meta.key}`)!;
+      const savedTier = cfg?.modelTiers?.[meta.key];
+      const effectiveAdapterForRow = adapterSelect.value || defaultAdapterSelect.value || 'auto';
+
+      const selector = mountModelSelector(modelHost, {
+        transport,
+        boardState: latestBoard,
+        adapterName: effectiveAdapterForRow,
+        value: savedTier?.model || '',
+        allowEmpty: true,
+        emptyLabel: `（留空 / 跟随 ${meta.label} 环境默认）`,
+        includeTierOptions: false,
+        allowCustom: true
+      });
+      mountedUserSelectors.push(selector);
+      tierControls[meta.key] = { adapterSelect, modelSelector: selector };
+
+      adapterSelect.onchange = () => {
+        const nextAdapter = adapterSelect.value || defaultAdapterSelect.value || 'auto';
+        const resolvedName = nextAdapter === 'auto'
+          ? (cfg?.effectiveDefaultAdapter || latestBoard?.config?.defaultAdapter || '')
+          : nextAdapter;
+        const nextModels = latestBoard?.modelsByAdapter?.[resolvedName] || [];
+        const currentModel = selector.getValue();
+        const stillValid = !currentModel || nextModels.some(m => m.modelId.toLowerCase() === currentModel.toLowerCase());
+        selector.setState({
+          adapterName: nextAdapter,
+          value: stillValid ? currentModel : (nextModels[0]?.modelId || '')
+        });
+      };
+
+      const clearBtn = bodyEl.querySelector<HTMLButtonElement>(`[data-clear-tier="${meta.key}"]`);
+      if (clearBtn) {
+        clearBtn.onclick = () => {
+          adapterSelect.value = '';
+          selector.setState({
+            adapterName: defaultAdapterSelect.value || 'auto',
+            value: ''
+          });
+        };
+      }
+    }
+
+    defaultAdapterSelect.onchange = () => {
+      defaultModelSelector.setState({ adapterName: defaultAdapterSelect.value });
+      for (const meta of MODEL_TIERS) {
+        const ctrl = tierControls[meta.key];
+        if (!ctrl.adapterSelect.value) {
+          ctrl.modelSelector.setState({ adapterName: defaultAdapterSelect.value || 'auto' });
+        }
+      }
+    };
+
     const wtInput = bodyEl.querySelector<HTMLInputElement>('#ucDefaultWorktreeRoot');
     attachPathPicker(wtInput, transport, {
       title: '选择默认 Worktree 根目录',
@@ -808,22 +960,41 @@ export function createRepoManagerModal(
     form.onsubmit = (ev) => {
       ev.preventDefault();
       const saveBtn = bodyEl.querySelector<HTMLButtonElement>('#ucSaveBtn')!;
-      const defaultAdapter = (bodyEl.querySelector<HTMLSelectElement>('#ucDefaultAdapter')!).value;
-      const defaultModel = (bodyEl.querySelector<HTMLInputElement>('#ucDefaultModel')!).value.trim();
+      const defaultAdapter = defaultAdapterSelect.value;
+      const defaultModel = defaultModelSelector.getValue();
       const defaultWorktreeRoot = (bodyEl.querySelector<HTMLInputElement>('#ucDefaultWorktreeRoot')!).value.trim();
       const serverHost = (bodyEl.querySelector<HTMLInputElement>('#ucServerHost')!).value.trim();
       const serverPort = Number((bodyEl.querySelector<HTMLInputElement>('#ucServerPort')!).value) || 18490;
+
+      const modelTiers: Record<ModelTierKey, UserModelTierConfig> = {
+        pro: {
+          adapterName: tierControls.pro.adapterSelect.value,
+          model: tierControls.pro.modelSelector.getValue()
+        },
+        flash: {
+          adapterName: tierControls.flash.adapterSelect.value,
+          model: tierControls.flash.modelSelector.getValue()
+        },
+        lite: {
+          adapterName: tierControls.lite.adapterSelect.value,
+          model: tierControls.lite.modelSelector.getValue()
+        }
+      };
 
       saveBtn.disabled = true;
       void transport.updateUserConfig({
         defaultAdapter,
         defaultModel,
+        modelTiers,
         defaultWorktreeRoot,
         serverHost,
         serverPort
       }).then(async (updated) => {
         latestUserCfg = updated;
-        showToast('逐用户配置已保存');
+        if (latestBoard) {
+          latestBoard.userConfig = updated;
+        }
+        showToast('逐用户配置与模型档位已保存');
         await callbacks.onUserConfigUpdated();
         renderUserConfigTab();
       }).catch(err => {

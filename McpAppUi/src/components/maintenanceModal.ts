@@ -10,10 +10,13 @@ export interface MaintenanceModalController {
 
 export function createMaintenanceModal(
   transport: BoardTransport,
-  onChanged: () => Promise<void>
+  onChanged: () => Promise<void>,
+  onOpenUserConfig?: () => void
 ): MaintenanceModalController {
   const modal = document.getElementById('maintModal')!;
   const modelAdapterSelect = document.getElementById('maintModelAdapter') as HTMLSelectElement;
+  const refreshModelsBtn = document.getElementById('maintRefreshModelsBtn') as HTMLButtonElement | null;
+  const openTierConfigBtn = document.getElementById('maintOpenTierConfigBtn') as HTMLButtonElement | null;
   const modelListEl = document.getElementById('maintModelList')!;
   const modelForm = document.getElementById('maintModelForm') as HTMLFormElement;
   const modelIdInput = document.getElementById('maintModelId') as HTMLInputElement;
@@ -30,6 +33,11 @@ export function createMaintenanceModal(
   const renderModels = () => {
     if (!currentBoard) return;
     const adapter = modelAdapterSelect.value || resolveDefaultAdapterName(currentBoard);
+    const adapterMeta = currentBoard.adapters?.find(a => a.name === adapter);
+    if (refreshModelsBtn) {
+      const canRefresh = Boolean(adapterMeta?.capabilities?.supportsDynamicModelSync);
+      refreshModelsBtn.classList.toggle('hidden', !canRefresh);
+    }
     const models = currentBoard.modelsByAdapter?.[adapter] || [];
     modelListEl.innerHTML = models.length > 0
       ? models.map(m => `
@@ -110,6 +118,32 @@ export function createMaintenanceModal(
   });
   document.getElementById('closeMaintModalBtn')!.onclick = () => closeModal('maintModal');
   modelAdapterSelect.onchange = renderModels;
+  if (refreshModelsBtn) {
+    refreshModelsBtn.onclick = () => {
+      const adapter = modelAdapterSelect.value || resolveDefaultAdapterName(currentBoard);
+      if (!adapter) return;
+      refreshModelsBtn.disabled = true;
+      refreshModelsBtn.textContent = '刷新中...';
+      void (async () => {
+        try {
+          const res = await transport.refreshAdapterModels(adapter);
+          showToast(`已刷新 ${adapter} 模型列表（${(res.models || []).length} 个）`);
+          await onChanged();
+        } catch (err) {
+          showToast(`刷新模型失败：${(err as Error).message}`);
+        } finally {
+          refreshModelsBtn.disabled = false;
+          refreshModelsBtn.textContent = '刷新模型';
+        }
+      })();
+    };
+  }
+  if (openTierConfigBtn && onOpenUserConfig) {
+    openTierConfigBtn.onclick = () => {
+      closeModal('maintModal');
+      onOpenUserConfig();
+    };
+  }
   wtScanBtn.onclick = () => { void scanWorktrees(); };
   wtCleanAllBtn.onclick = () => {
     void (async () => {

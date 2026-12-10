@@ -2,6 +2,11 @@ import type { BoardTransport } from '../transport';
 import type { BoardPayload, ScheduledTaskItem } from '../types';
 import { STATUS_LABELS, buildFlatTagTree, describePrecheckOutcome, esc, formatTime, resolveDefaultAdapterName, showToast } from '../utils';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import {
+  mountModelSelector,
+  renderTierShortcutBar,
+  type ModelSelectorController
+} from './modelSelector';
 
 export interface ScheduleModalController {
   open(boardState: BoardPayload): void;
@@ -11,7 +16,8 @@ export interface ScheduleModalController {
 export function createScheduleModal(
   transport: BoardTransport,
   onChanged: () => Promise<void>,
-  onJumpTask: (taskId: number) => void
+  onJumpTask: (taskId: number) => void,
+  onOpenUserConfig?: () => void
 ): ScheduleModalController {
   const modal = document.getElementById('scheduleModal')!;
   const listEl = document.getElementById('scheduleList')!;
@@ -32,8 +38,9 @@ export function createScheduleModal(
   const inPriority = document.getElementById('schPriority') as HTMLInputElement;
   const inMode = document.getElementById('schMode') as HTMLSelectElement;
   const inAutoMerge = document.getElementById('schAutoMerge') as HTMLSelectElement;
+  const tierShortcutHost = document.getElementById('schTierShortcutHost')!;
   const inAdapter = document.getElementById('schAdapter') as HTMLSelectElement;
-  const inModel = document.getElementById('schModel') as HTMLSelectElement;
+  const inModelHost = document.getElementById('schModelSelectorHost')!;
   const inPreset = document.getElementById('schPreset') as HTMLSelectElement;
   const tagPickerEl = document.getElementById('schTagPicker')!;
   const inEnabled = document.getElementById('schEnabled') as HTMLInputElement;
@@ -42,6 +49,7 @@ export function createScheduleModal(
   let currentBoard: BoardPayload | null = null;
   let editingScheduleId: number | null = null;
   let selectedTagIds = new Set<number>();
+  let modelSelector: ModelSelectorController | null = null;
 
   const syncKindVisibility = () => {
     const isCron = inKind.value === 'Cron';
@@ -49,26 +57,76 @@ export function createScheduleModal(
     cronWrap.classList.toggle('hidden', !isCron);
   };
 
+  const renderTierBar = () => {
+    renderTierShortcutBar(
+      tierShortcutHost,
+      currentBoard,
+      {
+        adapterName: inAdapter.value,
+        model: modelSelector?.getValue() || ''
+      },
+      {
+        onSelectTier: (tierKey, summary) => {
+          if (inAdapter.value === 'auto') {
+            populateModelsForAdapter('auto', tierKey);
+          } else if (summary.isConfigured) {
+            const matchedAdapter = currentBoard?.adapters.find(a => a.name.toLowerCase() === summary.adapterName.toLowerCase());
+            if (matchedAdapter) {
+              inAdapter.value = matchedAdapter.name;
+            }
+            populateModelsForAdapter(inAdapter.value, summary.model);
+          } else {
+            populateModelsForAdapter(inAdapter.value, tierKey);
+            showToast(`${tierKey.toUpperCase()} 档位尚未自定义，可在「用户配置」中绑定实际 Harness 与模型`);
+          }
+          renderTierBar();
+        },
+        onOpenTierConfig: onOpenUserConfig
+      }
+    );
+  };
+
   const populateModelsForAdapter = (adapterName: string, preferredModel?: string) => {
     if (!currentBoard) return;
-    const models = currentBoard.modelsByAdapter?.[adapterName] || [];
-    const options = models.map(m => `<option value="${esc(m.modelId)}">${esc(m.displayName)} (${esc(m.modelId)})</option>`);
-    if (preferredModel && !models.some(m => m.modelId === preferredModel)) {
-      options.unshift(`<option value="${esc(preferredModel)}">${esc(preferredModel)}</option>`);
+    const isAuto = adapterName === 'auto';
+    const effectiveAdapter = isAuto ? resolveDefaultAdapterName(currentBoard) : adapterName;
+    const models = currentBoard.modelsByAdapter?.[effectiveAdapter] || [];
+    const fallbackModel = preferredModel
+      ?? (isAuto ? 'flash' : (currentBoard.config.defaultModel || models[0]?.modelId || 'pro'));
+
+    if (!modelSelector) {
+      modelSelector = mountModelSelector(inModelHost, {
+        transport,
+        boardState: currentBoard,
+        adapterName,
+        value: fallbackModel,
+        allowEmpty: false,
+        includeTierOptions: isAuto,
+        allowCustom: true,
+        onChange: () => renderTierBar()
+      });
+    } else {
+      modelSelector.setState({
+        boardState: currentBoard,
+        adapterName,
+        value: fallbackModel,
+        includeTierOptions: isAuto
+      });
     }
-    inModel.innerHTML = options.join('') || '<option value="pro">pro</option>';
-    if (preferredModel) {
-      inModel.value = preferredModel;
-    } else if (currentBoard.config.defaultModel && models.some(m => m.modelId === currentBoard!.config.defaultModel)) {
-      inModel.value = currentBoard.config.defaultModel;
-    }
+    renderTierBar();
   };
 
   const populateSelectors = (preferredAdapter?: string, preferredModel?: string, preferredPreset?: string) => {
     if (!currentBoard) return;
     const defaultAdapter = resolveDefaultAdapterName(currentBoard);
-    const adapterNames = [...new Set([defaultAdapter, ...currentBoard.adapters.map(a => a.name)].filter(Boolean))];
-    inAdapter.innerHTML = adapterNames.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
+    const adapterOptions = [
+      `<option value="auto">自动（跟随用户档位 / 默认环境：${esc(defaultAdapter)}）</option>`,
+      ...currentBoard.adapters.map(a => `<option value="${esc(a.name)}">${esc(a.displayName || a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
+    ];
+    if (preferredAdapter && preferredAdapter !== 'auto' && !currentBoard.adapters.some(a => a.name === preferredAdapter)) {
+      adapterOptions.push(`<option value="${esc(preferredAdapter)}">${esc(preferredAdapter)}</option>`);
+    }
+    inAdapter.innerHTML = adapterOptions.join('');
     const chosenAdapter = preferredAdapter || defaultAdapter;
     inAdapter.value = chosenAdapter;
 
@@ -347,18 +405,31 @@ export function createScheduleModal(
   };
 
   inKind.onchange = syncKindVisibility;
-  inAdapter.onchange = () => populateModelsForAdapter(inAdapter.value);
+  inAdapter.onchange = () => {
+    const nextAdapter = inAdapter.value;
+    const curModel = modelSelector?.getValue() || '';
+    const nextEffective = nextAdapter === 'auto' ? resolveDefaultAdapterName(currentBoard) : nextAdapter;
+    const nextModels = currentBoard?.modelsByAdapter?.[nextEffective] || [];
+    const keepModel = nextAdapter === 'auto' || nextModels.some(m => m.modelId.toLowerCase() === curModel.toLowerCase());
+    populateModelsForAdapter(nextAdapter, keepModel ? curModel : (nextModels[0]?.modelId || curModel));
+  };
   inCronPreset.onchange = () => {
     if (inCronPreset.value) {
       inCron.value = inCronPreset.value;
     }
   };
 
+  const closeSchedule = () => {
+    modelSelector?.destroy();
+    modelSelector = null;
+    closeModal('scheduleModal');
+  };
+
   registerModal({
     id: 'scheduleModal',
-    onClose: () => closeModal('scheduleModal')
+    onClose: closeSchedule
   });
-  document.getElementById('closeScheduleModalBtn')!.onclick = () => closeModal('scheduleModal');
+  document.getElementById('closeScheduleModalBtn')!.onclick = closeSchedule;
   document.getElementById('resetScheduleFormBtn')!.onclick = () => resetForm();
 
   form.addEventListener('submit', (ev) => {
@@ -383,7 +454,7 @@ export function createScheduleModal(
           executionMode: inMode.value,
           autoMerge: inAutoMerge.value === 'true',
           adapterName: inAdapter.value,
-          model: inModel.value,
+          model: modelSelector?.getValue() || 'pro',
           verifyPreset: inPreset.value,
           tagIds: [...selectedTagIds],
           publishImmediately: inPublish.checked,
@@ -418,6 +489,8 @@ export function createScheduleModal(
     refresh(boardState: BoardPayload) {
       currentBoard = boardState;
       if (!modal.classList.contains('hidden')) {
+        modelSelector?.setState({ boardState });
+        renderTierBar();
         renderList();
       }
     }

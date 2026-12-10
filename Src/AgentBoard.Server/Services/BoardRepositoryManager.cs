@@ -699,14 +699,16 @@ public sealed class BoardRepositoryManager : IHostedService
         string? defaultModel = null,
         string? defaultWorktreeRoot = null,
         string? serverHost = null,
-        int? serverPort = null)
+        int? serverPort = null,
+        UserModelTiersPatch? modelTiers = null)
     {
         UserBoardConfig updated = _userConfigStore.UpdatePreferences(
             defaultAdapter,
             defaultModel,
             defaultWorktreeRoot,
             serverHost,
-            serverPort);
+            serverPort,
+            modelTiers);
 
         foreach (BoardRepositoryContext ctx in GetAllLoadedContexts())
         {
@@ -722,6 +724,7 @@ public sealed class BoardRepositoryManager : IHostedService
         UserBoardConfig userConfig = _userConfigStore.Load();
         string effectiveDefaultAdapter = ResolveEffectiveDefaultAdapter(null, userConfig);
         string effectiveDefaultModel = ResolveEffectiveDefaultModel(null, userConfig);
+        object effectiveModelTiers = BuildEffectiveModelTiersPayload(userConfig, effectiveDefaultAdapter);
         return new
         {
             userHomeDirectory = _userConfigStore.UserHomeDirectory,
@@ -731,9 +734,64 @@ public sealed class BoardRepositoryManager : IHostedService
             effectiveDefaultAdapter,
             defaultModel = userConfig.DefaultModel,
             effectiveDefaultModel,
+            modelTiers = userConfig.ModelTiers,
+            effectiveModelTiers,
             defaultWorktreeRoot = userConfig.DefaultWorktreeRoot,
             serverHost = userConfig.ServerHost,
             serverPort = userConfig.ServerPort
+        };
+    }
+
+    public object BuildEffectiveModelTiersPayload(UserBoardConfig? userConfig = null, string? effectiveDefaultAdapter = null)
+    {
+        UserBoardConfig cfg = userConfig ?? _userConfigStore.Load();
+        string fallbackAdapter = !string.IsNullOrWhiteSpace(effectiveDefaultAdapter)
+            ? effectiveDefaultAdapter
+            : ResolveEffectiveDefaultAdapter(null, cfg);
+
+        return new
+        {
+            pro = BuildSingleEffectiveTierPayload(UserConfigConsts.MODEL_TIER_PRO, cfg.ModelTiers.Pro, fallbackAdapter),
+            flash = BuildSingleEffectiveTierPayload(UserConfigConsts.MODEL_TIER_FLASH, cfg.ModelTiers.Flash, fallbackAdapter),
+            lite = BuildSingleEffectiveTierPayload(UserConfigConsts.MODEL_TIER_LITE, cfg.ModelTiers.Lite, fallbackAdapter)
+        };
+    }
+
+    private object BuildSingleEffectiveTierPayload(string tierKey, UserModelTierConfig tier, string fallbackAdapter)
+    {
+        string resolvedAdapter = !UserModelTiersConfig.IsAutoOrTierAdapter(tier.AdapterName)
+            ? tier.AdapterName.Trim()
+            : fallbackAdapter;
+        string adapterDisplayName = resolvedAdapter;
+        string resolvedModel = !string.IsNullOrWhiteSpace(tier.Model) ? tier.Model.Trim() : tierKey;
+        string modelDisplayName = resolvedModel;
+
+        if (_adapterRegistry.TryResolve(resolvedAdapter, out IHarnessAdapter? adapter) && adapter is not null)
+        {
+            adapterDisplayName = string.IsNullOrWhiteSpace(adapter.Capabilities.DisplayName)
+                ? adapter.Name
+                : adapter.Capabilities.DisplayName;
+
+            IReadOnlyList<AdapterModelOption> models = GetActiveContext()?.ModelCatalog.GetModelsForAdapter(adapter.Name)
+                ?? adapter.GetBuiltInModels();
+            AdapterModelOption? matched = models.FirstOrDefault(m =>
+                string.Equals(m.ModelId, resolvedModel, StringComparison.OrdinalIgnoreCase));
+            if (matched is not null && !string.IsNullOrWhiteSpace(matched.DisplayName))
+            {
+                modelDisplayName = matched.DisplayName;
+            }
+        }
+
+        return new
+        {
+            tier = tierKey,
+            isConfigured = tier.IsConfigured,
+            configuredAdapterName = tier.AdapterName,
+            configuredModel = tier.Model,
+            adapterName = resolvedAdapter,
+            adapterDisplayName,
+            model = resolvedModel,
+            modelDisplayName
         };
     }
 
@@ -783,6 +841,18 @@ public sealed class BoardRepositoryManager : IHostedService
             return explicitAdapter.Name;
         }
 
+        if (UserModelTiersConfig.TryNormalizeTierKey(effectiveUser.DefaultModel, out string defaultTierKey))
+        {
+            UserModelTierConfig? tier = effectiveUser.ModelTiers?.GetTier(defaultTierKey);
+            if (tier is not null &&
+                !UserModelTiersConfig.IsAutoOrTierAdapter(tier.AdapterName) &&
+                _adapterRegistry.TryResolve(tier.AdapterName, out IHarnessAdapter? tierAdapter) &&
+                tierAdapter is not null)
+            {
+                return tierAdapter.Name;
+            }
+        }
+
         // auto 模式：优先选择当前已连接/可用的动态远程桥接（如 DeepSeek Harness）或按优先序挑选本机已安装的 Harness，不绑死 Antigravity。
         IReadOnlyList<IHarnessAdapter> allAdapters = _adapterRegistry.GetAll();
         IHarnessAdapter? availableDynamic = allAdapters.FirstOrDefault(a =>
@@ -830,6 +900,19 @@ public sealed class BoardRepositoryManager : IHostedService
 
         if (!string.IsNullOrWhiteSpace(effectiveUser.DefaultModel))
         {
+            if (UserModelTiersConfig.TryNormalizeTierKey(effectiveUser.DefaultModel, out string tierKey))
+            {
+                UserModelTierConfig? tier = effectiveUser.ModelTiers?.GetTier(tierKey);
+                string effectiveAdapterForTier = ResolveEffectiveDefaultAdapter(projectConfig, effectiveUser);
+                if (tier is not null &&
+                    !string.IsNullOrWhiteSpace(tier.Model) &&
+                    (UserModelTiersConfig.IsAutoOrTierAdapter(tier.AdapterName) ||
+                     string.Equals(tier.AdapterName, effectiveAdapterForTier, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return tier.Model;
+                }
+            }
+
             return effectiveUser.DefaultModel;
         }
 
@@ -978,6 +1061,8 @@ public sealed class BoardRepositoryManager : IHostedService
 
     private void ApplyUserDefaultsToProjectConfig(BoardProjectConfig projectConfig, UserBoardConfig userConfig)
     {
+        projectConfig.UserModelTiers = (userConfig.ModelTiers ?? new UserModelTiersConfig()).Clone();
+
         if (!projectConfig.HasExplicitDefaultAdapter)
         {
             projectConfig.DefaultAdapter = ResolveEffectiveDefaultAdapter(projectConfig, userConfig);

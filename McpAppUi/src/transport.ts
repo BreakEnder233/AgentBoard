@@ -28,6 +28,7 @@ import type {
   TaskStorageFileInfo,
   TimelineReport,
   UpdateRepositorySettingsPayload,
+  UpdateUserConfigPayload,
   UserBoardConfigPayload
 } from './types';
 
@@ -117,13 +118,7 @@ export interface BoardTransport {
   ): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
   switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }>;
   removeRepository(repoId: string, force?: boolean): Promise<RepositoriesListResponse & { removed: boolean }>;
-  updateUserConfig(payload: {
-    defaultAdapter?: string;
-    defaultModel?: string;
-    defaultWorktreeRoot?: string;
-    serverHost?: string;
-    serverPort?: number;
-  }): Promise<UserBoardConfigPayload>;
+  updateUserConfig(payload: UpdateUserConfigPayload): Promise<UserBoardConfigPayload>;
   browseFileSystem(params?: { path?: string; mode?: 'directory' | 'all'; includeHidden?: boolean }): Promise<FileSystemBrowseResult>;
   createDirectory(parentPath: string, folderName: string): Promise<{ fullPath: string; name: string }>;
 }
@@ -594,13 +589,7 @@ export class WebBoardTransport implements BoardTransport {
     );
   }
 
-  updateUserConfig(payload: {
-    defaultAdapter?: string;
-    defaultModel?: string;
-    defaultWorktreeRoot?: string;
-    serverHost?: string;
-    serverPort?: number;
-  }): Promise<UserBoardConfigPayload> {
+  updateUserConfig(payload: UpdateUserConfigPayload): Promise<UserBoardConfigPayload> {
     return apiJson<UserBoardConfigPayload>('/api/user-config', {
       method: 'PUT',
       body: JSON.stringify(payload)

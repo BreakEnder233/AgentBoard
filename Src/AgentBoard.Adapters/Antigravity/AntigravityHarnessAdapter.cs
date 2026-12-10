@@ -8,15 +8,22 @@ using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Antigravity;
 
-public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdapter, IConfigurableHarnessAdapter
+public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdapter, IConfigurableHarnessAdapter, IModelRefreshableHarnessAdapter
 {
     private readonly AntigravityConnectionStore _connectionStore;
     private readonly HttpClient _httpClient;
+    private readonly Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? _modelDiscoverer;
+    private readonly Lock _modelsLock = new();
+    private IReadOnlyList<AdapterModelOption> _cachedCliModels = [];
 
-    public AntigravityHarnessAdapter(AntigravityConnectionStore connectionStore, HttpClient httpClient)
+    public AntigravityHarnessAdapter(
+        AntigravityConnectionStore connectionStore,
+        HttpClient httpClient,
+        Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? modelDiscoverer = null)
     {
         _connectionStore = connectionStore;
         _httpClient = httpClient;
+        _modelDiscoverer = modelDiscoverer;
     }
 
     public string Name => AdapterConsts.ADAPTER_ANTIGRAVITY;
@@ -27,7 +34,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         TransportKind = Enum_HarnessTransportKind.NativeRpc,
         SupportsLiveProbe = true,
         SupportsConnectionConfig = true,
-        SupportsDynamicModelSync = false,
+        SupportsDynamicModelSync = true,
         PromptProfile = HarnessPromptProfile.Antigravity
     };
 
@@ -35,7 +42,32 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
 
     public IReadOnlyList<AdapterModelOption> GetBuiltInModels()
     {
-        List<AdapterModelOption> models =
+        IReadOnlyList<AdapterModelOption> cliModels;
+        lock (_modelsLock)
+        {
+            cliModels = _cachedCliModels;
+        }
+
+        IReadOnlyList<AdapterModelOption> storeSynced = _connectionStore.GetSyncedModels();
+        bool hasSyncedRealModels = cliModels.Count > 0 || storeSynced.Count > 0;
+        int aliasBaseOrder = hasSyncedRealModels ? 100 : 0;
+
+        Dictionary<string, AdapterModelOption> byId = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (AdapterModelOption item in cliModels)
+        {
+            byId[item.ModelId] = item;
+        }
+
+        foreach (AdapterModelOption item in storeSynced)
+        {
+            if (!byId.ContainsKey(item.ModelId))
+            {
+                byId[item.ModelId] = item;
+            }
+        }
+
+        AdapterModelOption[] builtInTiers =
         [
             new AdapterModelOption
             {
@@ -45,7 +77,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                 Description = "Antigravity 官方高阶推理与复杂编码档位",
                 Source = "builtin",
                 IsCustom = false,
-                SortOrder = 0
+                SortOrder = aliasBaseOrder
             },
             new AdapterModelOption
             {
@@ -55,7 +87,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                 Description = "Antigravity 官方快速响应与常规开发档位",
                 Source = "builtin",
                 IsCustom = false,
-                SortOrder = 1
+                SortOrder = aliasBaseOrder + 1
             },
             new AdapterModelOption
             {
@@ -65,12 +97,52 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
                 Description = "Antigravity 官方轻量检查与批量简单任务档位",
                 Source = "builtin",
                 IsCustom = false,
-                SortOrder = 2
+                SortOrder = aliasBaseOrder + 2
             }
         ];
 
-        models.AddRange(_connectionStore.GetSyncedModels());
-        return models;
+        foreach (AdapterModelOption tier in builtInTiers)
+        {
+            if (!byId.ContainsKey(tier.ModelId))
+            {
+                byId[tier.ModelId] = tier;
+            }
+        }
+
+        return byId.Values
+            .OrderBy(m => m.SortOrder)
+            .ThenBy(m => m.ModelId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public async Task<IReadOnlyList<AdapterModelOption>> RefreshModelsAsync(CancellationToken cancellationToken)
+    {
+        if (_modelDiscoverer is not null)
+        {
+            try
+            {
+                IReadOnlyList<AdapterModelOption> discovered = await _modelDiscoverer(cancellationToken).ConfigureAwait(false);
+                if (discovered.Count > 0)
+                {
+                    lock (_modelsLock)
+                    {
+                        _cachedCliModels = discovered.ToList();
+                    }
+
+                    AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+                    if (info.IsConfigured)
+                    {
+                        _connectionStore.Update(info.LsAddress, info.CsrfToken, info.ProjectId, info.EnvironmentId, discovered);
+                    }
+                }
+            }
+            catch
+            {
+                // 刷新失败时保留现有缓存与内置档位。
+            }
+        }
+
+        return GetBuiltInModels();
     }
 
     public string StatusSummary
@@ -99,7 +171,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         Dictionary<string, object?> payload = new()
         {
             ["title"] = request.SessionTitle,
-            ["model"] = string.IsNullOrWhiteSpace(request.Task.Model) ? "pro" : request.Task.Model,
+            ["model"] = NormalizeAntigravityModelForLaunch(request.Task.Model),
             ["tags"] = request.Tags,
             ["prompt"] = new[]
             {
@@ -714,6 +786,21 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             out DateTimeOffset parsed)
             ? parsed
             : null;
+    }
+
+    private static string NormalizeAntigravityModelForLaunch(string? requestedModel)
+    {
+        if (string.IsNullOrWhiteSpace(requestedModel))
+        {
+            return "pro";
+        }
+
+        string trimmed = requestedModel.Trim();
+        return trimmed.ToLowerInvariant() switch
+        {
+            "lite" or "flash-lite" => "flash_lite",
+            _ => trimmed
+        };
     }
 
     private static Enum_SessionRunState ParseRunState(string? rawState)

@@ -3,16 +3,20 @@ using System.Diagnostics;
 using System.Text;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Cli;
 
-public sealed class CliHarnessAdapter : IHarnessAdapter
+public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnessAdapter
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly CliHarnessProfile _profile;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
     private readonly string _fallbackWorkingDir;
+    private readonly Lock _modelsLock = new();
+    private IReadOnlyList<AdapterModelOption> _cachedDiscoveredModels = [];
+    private bool _hasAttemptedDiscovery;
 
     public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir = "")
     {
@@ -33,9 +37,58 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
         TransportKind = Enum_HarnessTransportKind.LocalCli,
         SupportsLiveProbe = false,
         SupportsConnectionConfig = false,
-        SupportsDynamicModelSync = false,
+        SupportsDynamicModelSync = _profile.DynamicModelDiscoverer is not null,
         PromptProfile = HarnessPromptProfile.Generic
     };
+
+    public IReadOnlyList<AdapterModelOption> GetBuiltInModels()
+    {
+        IReadOnlyList<AdapterModelOption> discovered = GetDiscoveredModelsLazy();
+        Dictionary<string, AdapterModelOption> byId = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (AdapterModelOption item in discovered)
+        {
+            byId[item.ModelId] = item;
+        }
+
+        foreach (AdapterModelOption item in _profile.BuiltInModels)
+        {
+            if (!byId.ContainsKey(item.ModelId))
+            {
+                byId[item.ModelId] = item;
+            }
+        }
+
+        return byId.Values
+            .OrderBy(m => m.SortOrder)
+            .ThenBy(m => m.ModelId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public async Task<IReadOnlyList<AdapterModelOption>> RefreshModelsAsync(CancellationToken cancellationToken)
+    {
+        if (_profile.DynamicModelDiscoverer is not null)
+        {
+            try
+            {
+                IReadOnlyList<AdapterModelOption> discovered = await _profile.DynamicModelDiscoverer(cancellationToken).ConfigureAwait(false);
+                lock (_modelsLock)
+                {
+                    _cachedDiscoveredModels = discovered.ToList();
+                    _hasAttemptedDiscovery = true;
+                }
+            }
+            catch
+            {
+                lock (_modelsLock)
+                {
+                    _hasAttemptedDiscovery = true;
+                }
+            }
+        }
+
+        return GetBuiltInModels();
+    }
 
     public bool IsAvailable => !string.IsNullOrWhiteSpace(ResolveExecutablePath(_profile.Executable));
 
@@ -60,15 +113,19 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
                 ? request.RepositoryRoot
                 : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory()));
 
+        string? resolvedModel = ResolveLaunchModel(request.Task.Model);
+        IReadOnlyList<string> effectiveDirectTemplates = BuildTemplatesWithModelFlag(_profile.ArgumentTemplates, resolvedModel);
+        IReadOnlyList<string> effectiveStdinTemplates = BuildTemplatesWithModelFlag(_profile.StdinArgumentTemplates, resolvedModel);
+
         bool useStdin = ShouldUseStdin(
             request.Prompt,
-            _profile.ArgumentTemplates,
-            _profile.StdinArgumentTemplates,
+            effectiveDirectTemplates,
+            effectiveStdinTemplates,
             resolvedExe,
-            request.Task.Model,
+            resolvedModel,
             workingDir,
             sessionId);
-        IReadOnlyList<string> templates = useStdin ? _profile.StdinArgumentTemplates : _profile.ArgumentTemplates;
+        IReadOnlyList<string> templates = useStdin ? effectiveStdinTemplates : effectiveDirectTemplates;
 
         ProcessStartInfo startInfo = new()
         {
@@ -81,7 +138,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
 
         foreach (string template in templates)
         {
-            startInfo.ArgumentList.Add(ExpandTemplate(template, request.Prompt, request.Task.Model, workingDir, sessionId));
+            startInfo.ArgumentList.Add(ExpandTemplate(template, request.Prompt, resolvedModel, workingDir, sessionId));
         }
 
         Process process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
@@ -303,6 +360,84 @@ public sealed class CliHarnessAdapter : IHarnessAdapter
         }
 
         return CliCommandLineGuard.ExceedsDirectArgLimit(prompt, otherArgs, IsWindowsBatchWrapper(resolvedExe));
+    }
+
+    private IReadOnlyList<AdapterModelOption> GetDiscoveredModelsLazy()
+    {
+        if (_profile.DynamicModelDiscoverer is null)
+        {
+            return [];
+        }
+
+        lock (_modelsLock)
+        {
+            if (_hasAttemptedDiscovery)
+            {
+                return _cachedDiscoveredModels;
+            }
+        }
+
+        try
+        {
+            IReadOnlyList<AdapterModelOption> discovered = _profile.DynamicModelDiscoverer(CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
+            lock (_modelsLock)
+            {
+                _cachedDiscoveredModels = discovered.ToList();
+                _hasAttemptedDiscovery = true;
+                return _cachedDiscoveredModels;
+            }
+        }
+        catch
+        {
+            lock (_modelsLock)
+            {
+                _hasAttemptedDiscovery = true;
+                return _cachedDiscoveredModels;
+            }
+        }
+    }
+
+    private string? ResolveLaunchModel(string? requestedModel)
+    {
+        if (string.IsNullOrWhiteSpace(requestedModel))
+        {
+            return null;
+        }
+
+        string trimmed = requestedModel.Trim();
+        if (string.Equals(trimmed, "auto", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "default", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (_profile.ModelAliasMap is not null &&
+            _profile.ModelAliasMap.TryGetValue(trimmed, out string? mapped) &&
+            !string.IsNullOrWhiteSpace(mapped))
+        {
+            return mapped.Trim();
+        }
+
+        return trimmed;
+    }
+
+    private IReadOnlyList<string> BuildTemplatesWithModelFlag(IReadOnlyList<string> baseTemplates, string? resolvedModel)
+    {
+        if (baseTemplates.Count == 0 ||
+            string.IsNullOrWhiteSpace(_profile.ModelArgumentFlag) ||
+            string.IsNullOrWhiteSpace(resolvedModel) ||
+            baseTemplates.Any(t => t.Contains("{model}", StringComparison.Ordinal)))
+        {
+            return baseTemplates;
+        }
+
+        List<string> result = [.. baseTemplates];
+        int insertIndex = Math.Clamp(_profile.ModelFlagInsertIndex, 0, result.Count);
+        result.Insert(insertIndex, _profile.ModelArgumentFlag);
+        result.Insert(insertIndex + 1, resolvedModel);
+        return result;
     }
 
     private static string ExpandTemplate(

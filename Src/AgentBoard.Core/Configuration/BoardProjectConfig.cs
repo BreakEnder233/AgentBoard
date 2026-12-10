@@ -90,6 +90,8 @@ public sealed class BoardProjectConfig
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;
     public string DefaultAdapter { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
     public string DefaultModel { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;
+    [JsonIgnore]
+    public UserModelTiersConfig UserModelTiers { get; set; } = new();
     public string DefaultTestTarget { get; set; } = string.Empty;
     public List<string> SetupCommands { get; set; } = [];
     public List<string> VerifyCommands { get; set; } = [];

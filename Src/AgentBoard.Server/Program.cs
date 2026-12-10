@@ -208,7 +208,10 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp =>
 {
     IHttpClientFactory factory = sp.GetRequiredService<IHttpClientFactory>();
     HttpClient client = factory.CreateClient(AdapterConsts.ADAPTER_ANTIGRAVITY);
-    return new AntigravityHarnessAdapter(sp.GetRequiredService<AntigravityConnectionStore>(), client);
+    return new AntigravityHarnessAdapter(
+        sp.GetRequiredService<AntigravityConnectionStore>(),
+        client,
+        AntigravityModelDiscovery.DiscoverFromCliAsync);
 });
 
 builder.Services.AddSingleton<IPaseoCliRunner>(_ => new PaseoCliRunner());
@@ -224,6 +227,11 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         ResumeArgumentTemplates = ["--resume", "{sessionId}", "-p", "{prompt}"],
         StdinArgumentTemplates = ["--session-id", "{sessionId}", "-p"],
         StdinResumeArgumentTemplates = ["--resume", "{sessionId}", "-p"],
+        ModelArgumentFlag = "--model",
+        ModelFlagInsertIndex = 0,
+        ModelAliasMap = CliModelDiscovery.BuildClaudeCodeAliasMap(),
+        BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
+        DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverClaudeCodeModelsAsync(cancellationToken: ct),
         UseGuidSessionId = true,
         OpenHintTemplate = "claude --resume {sessionId}"
     }));
@@ -237,6 +245,10 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
         StdinArgumentTemplates = ["exec", "-"],
         StdinResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "-"],
+        ModelArgumentFlag = "-m",
+        ModelFlagInsertIndex = 1,
+        BuiltInModels = CliModelDiscovery.BuildCodexBuiltInModels(),
+        DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverCodexModelsAsync(cancellationToken: ct),
         OpenHintTemplate = "codex resume {sessionId}"
     }));
 
@@ -287,6 +299,13 @@ RestoreRemoteBridgeAdapters(
     app.Services.GetRequiredService<RemoteBridgeConnectionStore>(),
     app.Services.GetRequiredService<HarnessAdapterRegistry>(),
     app.Services.GetRequiredService<IHttpClientFactory>(),
+    app.Services.GetRequiredService<BoardChangeNotifier>(),
+    app.Logger,
+    app.Lifetime.ApplicationStopping);
+
+// 后台预热内置运行环境的模型列表，使打开看板后各 Harness 的模型选择器立即可选。
+WarmupRefreshableAdapterModels(
+    app.Services.GetRequiredService<HarnessAdapterRegistry>(),
     app.Services.GetRequiredService<BoardChangeNotifier>(),
     app.Logger,
     app.Lifetime.ApplicationStopping);
@@ -451,6 +470,51 @@ static void RestoreRemoteBridgeAdapters(
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "启动探测远程插件适配器 {AdapterName} 时发生异常。", adapter.Name);
+            }
+        }
+    }, CancellationToken.None);
+}
+
+static void WarmupRefreshableAdapterModels(
+    HarnessAdapterRegistry registry,
+    BoardChangeNotifier notifier,
+    ILogger logger,
+    CancellationToken applicationStopping)
+{
+    List<IHarnessAdapter> targets = registry.GetAll()
+        .Where(a => a is IModelRefreshableHarnessAdapter && registry.IsBuiltIn(a.Name))
+        .ToList();
+    if (targets.Count == 0)
+    {
+        return;
+    }
+
+    _ = Task.Run(async () =>
+    {
+        foreach (IHarnessAdapter adapter in targets)
+        {
+            if (applicationStopping.IsCancellationRequested)
+            {
+                break;
+            }
+
+            try
+            {
+                if (adapter is IModelRefreshableHarnessAdapter refreshable)
+                {
+                    using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(applicationStopping);
+                    cts.CancelAfter(TimeSpan.FromSeconds(12));
+                    IReadOnlyList<AgentBoard.Core.Models.AdapterModelOption> models =
+                        await refreshable.RefreshModelsAsync(cts.Token).ConfigureAwait(false);
+                    if (models.Count > 0)
+                    {
+                        notifier.NotifyChanged($"adapter_models_warmed:{adapter.Name}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "启动预热运行环境 {AdapterName} 模型列表失败（已忽略）。", adapter.Name);
             }
         }
     }, CancellationToken.None);

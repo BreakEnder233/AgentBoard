@@ -11,6 +11,7 @@ public sealed class UserBoardConfig
     public string? ActiveRepositoryId { get; set; }
     public string DefaultAdapter { get; set; } = UserConfigConsts.ADAPTER_AUTO;
     public string DefaultModel { get; set; } = string.Empty;
+    public UserModelTiersConfig ModelTiers { get; set; } = new();
     public string DefaultWorktreeRoot { get; set; } = string.Empty;
     public string ServerHost { get; set; } = BoardCoreConsts.DEFAULT_HOST;
     public int ServerPort { get; set; } = BoardCoreConsts.DEFAULT_PORT;

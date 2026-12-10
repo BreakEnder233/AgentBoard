@@ -3,6 +3,7 @@ import type { BoardPayload, TagItem } from '../types';
 import { buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
 import { mountColorPicker, PRESET_TAG_COLORS, type ColorPickerController } from './colorPicker';
+import { mountModelSelector, type ModelSelectorController } from './modelSelector';
 
 export interface TagManagerController {
   open(boardState: BoardPayload): void;
@@ -21,7 +22,7 @@ export function createTagManagerModal(
   const inParent = document.getElementById('tagParent') as HTMLSelectElement;
   const colorHost = document.getElementById('tagColorPickerHost')!;
   const inDesc = document.getElementById('tagDesc') as HTMLInputElement;
-  const inDefaultModel = document.getElementById('tagDefaultModel') as HTMLSelectElement;
+  const inDefaultModelHost = document.getElementById('tagDefaultModelHost')!;
   const inDefaultPreset = document.getElementById('tagDefaultPreset') as HTMLSelectElement;
   const inDefaultWalkthrough = document.getElementById('tagDefaultWalkthrough') as HTMLSelectElement;
   const inPromptHint = document.getElementById('tagPromptHint') as HTMLTextAreaElement;
@@ -34,8 +35,9 @@ export function createTagManagerModal(
 
   let currentBoard: BoardPayload | null = null;
   let editingTagId: number | null = null;
+  let defaultModelSelector: ModelSelectorController | null = null;
 
-  const populateParentAndPresets = (excludeTagId: number | null) => {
+  const populateParentAndPresets = (excludeTagId: number | null, selectedModel = '') => {
     if (!currentBoard) return;
     const flat = buildFlatTagTree(currentBoard.snapshot.tags || []);
     inParent.innerHTML = [
@@ -46,11 +48,25 @@ export function createTagManagerModal(
     ].join('');
 
     const defaultAdapter = resolveDefaultAdapterName(currentBoard);
-    const models = currentBoard.modelsByAdapter?.[defaultAdapter] || [];
-    inDefaultModel.innerHTML = [
-      '<option value="">（不指定 / 继承父级或全局默认）</option>',
-      ...models.map(m => `<option value="${esc(m.modelId)}">${esc(m.displayName)} (${esc(m.modelId)})</option>`)
-    ].join('');
+    if (!defaultModelSelector) {
+      defaultModelSelector = mountModelSelector(inDefaultModelHost, {
+        transport,
+        boardState: currentBoard,
+        adapterName: defaultAdapter,
+        value: selectedModel,
+        allowEmpty: true,
+        emptyLabel: '（不指定 / 继承父级或全局默认）',
+        includeTierOptions: true,
+        allowCustom: true
+      });
+    } else {
+      defaultModelSelector.setState({
+        boardState: currentBoard,
+        adapterName: defaultAdapter,
+        value: selectedModel,
+        includeTierOptions: true
+      });
+    }
 
     const presets = [...new Set(['default', ...(currentBoard.config.verifyPresets || []), 'skip'])];
     inDefaultPreset.innerHTML = [
@@ -66,19 +82,18 @@ export function createTagManagerModal(
     colorPicker.setValue(PRESET_TAG_COLORS[0]);
     inSortOrder.value = '0';
     inDefaultWalkthrough.value = '';
-    populateParentAndPresets(null);
+    populateParentAndPresets(null, '');
     inParent.value = presetParentId ? String(presetParentId) : '';
   };
 
   const startEdit = (tag: TagItem) => {
     editingTagId = tag.id;
     formTitle.textContent = `编辑标签 #${tag.id}：${tag.name}`;
-    populateParentAndPresets(tag.id);
+    populateParentAndPresets(tag.id, tag.defaultModel || '');
     inName.value = tag.name;
     inParent.value = tag.parentId ? String(tag.parentId) : '';
     colorPicker.setValue(tag.color || PRESET_TAG_COLORS[0]);
     inDesc.value = tag.description || '';
-    inDefaultModel.value = tag.defaultModel || '';
     inDefaultPreset.value = tag.defaultVerifyPreset || '';
     inDefaultWalkthrough.value = tag.defaultRequireWalkthrough === true ? 'true' : tag.defaultRequireWalkthrough === false ? 'false' : '';
     inPromptHint.value = tag.promptHint || '';
@@ -137,10 +152,14 @@ export function createTagManagerModal(
     });
   };
 
-  const close = () => closeModal('tagModal');
+  const close = () => {
+    defaultModelSelector?.destroy();
+    defaultModelSelector = null;
+    closeModal('tagModal');
+  };
   registerModal({
     id: 'tagModal',
-    onClose: () => closeModal('tagModal')
+    onClose: close
   });
 
   document.getElementById('closeTagModalBtn')!.onclick = close;
@@ -169,10 +188,11 @@ export function createTagManagerModal(
           sortOrder: Number(inSortOrder.value) || 0
         };
 
+        const selectedDefaultModel = defaultModelSelector?.getValue() || '';
         if (editingTagId !== null) {
           if (parentVal !== null) payload.parentId = parentVal;
           else payload.clearParentId = true;
-          if (inDefaultModel.value) payload.defaultModel = inDefaultModel.value;
+          if (selectedDefaultModel) payload.defaultModel = selectedDefaultModel;
           else payload.clearDefaultModel = true;
           if (inDefaultPreset.value) payload.defaultVerifyPreset = inDefaultPreset.value;
           else payload.clearDefaultVerifyPreset = true;
@@ -186,7 +206,7 @@ export function createTagManagerModal(
           showToast('标签已更新');
         } else {
           if (parentVal !== null) payload.parentId = parentVal;
-          if (inDefaultModel.value) payload.defaultModel = inDefaultModel.value;
+          if (selectedDefaultModel) payload.defaultModel = selectedDefaultModel;
           if (inDefaultPreset.value) payload.defaultVerifyPreset = inDefaultPreset.value;
           if (inDefaultWalkthrough.value === 'true') payload.defaultRequireWalkthrough = true;
           else if (inDefaultWalkthrough.value === 'false') payload.defaultRequireWalkthrough = false;
@@ -214,6 +234,7 @@ export function createTagManagerModal(
     refresh(boardState: BoardPayload) {
       currentBoard = boardState;
       if (!modal.classList.contains('hidden')) {
+        defaultModelSelector?.setState({ boardState });
         renderTree();
       }
     }

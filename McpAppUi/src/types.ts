@@ -461,6 +461,45 @@ export interface BoardRepositorySummary {
   lastOpenedAtUtc?: string | null;
 }
 
+export type ModelTierKey = 'pro' | 'flash' | 'lite';
+
+export interface UserModelTierConfig {
+  adapterName: string;
+  model: string;
+}
+
+export interface UserModelTiersConfig {
+  pro: UserModelTierConfig;
+  flash: UserModelTierConfig;
+  lite: UserModelTierConfig;
+}
+
+export interface EffectiveModelTierSummary {
+  tier: ModelTierKey;
+  isConfigured: boolean;
+  configuredAdapterName: string;
+  configuredModel: string;
+  adapterName: string;
+  adapterDisplayName: string;
+  model: string;
+  modelDisplayName: string;
+}
+
+export interface EffectiveModelTiersPayload {
+  pro: EffectiveModelTierSummary;
+  flash: EffectiveModelTierSummary;
+  lite: EffectiveModelTierSummary;
+}
+
+export interface UpdateUserConfigPayload {
+  defaultAdapter?: string;
+  defaultModel?: string;
+  modelTiers?: Partial<Record<ModelTierKey, UserModelTierConfig>>;
+  defaultWorktreeRoot?: string;
+  serverHost?: string;
+  serverPort?: number;
+}
+
 export interface UserBoardConfigPayload {
   userHomeDirectory: string;
   configFilePath: string;
@@ -469,6 +508,8 @@ export interface UserBoardConfigPayload {
   effectiveDefaultAdapter: string;
   defaultModel: string;
   effectiveDefaultModel: string;
+  modelTiers?: UserModelTiersConfig | null;
+  effectiveModelTiers?: EffectiveModelTiersPayload | null;
   defaultWorktreeRoot: string;
   serverHost: string;
   serverPort: number;

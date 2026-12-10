@@ -293,6 +293,23 @@ public sealed class PaseoModelResolver
                     continue;
                 }
 
+                string? statusStr = TryGetString(item, "status");
+                if (!string.IsNullOrWhiteSpace(statusStr) &&
+                    !string.Equals(statusStr.Trim(), "available", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (item.TryGetProperty("enabled", out JsonElement enabledEl))
+                {
+                    if (enabledEl.ValueKind == JsonValueKind.False ||
+                        (enabledEl.ValueKind == JsonValueKind.String &&
+                         string.Equals(enabledEl.GetString()?.Trim(), "disabled", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+                }
+
                 string? id = TryGetString(item, "id") ?? TryGetString(item, "provider") ?? TryGetString(item, "name");
                 if (!string.IsNullOrWhiteSpace(id))
                 {
@@ -364,6 +381,15 @@ public sealed class PaseoModelResolver
                 }
 
                 string description = TryGetString(item, "description") ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(description))
+                {
+                    string? thinkingOptions = TryGetString(item, "thinkingOptions");
+                    if (!string.IsNullOrWhiteSpace(thinkingOptions) &&
+                        !string.Equals(thinkingOptions.Trim(), "none", StringComparison.OrdinalIgnoreCase))
+                    {
+                        description = $"思考档位：{thinkingOptions.Trim()}";
+                    }
+                }
 
                 result.Add(new AdapterModelOption
                 {
@@ -396,7 +422,7 @@ public sealed class PaseoModelResolver
         {
             "pro" => AdapterConsts.PASEO_DEFAULT_MODEL_PRO,
             "flash" => AdapterConsts.PASEO_DEFAULT_MODEL_FLASH,
-            "flash_lite" or "flash-lite" => AdapterConsts.PASEO_DEFAULT_MODEL_FLASH_LITE,
+            "lite" or "flash_lite" or "flash-lite" => AdapterConsts.PASEO_DEFAULT_MODEL_FLASH_LITE,
             _ => model
         };
     }

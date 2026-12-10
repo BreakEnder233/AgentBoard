@@ -9,16 +9,25 @@ import {
   wireDropZone
 } from './attachmentWidgets';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import {
+  getEffectiveTierSummary,
+  mountModelSelector,
+  normalizeTierKey,
+  renderTierShortcutBar,
+  type ModelSelectorController
+} from './modelSelector';
 
 export interface TaskModalController {
   openCreate(boardState: BoardPayload, presetParentId?: number | null): void;
   openEdit(boardState: BoardPayload, task: TaskItem, initialAttachments?: TaskAttachment[]): void;
+  refresh(boardState: BoardPayload): void;
   close(): void;
 }
 
 export function createTaskModal(
   transport: BoardTransport,
-  onSaved: () => Promise<void>
+  onSaved: () => Promise<void>,
+  onOpenUserConfig?: () => void
 ): TaskModalController {
   const modal = document.getElementById('taskModal')!;
   const titleEl = document.getElementById('taskModalTitle')!;
@@ -29,11 +38,9 @@ export function createTaskModal(
   const inMode = document.getElementById('inMode') as HTMLSelectElement;
   const inAutoMerge = document.getElementById('inAutoMerge') as HTMLSelectElement;
   const inParent = document.getElementById('inParentTask') as HTMLSelectElement;
+  const tierShortcutHost = document.getElementById('taskTierShortcutHost')!;
   const inAdapter = document.getElementById('inAdapter') as HTMLSelectElement;
-  const inModelSelect = document.getElementById('inModelSelect') as HTMLSelectElement;
-  const inCustomModelWrap = document.getElementById('customModelWrap')!;
-  const inCustomModel = document.getElementById('inCustomModel') as HTMLInputElement;
-  const inSaveCustomModel = document.getElementById('inSaveCustomModel') as HTMLInputElement;
+  const inModelSelectorHost = document.getElementById('inModelSelectorHost')!;
   const inPreset = document.getElementById('inPreset') as HTMLSelectElement;
   const inRequireWalkthrough = document.getElementById('inRequireWalkthrough') as HTMLInputElement;
   const inPublishWrap = document.getElementById('publishFieldWrap')!;
@@ -63,7 +70,40 @@ export function createTaskModal(
   let userTouchedPreset = false;
   let userTouchedWalkthrough = false;
   let initialFormSnapshot = '';
+  let modelSelector: ModelSelectorController | null = null;
   inRequireWalkthrough.onchange = () => { userTouchedWalkthrough = true; };
+
+  const renderTierBar = () => {
+    renderTierShortcutBar(
+      tierShortcutHost,
+      currentBoard,
+      {
+        adapterName: inAdapter.value,
+        model: modelSelector?.getValue() || ''
+      },
+      {
+        onSelectTier: (tierKey, summary) => {
+          userTouchedModel = true;
+          if (summary.isConfigured) {
+            if (currentBoard?.adapters?.some(a => a.name.toLowerCase() === summary.adapterName.toLowerCase())) {
+              const exactAdapter = currentBoard.adapters.find(a => a.name.toLowerCase() === summary.adapterName.toLowerCase())!.name;
+              inAdapter.value = exactAdapter;
+            }
+            populateModelSelect(inAdapter.value, summary.model);
+          } else {
+            populateModelSelect(inAdapter.value, tierKey);
+            showToast(`${tierKey.toUpperCase()} 档位尚未自定义，可在「用户配置」中绑定专属 Harness 与模型`);
+          }
+          renderTierBar();
+        },
+        onOpenTierConfig: onOpenUserConfig
+          ? () => {
+              onOpenUserConfig();
+            }
+          : undefined
+      }
+    );
+  };
 
   const captureFormSnapshot = (): string => JSON.stringify({
     title: inTitle.value,
@@ -73,8 +113,7 @@ export function createTaskModal(
     autoMerge: inAutoMerge.value,
     parent: inParent.value,
     adapter: inAdapter.value,
-    model: inModelSelect.value,
-    customModel: inCustomModel.value,
+    model: modelSelector?.getValue() || '',
     preset: inPreset.value,
     walkthrough: inRequireWalkthrough.checked,
     publish: inPublish.checked,
@@ -154,27 +193,30 @@ export function createTaskModal(
   const populateModelSelect = (adapterName: string, targetModel: string) => {
     if (!currentBoard) return;
     const options = currentBoard.modelsByAdapter?.[adapterName] || [];
-    const hasExact = options.some(o => o.modelId.toLowerCase() === targetModel.toLowerCase());
-
-    const optsHtml = options.map(o =>
-      `<option value="${esc(o.modelId)}">${esc(o.displayName)} (${esc(o.modelId)})</option>`
-    ).join('');
-
-    inModelSelect.innerHTML = `${optsHtml}<option value="__custom__">-- 自定义模型 ID --</option>`;
-
-    if (hasExact) {
-      const matched = options.find(o => o.modelId.toLowerCase() === targetModel.toLowerCase())!;
-      inModelSelect.value = matched.modelId;
-      inCustomModelWrap.classList.add('hidden');
-      inCustomModel.value = '';
-    } else if (targetModel) {
-      inModelSelect.value = '__custom__';
-      inCustomModelWrap.classList.remove('hidden');
-      inCustomModel.value = targetModel;
-    } else if (options.length > 0) {
-      inModelSelect.value = options[0].modelId;
-      inCustomModelWrap.classList.add('hidden');
+    const effectiveModel = targetModel || options[0]?.modelId || '';
+    if (!modelSelector) {
+      modelSelector = mountModelSelector(inModelSelectorHost, {
+        transport,
+        boardState: currentBoard,
+        adapterName,
+        value: effectiveModel,
+        allowEmpty: false,
+        includeTierOptions: false,
+        allowCustom: true,
+        allowSaveCustom: true,
+        onChange: () => {
+          userTouchedModel = true;
+          renderTierBar();
+        }
+      });
+    } else {
+      modelSelector.setState({
+        boardState: currentBoard,
+        adapterName,
+        value: effectiveModel
+      });
     }
+    renderTierBar();
   };
 
   const renderTagPicker = () => {
@@ -237,7 +279,21 @@ export function createTaskModal(
       }
     }
     if (!userTouchedModel && defaultModel) {
-      populateModelSelect(inAdapter.value, defaultModel);
+      const tierKey = normalizeTierKey(defaultModel);
+      if (tierKey && currentBoard) {
+        const tierSummary = getEffectiveTierSummary(currentBoard, tierKey);
+        if (tierSummary.isConfigured) {
+          const matchedAdapter = currentBoard.adapters.find(a => a.name.toLowerCase() === tierSummary.adapterName.toLowerCase());
+          if (matchedAdapter) {
+            inAdapter.value = matchedAdapter.name;
+          }
+          populateModelSelect(inAdapter.value, tierSummary.model);
+        } else {
+          populateModelSelect(inAdapter.value, defaultModel);
+        }
+      } else {
+        populateModelSelect(inAdapter.value, defaultModel);
+      }
     }
     if (!userTouchedPreset && defaultPreset) {
       inPreset.value = defaultPreset;
@@ -322,18 +378,12 @@ export function createTaskModal(
   };
 
   inAdapter.onchange = () => {
-    const currentModel = inModelSelect.value === '__custom__' ? inCustomModel.value.trim() : inModelSelect.value;
-    populateModelSelect(inAdapter.value, currentModel);
-  };
-
-  inModelSelect.onchange = () => {
     userTouchedModel = true;
-    if (inModelSelect.value === '__custom__') {
-      inCustomModelWrap.classList.remove('hidden');
-      inCustomModel.focus();
-    } else {
-      inCustomModelWrap.classList.add('hidden');
-    }
+    const nextAdapter = inAdapter.value;
+    const currentModel = modelSelector?.getValue() || '';
+    const nextOptions = currentBoard?.modelsByAdapter?.[nextAdapter] || [];
+    const stillMatches = nextOptions.some(o => o.modelId.toLowerCase() === currentModel.toLowerCase());
+    populateModelSelect(nextAdapter, stillMatches ? currentModel : (nextOptions[0]?.modelId || currentModel));
   };
 
   inPreset.onchange = () => {
@@ -372,7 +422,6 @@ export function createTaskModal(
     populateModelSelect(selectedAdapter, selectedModel);
     depSearchInput.value = '';
     depShowDone.checked = false;
-    inSaveCustomModel.checked = false;
     renderTagPicker();
     renderDependencyPicker();
   };
@@ -469,6 +518,8 @@ export function createTaskModal(
 
   const close = () => {
     cleanupUnsavedUploads();
+    modelSelector?.destroy();
+    modelSelector = null;
     closeModal('taskModal');
     editingTask = null;
     draftAttachments = [];
@@ -489,14 +540,15 @@ export function createTaskModal(
     void (async () => {
       try {
         const adapterName = inAdapter.value;
-        const isCustomModel = inModelSelect.value === '__custom__';
-        const resolvedModel = isCustomModel ? inCustomModel.value.trim() : inModelSelect.value;
+        const resolvedModel = modelSelector?.getValue() || '';
+        const isCustomModel = Boolean(modelSelector?.isCustomValue());
+        const shouldSaveCustom = Boolean(modelSelector?.shouldSaveCustom());
         if (!resolvedModel) {
-          showToast('请输入有效的模型 ID');
+          showToast('请选择或输入有效的模型 ID');
           return;
         }
 
-        if (isCustomModel && inSaveCustomModel.checked) {
+        if (isCustomModel && shouldSaveCustom) {
           await transport.saveModel(adapterName, resolvedModel, resolvedModel, '开单时保存的自定义模型');
         }
 
@@ -552,5 +604,13 @@ export function createTaskModal(
     })();
   });
 
-  return { openCreate, openEdit, close };
+  const refresh = (boardState: BoardPayload) => {
+    currentBoard = boardState;
+    if (!modal.classList.contains('hidden')) {
+      modelSelector?.setState({ boardState });
+      renderTierBar();
+    }
+  };
+
+  return { openCreate, openEdit, refresh, close };
 }

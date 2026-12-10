@@ -93,10 +93,10 @@ public sealed class HarnessCapabilitiesAndPromptTests
             Assert.Equal(Enum_HarnessTransportKind.NativeRpc, agAdapter.Capabilities.TransportKind);
             Assert.True(agAdapter.Capabilities.SupportsLiveProbe);
             Assert.True(agAdapter.Capabilities.SupportsConnectionConfig);
-            Assert.False(agAdapter.Capabilities.SupportsDynamicModelSync);
+            Assert.True(agAdapter.Capabilities.SupportsDynamicModelSync);
             Assert.IsAssignableFrom<IProbeableHarnessAdapter>(agAdapter);
             Assert.IsAssignableFrom<IConfigurableHarnessAdapter>(agAdapter);
-            Assert.False(agAdapter is IModelRefreshableHarnessAdapter);
+            Assert.IsAssignableFrom<IModelRefreshableHarnessAdapter>(agAdapter);
 
             IHarnessAdapter paseoAdapter = new PaseoHarnessAdapter(new DummyPaseoCliRunner(), "D:/Workspace/SampleRepo");
             Assert.Equal(AdapterConsts.DISPLAY_NAME_PASEO, paseoAdapter.Capabilities.DisplayName);

@@ -108,7 +108,13 @@ public sealed class ScheduledTaskService
             Priority = request.Priority,
             ExecutionMode = request.ExecutionMode,
             AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
-            AdapterName = string.IsNullOrWhiteSpace(request.AdapterName) ? _config.DefaultAdapter : request.AdapterName.Trim(),
+            AdapterName = string.IsNullOrWhiteSpace(request.AdapterName)
+                ? (UserModelTiersConfig.TryNormalizeTierKey(
+                    !string.IsNullOrWhiteSpace(request.Model) ? request.Model : inheritedModel,
+                    out _)
+                    ? UserConfigConsts.ADAPTER_AUTO
+                    : _config.DefaultAdapter)
+                : request.AdapterName.Trim(),
             Model = !string.IsNullOrWhiteSpace(request.Model) ? request.Model.Trim() : inheritedModel ?? _config.DefaultModel,
             VerifyPreset = !string.IsNullOrWhiteSpace(request.VerifyPreset) ? request.VerifyPreset.Trim() : inheritedPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT,
             TagIds = distinctTags,

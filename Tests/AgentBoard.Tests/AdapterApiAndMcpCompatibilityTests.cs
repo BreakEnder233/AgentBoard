@@ -151,7 +151,7 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         JsonElement capsEl = adapterEl.GetProperty("capabilities");
         Assert.True(capsEl.GetProperty("supportsLiveProbe").GetBoolean());
         Assert.True(capsEl.GetProperty("supportsConnectionConfig").GetBoolean());
-        Assert.False(capsEl.GetProperty("supportsDynamicModelSync").GetBoolean());
+        Assert.True(capsEl.GetProperty("supportsDynamicModelSync").GetBoolean());
     }
 
     // 行为: AgentBoard/Antigravity MCP 插件配置应为所有对模型可见的工具显式开启 eager 直载，避免懒加载导致 AI 漏感知

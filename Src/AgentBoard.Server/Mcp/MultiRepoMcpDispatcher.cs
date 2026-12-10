@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Server.Constants;
@@ -371,12 +372,14 @@ public sealed class MultiRepoMcpDispatcher
 
             case "update_user_config":
             {
+                UserModelTiersPatch? modelTiersPatch = ParseModelTiersPatch(args);
                 _repoManager.UpdateUserPreferences(
                     defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
                     defaultModel: McpJsonArgReader.GetString(args, "defaultModel"),
                     defaultWorktreeRoot: McpJsonArgReader.GetString(args, "defaultWorktreeRoot"),
                     serverHost: McpJsonArgReader.GetString(args, "serverHost"),
-                    serverPort: McpJsonArgReader.GetInt(args, "serverPort"));
+                    serverPort: McpJsonArgReader.GetInt(args, "serverPort"),
+                    modelTiers: modelTiersPatch);
                 return _repoManager.BuildUserConfigPayload();
             }
 
@@ -399,6 +402,45 @@ public sealed class MultiRepoMcpDispatcher
             default:
                 throw new ArgumentException($"不支持的仓库管理操作：{action}（支持 list / add / create / switch / remove / get_user_config / update_user_config / browse_fs / create_dir）。");
         }
+    }
+
+    private static UserModelTiersPatch? ParseModelTiersPatch(JsonElement args)
+    {
+        if (args.ValueKind != JsonValueKind.Object ||
+            !args.TryGetProperty("modelTiers", out JsonElement tiersEl) ||
+            tiersEl.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        UserModelTierConfig? pro = ParseTierEntry(tiersEl, "pro");
+        UserModelTierConfig? flash = ParseTierEntry(tiersEl, "flash");
+        UserModelTierConfig? lite = ParseTierEntry(tiersEl, "lite") ?? ParseTierEntry(tiersEl, "flash_lite");
+        if (pro is null && flash is null && lite is null)
+        {
+            return null;
+        }
+
+        return new UserModelTiersPatch
+        {
+            Pro = pro,
+            Flash = flash,
+            Lite = lite
+        };
+    }
+
+    private static UserModelTierConfig? ParseTierEntry(JsonElement parent, string key)
+    {
+        if (!parent.TryGetProperty(key, out JsonElement entryEl) || entryEl.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        return new UserModelTierConfig
+        {
+            AdapterName = McpJsonArgReader.GetString(entryEl, "adapterName") ?? string.Empty,
+            Model = McpJsonArgReader.GetString(entryEl, "model") ?? string.Empty
+        };
     }
 
     private static string? ExtractRepoSelector(JsonElement args)

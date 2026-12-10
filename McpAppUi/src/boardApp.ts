@@ -207,17 +207,29 @@ export function mountBoardApp(transport: BoardTransport): void {
     onClose: () => closeModal('fastForwardModal')
   });
 
-  const taskModal = createTaskModal(transport, async () => {
-    await refreshAll(false, true);
-  });
+  const openUserTierConfig = () => {
+    repoManagerModal.open(boardState, 'user');
+  };
+
+  const taskModal = createTaskModal(
+    transport,
+    async () => {
+      await refreshAll(false, true);
+    },
+    openUserTierConfig
+  );
 
   const tagManager = createTagManagerModal(transport, async () => {
     await refreshAll(false, true);
   });
 
-  const maintenanceModal = createMaintenanceModal(transport, async () => {
-    await refreshAll(false, true);
-  });
+  const maintenanceModal = createMaintenanceModal(
+    transport,
+    async () => {
+      await refreshAll(false, true);
+    },
+    openUserTierConfig
+  );
 
   const docViewer = createDocViewerModal(transport);
   const logViewer = createLogViewerModal(transport);
@@ -229,7 +241,8 @@ export function mountBoardApp(transport: BoardTransport): void {
     },
     (taskId) => {
       void openDetail(taskId, false);
-    }
+    },
+    openUserTierConfig
   );
 
   const popoverCallbacks = {
@@ -863,6 +876,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     }
 
     tickLiveClock();
+    taskModal.refresh(boardState);
     tagManager.refresh(boardState);
     maintenanceModal.refresh(boardState);
     scheduleModal.refresh(boardState);

@@ -1,3 +1,4 @@
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 
 namespace AgentBoard.Server.Endpoints.Requests;
@@ -42,6 +43,7 @@ public sealed class UpdateUserConfigApiRequest
 {
     public string? DefaultAdapter { get; set; }
     public string? DefaultModel { get; set; }
+    public UserModelTiersPatch? ModelTiers { get; set; }
     public string? DefaultWorktreeRoot { get; set; }
     public string? ServerHost { get; set; }
     public int? ServerPort { get; set; }

@@ -28,6 +28,7 @@ public static class AdapterApiEndpoints
         app.MapPost(ServerConsts.ROUTE_ADAPTER_PROBE, async (
             string name,
             HarnessAdapterRegistry adapterRegistry,
+            RemoteBridgeConnectionStore connectionStore,
             BoardChangeNotifier notifier,
             CancellationToken cancellationToken) =>
             await ExecuteSafeAsync(async () =>
@@ -52,6 +53,11 @@ public static class AdapterApiEndpoints
                         Message = adapter.StatusSummary,
                         SyncedModelCount = adapter.GetBuiltInModels().Count
                     };
+                }
+
+                if (result.Connected && adapter is RemoteBridgeHarnessAdapter bridgeAdapter)
+                {
+                    connectionStore.Upsert(bridgeAdapter.GetRegistrationSnapshot());
                 }
 
                 notifier.NotifyChanged($"adapter_probe:{adapter.Name}");
@@ -181,6 +187,7 @@ public static class AdapterApiEndpoints
             string name,
             HttpContext httpContext,
             HarnessAdapterRegistry adapterRegistry,
+            RemoteBridgeConnectionStore connectionStore,
             BoardRepositoryManager repoManager,
             BoardChangeNotifier notifier,
             CancellationToken cancellationToken) =>
@@ -194,6 +201,10 @@ public static class AdapterApiEndpoints
                 if (adapter is IModelRefreshableHarnessAdapter refreshable)
                 {
                     await refreshable.RefreshModelsAsync(cancellationToken).ConfigureAwait(false);
+                    if (adapter is RemoteBridgeHarnessAdapter bridgeAdapter && bridgeAdapter.IsAvailable)
+                    {
+                        connectionStore.Upsert(bridgeAdapter.GetRegistrationSnapshot());
+                    }
                     notifier.NotifyChanged($"adapter_models_refreshed:{adapter.Name}");
                 }
 

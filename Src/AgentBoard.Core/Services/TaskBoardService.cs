@@ -483,14 +483,24 @@ public sealed class TaskBoardService
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(request.AdapterName))
+            if (!string.IsNullOrWhiteSpace(request.AdapterName) || !string.IsNullOrWhiteSpace(request.Model))
             {
-                task.AdapterName = request.AdapterName.Trim();
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.Model))
-            {
-                task.Model = request.Model.Trim();
+                string? targetAdapter = !string.IsNullOrWhiteSpace(request.AdapterName)
+                    ? request.AdapterName.Trim()
+                    : (UserModelTiersConfig.TryNormalizeTierKey(request.Model, out _) && UserModelTiersConfig.IsAutoOrTierAdapter(task.AdapterName)
+                        ? null
+                        : task.AdapterName);
+                string targetModel = !string.IsNullOrWhiteSpace(request.Model)
+                    ? request.Model.Trim()
+                    : task.Model;
+                (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
+                    targetAdapter,
+                    targetModel,
+                    inheritedTagModel: null,
+                    _config.DefaultAdapter,
+                    _config.DefaultModel);
+                task.AdapterName = resolvedAdapter;
+                task.Model = resolvedModel;
             }
 
             if (!string.IsNullOrWhiteSpace(request.VerifyPreset))
@@ -2379,9 +2389,12 @@ public sealed class TaskBoardService
             ? DeterminePublishedStatus(distinctDeps, taskById)
             : Enum_TaskStatus.Draft;
 
-        string resolvedModel = !string.IsNullOrWhiteSpace(request.Model)
-            ? request.Model.Trim()
-            : inheritedModel ?? _config.DefaultModel;
+        (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
+            request.AdapterName,
+            request.Model,
+            inheritedModel,
+            _config.DefaultAdapter,
+            _config.DefaultModel);
         string resolvedPreset = !string.IsNullOrWhiteSpace(request.VerifyPreset)
             ? request.VerifyPreset.Trim()
             : inheritedPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT;
@@ -2419,7 +2432,7 @@ public sealed class TaskBoardService
             Status = initialStatus,
             AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
             RequireWalkthrough = resolvedRequireWalkthrough,
-            AdapterName = string.IsNullOrWhiteSpace(request.AdapterName) ? _config.DefaultAdapter : request.AdapterName.Trim(),
+            AdapterName = resolvedAdapter,
             Model = resolvedModel,
             VerifyPreset = resolvedPreset,
             DependencyIds = distinctDeps,

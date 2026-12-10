@@ -140,7 +140,8 @@ public static class RepositoryApiEndpoints
                     request.DefaultModel,
                     request.DefaultWorktreeRoot,
                     request.ServerHost,
-                    request.ServerPort);
+                    request.ServerPort,
+                    request.ModelTiers);
                 return Results.Ok(manager.BuildUserConfigPayload());
             }));
 

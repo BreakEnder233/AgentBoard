@@ -1020,6 +1020,17 @@ public static class McpToolCatalog
                         force = new { type = "boolean" },
                         defaultAdapter = new { type = "string" },
                         defaultModel = new { type = "string" },
+                        modelTiers = new
+                        {
+                            type = "object",
+                            description = "用户级 pro/flash/lite 模型档位映射（每项含 adapterName、model）",
+                            properties = new
+                            {
+                                pro = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } },
+                                flash = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } },
+                                lite = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } }
+                            }
+                        },
                         defaultWorktreeRoot = new { type = "string" },
                         serverHost = new { type = "string" },
                         serverPort = new { type = "integer" },

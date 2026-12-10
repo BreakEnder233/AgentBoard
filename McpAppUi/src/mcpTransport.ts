@@ -30,6 +30,7 @@ import type {
   TaskStorageFileInfo,
   TimelineReport,
   UpdateRepositorySettingsPayload,
+  UpdateUserConfigPayload,
   UserBoardConfigPayload
 } from './types';
 import { setHostThemeHint } from './utils/theme';
@@ -576,13 +577,7 @@ export class McpBoardTransport implements BoardTransport {
     });
   }
 
-  updateUserConfig(payload: {
-    defaultAdapter?: string;
-    defaultModel?: string;
-    defaultWorktreeRoot?: string;
-    serverHost?: string;
-    serverPort?: number;
-  }): Promise<UserBoardConfigPayload> {
+  updateUserConfig(payload: UpdateUserConfigPayload): Promise<UserBoardConfigPayload> {
     return this.callTool<UserBoardConfigPayload>('board_manage_repositories', {
       action: 'update_user_config',
       ...payload
