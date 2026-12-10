@@ -583,11 +583,25 @@ foreach ($h in $targetHarnesses)
             {
                 if ($item.Name -eq 'mcp_config.template.json' -or $item.Name -eq 'mcp_config.json') { continue }
                 $destItemPath = Join-Path $AntigravityPluginDir $item.Name
-                if ($item.PSIsContainer -and (Test-Path -LiteralPath $destItemPath))
+                if ($item.PSIsContainer)
                 {
-                    Remove-Item -LiteralPath $destItemPath -Recurse -Force
+                    if (Test-Path -LiteralPath $destItemPath)
+                    {
+                        try { Remove-Item -LiteralPath $destItemPath -Recurse -Force -ErrorAction Stop } catch {}
+                    }
+                    if (Test-Path -LiteralPath $destItemPath)
+                    {
+                        Copy-Item -Path (Join-Path $item.FullName '*') -Destination $destItemPath -Recurse -Force
+                    }
+                    else
+                    {
+                        Copy-Item -LiteralPath $item.FullName -Destination $destItemPath -Recurse -Force
+                    }
                 }
-                Copy-Item -LiteralPath $item.FullName -Destination $destItemPath -Recurse -Force
+                else
+                {
+                    Copy-Item -LiteralPath $item.FullName -Destination $destItemPath -Force
+                }
             }
 
             $eagerTools = Get-AntigravityEagerMcpTools -ServerExePath $serverExe
