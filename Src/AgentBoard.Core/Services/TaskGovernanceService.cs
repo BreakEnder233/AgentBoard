@@ -1112,11 +1112,24 @@ public sealed class TaskGovernanceService
 
         if (hits.Count > 0)
         {
+            List<string> suggestedActions = task.ParentTaskId.HasValue
+                ?
+                [
+                    "优先保留黑名单不动，采用兼容方案或留待后续子单处理",
+                    $"如确因跨模块编译或契约破坏需统筹裁决，请调用 board_send_message(targetTaskId={task.ParentTaskId.Value}, fromTaskId={task.Id}, kind=\"Question\", content=\"说明命中黑名单的文件与原因\") 请示父单（服务端会自动唤醒父单设计师），随后调用 board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[], reason=\"等待父单裁决\")"
+                ]
+                :
+                [
+                    "禁止修改黑名单（ExcludedScopes）内文件，请回退越界改动或改用兼容实现",
+                    "如确需调整黑名单范围，请说明原因交由人工在工单进入执行前或重新拆单调整"
+                ];
+
             throw new GovernanceGateException(
                 "EXCLUDED_SCOPE_FORBIDDEN",
                 task.Id,
                 $"申请的路径与已排除黑名单（ExcludedScopes）冲突，不允许扩范围：{string.Join("、", hits)}",
-                excludedViolations: hits);
+                excludedViolations: hits,
+                suggestedActions: suggestedActions);
         }
     }
 

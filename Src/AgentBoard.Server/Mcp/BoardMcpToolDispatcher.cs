@@ -80,7 +80,8 @@ public sealed class BoardMcpToolDispatcher
         IVcsWorkspaceProvider? vcsProvider = null,
         TaskGovernanceService? governanceService = null,
         ProgressSummaryService? progressService = null,
-        TaskReportExportService? reportExportService = null)
+        TaskReportExportService? reportExportService = null,
+        ParentEscalationCoordinator? parentEscalationCoordinator = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -117,7 +118,8 @@ public sealed class BoardMcpToolDispatcher
             collabWaitHub,
             scheduledTaskService,
             testQueueService,
-            _promptProfileResolver);
+            _promptProfileResolver,
+            parentEscalationCoordinator);
         _attachmentHandler = new BoardMcpAttachmentHandler(attachmentService, boardService);
         _testHandler = new BoardMcpTestHandler(testQueueService, _promptProfileResolver, boardService.Config.RepositoryId);
         _performanceHandler = new BoardMcpPerformanceHandler(performancePlanService, coordinator);
@@ -297,7 +299,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_send_message" => _collabHandler.HandleSendMessage(args),
                 "board_list_messages" => _collabHandler.HandleListMessages(args),
                 "board_manage_attachments" => _attachmentHandler.HandleManageAttachments(args),
-                "board_force_wake" => _collabHandler.HandleForceWake(args),
+                "board_force_wake" => await _collabHandler.HandleForceWakeAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken).ConfigureAwait(false),

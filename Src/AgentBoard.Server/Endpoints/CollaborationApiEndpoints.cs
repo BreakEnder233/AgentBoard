@@ -116,21 +116,37 @@ public static class CollaborationApiEndpoints
             }
         });
 
-        app.MapPost("/api/tasks/{taskId:long}/force-wake", (
+        app.MapPost("/api/tasks/{taskId:long}/force-wake", async (
             long taskId,
             ForceWakeApiRequest? request,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager) =>
-            BoardApiEndpoints.ExecuteSafe(() =>
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                bool woke = ctx.CollaborationWaitHub.ForceWake(taskId, request?.Reason);
-                if (!woke)
+                CollaborationWaitHub.ForceWakeResult result = ctx.CollaborationWaitHub.ForceWakeWithDetails(taskId, request?.Reason);
+                if (!result.Found)
                 {
                     return Results.NotFound(new { error = $"找不到工单 #{taskId}。" });
                 }
-                return Results.Ok(new { taskId, woken = true });
-            }));
+
+                bool sessionWokenDirectly = false;
+                if (!result.WokeActiveWaiter)
+                {
+                    sessionWokenDirectly = await ctx.ParentEscalationCoordinator
+                        .TryWakeOfflineSessionAsync(taskId, result.WakeReason, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                return Results.Ok(new
+                {
+                    taskId,
+                    woken = true,
+                    wokeActiveWaiter = result.WokeActiveWaiter,
+                    sessionWokenDirectly
+                });
+            }).ConfigureAwait(false));
 
         app.MapGet("/api/maintenance/worktrees", async (
             HttpContext httpContext,

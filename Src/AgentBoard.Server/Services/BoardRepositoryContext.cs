@@ -160,8 +160,10 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             adapterRegistry,
             CollaborationWaitHub,
             WakeHub,
-            scopedLoggerFactory.CreateLogger<ParentEscalationCoordinator>());
+            scopedLoggerFactory.CreateLogger<ParentEscalationCoordinator>(),
+            MessageService);
         GovernanceService.ParentEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
+        MessageService.MessageSent += ParentEscalationCoordinator.OnTaskMessageSent;
 
         SnapshotPayloadBuilder = new BoardSnapshotPayloadBuilder(
             BoardService,
@@ -214,7 +216,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             VcsProvider,
             GovernanceService,
             ProgressSummaryService,
-            ReportExportService);
+            ReportExportService,
+            ParentEscalationCoordinator);
 
         _workers =
         [
@@ -360,6 +363,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
         _disposed = true;
         GovernanceService.ParentEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
+        MessageService.MessageSent -= ParentEscalationCoordinator.OnTaskMessageSent;
         using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(10));
         await StopWorkersAsync(stopCts.Token).ConfigureAwait(false);
 

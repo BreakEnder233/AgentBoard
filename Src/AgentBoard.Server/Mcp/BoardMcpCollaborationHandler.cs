@@ -22,6 +22,7 @@ internal sealed class BoardMcpCollaborationHandler
     private readonly ScheduledTaskService? _scheduledTaskService;
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly AdapterPromptProfileResolver? _promptProfileResolver;
+    private readonly ParentEscalationCoordinator? _parentEscalationCoordinator;
 
     public BoardMcpCollaborationHandler(
         TaskBoardService boardService,
@@ -33,7 +34,8 @@ internal sealed class BoardMcpCollaborationHandler
         CollaborationWaitHub? collabWaitHub,
         ScheduledTaskService? scheduledTaskService = null,
         TestExecutionQueueService? testQueueService = null,
-        AdapterPromptProfileResolver? promptProfileResolver = null)
+        AdapterPromptProfileResolver? promptProfileResolver = null,
+        ParentEscalationCoordinator? parentEscalationCoordinator = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -45,6 +47,7 @@ internal sealed class BoardMcpCollaborationHandler
         _scheduledTaskService = scheduledTaskService;
         _testQueueService = testQueueService;
         _promptProfileResolver = promptProfileResolver;
+        _parentEscalationCoordinator = parentEscalationCoordinator;
     }
 
     public object HandleManageTags(JsonElement args)
@@ -186,13 +189,35 @@ internal sealed class BoardMcpCollaborationHandler
 
         TaskMessage created = messageService.SendMessage(targetTaskId, request);
         bool waiterActive = _collabWaitHub?.HasActiveWaiter(targetTaskId) ?? false;
+        bool parentAutoWakeTriggered = false;
+        if (!waiterActive &&
+            request.FromTaskId.HasValue &&
+            request.SenderRole != Enum_MessageSenderRole.System &&
+            request.Kind is Enum_MessageKind.Question or Enum_MessageKind.Instruction)
+        {
+            TaskItem? senderTask = _boardService.GetTaskDetail(request.FromTaskId.Value)?.Task;
+            TaskItem? targetTask = _boardService.GetTaskDetail(targetTaskId)?.Task;
+            if (senderTask is not null &&
+                targetTask is not null &&
+                senderTask.ParentTaskId == targetTaskId &&
+                !TaskStateMachine.IsTerminal(targetTask.Status))
+            {
+                parentAutoWakeTriggered = true;
+            }
+        }
+
+        string deliveryNote = waiterActive
+            ? "消息已写入工单信箱，目标会话正处于等待监听中，将实时唤醒接收。"
+            : parentAutoWakeTriggered
+                ? $"消息已写入父单 #{targetTaskId} 信箱，服务端将自动唤醒父单设计师会话进行裁决；如需等待回复请调用 board_wait_tasks。"
+                : "消息已持久化到工单信箱，目标会话在调用看板工具、提交合并前或等待超时唤醒时会自动收到（若目标处于离线 Waiting 或收到人工指令，服务端将尝试直接追发唤醒）；看板界面也会高亮未读提醒。";
+
         return new
         {
             message = created,
             targetWaiterConnected = waiterActive,
-            deliveryNote = waiterActive
-                ? "消息已写入工单信箱，目标会话正处于等待监听中，将实时唤醒接收。"
-                : "消息已持久化到工单信箱，目标会话在调用看板工具、提交合并前或等待超时唤醒时会自动收到；看板界面也会高亮未读提醒。"
+            parentAutoWakeTriggered,
+            deliveryNote
         };
     }
 
@@ -222,17 +247,32 @@ internal sealed class BoardMcpCollaborationHandler
         };
     }
 
-    public object HandleForceWake(JsonElement args)
+    public async Task<object> HandleForceWakeAsync(JsonElement args, CancellationToken cancellationToken)
     {
         CollaborationWaitHub hub = _collabWaitHub ?? throw new InvalidOperationException("协作等待中心未启用。");
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string? reason = McpJsonArgReader.GetString(args, "reason");
-        bool woken = hub.ForceWake(taskId, reason);
-        if (!woken)
+        CollaborationWaitHub.ForceWakeResult result = hub.ForceWakeWithDetails(taskId, reason);
+        if (!result.Found)
         {
             throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         }
-        return new { taskId, woken = true };
+
+        bool sessionWokenDirectly = false;
+        if (!result.WokeActiveWaiter && _parentEscalationCoordinator is not null)
+        {
+            sessionWokenDirectly = await _parentEscalationCoordinator
+                .TryWakeOfflineSessionAsync(taskId, result.WakeReason, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return new
+        {
+            taskId,
+            woken = true,
+            wokeActiveWaiter = result.WokeActiveWaiter,
+            sessionWokenDirectly
+        };
     }
 
     public object HandleGetTimeline(JsonElement args)

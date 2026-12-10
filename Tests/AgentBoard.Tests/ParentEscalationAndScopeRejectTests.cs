@@ -257,7 +257,138 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         Assert.Equal("ChildFailed", captured[2].EscalationKind);
         Assert.True(ParentEscalationCoordinator.ShouldAutoWakeDesigner("MergeFailed"));
         Assert.True(ParentEscalationCoordinator.ShouldAutoWakeDesigner("ChildFailed"));
+        Assert.True(ParentEscalationCoordinator.ShouldAutoWakeDesigner("ChildQuestion"));
         Assert.False(ParentEscalationCoordinator.ShouldAutoWakeDesigner("Notice"));
+    }
+
+    [Fact]
+    public async Task ChildQuestionMessage_AutoWakesParentDesigner_EvenWhenSessionWakeWaiterConnected()
+    {
+        (_, TaskBoardService board, TaskMessageService messageService, TaskGovernanceService gov, CollaborationWaitHub collabHub, SessionWakeHub wakeHub) =
+            CreateServices();
+
+        TaskItem parent = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "统筹父单",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "fake",
+            PublishImmediately = false
+        });
+        board.RegisterAssociatedSession(parent.Id, "designer-session-404", "原设计师会话");
+
+        TaskItem child = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "子单请示黑名单调整",
+            ParentTaskId = parent.Id,
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "fake",
+            AllowedScopes = ["Engine/**"],
+            ExcludedScopes = ["Godot/galaxy-box/**"],
+            PublishImmediately = true
+        });
+
+        // 1) 黑名单拦截应给出通过 board_send_message 请示父单的指引
+        GovernanceGateException excludedEx = Assert.Throws<GovernanceGateException>(() =>
+            gov.RequestExpandScope(child.Id, ["Godot/galaxy-box/scripts/Editor/Studio/EditorStudioWorkflowHelper.cs"], "唯一编译引用"));
+        Assert.Equal("EXCLUDED_SCOPE_FORBIDDEN", excludedEx.Code);
+        Assert.Contains(excludedEx.SuggestedActions, a => a.Contains($"board_send_message(targetTaskId={parent.Id}", StringComparison.Ordinal));
+
+        // 2) 即使父单挂着 SessionWakeHub（--wait-task，仅听依赖完成、不听信箱），也不能吞掉子单请示升级
+        using CancellationTokenSource wakeCts = new();
+        Task<SessionWakeSignal> sessionWaitTask = wakeHub.WaitForDispatchAsync(parent.Id, wakeCts.Token);
+        Assert.True(wakeHub.HasActiveWaiter(parent.Id));
+
+        FakeHarnessAdapter adapter = new(sendPromptResult: true);
+        ParentEscalationCoordinator escalationCoordinator = new(
+            board,
+            new HarnessAdapterRegistry([adapter]),
+            collabHub,
+            wakeHub,
+            NullLogger.Instance,
+            messageService);
+        messageService.MessageSent += escalationCoordinator.OnTaskMessageSent;
+
+        messageService.SendMessage(parent.Id, new SendTaskMessageRequest
+        {
+            FromTaskId = child.Id,
+            SenderRole = Enum_MessageSenderRole.Agent,
+            Kind = Enum_MessageKind.Question,
+            Content = "Godot 仅有一行引用 db.CarverDefs，请父单裁决是否允许兼容保留或调整范围。"
+        });
+
+        for (int i = 0; i < 40 && adapter.SentPrompts.Count == 0; i++)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Single(adapter.SentPrompts);
+        Assert.Equal("designer-session-404", adapter.SentPrompts[0].SessionId);
+        Assert.Contains("协作请示消息", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.Contains($"board_list_messages(taskId={parent.Id}", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.Contains("kind=\"Reply\"", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+
+        wakeCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sessionWaitTask);
+    }
+
+    [Fact]
+    public async Task OfflineWaitingMessage_UserPokeToPausedTask_AndOfflineForceWake_WakeBoundSession()
+    {
+        (_, TaskBoardService board, TaskMessageService messageService, _, CollaborationWaitHub collabHub, SessionWakeHub wakeHub) =
+            CreateServices();
+
+        TaskItem child = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "离线等待子单",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AdapterName = "fake",
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(_ => true);
+        board.BindExecutionContext(child.Id, "child-session-408", child.Title, "task/t-408", _tempRoot);
+        board.BeginWaitingForTasks(child.Id, [], Enum_WaitMode.All, 600, "等待父单回复");
+        Assert.Equal(Enum_TaskStatus.Waiting, board.GetTaskDetail(child.Id)!.Task.Status);
+        Assert.False(collabHub.HasActiveWaiter(child.Id));
+
+        FakeHarnessAdapter adapter = new(sendPromptResult: true);
+        ParentEscalationCoordinator escalationCoordinator = new(
+            board,
+            new HarnessAdapterRegistry([adapter]),
+            collabHub,
+            wakeHub,
+            NullLogger.Instance,
+            messageService);
+
+        // 场景 A：离线 Waiting 工单收到 Reply 消息 -> 自动恢复 Running 并向原会话追发唤醒通知
+        TaskMessage reply = messageService.SendMessage(child.Id, new SendTaskMessageRequest
+        {
+            SenderRole = Enum_MessageSenderRole.Agent,
+            Kind = Enum_MessageKind.Reply,
+            Content = "请保留空 CarverDefs 过渡属性，不要修改 Godot 黑名单文件。"
+        });
+        bool wokeOfflineWaiting = await escalationCoordinator.TryHandleOfflineMessageWakeAsync(
+            reply,
+            board.GetTaskDetail(child.Id)!.Task,
+            resumeFromWaiting: true,
+            CancellationToken.None);
+
+        Assert.True(wokeOfflineWaiting);
+        Assert.Equal(Enum_TaskStatus.Running, board.GetTaskDetail(child.Id)!.Task.Status);
+        Assert.Single(adapter.SentPrompts);
+        Assert.Equal("child-session-408", adapter.SentPrompts[0].SessionId);
+        Assert.Contains("过渡属性", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+
+        // 场景 B：无在线 waiter 时执行 ForceWake -> 通过 TryWakeOfflineSessionAsync 直接叫醒原会话
+        board.BeginWaitingForTasks(child.Id, [], Enum_WaitMode.All, 600, "二次等待");
+        CollaborationWaitHub.ForceWakeResult forceResult = collabHub.ForceWakeWithDetails(child.Id, "人工强制继续");
+        Assert.True(forceResult.Found);
+        Assert.False(forceResult.WokeActiveWaiter);
+        Assert.Equal(Enum_TaskStatus.Running, board.GetTaskDetail(child.Id)!.Task.Status);
+
+        bool wokeByForce = await escalationCoordinator.TryWakeOfflineSessionAsync(child.Id, forceResult.WakeReason, CancellationToken.None);
+        Assert.True(wokeByForce);
+        Assert.Equal(2, adapter.SentPrompts.Count);
+        Assert.Contains("人工强制继续", adapter.SentPrompts[1].Prompt, StringComparison.Ordinal);
     }
 
     [Fact]

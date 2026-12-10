@@ -38,7 +38,14 @@ public sealed class CollaborationWaitHub
         }
     }
 
+    public readonly record struct ForceWakeResult(bool Found, bool WokeActiveWaiter, string WakeReason);
+
     public bool ForceWake(long callerTaskId, string? reason = null)
+    {
+        return ForceWakeWithDetails(callerTaskId, reason).Found;
+    }
+
+    public ForceWakeResult ForceWakeWithDetails(long callerTaskId, string? reason = null)
     {
         string wakeReason = string.IsNullOrWhiteSpace(reason) ? "用户从看板强制唤醒了等待中的会话。" : reason.Trim();
         ActiveWaitRegistration? registration;
@@ -59,10 +66,10 @@ public sealed class CollaborationWaitHub
         {
             CollaborationWakeSignal signal = BuildSignal("FORCE_WOKEN", callerTaskId, wakeReason, targetIds, consumeMessages: true);
             registration.CompletionSource.TrySetResult(signal);
-            return true;
+            return new ForceWakeResult(Found: true, WokeActiveWaiter: true, WakeReason: wakeReason);
         }
 
-        return detail is not null;
+        return new ForceWakeResult(Found: detail is not null, WokeActiveWaiter: false, WakeReason: wakeReason);
     }
 
     public async Task<CollaborationWakeSignal> WaitAsync(long callerTaskId, CancellationToken cancellationToken)
@@ -331,7 +338,7 @@ public sealed class CollaborationWaitHub
         };
     }
 
-    private static bool IsActionableWakeMessage(TaskMessage message)
+    internal static bool IsActionableWakeMessage(TaskMessage message)
     {
         if (message.Kind is Enum_MessageKind.Instruction or Enum_MessageKind.Question or Enum_MessageKind.Reply)
         {

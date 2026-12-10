@@ -12,6 +12,9 @@ public sealed class TaskMessageService
     private readonly BoardChangeNotifier _notifier;
     private readonly TaskAttachmentService? _attachmentService;
 
+    /// <summary>工单信箱写入新消息后触发，供调度/唤醒协调器处理父单请示或离线等待会话唤醒。</summary>
+    public event Action<TaskMessage, TaskItem>? MessageSent;
+
     public TaskMessageService(
         ITaskRepository taskRepository,
         ITaskMessageRepository messageRepository,
@@ -80,6 +83,18 @@ public sealed class TaskMessageService
             preview);
 
         _notifier.NotifyChanged($"task_message:{target.Id}");
+        if (MessageSent is not null)
+        {
+            try
+            {
+                MessageSent.Invoke(message, target);
+            }
+            catch
+            {
+                // 唤醒回调异常不阻断消息持久化。
+            }
+        }
+
         return message;
     }
 
