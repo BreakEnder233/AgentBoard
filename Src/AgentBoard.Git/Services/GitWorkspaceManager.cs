@@ -15,6 +15,12 @@ namespace AgentBoard.Git.Services;
 public sealed class GitWorkspaceManager : IGitWorkspaceManager
 {
     private const int MAX_AUTO_REBASE_ON_PUSH_REJECTED = 2;
+    private const int MAX_REMOTE_FETCH_ATTEMPTS = 3;
+    private static readonly TimeSpan[] RemoteFetchRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromSeconds(1)
+    ];
 
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
@@ -81,7 +87,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            (string baseRef, bool _) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            BaseRefResolution baseResolution = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            if (!baseResolution.Succeeded)
+            {
+                throw new InvalidOperationException(baseResolution.FailureReason);
+            }
+            string baseRef = baseResolution.BaseRef;
             string baseCommitHash = await RequireGitOutputAsync(["rev-parse", baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
             lease = await _inPlaceManager.CreateAsync(
                 taskId,
@@ -202,7 +213,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            (string baseRef, bool _) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            BaseRefResolution baseResolution = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            if (!baseResolution.Succeeded)
+            {
+                throw new InvalidOperationException(baseResolution.FailureReason);
+            }
+            string baseRef = baseResolution.BaseRef;
             baseCommitHash = await RequireGitOutputAsync(["rev-parse", baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
             worktreePath = await _poolManager.AcquireTaskWorktreeAsync(
                 taskId,
@@ -363,7 +379,20 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             try
             {
                 _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.FetchingBase, $"同步基线分支 {_config.BaseBranch}");
-                (baseRef, hasRemote) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+                BaseRefResolution baseResolution = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+                if (!baseResolution.Succeeded)
+                {
+                    if (!string.IsNullOrWhiteSpace(baseResolution.FetchOutput))
+                    {
+                        logBuilder.AppendLine($"[FetchBase] {baseResolution.FetchOutput}");
+                    }
+                    return Fail(
+                        Enum_MergeFailureKind.InternalError,
+                        baseResolution.FailureReason ?? $"拉取远端 {_config.RemoteName}/{_config.BaseBranch} 失败。",
+                        logBuilder.ToString());
+                }
+                baseRef = baseResolution.BaseRef;
+                hasRemote = baseResolution.HasRemote;
                 logBuilder.AppendLine($"[合并基线] {baseRef}（远端：{(hasRemote ? _config.RemoteName : "无")}）");
 
                 taskHeadHash = await RequireGitOutputAsync(["rev-parse", task.BranchName!], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
@@ -648,7 +677,13 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 Enum_MergeStage.FetchingBase,
                 $"远端主干已推进，自动拉取并重变基（第 {attemptNumber}/{MAX_AUTO_REBASE_ON_PUSH_REJECTED} 次）");
 
-            (string refreshedBaseRef, _) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            BaseRefResolution refreshedResolution = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            if (!refreshedResolution.Succeeded)
+            {
+                logBuilder.AppendLine($"[AutoRebaseOnPushRejected] {refreshedResolution.FailureReason}");
+                return null;
+            }
+            string refreshedBaseRef = refreshedResolution.BaseRef;
             string latestBaseHeadHash = await RequireGitOutputAsync(["rev-parse", refreshedBaseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
             if (string.Equals(latestBaseHeadHash, previousBaseHeadHash, StringComparison.OrdinalIgnoreCase))
             {
@@ -1090,7 +1125,20 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         try
         {
             _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.FetchingBase, $"同步基线分支 {_config.BaseBranch}");
-            (baseRef, hasRemote) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            BaseRefResolution baseResolution = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+            if (!baseResolution.Succeeded)
+            {
+                if (!string.IsNullOrWhiteSpace(baseResolution.FetchOutput))
+                {
+                    logBuilder.AppendLine($"[FetchBase] {baseResolution.FetchOutput}");
+                }
+                return Fail(
+                    Enum_MergeFailureKind.InternalError,
+                    baseResolution.FailureReason ?? $"拉取远端 {_config.RemoteName}/{_config.BaseBranch} 失败。",
+                    logBuilder.ToString());
+            }
+            baseRef = baseResolution.BaseRef;
+            hasRemote = baseResolution.HasRemote;
             logBuilder.AppendLine($"[原地合并基线] {baseRef}（远端：{(hasRemote ? _config.RemoteName : "无")}）");
 
             taskHeadHash = await RequireGitOutputAsync(["rev-parse", task.BranchName!], repoRoot, cancellationToken).ConfigureAwait(false);
@@ -1245,13 +1293,20 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     task.Id,
                     Enum_MergeStage.FetchingBase,
                     $"远端主干已推进，自动拉取并原地重变基（第 {autoRebaseAttempt + 1}/{MAX_AUTO_REBASE_ON_PUSH_REJECTED} 次）");
-                (string refreshedBaseRef, _) = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
-                string latestBaseHeadHash = await RequireGitOutputAsync(["rev-parse", refreshedBaseRef], repoRoot, cancellationToken).ConfigureAwait(false);
-                if (!string.Equals(latestBaseHeadHash, baseHeadHash, StringComparison.OrdinalIgnoreCase))
+                BaseRefResolution refreshedResolution = await ResolveBaseRefAsync(cancellationToken).ConfigureAwait(false);
+                if (!refreshedResolution.Succeeded)
                 {
-                    await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, cancellationToken).ConfigureAwait(false);
-                    refreshedBaseHead = latestBaseHeadHash;
-                    logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端基线推进至 {ShortHash(latestBaseHeadHash)}，原地重变基。");
+                    logBuilder.AppendLine($"[AutoRebaseOnPushRejected] {refreshedResolution.FailureReason}");
+                }
+                else
+                {
+                    string latestBaseHeadHash = await RequireGitOutputAsync(["rev-parse", refreshedResolution.BaseRef], repoRoot, cancellationToken).ConfigureAwait(false);
+                    if (!string.Equals(latestBaseHeadHash, baseHeadHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, cancellationToken).ConfigureAwait(false);
+                        refreshedBaseHead = latestBaseHeadHash;
+                        logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端基线推进至 {ShortHash(latestBaseHeadHash)}，原地重变基。");
+                    }
                 }
             }
             finally
@@ -1367,7 +1422,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
     private static string ShortHash(string hash) => hash.Length <= 8 ? hash : hash[..8];
 
-    private async Task<(string BaseRef, bool HasRemote)> ResolveBaseRefAsync(CancellationToken cancellationToken)
+    private async Task<BaseRefResolution> ResolveBaseRefAsync(CancellationToken cancellationToken)
     {
         if (_config.AutoPush && !string.IsNullOrWhiteSpace(_config.RemoteName))
         {
@@ -1378,20 +1433,49 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
             if (remoteCheck.Succeeded)
             {
-                CommandExecutionResult fetchResult = await RunGitAsync(
-                    ["fetch", _config.RemoteName, _config.BaseBranch],
-                    _config.RepositoryRoot,
-                    cancellationToken).ConfigureAwait(false);
-
-                if (fetchResult.Succeeded)
+                CommandExecutionResult? lastFetchResult = null;
+                for (int attempt = 1; attempt <= MAX_REMOTE_FETCH_ATTEMPTS; attempt++)
                 {
-                    return ($"{_config.RemoteName}/{_config.BaseBranch}", true);
+                    lastFetchResult = await RunGitAsync(
+                        ["fetch", _config.RemoteName, _config.BaseBranch],
+                        _config.RepositoryRoot,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (lastFetchResult.Succeeded)
+                    {
+                        return new BaseRefResolution(
+                            Succeeded: true,
+                            BaseRef: $"{_config.RemoteName}/{_config.BaseBranch}",
+                            HasRemote: true);
+                    }
+
+                    if (attempt < MAX_REMOTE_FETCH_ATTEMPTS)
+                    {
+                        TimeSpan delay = RemoteFetchRetryDelays[Math.Min(attempt - 1, RemoteFetchRetryDelays.Length - 1)];
+                        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    }
                 }
+
+                string fetchOutput = TrimSnippet(lastFetchResult?.CombinedOutput ?? string.Empty);
+                string detailSuffix = string.IsNullOrWhiteSpace(fetchOutput) ? string.Empty : $"：{fetchOutput}";
+                return new BaseRefResolution(
+                    Succeeded: false,
+                    BaseRef: $"{_config.RemoteName}/{_config.BaseBranch}",
+                    HasRemote: true,
+                    FailureReason: $"拉取远端 {_config.RemoteName}/{_config.BaseBranch} 失败（已重试 {MAX_REMOTE_FETCH_ATTEMPTS} 次，拒绝静默降级到本地 {_config.BaseBranch} 以避免主干分叉）{detailSuffix}",
+                    FetchOutput: fetchOutput);
             }
         }
 
-        return (_config.BaseBranch, false);
+        return new BaseRefResolution(Succeeded: true, BaseRef: _config.BaseBranch, HasRemote: false);
     }
+
+    private readonly record struct BaseRefResolution(
+        bool Succeeded,
+        string BaseRef,
+        bool HasRemote,
+        string? FailureReason = null,
+        string? FetchOutput = null);
 
     private async Task<(bool Updated, string Message)> TryFastForwardLocalBaseBranchAsync(
         string mergedCommitHash,

@@ -368,6 +368,116 @@ public sealed class GitWorkspaceManagerIntegrationTests : IDisposable
         Assert.Equal(1, interceptRunner.ShellCommandCount);
     }
 
+    // 行为: AgentBoard/已配置远端且开启AutoPush时，git fetch持续失败严禁静默降级写本地main造成分叉
+    [Fact]
+    public async Task RebaseVerifyAndMerge_RefusesSilentLocalFallback_WhenConfiguredRemoteFetchFails()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        BoardProjectConfig config = BuildConfig();
+
+        string initialHead = (await RunGitAsync(["rev-parse", "HEAD"], _mainRepoDir)).StandardOutput.Trim();
+        GitWorkspaceManager setupManager = new(config, _runner);
+        WorktreeLease lease = await setupManager.CreateTaskWorktreeAsync(51, CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(lease.WorktreePath, "feature-no-split.txt"), "safe\n");
+        await CommitAllAsync(lease.WorktreePath, "add safe feature");
+
+        FetchFaultRunner faultRunner = new(_runner, failFirstFetchCount: 10);
+        GitWorkspaceManager mergeManager = new(config, faultRunner);
+        MergeExecutionResult result = await mergeManager.RebaseVerifyAndMergeAsync(BuildTask(51, lease), CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(Enum_MergeFailureKind.InternalError, result.FailureKind);
+        Assert.Contains("拒绝静默降级到本地 main", result.FailureReason);
+        Assert.Equal(3, faultRunner.FailedFetchCount);
+
+        // 本地 main 与远端 origin/main 均必须保持原提交不动，严禁产生分叉。
+        string localHeadAfter = (await RunGitAsync(["rev-parse", "HEAD"], _mainRepoDir)).StandardOutput.Trim();
+        string remoteHeadAfter = (await RunGitAsync(["rev-parse", "HEAD"], _remoteBareDir)).StandardOutput.Trim();
+        Assert.Equal(initialHead, localHeadAfter);
+        Assert.Equal(initialHead, remoteHeadAfter);
+    }
+
+    // 行为: AgentBoard/远端git fetch瞬态抖动时自动短退避重试并在恢复后正常推送远端与快进本地main
+    [Fact]
+    public async Task RebaseVerifyAndMerge_RetriesTransientRemoteFetchFailure_AndPushesToRemote()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        BoardProjectConfig config = BuildConfig();
+
+        GitWorkspaceManager setupManager = new(config, _runner);
+        WorktreeLease lease = await setupManager.CreateTaskWorktreeAsync(52, CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(lease.WorktreePath, "feature-transient.txt"), "recovered\n");
+        await CommitAllAsync(lease.WorktreePath, "add recovered feature");
+
+        FetchFaultRunner faultRunner = new(_runner, failFirstFetchCount: 2);
+        GitWorkspaceManager mergeManager = new(config, faultRunner);
+        MergeExecutionResult result = await mergeManager.RebaseVerifyAndMergeAsync(BuildTask(52, lease), CancellationToken.None);
+
+        Assert.True(result.Succeeded, result.FailureReason + "\n" + result.OutputLog);
+        Assert.True(result.PushedToRemote);
+        Assert.True(result.LocalBaseBranchUpdated);
+        Assert.Equal(2, faultRunner.FailedFetchCount);
+
+        string localHeadAfter = (await RunGitAsync(["rev-parse", "HEAD"], _mainRepoDir)).StandardOutput.Trim();
+        string remoteHeadAfter = (await RunGitAsync(["rev-parse", "HEAD"], _remoteBareDir)).StandardOutput.Trim();
+        Assert.Equal(result.MergedCommitHash, localHeadAfter);
+        Assert.Equal(result.MergedCommitHash, remoteHeadAfter);
+    }
+
+    // 行为: AgentBoard/已配置远端且开启AutoPush时，创建Worktree遇远端fetch持续失败直接报错而非降级旧本地main
+    [Fact]
+    public async Task CreateTaskWorktree_Throws_WhenConfiguredRemoteFetchFails()
+    {
+        await InitializeRemoteAndLocalRepoAsync();
+        BoardProjectConfig config = BuildConfig();
+
+        FetchFaultRunner faultRunner = new(_runner, failFirstFetchCount: 10);
+        GitWorkspaceManager manager = new(config, faultRunner);
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => manager.CreateTaskWorktreeAsync(53, CancellationToken.None));
+        Assert.Contains("拒绝静默降级到本地 main", ex.Message);
+        Assert.Equal(3, faultRunner.FailedFetchCount);
+    }
+
+    private sealed class FetchFaultRunner(IProcessRunner inner, int failFirstFetchCount) : IProcessRunner
+    {
+        public int FailedFetchCount { get; private set; }
+
+        public Task<CommandExecutionResult> RunAsync(
+            string executable,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            if (string.Equals(executable, "git", StringComparison.OrdinalIgnoreCase) &&
+                arguments.Count > 0 &&
+                string.Equals(arguments[0], "fetch", StringComparison.OrdinalIgnoreCase) &&
+                FailedFetchCount < failFirstFetchCount)
+            {
+                FailedFetchCount++;
+                return Task.FromResult(new CommandExecutionResult
+                {
+                    ExitCode = 128,
+                    StandardOutput = string.Empty,
+                    StandardError = "fatal: unable to access remote (simulated transient network failure)"
+                });
+            }
+
+            return inner.RunAsync(executable, arguments, workingDirectory, timeout, cancellationToken);
+        }
+
+        public Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            return inner.RunShellCommandAsync(shellCommand, workingDirectory, timeout, cancellationToken);
+        }
+    }
+
     private sealed class PushInterceptRunner(IProcessRunner inner, Func<Task> beforeFirstPush) : IProcessRunner
     {
         private bool _intercepted;
