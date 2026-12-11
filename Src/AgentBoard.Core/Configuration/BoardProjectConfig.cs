@@ -57,6 +57,9 @@ public sealed class BoardProjectConfig
     public long GitWorktreeMaxTotalBytes { get; set; } = 2L * 1024 * 1024 * 1024;
     public int InPlaceStatIndexMaxFiles { get; set; } = 500_000;
     public bool SvnInPlaceEnableFullStatIndex { get; set; } = false;
+    public int VerifyStepTimeoutSeconds { get; set; } = 0;
+    public int SetupCommandTimeoutSeconds { get; set; } = 0;
+    public int GitCommandTimeoutSeconds { get; set; } = 0;
     public int SvnCommandTimeoutSeconds { get; set; } = 0;
     public bool SvnAutoCommit { get; set; } = false;
     public SmartTestConfig? SmartTest { get; set; }

@@ -348,7 +348,7 @@ public sealed class ScheduledPrecheckTests : IDisposable
         }, t0);
 
         Assert.Null(legacy.PrecheckCommand);
-        Assert.Equal(120, legacy.PrecheckTimeoutSeconds);
+        Assert.Equal(0, legacy.PrecheckTimeoutSeconds);
 
         ScheduleTriggerResult first = Assert.Single(await _scheduleService.ProcessDueSchedulesAsync(t0.AddMinutes(60)));
         Assert.True(first.Created);
@@ -441,7 +441,7 @@ public sealed class ScheduledPrecheckTests : IDisposable
         ScheduledTaskItem loaded = Assert.Single(migratedSchRepo.GetAllSchedules());
         Assert.Equal("老定时任务", loaded.Name);
         Assert.Null(loaded.PrecheckCommand);
-        Assert.Equal(120, loaded.PrecheckTimeoutSeconds);
+        Assert.Equal(0, loaded.PrecheckTimeoutSeconds);
         Assert.Equal(Enum_PrecheckOutcome.None, loaded.LastPrecheckOutcome);
         Assert.Equal(0, loaded.HealthySkipCount);
 
@@ -502,10 +502,26 @@ public sealed class ScheduledPrecheckTests : IDisposable
 
         Assert.Throws<ArgumentException>(() => _scheduleService.CreateSchedule(new CreateScheduledTaskRequest
         {
-            Name = "非法超时",
+            Name = "非法负超时",
             TaskTitleTemplate = "[测试]",
-            PrecheckTimeoutSeconds = 2
+            PrecheckTimeoutSeconds = -1
         }));
+
+        ScheduledTaskItem unlimited = _scheduleService.CreateSchedule(new CreateScheduledTaskRequest
+        {
+            Name = "不限时前置检查",
+            TaskTitleTemplate = "[不限时]",
+            PrecheckTimeoutSeconds = 0
+        });
+        Assert.Equal(0, unlimited.PrecheckTimeoutSeconds);
+
+        ScheduledTaskItem longCustom = _scheduleService.CreateSchedule(new CreateScheduledTaskRequest
+        {
+            Name = "超长自定义超时",
+            TaskTitleTemplate = "[长超时]",
+            PrecheckTimeoutSeconds = 7200
+        });
+        Assert.Equal(7200, longCustom.PrecheckTimeoutSeconds);
     }
 
     // 行为: AgentBoard/后台巡检服务异步触发慢前置检查时不阻塞同批其他定时任务

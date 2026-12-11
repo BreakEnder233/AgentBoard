@@ -27,7 +27,7 @@ param(
     [switch]$SkipUiBuild,
     [switch]$SkipRestart,
     [switch]$ForceDuringMerge,
-    [int]$MergeDrainTimeoutSeconds = 600,
+    [int]$MergeDrainTimeoutSeconds = 0,
     [switch]$ForceRestartAll,
     [int]$ReconnectWaitSeconds = 15,
     [switch]$Uninstall
@@ -477,7 +477,7 @@ try
                     Write-Host "  已暂停全部仓库接取新合并与测试，等待当前在途验证完成后切换..." -ForegroundColor Cyan
                 }
 
-                $deadline = (Get-Date).AddSeconds([Math]::Max(0, $MergeDrainTimeoutSeconds))
+                $deadline = if ($MergeDrainTimeoutSeconds -gt 0) { (Get-Date).AddSeconds($MergeDrainTimeoutSeconds) } else { $null }
                 while ($true)
                 {
                     $cur = Try-GetBoardSnapshot -BaseUrl $normalizedUrl
@@ -505,7 +505,7 @@ try
                         break
                     }
 
-                    if ((Get-Date) -ge $deadline)
+                    if ($null -ne $deadline -and (Get-Date) -ge $deadline)
                     {
                         throw "等待在途合并/测试排空超时（当前合并：$($activeMerges -join ', ')；运行测试：$totalActiveTests）。如确认强制切换请加 -ForceDuringMerge。"
                     }

@@ -149,6 +149,8 @@ public static class VerifyStepBatchRunner
             step.OverrideCoreStartOffset,
             dynamicBudget?.UseBelowNormalPriority);
 
+        TimeSpan stepTimeout = request.StepTimeout ?? ProcessTimeoutHelper.Resolve(request.Config.VerifyStepTimeoutSeconds);
+
         Stopwatch sw = Stopwatch.StartNew();
         try
         {
@@ -156,14 +158,14 @@ public static class VerifyStepBatchRunner
                 ? await request.ProcessRunner.RunShellCommandAsync(
                     step.ShellCommand,
                     request.WorkingDirectory,
-                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                    stepTimeout,
                     executionOptions,
                     request.CancellationToken).ConfigureAwait(false)
                 : await request.ProcessRunner.RunAsync(
                     step.Executable!,
                     step.Arguments!,
                     request.WorkingDirectory,
-                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                    stepTimeout,
                     executionOptions,
                     request.CancellationToken).ConfigureAwait(false);
 

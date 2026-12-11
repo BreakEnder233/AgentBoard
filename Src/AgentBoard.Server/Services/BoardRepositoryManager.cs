@@ -1295,7 +1295,7 @@ public sealed class BoardRepositoryManager : IHostedService
         bool createInitialCommit,
         CancellationToken cancellationToken)
     {
-        TimeSpan gitTimeout = TimeSpan.FromSeconds(30);
+        TimeSpan gitTimeout = Timeout.InfiniteTimeSpan;
         CommandExecutionResult initResult = await _processRunner
             .RunAsync("git", ["init", "-b", baseBranch], fullPath, gitTimeout, cancellationToken)
             .ConfigureAwait(false);

@@ -204,7 +204,8 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                     _config.RepositoryRoot,
                     $"{baseRef}...{task.BranchName.Trim()}",
                     fallbackWorkingDirectory: workDir,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds)).ConfigureAwait(false);
 
             if (diffSucceeded)
             {
@@ -476,7 +477,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             GitConsts.GIT_EXECUTABLE,
             args,
             workingDir,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
             cancellationToken);
     }
 

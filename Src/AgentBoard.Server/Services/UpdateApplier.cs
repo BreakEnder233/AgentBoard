@@ -20,7 +20,6 @@ namespace AgentBoard.Server.Services;
 public static class UpdateApplier
 {
     private const string UPDATER_LOG_FILE_NAME = "updater.log";
-    private const int DRAIN_TIMEOUT_SECONDS = 600;
     private const int SHUTDOWN_WAIT_SECONDS = 8;
     private const int HEALTH_CHECK_TIMEOUT_SECONDS = 20;
     private const int KEEP_HISTORICAL_RELEASES = 2;
@@ -64,7 +63,7 @@ public static class UpdateApplier
             // 1. 公共前置：排空队列（除非 forceDuringMerge == true）
             if (!plan.ForceDuringMerge)
             {
-                pausedRepoIds = await DrainActiveQueuesAsync(httpClient, plan, Log).ConfigureAwait(false);
+                pausedRepoIds = await DrainActiveQueuesAsync(httpClient, plan, userHome, Log).ConfigureAwait(false);
             }
             else
             {
@@ -291,7 +290,9 @@ public static class UpdateApplier
             "-UserHome",
             userHome,
             "-ServerUrl",
-            plan.ServerBaseUrl
+            plan.ServerBaseUrl,
+            "-MergeDrainTimeoutSeconds",
+            "0"
         ];
         if (plan.ForceDuringMerge)
         {
@@ -303,7 +304,7 @@ public static class UpdateApplier
             shellExe,
             scriptArgs,
             plan.GitRepoRoot,
-            TimeSpan.FromMinutes(15)).ConfigureAwait(false);
+            Timeout.InfiniteTimeSpan).ConfigureAwait(false);
 
         if (!string.IsNullOrWhiteSpace(stdout))
         {
@@ -378,6 +379,7 @@ public static class UpdateApplier
     private static async Task<List<string>> DrainActiveQueuesAsync(
         HttpClient httpClient,
         PendingUpdatePlan plan,
+        string userHome,
         Action<string> log)
     {
         string baseUrl = plan.ServerBaseUrl.TrimEnd('/');
@@ -405,10 +407,10 @@ public static class UpdateApplier
 
         if (pausedRepoIds.Count > 0)
         {
-            log($"已暂停 {pausedRepoIds.Count} 个仓库队列，等待在途合并与测试排空（最长 {DRAIN_TIMEOUT_SECONDS}s）...");
+            log($"已暂停 {pausedRepoIds.Count} 个仓库队列，等待在途合并与测试排空（不设限时）...");
         }
 
-        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(DRAIN_TIMEOUT_SECONDS);
+        DateTimeOffset lastLockRenewUtc = DateTimeOffset.UtcNow;
         while (true)
         {
             (int activeMerges, int activeTests, bool reachable) = await QueryActiveWorkCountsAsync(httpClient, baseUrl).ConfigureAwait(false);
@@ -418,9 +420,17 @@ public static class UpdateApplier
                 return pausedRepoIds;
             }
 
-            if (DateTimeOffset.UtcNow >= deadline)
+            if (DateTimeOffset.UtcNow - lastLockRenewUtc >= TimeSpan.FromSeconds(60))
             {
-                throw new TimeoutException($"等待在途合并/测试排空超时（合并={activeMerges}，测试={activeTests}）。");
+                try
+                {
+                    UpdateLockHelper.WriteLock(userHome, plan.ShutdownToken, plan.ToVersion, TimeSpan.FromMinutes(10));
+                    lastLockRenewUtc = DateTimeOffset.UtcNow;
+                }
+                catch (Exception ex)
+                {
+                    log($"[WARN] 续期更新互斥锁失败：{ex.Message}");
+                }
             }
 
             log($"等待在途任务排空（合并={activeMerges}，测试={activeTests}）...");
@@ -1338,15 +1348,22 @@ public static class UpdateApplier
         Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync();
         Task<string> stderrTask = proc.StandardError.ReadToEndAsync();
 
-        using CancellationTokenSource cts = new(timeout);
-        try
+        if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
         {
-            await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            using CancellationTokenSource cts = new(timeout);
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return (-1, string.Empty, $"进程执行超时（>{timeout.TotalSeconds:F0}s）：{fileName}");
+            }
         }
-        catch (OperationCanceledException)
+        else
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
-            return (-1, string.Empty, $"进程执行超时（>{timeout.TotalSeconds:F0}s）：{fileName}");
+            await proc.WaitForExitAsync().ConfigureAwait(false);
         }
 
         string stdout = await stdoutTask.ConfigureAwait(false);

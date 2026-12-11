@@ -463,8 +463,8 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
         Assert.Equal("r42:inplace", baseline);
         Assert.DoesNotContain(fakeSvn.Commands, c => c.StartsWith("status", StringComparison.Ordinal));
         Assert.Contains(fakeSvn.Commands, c => c.StartsWith("info ", StringComparison.Ordinal));
-        // 修复点 D：超时透传取 DispatchWorktreeTimeoutSeconds(240) 与 120 的较大值
-        Assert.All(fakeSvn.Timeouts, t => Assert.Equal(TimeSpan.FromSeconds(240), t));
+        // 默认 SvnCommandTimeoutSeconds=0 时不设步级限时（透传 Timeout.InfiniteTimeSpan，不再受 120s 或 DispatchWorktreeTimeoutSeconds 硬编码限制）
+        Assert.All(fakeSvn.Timeouts, t => Assert.Equal(Timeout.InfiniteTimeSpan, t));
 
         fakeSvn.Commands.Clear();
         fakeSvn.Timeouts.Clear();

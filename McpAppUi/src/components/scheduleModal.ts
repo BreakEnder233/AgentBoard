@@ -171,7 +171,7 @@ export function createScheduleModal(
     inCron.value = '0 9 * * *';
     inCronPreset.value = '';
     inPrecheckCommand.value = '';
-    inPrecheckTimeout.value = '120';
+    inPrecheckTimeout.value = '0';
     inPriority.value = '50';
     inMode.value = 'AutoImplement';
     inAutoMerge.value = currentBoard?.config.autoMergeByDefault === false ? 'false' : 'true';
@@ -191,7 +191,7 @@ export function createScheduleModal(
     inCron.value = item.cronExpression || '0 9 * * *';
     inCronPreset.value = '';
     inPrecheckCommand.value = item.precheckCommand || '';
-    inPrecheckTimeout.value = String(item.precheckTimeoutSeconds || 120);
+    inPrecheckTimeout.value = String(typeof item.precheckTimeoutSeconds === 'number' && item.precheckTimeoutSeconds >= 0 ? item.precheckTimeoutSeconds : 0);
     inTitleTpl.value = item.taskTitleTemplate;
     inDesc.value = item.taskDescription || '';
     inPriority.value = String(item.priority);
@@ -221,7 +221,7 @@ export function createScheduleModal(
     }
 
     const meta = describePrecheckOutcome(item.lastPrecheckOutcome);
-    const timeoutText = `${item.precheckTimeoutSeconds || 120}s`;
+    const timeoutText = item.precheckTimeoutSeconds > 0 ? `${item.precheckTimeoutSeconds}s` : '不限时';
     const checkedTimeHtml = item.lastPrecheckAtUtc
       ? `<span class="text-muted">最近检查：${esc(formatTime(item.lastPrecheckAtUtc))}</span>`
       : '';
@@ -439,8 +439,8 @@ export function createScheduleModal(
         const precheckCommand = inPrecheckCommand.value.trim();
         const parsedTimeout = Number(inPrecheckTimeout.value);
         const precheckTimeoutSeconds = Number.isFinite(parsedTimeout) && inPrecheckTimeout.value.trim() !== ''
-          ? Math.round(parsedTimeout)
-          : 120;
+          ? Math.max(0, Math.round(parsedTimeout))
+          : 0;
 
         const payload: Record<string, unknown> = {
           name: inName.value.trim(),

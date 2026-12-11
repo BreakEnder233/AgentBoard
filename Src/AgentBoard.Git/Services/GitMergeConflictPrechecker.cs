@@ -43,11 +43,12 @@ public static partial class GitMergeConflictPrechecker
             return MergeConflictPrecheckResult.NoConflict();
         }
 
+        TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(config.GitCommandTimeoutSeconds);
         CommandExecutionResult headCheck = await processRunner.RunAsync(
             GitConsts.GIT_EXECUTABLE,
             ["rev-parse", "--verify", "--quiet", "HEAD"],
             workingDirectory,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            gitTimeout,
             cancellationToken).ConfigureAwait(false);
         if (!headCheck.Succeeded)
         {
@@ -58,7 +59,7 @@ public static partial class GitMergeConflictPrechecker
             GitConsts.GIT_EXECUTABLE,
             ["-c", "core.quotepath=false", "merge-tree", "--write-tree", "--name-only", baseRef, "HEAD"],
             workingDirectory,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            gitTimeout,
             cancellationToken).ConfigureAwait(false);
 
         if (mergeTreeResult.Succeeded)

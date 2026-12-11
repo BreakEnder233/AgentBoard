@@ -184,17 +184,18 @@ internal sealed class GitInPlaceWorkspaceManager
         };
         SaveManifest(taskId, manifest);
 
+        TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds);
         try
         {
             if (preTrackedDirty.Count > 0 && !string.IsNullOrWhiteSpace(originalHeadHash))
             {
                 await WorktreeGitCommandHelper
-                    .RequireGitAsync(_processRunner, ["reset", "--hard", "HEAD"], repoRoot, cancellationToken)
+                    .RequireGitAsync(_processRunner, ["reset", "--hard", "HEAD"], repoRoot, cancellationToken, gitTimeout)
                     .ConfigureAwait(false);
             }
 
             await WorktreeGitCommandHelper
-                .RequireGitAsync(_processRunner, ["checkout", "-B", branchName, baseRef], repoRoot, cancellationToken)
+                .RequireGitAsync(_processRunner, ["checkout", "-B", branchName, baseRef], repoRoot, cancellationToken, gitTimeout)
                 .ConfigureAwait(false);
         }
         catch
@@ -303,7 +304,11 @@ internal sealed class GitInPlaceWorkspaceManager
         }
 
         string effectiveBranch = !string.IsNullOrWhiteSpace(branchName) ? branchName.Trim() : manifest.BranchName;
-        await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, repoRoot, cancellationToken).ConfigureAwait(false);
+        await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(
+            _processRunner,
+            repoRoot,
+            cancellationToken,
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds)).ConfigureAwait(false);
 
         if (!treatAsDelivered && !manifest.IsDelivered && !manifest.IsRolledBack)
         {
@@ -784,7 +789,7 @@ internal sealed class GitInPlaceWorkspaceManager
             GitConsts.GIT_EXECUTABLE,
             args,
             workingDir,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
             cancellationToken);
     }
 

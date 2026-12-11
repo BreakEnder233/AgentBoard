@@ -448,7 +448,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                     record.TreeHash,
                     treeHash,
                     cancellationToken,
-                    _boardService.Config.NonCodeDocPatterns).ConfigureAwait(false))
+                    _boardService.Config.NonCodeDocPatterns,
+                    ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds)).ConfigureAwait(false))
             {
                 return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
             }
@@ -1161,7 +1162,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                              entry.TreeHash,
                              postTreeHash,
                              CancellationToken.None,
-                             _boardService.Config.NonCodeDocPatterns).ConfigureAwait(false))
+                             _boardService.Config.NonCodeDocPatterns,
+                             ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds)).ConfigureAwait(false))
                 {
                     reusableForMerge = true;
                     verifiedTreeHash = postTreeHash;
@@ -1312,11 +1314,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
         try
         {
+            TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds);
             CommandExecutionResult statusRes = await _processRunner.RunAsync(
                 GitConsts.GIT_EXECUTABLE,
                 ["status", "--porcelain"],
                 worktreePath,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                gitTimeout,
                 CancellationToken.None).ConfigureAwait(false);
 
             bool clean = statusRes.Succeeded && string.IsNullOrWhiteSpace(statusRes.StandardOutput);
@@ -1325,14 +1328,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 GitConsts.GIT_EXECUTABLE,
                 ["rev-parse", "HEAD"],
                 worktreePath,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                gitTimeout,
                 CancellationToken.None).ConfigureAwait(false);
 
             CommandExecutionResult treeRes = await _processRunner.RunAsync(
                 GitConsts.GIT_EXECUTABLE,
                 ["rev-parse", "HEAD^{tree}"],
                 worktreePath,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                gitTimeout,
                 CancellationToken.None).ConfigureAwait(false);
 
             string? commitHash = headRes.Succeeded ? headRes.StandardOutput.Trim() : null;

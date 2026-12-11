@@ -21,13 +21,15 @@ internal static class GitCommittedDiffCollector
         string gitWorkingDirectory,
         string diffRangeSpec,
         string? fallbackWorkingDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? gitCommandTimeout = null)
     {
+        TimeSpan effectiveTimeout = gitCommandTimeout ?? Timeout.InfiniteTimeSpan;
         CommandExecutionResult diffRes = await processRunner.RunAsync(
             GitConsts.GIT_EXECUTABLE,
             ["-c", "core.quotepath=false", "diff", "--raw", "--no-renames", "--no-abbrev", "-z", diffRangeSpec],
             gitWorkingDirectory,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            effectiveTimeout,
             cancellationToken).ConfigureAwait(false);
 
         Dictionary<string, VcsFileEntry> entries = new(StringComparer.OrdinalIgnoreCase);
@@ -122,6 +124,7 @@ internal static class GitCommittedDiffCollector
         Dictionary<string, (string Sha256, long SizeBytes)> blobDigests = await ComputeGitBlobSha256BatchAsync(
             gitWorkingDirectory,
             uniqueOids,
+            effectiveTimeout,
             cancellationToken).ConfigureAwait(false);
 
         foreach (var (relPath, kind, _, newOid) in blobItems)
@@ -172,6 +175,7 @@ internal static class GitCommittedDiffCollector
     private static async Task<Dictionary<string, (string Sha256, long SizeBytes)>> ComputeGitBlobSha256BatchAsync(
         string workingDirectory,
         IReadOnlyList<string> oids,
+        TimeSpan gitCommandTimeout,
         CancellationToken cancellationToken)
     {
         Dictionary<string, (string Sha256, long SizeBytes)> result = new(StringComparer.OrdinalIgnoreCase);
@@ -203,9 +207,14 @@ internal static class GitCommittedDiffCollector
             return result;
         }
 
-        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS));
-        CancellationToken ct = timeoutCts.Token;
+        using CancellationTokenSource? timeoutCts = ProcessTimeoutHelper.IsFinite(gitCommandTimeout)
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeoutCts is not null)
+        {
+            timeoutCts.CancelAfter(gitCommandTimeout);
+        }
+        CancellationToken ct = timeoutCts?.Token ?? cancellationToken;
         using CancellationTokenRegistration killRegistration = ct.Register(() => TryKillProcess(process));
 
         Task stderrTask = DrainStderrSafeAsync(process.StandardError, ct);

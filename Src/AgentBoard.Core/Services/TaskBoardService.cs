@@ -2643,10 +2643,14 @@ public sealed class TaskBoardService
         int? timeoutSeconds,
         string? reason)
     {
-        int clampedTimeout = Math.Clamp(
-            timeoutSeconds ?? _config.DefaultWaitTimeoutSeconds,
-            BoardCoreConsts.MIN_WAIT_TIMEOUT_SECONDS,
-            Math.Max(BoardCoreConsts.MIN_WAIT_TIMEOUT_SECONDS, _config.MaxWaitTimeoutSeconds));
+        int minWaitSeconds = BoardCoreConsts.MIN_WAIT_TIMEOUT_SECONDS;
+        int requestedWaitSeconds = timeoutSeconds ?? _config.DefaultWaitTimeoutSeconds;
+        int clampedTimeout = _config.MaxWaitTimeoutSeconds > 0
+            ? Math.Clamp(
+                requestedWaitSeconds,
+                minWaitSeconds,
+                Math.Max(minWaitSeconds, _config.MaxWaitTimeoutSeconds))
+            : Math.Max(minWaitSeconds, requestedWaitSeconds);
 
         TaskItem updated;
         lock (_mutationLock)

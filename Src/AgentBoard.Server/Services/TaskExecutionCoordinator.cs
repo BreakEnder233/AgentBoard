@@ -165,21 +165,33 @@ public sealed class TaskExecutionCoordinator
             {
                 _governanceService?.ValidatePlanAndResolveStartScope(task);
 
-                int worktreeTimeoutSeconds = Math.Max(1, _boardService.Config.DispatchWorktreeTimeoutSeconds);
-                using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
-                try
+                int worktreeTimeoutSeconds = _boardService.Config.DispatchWorktreeTimeoutSeconds;
+                if (worktreeTimeoutSeconds > 0)
                 {
-                    VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
+                    using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
+                    try
+                    {
+                        VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
+                        SyncIsolationStateToRuntime();
+                        acquiredInPlaceLease = lease.IsInPlace;
+                        branchName = lease.BranchName;
+                        worktreePath = lease.WorkspacePath;
+                        _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new TimeoutException($"创建专属隔离工作区超时（超过 {worktreeTimeoutSeconds} 秒）。");
+                    }
+                }
+                else
+                {
+                    VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(task, cancellationToken).ConfigureAwait(false);
                     SyncIsolationStateToRuntime();
                     acquiredInPlaceLease = lease.IsInPlace;
                     branchName = lease.BranchName;
                     worktreePath = lease.WorkspacePath;
                     _boardService.BindWorktreeLocation(task.Id, branchName, worktreePath, lease.BaselineId);
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                {
-                    throw new TimeoutException($"创建专属隔离工作区超时（超过 {worktreeTimeoutSeconds} 秒）。");
                 }
             }
 
@@ -266,26 +278,34 @@ public sealed class TaskExecutionCoordinator
                 task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? AdapterConsts.TAG_PLAN_ONLY : AdapterConsts.TAG_AUTO_IMPL
             ];
 
-            int launchTimeoutSeconds = Math.Max(1, _boardService.Config.DispatchLaunchTimeoutSeconds);
-            using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
+            int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
             AdapterLaunchResult launchResult;
-            try
+            AdapterLaunchRequest launchRequest = new()
             {
-                launchResult = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+                Task = task,
+                SessionTitle = sessionTitle,
+                Prompt = prompt,
+                ExecutionMode = task.ExecutionMode,
+                RepositoryRoot = _boardService.Config.RepositoryRoot,
+                WorktreePath = worktreePath,
+                Tags = tags
+            };
+            if (launchTimeoutSeconds > 0)
+            {
+                using CancellationTokenSource launchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                launchCts.CancelAfter(TimeSpan.FromSeconds(launchTimeoutSeconds));
+                try
                 {
-                    Task = task,
-                    SessionTitle = sessionTitle,
-                    Prompt = prompt,
-                    ExecutionMode = task.ExecutionMode,
-                    RepositoryRoot = _boardService.Config.RepositoryRoot,
-                    WorktreePath = worktreePath,
-                    Tags = tags
-                }, launchCts.Token).ConfigureAwait(false);
+                    launchResult = await adapter.LaunchSessionAsync(launchRequest, launchCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"调用 {adapter.Name} 拉起会话超时（超过 {launchTimeoutSeconds} 秒）。");
+                }
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            else
             {
-                throw new TimeoutException($"调用 {adapter.Name} 拉起会话超时（超过 {launchTimeoutSeconds} 秒）。");
+                launchResult = await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
             }
 
             _boardService.BindExecutionContext(task.Id, launchResult.SessionId, launchResult.SessionTitle, branchName, worktreePath);

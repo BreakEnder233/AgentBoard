@@ -4079,9 +4079,9 @@ body {
               <span>前置检查命令（可选，0 Token 本地运行；留空则按默认模板直接建单）</span>
               <textarea id="schPrecheckCommand" rows="2" class="mono" maxlength="4000" placeholder="例如：pwsh -File scripts/check.ps1（输出 { hasIssues, summary, tasks } JSON）"></textarea>
             </label>
-            <label class="field" style="flex:0 0 118px;min-width:105px;">
-              <span>检查超时 (秒)</span>
-              <input id="schPrecheckTimeout" type="number" min="5" max="1800" value="120" />
+            <label class="field" style="flex:0 0 132px;min-width:118px;">
+              <span>检查超时 (秒，0=不限)</span>
+              <input id="schPrecheckTimeout" type="number" min="0" value="0" />
             </label>
           </div>
           <label class="field">

@@ -301,6 +301,7 @@ internal static partial class RepositorySizeProber
         int maxFiles = config.GitWorktreeMaxFiles;
         long maxTotalBytes = config.GitWorktreeMaxTotalBytes;
         string repoRoot = Path.GetFullPath(config.RepositoryRoot);
+        TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(config.GitCommandTimeoutSeconds);
 
         if (processRunner is ProcessRunner)
         {
@@ -308,6 +309,7 @@ internal static partial class RepositorySizeProber
                 repoRoot,
                 maxFiles,
                 maxTotalBytes,
+                gitTimeout,
                 cancellationToken).ConfigureAwait(false);
             if (streamed is not null)
             {
@@ -322,7 +324,7 @@ internal static partial class RepositorySizeProber
                     GitConsts.GIT_EXECUTABLE,
                     ["ls-files", "-z"],
                     repoRoot,
-                    TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                    gitTimeout,
                     cancellationToken).ConfigureAwait(false);
                 if (lsRes.Succeeded)
                 {
@@ -438,6 +440,7 @@ internal static partial class RepositorySizeProber
         string repoRoot,
         int maxFiles,
         long maxTotalBytes,
+        TimeSpan gitTimeout,
         CancellationToken cancellationToken)
     {
         ProcessStartInfo startInfo = new()
@@ -462,9 +465,14 @@ internal static partial class RepositorySizeProber
             return null;
         }
 
-        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS));
-        CancellationToken ct = timeoutCts.Token;
+        using CancellationTokenSource? timeoutCts = ProcessTimeoutHelper.IsFinite(gitTimeout)
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeoutCts is not null)
+        {
+            timeoutCts.CancelAfter(gitTimeout);
+        }
+        CancellationToken ct = timeoutCts?.Token ?? cancellationToken;
         using CancellationTokenRegistration killReg = ct.Register(() => TryKillProcess(process));
 
         Task<string> stderrTask = SafeReadStderrAsync(process.StandardError, ct);

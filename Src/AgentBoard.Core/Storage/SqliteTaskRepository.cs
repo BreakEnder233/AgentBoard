@@ -191,7 +191,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     OverlapWarningAtUtc TEXT NULL,
                     SkippedCount INTEGER NOT NULL DEFAULT 0,
                     PrecheckCommand TEXT NULL,
-                    PrecheckTimeoutSeconds INTEGER NOT NULL DEFAULT 120,
+                    PrecheckTimeoutSeconds INTEGER NOT NULL DEFAULT 0,
                     LastPrecheckAtUtc TEXT NULL,
                     LastPrecheckOutcome INTEGER NOT NULL DEFAULT 0,
                     LastPrecheckSummary TEXT NULL,
@@ -385,7 +385,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskAttachments", "UpdatedAtUtc", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "PrecheckCommand", "TEXT NULL");
-            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "PrecheckTimeoutSeconds", "INTEGER NOT NULL DEFAULT 120");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "PrecheckTimeoutSeconds", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "LastPrecheckAtUtc", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "LastPrecheckOutcome", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "LastPrecheckSummary", "TEXT NULL");

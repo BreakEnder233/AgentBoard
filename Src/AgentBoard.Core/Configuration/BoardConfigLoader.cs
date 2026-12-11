@@ -87,9 +87,39 @@ public static class BoardConfigLoader
             config.InPlaceStatIndexMaxFiles = 500_000;
         }
 
+        if (config.VerifyStepTimeoutSeconds < 0)
+        {
+            config.VerifyStepTimeoutSeconds = 0;
+        }
+
+        if (config.SetupCommandTimeoutSeconds < 0)
+        {
+            config.SetupCommandTimeoutSeconds = 0;
+        }
+
+        if (config.GitCommandTimeoutSeconds < 0)
+        {
+            config.GitCommandTimeoutSeconds = 0;
+        }
+
         if (config.SvnCommandTimeoutSeconds < 0)
         {
             config.SvnCommandTimeoutSeconds = 0;
+        }
+
+        if (config.DispatchWorktreeTimeoutSeconds < 0)
+        {
+            config.DispatchWorktreeTimeoutSeconds = 0;
+        }
+
+        if (config.DispatchLaunchTimeoutSeconds < 0)
+        {
+            config.DispatchLaunchTimeoutSeconds = 0;
+        }
+
+        if (config.OrphanDispatchGraceSeconds < 0)
+        {
+            config.OrphanDispatchGraceSeconds = 0;
         }
 
         if (config.SmartTest is null && !string.IsNullOrWhiteSpace(config.SmartTestConfigPath))

@@ -33,11 +33,12 @@ public static class GitTaskChangedPathsCollector
             return null;
         }
 
+        TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(config.GitCommandTimeoutSeconds);
         CommandExecutionResult diffResult = await processRunner.RunAsync(
             GitConsts.GIT_EXECUTABLE,
             ["-c", "core.quotepath=false", "diff", "--name-only", $"{baseRef}...{task.BranchName.Trim()}"],
             config.RepositoryRoot,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            gitTimeout,
             cancellationToken).ConfigureAwait(false);
         if (!diffResult.Succeeded)
         {
@@ -53,7 +54,7 @@ public static class GitTaskChangedPathsCollector
                 GitConsts.GIT_EXECUTABLE,
                 ["-c", "core.quotepath=false", "status", "--porcelain"],
                 task.WorktreePath,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                gitTimeout,
                 cancellationToken).ConfigureAwait(false);
             if (statusResult.Succeeded && !string.IsNullOrWhiteSpace(statusResult.StandardOutput))
             {
@@ -69,6 +70,7 @@ public static class GitTaskChangedPathsCollector
         BoardProjectConfig config,
         CancellationToken cancellationToken)
     {
+        TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(config.GitCommandTimeoutSeconds);
         if (!string.IsNullOrWhiteSpace(config.RemoteName))
         {
             string remoteRef = $"refs/remotes/{config.RemoteName}/{config.BaseBranch}";
@@ -76,7 +78,7 @@ public static class GitTaskChangedPathsCollector
                 GitConsts.GIT_EXECUTABLE,
                 ["show-ref", "--verify", "--quiet", remoteRef],
                 config.RepositoryRoot,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                gitTimeout,
                 cancellationToken).ConfigureAwait(false);
             if (remoteCheck.Succeeded)
             {
@@ -89,7 +91,7 @@ public static class GitTaskChangedPathsCollector
             GitConsts.GIT_EXECUTABLE,
             ["show-ref", "--verify", "--quiet", localRef],
             config.RepositoryRoot,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            gitTimeout,
             cancellationToken).ConfigureAwait(false);
         return localCheck.Succeeded ? config.BaseBranch : null;
     }

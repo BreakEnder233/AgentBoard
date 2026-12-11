@@ -41,7 +41,8 @@ internal static class WorktreeGitCommandHelper
     public static async Task<bool> IsValidGitWorktreeAsync(
         IProcessRunner processRunner,
         string worktreePath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         string gitFile = Path.Combine(worktreePath, WorktreePoolConsts.GIT_FILE_NAME);
         if (!File.Exists(gitFile))
@@ -53,21 +54,24 @@ internal static class WorktreeGitCommandHelper
             processRunner,
             ["rev-parse", "--is-inside-work-tree"],
             worktreePath,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            timeout).ConfigureAwait(false);
         return res.Succeeded && string.Equals(res.StandardOutput.Trim(), "true", StringComparison.OrdinalIgnoreCase);
     }
 
     public static async Task<Dictionary<string, string?>> LoadRegisteredWorktreeBranchesAsync(
         IProcessRunner processRunner,
         string repositoryRoot,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         Dictionary<string, string?> branchByPath = new(StringComparer.OrdinalIgnoreCase);
         CommandExecutionResult listRes = await RunGitAsync(
             processRunner,
             ["worktree", "list", "--porcelain"],
             repositoryRoot,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            timeout).ConfigureAwait(false);
         if (!listRes.Succeeded)
         {
             return branchByPath;
@@ -97,22 +101,25 @@ internal static class WorktreeGitCommandHelper
     public static async Task AbortPendingGitOperationsAsync(
         IProcessRunner processRunner,
         string worktreePath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
-        await RunGitAsync(processRunner, ["rebase", "--abort"], worktreePath, cancellationToken).ConfigureAwait(false);
-        await RunGitAsync(processRunner, ["merge", "--abort"], worktreePath, cancellationToken).ConfigureAwait(false);
+        await RunGitAsync(processRunner, ["rebase", "--abort"], worktreePath, cancellationToken, timeout).ConfigureAwait(false);
+        await RunGitAsync(processRunner, ["merge", "--abort"], worktreePath, cancellationToken, timeout).ConfigureAwait(false);
     }
 
     public static async Task<string?> TryGetHeadHashAsync(
         IProcessRunner processRunner,
         string worktreePath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         CommandExecutionResult res = await RunGitAsync(
             processRunner,
             ["rev-parse", WorktreePoolConsts.DETACHED_HEAD_MARKER],
             worktreePath,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            timeout).ConfigureAwait(false);
         return res.Succeeded && !string.IsNullOrWhiteSpace(res.StandardOutput)
             ? res.StandardOutput.Trim()
             : null;
@@ -121,13 +128,15 @@ internal static class WorktreeGitCommandHelper
     public static async Task<string> GetCurrentBranchNameAsync(
         IProcessRunner processRunner,
         string repoDir,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         CommandExecutionResult result = await RunGitAsync(
             processRunner,
             ["rev-parse", "--abbrev-ref", WorktreePoolConsts.DETACHED_HEAD_MARKER],
             repoDir,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            timeout).ConfigureAwait(false);
         return result.Succeeded ? result.StandardOutput.Trim() : string.Empty;
     }
 
@@ -135,13 +144,15 @@ internal static class WorktreeGitCommandHelper
         IProcessRunner processRunner,
         string repositoryRoot,
         string targetPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         CommandExecutionResult removeResult = await RunGitAsync(
             processRunner,
             ["worktree", "remove", "--force", targetPath],
             repositoryRoot,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            timeout).ConfigureAwait(false);
 
         if (!removeResult.Succeeded && Directory.Exists(targetPath))
         {
@@ -153,9 +164,10 @@ internal static class WorktreeGitCommandHelper
         IProcessRunner processRunner,
         IReadOnlyList<string> arguments,
         string workingDir,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
-        CommandExecutionResult result = await RunGitAsync(processRunner, arguments, workingDir, cancellationToken).ConfigureAwait(false);
+        CommandExecutionResult result = await RunGitAsync(processRunner, arguments, workingDir, cancellationToken, timeout).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             throw new InvalidOperationException($"Git 命令执行失败（git {string.Join(' ', arguments)}）：{result.CombinedOutput}");
@@ -166,13 +178,14 @@ internal static class WorktreeGitCommandHelper
         IProcessRunner processRunner,
         IReadOnlyList<string> arguments,
         string workingDir,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
         return processRunner.RunAsync(
             GitConsts.GIT_EXECUTABLE,
             arguments,
             workingDir,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            timeout ?? Timeout.InfiniteTimeSpan,
             cancellationToken);
     }
 

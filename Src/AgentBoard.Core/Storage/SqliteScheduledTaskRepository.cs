@@ -233,7 +233,7 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
             CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(24)),
             UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(25)),
             PrecheckCommand = reader.IsDBNull(26) ? null : reader.GetString(26),
-            PrecheckTimeoutSeconds = rawTimeout > 0 ? rawTimeout : BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS,
+            PrecheckTimeoutSeconds = rawTimeout >= 0 ? rawTimeout : BoardCoreConsts.DEFAULT_SCHEDULE_PRECHECK_TIMEOUT_SECONDS,
             LastPrecheckAtUtc = reader.IsDBNull(28) ? null : DateTimeOffset.Parse(reader.GetString(28)),
             LastPrecheckOutcome = outcome,
             LastPrecheckSummary = reader.IsDBNull(30) ? null : reader.GetString(30),

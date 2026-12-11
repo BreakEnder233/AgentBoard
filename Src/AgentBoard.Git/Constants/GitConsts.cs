@@ -15,8 +15,6 @@ public static class GitConsts
     public const string DOCS_PATH_PREFIX = "Docs/";
     public const string TEMP_PATH_PREFIX = "Temp/";
     public const string MARKDOWN_EXTENSION = ".md";
-    public const int DEFAULT_GIT_TIMEOUT_SECONDS = 120;
-    public const int DEFAULT_VERIFY_TIMEOUT_SECONDS = 900;
     public const int MAX_LOG_SNIPPET_LENGTH = 8000;
     public static readonly string[] NON_FAST_FORWARD_PUSH_MARKERS =
     [

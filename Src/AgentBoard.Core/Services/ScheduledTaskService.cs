@@ -482,10 +482,7 @@ public sealed class ScheduledTaskService
                 }
                 else
                 {
-                    precheckTimeoutSeconds = Math.Clamp(
-                        schedule.PrecheckTimeoutSeconds,
-                        BoardCoreConsts.MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS,
-                        BoardCoreConsts.MAX_SCHEDULE_PRECHECK_TIMEOUT_SECONDS);
+                    precheckTimeoutSeconds = Math.Max(0, schedule.PrecheckTimeoutSeconds);
                     workingDirectory = _config.RepositoryRoot;
                 }
             }
@@ -570,10 +567,13 @@ public sealed class ScheduledTaskService
 
         try
         {
+            TimeSpan timeout = precheckTimeoutSeconds > 0
+                ? TimeSpan.FromSeconds(precheckTimeoutSeconds)
+                : Timeout.InfiniteTimeSpan;
             return await _precheckRunner.RunAsync(
                 precheckCommand,
                 workingDirectory,
-                TimeSpan.FromSeconds(precheckTimeoutSeconds),
+                timeout,
                 cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -744,11 +744,10 @@ public sealed class ScheduledTaskService
         {
             throw new ArgumentException($"前置检查命令不能超过 {BoardCoreConsts.MAX_PRECHECK_COMMAND_LENGTH} 个字符。");
         }
-        if (timeoutSeconds < BoardCoreConsts.MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS ||
-            timeoutSeconds > BoardCoreConsts.MAX_SCHEDULE_PRECHECK_TIMEOUT_SECONDS)
+        if (timeoutSeconds < BoardCoreConsts.MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS)
         {
             throw new ArgumentException(
-                $"前置检查超时秒数必须介于 {BoardCoreConsts.MIN_SCHEDULE_PRECHECK_TIMEOUT_SECONDS} 到 {BoardCoreConsts.MAX_SCHEDULE_PRECHECK_TIMEOUT_SECONDS} 之间。");
+                "前置检查超时秒数不能小于 0（0 表示不限时）。");
         }
     }
 

@@ -180,7 +180,7 @@ internal sealed class GitCommitInspector
             GitConsts.GIT_EXECUTABLE,
             arguments,
             workingDir,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
             cancellationToken);
     }
 }

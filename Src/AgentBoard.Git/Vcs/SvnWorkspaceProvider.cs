@@ -1886,10 +1886,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
 
     private TimeSpan ResolveSvnCommandTimeout()
     {
-        int timeoutSeconds = _config.SvnCommandTimeoutSeconds > 0
-            ? _config.SvnCommandTimeoutSeconds
-            : Math.Max(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS, _config.DispatchWorktreeTimeoutSeconds);
-        return TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds));
+        return ProcessTimeoutHelper.Resolve(_config.SvnCommandTimeoutSeconds);
     }
 
     private static string FormatSvnArgsForLog(IReadOnlyList<string> args)

@@ -11,7 +11,7 @@ param(
     [switch]$SkipUiBuild,
     [switch]$SkipRestart,
     [switch]$ForceDuringMerge,
-    [int]$MergeDrainTimeoutSeconds = 600,
+    [int]$MergeDrainTimeoutSeconds = 0,
     [switch]$ForceRestartAll,
     [int]$ReconnectWaitSeconds = 15
 )

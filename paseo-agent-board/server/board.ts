@@ -391,7 +391,7 @@ function parseScheduledTask(raw: unknown): ScheduledTask | null {
     tagIds: asNumberArray(obj.tagIds),
     publishImmediately: asBoolean(obj.publishImmediately, true),
     precheckCommand: asNullableString(obj.precheckCommand),
-    precheckTimeoutSeconds: asNumber(obj.precheckTimeoutSeconds, 120),
+    precheckTimeoutSeconds: asNumber(obj.precheckTimeoutSeconds, 0),
     lastPrecheckOutcome: asString(obj.lastPrecheckOutcome, "None"),
     lastPrecheckSummary: asNullableString(obj.lastPrecheckSummary),
     lastTaskId: asNullableNumber(obj.lastTaskId),

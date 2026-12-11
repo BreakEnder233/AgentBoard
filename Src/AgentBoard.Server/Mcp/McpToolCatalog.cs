@@ -913,7 +913,7 @@ public static class McpToolCatalog
                         publishImmediately = new { type = "boolean" },
                         precheckCommand = new { type = "string" },
                         clearPrecheckCommand = new { type = "boolean" },
-                        precheckTimeoutSeconds = new { type = "integer" }
+                        precheckTimeoutSeconds = new { type = "integer", description = "前置检查超时秒数（0 表示不限时，默认 0）" }
                     }
                 }
             },

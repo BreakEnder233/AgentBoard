@@ -28,7 +28,8 @@ public static class VerifiedTreeReuseMatcher
         string baseHeadHash,
         ITestSlotCoordinator? testSlotCoordinator,
         CancellationToken cancellationToken,
-        IReadOnlyList<string>? customNonCodeDocPatterns = null)
+        IReadOnlyList<string>? customNonCodeDocPatterns = null,
+        TimeSpan? gitCommandTimeout = null)
     {
         if (testSlotCoordinator is null)
         {
@@ -64,7 +65,8 @@ public static class VerifiedTreeReuseMatcher
                 record.TreeHash,
                 taskTreeHash,
                 cancellationToken,
-                customNonCodeDocPatterns).ConfigureAwait(false))
+                customNonCodeDocPatterns,
+                gitCommandTimeout).ConfigureAwait(false))
         {
             return new VerifiedTreeReuseDecision(true, true, record.RunId);
         }
@@ -76,7 +78,8 @@ public static class VerifiedTreeReuseMatcher
                 mergedHeadHash,
                 baseHeadHash,
                 cancellationToken,
-                customNonCodeDocPatterns).ConfigureAwait(false))
+                customNonCodeDocPatterns,
+                gitCommandTimeout).ConfigureAwait(false))
         {
             return new VerifiedTreeReuseDecision(true, true, record.RunId);
         }
@@ -90,7 +93,8 @@ public static class VerifiedTreeReuseMatcher
         string oldTreeHash,
         string newTreeHash,
         CancellationToken cancellationToken,
-        IReadOnlyList<string>? customNonCodeDocPatterns = null)
+        IReadOnlyList<string>? customNonCodeDocPatterns = null,
+        TimeSpan? gitCommandTimeout = null)
     {
         if (string.IsNullOrWhiteSpace(oldTreeHash) ||
             string.IsNullOrWhiteSpace(newTreeHash) ||
@@ -105,7 +109,8 @@ public static class VerifiedTreeReuseMatcher
                 processRunner,
                 ["-c", "core.quotepath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", oldTreeHash.Trim(), newTreeHash.Trim()],
                 workingDirectory,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                gitCommandTimeout).ConfigureAwait(false);
             if (!result.Succeeded)
             {
                 return false;
@@ -127,7 +132,8 @@ public static class VerifiedTreeReuseMatcher
         string mergedHeadHash,
         string baseHeadHash,
         CancellationToken cancellationToken,
-        IReadOnlyList<string>? customNonCodeDocPatterns = null)
+        IReadOnlyList<string>? customNonCodeDocPatterns = null,
+        TimeSpan? gitCommandTimeout = null)
     {
         if (string.IsNullOrWhiteSpace(verifiedCommitHash) ||
             string.IsNullOrWhiteSpace(mergedHeadHash) ||
@@ -142,7 +148,8 @@ public static class VerifiedTreeReuseMatcher
                 processRunner,
                 ["merge-base", verifiedCommitHash.Trim(), baseHeadHash.Trim()],
                 workingDirectory,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                gitCommandTimeout).ConfigureAwait(false);
             if (!mergeBaseResult.Succeeded)
             {
                 return false;
@@ -161,7 +168,8 @@ public static class VerifiedTreeReuseMatcher
                 baseOfVerified,
                 verifiedCommitHash.Trim(),
                 cancellationToken,
-                customNonCodeDocPatterns).ConfigureAwait(false);
+                customNonCodeDocPatterns,
+                gitCommandTimeout).ConfigureAwait(false);
             if (verifiedNonDocEntries is null)
             {
                 return false;
@@ -173,7 +181,8 @@ public static class VerifiedTreeReuseMatcher
                 baseHeadHash.Trim(),
                 mergedHeadHash.Trim(),
                 cancellationToken,
-                customNonCodeDocPatterns).ConfigureAwait(false);
+                customNonCodeDocPatterns,
+                gitCommandTimeout).ConfigureAwait(false);
             if (mergedNonDocEntries is null)
             {
                 return false;
@@ -184,7 +193,9 @@ public static class VerifiedTreeReuseMatcher
                 workingDirectory,
                 baseOfVerified,
                 baseHeadHash.Trim(),
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                customNonCodeDocPatterns,
+                gitCommandTimeout).ConfigureAwait(false);
             if (upstreamChangedPaths is null)
             {
                 return false;
@@ -209,13 +220,15 @@ public static class VerifiedTreeReuseMatcher
         string fromCommit,
         string toCommit,
         CancellationToken cancellationToken,
-        IReadOnlyList<string>? customNonCodeDocPatterns = null)
+        IReadOnlyList<string>? customNonCodeDocPatterns = null,
+        TimeSpan? gitCommandTimeout = null)
     {
         CommandExecutionResult result = await RunGitAsync(
             processRunner,
             ["-c", "core.quotepath=false", "diff", "--raw", "--no-renames", fromCommit, toCommit],
             workingDirectory,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            gitCommandTimeout).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             return null;
@@ -266,13 +279,15 @@ public static class VerifiedTreeReuseMatcher
         string fromCommit,
         string toCommit,
         CancellationToken cancellationToken,
-        IReadOnlyList<string>? customNonCodeDocPatterns = null)
+        IReadOnlyList<string>? customNonCodeDocPatterns = null,
+        TimeSpan? gitCommandTimeout = null)
     {
         CommandExecutionResult result = await RunGitAsync(
             processRunner,
             ["-c", "core.quotepath=false", "diff", "--name-only", fromCommit, toCommit],
             workingDirectory,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            gitCommandTimeout).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             return null;
@@ -346,13 +361,14 @@ public static class VerifiedTreeReuseMatcher
         IProcessRunner processRunner,
         IReadOnlyList<string> arguments,
         string workingDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? gitCommandTimeout = null)
     {
         return processRunner.RunAsync(
             GitConsts.GIT_EXECUTABLE,
             arguments,
             workingDirectory,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            gitCommandTimeout ?? Timeout.InfiniteTimeSpan,
             cancellationToken);
     }
 }

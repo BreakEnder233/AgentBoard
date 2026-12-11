@@ -24,6 +24,8 @@ public sealed class WorktreePoolManager
     private readonly ITestSlotCoordinator? _testSlotCoordinator;
     private readonly BoardRuntimeController? _runtimeController;
 
+    private TimeSpan GitTimeout => ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds);
+
     public WorktreePoolManager(
         BoardProjectConfig config,
         IProcessRunner processRunner,
@@ -107,9 +109,9 @@ public sealed class WorktreePoolManager
         string newSlotName = $"{WorktreePoolConsts.POOL_FOLDER_PREFIX}{nextIndex}";
         string newSlotPath = WorktreeGitCommandHelper.NormalizePath(Path.Combine(worktreeRoot, newSlotName));
 
-        await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
         CommandExecutionResult addResult = await WorktreeGitCommandHelper
-            .RunGitAsync(_processRunner, ["worktree", "add", "-B", branchName, newSlotPath, baseRef], _config.RepositoryRoot, cancellationToken)
+            .RunGitAsync(_processRunner, ["worktree", "add", "-B", branchName, newSlotPath, baseRef], _config.RepositoryRoot, cancellationToken, GitTimeout)
             .ConfigureAwait(false);
         if (!addResult.Succeeded)
         {
@@ -158,7 +160,7 @@ public sealed class WorktreePoolManager
             if (Directory.Exists(targetPath))
             {
                 await WorktreeGitCommandHelper
-                    .RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, targetPath, cancellationToken)
+                    .RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, targetPath, cancellationToken, GitTimeout)
                     .ConfigureAwait(false);
             }
             await PruneAndOptionallyDeleteBranchAsync(branchName, deleteBranch, cancellationToken).ConfigureAwait(false);
@@ -187,7 +189,7 @@ public sealed class WorktreePoolManager
             return;
         }
 
-        string currentBranch = await WorktreeGitCommandHelper.GetCurrentBranchNameAsync(_processRunner, targetPath, cancellationToken).ConfigureAwait(false);
+        string currentBranch = await WorktreeGitCommandHelper.GetCurrentBranchNameAsync(_processRunner, targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
         string expectedBranch = string.IsNullOrWhiteSpace(branchName) ? $"{BoardCoreConsts.TASK_BRANCH_PREFIX}{taskId}" : branchName;
         if (!string.IsNullOrWhiteSpace(currentBranch) &&
             !string.Equals(currentBranch, WorktreePoolConsts.DETACHED_HEAD_MARKER, StringComparison.Ordinal) &&
@@ -216,7 +218,7 @@ public sealed class WorktreePoolManager
         string mergePath = WorktreeGitCommandHelper.NormalizePath(Path.Combine(worktreeRoot, WorktreePoolConsts.MERGE_SLOT_NAME));
 
         if (Directory.Exists(mergePath) &&
-            await WorktreeGitCommandHelper.IsValidGitWorktreeAsync(_processRunner, mergePath, cancellationToken).ConfigureAwait(false))
+            await WorktreeGitCommandHelper.IsValidGitWorktreeAsync(_processRunner, mergePath, cancellationToken, GitTimeout).ConfigureAwait(false))
         {
             WorktreePoolSlotMetadata prevMeta = _metadataStore.Read(worktreeRoot, WorktreePoolConsts.MERGE_SLOT_NAME);
             _metadataStore.Write(worktreeRoot, new WorktreePoolSlotMetadata
@@ -231,11 +233,11 @@ public sealed class WorktreePoolManager
             try
             {
                 WorktreePoolMetadataStore.RemoveSlotIndexLock(_config.RepositoryRoot, mergePath, WorktreePoolConsts.MERGE_SLOT_NAME);
-                await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, mergePath, cancellationToken).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, mergePath, cancellationToken, GitTimeout).ConfigureAwait(false);
                 await _sanitizer.SanitizeBeforeSwitchAsync(mergePath, prevMeta.LastCommitHash, prevMeta.Dirty, [taskHeadHash, baseHeadHash], cancellationToken).ConfigureAwait(false);
-                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["checkout", "--detach", "--force", branchName], mergePath, cancellationToken).ConfigureAwait(false);
-                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["reset", "--hard", taskHeadHash], mergePath, cancellationToken).ConfigureAwait(false);
-                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["clean", "-fd"], mergePath, cancellationToken).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["checkout", "--detach", "--force", branchName], mergePath, cancellationToken, GitTimeout).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["reset", "--hard", taskHeadHash], mergePath, cancellationToken, GitTimeout).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["clean", "-fd"], mergePath, cancellationToken, GitTimeout).ConfigureAwait(false);
                 return mergePath;
             }
             catch
@@ -259,14 +261,14 @@ public sealed class WorktreePoolManager
 
         try
         {
-            await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, mergePath, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, mergePath, cancellationToken, GitTimeout).ConfigureAwait(false);
             CommandExecutionResult symRef = await WorktreeGitCommandHelper
-                .RunGitAsync(_processRunner, ["symbolic-ref", "--quiet", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergePath, cancellationToken)
+                .RunGitAsync(_processRunner, ["symbolic-ref", "--quiet", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergePath, cancellationToken, GitTimeout)
                 .ConfigureAwait(false);
             if (symRef.Succeeded)
             {
                 await WorktreeGitCommandHelper
-                    .RunGitAsync(_processRunner, ["checkout", "--detach", "--force", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergePath, cancellationToken)
+                    .RunGitAsync(_processRunner, ["checkout", "--detach", "--force", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergePath, cancellationToken, GitTimeout)
                     .ConfigureAwait(false);
             }
 
@@ -322,14 +324,14 @@ public sealed class WorktreePoolManager
         WorktreePoolSlotMetadata previousMeta,
         CancellationToken cancellationToken)
     {
-        bool isValid = await WorktreeGitCommandHelper.IsValidGitWorktreeAsync(_processRunner, slotPath, cancellationToken).ConfigureAwait(false);
+        bool isValid = await WorktreeGitCommandHelper.IsValidGitWorktreeAsync(_processRunner, slotPath, cancellationToken, GitTimeout).ConfigureAwait(false);
         if (!isValid)
         {
             try
             {
-                await WorktreeGitCommandHelper.RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, slotPath, cancellationToken).ConfigureAwait(false);
-                await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["worktree", "add", "-B", branchName, slotPath, baseRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, slotPath, cancellationToken, GitTimeout).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["worktree", "add", "-B", branchName, slotPath, baseRef], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
                 _metadataStore.Write(worktreeRoot, new WorktreePoolSlotMetadata
                 {
                     SlotName = slotName,
@@ -359,12 +361,12 @@ public sealed class WorktreePoolManager
         try
         {
             WorktreePoolMetadataStore.RemoveSlotIndexLock(_config.RepositoryRoot, slotPath, slotName);
-            await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, slotPath, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, slotPath, cancellationToken, GitTimeout).ConfigureAwait(false);
             await _sanitizer.SanitizeBeforeSwitchAsync(slotPath, previousMeta.LastCommitHash, previousMeta.Dirty, [baseHeadHash], cancellationToken).ConfigureAwait(false);
-            await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["checkout", "--force", "-B", branchName, baseRef], slotPath, cancellationToken).ConfigureAwait(false);
-            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["reset", "--hard", baseRef], slotPath, cancellationToken).ConfigureAwait(false);
-            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["clean", "-fd"], slotPath, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["checkout", "--force", "-B", branchName, baseRef], slotPath, cancellationToken, GitTimeout).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["reset", "--hard", baseRef], slotPath, cancellationToken, GitTimeout).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["clean", "-fd"], slotPath, cancellationToken, GitTimeout).ConfigureAwait(false);
 
             _metadataStore.Write(worktreeRoot, new WorktreePoolSlotMetadata
             {
@@ -393,7 +395,7 @@ public sealed class WorktreePoolManager
     {
         try
         {
-            await WorktreeGitCommandHelper.RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, targetPath, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
             if (!Directory.Exists(targetPath))
             {
                 _metadataStore.Delete(worktreeRoot, slotName);
@@ -426,15 +428,15 @@ public sealed class WorktreePoolManager
         try
         {
             WorktreePoolMetadataStore.RemoveSlotIndexLock(_config.RepositoryRoot, targetPath, slotName);
-            await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, targetPath, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.AbortPendingGitOperationsAsync(_processRunner, targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
 
-            CommandExecutionResult statusBefore = await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["status", "--porcelain"], targetPath, cancellationToken).ConfigureAwait(false);
+            CommandExecutionResult statusBefore = await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["status", "--porcelain"], targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
             bool workspaceHadUncommittedChanges = !statusBefore.Succeeded || !string.IsNullOrWhiteSpace(statusBefore.StandardOutput);
-            string? headHash = await WorktreeGitCommandHelper.TryGetHeadHashAsync(_processRunner, targetPath, cancellationToken).ConfigureAwait(false);
+            string? headHash = await WorktreeGitCommandHelper.TryGetHeadHashAsync(_processRunner, targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
 
-            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["checkout", "--detach", "--force", WorktreePoolConsts.DETACHED_HEAD_MARKER], targetPath, cancellationToken).ConfigureAwait(false);
-            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["reset", "--hard", WorktreePoolConsts.DETACHED_HEAD_MARKER], targetPath, cancellationToken).ConfigureAwait(false);
-            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["clean", "-fd"], targetPath, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["checkout", "--detach", "--force", WorktreePoolConsts.DETACHED_HEAD_MARKER], targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["reset", "--hard", WorktreePoolConsts.DETACHED_HEAD_MARKER], targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["clean", "-fd"], targetPath, cancellationToken, GitTimeout).ConfigureAwait(false);
             _sanitizer.CleanRuntimeArtifacts(targetPath);
 
             _metadataStore.Write(worktreeRoot, new WorktreePoolSlotMetadata
@@ -448,7 +450,7 @@ public sealed class WorktreePoolManager
 
             if (deleteBranch && !string.IsNullOrWhiteSpace(branchName))
             {
-                await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["branch", "-D", branchName], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["branch", "-D", branchName], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -459,10 +461,10 @@ public sealed class WorktreePoolManager
 
     private async Task PruneAndOptionallyDeleteBranchAsync(string? branchName, bool deleteBranch, CancellationToken cancellationToken)
     {
-        await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
         if (deleteBranch && !string.IsNullOrWhiteSpace(branchName))
         {
-            await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["branch", "-D", branchName], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["branch", "-D", branchName], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
         }
     }
 
@@ -479,7 +481,7 @@ public sealed class WorktreePoolManager
 
         if (Directory.Exists(mergePath))
         {
-            await WorktreeGitCommandHelper.RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, mergePath, cancellationToken).ConfigureAwait(false);
+            await WorktreeGitCommandHelper.RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, mergePath, cancellationToken, GitTimeout).ConfigureAwait(false);
             if (Directory.Exists(mergePath))
             {
                 string brokenBackup = Path.Combine(worktreeRoot, $"{WorktreePoolConsts.BROKEN_MERGE_FOLDER_PREFIX}{Guid.NewGuid():N}");
@@ -487,9 +489,9 @@ public sealed class WorktreePoolManager
             }
         }
 
-        await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
+        await WorktreeGitCommandHelper.RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken, GitTimeout).ConfigureAwait(false);
         CommandExecutionResult checkoutResult = await WorktreeGitCommandHelper
-            .RunGitAsync(_processRunner, ["worktree", "add", "--detach", mergePath, branchName], _config.RepositoryRoot, cancellationToken)
+            .RunGitAsync(_processRunner, ["worktree", "add", "--detach", mergePath, branchName], _config.RepositoryRoot, cancellationToken, GitTimeout)
             .ConfigureAwait(false);
         if (!checkoutResult.Succeeded)
         {

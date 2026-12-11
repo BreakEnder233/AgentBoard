@@ -487,11 +487,12 @@ public static class SmartTestStepExpander
             ? config.BaseBranch
             : $"{config.RemoteName}/{config.BaseBranch}";
 
+        TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(config.GitCommandTimeoutSeconds);
         CommandExecutionResult diffRes = await processRunner.RunAsync(
             GitConsts.GIT_EXECUTABLE,
             ["-c", "core.quotepath=false", "diff", "--name-only", $"{baseRef}...HEAD"],
             workingDirectory,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            gitTimeout,
             cancellationToken).ConfigureAwait(false);
 
         if (!diffRes.Succeeded && !string.IsNullOrWhiteSpace(config.RemoteName))
@@ -500,7 +501,7 @@ public static class SmartTestStepExpander
                 GitConsts.GIT_EXECUTABLE,
                 ["-c", "core.quotepath=false", "diff", "--name-only", $"{config.BaseBranch}...HEAD"],
                 workingDirectory,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                gitTimeout,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -520,7 +521,7 @@ public static class SmartTestStepExpander
             GitConsts.GIT_EXECUTABLE,
             ["-c", "core.quotepath=false", "status", "--porcelain"],
             workingDirectory,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            gitTimeout,
             cancellationToken).ConfigureAwait(false);
 
         if (statusRes.Succeeded && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))

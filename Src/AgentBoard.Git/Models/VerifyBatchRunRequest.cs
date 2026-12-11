@@ -17,6 +17,7 @@ public sealed class VerifyBatchRunRequest
     public int? EffectiveTestMaxCpuCores { get; init; }
     public Func<StepResourceBudget>? ResolveDynamicResourceBudget { get; init; }
     public required IProcessRunner ProcessRunner { get; init; }
+    public TimeSpan? StepTimeout { get; init; }
     public CancellationToken CancellationToken { get; init; }
     public int OutputSnippetMaxLength { get; init; } = GitConsts.MAX_LOG_SNIPPET_LENGTH;
     public Func<int, bool>? ShouldYieldBeforeBatch { get; init; }

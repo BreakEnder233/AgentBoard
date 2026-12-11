@@ -48,7 +48,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         _runtimeController = runtimeController;
         _mergeProgressObserver = mergeProgressObserver;
         _commitInspector = new GitCommitInspector(config, processRunner);
-        _sanitizer = new WorktreeArtifactSanitizer(processRunner);
+        _sanitizer = new WorktreeArtifactSanitizer(processRunner, config);
         _inPlaceManager = new GitInPlaceWorkspaceManager(config, processRunner);
         _poolManager = new WorktreePoolManager(
             config,
@@ -118,7 +118,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 CommandExecutionResult setupResult = await _processRunner.RunShellCommandAsync(
                     setupCommand,
                     lease.WorktreePath,
-                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                    ProcessTimeoutHelper.Resolve(_config.SetupCommandTimeoutSeconds),
                     cancellationToken).ConfigureAwait(false);
 
                 if (!setupResult.Succeeded)
@@ -244,7 +244,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 CommandExecutionResult setupResult = await _processRunner.RunShellCommandAsync(
                     setupCommand,
                     worktreePath,
-                    TimeSpan.FromSeconds(GitConsts.DEFAULT_VERIFY_TIMEOUT_SECONDS),
+                    ProcessTimeoutHelper.Resolve(_config.SetupCommandTimeoutSeconds),
                     cancellationToken).ConfigureAwait(false);
 
                 if (!setupResult.Succeeded)
@@ -741,7 +741,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             baseHeadHash,
             _testSlotCoordinator,
             cancellationToken,
-            _config.NonCodeDocPatterns).ConfigureAwait(false);
+            _config.NonCodeDocPatterns,
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds)).ConfigureAwait(false);
 
         if (reuseDecision.Matched)
         {
@@ -1061,7 +1062,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             workingDirectory,
             $"{fromRef}..{toRef}",
             fallbackWorkingDirectory: workingDirectory,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds)).ConfigureAwait(false);
         return entries;
     }
 
@@ -1172,7 +1174,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             string currentBranch = await GetCurrentBranchNameAsync(repoRoot, cancellationToken).ConfigureAwait(false);
             if (!string.Equals(currentBranch, task.BranchName, StringComparison.Ordinal))
             {
-                await WorktreeGitCommandHelper.RequireGitAsync(_processRunner, ["checkout", "--force", task.BranchName!], repoRoot, cancellationToken).ConfigureAwait(false);
+                await WorktreeGitCommandHelper.RequireGitAsync(
+                    _processRunner,
+                    ["checkout", "--force", task.BranchName!],
+                    repoRoot,
+                    cancellationToken,
+                    ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds)).ConfigureAwait(false);
             }
         }
         finally
@@ -1606,7 +1613,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             GitConsts.GIT_EXECUTABLE,
             arguments,
             workingDir,
-            TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
             cancellationToken);
     }
 

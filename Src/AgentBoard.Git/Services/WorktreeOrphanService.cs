@@ -20,6 +20,8 @@ internal sealed class WorktreeOrphanService
     private readonly WorktreePoolMetadataStore _metadataStore;
     private readonly ITestSlotCoordinator? _testSlotCoordinator;
 
+    private TimeSpan GitTimeout => ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds);
+
     public WorktreeOrphanService(
         BoardProjectConfig config,
         IProcessRunner processRunner,
@@ -47,7 +49,7 @@ internal sealed class WorktreeOrphanService
 
         string normalizedRoot = WorktreeGitCommandHelper.NormalizePath(worktreeRoot);
         Dictionary<string, string?> branchByPath = await WorktreeGitCommandHelper
-            .LoadRegisteredWorktreeBranchesAsync(_processRunner, _config.RepositoryRoot, cancellationToken)
+            .LoadRegisteredWorktreeBranchesAsync(_processRunner, _config.RepositoryRoot, cancellationToken, GitTimeout)
             .ConfigureAwait(false);
 
         int occupiedPoolCount = 0;
@@ -142,7 +144,7 @@ internal sealed class WorktreeOrphanService
             if (Directory.Exists(normalizedTarget))
             {
                 await WorktreeGitCommandHelper
-                    .RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, normalizedTarget, cancellationToken)
+                    .RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, normalizedTarget, cancellationToken, GitTimeout)
                     .ConfigureAwait(false);
                 if (!Directory.Exists(normalizedTarget))
                 {
@@ -158,13 +160,13 @@ internal sealed class WorktreeOrphanService
             if (deleteBranches && !string.IsNullOrWhiteSpace(target.BranchName))
             {
                 await WorktreeGitCommandHelper
-                    .RunGitAsync(_processRunner, ["branch", "-D", target.BranchName], _config.RepositoryRoot, cancellationToken)
+                    .RunGitAsync(_processRunner, ["branch", "-D", target.BranchName], _config.RepositoryRoot, cancellationToken, GitTimeout)
                     .ConfigureAwait(false);
             }
         }
 
         await WorktreeGitCommandHelper
-            .RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken)
+            .RunGitAsync(_processRunner, ["worktree", "prune"], _config.RepositoryRoot, cancellationToken, GitTimeout)
             .ConfigureAwait(false);
         return cleaned;
     }
@@ -220,7 +222,7 @@ internal sealed class WorktreeOrphanService
         }
 
         bool isValid = await WorktreeGitCommandHelper
-                           .IsValidGitWorktreeAsync(_processRunner, fullPath, cancellationToken)
+                           .IsValidGitWorktreeAsync(_processRunner, fullPath, cancellationToken, GitTimeout)
                            .ConfigureAwait(false)
                        && branchByPath.ContainsKey(fullPath);
         if (!isValid)

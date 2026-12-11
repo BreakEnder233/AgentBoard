@@ -1,3 +1,4 @@
+using AgentBoard.Core.Configuration;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 
@@ -10,10 +11,12 @@ namespace AgentBoard.Git.Services;
 public sealed class WorktreeArtifactSanitizer
 {
     private readonly IProcessRunner _processRunner;
+    private readonly BoardProjectConfig? _config;
 
-    public WorktreeArtifactSanitizer(IProcessRunner processRunner)
+    public WorktreeArtifactSanitizer(IProcessRunner processRunner, BoardProjectConfig? config = null)
     {
         _processRunner = processRunner;
+        _config = config;
     }
 
     public async Task<WorktreeSanitizeResult> SanitizeBeforeSwitchAsync(
@@ -184,7 +187,7 @@ public sealed class WorktreeArtifactSanitizer
                 GitConsts.GIT_EXECUTABLE,
                 ["-c", "core.quotepath=false", "diff", "--name-status", "--find-renames", normalizedLast, target],
                 worktreePath,
-                TimeSpan.FromSeconds(GitConsts.DEFAULT_GIT_TIMEOUT_SECONDS),
+                ProcessTimeoutHelper.Resolve(_config?.GitCommandTimeoutSeconds ?? 0),
                 cancellationToken).ConfigureAwait(false);
 
             if (!diffResult.Succeeded)

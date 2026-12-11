@@ -184,7 +184,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
         List<SessionActivityStatus> activities = [];
         int staleThresholdSeconds = Math.Max(30, _boardService.Config.StaleSessionIdleSeconds);
-        int orphanGraceSeconds = Math.Max(30, _boardService.Config.OrphanDispatchGraceSeconds);
+        int orphanGraceSeconds = Math.Max(0, _boardService.Config.OrphanDispatchGraceSeconds);
         TimeSpan remotePollInterval = TimeSpan.FromSeconds(ServerConsts.SESSION_ACTIVITY_REMOTE_POLL_SECONDS);
         DateTimeOffset now = nowUtc;
 
@@ -203,7 +203,7 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
                 if (_coordinator.TryGetDispatchStartedAtUtc(task.Id, out DateTimeOffset startedAtUtc))
                 {
-                    if ((now - startedAtUtc).TotalSeconds < orphanGraceSeconds)
+                    if (orphanGraceSeconds <= 0 || (now - startedAtUtc).TotalSeconds < orphanGraceSeconds)
                     {
                         continue;
                     }
