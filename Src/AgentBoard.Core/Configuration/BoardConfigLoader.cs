@@ -82,9 +82,14 @@ public static class BoardConfigLoader
             config.GitWorktreeMaxTotalBytes = 2L * 1024 * 1024 * 1024;
         }
 
-        if (config.InPlaceStatIndexMaxFiles < 1000)
+        if (config.InPlaceStatIndexMaxFiles < 0)
         {
             config.InPlaceStatIndexMaxFiles = 500_000;
+        }
+
+        if (config.SvnCommandTimeoutSeconds < 0)
+        {
+            config.SvnCommandTimeoutSeconds = 0;
         }
 
         if (config.SmartTest is null && !string.IsNullOrWhiteSpace(config.SmartTestConfigPath))

@@ -133,7 +133,10 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         else if (effectiveVcsKind == Enum_VcsKind.Svn)
         {
             GitWorkspaceManager = null;
-            VcsProvider = new SvnWorkspaceProvider(config, processRunner);
+            VcsProvider = new SvnWorkspaceProvider(
+                config,
+                processRunner,
+                scopedLoggerFactory.CreateLogger<SvnWorkspaceProvider>());
         }
         else
         {
