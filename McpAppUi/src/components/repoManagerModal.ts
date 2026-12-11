@@ -405,10 +405,22 @@ export function createRepoManagerModal(
 
   function renderReposTab(): void {
     cleanupMountedUserSelectors();
+    const adapters = latestBoard?.adapters || [];
     const repoRows = latestRepos.length === 0
       ? '<div class="text-muted" style="padding:12px 0;">当前尚未登记任何 Git 仓库，请在下方添加已有目录或新建仓库。</div>'
       : latestRepos.map(repo => {
         const isActive = Boolean(latestActiveId && repo.id === latestActiveId);
+        const repoConfiguredAdapter = repo.configuredDefaultAdapter || '';
+        const repoAdapterOpts = [
+          `<option value=""${!repoConfiguredAdapter ? ' selected' : ''}>跟随用户默认${latestUserCfg?.effectiveDefaultAdapter ? `（${esc(latestUserCfg.effectiveDefaultAdapter)}）` : ''}</option>`,
+          ...adapters.map(a => {
+            const label = a.displayName || a.name;
+            return `<option value="${esc(a.name)}"${repoConfiguredAdapter.toLowerCase() === a.name.toLowerCase() ? ' selected' : ''}>${esc(label)}（${a.isAvailable ? '就绪' : '未连'}）</option>`;
+          })
+        ].join('');
+        const hasRepoModelOverride = Boolean(repo.configuredDefaultAdapter || repo.configuredDefaultModel);
+        const effAdapterLabel = repo.effectiveDefaultAdapter || latestUserCfg?.effectiveDefaultAdapter || '-';
+        const effModelLabel = repo.effectiveDefaultModel || latestUserCfg?.effectiveDefaultModel || '-';
         return `
           <div class="repo-mgr-row ${isActive ? 'is-active' : ''}">
             <div style="min-width:0;flex:1;">
@@ -417,6 +429,7 @@ export function createRepoManagerModal(
                 <span class="tag">${esc(repo.baseBranch || 'main')}</span>
                 ${renderVcsTag(repo.vcsKind)}
                 ${renderIsolationTag(repo)}
+                ${hasRepoModelOverride ? `<span class="tag tag-plan" title="仓库级模型覆写：${esc(effAdapterLabel)} / ${esc(effModelLabel)}">仓级模型</span>` : ''}
                 ${isActive ? '<span class="tag tag-hash">当前活跃</span>' : ''}
                 ${!repo.exists ? '<span class="tag tag-warn">目录不存在</span>' : ''}
                 ${repo.loadError ? `<span class="tag tag-warn" title="${esc(repo.loadError)}">异常</span>` : ''}
@@ -424,6 +437,21 @@ export function createRepoManagerModal(
               </div>
               <div class="text-muted mono" style="font-size:11px;margin-top:3px;word-break:break-all;">代码目录：${esc(repo.path)}</div>
               <div class="text-muted mono" style="font-size:10.5px;margin-top:2px;word-break:break-all;">隔离数据：${esc(repo.dataDirectory)}</div>
+              <div class="field-row" style="margin-top:8px;gap:8px;align-items:end;flex-wrap:wrap;">
+                <label class="field" style="flex:1;min-width:140px;font-size:11.5px;">
+                  <span>仓库默认执行环境</span>
+                  <select data-mgr-default-adapter="${esc(repo.id)}">${repoAdapterOpts}</select>
+                </label>
+                <div class="field" style="flex:1.45;min-width:190px;font-size:11.5px;">
+                  <span>仓库默认模型（可选，支持 Pro / Flash / Lite）</span>
+                  <div data-mgr-default-model-host="${esc(repo.id)}"></div>
+                </div>
+                <div class="action-bar" style="flex-shrink:0;padding-bottom:1px;">
+                  <button type="button" class="btn btn-sm" data-mgr-save-model="${esc(repo.id)}" title="保存此仓库默认模型并自动同步未开始工单">保存模型</button>
+                  ${hasRepoModelOverride ? `<button type="button" class="btn btn-ghost btn-sm" data-mgr-reset-model="${esc(repo.id)}" title="清除仓库级模型覆写，恢复跟随用户默认">恢复默认</button>` : ''}
+                </div>
+              </div>
+              <div class="text-muted" style="font-size:10.5px;margin-top:2px;">当前生效默认：<code>${esc(effAdapterLabel)}</code> / <code>${esc(effModelLabel)}</code>（修改后将自动同步本仓使用默认项的未开始工单）</div>
               <label class="checkbox-inline" style="margin-top:6px;font-size:11.5px;">
                 <input type="checkbox" data-mgr-wt-toggle="${esc(repo.id)}" ${repo.requireWalkthroughByDefault ? 'checked' : ''} />
                 <span>强制要求 Walkthrough（关闭工单前必交总结文档，默认关闭）</span>
@@ -536,6 +564,73 @@ export function createRepoManagerModal(
         </form>
       </div>
     `;
+
+    // 绑定各仓库的仓库级默认模型选择器
+    for (const repo of latestRepos) {
+      const adapterSel = bodyEl.querySelector<HTMLSelectElement>(`[data-mgr-default-adapter="${CSS.escape(repo.id)}"]`);
+      const modelHost = bodyEl.querySelector<HTMLElement>(`[data-mgr-default-model-host="${CSS.escape(repo.id)}"]`);
+      const saveModelBtn = bodyEl.querySelector<HTMLButtonElement>(`[data-mgr-save-model="${CSS.escape(repo.id)}"]`);
+      const resetModelBtn = bodyEl.querySelector<HTMLButtonElement>(`[data-mgr-reset-model="${CSS.escape(repo.id)}"]`);
+      if (!adapterSel || !modelHost || !saveModelBtn) continue;
+
+      const repoModelSel = mountModelSelector(modelHost, {
+        transport,
+        boardState: latestBoard,
+        adapterName: adapterSel.value || 'auto',
+        value: repo.configuredDefaultModel || '',
+        allowEmpty: true,
+        emptyLabel: '（跟随用户默认）',
+        includeTierOptions: true,
+        allowCustom: true
+      });
+      mountedUserSelectors.push(repoModelSel);
+
+      adapterSel.onchange = () => {
+        repoModelSel.setState({ adapterName: adapterSel.value || 'auto' });
+      };
+
+      saveModelBtn.onclick = () => {
+        saveModelBtn.disabled = true;
+        saveModelBtn.textContent = '保存中...';
+        void transport.updateRepositorySettings(repo.id, {
+          defaultAdapter: adapterSel.value,
+          defaultModel: repoModelSel.getValue()
+        }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          const synced = res.syncedTaskCount ?? 0;
+          const syncedHint = synced > 0 ? `（已同步更新 ${synced} 个未开始工单）` : '';
+          showToast(`已保存「${res.repository.name}」默认模型配置${syncedHint}`);
+          await callbacks.onUserConfigUpdated();
+          renderReposTab();
+        }).catch(err => {
+          showToast(`保存仓库模型配置失败：${(err as Error).message}`);
+        }).finally(() => {
+          saveModelBtn.disabled = false;
+          saveModelBtn.textContent = '保存模型';
+        });
+      };
+
+      if (resetModelBtn) {
+        resetModelBtn.onclick = () => {
+          resetModelBtn.disabled = true;
+          void transport.updateRepositorySettings(repo.id, {
+            defaultAdapter: '',
+            defaultModel: ''
+          }).then(async (res) => {
+            latestRepos = res.repositories || latestRepos;
+            const synced = res.syncedTaskCount ?? 0;
+            const syncedHint = synced > 0 ? `（已同步更新 ${synced} 个未开始工单）` : '';
+            showToast(`已恢复「${res.repository.name}」跟随用户默认模型${syncedHint}`);
+            await callbacks.onUserConfigUpdated();
+            renderReposTab();
+          }).catch(err => {
+            showToast(`恢复默认失败：${(err as Error).message}`);
+          }).finally(() => {
+            resetModelBtn.disabled = false;
+          });
+        };
+      }
+    }
 
     bodyEl.querySelectorAll<HTMLInputElement>('[data-mgr-wt-toggle]').forEach(cb => {
       cb.onchange = () => {
@@ -1001,7 +1096,9 @@ export function createRepoManagerModal(
         if (latestBoard) {
           latestBoard.userConfig = updated;
         }
-        showToast('逐用户配置与模型档位已保存');
+        const synced = updated.syncedTaskCount ?? 0;
+        const syncedHint = synced > 0 ? `（已同步更新 ${synced} 个未开始工单）` : '';
+        showToast(`逐用户配置与模型档位已保存${syncedHint}`);
         await callbacks.onUserConfigUpdated();
         renderUserConfigTab();
       }).catch(err => {

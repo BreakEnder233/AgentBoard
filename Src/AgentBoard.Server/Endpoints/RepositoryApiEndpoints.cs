@@ -39,7 +39,9 @@ public static class RepositoryApiEndpoints
                     reviewPolicy: request.ReviewPolicy,
                     allowAgentSelfExpandScope: request.AllowAgentSelfExpandScope,
                     defaultAllowedScopes: request.DefaultAllowedScopes,
-                    workspaceIsolationMode: request.WorkspaceIsolationMode).ConfigureAwait(false);
+                    workspaceIsolationMode: request.WorkspaceIsolationMode,
+                    defaultAdapter: request.DefaultAdapter,
+                    defaultModel: request.DefaultModel).ConfigureAwait(false);
                 return Results.Created($"/api/repos/{summary.Id}", new
                 {
                     repository = summary,
@@ -55,7 +57,7 @@ public static class RepositoryApiEndpoints
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                BoardRepositorySummary updated = await manager.UpdateRepositorySettingsAsync(
+                (BoardRepositorySummary updated, int syncedTaskCount) = await manager.UpdateRepositorySettingsWithSyncAsync(
                     repoId,
                     requireWalkthrough: request.RequireWalkthrough,
                     name: request.Name,
@@ -66,10 +68,13 @@ public static class RepositoryApiEndpoints
                     allowAgentSelfExpandScope: request.AllowAgentSelfExpandScope,
                     defaultAllowedScopes: request.DefaultAllowedScopes,
                     cancellationToken: cancellationToken,
-                    workspaceIsolationMode: request.WorkspaceIsolationMode).ConfigureAwait(false);
+                    workspaceIsolationMode: request.WorkspaceIsolationMode,
+                    defaultAdapter: request.DefaultAdapter,
+                    defaultModel: request.DefaultModel).ConfigureAwait(false);
                 return Results.Ok(new
                 {
                     repository = updated,
+                    syncedTaskCount,
                     activeRepositoryId = manager.GetActiveRepositoryId(),
                     repositories = manager.ListRepositories()
                 });
@@ -135,7 +140,7 @@ public static class RepositoryApiEndpoints
             BoardRepositoryManager manager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                manager.UpdateUserPreferences(
+                (_, int syncedTaskCount) = manager.UpdateUserPreferencesWithSync(
                     request.DefaultAdapter,
                     request.DefaultModel,
                     request.DefaultWorktreeRoot,
@@ -143,7 +148,7 @@ public static class RepositoryApiEndpoints
                     request.ServerPort,
                     request.ModelTiers,
                     request.UpdateFeedUrl);
-                return Results.Ok(manager.BuildUserConfigPayload());
+                return Results.Ok(manager.BuildUserConfigPayload(syncedTaskCount));
             }));
 
         app.MapGet("/api/fs/browse", (

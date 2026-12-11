@@ -229,6 +229,7 @@ function updateDynamicSlots(
   if (t.status === 'Failed' || t.status === 'Cancelled') {
     actions.push('<button type="button" class="btn btn-primary btn-sm" id="actRetry">↻ 重新激活</button>');
   }
+  actions.push('<button type="button" class="btn btn-sm" id="actOpenStorageDir" title="在系统文件管理器中打开此工单的文件空间目录">📂 打开文件空间</button>');
   actions.push('<button type="button" class="btn btn-sm" id="actCreateSub">+ 派发子单</button>');
   const hasSubtasks = (detail.subtasks?.length || 0) > 0;
   if (t.isArchived) {
@@ -483,7 +484,10 @@ function updateDynamicSlots(
       ${storageDirPath ? `
         <div class="ws-dir-bar">
           <span class="mono text-muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(storageDirPath)}">📁 ${esc(storageDirPath)}</span>
-          <button type="button" class="btn btn-xs" id="detailCopyStorageDirBtn">📋 复制目录</button>
+          <div class="action-bar" style="flex-shrink:0;">
+            <button type="button" class="btn btn-primary btn-xs" id="detailOpenStorageDirBtn" title="在系统文件管理器中打开工单文件空间">📂 打开文件空间</button>
+            <button type="button" class="btn btn-xs" id="detailCopyStorageDirBtn">📋 复制目录</button>
+          </div>
         </div>
       ` : ''}
       ${workspaceFileListHtml}
@@ -501,7 +505,7 @@ function updateDynamicSlots(
         <div class="kv-k">所属父单</div><div>${parentHtml}</div>
         ${scheduleRowHtml}
         <div class="kv-k">模式 / 交付</div><div>${t.executionMode === 'PlanOnly' ? '仅制定方案' : t.executionMode === 'ExternalSession' ? '绑定现有会话' : '自动开发'} · ${t.autoMerge ? '验证合入主干' : '仅分支交付'} · P${t.priority} · ${t.requireWalkthrough ? '要求 Walkthrough' : '不要求 Walkthrough'}</div>
-        <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / <strong>${esc(t.model)}</strong> · 验证：${esc(t.verifyPreset)}</div>
+        <div class="kv-k">环境 / 模型</div><div>${esc(t.adapterName)} / <strong>${esc(t.model)}</strong>${formatModelSourceTag(t.modelSource)} · 验证：${esc(t.verifyPreset)}</div>
         <div class="kv-k">派发方式</div><div>${t.dispatchMode === 'WakeBoundSession' ? `唤醒原会话（${waiterConnected ? '在线' : '离线'}）` : '新开会话'}</div>
         ${mergeWaitRow}
         ${waitingInfoRow}
@@ -705,6 +709,18 @@ function updateDynamicSlots(
   `;
 
   bindDynamicSlotEvents(t, sessionOpenHint, transport, callbacks, payload, ctx);
+}
+
+function formatModelSourceTag(modelSource?: string | null): string {
+  if (!modelSource) return '';
+  if (modelSource === 'default') {
+    return ' <span class="tag" title="跟随当前仓库/用户默认模型配置，默认项修改时未开始工单会自动同步">跟随默认</span>';
+  }
+  if (modelSource.startsWith('tier:')) {
+    const tier = modelSource.slice('tier:'.length).toUpperCase();
+    return ` <span class="tag tag-plan" title="跟随用户 ${esc(tier)} 模型档位配置，档位修改时未开始工单会自动同步">${esc(tier)} 档位</span>`;
+  }
+  return '';
 }
 
 function renderDepBadge(depId: number, map: Map<number, TaskItem>, isExternal: boolean): string {
@@ -962,7 +978,14 @@ function bindDynamicSlotEvents(
   const openLogsBtn = document.getElementById('detailOpenTaskLogsBtn');
   if (openLogsBtn) openLogsBtn.onclick = () => callbacks.onOpenTaskLogs(task.id);
 
-  // 复制工单存储目录路径
+  // 打开 / 复制工单存储目录路径
+  const openStorageFolder = async () => {
+    const res = await transport.openTaskStorageFolder(task.id);
+    showToast(res.message || `已打开工单 #${task.id} 文件空间`);
+  };
+  wire('actOpenStorageDir', openStorageFolder);
+  wire('detailOpenStorageDirBtn', openStorageFolder);
+
   const copyStorageDirBtn = document.getElementById('detailCopyStorageDirBtn');
   if (copyStorageDirBtn && payload.detail.storageDirPath) {
     copyStorageDirBtn.onclick = () => copyTextWithToast(payload.detail.storageDirPath!, '已复制工单存储空间目录');

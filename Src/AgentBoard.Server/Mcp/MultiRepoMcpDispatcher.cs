@@ -313,7 +313,9 @@ public sealed class MultiRepoMcpDispatcher
                     reviewPolicy: reviewPolicy,
                     allowAgentSelfExpandScope: allowAgentSelfExpandScope,
                     defaultAllowedScopes: defaultAllowedScopes,
-                    workspaceIsolationMode: workspaceIsolationMode).ConfigureAwait(false);
+                    workspaceIsolationMode: workspaceIsolationMode,
+                    defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
+                    defaultModel: McpJsonArgReader.GetString(args, "defaultModel")).ConfigureAwait(false);
                 return new
                 {
                     repository = summary,
@@ -348,7 +350,7 @@ public sealed class MultiRepoMcpDispatcher
                         ? McpJsonArgReader.GetStringList(args, "defaultAllowedScopes")
                         : null;
 
-                BoardRepositorySummary updated = await _repoManager.UpdateRepositorySettingsAsync(
+                (BoardRepositorySummary updated, int syncedTaskCount) = await _repoManager.UpdateRepositorySettingsWithSyncAsync(
                     repoId: repoId,
                     requireWalkthrough: McpJsonArgReader.GetBool(args, "requireWalkthrough"),
                     name: McpJsonArgReader.GetString(args, "name"),
@@ -359,10 +361,13 @@ public sealed class MultiRepoMcpDispatcher
                     allowAgentSelfExpandScope: allowAgentSelfExpandScope,
                     defaultAllowedScopes: defaultAllowedScopes,
                     cancellationToken: cancellationToken,
-                    workspaceIsolationMode: workspaceIsolationMode).ConfigureAwait(false);
+                    workspaceIsolationMode: workspaceIsolationMode,
+                    defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
+                    defaultModel: McpJsonArgReader.GetString(args, "defaultModel")).ConfigureAwait(false);
                 return new
                 {
                     repository = updated,
+                    syncedTaskCount,
                     activeRepositoryId = _repoManager.GetActiveRepositoryId(),
                     repositories = _repoManager.ListRepositories()
                 };
@@ -401,7 +406,7 @@ public sealed class MultiRepoMcpDispatcher
             case "update_user_config":
             {
                 UserModelTiersPatch? modelTiersPatch = ParseModelTiersPatch(args);
-                _repoManager.UpdateUserPreferences(
+                (_, int syncedTaskCount) = _repoManager.UpdateUserPreferencesWithSync(
                     defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
                     defaultModel: McpJsonArgReader.GetString(args, "defaultModel"),
                     defaultWorktreeRoot: McpJsonArgReader.GetString(args, "defaultWorktreeRoot"),
@@ -409,7 +414,7 @@ public sealed class MultiRepoMcpDispatcher
                     serverPort: McpJsonArgReader.GetInt(args, "serverPort"),
                     modelTiers: modelTiersPatch,
                     updateFeedUrl: McpJsonArgReader.GetString(args, "updateFeedUrl"));
-                return _repoManager.BuildUserConfigPayload();
+                return _repoManager.BuildUserConfigPayload(syncedTaskCount);
             }
 
             case "browse_fs":

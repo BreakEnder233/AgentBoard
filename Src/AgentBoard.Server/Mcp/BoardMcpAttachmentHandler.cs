@@ -2,6 +2,7 @@ using System.Text.Json;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Mcp;
 
@@ -31,6 +32,7 @@ internal sealed class BoardMcpAttachmentHandler
             "read_text" => HandleReadText(args),
             "read_content" => HandleReadContent(args),
             "delete" => HandleDelete(args),
+            "open_folder" => HandleOpenFolder(args),
             _ => throw new ArgumentException($"不支持的附件与文档操作：{action}")
         };
     }
@@ -285,6 +287,23 @@ internal sealed class BoardMcpAttachmentHandler
             throw new KeyNotFoundException($"找不到附件：{resolvedId}");
         }
         return new { attachmentId = resolvedId, deleted = true };
+    }
+
+    private object HandleOpenFolder(JsonElement args)
+    {
+        TaskBoardService board = RequireBoardService();
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        _ = board.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        string storageDir = board.Storage.GetTaskStorageDir(taskId, createIfMissing: true);
+        string openedPath = LocalFolderOpener.OpenDirectory(storageDir);
+        return new
+        {
+            taskId,
+            storageDirPath = storageDir,
+            opened = true,
+            message = $"已在文件管理器中打开工单 #{taskId} 文件空间：{openedPath}"
+        };
     }
 
     private TaskAttachmentService RequireAttachmentService()

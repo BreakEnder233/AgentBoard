@@ -22,6 +22,9 @@ import { svgIcon } from '../utils/icons';
 
 export interface BoardViewCallbacks {
   onSelectTask: (taskId: number) => void;
+  onToggleTaskSelection: (taskId: number, checked: boolean, shiftKey: boolean, orderedVisibleIds: number[]) => void;
+  onToggleSectionSelection: (taskIds: number[], checked: boolean) => void;
+  onOpenTaskFolder: (taskId: number) => void;
   onForceWake: (taskId: number) => void;
   onArchiveTask: (taskId: number, archived: boolean) => void;
   onBulkArchiveDone: (taskIds: number[]) => void;
@@ -36,6 +39,7 @@ export interface BoardViewCallbacks {
 export interface BoardViewUiState {
   archivedSectionExpanded: boolean;
   collapsedTaskIds: Set<number>;
+  selectedTaskIds: Set<number>;
 }
 
 interface TreeNode {
@@ -58,6 +62,7 @@ interface CardRenderContext {
   activeMerge: ActiveMergeStatus | null;
   statusEnteredAtByTask: Record<string, string>;
   collapsedTaskIds: Set<number>;
+  selectedTaskIds: Set<number>;
 }
 
 type BoardSectionKind = 'attention' | 'main' | 'archived';
@@ -117,6 +122,8 @@ interface VirtualBoardState {
   mainParentIds: number[];
   archivedParentIds: number[];
   doneIds: number[];
+  sectionTaskIds: Record<BoardSectionKind, number[]>;
+  orderedVisibleTaskIds: number[];
   scrollRafId: number | null;
   measureRafId: number | null;
   resizeObserver: ResizeObserver | null;
@@ -200,7 +207,8 @@ export function renderBoardView(
     mergeEntryByTaskMap,
     activeMerge,
     statusEnteredAtByTask,
-    collapsedTaskIds: uiState.collapsedTaskIds
+    collapsedTaskIds: uiState.collapsedTaskIds,
+    selectedTaskIds: uiState.selectedTaskIds
   };
 
   // 1. 分区一：【需介入、待审核】按进入该状态的先后顺序排序
@@ -224,12 +232,12 @@ export function renderBoardView(
   const completedCount = mainTasks.filter(t => COMPLETED_STATUSES.has(t.status)).length;
   const doneIds = mainTasks.filter(t => t.status === 'Done').map(t => t.id);
 
-  // 3. 分区三：【已归档】（默认收起）按父子关系成树，同级按单号升序
+  // 3. 分区三：【已归档】（默认收起）按父子关系成树，顶层按单号倒序，子单按单号升序
   const archivedTasks = snapshot.tasks.filter(t => Boolean(t.isArchived));
   const archivedCountDisplay = uiState.archivedSectionExpanded
     ? archivedTasks.length
     : (snapshot.archivedTaskCount ?? archivedTasks.length);
-  const archivedForest = uiState.archivedSectionExpanded ? buildTaskForest(archivedTasks) : [];
+  const archivedForest = uiState.archivedSectionExpanded ? buildTaskForest(archivedTasks, 'desc') : [];
   const archivedParentIds = collectParentIds(archivedForest);
 
   const state = ensureMountedVirtualBoard(container, ctx, callbacks);
@@ -243,6 +251,11 @@ export function renderBoardView(
   state.mainParentIds = mainParentIds;
   state.archivedParentIds = archivedParentIds;
   state.doneIds = doneIds;
+  state.sectionTaskIds = {
+    attention: attentionTasks.map(t => t.id),
+    main: mainTasks.map(t => t.id),
+    archived: uiState.archivedSectionExpanded ? archivedTasks.map(t => t.id) : []
+  };
 
   const items = buildVirtualItems({
     attentionTasks,
@@ -258,9 +271,14 @@ export function renderBoardView(
     archivedParentIds,
     archivedExpanded: uiState.archivedSectionExpanded,
     collapsedTaskIds: uiState.collapsedTaskIds,
+    selectedTaskIds: uiState.selectedTaskIds,
+    sectionTaskIds: state.sectionTaskIds,
     containerWidth
   });
 
+  state.orderedVisibleTaskIds = items
+    .filter((item): item is Extract<VirtualBoardItem, { kind: 'task-row' }> => item.kind === 'task-row')
+    .map(item => item.task.id);
   state.items = items;
   recomputeOffsets(state);
   renderVirtualWindow(state, true);
@@ -304,6 +322,8 @@ function ensureMountedVirtualBoard(
     mainParentIds: [],
     archivedParentIds: [],
     doneIds: [],
+    sectionTaskIds: { attention: [], main: [], archived: [] },
+    orderedVisibleTaskIds: [],
     scrollRafId: null,
     measureRafId: null,
     resizeObserver: null,
@@ -355,6 +375,8 @@ function buildVirtualItems(args: {
   archivedParentIds: number[];
   archivedExpanded: boolean;
   collapsedTaskIds: Set<number>;
+  selectedTaskIds: Set<number>;
+  sectionTaskIds: Record<BoardSectionKind, number[]>;
   containerWidth: number;
 }): VirtualBoardItem[] {
   const items: VirtualBoardItem[] = [];
@@ -372,8 +394,23 @@ function buildVirtualItems(args: {
     archivedParentIds,
     archivedExpanded,
     collapsedTaskIds,
+    selectedTaskIds,
+    sectionTaskIds,
     containerWidth
   } = args;
+
+  const renderSectionSelectCheckbox = (section: BoardSectionKind): string => {
+    const ids = sectionTaskIds[section] || [];
+    if (ids.length === 0) return '';
+    const selectedCount = ids.filter(id => selectedTaskIds.has(id)).length;
+    const allChecked = selectedCount > 0 && selectedCount === ids.length;
+    const partial = selectedCount > 0 && selectedCount < ids.length;
+    return `
+      <label class="section-select-wrap" data-section-select-wrap="${section}" title="${allChecked ? '取消全选本分区工单' : `全选本分区全部 ${ids.length} 条工单`}">
+        <input type="checkbox" class="section-select-check${partial ? ' is-partial' : ''}" data-section-select="${section}" ${allChecked ? 'checked' : ''} />
+      </label>
+    `;
+  };
 
   const attentionFailCount = attentionTasks.filter(t => t.status === 'Failed').length;
   const attentionPlanCount = attentionTasks.filter(t => t.status === 'PlanReady').length;
@@ -390,6 +427,7 @@ function buildVirtualItems(args: {
     html: `
       <div class="board-section-head">
         <div class="board-section-title-group">
+          ${renderSectionSelectCheckbox('attention')}
           <span class="section-accent-pip is-attention"></span>
           <h2 class="board-section-title">需介入 · 待审核</h2>
           <span class="section-count ${attentionTasks.length > 0 ? 'is-alert' : ''}">${attentionTasks.length}</span>
@@ -445,6 +483,7 @@ function buildVirtualItems(args: {
     html: `
       <div class="board-section-head">
         <div class="board-section-title-group">
+          ${renderSectionSelectCheckbox('main')}
           <span class="section-accent-pip is-main"></span>
           <h2 class="board-section-title">未开始 · 进行中 · 已完成</h2>
           <span class="section-count">${mainTasksCount}</span>
@@ -513,11 +552,12 @@ function buildVirtualItems(args: {
     html: `
       <div id="archivedSection" class="board-section-head board-section-head-clickable" data-action="toggle-archived-section" role="button" tabindex="0" aria-expanded="${archivedExpanded ? 'true' : 'false'}">
         <div class="board-section-title-group">
+          ${archivedExpanded ? renderSectionSelectCheckbox('archived') : ''}
           <span class="section-collapse-caret">${svgIcon(archivedExpanded ? 'chevron-down' : 'chevron-right', 15)}</span>
           <span class="section-accent-pip is-archived"></span>
           <h2 class="board-section-title">已归档</h2>
           <span class="section-count">${archivedCountDisplay}</span>
-          <span class="text-faint">${archivedExpanded ? '按父子关系 · 同级按单号排序' : '默认收起 · 点击展开历史工单'}</span>
+          <span class="text-faint">${archivedExpanded ? '按父子关系 · 顶层按单号倒序' : '默认收起 · 点击展开历史工单'}</span>
         </div>
         <div class="board-section-actions">
           ${archivedExpanded && archivedParentIds.length > 0 ? `
@@ -730,6 +770,46 @@ function handleDelegatedClick(ev: MouseEvent, state: VirtualBoardState): void {
   const target = ev.target as HTMLElement | null;
   if (!target) return;
 
+  const sectionSelectEl = target.closest<HTMLInputElement>('[data-section-select]');
+  if (sectionSelectEl) {
+    ev.stopPropagation();
+    const sec = sectionSelectEl.dataset.sectionSelect as BoardSectionKind;
+    const ids = state.sectionTaskIds[sec] || [];
+    state.callbacks.onToggleSectionSelection(ids, sectionSelectEl.checked);
+    return;
+  }
+
+  const sectionSelectWrap = target.closest<HTMLElement>('[data-section-select-wrap]');
+  if (sectionSelectWrap) {
+    ev.stopPropagation();
+    return;
+  }
+
+  const cardSelectEl = target.closest<HTMLInputElement>('.card-select-check');
+  if (cardSelectEl) {
+    ev.stopPropagation();
+    state.callbacks.onToggleTaskSelection(
+      Number(cardSelectEl.dataset.taskId),
+      cardSelectEl.checked,
+      ev.shiftKey,
+      state.orderedVisibleTaskIds
+    );
+    return;
+  }
+
+  const cardSelectWrap = target.closest<HTMLElement>('.card-select-wrap');
+  if (cardSelectWrap) {
+    ev.stopPropagation();
+    return;
+  }
+
+  const openFolderBtn = target.closest<HTMLElement>('.card-open-folder-btn');
+  if (openFolderBtn) {
+    ev.stopPropagation();
+    state.callbacks.onOpenTaskFolder(Number(openFolderBtn.dataset.taskId));
+    return;
+  }
+
   const treeToggle = target.closest<HTMLElement>('[data-toggle-tree]');
   if (treeToggle) {
     ev.stopPropagation();
@@ -816,7 +896,18 @@ function handleDelegatedClick(ev: MouseEvent, state: VirtualBoardState): void {
 
   const cardEl = target.closest<HTMLElement>('.task-row-card');
   if (cardEl && cardEl.dataset.taskId) {
-    state.callbacks.onSelectTask(Number(cardEl.dataset.taskId));
+    const taskId = Number(cardEl.dataset.taskId);
+    if (ev.ctrlKey || ev.metaKey) {
+      ev.preventDefault();
+      state.callbacks.onToggleTaskSelection(
+        taskId,
+        !state.ctx.selectedTaskIds.has(taskId),
+        false,
+        state.orderedVisibleTaskIds
+      );
+      return;
+    }
+    state.callbacks.onSelectTask(taskId);
   }
 }
 
@@ -862,7 +953,7 @@ function resolveStatusEnteredMs(task: TaskItem, enteredMap: Record<string, strin
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function buildTaskForest(tasks: TaskItem[]): TreeNode[] {
+function buildTaskForest(tasks: TaskItem[], rootOrder: 'asc' | 'desc' = 'asc'): TreeNode[] {
   const byId = new Map<number, TaskItem>(tasks.map(t => [t.id, t]));
   const childrenMap = new Map<number, TaskItem[]>();
   const roots: TaskItem[] = [];
@@ -877,7 +968,10 @@ function buildTaskForest(tasks: TaskItem[]): TreeNode[] {
     }
   }
 
-  roots.sort((a, b) => a.id - b.id);
+  const rootCmp = rootOrder === 'desc'
+    ? (a: TaskItem, b: TaskItem) => b.id - a.id
+    : (a: TaskItem, b: TaskItem) => a.id - b.id;
+  roots.sort(rootCmp);
   for (const list of childrenMap.values()) {
     list.sort((a, b) => a.id - b.id);
   }
@@ -896,8 +990,8 @@ function buildTaskForest(tasks: TaskItem[]): TreeNode[] {
   };
 
   const forest = roots.map(r => buildNode(r, false));
-  // 防环兜底：若有孤立环未挂到根节点，按单号升序补出
-  const leftovers = tasks.filter(t => !visited.has(t.id)).sort((a, b) => a.id - b.id);
+  // 防环兜底：若有孤立环未挂到根节点，按顶层排序方向补出
+  const leftovers = tasks.filter(t => !visited.has(t.id)).sort(rootCmp);
   for (const item of leftovers) {
     if (!visited.has(item.id)) {
       forest.push(buildNode(item, false));
@@ -944,6 +1038,8 @@ function renderHorizontalCard(
   const keyExtraCls = t.status === 'Failed' ? 'task-key-err' : t.status === 'PlanReady' ? 'task-key-warn' : '';
   const scheduleWarnCls = blockingSchedules.length > 0 ? 'card-schedule-warn' : '';
   const archivedCls = t.isArchived ? 'card-is-archived' : '';
+  const isSelected = ctx.selectedTaskIds.has(t.id);
+  const selectedCls = isSelected ? 'card-is-selected' : '';
 
   // 左区：三角折叠器 + 单号 + 状态 + 标题 + 关键摘要
   let toggleHtml = '';
@@ -1055,6 +1151,7 @@ function renderHorizontalCard(
   }
 
   const actions: string[] = [];
+  actions.push(`<button type="button" class="btn btn-ghost btn-xs card-open-folder-btn" data-task-id="${t.id}" title="打开工单 #${t.id} 文件空间">${svgIcon('folder', 12)}</button>`);
   if (!t.isArchived && canManualStartQueuedTask(t, ctx)) {
     actions.push(`<button type="button" class="btn btn-primary btn-xs card-start-now-btn" data-task-id="${t.id}" title="立即开始执行">${svgIcon('play', 11)}<span>立即执行</span></button>`);
   }
@@ -1075,8 +1172,11 @@ function renderHorizontalCard(
   }
 
   return `
-    <article class="task-row-card ${stateCardCls} ${scheduleWarnCls} ${archivedCls}" data-task-id="${t.id}" tabindex="0">
+    <article class="task-row-card ${stateCardCls} ${scheduleWarnCls} ${archivedCls} ${selectedCls}" data-task-id="${t.id}" tabindex="0">
       <div class="row-left">
+        <label class="card-select-wrap" title="多选工单（支持 Shift 连选 / Ctrl 点击）">
+          <input type="checkbox" class="card-select-check" data-task-id="${t.id}" ${isSelected ? 'checked' : ''} />
+        </label>
         ${toggleHtml}
         <span class="task-key ${keyExtraCls}">#${t.id}</span>
         <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>

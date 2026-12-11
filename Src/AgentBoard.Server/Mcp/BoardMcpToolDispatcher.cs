@@ -283,6 +283,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_create_task_batch" => HandleCreateTaskBatch(args),
                 "board_attach_session" => await HandleAttachSessionAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_task" => HandleUpdateTask(args),
+                "board_update_task_batch" => HandleUpdateTaskBatch(args),
                 "board_complete_task" => await HandleCompleteTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_bind_wait_session" => HandleBindWaitSession(args),
                 "board_switch_to_new_session" => HandleSwitchToNewSession(args),
@@ -635,6 +636,15 @@ public sealed class BoardMcpToolDispatcher
 
     private object HandleUpdateTask(JsonElement args)
     {
+        if (McpJsonArgReader.HasProperty(args, "taskIds"))
+        {
+            List<long> batchIds = McpJsonArgReader.GetLongList(args, "taskIds");
+            if (batchIds.Count > 0)
+            {
+                return HandleUpdateTaskBatch(args);
+            }
+        }
+
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string? rawMode = McpJsonArgReader.GetString(args, "executionMode");
         Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
@@ -656,6 +666,7 @@ public sealed class BoardMcpToolDispatcher
             PlanDocPath = McpJsonArgReader.GetString(args, "planDocPath"),
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),
+            UseDefaultModel = McpJsonArgReader.GetBool(args, "useDefaultModel") ?? false,
             VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
             DependencyIds = McpJsonArgReader.HasProperty(args, "dependencyIds") ? McpJsonArgReader.GetLongList(args, "dependencyIds") : null,
             TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
@@ -676,7 +687,9 @@ public sealed class BoardMcpToolDispatcher
             updated.Title,
             status = updated.Status.ToString(),
             updated.Priority,
+            updated.AdapterName,
             updated.Model,
+            updated.ModelSource,
             updated.AutoMerge,
             updated.RequireWalkthrough,
             updated.WalkthroughDocPath,
@@ -688,6 +701,41 @@ public sealed class BoardMcpToolDispatcher
             updated.AllowedScopes,
             updated.CurrentScopeRevision
         };
+    }
+
+    private object HandleUpdateTaskBatch(JsonElement args)
+    {
+        List<long> taskIds = McpJsonArgReader.GetLongList(args, "taskIds");
+        string? rawMode = McpJsonArgReader.GetString(args, "executionMode");
+        Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
+            ? m
+            : null;
+
+        BatchUpdateTasksRequest request = new()
+        {
+            TaskIds = taskIds,
+            Priority = McpJsonArgReader.GetInt(args, "priority"),
+            ExecutionMode = parsedMode,
+            AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
+            RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
+            AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+            Model = McpJsonArgReader.GetString(args, "model"),
+            UseDefaultModel = McpJsonArgReader.GetBool(args, "useDefaultModel") ?? false,
+            VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
+            ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
+            ClearParentTaskId = McpJsonArgReader.GetBool(args, "clearParentTaskId") ?? false,
+            TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
+            AddTagIds = McpJsonArgReader.HasProperty(args, "addTagIds") ? McpJsonArgReader.GetLongList(args, "addTagIds") : null,
+            RemoveTagIds = McpJsonArgReader.HasProperty(args, "removeTagIds") ? McpJsonArgReader.GetLongList(args, "removeTagIds") : null,
+            DependencyIds = McpJsonArgReader.HasProperty(args, "dependencyIds") ? McpJsonArgReader.GetLongList(args, "dependencyIds") : null,
+            AddDependencyIds = McpJsonArgReader.HasProperty(args, "addDependencyIds") ? McpJsonArgReader.GetLongList(args, "addDependencyIds") : null,
+            RemoveDependencyIds = McpJsonArgReader.HasProperty(args, "removeDependencyIds") ? McpJsonArgReader.GetLongList(args, "removeDependencyIds") : null,
+            AllowedScopes = McpJsonArgReader.HasProperty(args, "allowedScopes") ? McpJsonArgReader.GetStringList(args, "allowedScopes") : null,
+            ExcludedScopes = McpJsonArgReader.HasProperty(args, "excludedScopes") ? McpJsonArgReader.GetStringList(args, "excludedScopes") : null,
+            PublishDrafts = McpJsonArgReader.GetBool(args, "publishDrafts")
+        };
+
+        return _boardService.BatchUpdateTasks(request);
     }
 
     private async Task<object> HandleCompleteTaskAsync(JsonElement args, CancellationToken cancellationToken)

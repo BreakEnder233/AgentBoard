@@ -161,6 +161,27 @@ public static class AttachmentApiEndpoints
                 });
             }));
 
+        app.MapPost("/api/tasks/{taskId:long}/files/open-folder", (
+            long taskId,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskDetailSnapshot detail = ctx.BoardService.GetTaskDetail(taskId)
+                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                _ = detail;
+                string storageDir = ctx.StorageService.GetTaskStorageDir(taskId, createIfMissing: true);
+                string openedPath = LocalFolderOpener.OpenDirectory(storageDir);
+                return Results.Ok(new
+                {
+                    taskId,
+                    storageDirPath = storageDir,
+                    opened = true,
+                    message = $"已在文件管理器中打开工单 #{taskId} 文件空间：{openedPath}"
+                });
+            }));
+
         app.MapGet("/api/tasks/{taskId:long}/files/{**relativePath}", (
             long taskId,
             string relativePath,

@@ -21,6 +21,14 @@ public sealed class BoardProjectConfig
     [JsonIgnore]
     public bool HasExplicitDefaultModel { get; set; }
     [JsonIgnore]
+    public string? ProjectFileDefaultAdapter { get; set; }
+    [JsonIgnore]
+    public string? ProjectFileDefaultModel { get; set; }
+    [JsonIgnore]
+    public string? RepoOverrideDefaultAdapter { get; set; }
+    [JsonIgnore]
+    public string? RepoOverrideDefaultModel { get; set; }
+    [JsonIgnore]
     public bool HasExplicitVcsKind { get; set; }
     [JsonIgnore]
     public bool HasExplicitScopeEnforcement { get; set; }

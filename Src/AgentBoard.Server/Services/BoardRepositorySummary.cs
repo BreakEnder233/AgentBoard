@@ -26,6 +26,10 @@ public sealed class BoardRepositorySummary
     public bool IsLoaded { get; init; }
     public bool IsActive { get; init; }
     public bool RequireWalkthroughByDefault { get; init; }
+    public string? ConfiguredDefaultAdapter { get; init; }
+    public string? ConfiguredDefaultModel { get; init; }
+    public string EffectiveDefaultAdapter { get; init; } = string.Empty;
+    public string EffectiveDefaultModel { get; init; } = string.Empty;
     public string? LoadError { get; init; }
     public int ActiveTaskCount { get; init; }
     public int RunningTaskCount { get; init; }

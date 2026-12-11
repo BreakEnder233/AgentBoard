@@ -20,6 +20,8 @@ public sealed class RegisteredRepositoryEntry
     public bool? AllowAgentSelfExpandScope { get; set; }
     public List<string>? DefaultAllowedScopes { get; set; }
     public Enum_WorkspaceIsolationMode? WorkspaceIsolationMode { get; set; }
+    public string? DefaultAdapter { get; set; }
+    public string? DefaultModel { get; set; }
     public DateTimeOffset AddedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? LastOpenedAtUtc { get; set; }
 }

@@ -302,6 +302,14 @@ public sealed class BoardRepositoryManager : IHostedService
                     IsLoaded = isLoaded,
                     IsActive = string.Equals(userConfig.ActiveRepositoryId, entry.Id, StringComparison.OrdinalIgnoreCase),
                     RequireWalkthroughByDefault = ctx?.Config.RequireWalkthroughByDefault ?? (entry.RequireWalkthrough ?? false),
+                    ConfiguredDefaultAdapter = entry.DefaultAdapter,
+                    ConfiguredDefaultModel = entry.DefaultModel,
+                    EffectiveDefaultAdapter = ctx is not null
+                        ? ResolveEffectiveDefaultAdapter(ctx.Config, userConfig)
+                        : ResolveEffectiveDefaultAdapter(null, userConfig),
+                    EffectiveDefaultModel = ctx is not null
+                        ? ResolveEffectiveDefaultModel(ctx.Config, userConfig)
+                        : ResolveEffectiveDefaultModel(null, userConfig),
                     LoadError = loadError,
                     ActiveTaskCount = activeCount,
                     RunningTaskCount = runningCount,
@@ -332,7 +340,9 @@ public sealed class BoardRepositoryManager : IHostedService
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
         List<string>? defaultAllowedScopes = null,
-        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
+        string? defaultAdapter = null,
+        string? defaultModel = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -397,7 +407,9 @@ public sealed class BoardRepositoryManager : IHostedService
             reviewPolicy: reviewPolicy,
             allowAgentSelfExpandScope: allowAgentSelfExpandScope,
             defaultAllowedScopes: normalizedAllowedScopes,
-            workspaceIsolationMode: workspaceIsolationMode);
+            workspaceIsolationMode: workspaceIsolationMode,
+            defaultAdapter: defaultAdapter,
+            defaultModel: defaultModel);
 
         UserBoardConfig userConfig = _userConfigStore.Load();
         BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
@@ -477,7 +489,41 @@ public sealed class BoardRepositoryManager : IHostedService
         bool? allowAgentSelfExpandScope = null,
         List<string>? defaultAllowedScopes = null,
         CancellationToken cancellationToken = default,
-        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
+        string? defaultAdapter = null,
+        string? defaultModel = null)
+    {
+        (BoardRepositorySummary summary, _) = await UpdateRepositorySettingsWithSyncAsync(
+            repoId,
+            requireWalkthrough,
+            name,
+            baseBranch,
+            vcsKind,
+            scopeEnforcement,
+            reviewPolicy,
+            allowAgentSelfExpandScope,
+            defaultAllowedScopes,
+            cancellationToken,
+            workspaceIsolationMode,
+            defaultAdapter,
+            defaultModel).ConfigureAwait(false);
+        return summary;
+    }
+
+    public async Task<(BoardRepositorySummary Repository, int SyncedTaskCount)> UpdateRepositorySettingsWithSyncAsync(
+        string repoId,
+        bool? requireWalkthrough = null,
+        string? name = null,
+        string? baseBranch = null,
+        Enum_VcsKind? vcsKind = null,
+        Enum_ScopeEnforcementMode? scopeEnforcement = null,
+        Enum_ReviewPolicy? reviewPolicy = null,
+        bool? allowAgentSelfExpandScope = null,
+        List<string>? defaultAllowedScopes = null,
+        CancellationToken cancellationToken = default,
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
+        string? defaultAdapter = null,
+        string? defaultModel = null)
     {
         if (string.IsNullOrWhiteSpace(repoId))
         {
@@ -525,6 +571,14 @@ public sealed class BoardRepositoryManager : IHostedService
             }
         }
 
+        UserBoardConfig userConfigBefore = _userConfigStore.Load();
+        EffectiveModelDefaultsSnapshot? oldDefaultsSnapshot = null;
+        if (oldCtx is not null)
+        {
+            ApplyUserDefaultsToProjectConfig(oldCtx.Config, userConfigBefore);
+            oldDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(oldCtx.Config);
+        }
+
         RegisteredRepositoryEntry updated = _userConfigStore.UpdateRepositorySettings(
             trimmedId,
             requireWalkthrough: requireWalkthrough,
@@ -535,9 +589,14 @@ public sealed class BoardRepositoryManager : IHostedService
             reviewPolicy: reviewPolicy,
             allowAgentSelfExpandScope: allowAgentSelfExpandScope,
             defaultAllowedScopes: normalizedAllowedScopes,
-            workspaceIsolationMode: workspaceIsolationMode);
+            workspaceIsolationMode: workspaceIsolationMode,
+            defaultAdapter: defaultAdapter,
+            defaultModel: defaultModel);
 
+        UserBoardConfig userConfigAfter = _userConfigStore.Load();
         bool needReloadContext = false;
+        BoardRepositoryContext? targetSyncCtx = null;
+        EffectiveModelDefaultsSnapshot? newDefaultsSnapshot = null;
         lock (_syncRoot)
         {
             if (_contexts.TryGetValue(updated.Id, out BoardRepositoryContext? ctx))
@@ -568,6 +627,18 @@ public sealed class BoardRepositoryManager : IHostedService
                     ctx.Config.DefaultAllowedScopes = updated.DefaultAllowedScopes.ToList();
                 }
 
+                if (defaultAdapter is not null)
+                {
+                    ctx.Config.RepoOverrideDefaultAdapter = updated.DefaultAdapter;
+                }
+                if (defaultModel is not null)
+                {
+                    ctx.Config.RepoOverrideDefaultModel = updated.DefaultModel;
+                }
+                ApplyUserDefaultsToProjectConfig(ctx.Config, userConfigAfter);
+                newDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(ctx.Config);
+                targetSyncCtx = ctx;
+
                 if (updated.WorkspaceIsolationMode.HasValue)
                 {
                     ctx.Config.WorkspaceIsolationMode = updated.WorkspaceIsolationMode.Value;
@@ -590,6 +661,7 @@ public sealed class BoardRepositoryManager : IHostedService
                     {
                         _contexts.Remove(updated.Id);
                         oldCtx = ctx;
+                        targetSyncCtx = null;
                     }
                 }
             }
@@ -609,10 +681,24 @@ public sealed class BoardRepositoryManager : IHostedService
             {
                 await reloaded.StartWorkersAsync(cancellationToken).ConfigureAwait(false);
             }
+            if (reloaded is not null)
+            {
+                targetSyncCtx = reloaded;
+                newDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(reloaded.Config);
+            }
+        }
+
+        int syncedTaskCount = 0;
+        if (targetSyncCtx is not null && oldDefaultsSnapshot is not null && newDefaultsSnapshot is not null)
+        {
+            syncedTaskCount = targetSyncCtx.BoardService.SyncUnstartedTaskModelsForDefaultChange(
+                oldDefaultsSnapshot,
+                newDefaultsSnapshot);
         }
 
         _notifier.NotifyChanged($"repository_settings_updated:{updated.Id}");
-        return ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
+        BoardRepositorySummary summaryResult = ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
+        return (summaryResult, syncedTaskCount);
     }
 
     public BoardRepositorySummary SwitchActiveRepository(string repoId)
@@ -703,6 +789,35 @@ public sealed class BoardRepositoryManager : IHostedService
         UserModelTiersPatch? modelTiers = null,
         string? updateFeedUrl = null)
     {
+        (UserBoardConfig updated, _) = UpdateUserPreferencesWithSync(
+            defaultAdapter,
+            defaultModel,
+            defaultWorktreeRoot,
+            serverHost,
+            serverPort,
+            modelTiers,
+            updateFeedUrl);
+        return updated;
+    }
+
+    public (UserBoardConfig Config, int SyncedTaskCount) UpdateUserPreferencesWithSync(
+        string? defaultAdapter = null,
+        string? defaultModel = null,
+        string? defaultWorktreeRoot = null,
+        string? serverHost = null,
+        int? serverPort = null,
+        UserModelTiersPatch? modelTiers = null,
+        string? updateFeedUrl = null)
+    {
+        UserBoardConfig previousUserConfig = _userConfigStore.Load();
+        IReadOnlyList<BoardRepositoryContext> loadedContexts = GetAllLoadedContexts();
+        Dictionary<string, EffectiveModelDefaultsSnapshot> oldSnapshots = new(StringComparer.OrdinalIgnoreCase);
+        foreach (BoardRepositoryContext ctx in loadedContexts)
+        {
+            ApplyUserDefaultsToProjectConfig(ctx.Config, previousUserConfig);
+            oldSnapshots[ctx.RepoId] = CaptureEffectiveDefaultsSnapshot(ctx.Config);
+        }
+
         UserBoardConfig updated = _userConfigStore.UpdatePreferences(
             defaultAdapter,
             defaultModel,
@@ -712,16 +827,22 @@ public sealed class BoardRepositoryManager : IHostedService
             modelTiers,
             updateFeedUrl);
 
-        foreach (BoardRepositoryContext ctx in GetAllLoadedContexts())
+        int totalSynced = 0;
+        foreach (BoardRepositoryContext ctx in loadedContexts)
         {
             ApplyUserDefaultsToProjectConfig(ctx.Config, updated);
+            EffectiveModelDefaultsSnapshot newSnap = CaptureEffectiveDefaultsSnapshot(ctx.Config);
+            if (oldSnapshots.TryGetValue(ctx.RepoId, out EffectiveModelDefaultsSnapshot? oldSnap))
+            {
+                totalSynced += ctx.BoardService.SyncUnstartedTaskModelsForDefaultChange(oldSnap, newSnap);
+            }
         }
 
         _notifier.NotifyChanged("user_config_updated");
-        return updated;
+        return (updated, totalSynced);
     }
 
-    public object BuildUserConfigPayload()
+    public object BuildUserConfigPayload(int? syncedTaskCount = null)
     {
         UserBoardConfig userConfig = _userConfigStore.Load();
         string effectiveDefaultAdapter = ResolveEffectiveDefaultAdapter(null, userConfig);
@@ -744,7 +865,8 @@ public sealed class BoardRepositoryManager : IHostedService
             updateFeedUrl = userConfig.UpdateFeedUrl,
             effectiveUpdateFeedUrl = string.IsNullOrWhiteSpace(userConfig.UpdateFeedUrl)
                 ? UserConfigConsts.DEFAULT_UPDATE_FEED_URL
-                : userConfig.UpdateFeedUrl
+                : userConfig.UpdateFeedUrl,
+            syncedTaskCount
         };
     }
 
@@ -831,14 +953,41 @@ public sealed class BoardRepositoryManager : IHostedService
     public string ResolveEffectiveDefaultAdapter(BoardProjectConfig? projectConfig, UserBoardConfig? userConfig = null)
     {
         UserBoardConfig effectiveUser = userConfig ?? _userConfigStore.Load();
+
+        // 1. 仓库级显式覆写（UI / API / MCP 在 user-config.json 中为单仓设置的默认执行环境）
         if (projectConfig is not null &&
-            projectConfig.HasExplicitDefaultAdapter &&
-            !string.IsNullOrWhiteSpace(projectConfig.DefaultAdapter) &&
-            !string.Equals(projectConfig.DefaultAdapter, UserConfigConsts.ADAPTER_AUTO, StringComparison.OrdinalIgnoreCase))
+            !string.IsNullOrWhiteSpace(projectConfig.RepoOverrideDefaultAdapter) &&
+            !UserModelTiersConfig.IsAutoOrTierAdapter(projectConfig.RepoOverrideDefaultAdapter))
         {
-            return projectConfig.DefaultAdapter;
+            return projectConfig.RepoOverrideDefaultAdapter.Trim();
         }
 
+        // 2. 项目 .agentboard.json 显式配置的 defaultAdapter
+        string? projectFileAdapter = projectConfig?.HasExplicitDefaultAdapter == true
+            ? (!string.IsNullOrWhiteSpace(projectConfig.ProjectFileDefaultAdapter) ? projectConfig.ProjectFileDefaultAdapter : projectConfig.DefaultAdapter)
+            : null;
+        if (!string.IsNullOrWhiteSpace(projectFileAdapter) &&
+            !UserModelTiersConfig.IsAutoOrTierAdapter(projectFileAdapter))
+        {
+            return projectFileAdapter.Trim();
+        }
+
+        // 3. 若仓库级显式配置了默认模型档位（pro/flash/lite）且未锁死仓库级执行环境，则优先按该档位绑定的 Harness 解析
+        string? repoExplicitRawModel = ResolveRepoExplicitRawDefaultModel(projectConfig);
+        if (!string.IsNullOrWhiteSpace(repoExplicitRawModel) &&
+            UserModelTiersConfig.TryNormalizeTierKey(repoExplicitRawModel, out string repoTierKey))
+        {
+            UserModelTierConfig? repoTier = effectiveUser.ModelTiers?.GetTier(repoTierKey);
+            if (repoTier is not null &&
+                !UserModelTiersConfig.IsAutoOrTierAdapter(repoTier.AdapterName) &&
+                _adapterRegistry.TryResolve(repoTier.AdapterName, out IHarnessAdapter? repoTierAdapter) &&
+                repoTierAdapter is not null)
+            {
+                return repoTierAdapter.Name;
+            }
+        }
+
+        // 4. 逐用户全局默认执行环境
         if (!string.IsNullOrWhiteSpace(effectiveUser.DefaultAdapter) &&
             !string.Equals(effectiveUser.DefaultAdapter, UserConfigConsts.ADAPTER_AUTO, StringComparison.OrdinalIgnoreCase) &&
             _adapterRegistry.TryResolve(effectiveUser.DefaultAdapter, out IHarnessAdapter? explicitAdapter) &&
@@ -847,6 +996,7 @@ public sealed class BoardRepositoryManager : IHostedService
             return explicitAdapter.Name;
         }
 
+        // 5. 逐用户全局默认模型为档位时，使用该档位绑定的执行环境
         if (UserModelTiersConfig.TryNormalizeTierKey(effectiveUser.DefaultModel, out string defaultTierKey))
         {
             UserModelTierConfig? tier = effectiveUser.ModelTiers?.GetTier(defaultTierKey);
@@ -899,14 +1049,15 @@ public sealed class BoardRepositoryManager : IHostedService
     public string ResolveEffectiveDefaultModel(BoardProjectConfig? projectConfig, UserBoardConfig? userConfig = null)
     {
         UserBoardConfig effectiveUser = userConfig ?? _userConfigStore.Load();
-        if (projectConfig is not null && projectConfig.HasExplicitDefaultModel && !string.IsNullOrWhiteSpace(projectConfig.DefaultModel))
+        string? rawModel = ResolveRepoExplicitRawDefaultModel(projectConfig);
+        if (string.IsNullOrWhiteSpace(rawModel) && !string.IsNullOrWhiteSpace(effectiveUser.DefaultModel))
         {
-            return projectConfig.DefaultModel;
+            rawModel = effectiveUser.DefaultModel.Trim();
         }
 
-        if (!string.IsNullOrWhiteSpace(effectiveUser.DefaultModel))
+        if (!string.IsNullOrWhiteSpace(rawModel))
         {
-            if (UserModelTiersConfig.TryNormalizeTierKey(effectiveUser.DefaultModel, out string tierKey))
+            if (UserModelTiersConfig.TryNormalizeTierKey(rawModel, out string tierKey))
             {
                 UserModelTierConfig? tier = effectiveUser.ModelTiers?.GetTier(tierKey);
                 string effectiveAdapterForTier = ResolveEffectiveDefaultAdapter(projectConfig, effectiveUser);
@@ -919,7 +1070,7 @@ public sealed class BoardRepositoryManager : IHostedService
                 }
             }
 
-            return effectiveUser.DefaultModel;
+            return rawModel;
         }
 
         string effectiveAdapter = ResolveEffectiveDefaultAdapter(projectConfig, effectiveUser);
@@ -933,6 +1084,61 @@ public sealed class BoardRepositoryManager : IHostedService
         }
 
         return BoardCoreConsts.DEFAULT_MODEL_NAME;
+    }
+
+    private static string? ResolveRepoExplicitRawDefaultModel(BoardProjectConfig? projectConfig)
+    {
+        if (projectConfig is null)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(projectConfig.RepoOverrideDefaultModel))
+        {
+            return projectConfig.RepoOverrideDefaultModel.Trim();
+        }
+
+        if (projectConfig.HasExplicitDefaultModel)
+        {
+            string? fileModel = !string.IsNullOrWhiteSpace(projectConfig.ProjectFileDefaultModel)
+                ? projectConfig.ProjectFileDefaultModel
+                : projectConfig.DefaultModel;
+            if (!string.IsNullOrWhiteSpace(fileModel))
+            {
+                return fileModel.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static EffectiveModelDefaultsSnapshot CaptureEffectiveDefaultsSnapshot(BoardProjectConfig projectConfig)
+    {
+        UserModelTiersConfig tiers = projectConfig.UserModelTiers ?? new UserModelTiersConfig();
+        (string defAdapter, string defModel) = tiers.ResolveAdapterAndModel(
+            requestedAdapter: null,
+            requestedModel: null,
+            inheritedTagModel: null,
+            projectConfig.DefaultAdapter,
+            projectConfig.DefaultModel);
+
+        Dictionary<string, (string AdapterName, string Model)> tierMap = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string tierKey in new[] { UserConfigConsts.MODEL_TIER_PRO, UserConfigConsts.MODEL_TIER_FLASH, UserConfigConsts.MODEL_TIER_LITE })
+        {
+            tierMap[tierKey] = tiers.ResolveAdapterAndModel(
+                requestedAdapter: null,
+                requestedModel: tierKey,
+                inheritedTagModel: null,
+                projectConfig.DefaultAdapter,
+                projectConfig.DefaultModel);
+        }
+
+        return new EffectiveModelDefaultsSnapshot
+        {
+            DefaultAdapter = defAdapter,
+            DefaultModel = defModel,
+            TierResolutions = tierMap
+        };
     }
 
     private BoardRepositoryContext? TryLoadRepositoryLockedSafe(
@@ -1020,6 +1226,9 @@ public sealed class BoardRepositoryManager : IHostedService
                 projectConfig.HasExplicitWorktreeRoot = true;
             }
 
+            projectConfig.RepoOverrideDefaultAdapter = entry.DefaultAdapter;
+            projectConfig.RepoOverrideDefaultModel = entry.DefaultModel;
+
             // 防止多个仓库配置相同绝对路径 WorktreeRoot 时互相覆盖 pool-* 与 _merge 槽位。
             if (Path.IsPathRooted(projectConfig.WorktreeRoot) && !string.IsNullOrWhiteSpace(projectConfig.RepositoryId))
             {
@@ -1068,16 +1277,8 @@ public sealed class BoardRepositoryManager : IHostedService
     private void ApplyUserDefaultsToProjectConfig(BoardProjectConfig projectConfig, UserBoardConfig userConfig)
     {
         projectConfig.UserModelTiers = (userConfig.ModelTiers ?? new UserModelTiersConfig()).Clone();
-
-        if (!projectConfig.HasExplicitDefaultAdapter)
-        {
-            projectConfig.DefaultAdapter = ResolveEffectiveDefaultAdapter(projectConfig, userConfig);
-        }
-
-        if (!projectConfig.HasExplicitDefaultModel)
-        {
-            projectConfig.DefaultModel = ResolveEffectiveDefaultModel(projectConfig, userConfig);
-        }
+        projectConfig.DefaultAdapter = ResolveEffectiveDefaultAdapter(projectConfig, userConfig);
+        projectConfig.DefaultModel = ResolveEffectiveDefaultModel(projectConfig, userConfig);
 
         if (!projectConfig.HasExplicitWorktreeRoot && !string.IsNullOrWhiteSpace(userConfig.DefaultWorktreeRoot))
         {

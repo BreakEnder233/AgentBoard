@@ -483,15 +483,31 @@ public sealed class TaskBoardService
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(request.AdapterName) || !string.IsNullOrWhiteSpace(request.Model))
+            if (request.UseDefaultModel)
             {
-                string? targetAdapter = !string.IsNullOrWhiteSpace(request.AdapterName)
-                    ? request.AdapterName.Trim()
+                (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
+                    requestedAdapter: null,
+                    requestedModel: null,
+                    inheritedTagModel: null,
+                    _config.DefaultAdapter,
+                    _config.DefaultModel);
+                task.AdapterName = resolvedAdapter;
+                task.Model = resolvedModel;
+                task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
+            }
+            else if (!string.IsNullOrWhiteSpace(request.AdapterName) || !string.IsNullOrWhiteSpace(request.Model))
+            {
+                bool requestedAutoAdapter = UserModelTiersConfig.IsAutoOrTierAdapter(request.AdapterName);
+                bool hasRequestAdapter = !string.IsNullOrWhiteSpace(request.AdapterName);
+                bool hasRequestModel = !string.IsNullOrWhiteSpace(request.Model);
+
+                string? targetAdapter = hasRequestAdapter
+                    ? request.AdapterName!.Trim()
                     : (UserModelTiersConfig.TryNormalizeTierKey(request.Model, out _) && UserModelTiersConfig.IsAutoOrTierAdapter(task.AdapterName)
                         ? null
-                        : task.AdapterName);
-                string targetModel = !string.IsNullOrWhiteSpace(request.Model)
-                    ? request.Model.Trim()
+                        : (UserModelTiersConfig.TryNormalizeTierKey(request.Model, out _) ? null : task.AdapterName));
+                string targetModel = hasRequestModel
+                    ? request.Model!.Trim()
                     : task.Model;
                 (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
                     targetAdapter,
@@ -501,6 +517,19 @@ public sealed class TaskBoardService
                     _config.DefaultModel);
                 task.AdapterName = resolvedAdapter;
                 task.Model = resolvedModel;
+
+                if (requestedAutoAdapter && hasRequestModel && UserModelTiersConfig.TryNormalizeTierKey(request.Model, out string tierKey))
+                {
+                    task.ModelSource = $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tierKey}";
+                }
+                else if (requestedAutoAdapter && !hasRequestModel)
+                {
+                    task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
+                }
+                else
+                {
+                    task.ModelSource = BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(request.VerifyPreset))
@@ -627,6 +656,541 @@ public sealed class TaskBoardService
 
         _notifier.NotifyChanged($"task_updated:{updated.Id}");
         return updated;
+    }
+
+    /// <summary>
+    /// 批量修改多个工单：仅修改请求中明确指定的字段，未改动的字段在各个工单内严格维持原样。
+    /// </summary>
+    public BatchUpdateTasksResult BatchUpdateTasks(BatchUpdateTasksRequest request)
+    {
+        if (request is null)
+        {
+            throw new ArgumentNullException(nameof(request));
+        }
+
+        List<long> distinctIds = (request.TaskIds ?? [])
+            .Where(id => id > 0)
+            .Distinct()
+            .ToList();
+        if (distinctIds.Count == 0)
+        {
+            throw new ArgumentException("请至少选择一个要修改的工单。", nameof(request));
+        }
+
+        bool hasFieldChange = request.Priority.HasValue
+            || request.ExecutionMode.HasValue
+            || request.AutoMerge.HasValue
+            || request.RequireWalkthrough.HasValue
+            || request.UseDefaultModel
+            || !string.IsNullOrWhiteSpace(request.AdapterName)
+            || !string.IsNullOrWhiteSpace(request.Model)
+            || !string.IsNullOrWhiteSpace(request.VerifyPreset)
+            || request.ParentTaskId.HasValue
+            || request.ClearParentTaskId
+            || request.TagIds is not null
+            || request.AddTagIds is { Count: > 0 }
+            || request.RemoveTagIds is { Count: > 0 }
+            || request.DependencyIds is not null
+            || request.AddDependencyIds is { Count: > 0 }
+            || request.RemoveDependencyIds is { Count: > 0 }
+            || request.AllowedScopes is not null
+            || request.ExcludedScopes is not null
+            || request.PublishDrafts == true;
+
+        if (!hasFieldChange)
+        {
+            throw new ArgumentException("未指定任何要修改的字段。", nameof(request));
+        }
+
+        if (request.Priority.HasValue)
+        {
+            ValidateTitleAndPriority("valid", request.Priority.Value);
+        }
+
+        List<long>? distinctReplaceTags = request.TagIds?.Distinct().ToList();
+        List<long>? distinctAddTags = request.AddTagIds?.Distinct().ToList();
+        List<long>? distinctRemoveTags = request.RemoveTagIds?.Distinct().ToList();
+        if (_tagService is not null)
+        {
+            if (distinctReplaceTags is { Count: > 0 })
+            {
+                _tagService.EnsureTagsExist(distinctReplaceTags);
+            }
+            if (distinctAddTags is { Count: > 0 })
+            {
+                _tagService.EnsureTagsExist(distinctAddTags);
+            }
+        }
+
+        List<string>? normalizedAllowedScopes = request.AllowedScopes is not null
+            ? TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes)
+            : null;
+        List<string>? normalizedExcludedScopes = request.ExcludedScopes is not null
+            ? NormalizeStringList(request.ExcludedScopes)
+            : null;
+
+        List<TaskItem> updatedTasks = [];
+        List<BatchUpdateTaskFailure> failures = [];
+
+        lock (_mutationLock)
+        {
+            List<TaskItem> allTasks = _repository.GetAllTasks().ToList();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+
+            List<(TaskItem Task, bool TagsChanged, bool DepsChanged, Enum_TaskStatus PreviousStatus, bool AllowedScopesChanged)> pendingCommits = [];
+
+            foreach (long taskId in distinctIds)
+            {
+                if (!taskById.TryGetValue(taskId, out TaskItem? task))
+                {
+                    failures.Add(new BatchUpdateTaskFailure { TaskId = taskId, Error = $"找不到工单 #{taskId}。" });
+                    continue;
+                }
+
+                if (TaskStateMachine.IsTerminal(task.Status))
+                {
+                    failures.Add(new BatchUpdateTaskFailure { TaskId = taskId, Error = $"工单 #{taskId} 已处于终态 {task.Status}，已跳过。" });
+                    continue;
+                }
+
+                try
+                {
+                    Enum_TaskStatus previousStatus = task.Status;
+                    bool preExecution = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
+
+                    // 先校验所有可能失败的约束，确保单个工单要么全部成功要么完全回滚
+                    long? nextParentId = task.ParentTaskId;
+                    bool parentChanged = false;
+                    if (request.ClearParentTaskId)
+                    {
+                        nextParentId = null;
+                        parentChanged = true;
+                    }
+                    else if (request.ParentTaskId.HasValue)
+                    {
+                        ParentHierarchyValidator.ValidateParentAssignment(
+                            taskById,
+                            taskId,
+                            request.ParentTaskId.Value,
+                            _config.MaxSubtaskDepth,
+                            _config.MaxSubtasksPerParent);
+                        nextParentId = request.ParentTaskId.Value;
+                        parentChanged = true;
+                    }
+
+                    List<string>? nextExcluded = null;
+                    if (normalizedExcludedScopes is not null)
+                    {
+                        if (!preExecution)
+                        {
+                            HashSet<string> nextSet = new(normalizedExcludedScopes, StringComparer.OrdinalIgnoreCase);
+                            List<string> removedExcluded = task.ExcludedScopes
+                                .Where(oldItem => !nextSet.Contains(oldItem))
+                                .ToList();
+                            if (removedExcluded.Count > 0)
+                            {
+                                throw new InvalidOperationException(
+                                    $"工单 #{taskId} 已进入规划/执行阶段，不能直接移除排除黑名单：{string.Join("、", removedExcluded)}。");
+                            }
+                        }
+                        nextExcluded = [.. normalizedExcludedScopes];
+                    }
+
+                    if (normalizedAllowedScopes is not null && !preExecution)
+                    {
+                        throw new InvalidOperationException(
+                            $"工单 #{taskId} 已进入规划/执行阶段（{task.Status}），不能直接修改 AllowedScopes。");
+                    }
+
+                    List<long>? nextDeps = null;
+                    bool depsTouched = request.DependencyIds is not null
+                        || request.AddDependencyIds is { Count: > 0 }
+                        || request.RemoveDependencyIds is { Count: > 0 };
+                    if (depsTouched)
+                    {
+                        if (!TaskStateMachine.CanEditDependencies(task.Status))
+                        {
+                            throw new InvalidOperationException($"工单 #{taskId} 正在执行中（{task.Status}），当前不允许修改前置依赖。");
+                        }
+
+                        List<long> computedDeps = request.DependencyIds is not null
+                            ? request.DependencyIds.Distinct().ToList()
+                            : [.. task.DependencyIds];
+                        if (request.AddDependencyIds is { Count: > 0 })
+                        {
+                            foreach (long depId in request.AddDependencyIds)
+                            {
+                                if (depId != taskId && !computedDeps.Contains(depId))
+                                {
+                                    computedDeps.Add(depId);
+                                }
+                            }
+                        }
+                        if (request.RemoveDependencyIds is { Count: > 0 })
+                        {
+                            HashSet<long> removeSet = [.. request.RemoveDependencyIds];
+                            computedDeps.RemoveAll(removeSet.Contains);
+                        }
+
+                        EnsureDependenciesExist(computedDeps, taskById);
+                        DependencyGraphValidator.EnsureNoCycle(allTasks, taskId, computedDeps);
+                        nextDeps = computedDeps;
+                    }
+
+                    // 所有校验通过后再落写到内存对象，未改动字段严格维持原样
+                    if (request.Priority.HasValue)
+                    {
+                        task.Priority = request.Priority.Value;
+                    }
+                    if (request.ExecutionMode.HasValue)
+                    {
+                        task.ExecutionMode = request.ExecutionMode.Value;
+                    }
+                    if (request.AutoMerge.HasValue)
+                    {
+                        task.AutoMerge = request.AutoMerge.Value;
+                    }
+                    if (request.RequireWalkthrough.HasValue)
+                    {
+                        task.RequireWalkthrough = request.RequireWalkthrough.Value;
+                    }
+
+                    if (request.UseDefaultModel)
+                    {
+                        (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
+                            requestedAdapter: null,
+                            requestedModel: null,
+                            inheritedTagModel: null,
+                            _config.DefaultAdapter,
+                            _config.DefaultModel);
+                        task.AdapterName = resolvedAdapter;
+                        task.Model = resolvedModel;
+                        task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(request.AdapterName) || !string.IsNullOrWhiteSpace(request.Model))
+                    {
+                        bool requestedAutoAdapter = UserModelTiersConfig.IsAutoOrTierAdapter(request.AdapterName);
+                        bool hasRequestAdapter = !string.IsNullOrWhiteSpace(request.AdapterName);
+                        bool hasRequestModel = !string.IsNullOrWhiteSpace(request.Model);
+
+                        string? targetAdapter = hasRequestAdapter
+                            ? request.AdapterName!.Trim()
+                            : (UserModelTiersConfig.TryNormalizeTierKey(request.Model, out _) ? null : task.AdapterName);
+                        string targetModel = hasRequestModel
+                            ? request.Model!.Trim()
+                            : task.Model;
+                        (string resolvedAdapter, string resolvedModel) = _config.UserModelTiers.ResolveAdapterAndModel(
+                            targetAdapter,
+                            targetModel,
+                            inheritedTagModel: null,
+                            _config.DefaultAdapter,
+                            _config.DefaultModel);
+                        task.AdapterName = resolvedAdapter;
+                        task.Model = resolvedModel;
+
+                        if (requestedAutoAdapter && hasRequestModel && UserModelTiersConfig.TryNormalizeTierKey(request.Model, out string tierKey))
+                        {
+                            task.ModelSource = $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tierKey}";
+                        }
+                        else if (requestedAutoAdapter && !hasRequestModel)
+                        {
+                            task.ModelSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
+                        }
+                        else
+                        {
+                            task.ModelSource = BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(request.VerifyPreset))
+                    {
+                        task.VerifyPreset = request.VerifyPreset.Trim();
+                    }
+
+                    if (parentChanged)
+                    {
+                        task.ParentTaskId = nextParentId;
+                    }
+
+                    bool tagsChanged = false;
+                    if (distinctReplaceTags is not null)
+                    {
+                        task.TagIds = [.. distinctReplaceTags];
+                        tagsChanged = true;
+                    }
+                    else if (distinctAddTags is { Count: > 0 } || distinctRemoveTags is { Count: > 0 })
+                    {
+                        List<long> nextTags = [.. task.TagIds];
+                        if (distinctAddTags is { Count: > 0 })
+                        {
+                            foreach (long tid in distinctAddTags)
+                            {
+                                if (!nextTags.Contains(tid))
+                                {
+                                    nextTags.Add(tid);
+                                }
+                            }
+                        }
+                        if (distinctRemoveTags is { Count: > 0 })
+                        {
+                            HashSet<long> removeSet = [.. distinctRemoveTags];
+                            nextTags.RemoveAll(removeSet.Contains);
+                        }
+                        task.TagIds = nextTags;
+                        tagsChanged = true;
+                    }
+
+                    if (nextExcluded is not null)
+                    {
+                        task.ExcludedScopes = nextExcluded;
+                    }
+
+                    bool allowedScopesChanged = false;
+                    if (normalizedAllowedScopes is not null)
+                    {
+                        task.AllowedScopes = [.. normalizedAllowedScopes];
+                        allowedScopesChanged = true;
+                    }
+
+                    if (nextDeps is not null)
+                    {
+                        task.DependencyIds = nextDeps;
+                        if (task.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued)
+                        {
+                            task.Status = DeterminePublishedStatus(nextDeps, taskById);
+                        }
+                    }
+
+                    if (request.PublishDrafts == true && TaskStateMachine.CanPublish(task.Status))
+                    {
+                        task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                            ? Enum_TaskStatus.Queued
+                            : Enum_TaskStatus.Blocked;
+                    }
+
+                    task.UpdatedAtUtc = now;
+                    pendingCommits.Add((task, tagsChanged, nextDeps is not null, previousStatus, allowedScopesChanged));
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException)
+                {
+                    failures.Add(new BatchUpdateTaskFailure { TaskId = taskId, Error = ex.Message });
+                }
+            }
+
+            if (pendingCommits.Count > 0)
+            {
+                _repository.ExecuteInTransaction(() =>
+                {
+                    foreach ((TaskItem task, bool tagsChanged, bool depsChanged, Enum_TaskStatus previousStatus, bool allowedScopesChanged) in pendingCommits)
+                    {
+                        _repository.UpdateTask(task);
+                        if (allowedScopesChanged && task.AllowedScopes.Count > 0)
+                        {
+                            _governanceService?.RecordCreatorInitialScopeUnderTransaction(task, task.AllowedScopes, "批量更新预执行工单修改范围");
+                        }
+                        if (depsChanged)
+                        {
+                            _repository.ReplaceDependencies(task.Id, task.DependencyIds);
+                        }
+                        if (tagsChanged)
+                        {
+                            _repository.ReplaceTaskTags(task.Id, task.TagIds);
+                        }
+                        if (task.Status != previousStatus)
+                        {
+                            string reason = previousStatus == Enum_TaskStatus.Draft ? "批量发布工单" : "批量编辑依赖导致状态变化";
+                            _repository.RecordStageTransition(task.Id, task.Status, now, reason);
+                            if (previousStatus == Enum_TaskStatus.Draft)
+                            {
+                                _repository.AppendEvent(task.Id, Enum_EventKind.Published, $"工单已批量发布，进入状态：{task.Status}");
+                            }
+                        }
+                        _repository.AppendEvent(task.Id, Enum_EventKind.SystemNotice, "工单信息已通过批量操作更新。");
+                        updatedTasks.Add(task);
+                    }
+                });
+            }
+        }
+
+        if (updatedTasks.Count > 0)
+        {
+            _notifier.NotifyChanged($"tasks_batch_updated:{updatedTasks.Count}");
+        }
+
+        string msg = failures.Count == 0
+            ? $"已批量更新 {updatedTasks.Count} 条工单。"
+            : $"已批量更新 {updatedTasks.Count} 条工单，{failures.Count} 条已跳过。";
+
+        return new BatchUpdateTasksResult
+        {
+            RequestedCount = distinctIds.Count,
+            UpdatedCount = updatedTasks.Count,
+            SkippedCount = failures.Count,
+            UpdatedTaskIds = updatedTasks.Select(t => t.Id).ToList(),
+            UpdatedTasks = updatedTasks,
+            FailedTasks = failures,
+            Message = msg
+        };
+    }
+
+    /// <summary>
+    /// 当用户级或仓库级默认模型配置发生变更时，自动同步本仓库内所有未开始（Draft/Blocked/Queued 且未归档）
+    /// 且原本使用默认项或模型档位的工单。
+    /// </summary>
+    public int SyncUnstartedTaskModelsForDefaultChange(
+        EffectiveModelDefaultsSnapshot oldDefaults,
+        EffectiveModelDefaultsSnapshot newDefaults)
+    {
+        if (oldDefaults is null || newDefaults is null)
+        {
+            return 0;
+        }
+
+        bool defaultChanged =
+            !string.Equals(oldDefaults.DefaultAdapter, newDefaults.DefaultAdapter, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(oldDefaults.DefaultModel, newDefaults.DefaultModel, StringComparison.OrdinalIgnoreCase);
+
+        HashSet<string> changedTiers = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string tierKey in new[] { UserConfigConsts.MODEL_TIER_PRO, UserConfigConsts.MODEL_TIER_FLASH, UserConfigConsts.MODEL_TIER_LITE })
+        {
+            oldDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) oldTier);
+            newDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) newTier);
+            if (!string.Equals(oldTier.AdapterName, newTier.AdapterName, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(oldTier.Model, newTier.Model, StringComparison.OrdinalIgnoreCase))
+            {
+                changedTiers.Add(tierKey);
+            }
+        }
+
+        int updatedCount = 0;
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            List<(TaskItem Task, string OldAdapter, string OldModel, string Reason)> toUpdate = [];
+
+            foreach (TaskItem task in allTasks)
+            {
+                if (task.IsArchived ||
+                    task.Status is not (Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued))
+                {
+                    continue;
+                }
+
+                string oldAdapter = task.AdapterName;
+                string oldModel = task.Model;
+                string? targetAdapter = null;
+                string? targetModel = null;
+                string? nextSource = task.ModelSource;
+                string? reason = null;
+
+                if (string.Equals(task.ModelSource, BoardCoreConsts.MODEL_SOURCE_DEFAULT, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetAdapter = newDefaults.DefaultAdapter;
+                    targetModel = newDefaults.DefaultModel;
+                    reason = "默认模型配置变更";
+                }
+                else if (!string.IsNullOrWhiteSpace(task.ModelSource) &&
+                         task.ModelSource.StartsWith(BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX, StringComparison.OrdinalIgnoreCase))
+                {
+                    string tierKey = task.ModelSource[BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX.Length..].Trim();
+                    if (newDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) newTier) &&
+                        !string.IsNullOrWhiteSpace(newTier.AdapterName) &&
+                        !string.IsNullOrWhiteSpace(newTier.Model))
+                    {
+                        targetAdapter = newTier.AdapterName;
+                        targetModel = newTier.Model;
+                        reason = $"模型档位 ({tierKey}) 配置变更";
+                    }
+                }
+                else if (string.Equals(task.ModelSource, BoardCoreConsts.MODEL_SOURCE_EXPLICIT, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                else
+                {
+                    // 兼容旧版未记录 ModelSource 的未开始工单：按原默认解析值或档位解析值匹配。
+                    if (defaultChanged &&
+                        string.Equals(task.AdapterName, oldDefaults.DefaultAdapter, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(task.Model, oldDefaults.DefaultModel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetAdapter = newDefaults.DefaultAdapter;
+                        targetModel = newDefaults.DefaultModel;
+                        nextSource = BoardCoreConsts.MODEL_SOURCE_DEFAULT;
+                        reason = "默认模型配置变更";
+                    }
+                    else
+                    {
+                        foreach (string tierKey in changedTiers)
+                        {
+                            if (!oldDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) oldTier) ||
+                                !newDefaults.TierResolutions.TryGetValue(tierKey, out (string AdapterName, string Model) newTier))
+                            {
+                                continue;
+                            }
+
+                            bool matchesResolvedTier =
+                                string.Equals(task.AdapterName, oldTier.AdapterName, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(task.Model, oldTier.Model, StringComparison.OrdinalIgnoreCase);
+                            bool matchesRawTierAlias =
+                                UserModelTiersConfig.TryNormalizeTierKey(task.Model, out string rawTier) &&
+                                string.Equals(rawTier, tierKey, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(task.AdapterName, oldTier.AdapterName, StringComparison.OrdinalIgnoreCase);
+
+                            if (matchesResolvedTier || matchesRawTierAlias)
+                            {
+                                targetAdapter = newTier.AdapterName;
+                                targetModel = newTier.Model;
+                                nextSource = $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tierKey}";
+                                reason = $"模型档位 ({tierKey}) 配置变更";
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(targetAdapter) || string.IsNullOrWhiteSpace(targetModel))
+                {
+                    continue;
+                }
+
+                if (string.Equals(task.AdapterName, targetAdapter, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(task.Model, targetModel, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                task.AdapterName = targetAdapter;
+                task.Model = targetModel;
+                task.ModelSource = nextSource;
+                task.UpdatedAtUtc = now;
+                toUpdate.Add((task, oldAdapter, oldModel, reason ?? "默认模型配置变更"));
+            }
+
+            if (toUpdate.Count > 0)
+            {
+                _repository.ExecuteInTransaction(() =>
+                {
+                    foreach ((TaskItem task, string oldAdapter, string oldModel, string reason) in toUpdate)
+                    {
+                        _repository.UpdateTask(task);
+                        _repository.AppendEvent(
+                            task.Id,
+                            Enum_EventKind.SystemNotice,
+                            $"{reason}，未开始工单自动同步环境/模型：{oldAdapter}/{oldModel} → {task.AdapterName}/{task.Model}");
+                    }
+                });
+                updatedCount = toUpdate.Count;
+            }
+        }
+
+        if (updatedCount > 0)
+        {
+            _notifier.NotifyChanged($"tasks_model_synced:{updatedCount}");
+        }
+
+        return updatedCount;
     }
 
     private void ApplyTaskAttachmentUpdates(long taskId, UpdateTaskRequest request)
@@ -2494,6 +3058,7 @@ public sealed class TaskBoardService
             inheritedModel,
             _config.DefaultAdapter,
             _config.DefaultModel);
+        string resolvedModelSource = ResolveCreatedModelSource(request.AdapterName, request.Model, inheritedModel);
         string resolvedPreset = !string.IsNullOrWhiteSpace(request.VerifyPreset)
             ? request.VerifyPreset.Trim()
             : inheritedPreset ?? BoardCoreConsts.VERIFY_PRESET_DEFAULT;
@@ -2533,6 +3098,7 @@ public sealed class TaskBoardService
             RequireWalkthrough = resolvedRequireWalkthrough,
             AdapterName = resolvedAdapter,
             Model = resolvedModel,
+            ModelSource = resolvedModelSource,
             VerifyPreset = resolvedPreset,
             DependencyIds = distinctDeps,
             TagIds = distinctTags,
@@ -2829,6 +3395,32 @@ public sealed class TaskBoardService
             normalized = normalized.Take(BoardCoreConsts.MAX_STORED_CHANGED_FILES).ToList();
         }
         return normalized;
+    }
+
+    private static string ResolveCreatedModelSource(
+        string? requestedAdapter,
+        string? requestedModel,
+        string? inheritedTagModel)
+    {
+        bool autoAdapter = UserModelTiersConfig.IsAutoOrTierAdapter(requestedAdapter);
+        if (autoAdapter && string.IsNullOrWhiteSpace(requestedModel))
+        {
+            if (!string.IsNullOrWhiteSpace(inheritedTagModel))
+            {
+                return UserModelTiersConfig.TryNormalizeTierKey(inheritedTagModel, out string tagTier)
+                    ? $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{tagTier}"
+                    : BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
+            }
+
+            return BoardCoreConsts.MODEL_SOURCE_DEFAULT;
+        }
+
+        if (autoAdapter && UserModelTiersConfig.TryNormalizeTierKey(requestedModel, out string reqTier))
+        {
+            return $"{BoardCoreConsts.MODEL_SOURCE_TIER_PREFIX}{reqTier}";
+        }
+
+        return BoardCoreConsts.MODEL_SOURCE_EXPLICIT;
     }
 
     private static bool AreAllDependenciesDone(IReadOnlyList<long> dependencyIds, Dictionary<long, TaskItem> taskById)

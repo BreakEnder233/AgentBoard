@@ -17,6 +17,7 @@ public sealed class UpdateTaskRequest
     public string? PlanDocPath { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }
+    public bool UseDefaultModel { get; set; }
     public string? VerifyPreset { get; set; }
     public List<long>? DependencyIds { get; set; }
     public List<long>? TagIds { get; set; }

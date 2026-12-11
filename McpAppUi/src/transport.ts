@@ -4,6 +4,8 @@ import type {
   AddOrCreateRepositoryPayload,
   AntigravityProbeResult,
   ArchivedTasksPage,
+  BatchUpdateTasksPayload,
+  BatchUpdateTasksResult,
   BoardLogFileContentResult,
   BoardLogFilesResult,
   BoardLogsQueryResult,
@@ -12,6 +14,7 @@ import type {
   FastForwardMainResult,
   FileSystemBrowseResult,
   HarnessProbeResult,
+  OpenTaskFolderResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
   PerformancePlanSnapshot,
@@ -41,6 +44,7 @@ export interface BoardTransport {
   getTask(taskId: number): Promise<TaskDetailPayload>;
   createTask(payload: Record<string, unknown>): Promise<{ id: number }>;
   updateTask(taskId: number, payload: Record<string, unknown>): Promise<unknown>;
+  batchUpdateTasks(payload: BatchUpdateTasksPayload): Promise<BatchUpdateTasksResult>;
   attachSession(payload: Record<string, unknown>): Promise<{ id: number }>;
   publishTask(taskId: number): Promise<unknown>;
   switchToNewSession(taskId: number): Promise<unknown>;
@@ -64,6 +68,7 @@ export interface BoardTransport {
   getAttachmentPreviewUrl(attachment: TaskAttachment): Promise<string>;
   downloadAttachment(attachment: TaskAttachment): Promise<void>;
   listTaskFiles(taskId: number): Promise<{ taskId: number; storageDirPath?: string; files: TaskStorageFileInfo[] }>;
+  openTaskStorageFolder(taskId: number): Promise<OpenTaskFolderResult>;
   readTaskTextFile(taskId: number, relativePath: string): Promise<{ file: TaskStorageFileInfo; content: string; totalLines: number }>;
   writeTaskTextFile(
     taskId: number,
@@ -189,6 +194,13 @@ export class WebBoardTransport implements BoardTransport {
 
   updateTask(taskId: number, payload: Record<string, unknown>): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}`, { method: 'PUT', body: JSON.stringify(payload) });
+  }
+
+  batchUpdateTasks(payload: BatchUpdateTasksPayload): Promise<BatchUpdateTasksResult> {
+    return apiJson<BatchUpdateTasksResult>('/api/tasks/batch-update', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
   }
 
   attachSession(payload: Record<string, unknown>): Promise<{ id: number }> {
@@ -349,6 +361,10 @@ export class WebBoardTransport implements BoardTransport {
 
   listTaskFiles(taskId: number): Promise<{ taskId: number; storageDirPath?: string; files: TaskStorageFileInfo[] }> {
     return apiJson(`/api/tasks/${taskId}/files`);
+  }
+
+  openTaskStorageFolder(taskId: number): Promise<OpenTaskFolderResult> {
+    return apiJson<OpenTaskFolderResult>(`/api/tasks/${taskId}/files/open-folder`, { method: 'POST' });
   }
 
   readTaskTextFile(taskId: number, relativePath: string): Promise<{ file: TaskStorageFileInfo; content: string; totalLines: number }> {

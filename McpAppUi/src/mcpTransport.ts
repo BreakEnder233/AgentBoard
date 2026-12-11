@@ -6,6 +6,8 @@ import type {
   AddOrCreateRepositoryPayload,
   AntigravityProbeResult,
   ArchivedTasksPage,
+  BatchUpdateTasksPayload,
+  BatchUpdateTasksResult,
   BoardLogFileContentResult,
   BoardLogFilesResult,
   BoardLogsQueryResult,
@@ -14,6 +16,7 @@ import type {
   FastForwardMainResult,
   FileSystemBrowseResult,
   HarnessProbeResult,
+  OpenTaskFolderResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
   PerformancePlanSnapshot,
@@ -141,6 +144,10 @@ export class McpBoardTransport implements BoardTransport {
 
   updateTask(taskId: number, payload: Record<string, unknown>): Promise<unknown> {
     return this.callTool('board_update_task', { taskId, ...payload });
+  }
+
+  batchUpdateTasks(payload: BatchUpdateTasksPayload): Promise<BatchUpdateTasksResult> {
+    return this.callTool<BatchUpdateTasksResult>('board_update_task', { ...payload });
   }
 
   attachSession(payload: Record<string, unknown>): Promise<{ id: number }> {
@@ -304,6 +311,13 @@ export class McpBoardTransport implements BoardTransport {
       includeMessages: false
     });
     return { taskId: res.taskId, storageDirPath: res.storageDirPath, files: res.workspaceFiles || [] };
+  }
+
+  openTaskStorageFolder(taskId: number): Promise<OpenTaskFolderResult> {
+    return this.callTool<OpenTaskFolderResult>('board_manage_attachments', {
+      action: 'open_folder',
+      taskId
+    });
   }
 
   readTaskTextFile(taskId: number, relativePath: string): Promise<{ file: TaskStorageFileInfo; content: string; totalLines: number }> {

@@ -202,10 +202,16 @@ public static class BoardConfigLoader
                 else if (string.Equals(prop.Name, "defaultAdapter", StringComparison.OrdinalIgnoreCase))
                 {
                     config.HasExplicitDefaultAdapter = true;
+                    config.ProjectFileDefaultAdapter = prop.Value.ValueKind == JsonValueKind.String
+                        ? prop.Value.GetString()?.Trim()
+                        : null;
                 }
                 else if (string.Equals(prop.Name, "defaultModel", StringComparison.OrdinalIgnoreCase))
                 {
                     config.HasExplicitDefaultModel = true;
+                    config.ProjectFileDefaultModel = prop.Value.ValueKind == JsonValueKind.String
+                        ? prop.Value.GetString()?.Trim()
+                        : null;
                 }
                 else if (string.Equals(prop.Name, "baseBranch", StringComparison.OrdinalIgnoreCase))
                 {

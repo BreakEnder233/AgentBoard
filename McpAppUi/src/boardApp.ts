@@ -1,3 +1,4 @@
+import { createBatchEditModal } from './components/batchEditModal';
 import { hasUnsavedDetailChanges, renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
 import { createDocViewerModal } from './components/docViewerModal';
 import { startLiveClock, tickLiveClock } from './components/liveClock';
@@ -38,6 +39,8 @@ export function mountBoardApp(transport: BoardTransport): void {
   let activeView: ActiveView = 'board';
   let archivedSectionExpanded = false;
   const collapsedTaskIds = new Set<number>();
+  const selectedTaskIds = new Set<number>();
+  let lastSelectedTaskId: number | null = null;
   let timelineIncludeArchived = true;
   let timelineRangePreset: TimelineRangePreset = '24h';
   const detailPayloadCache = new Map<number, TaskDetailPayload>();
@@ -64,6 +67,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   const mainEl = document.getElementById('mainContent')!;
   const systemAlertBarEl = document.getElementById('systemAlertBar')!;
+  const batchActionBarEl = document.getElementById('batchActionBar')!;
 
   const repoPopoverEl = document.getElementById('repoPopover')!;
   const queuePopoverEl = document.getElementById('queuePopover')!;
@@ -153,6 +157,8 @@ export function mountBoardApp(transport: BoardTransport): void {
     closeDetailDrawer();
     archivedSectionExpanded = false;
     collapsedTaskIds.clear();
+    selectedTaskIds.clear();
+    lastSelectedTaskId = null;
     detailPayloadCache.clear();
     filterState.selectedTagId = null;
     filterState.search = '';
@@ -217,6 +223,18 @@ export function mountBoardApp(transport: BoardTransport): void {
   const taskModal = createTaskModal(
     transport,
     async () => {
+      await refreshAll(false, true);
+    },
+    openUserTierConfig
+  );
+
+  const batchEditModal = createBatchEditModal(
+    transport,
+    async (clearSelection) => {
+      if (clearSelection) {
+        selectedTaskIds.clear();
+        lastSelectedTaskId = null;
+      }
       await refreshAll(false, true);
     },
     openUserTierConfig
@@ -671,6 +689,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     document.getElementById('viewTimelineBtn')!.classList.toggle('active', activeView === 'timeline');
 
     renderSystemAlertBar(warningSchedules);
+    renderBatchActionBar();
 
     if (!queuePopoverEl.classList.contains('hidden')) {
       renderQueuePopoverContent(queuePopoverEl, boardState, popoverCallbacks);
@@ -777,11 +796,206 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (openSchBtn) openSchBtn.onclick = () => { if (boardState) scheduleModal.open(boardState); };
   }
 
+  function renderBatchActionBar(): void {
+    if (!boardState || !hasActiveRepo(boardState) || activeView !== 'board') {
+      batchActionBarEl.classList.add('hidden');
+      batchActionBarEl.innerHTML = '';
+      return;
+    }
+
+    const visibleTasks = boardState.snapshot.tasks || [];
+    const visibleMap = new Map<number, TaskItem>(visibleTasks.map(t => [t.id, t]));
+    for (const id of [...selectedTaskIds]) {
+      if (!visibleMap.has(id)) {
+        selectedTaskIds.delete(id);
+      }
+    }
+
+    if (selectedTaskIds.size === 0) {
+      batchActionBarEl.classList.add('hidden');
+      batchActionBarEl.innerHTML = '';
+      return;
+    }
+
+    const selectedTasks = [...selectedTaskIds]
+      .map(id => visibleMap.get(id))
+      .filter((t): t is TaskItem => Boolean(t));
+
+    const editableTasks = selectedTasks.filter(t => t.status !== 'Done' && t.status !== 'Cancelled');
+    const draftTasks = selectedTasks.filter(t => !t.isArchived && t.status === 'Draft');
+    const retryableTasks = selectedTasks.filter(t => !t.isArchived && (t.status === 'Failed' || t.status === 'Cancelled'));
+    const unarchivedTasks = selectedTasks.filter(t => !t.isArchived);
+    const archivedTasks = selectedTasks.filter(t => Boolean(t.isArchived));
+    const cancellableTasks = selectedTasks.filter(t => !t.isArchived && t.status !== 'Done' && t.status !== 'Cancelled');
+    const visibleNotStarted = visibleTasks.filter(t => !t.isArchived && ['Draft', 'Blocked', 'Queued'].includes(t.status));
+
+    batchActionBarEl.classList.remove('hidden');
+    batchActionBarEl.innerHTML = `
+      <div class="batch-bar-left">
+        <span class="batch-count-pill">已选 <strong>${selectedTasks.length}</strong> 条工单</span>
+        ${visibleNotStarted.length > 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="batchSelectNotStartedBtn" title="选中当前全部未开始工单（草稿/阻塞/排队）">全选未开始 (${visibleNotStarted.length})</button>` : ''}
+        <button type="button" class="btn btn-ghost btn-xs" id="batchSelectAllVisibleBtn">全选当前 (${visibleTasks.length})</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="batchClearSelectionBtn">取消选择</button>
+      </div>
+      <div class="batch-bar-actions">
+        <button type="button" class="btn btn-primary btn-xs" id="batchOpenEditBtn" ${editableTasks.length === 0 ? 'disabled title="所选工单均为终态，无法编辑"' : 'title="批量修改所选工单属性（未改动字段保持各工单原样）"'}>${svgIcon('edit', 12)}<span>批量编辑${editableTasks.length > 0 ? ` (${editableTasks.length})` : ''}</span></button>
+        ${draftTasks.length > 0 ? `<button type="button" class="btn btn-xs" id="batchPublishBtn" title="将所选草稿工单批量发布进入调度">${svgIcon('play', 12)}<span>发布 (${draftTasks.length})</span></button>` : ''}
+        ${retryableTasks.length > 0 ? `<button type="button" class="btn btn-xs" id="batchRetryBtn" title="重新激活所选失败或已撤销工单">${svgIcon('rotate-ccw', 12)}<span>重激活 (${retryableTasks.length})</span></button>` : ''}
+        ${unarchivedTasks.length > 0 ? `<button type="button" class="btn btn-xs" id="batchArchiveBtn" title="批量归档所选工单">${svgIcon('archive', 12)}<span>归档 (${unarchivedTasks.length})</span></button>` : ''}
+        ${archivedTasks.length > 0 ? `<button type="button" class="btn btn-xs" id="batchUnarchiveBtn" title="批量取消归档所选工单">${svgIcon('archive-restore', 12)}<span>恢复 (${archivedTasks.length})</span></button>` : ''}
+        ${cancellableTasks.length > 0 ? `<button type="button" class="btn btn-danger btn-xs" id="batchCancelBtn" title="批量撤销所选未终结工单">${svgIcon('x', 12)}<span>撤销 (${cancellableTasks.length})</span></button>` : ''}
+      </div>
+    `;
+
+    const selNotStartedBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchSelectNotStartedBtn');
+    if (selNotStartedBtn) {
+      selNotStartedBtn.onclick = () => {
+        selectedTaskIds.clear();
+        for (const t of visibleNotStarted) selectedTaskIds.add(t.id);
+        renderMainView();
+      };
+    }
+
+    batchActionBarEl.querySelector<HTMLButtonElement>('#batchSelectAllVisibleBtn')!.onclick = () => {
+      for (const t of visibleTasks) selectedTaskIds.add(t.id);
+      renderMainView();
+    };
+
+    batchActionBarEl.querySelector<HTMLButtonElement>('#batchClearSelectionBtn')!.onclick = () => {
+      selectedTaskIds.clear();
+      lastSelectedTaskId = null;
+      renderMainView();
+    };
+
+    const editBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchOpenEditBtn');
+    if (editBtn) {
+      editBtn.onclick = () => {
+        if (boardState && selectedTasks.length > 0) {
+          batchEditModal.open(boardState, selectedTasks);
+        }
+      };
+    }
+
+    const publishBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchPublishBtn');
+    if (publishBtn) {
+      publishBtn.onclick = () => {
+        void (async () => {
+          try {
+            const res = await transport.batchUpdateTasks({
+              taskIds: draftTasks.map(t => t.id),
+              publishDrafts: true
+            });
+            showToast(res.message || `已批量发布 ${res.updatedCount} 条草稿工单`);
+            selectedTaskIds.clear();
+            await refreshAll(false, true);
+          } catch (err) {
+            showToast(`批量发布失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    }
+
+    const retryBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchRetryBtn');
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        void (async () => {
+          let okCount = 0;
+          let failCount = 0;
+          for (const t of retryableTasks) {
+            try {
+              await transport.retryTask(t.id);
+              okCount++;
+            } catch {
+              failCount++;
+            }
+          }
+          showToast(failCount === 0
+            ? `已批量重新激活 ${okCount} 条工单`
+            : `已重新激活 ${okCount} 条工单，${failCount} 条失败`);
+          selectedTaskIds.clear();
+          await refreshAll(false, true);
+        })();
+      };
+    }
+
+    const archiveBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchArchiveBtn');
+    if (archiveBtn) {
+      archiveBtn.onclick = () => {
+        void (async () => {
+          const ok = await confirmAction(
+            `确定批量归档已选的 ${unarchivedTasks.length} 条工单吗？`,
+            '批量归档工单',
+            '确认归档'
+          );
+          if (!ok) return;
+          try {
+            const ids = unarchivedTasks.map(t => t.id);
+            const res = await transport.archiveTasksBatch(ids, true);
+            if (selectedTaskId !== null && ids.includes(selectedTaskId)) closeDetailDrawer();
+            showToast(res.message || `已批量归档 ${ids.length} 条工单`);
+            selectedTaskIds.clear();
+            await refreshAll(false, true);
+          } catch (err) {
+            showToast(`批量归档失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    }
+
+    const unarchiveBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchUnarchiveBtn');
+    if (unarchiveBtn) {
+      unarchiveBtn.onclick = () => {
+        void (async () => {
+          try {
+            const ids = archivedTasks.map(t => t.id);
+            const res = await transport.archiveTasksBatch(ids, false);
+            showToast(res.message || `已批量恢复 ${ids.length} 条工单`);
+            selectedTaskIds.clear();
+            await refreshAll(false, true);
+          } catch (err) {
+            showToast(`批量恢复失败：${(err as Error).message}`);
+          }
+        })();
+      };
+    }
+
+    const cancelBtn = batchActionBarEl.querySelector<HTMLButtonElement>('#batchCancelBtn');
+    if (cancelBtn) {
+      cancelBtn.onclick = () => {
+        void (async () => {
+          const ok = await confirmAction(
+            `确定批量撤销已选的 ${cancellableTasks.length} 条未终结工单吗？（下游依赖将保持阻塞，不自动删除 Worktree）`,
+            '批量撤销工单',
+            '确认撤销',
+            true
+          );
+          if (!ok) return;
+          let okCount = 0;
+          let failCount = 0;
+          for (const t of cancellableTasks) {
+            try {
+              await transport.cancelTask(t.id, 'KeepDependentsBlocked', false);
+              okCount++;
+            } catch {
+              failCount++;
+            }
+          }
+          showToast(failCount === 0
+            ? `已批量撤销 ${okCount} 条工单`
+            : `已撤销 ${okCount} 条工单，${failCount} 条失败`);
+          selectedTaskIds.clear();
+          await refreshAll(false, true);
+        })();
+      };
+    }
+  }
+
   function renderMainView(): void {
     if (!boardState) return;
     renderHeaderAndPopovers();
 
     if (!hasActiveRepo(boardState)) {
+      batchActionBarEl.classList.add('hidden');
       unmountBoardView(mainEl);
       renderZeroRepoEmptyView(mainEl, boardState, transport, {
         onRepositoryChanged: async () => {
@@ -799,9 +1013,48 @@ export function mountBoardApp(transport: BoardTransport): void {
       renderBoardView(
         mainEl,
         boardState,
-        { archivedSectionExpanded, collapsedTaskIds },
+        { archivedSectionExpanded, collapsedTaskIds, selectedTaskIds },
         {
           onSelectTask: (id) => { void openDetail(id, false); },
+          onToggleTaskSelection: (id, checked, shiftKey, orderedVisibleIds) => {
+            if (shiftKey && lastSelectedTaskId !== null && orderedVisibleIds.length > 0) {
+              const startIdx = orderedVisibleIds.indexOf(lastSelectedTaskId);
+              const endIdx = orderedVisibleIds.indexOf(id);
+              if (startIdx >= 0 && endIdx >= 0) {
+                const lo = Math.min(startIdx, endIdx);
+                const hi = Math.max(startIdx, endIdx);
+                for (let i = lo; i <= hi; i++) {
+                  if (checked) selectedTaskIds.add(orderedVisibleIds[i]);
+                  else selectedTaskIds.delete(orderedVisibleIds[i]);
+                }
+              } else {
+                if (checked) selectedTaskIds.add(id);
+                else selectedTaskIds.delete(id);
+              }
+            } else {
+              if (checked) selectedTaskIds.add(id);
+              else selectedTaskIds.delete(id);
+            }
+            lastSelectedTaskId = id;
+            renderMainView();
+          },
+          onToggleSectionSelection: (ids, checked) => {
+            for (const id of ids) {
+              if (checked) selectedTaskIds.add(id);
+              else selectedTaskIds.delete(id);
+            }
+            renderMainView();
+          },
+          onOpenTaskFolder: (id) => {
+            void (async () => {
+              try {
+                const res = await transport.openTaskStorageFolder(id);
+                showToast(res.message || `已打开工单 #${id} 文件空间`);
+              } catch (err) {
+                showToast(`打开文件空间失败：${(err as Error).message}`);
+              }
+            })();
+          },
           onForceWake: (id) => {
             void (async () => {
               try {
@@ -926,6 +1179,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     tickLiveClock();
     taskModal.refresh(boardState);
+    batchEditModal.refresh(boardState);
     tagManager.refresh(boardState);
     maintenanceModal.refresh(boardState);
     scheduleModal.refresh(boardState);
@@ -1331,6 +1585,11 @@ export function mountBoardApp(transport: BoardTransport): void {
   window.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       closeAllPopovers();
+      if (getTopModalId() === null && selectedTaskIds.size > 0) {
+        selectedTaskIds.clear();
+        lastSelectedTaskId = null;
+        renderMainView();
+      }
       return;
     }
 

@@ -18,6 +18,7 @@ public sealed class TaskItem
     public bool AutoMerge { get; set; } = true;
     public string AdapterName { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
     public string Model { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;
+    public string? ModelSource { get; set; }
     public string VerifyPreset { get; set; } = BoardCoreConsts.VERIFY_PRESET_DEFAULT;
     public string? SessionId { get; set; }
     public string? SessionTitle { get; set; }

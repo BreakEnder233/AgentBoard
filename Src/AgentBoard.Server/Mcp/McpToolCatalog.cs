@@ -493,14 +493,14 @@ public static class McpToolCatalog
             new
             {
                 name = "board_update_task",
-                description = "更新未终结工单的标题、说明、优先级、模式、模型、标签、依赖或附件。",
+                description = "更新单个或批量(taskIds)未终结工单；未传入的字段维持原样。",
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
+                        taskIds = new { type = "array", items = new { type = "integer" } },
                         title = new { type = "string" },
                         description = new { type = "string" },
                         parentTaskId = new { type = "integer" },
@@ -514,16 +514,22 @@ public static class McpToolCatalog
                         planDocPath = new { type = "string", description = "如 plan.md" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
+                        useDefaultModel = new { type = "boolean" },
                         verifyPreset = new { type = "string" },
                         dependencyIds = new { type = "array", items = new { type = "integer" } },
+                        addDependencyIds = new { type = "array", items = new { type = "integer" } },
+                        removeDependencyIds = new { type = "array", items = new { type = "integer" } },
                         tagIds = new { type = "array", items = new { type = "integer" } },
+                        addTagIds = new { type = "array", items = new { type = "integer" } },
+                        removeTagIds = new { type = "array", items = new { type = "integer" } },
                         attachmentIds = new { type = "array", items = new { type = "string" } },
                         addAttachmentPaths = new { type = "array", items = new { type = "string" } },
                         removeAttachmentIds = new { type = "array", items = new { type = "string" } },
                         contextRefs = new { type = "array", items = new { type = "string" } },
                         excludedScopes = new { type = "array", items = new { type = "string" } },
                         allowedScopes = new { type = "array", items = new { type = "string" } },
-                        sharedContextContent = new { type = "string" }
+                        sharedContextContent = new { type = "string" },
+                        publishDrafts = new { type = "boolean" }
                     }
                 }
             },
@@ -802,7 +808,7 @@ public static class McpToolCatalog
                         action = new
                         {
                             type = "string",
-                            @enum = new[] { "list", "import_path", "upload_base64", "write_text", "edit_text", "read_text", "read_content", "delete" }
+                            @enum = new[] { "list", "import_path", "upload_base64", "write_text", "edit_text", "read_text", "read_content", "delete", "open_folder" }
                         },
                         taskId = new { type = "integer" },
                         messageId = new { type = "integer" },

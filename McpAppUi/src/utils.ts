@@ -3,10 +3,10 @@ import { svgIcon } from './utils/icons';
 import { closeModal, openModal, registerModal } from './utils/modalManager';
 
 export function resolveDefaultAdapterName(state?: BoardPayload | null): string {
-  const userEffective = state?.userConfig?.effectiveDefaultAdapter?.trim();
-  if (userEffective) return userEffective;
   const configured = state?.config?.defaultAdapter?.trim();
   if (configured && configured !== 'auto') return configured;
+  const userEffective = state?.userConfig?.effectiveDefaultAdapter?.trim();
+  if (userEffective) return userEffective;
   const available = state?.adapters?.find(a => a.isAvailable)?.name?.trim();
   if (available) return available;
   const first = state?.adapters?.[0]?.name?.trim();

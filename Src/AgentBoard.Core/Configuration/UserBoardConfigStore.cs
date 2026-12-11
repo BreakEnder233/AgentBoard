@@ -269,7 +269,9 @@ public sealed class UserBoardConfigStore
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
         List<string>? defaultAllowedScopes = null,
-        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
+        string? defaultAdapter = null,
+        string? defaultModel = null)
     {
         string normalizedPath = NormalizeRepositoryPath(repositoryPath);
         lock (_syncRoot)
@@ -305,6 +307,8 @@ public sealed class UserBoardConfigStore
                     AllowAgentSelfExpandScope = allowAgentSelfExpandScope,
                     DefaultAllowedScopes = defaultAllowedScopes is null ? null : NormalizeScopeList(defaultAllowedScopes),
                     WorkspaceIsolationMode = workspaceIsolationMode,
+                    DefaultAdapter = NormalizeOptionalRepoModelOverride(defaultAdapter),
+                    DefaultModel = NormalizeOptionalRepoModelOverride(defaultModel),
                     AddedAtUtc = now,
                     LastOpenedAtUtc = setActive ? now : null
                 };
@@ -372,6 +376,16 @@ public sealed class UserBoardConfigStore
                     existing.WorkspaceIsolationMode = workspaceIsolationMode.Value;
                 }
 
+                if (defaultAdapter is not null)
+                {
+                    existing.DefaultAdapter = NormalizeOptionalRepoModelOverride(defaultAdapter);
+                }
+
+                if (defaultModel is not null)
+                {
+                    existing.DefaultModel = NormalizeOptionalRepoModelOverride(defaultModel);
+                }
+
                 if (setActive)
                 {
                     existing.LastOpenedAtUtc = now;
@@ -400,7 +414,9 @@ public sealed class UserBoardConfigStore
         Enum_ReviewPolicy? reviewPolicy = null,
         bool? allowAgentSelfExpandScope = null,
         List<string>? defaultAllowedScopes = null,
-        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null)
+        Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
+        string? defaultAdapter = null,
+        string? defaultModel = null)
     {
         lock (_syncRoot)
         {
@@ -455,6 +471,16 @@ public sealed class UserBoardConfigStore
             if (workspaceIsolationMode.HasValue)
             {
                 target.WorkspaceIsolationMode = workspaceIsolationMode.Value;
+            }
+
+            if (defaultAdapter is not null)
+            {
+                target.DefaultAdapter = NormalizeOptionalRepoModelOverride(defaultAdapter);
+            }
+
+            if (defaultModel is not null)
+            {
+                target.DefaultModel = NormalizeOptionalRepoModelOverride(defaultModel);
             }
 
             NormalizeConfig(config);
@@ -744,9 +770,28 @@ public sealed class UserBoardConfigStore
             AllowAgentSelfExpandScope = source.AllowAgentSelfExpandScope,
             DefaultAllowedScopes = source.DefaultAllowedScopes?.ToList(),
             WorkspaceIsolationMode = source.WorkspaceIsolationMode,
+            DefaultAdapter = source.DefaultAdapter,
+            DefaultModel = source.DefaultModel,
             AddedAtUtc = source.AddedAtUtc,
             LastOpenedAtUtc = source.LastOpenedAtUtc
         };
+    }
+
+    private static string? NormalizeOptionalRepoModelOverride(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "inherit", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, UserConfigConsts.ADAPTER_AUTO, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return trimmed;
     }
 
     private static List<string> NormalizeScopeList(IEnumerable<string> raw)

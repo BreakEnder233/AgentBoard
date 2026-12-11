@@ -1208,6 +1208,90 @@ body {
   text-align: center;
 }
 
+/* 多选复选框与批量操作悬浮条 */
+.card-select-wrap,
+.section-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.card-select-wrap:hover,
+.section-select-wrap:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.card-select-check,
+.section-select-check {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.section-select-check.is-partial {
+  opacity: 0.72;
+}
+.task-row-card.card-is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-2));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.card-open-folder-btn {
+  padding: 3px 6px;
+  color: var(--text-muted);
+}
+.card-open-folder-btn:hover {
+  color: var(--accent);
+}
+
+.batch-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 7px 16px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border-bottom: 1px solid var(--accent-border);
+  flex-shrink: 0;
+}
+.batch-bar-left,
+.batch-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.batch-count-pill {
+  font-size: 12px;
+  color: var(--text);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  border: 1px solid var(--accent-border);
+}
+.field.is-batch-modified > span:first-child {
+  color: var(--accent);
+  font-weight: 600;
+}
+.field.is-batch-modified > input,
+.field.is-batch-modified > select {
+  border-color: var(--accent);
+}
+.batch-change-summary {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
 
 /* 子单进度条、测试进度条、合并阶段管线、队列实况面板、抽屉与弹窗 */
 .subtask-progress-box {
@@ -3634,6 +3718,9 @@ body {
     </div>
   </section>
 
+  <!-- 多选批量操作悬浮条（勾选任意工单时自动出现） -->
+  <section id="batchActionBar" class="batch-action-bar hidden" aria-label="批量工单操作"></section>
+
   <main id="mainContent" class="board-vertical">
     <div id="bootState" style="width:100%;padding:32px 18px;text-align:center;color:var(--text-muted);">
       <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">正在连接 AgentBoard 看板...</div>
@@ -3791,6 +3878,112 @@ body {
         <div class="action-bar" style="justify-content:flex-end;">
           <button type="button" id="cancelTaskModalBtn" class="btn">取消</button>
           <button type="submit" id="submitTaskBtn" class="btn btn-primary">创建工单</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 批量编辑工单弹窗 -->
+  <div id="batchEditModal" class="overlay hidden">
+    <div class="modal-card">
+      <div class="panel-header">
+        <div style="min-width:0;flex:1;">
+          <h2 id="batchEditModalTitle" style="margin:0;font-size:15px;">批量编辑工单</h2>
+          <div id="batchEditModalSub" class="text-muted" style="font-size:11.5px;margin-top:2px;">未改动的字段将在各工单内维持原样</div>
+        </div>
+        <button type="button" id="closeBatchEditModalBtn" class="btn btn-sm">✕</button>
+      </div>
+      <form id="batchEditForm" class="panel-body">
+        <div id="batchEditNotice" class="banner banner-warn hidden"></div>
+        <div class="field-row">
+          <label class="field">
+            <span>优先级 (0-1000)</span>
+            <input id="bePriority" type="number" min="0" max="1000" placeholder="留空 = 保持各工单原样" />
+            <span id="bePriorityHint" class="text-faint" style="font-size:11px;">留空保持各工单原样</span>
+          </label>
+          <label class="field">
+            <span>执行模式</span>
+            <select id="beMode">
+              <option value="">— 保持各工单原样 —</option>
+              <option value="AutoImplement">自动开发</option>
+              <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>成果交付方式</span>
+            <select id="beAutoMerge">
+              <option value="">— 保持各工单原样 —</option>
+              <option value="true">验证并合入主分支</option>
+              <option value="false">仅保留分支待母单验收</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field">
+          <span>运行环境与模型</span>
+          <select id="beModelMode">
+            <option value="keep">— 保持各工单原样 —</option>
+            <option value="default">跟随当前仓库/用户默认模型</option>
+            <option value="tier">绑定用户级模型档位（Pro / Flash / Lite）</option>
+            <option value="custom">指定具体运行环境与模型</option>
+          </select>
+          <div id="beTierShortcutHost" style="margin-top:6px;"></div>
+          <div id="beModelCustomWrap" class="field-row hidden" style="margin-top:6px;">
+            <label class="field">
+              <span>运行环境</span>
+              <select id="beAdapter"></select>
+            </label>
+            <div class="field" style="flex:1.45;">
+              <span>模型选择</span>
+              <div id="beModelSelectorHost"></div>
+            </div>
+          </div>
+          <span id="beModelHint" class="text-faint" style="font-size:11px;margin-top:2px;">当前未修改：各工单维持各自原有的运行环境与模型。</span>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span>验证预设</span>
+            <select id="bePreset"></select>
+          </label>
+          <label class="field">
+            <span>Walkthrough 要求</span>
+            <select id="beRequireWalkthrough">
+              <option value="">— 保持各工单原样 —</option>
+              <option value="true">必须提交 Walkthrough</option>
+              <option value="false">不强制要求 Walkthrough</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>所属父工单</span>
+          <select id="beParentTask"></select>
+        </label>
+
+        <div class="field">
+          <span>工单类型标签</span>
+          <select id="beTagMode">
+            <option value="">— 保持各工单原样 —</option>
+            <option value="add">追加选中标签（保留各工单原有标签）</option>
+            <option value="remove">移除选中标签（保留其余标签）</option>
+            <option value="replace">覆盖为选中标签</option>
+          </select>
+          <div id="beTagPickerWrap" class="hidden" style="margin-top:6px;">
+            <div id="beTagPicker" class="dep-picker" style="max-height:130px;"></div>
+          </div>
+        </div>
+
+        <label id="bePublishDraftsWrap" class="checkbox-inline hidden" style="font-size:12px;color:var(--text);">
+          <input id="bePublishDrafts" type="checkbox" />
+          <span id="bePublishDraftsLabel">同时发布草稿工单进入调度</span>
+        </label>
+
+        <div id="beChangeSummary" class="batch-change-summary"></div>
+
+        <div class="action-bar" style="justify-content:flex-end;">
+          <button type="button" id="cancelBatchEditBtn" class="btn">取消</button>
+          <button type="submit" id="submitBatchEditBtn" class="btn btn-primary" disabled>应用批量修改</button>
         </div>
       </form>
     </div>

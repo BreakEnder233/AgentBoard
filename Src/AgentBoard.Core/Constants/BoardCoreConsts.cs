@@ -11,6 +11,9 @@ public static class BoardCoreConsts
     public const string DEFAULT_REMOTE_NAME = "origin";
     public const string DEFAULT_ADAPTER_NAME = "antigravity";
     public const string DEFAULT_MODEL_NAME = "pro";
+    public const string MODEL_SOURCE_DEFAULT = "default";
+    public const string MODEL_SOURCE_TIER_PREFIX = "tier:";
+    public const string MODEL_SOURCE_EXPLICIT = "explicit";
     public const string DEFAULT_HOST = "127.0.0.1";
     public const int DEFAULT_PORT = 18490;
     public const int DEFAULT_MAX_CONCURRENCY = 8;

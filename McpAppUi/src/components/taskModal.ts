@@ -1,5 +1,5 @@
 import type { BoardTransport } from '../transport';
-import type { BoardPayload, TagItem, TaskAttachment, TaskItem } from '../types';
+import type { BoardPayload, ModelTierKey, TagItem, TaskAttachment, TaskItem } from '../types';
 import { STATUS_LABELS, buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
 import {
   bindAttachmentInteractions,
@@ -69,6 +69,8 @@ export function createTaskModal(
   let userTouchedModel = false;
   let userTouchedPreset = false;
   let userTouchedWalkthrough = false;
+  let selectedTierKey: ModelTierKey | null = null;
+  let followDefaultModel = true;
   let initialFormSnapshot = '';
   let modelSelector: ModelSelectorController | null = null;
   inRequireWalkthrough.onchange = () => { userTouchedWalkthrough = true; };
@@ -79,11 +81,13 @@ export function createTaskModal(
       currentBoard,
       {
         adapterName: inAdapter.value,
-        model: modelSelector?.getValue() || ''
+        model: selectedTierKey || modelSelector?.getValue() || ''
       },
       {
         onSelectTier: (tierKey, summary) => {
           userTouchedModel = true;
+          followDefaultModel = false;
+          selectedTierKey = tierKey;
           if (summary.isConfigured) {
             if (currentBoard?.adapters?.some(a => a.name.toLowerCase() === summary.adapterName.toLowerCase())) {
               const exactAdapter = currentBoard.adapters.find(a => a.name.toLowerCase() === summary.adapterName.toLowerCase())!.name;
@@ -103,6 +107,25 @@ export function createTaskModal(
           : undefined
       }
     );
+
+    const barEl = tierShortcutHost.querySelector<HTMLElement>('.tier-shortcut-bar');
+    if (barEl && currentBoard) {
+      const defAdapter = resolveDefaultAdapterName(currentBoard);
+      const defModel = currentBoard.config?.defaultModel || 'pro';
+      const defaultBtn = document.createElement('button');
+      defaultBtn.type = 'button';
+      defaultBtn.className = `btn btn-xs${followDefaultModel ? ' btn-primary' : ''}`;
+      defaultBtn.title = `跟随当前默认配置（${defAdapter} / ${defModel}），默认配置变更时未开始工单会自动同步`;
+      defaultBtn.textContent = followDefaultModel ? '✓ 跟随默认' : '跟随默认';
+      defaultBtn.onclick = () => {
+        userTouchedModel = true;
+        followDefaultModel = true;
+        selectedTierKey = null;
+        inAdapter.value = defAdapter;
+        populateModelSelect(defAdapter, defModel);
+      };
+      barEl.appendChild(defaultBtn);
+    }
   };
 
   const captureFormSnapshot = (): string => JSON.stringify({
@@ -206,6 +229,8 @@ export function createTaskModal(
         allowSaveCustom: true,
         onChange: () => {
           userTouchedModel = true;
+          followDefaultModel = false;
+          selectedTierKey = null;
           renderTierBar();
         }
       });
@@ -281,6 +306,8 @@ export function createTaskModal(
     if (!userTouchedModel && defaultModel) {
       const tierKey = normalizeTierKey(defaultModel);
       if (tierKey && currentBoard) {
+        followDefaultModel = false;
+        selectedTierKey = tierKey;
         const tierSummary = getEffectiveTierSummary(currentBoard, tierKey);
         if (tierSummary.isConfigured) {
           const matchedAdapter = currentBoard.adapters.find(a => a.name.toLowerCase() === tierSummary.adapterName.toLowerCase());
@@ -292,8 +319,16 @@ export function createTaskModal(
           populateModelSelect(inAdapter.value, defaultModel);
         }
       } else {
+        followDefaultModel = false;
+        selectedTierKey = null;
         populateModelSelect(inAdapter.value, defaultModel);
       }
+    } else if (!userTouchedModel && !defaultModel && currentBoard) {
+      followDefaultModel = true;
+      selectedTierKey = null;
+      const defAdapter = resolveDefaultAdapterName(currentBoard);
+      inAdapter.value = defAdapter;
+      populateModelSelect(defAdapter, currentBoard.config?.defaultModel || 'pro');
     }
     if (!userTouchedPreset && defaultPreset) {
       inPreset.value = defaultPreset;
@@ -379,6 +414,8 @@ export function createTaskModal(
 
   inAdapter.onchange = () => {
     userTouchedModel = true;
+    followDefaultModel = false;
+    selectedTierKey = null;
     const nextAdapter = inAdapter.value;
     const currentModel = modelSelector?.getValue() || '';
     const nextOptions = currentBoard?.modelsByAdapter?.[nextAdapter] || [];
@@ -431,6 +468,8 @@ export function createTaskModal(
     userTouchedModel = false;
     userTouchedPreset = false;
     userTouchedWalkthrough = false;
+    followDefaultModel = true;
+    selectedTierKey = null;
     selectedDepIds = new Set();
     selectedTagIds = new Set();
     draftAttachments = [];
@@ -463,9 +502,13 @@ export function createTaskModal(
 
   const openEdit = (boardState: BoardPayload, task: TaskItem, initialAttachments?: TaskAttachment[]) => {
     editingTask = task;
-    userTouchedModel = true;
+    userTouchedModel = false;
     userTouchedPreset = true;
     userTouchedWalkthrough = true;
+    followDefaultModel = task.modelSource === 'default';
+    selectedTierKey = task.modelSource?.startsWith('tier:')
+      ? normalizeTierKey(task.modelSource.slice('tier:'.length))
+      : null;
     selectedDepIds = new Set(task.dependencyIds || []);
     selectedTagIds = new Set(task.tagIds || []);
     draftAttachments = initialAttachments ? [...initialAttachments] : [];
@@ -567,8 +610,6 @@ export function createTaskModal(
           executionMode: inMode.value,
           autoMerge: inAutoMerge.value === 'true',
           requireWalkthrough: inRequireWalkthrough.checked,
-          adapterName,
-          model: resolvedModel,
           verifyPreset: inPreset.value,
           dependencyIds: [...selectedDepIds],
           tagIds: [...selectedTagIds],
@@ -576,6 +617,17 @@ export function createTaskModal(
         };
 
         if (editingTask) {
+          if (userTouchedModel) {
+            if (followDefaultModel) {
+              payload.useDefaultModel = true;
+            } else if (selectedTierKey) {
+              payload.adapterName = 'auto';
+              payload.model = selectedTierKey;
+            } else {
+              payload.adapterName = adapterName;
+              payload.model = resolvedModel;
+            }
+          }
           if (parentTaskId) {
             payload.parentTaskId = parentTaskId;
           } else {
@@ -589,6 +641,15 @@ export function createTaskModal(
           newlyUploadedIds.clear();
           showToast(`工单 #${editingTask.id} 已保存修改`);
         } else {
+          if (followDefaultModel) {
+            // 未显式指定模型时留空，由后端按默认配置解析并标记 modelSource="default"
+          } else if (selectedTierKey) {
+            payload.adapterName = 'auto';
+            payload.model = selectedTierKey;
+          } else if (userTouchedModel) {
+            payload.adapterName = adapterName;
+            payload.model = resolvedModel;
+          }
           if (parentTaskId) payload.parentTaskId = parentTaskId;
           payload.publishImmediately = inPublish.checked;
           const created = await transport.createTask(payload);

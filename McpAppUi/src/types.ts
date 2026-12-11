@@ -174,6 +174,7 @@ export interface ScheduledTaskItem {
   autoMerge: boolean;
   adapterName: string;
   model: string;
+  modelSource?: string | null;
   verifyPreset: string;
   tagIds: number[];
   publishImmediately: boolean;
@@ -224,6 +225,7 @@ export interface TaskItem {
   autoMerge: boolean;
   adapterName: string;
   model: string;
+  modelSource?: string | null;
   verifyPreset: string;
   sessionId?: string | null;
   sessionTitle?: string | null;
@@ -271,6 +273,51 @@ export interface TaskArchiveResult {
   archivedTaskCount?: number;
   archivedTaskIds?: number[];
   message: string;
+}
+
+export interface BatchUpdateTasksPayload {
+  taskIds: number[];
+  priority?: number;
+  executionMode?: string;
+  autoMerge?: boolean;
+  requireWalkthrough?: boolean;
+  adapterName?: string;
+  model?: string;
+  useDefaultModel?: boolean;
+  verifyPreset?: string;
+  parentTaskId?: number;
+  clearParentTaskId?: boolean;
+  tagIds?: number[];
+  addTagIds?: number[];
+  removeTagIds?: number[];
+  dependencyIds?: number[];
+  addDependencyIds?: number[];
+  removeDependencyIds?: number[];
+  allowedScopes?: string[];
+  excludedScopes?: string[];
+  publishDrafts?: boolean;
+}
+
+export interface BatchUpdateTaskFailure {
+  taskId: number;
+  error: string;
+}
+
+export interface BatchUpdateTasksResult {
+  requestedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  updatedTaskIds: number[];
+  updatedTasks: TaskItem[];
+  failedTasks: BatchUpdateTaskFailure[];
+  message: string;
+}
+
+export interface OpenTaskFolderResult {
+  taskId: number;
+  storageDirPath: string;
+  opened: boolean;
+  message?: string;
 }
 
 export interface SubtaskProgressSummary {
@@ -419,6 +466,8 @@ export interface AddOrCreateRepositoryPayload {
   reviewPolicy?: ReviewPolicy;
   allowAgentSelfExpandScope?: boolean;
   defaultAllowedScopes?: string[];
+  defaultAdapter?: string;
+  defaultModel?: string;
 }
 
 export interface UpdateRepositorySettingsPayload {
@@ -431,6 +480,8 @@ export interface UpdateRepositorySettingsPayload {
   reviewPolicy?: ReviewPolicy;
   allowAgentSelfExpandScope?: boolean;
   defaultAllowedScopes?: string[];
+  defaultAdapter?: string;
+  defaultModel?: string;
 }
 
 export interface BoardRepositorySummary {
@@ -453,6 +504,10 @@ export interface BoardRepositorySummary {
   isLoaded: boolean;
   isActive: boolean;
   requireWalkthroughByDefault?: boolean;
+  configuredDefaultAdapter?: string | null;
+  configuredDefaultModel?: string | null;
+  effectiveDefaultAdapter?: string;
+  effectiveDefaultModel?: string;
   loadError?: string | null;
   activeTaskCount: number;
   runningTaskCount: number;
@@ -516,12 +571,14 @@ export interface UserBoardConfigPayload {
   serverPort: number;
   updateFeedUrl?: string;
   effectiveUpdateFeedUrl?: string;
+  syncedTaskCount?: number | null;
 }
 
 export interface RepositoriesListResponse {
   activeRepositoryId?: string | null;
   repositories: BoardRepositorySummary[];
   userConfig?: UserBoardConfigPayload | null;
+  syncedTaskCount?: number;
 }
 
 export interface BoardPayload {

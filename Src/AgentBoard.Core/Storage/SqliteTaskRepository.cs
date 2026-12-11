@@ -17,7 +17,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
         RequireWalkthrough, WalkthroughDocPath,
         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
-        AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash
+        AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource
         """;
 
     private readonly string _connectionString;
@@ -377,6 +377,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "CurrentScopeRevision", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "LatestReviewVerdict", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "LatestReviewCandidateHash", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ModelSource", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
 
@@ -545,7 +546,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         LastMergeConflictBaseHash, UpstreamConflictRetryCount, ScheduledIssueKey,
                         RequireWalkthrough, WalkthroughDocPath,
                         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
-                        AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash
+                        AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -556,7 +557,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         $lastMergeConflictBaseHash, $upstreamConflictRetryCount, $scheduledIssueKey,
                         $requireWalkthrough, $walkthroughDocPath,
                         $contextRefsJson, $excludedScopesJson, $changedFilesJson,
-                        $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash
+                        $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash, $modelSource
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -629,7 +630,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         CurrentPlanSha256 = $currentPlanSha256,
                         CurrentScopeRevision = $currentScopeRevision,
                         LatestReviewVerdict = $latestReviewVerdict,
-                        LatestReviewCandidateHash = $latestReviewCandidateHash
+                        LatestReviewCandidateHash = $latestReviewCandidateHash,
+                        ModelSource = $modelSource
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -1025,6 +1027,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$currentScopeRevision", item.CurrentScopeRevision);
         command.Parameters.AddWithValue("$latestReviewVerdict", (int)item.LatestReviewVerdict);
         command.Parameters.AddWithValue("$latestReviewCandidateHash", (object?)item.LatestReviewCandidateHash ?? DBNull.Value);
+        command.Parameters.AddWithValue("$modelSource", (object?)item.ModelSource ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -1127,7 +1130,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             CurrentPlanSha256 = reader.IsDBNull(48) ? null : reader.GetString(48),
             CurrentScopeRevision = reader.GetInt32(49),
             LatestReviewVerdict = (Enum_ReviewVerdict)reader.GetInt32(50),
-            LatestReviewCandidateHash = reader.IsDBNull(51) ? null : reader.GetString(51)
+            LatestReviewCandidateHash = reader.IsDBNull(51) ? null : reader.GetString(51),
+            ModelSource = reader.IsDBNull(52) ? null : reader.GetString(52)
         };
     }
 

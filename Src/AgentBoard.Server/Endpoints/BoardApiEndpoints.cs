@@ -271,6 +271,20 @@ public static class BoardApiEndpoints
                 return Results.Ok(ctx.BoardService.UpdateTask(taskId, request));
             }));
 
+        app.MapPost("/api/tasks/batch-update", (BatchUpdateTasksRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.BatchUpdateTasks(request));
+            }));
+
+        app.MapPut("/api/tasks/batch", (BatchUpdateTasksRequest request, HttpContext httpContext, BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.BoardService.BatchUpdateTasks(request));
+            }));
+
         app.MapPost("/api/tasks/{taskId:long}/publish", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
             ExecuteSafe(() =>
             {
