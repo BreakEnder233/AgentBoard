@@ -8,6 +8,7 @@ import { renderPerformancePlanModal, type PerformancePlanModalCallbacks } from '
 import { positionPopover, renderQueuePopoverContent, renderResourcePopoverContent } from './components/queuePopover';
 import { createRepoManagerModal, renderRepoSwitcherPopover, renderZeroRepoEmptyView } from './components/repoManagerModal';
 import { createScheduleModal } from './components/scheduleModal';
+import { createSystemModal, type SystemLifecycleUiMode } from './components/systemModal';
 import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
 import { createUpdateModal, formatVersionTag } from './components/updateModal';
@@ -53,6 +54,8 @@ export function mountBoardApp(transport: BoardTransport): void {
   let perfEventInitialized = false;
   let isUpdateReconnecting = false;
   let updateReconnectMessage = '';
+  let systemLifecycleMode: SystemLifecycleUiMode = 'normal';
+  let systemLifecycleMessage = '';
 
   const filterState: FilterState = {
     timePreset: 'all',
@@ -272,6 +275,18 @@ export function mountBoardApp(transport: BoardTransport): void {
       }
     },
     onUpdateCompleted: async () => {
+      await refreshAll(false, true);
+    }
+  });
+
+  const systemModal = createSystemModal(transport, {
+    onLifecycleModeChange: (mode, message) => {
+      systemLifecycleMode = mode;
+      systemLifecycleMessage = message || '';
+      const warningSchedules = (boardState?.snapshot?.scheduledTasks || []).filter(s => s.hasOverlapWarning);
+      renderSystemAlertBar(warningSchedules);
+    },
+    onRestartCompleted: async () => {
       await refreshAll(false, true);
     }
   });
@@ -541,7 +556,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       repoBadgeBtn.textContent = repos.length > 0 ? `选择仓库 (${repos.length}) ▾` : '+ 添加 / 新建仓库 ▾';
       viewSwitchEl.classList.add('hidden');
       filterBarEl.classList.add('hidden');
-      if (isUpdateReconnecting) {
+      if (isUpdateReconnecting || systemLifecycleMode !== 'normal') {
         renderSystemAlertBar([]);
       } else {
         systemAlertBarEl.classList.add('hidden');
@@ -716,6 +731,43 @@ export function mountBoardApp(transport: BoardTransport): void {
       `;
       const openUpdBtn = systemAlertBarEl.querySelector<HTMLButtonElement>('#alertOpenUpdateModalBtn');
       if (openUpdBtn) openUpdBtn.onclick = () => updateModal.open();
+      return;
+    }
+
+    if (systemLifecycleMode === 'restarting') {
+      systemAlertBarEl.classList.add('is-reconnecting');
+      systemAlertBarEl.classList.remove('hidden');
+      systemAlertBarEl.innerHTML = `
+        <div class="alert-strip-items">
+          <span class="alert-chip alert-chip-info" style="cursor:default;">
+            ${svgIcon('refresh', 12)}<span>${esc(systemLifecycleMessage || 'AgentBoard 服务正在重启，预计 2~10 秒自动重连...')}</span>
+          </span>
+        </div>
+        <button type="button" class="btn btn-xs" id="alertOpenSystemModalBtn">查看系统状态</button>
+      `;
+      const openSysBtn = systemAlertBarEl.querySelector<HTMLButtonElement>('#alertOpenSystemModalBtn');
+      if (openSysBtn) openSysBtn.onclick = () => systemModal.open();
+      return;
+    }
+
+    if (systemLifecycleMode === 'stopped') {
+      systemAlertBarEl.classList.remove('is-reconnecting');
+      systemAlertBarEl.classList.remove('hidden');
+      systemAlertBarEl.innerHTML = `
+        <div class="alert-strip-items">
+          <span class="alert-chip alert-chip-warn" style="cursor:default;">
+            ${svgIcon('power', 12)}<span>${esc(systemLifecycleMessage || 'AgentBoard 后台服务已关闭，自动同步已暂停。')}</span>
+          </span>
+        </div>
+        <div class="action-bar">
+          <button type="button" class="btn btn-xs" id="alertOpenSystemModalBtn">系统控制</button>
+          <button type="button" class="btn btn-primary btn-xs" id="alertReconnectSystemBtn">重新连接</button>
+        </div>
+      `;
+      const openSysBtn = systemAlertBarEl.querySelector<HTMLButtonElement>('#alertOpenSystemModalBtn');
+      if (openSysBtn) openSysBtn.onclick = () => systemModal.open();
+      const reconnectBtn = systemAlertBarEl.querySelector<HTMLButtonElement>('#alertReconnectSystemBtn');
+      if (reconnectBtn) reconnectBtn.onclick = () => { void systemModal.reconnect(); };
       return;
     }
 
@@ -1319,7 +1371,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       cacheDetailPayload(taskId, payload);
       renderDetailPayload(payload);
     } catch (err) {
-      if (isUpdateReconnecting) return;
+      if (isUpdateReconnecting || systemLifecycleMode !== 'normal') return;
       if (!silent && reqSeq === detailRequestSeq && selectedTaskId === taskId) {
         showToast(`读取详情失败：${(err as Error).message}`);
       }
@@ -1328,6 +1380,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   async function refreshAll(silent = false, forceRender = false): Promise<void> {
     if (refreshInFlight) return;
+    if (silent && systemLifecycleMode === 'stopped') return;
     refreshInFlight = true;
     try {
       const boardParams = buildFilterParams(filterState, archivedSectionExpanded);
@@ -1360,7 +1413,7 @@ export function mountBoardApp(transport: BoardTransport): void {
         await openDetail(selectedTaskId, true);
       }
     } catch (err) {
-      if (isUpdateReconnecting) return;
+      if (isUpdateReconnecting || systemLifecycleMode !== 'normal') return;
       const msg = (err as Error).message || String(err);
       if (!boardState) {
         renderErrorState('暂时无法读取 AgentBoard 数据（将自动重试）', msg);
@@ -1463,6 +1516,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   document.getElementById('menuMaintBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) maintenanceModal.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
   document.getElementById('menuLogsBtn')!.onclick = () => { closeAllPopovers(); void logViewer.openLiveLogs(); };
   document.getElementById('menuUpdateBtn')!.onclick = () => { closeAllPopovers(); updateModal.open(); };
+  document.getElementById('menuSystemBtn')!.onclick = () => { closeAllPopovers(); systemModal.open(); };
   document.getElementById('menuAttachBtn')!.onclick = () => {
     closeAllPopovers();
     if (!hasActiveRepo(boardState)) {
@@ -1614,7 +1668,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     renderErrorState('看板脚本运行异常', ev.message || '未知脚本错误');
   });
   window.addEventListener('unhandledrejection', (ev) => {
-    if (isUpdateReconnecting) return;
+    if (isUpdateReconnecting || systemLifecycleMode !== 'normal') return;
     const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason ?? '未知异步错误');
     renderErrorState('看板异步请求异常', reason);
   });

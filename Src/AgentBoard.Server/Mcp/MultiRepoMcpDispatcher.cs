@@ -30,6 +30,7 @@ public sealed class MultiRepoMcpDispatcher
     private readonly BoardMcpAdapterHandler _globalAdapterHandler;
     private readonly BoardMcpPerformanceHandler _globalPerformanceHandler;
     private readonly UpdateService? _updateService;
+    private readonly ServerLifecycleService? _lifecycleService;
     private readonly ILogger<MultiRepoMcpDispatcher> _logger;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
@@ -39,11 +40,13 @@ public sealed class MultiRepoMcpDispatcher
     public MultiRepoMcpDispatcher(
         BoardRepositoryManager repoManager,
         ILogger<MultiRepoMcpDispatcher> logger,
-        UpdateService? updateService = null)
+        UpdateService? updateService = null,
+        ServerLifecycleService? lifecycleService = null)
     {
         _repoManager = repoManager;
         _logger = logger;
         _updateService = updateService;
+        _lifecycleService = lifecycleService;
         _globalAdapterHandler = new BoardMcpAdapterHandler(
             repoManager.AdapterRegistry,
             modelCatalog: null,
@@ -172,6 +175,12 @@ public sealed class MultiRepoMcpDispatcher
                 return WrapToolSuccess(payload);
             }
 
+            if (string.Equals(toolName, "board_manage_system", StringComparison.Ordinal))
+            {
+                object payload = HandleManageSystem(args);
+                return WrapToolSuccess(payload);
+            }
+
             if (string.Equals(toolName, "board_list_models", StringComparison.Ordinal))
             {
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
@@ -254,6 +263,23 @@ public sealed class MultiRepoMcpDispatcher
             "cancel" => _updateService.CancelUpdate(),
             "dismiss_result" => _updateService.DismissLastResult(),
             _ => throw new ArgumentException($"不支持的自动更新操作：{action}（支持 status / check / apply / cancel / dismiss_result）。")
+        };
+    }
+
+    private object HandleManageSystem(JsonElement args)
+    {
+        if (_lifecycleService is null)
+        {
+            throw new InvalidOperationException("系统生命周期服务未初始化。");
+        }
+
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "status").Trim().ToLowerInvariant();
+        return action switch
+        {
+            "status" => _lifecycleService.GetStatus(),
+            "restart" => _lifecycleService.RequestRestart(),
+            "shutdown" or "stop" => _lifecycleService.RequestShutdown(),
+            _ => throw new ArgumentException($"不支持的系统控制操作：{action}（支持 status / restart / shutdown）。")
         };
     }
 

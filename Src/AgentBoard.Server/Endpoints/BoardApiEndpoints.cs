@@ -634,28 +634,34 @@ public static class BoardApiEndpoints
         app.MapGet(ServerConsts.ROUTE_SSE_EVENTS, async (
             HttpContext httpContext,
             BoardChangeNotifier notifier,
+            IHostApplicationLifetime lifetime,
             CancellationToken cancellationToken) =>
         {
             httpContext.Response.Headers.ContentType = "text/event-stream";
             httpContext.Response.Headers.CacheControl = "no-cache";
             httpContext.Response.Headers.Connection = "keep-alive";
 
+            using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                lifetime.ApplicationStopping);
+            CancellationToken effectiveCt = linkedCts.Token;
+
             (Guid subId, var reader) = notifier.Subscribe();
             try
             {
-                await httpContext.Response.WriteAsync("event: connected\ndata: {}\n\n", cancellationToken).ConfigureAwait(false);
-                await httpContext.Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+                await httpContext.Response.WriteAsync("event: connected\ndata: {}\n\n", effectiveCt).ConfigureAwait(false);
+                await httpContext.Response.Body.FlushAsync(effectiveCt).ConfigureAwait(false);
 
-                await foreach (string reason in reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+                await foreach (string reason in reader.ReadAllAsync(effectiveCt).ConfigureAwait(false))
                 {
                     string payload = JsonSerializer.Serialize(new { reason, atUtc = DateTimeOffset.UtcNow });
-                    await httpContext.Response.WriteAsync($"event: board_changed\ndata: {payload}\n\n", cancellationToken).ConfigureAwait(false);
-                    await httpContext.Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    await httpContext.Response.WriteAsync($"event: board_changed\ndata: {payload}\n\n", effectiveCt).ConfigureAwait(false);
+                    await httpContext.Response.Body.FlushAsync(effectiveCt).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
             {
-                // 客户端关闭连接。
+                // 客户端关闭连接或服务端优雅停机。
             }
             finally
             {

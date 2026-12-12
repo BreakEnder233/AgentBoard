@@ -229,6 +229,46 @@ public static class McpStdioBridge
                 return;
             }
 
+            // 用户主动关闭冷却窗内禁止自动拉起，避免关闭瞬间的并发轮询把服务立刻复活。
+            if (ServerLifecycleStateHelper.TryReadActiveState(userHomePath, out ServerLifecycleStateInfo? lifecycleState) &&
+                lifecycleState is not null)
+            {
+                if (string.Equals(lifecycleState.Action, ServerLifecycleStateHelper.ACTION_SHUTTING_DOWN, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (string.Equals(lifecycleState.Action, ServerLifecycleStateHelper.ACTION_RESTARTING, StringComparison.OrdinalIgnoreCase))
+                {
+                    const int maxRestartWaitAttempts = 100;
+                    for (int attempt = 0; attempt < maxRestartWaitAttempts && !cancellationToken.IsCancellationRequested; attempt++)
+                    {
+                        await Task.Delay(300, cancellationToken).ConfigureAwait(false);
+                        if (await IsServerAliveAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
+                        {
+                            return;
+                        }
+
+                        if (!ServerLifecycleStateHelper.TryReadActiveState(userHomePath, out ServerLifecycleStateInfo? nextState) ||
+                            nextState is null ||
+                            !string.Equals(nextState.Action, ServerLifecycleStateHelper.ACTION_RESTARTING, StringComparison.OrdinalIgnoreCase))
+                        {
+                            break;
+                        }
+                    }
+
+                    if (await IsServerAliveAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
+                    if (ServerLifecycleStateHelper.TryReadActiveState(userHomePath, out _))
+                    {
+                        return;
+                    }
+                }
+            }
+
             // 更新切换期间避让：若更新锁存在，禁止抢跑拉起旧版 daemon，改为每 300ms 轮询等待服务重新上线或锁消失（最多 30 秒）。
             if (UpdateLockHelper.TryReadActiveLock(userHomePath, out _))
             {

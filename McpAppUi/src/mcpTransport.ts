@@ -25,6 +25,8 @@ import type {
   RepositoriesListResponse,
   ScheduledTaskItem,
   ScheduleTriggerResult,
+  SystemControlResult,
+  SystemStatusPayload,
   TagItem,
   TaskArchiveResult,
   TaskAttachment,
@@ -62,6 +64,9 @@ export class McpBoardTransport implements BoardTransport {
   private readonly app = new App({ name: 'AgentBoard', version: '0.2.0' }, {});
   private readonly blobUrlCache = new Map<string, string>();
   private readonly pendingBlobRequests = new Map<string, Promise<string>>();
+  private pollIntervalId: number | undefined;
+  private liveChangeHandler: (() => void) | null = null;
+  private autoSyncStopped = false;
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
     const result = await this.app.callServerTool({ name, arguments: args });
@@ -108,7 +113,33 @@ export class McpBoardTransport implements BoardTransport {
     const ctx = this.app.getHostContext();
     if (ctx?.theme) setHostThemeHint(ctx.theme);
 
-    window.setInterval(() => onLiveChange(), 4000);
+    this.liveChangeHandler = onLiveChange;
+    this.autoSyncStopped = false;
+    this.startPollTimer();
+  }
+
+  private startPollTimer(): void {
+    if (this.pollIntervalId !== undefined) {
+      window.clearInterval(this.pollIntervalId);
+      this.pollIntervalId = undefined;
+    }
+    if (this.autoSyncStopped || !this.liveChangeHandler) return;
+    this.pollIntervalId = window.setInterval(() => {
+      if (!this.autoSyncStopped) this.liveChangeHandler?.();
+    }, 4000);
+  }
+
+  stopAutoSync(): void {
+    this.autoSyncStopped = true;
+    if (this.pollIntervalId !== undefined) {
+      window.clearInterval(this.pollIntervalId);
+      this.pollIntervalId = undefined;
+    }
+  }
+
+  resumeAutoSync(): void {
+    this.autoSyncStopped = false;
+    this.startPollTimer();
   }
 
   getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
@@ -637,6 +668,18 @@ export class McpBoardTransport implements BoardTransport {
 
   dismissUpdateResult(): Promise<UpdateStatusPayload> {
     return this.callTool<UpdateStatusPayload>('board_manage_update', { action: 'dismiss_result' });
+  }
+
+  getSystemStatus(): Promise<SystemStatusPayload> {
+    return this.callTool<SystemStatusPayload>('board_manage_system', { action: 'status' });
+  }
+
+  restartSystem(): Promise<SystemControlResult> {
+    return this.callTool<SystemControlResult>('board_manage_system', { action: 'restart' });
+  }
+
+  shutdownSystem(): Promise<SystemControlResult> {
+    return this.callTool<SystemControlResult>('board_manage_system', { action: 'shutdown' });
   }
 }
 

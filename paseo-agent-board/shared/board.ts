@@ -576,6 +576,26 @@ export const orphanWorktreeSchema = z.object({
 
 export type OrphanWorktree = z.infer<typeof orphanWorktreeSchema>;
 
+export const systemStatusSchema = z.object({
+  bootId: z.string(),
+  pid: z.number(),
+  startedAtUtc: z.string(),
+  host: z.string(),
+  port: z.number(),
+  serverUrl: z.string(),
+  isDaemon: z.boolean(),
+  installMode: z.enum(["ReleaseBundle", "GitSource"]),
+  version: z.string(),
+  loadedRepositoryCount: z.number(),
+  runningTaskCount: z.number(),
+  activeMergeCount: z.number(),
+  activeTestCount: z.number(),
+  isUpdating: z.boolean(),
+  pendingAction: z.string().nullable(),
+});
+
+export type SystemStatus = z.infer<typeof systemStatusSchema>;
+
 export const getBoardSnapshotRpc = defineRpc({
   name: "board.snapshot",
   input: boardSnapshotInputSchema,
@@ -602,6 +622,7 @@ export const queryBoardDataRpc = defineRpc({
       "log-file-content",
       "worktrees",
       "update_status",
+      "system_status",
     ]),
     taskId: z.number().optional(),
     relativePath: z.string().optional(),
@@ -626,6 +647,7 @@ export const queryBoardDataRpc = defineRpc({
     logFileContent: z.string().nullable().optional(),
     worktrees: z.array(orphanWorktreeSchema).optional(),
     updateStatus: updateStatusSchema.nullable().optional(),
+    systemStatus: systemStatusSchema.nullable().optional(),
   }),
 });
 
@@ -685,6 +707,8 @@ export const runBoardActionRpc = defineRpc({
       "update_apply",
       "update_cancel",
       "update_dismiss_result",
+      "system_restart",
+      "system_shutdown",
     ]),
     repoId: z.string().optional(),
     taskId: z.number().optional(),

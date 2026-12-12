@@ -23,6 +23,8 @@ import type {
   RepositoriesListResponse,
   ScheduledTaskItem,
   ScheduleTriggerResult,
+  SystemControlResult,
+  SystemStatusPayload,
   TagItem,
   TaskArchiveResult,
   TaskAttachment,
@@ -132,6 +134,11 @@ export interface BoardTransport {
   applyUpdate(forceDuringMerge?: boolean): Promise<UpdateStatusPayload>;
   cancelUpdate(): Promise<UpdateStatusPayload>;
   dismissUpdateResult(): Promise<UpdateStatusPayload>;
+  getSystemStatus(): Promise<SystemStatusPayload>;
+  restartSystem(): Promise<SystemControlResult>;
+  shutdownSystem(): Promise<SystemControlResult>;
+  stopAutoSync(): void;
+  resumeAutoSync(): void;
 }
 
 function toQueryString(params: Record<string, unknown>): string {
@@ -163,17 +170,58 @@ async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
 
 export class WebBoardTransport implements BoardTransport {
   readonly mode = 'web' as const;
+  private eventSource: EventSource | null = null;
+  private sseReconnectTimer: number | undefined;
+  private liveChangeHandler: (() => void) | null = null;
+  private autoSyncStopped = false;
+
+  private openSse(): void {
+    if (this.autoSyncStopped || !this.liveChangeHandler) return;
+    if (this.sseReconnectTimer !== undefined) {
+      window.clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = undefined;
+    }
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    const source = new EventSource('/api/events');
+    this.eventSource = source;
+    source.addEventListener('board_changed', () => {
+      if (!this.autoSyncStopped) this.liveChangeHandler?.();
+    });
+    source.onerror = () => {
+      source.close();
+      if (this.eventSource === source) {
+        this.eventSource = null;
+      }
+      if (!this.autoSyncStopped) {
+        this.sseReconnectTimer = window.setTimeout(() => this.openSse(), 3000);
+      }
+    };
+  }
 
   async connect(_onInitialPayload: (payload: BoardPayload) => void, onLiveChange: () => void): Promise<void> {
-    const connectSse = () => {
-      const source = new EventSource('/api/events');
-      source.addEventListener('board_changed', () => onLiveChange());
-      source.onerror = () => {
-        source.close();
-        window.setTimeout(connectSse, 3000);
-      };
-    };
-    connectSse();
+    this.liveChangeHandler = onLiveChange;
+    this.autoSyncStopped = false;
+    this.openSse();
+  }
+
+  stopAutoSync(): void {
+    this.autoSyncStopped = true;
+    if (this.sseReconnectTimer !== undefined) {
+      window.clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = undefined;
+    }
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+  }
+
+  resumeAutoSync(): void {
+    this.autoSyncStopped = false;
+    this.openSse();
   }
 
   getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
@@ -660,6 +708,24 @@ export class WebBoardTransport implements BoardTransport {
 
   dismissUpdateResult(): Promise<UpdateStatusPayload> {
     return apiJson<UpdateStatusPayload>('/api/update/dismiss-result', {
+      method: 'POST',
+      body: '{}'
+    });
+  }
+
+  getSystemStatus(): Promise<SystemStatusPayload> {
+    return apiJson<SystemStatusPayload>('/api/system/status');
+  }
+
+  restartSystem(): Promise<SystemControlResult> {
+    return apiJson<SystemControlResult>('/api/system/restart', {
+      method: 'POST',
+      body: '{}'
+    });
+  }
+
+  shutdownSystem(): Promise<SystemControlResult> {
+    return apiJson<SystemControlResult>('/api/system/stop', {
       method: 'POST',
       body: '{}'
     });

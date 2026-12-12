@@ -20,6 +20,7 @@ import type {
   PerformanceScheduleRule,
   ScheduledTask,
   SubtaskProgress,
+  SystemStatus,
   TaskCommitInspection,
   TaskDetailOutput,
   TaskEvent,
@@ -527,6 +528,28 @@ const VALID_UPDATE_STATES = new Set<UpdateOperationState>([
 
 function parseInstallMode(raw: unknown): UpdateInstallMode {
   return raw === "GitSource" ? "GitSource" : "ReleaseBundle";
+}
+
+function parseSystemStatus(raw: unknown): SystemStatus | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  return {
+    bootId: asString(obj.bootId),
+    pid: asNumber(obj.pid, 0),
+    startedAtUtc: asString(obj.startedAtUtc),
+    host: asString(obj.host, "127.0.0.1"),
+    port: asNumber(obj.port, 18490),
+    serverUrl: asString(obj.serverUrl),
+    isDaemon: asBoolean(obj.isDaemon, false),
+    installMode: parseInstallMode(obj.installMode),
+    version: asString(obj.version, "dev"),
+    loadedRepositoryCount: asNumber(obj.loadedRepositoryCount, 0),
+    runningTaskCount: asNumber(obj.runningTaskCount, 0),
+    activeMergeCount: asNumber(obj.activeMergeCount, 0),
+    activeTestCount: asNumber(obj.activeTestCount, 0),
+    isUpdating: asBoolean(obj.isUpdating, false),
+    pendingAction: asNullableString(obj.pendingAction),
+  };
 }
 
 function parseUpdateStatus(raw: unknown): UpdateStatus | null {
@@ -1058,6 +1081,15 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         if (!updateStatus) return { ok: false, error: "更新状态返回格式异常" };
         return { ok: true, error: null, updateStatus };
       }
+
+      case "system_status": {
+        const res = await fetchWithTimeout(`${serverUrl}/api/system/status`, { method: "GET" }, 5000);
+        if (!res.ok) return { ok: false, error: `获取系统状态失败（HTTP ${res.status}）` };
+        const raw = await res.json();
+        const systemStatus = parseSystemStatus(raw);
+        if (!systemStatus) return { ok: false, error: "系统状态返回格式异常" };
+        return { ok: true, error: null, systemStatus };
+      }
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "查询失败" };
@@ -1140,6 +1172,22 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         method = "POST";
         body = "{}";
         defaultOkMessage = "已关闭更新结果提示。";
+        break;
+      }
+
+      case "system_restart": {
+        url = `${serverUrl}/api/system/restart`;
+        method = "POST";
+        body = "{}";
+        defaultOkMessage = "已触发重启，AgentBoard 服务将在数秒内重新上线。";
+        break;
+      }
+
+      case "system_shutdown": {
+        url = `${serverUrl}/api/system/stop`;
+        method = "POST";
+        body = "{}";
+        defaultOkMessage = "已发送关闭指令，AgentBoard 服务即将停止。";
         break;
       }
 

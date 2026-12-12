@@ -22,6 +22,30 @@ if (!string.IsNullOrWhiteSpace(applyUpdatePlanPath))
     return;
 }
 
+if (args.Contains("--restart-server", StringComparer.OrdinalIgnoreCase))
+{
+    int oldPid = int.TryParse(ReadArgValue(args, "--old-pid"), out int parsedOldPid) ? parsedOldPid : 0;
+    string restartHost = ReadArgValue(args, "--host") ?? BoardCoreConsts.DEFAULT_HOST;
+    int restartPort = int.TryParse(ReadArgValue(args, "--port"), out int parsedRestartPort)
+        ? parsedRestartPort
+        : BoardCoreConsts.DEFAULT_PORT;
+    string? restartUserHome = ReadArgValue(args, "--user-home");
+    string? restartRepo = ReadArgValue(args, "--repo");
+    string? restartConfig = ReadArgValue(args, "--config");
+    string? restartLockToken = ReadArgValue(args, "--lock-token");
+
+    int exitCode = await ServerRestartRunner.RunAsync(
+        oldPid,
+        restartHost,
+        restartPort,
+        restartUserHome,
+        restartRepo,
+        restartConfig,
+        restartLockToken).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
 if (args.Contains("--print-mcp-tools", StringComparer.OrdinalIgnoreCase))
 {
     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(McpToolCatalog.GetModelVisibleToolNames()));
@@ -282,7 +306,15 @@ builder.Services.AddSingleton(sp =>
     repoManager.AttachPerformancePlanService(service);
     return service;
 });
+builder.Services.AddSingleton(new ServerRuntimeMetadata(
+    Host: host,
+    Port: port,
+    IsDaemon: isDaemon,
+    ExplicitRepoPath: explicitRepoArg,
+    ExplicitConfigPath: explicitConfigPath,
+    StartedAtUtc: DateTimeOffset.UtcNow));
 builder.Services.AddSingleton<UpdateService>();
+builder.Services.AddSingleton<ServerLifecycleService>();
 builder.Services.AddSingleton<MultiRepoMcpDispatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<BoardRepositoryManager>());
 builder.Services.AddHostedService<PerformancePlanBackgroundService>();
@@ -308,6 +340,7 @@ app.MapAttachmentApi();
 app.MapTestQueueApi();
 app.MapLogApi();
 app.MapUpdateApi();
+app.MapSystemApi();
 app.MapMcpEndpoints();
 
 // 恢复已持久化的远程插件桥接适配器（初始 IsAvailable=false，由后台异步探活确认可用后再放行派发）。

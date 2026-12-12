@@ -1993,3 +1993,74 @@
   padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
 }
+
+/* ==================== 系统控制弹窗（重启 / 关闭） ==================== */
+.system-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+  font-size: 12px;
+}
+.system-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.system-meta-item > span:first-child {
+  font-size: 11px;
+}
+.system-meta-item > span:last-child {
+  word-break: break-all;
+}
+.system-action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.system-action-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.system-action-card-danger {
+  border-color: color-mix(in srgb, var(--err) 32%, var(--border));
+  background: color-mix(in srgb, var(--err) 4%, var(--surface));
+}
+.system-action-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+.system-action-card-danger .system-action-title {
+  color: var(--err);
+}
+.system-action-desc {
+  margin: 0;
+  flex: 1;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.system-stopped-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+@media (max-width: 560px) {
+  .system-meta-grid,
+  .system-action-grid {
+    grid-template-columns: 1fr;
+  }
+}

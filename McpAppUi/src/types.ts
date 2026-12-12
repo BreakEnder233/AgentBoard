@@ -946,3 +946,29 @@ export interface UpdateStatusPayload {
   activeTestCount: number;
   lastResult: LastUpdateResult | null;
 }
+
+export interface SystemStatusPayload {
+  bootId: string;
+  pid: number;
+  startedAtUtc: string;
+  host: string;
+  port: number;
+  serverUrl: string;
+  isDaemon: boolean;
+  installMode: UpdateInstallMode;
+  version: string;
+  loadedRepositoryCount: number;
+  runningTaskCount: number;
+  activeMergeCount: number;
+  activeTestCount: number;
+  isUpdating: boolean;
+  pendingAction: string | null;
+}
+
+export interface SystemControlResult {
+  accepted: boolean;
+  action: 'restart' | 'shutdown' | string;
+  bootId: string;
+  pid: number;
+  message: string;
+}

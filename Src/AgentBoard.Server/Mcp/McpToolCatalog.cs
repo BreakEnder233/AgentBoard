@@ -12,7 +12,8 @@ public static class McpToolCatalog
         "board_manage_adapter",
         "board_manage_antigravity",
         "board_manage_performance_plans",
-        "board_manage_update"
+        "board_manage_update",
+        "board_manage_system"
     };
 
     public static IReadOnlyList<object> BuildToolDefinitions()
@@ -355,6 +356,21 @@ public static class McpToolCatalog
                     {
                         action = new { type = "string", @enum = new[] { "status", "check", "apply", "cancel", "dismiss_result" } },
                         forceDuringMerge = new { type = "boolean" }
+                    }
+                },
+                _meta = appOnlyMeta
+            },
+            new
+            {
+                name = "board_manage_system",
+                description = "查询系统运行状态、重启或关闭 AgentBoard 服务(UI)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "action" },
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "status", "restart", "shutdown" } }
                     }
                 },
                 _meta = appOnlyMeta

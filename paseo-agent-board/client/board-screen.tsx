@@ -20,6 +20,7 @@ import {
   ResourceAdaptersPanel,
   ScheduleManagerPanel,
   SoftwareUpdatePanel,
+  SystemControlPanel,
   TagManagerPanel,
 } from "./management-panels";
 import { PerformancePlanPanel } from "./performance-panel";
@@ -56,6 +57,7 @@ type ActiveToolPanel =
   | "logs"
   | "maintenance"
   | "update"
+  | "system"
   | "fastForward"
   | "archiveConfirm";
 
@@ -452,6 +454,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
             ) : null}
             <BoardButton label="仓库管理" size="xs" theme={theme} onPress={() => toggleTool("repos")} />
             <BoardButton label="软件更新" size="xs" theme={theme} onPress={() => toggleTool("update")} />
+            <BoardButton label="系统" size="xs" theme={theme} onPress={() => toggleTool("system")} />
             <BoardButton
               label="🌐 浏览器打开完整看板"
               size="xs"
@@ -733,6 +736,13 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
 
       {data?.online && activeTool === "update" ? (
         <SoftwareUpdatePanel
+          theme={theme}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
+      {activeTool === "system" ? (
+        <SystemControlPanel
           theme={theme}
           onClose={() => setActiveTool(null)}
         />
