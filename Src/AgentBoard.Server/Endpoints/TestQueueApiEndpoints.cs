@@ -42,6 +42,66 @@ public static class TestQueueApiEndpoints
                 return Results.Ok(record);
             }).ConfigureAwait(false));
 
+        app.MapGet("/api/tests/profiler", (
+            int? top,
+            int? recentRuns,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                return Results.Ok(ctx.TestQueueService.GetProfilerRadar(top ?? 15, recentRuns ?? 15));
+            }));
+
+        app.MapGet("/api/tests/smart-config/preview", async (
+            string? preset,
+            string? changedPaths,
+            bool? forceFull,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                List<string>? pathsList = string.IsNullOrWhiteSpace(changedPaths)
+                    ? null
+                    : changedPaths
+                        .Split([',', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                        .Select(p => p.Trim())
+                        .Where(p => !string.IsNullOrWhiteSpace(p))
+                        .ToList();
+                var preview = await ctx.TestQueueService
+                    .PreviewSmartTestAsync(preset, pathsList, forceFull ?? false, httpContext.RequestAborted)
+                    .ConfigureAwait(false);
+                return Results.Ok(preview);
+            }).ConfigureAwait(false));
+
+        app.MapPost("/api/tests/smart-config/generate", (
+            GenerateSmartTestApiRequest? request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var draft = ctx.TestQueueService.GenerateSmartTestDraft(
+                    request?.Preset,
+                    request?.WriteFile ?? false,
+                    request?.OutputPath);
+                return Results.Ok(draft);
+            }));
+
+        app.MapGet("/api/tests/{runId}/profile", (
+            string runId,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TestRunProfileSummary? profile = ctx.TestQueueService.GetRunProfile(runId);
+                return profile is null
+                    ? Results.NotFound(new { error = $"找不到测试运行 {runId} 的性能画像记录。" })
+                    : Results.Ok(profile);
+            }));
+
         app.MapGet("/api/tests/{runId}", (string runId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {

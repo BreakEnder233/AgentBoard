@@ -28,6 +28,7 @@ public static class BoardCoreConsts
     public const int TEST_PRIORITY_MERGE_LOCK_BOOST = 5000;
     public const int TEST_PRIORITY_MERGE_VERIFY = 10000;
     public const string DEFAULT_TEST_LOG_SUBDIR = "test-logs";
+    public const string DEFAULT_TEST_REPORTS_SUBDIR = "test-reports";
     public const int DEFAULT_MAX_MERGE_RETRIES = 2;
     public const int DEFAULT_MAX_UPSTREAM_CONFLICT_RETRIES = 10;
     public const int DEFAULT_PRIORITY = 50;

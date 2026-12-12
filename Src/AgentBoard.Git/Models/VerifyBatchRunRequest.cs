@@ -20,6 +20,9 @@ public sealed class VerifyBatchRunRequest
     public TimeSpan? StepTimeout { get; init; }
     public CancellationToken CancellationToken { get; init; }
     public int OutputSnippetMaxLength { get; init; } = GitConsts.MAX_LOG_SNIPPET_LENGTH;
+    public string? ReportTempRootDirectory { get; init; }
+    public bool EnableTestReportCollection { get; init; }
+    public IReadOnlyList<string>? ExtraReportGlobs { get; init; }
     public Func<int, bool>? ShouldYieldBeforeBatch { get; init; }
     public Action<IReadOnlyList<int>, string>? OnBatchStarting { get; init; }
     public Action<string>? AppendLogLine { get; init; }

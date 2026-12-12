@@ -1,6 +1,9 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -10,6 +13,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Services.Presets;
 using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Server.Services;
@@ -31,6 +35,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private readonly ITaskTimelineRepository? _timelineRepository;
     private readonly ITestQueueStateRepository? _stateRepository;
     private readonly TestDurationStatsService? _durationStats;
+    private readonly TestProfilerService? _testProfiler;
     private IVcsWorkspaceProvider? _vcsProvider;
     private readonly Lock _syncRoot = new();
     private readonly List<TestQueueEntry> _queued = [];
@@ -47,7 +52,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         ITaskTimelineRepository? timelineRepository = null,
         ITestQueueStateRepository? stateRepository = null,
         TestDurationStatsService? durationStats = null,
-        IVcsWorkspaceProvider? vcsProvider = null)
+        IVcsWorkspaceProvider? vcsProvider = null,
+        TestProfilerService? testProfiler = null)
     {
         _boardService = boardService;
         _processRunner = processRunner;
@@ -57,6 +63,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         _stateRepository = stateRepository;
         _durationStats = durationStats;
         _vcsProvider = vcsProvider;
+        _testProfiler = testProfiler;
         RestorePersistedState();
     }
 
@@ -105,9 +112,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? filter = null,
         string? testTarget = null)
     {
-        (TaskItem task, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
+        (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
             PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget);
-        return EnqueuePreparedTestRun(task, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false);
+        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false, initialDiagnostics: reloadDiagnostics);
     }
 
     public async Task<TestRunRecord> EnqueueTaskTestRunAsync(
@@ -117,35 +124,38 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? testTarget = null,
         CancellationToken cancellationToken = default)
     {
-        (TaskItem task, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
+        (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
             PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget);
 
         bool stepsExpanded = false;
+        List<TestDiagnosticItem> diagnostics = [.. reloadDiagnostics];
         if (kind == Enum_TestRunKind.Preset &&
             steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
         {
             List<string> rawCommands = steps
                 .Select(s => s.ShellCommand ?? s.DisplayCommand)
                 .ToList();
-            List<ExpandedVerifyStep> expanded = await SmartTestStepExpander.ExpandAsync(
+            SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
                 rawCommands,
                 task.WorktreePath!,
-                _boardService.Config,
+                effectiveConfig,
                 _processRunner,
                 cancellationToken,
                 _boardService.Runtime.EffectiveTestMaxCpuCores,
                 vcsProvider: _vcsProvider,
-                task: task).ConfigureAwait(false);
-            steps = expanded
+                task: task,
+                historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
+            steps = expandResult.Steps
                 .Select(TestRunStepSpec.FromExpandedVerifyStep)
                 .ToList();
+            diagnostics = expandResult.Diagnostics;
             stepsExpanded = true;
         }
 
-        return EnqueuePreparedTestRun(task, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded);
+        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics);
     }
 
-    private (TaskItem Task, string ResolvedPreset, string? NormalizedFilter, string? NormalizedTarget, Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) PrepareTaskTestRun(
+    private (TaskItem Task, BoardProjectConfig EffectiveConfig, IReadOnlyList<TestDiagnosticItem> ReloadDiagnostics, string ResolvedPreset, string? NormalizedFilter, string? NormalizedTarget, Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) PrepareTaskTestRun(
         long taskId,
         string? verifyPreset,
         string? filter,
@@ -160,21 +170,24 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             throw new InvalidOperationException($"工单 #{taskId} 尚未分配有效 Worktree 目录，无法托管运行测试。");
         }
 
+        HotReloadedVerifyConfigResult reloadResult = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, task.WorktreePath);
         string resolvedPreset = string.IsNullOrWhiteSpace(verifyPreset) ? task.VerifyPreset : verifyPreset.Trim();
         string? normalizedFilter = string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
         string? normalizedTarget = string.IsNullOrWhiteSpace(testTarget) ? null : testTarget.Trim();
-        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget, task.WorktreePath);
-        return (task, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps);
+        (Enum_TestRunKind kind, List<TestRunStepSpec> steps) = BuildSteps(resolvedPreset, normalizedFilter, normalizedTarget, task.WorktreePath, reloadResult.EffectiveConfig);
+        return (task, reloadResult.EffectiveConfig, reloadResult.Diagnostics, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps);
     }
 
     private TestRunRecord EnqueuePreparedTestRun(
         TaskItem task,
+        BoardProjectConfig effectiveConfig,
         string resolvedPreset,
         string? normalizedFilter,
         string? normalizedTarget,
         Enum_TestRunKind kind,
         List<TestRunStepSpec> steps,
-        bool stepsExpanded)
+        bool stepsExpanded,
+        IReadOnlyList<TestDiagnosticItem>? initialDiagnostics = null)
     {
         string runId = BuildRunId(task.Id);
         int retryTotal = task.RetryCount + task.UpstreamConflictRetryCount;
@@ -204,7 +217,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             isExternalSlotLease: false,
             testTarget: normalizedTarget,
             stepsExpanded: stepsExpanded,
-            stepLabelRules: _boardService.Config.StepLabelRules);
+            stepLabelRules: effectiveConfig.StepLabelRules);
+        if (initialDiagnostics is { Count: > 0 })
+        {
+            entry.AddDiagnostics(initialDiagnostics);
+        }
 
         TestRunRecord snapshot;
         List<TestQueueEntry> cancelledOld = [];
@@ -501,6 +518,39 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
     }
 
+    public void RecordExternalVerifyProfileAndDiagnostics(
+        long taskId,
+        IReadOnlyList<TestDiagnosticItem> diagnostics,
+        TestRunProfileSummary? profile)
+    {
+        bool updated = false;
+        lock (_syncRoot)
+        {
+            TestQueueEntry? active = _running.Values
+                .Where(item => item.TaskId == taskId && item.Kind == Enum_TestRunKind.MergeVerify)
+                .OrderByDescending(item => item.StartedAtUtc)
+                .FirstOrDefault();
+            if (active is not null)
+            {
+                if (diagnostics.Count > 0)
+                {
+                    active.AddDiagnostics(diagnostics);
+                    updated = true;
+                }
+                if (profile is not null)
+                {
+                    active.Profile = profile;
+                    updated = true;
+                }
+            }
+        }
+
+        if (updated)
+        {
+            _notifier.NotifyChanged($"test_queue_profile:{taskId}");
+        }
+    }
+
     public string? GetActiveMergeVerifyRunId(long taskId)
     {
         lock (_syncRoot)
@@ -702,6 +752,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 }
             }
 
+            List<TestDiagnosticItem> snapshotDiagnostics = BuildSnapshotDiagnosticsUnderLock();
+
             return new TestQueueSnapshot
             {
                 MaxConcurrentTestRuns = GetEffectiveMaxConcurrentTestRuns(),
@@ -709,9 +761,359 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 QueuedCount = queued.Count,
                 Running = running,
                 Queued = queued,
-                RecentCompleted = recentCompleted
+                RecentCompleted = recentCompleted,
+                Diagnostics = snapshotDiagnostics
             };
         }
+    }
+
+    private List<TestDiagnosticItem> BuildSnapshotDiagnosticsUnderLock()
+    {
+        List<TestDiagnosticItem> list = [];
+        HotReloadedVerifyConfigResult reload = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, _boardService.Config.RepositoryRoot);
+        foreach (TestDiagnosticItem diag in reload.Diagnostics)
+        {
+            if (string.Equals(diag.Severity, "Warning", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(diag.Severity, "Error", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add(diag);
+            }
+        }
+
+        BoardProjectConfig cfg = reload.EffectiveConfig;
+        bool usesSmartToken = cfg.VerifyCommands.Any(SmartTestStepExpander.IsSmartToken)
+            || cfg.VerifyPresets.Values.Any(cmds => cmds.Any(SmartTestStepExpander.IsSmartToken));
+        if (usesSmartToken && cfg.SmartTest is null && string.IsNullOrWhiteSpace(cfg.SmartTestConfigPath))
+        {
+            list.Add(new TestDiagnosticItem
+            {
+                Code = "SMART_TEST_UNCONFIGURED_FALLBACK",
+                Severity = "Warning",
+                Title = "已声明 @smart-test 但未配置 smartTest 规则",
+                Message = "当前仓库验证命令包含 @smart-test，但未配置 smartTest 或 smartTestConfigPath，测试将退化为全量单进程执行。",
+                Suggestion = "打开「测试画像与分片」一键扫描生成 SmartTest.json，或在 smartTest 中设置 preset: \"auto\"。"
+            });
+        }
+
+        if (_completedOrder.First is { Value: string latestId } &&
+            _allRuns.TryGetValue(latestId, out TestQueueEntry? latestEntry))
+        {
+            foreach (TestDiagnosticItem diag in latestEntry.Diagnostics)
+            {
+                if ((string.Equals(diag.Severity, "Warning", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(diag.Severity, "Error", StringComparison.OrdinalIgnoreCase)) &&
+                    !list.Any(existing =>
+                        string.Equals(existing.Code, diag.Code, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existing.StepCommand, diag.StepCommand, StringComparison.OrdinalIgnoreCase)))
+                {
+                    list.Add(diag);
+                }
+            }
+        }
+
+        return list;
+    }
+
+    public SmartTestConfigHealthSnapshot GetConfigHealthSnapshot()
+    {
+        HotReloadedVerifyConfigResult reload = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(
+            _boardService.Config,
+            _boardService.Config.RepositoryRoot);
+        return SmartTestPresetResolver.BuildConfigHealthSnapshot(
+            reload.EffectiveConfig,
+            reload.ConfigSourcePath,
+            reload.ExternalSmartTestPath,
+            reload.HotReloaded,
+            reload.Diagnostics);
+    }
+
+    public TestProfilerRadarReport GetProfilerRadar(int topCount = 15, int recentRunsLimit = 15)
+    {
+        HotReloadedVerifyConfigResult reload = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(
+            _boardService.Config,
+            _boardService.Config.RepositoryRoot);
+        SmartTestConfigHealthSnapshot health = SmartTestPresetResolver.BuildConfigHealthSnapshot(
+            reload.EffectiveConfig,
+            reload.ConfigSourcePath,
+            reload.ExternalSmartTestPath,
+            reload.HotReloaded,
+            reload.Diagnostics);
+
+        List<TestDiagnosticItem> extraDiagnostics;
+        lock (_syncRoot)
+        {
+            extraDiagnostics = BuildSnapshotDiagnosticsUnderLock();
+        }
+
+        if (_testProfiler is null)
+        {
+            return new TestProfilerRadarReport
+            {
+                GeneratedAtUtc = DateTimeOffset.UtcNow,
+                ActiveDiagnostics = extraDiagnostics,
+                ConfigHealth = health
+            };
+        }
+
+        return _testProfiler.GetRepositoryRadar(topCount, recentRunsLimit, health, extraDiagnostics);
+    }
+
+    public TestRunProfileSummary? GetRunProfile(string runId)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            return null;
+        }
+
+        lock (_syncRoot)
+        {
+            if (_allRuns.TryGetValue(runId.Trim(), out TestQueueEntry? entry) && entry.Profile is not null)
+            {
+                return entry.Profile;
+            }
+        }
+
+        return _testProfiler?.GetRunProfile(runId.Trim());
+    }
+
+    public async Task<SmartTestPreviewResult> PreviewSmartTestAsync(
+        string? preset = null,
+        IReadOnlyList<string>? changedPaths = null,
+        bool forceFull = false,
+        CancellationToken cancellationToken = default)
+    {
+        string repoRoot = _boardService.Config.RepositoryRoot;
+        HotReloadedVerifyConfigResult reload = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(
+            _boardService.Config,
+            repoRoot);
+        BoardProjectConfig previewConfig = reload.EffectiveConfig.CloneShallow();
+
+        ISmartTestPresetProvider? detectedProvider = SmartTestPresetResolver.DetectProvider(repoRoot, preset);
+        SmartTestAutoDraftResult? autoDraft = detectedProvider?.DiscoverDraft(repoRoot);
+
+        if (!string.IsNullOrWhiteSpace(preset))
+        {
+            previewConfig.SmartTest ??= new SmartTestConfig();
+            SmartTestConfig clonedSmart = previewConfig.SmartTest;
+            previewConfig.SmartTest = new SmartTestConfig
+            {
+                Preset = preset.Trim(),
+                Shards = clonedSmart.Shards,
+                ZeroImpactPatterns = clonedSmart.ZeroImpactPatterns,
+                FallbackFullPatterns = clonedSmart.FallbackFullPatterns,
+                CommandPruneRules = clonedSmart.CommandPruneRules,
+                ParallelBatchRule = clonedSmart.ParallelBatchRule,
+                ParallelBatchRules = clonedSmart.ParallelBatchRules,
+                FilterCommandTemplate = clonedSmart.FilterCommandTemplate,
+                FallbackCommand = clonedSmart.FallbackCommand,
+                SuiteSharding = clonedSmart.SuiteSharding,
+                DynamicSharding = clonedSmart.DynamicSharding,
+                Profiling = clonedSmart.Profiling
+            };
+        }
+
+        List<string> rawCommands = previewConfig.VerifyCommands.Count > 0
+            ? [.. previewConfig.VerifyCommands]
+            : ["@smart-test"];
+        if (forceFull)
+        {
+            bool replaced = false;
+            for (int i = 0; i < rawCommands.Count; i++)
+            {
+                if (SmartTestStepExpander.IsSmartToken(rawCommands[i]))
+                {
+                    rawCommands[i] = GitConsts.SMART_TEST_FULL_TOKEN;
+                    replaced = true;
+                }
+            }
+            if (!replaced)
+            {
+                rawCommands.Add(GitConsts.SMART_TEST_FULL_TOKEN);
+            }
+        }
+        else if (!rawCommands.Any(SmartTestStepExpander.IsSmartToken))
+        {
+            rawCommands.Add(GitConsts.SMART_TEST_TOKEN);
+        }
+
+        List<TestDiagnosticItem> diagnostics = [.. reload.Diagnostics];
+        List<ExpandedVerifyStep> expandedSteps = [];
+        List<string> effectiveChangedPaths = changedPaths?.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim()).ToList() ?? [];
+
+        int effectiveCores = ProcessExecutionPolicyHelper.ResolveEffectiveCpuCores(
+            _boardService.Runtime.EffectiveTestMaxCpuCores,
+            Environment.ProcessorCount);
+
+        if (changedPaths is { Count: > 0 } && previewConfig.SmartTest is not null)
+        {
+            var (resolvedSmart, _, _) = SmartTestPresetResolver.ResolveEffectiveSmartTest(repoRoot, previewConfig.SmartTest);
+            TestAffinityConfig affinity = SmartTestScopeClassifier.LoadAffinityConfig(repoRoot, resolvedSmart.SuiteSharding?.AffinityFilePath);
+            HashSet<string> knownDirs = SmartTestScopeClassifier.DiscoverTestDirectories(repoRoot, resolvedSmart.SuiteSharding?.TestDiscovery);
+            if (resolvedSmart.DynamicSharding?.Enabled == true && resolvedSmart.SuiteSharding is not null && forceFull)
+            {
+                IReadOnlyList<DiscoveredTestUnit> units = await TestUnitDiscoveryService
+                    .DiscoverUnitsAsync(repoRoot, resolvedSmart, _processRunner, cancellationToken)
+                    .ConfigureAwait(false);
+                int budgetCores = CoreTestShardPlanner.ResolveBudgetCores(effectiveCores, Environment.ProcessorCount);
+                expandedSteps = DynamicTestShardPlanner.BuildBalancedSteps(
+                    units,
+                    resolvedSmart.SuiteSharding,
+                    resolvedSmart.DynamicSharding,
+                    _testProfiler?.GetHistoricalSuiteMedians() ?? new Dictionary<string, long>(),
+                    budgetCores);
+            }
+            else
+            {
+                expandedSteps = SmartTestStepExpander.ExpandFromChangedPaths(
+                    rawCommands,
+                    effectiveChangedPaths,
+                    resolvedSmart,
+                    knownDirs,
+                    affinity,
+                    repoRoot,
+                    effectiveCores,
+                    Environment.ProcessorCount,
+                    previewConfig.NonCodeDocPatterns);
+            }
+        }
+        else if (previewConfig.SmartTest is null && autoDraft is not null)
+        {
+            BoardProjectConfig autoPreviewCfg = previewConfig.CloneShallow();
+            autoPreviewCfg.SmartTest = autoDraft.RecommendedSmartTest;
+            autoPreviewCfg.VerifyCommands = autoDraft.RecommendedVerifyCommands;
+            SmartTestExpansionResult res = await SmartTestStepExpander.ExpandDetailedAsync(
+                forceFull ? ["@smart-test:full"] : ["@smart-test"],
+                repoRoot,
+                autoPreviewCfg,
+                _processRunner,
+                cancellationToken,
+                _boardService.Runtime.EffectiveTestMaxCpuCores,
+                historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
+            expandedSteps = res.Steps;
+            diagnostics.AddRange(res.Diagnostics);
+            diagnostics.Add(new TestDiagnosticItem
+            {
+                Code = "PREVIEW_AUTO_FALLBACK",
+                Severity = "Info",
+                Title = $"已使用自动识别预设 [{autoDraft.DetectedPreset}] 预览",
+                Message = "当前仓库尚未写入 smartTest 配置，本次预览基于自动推导依赖图展开。",
+                Suggestion = "点击「写入 SmartTest.json」或在 .agentboard.json 中设置 smartTest.preset = \"auto\" 即可生效。"
+            });
+        }
+        else
+        {
+            SmartTestExpansionResult res = await SmartTestStepExpander.ExpandDetailedAsync(
+                rawCommands,
+                repoRoot,
+                previewConfig,
+                _processRunner,
+                cancellationToken,
+                _boardService.Runtime.EffectiveTestMaxCpuCores,
+                historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
+            expandedSteps = res.Steps;
+            diagnostics.AddRange(res.Diagnostics);
+        }
+
+        List<TestRunStepPlanItem> previewSteps = expandedSteps
+            .Select((step, idx) => new TestRunStepPlanItem
+            {
+                Index = idx + 1,
+                Command = step.DisplayCommand,
+                ShortLabel = TestStepLabelHelper.BuildShortLabel(step.DisplayCommand, previewConfig.StepLabelRules),
+                Status = "Pending",
+                EstimatedDurationMs = _durationStats?.EstimateStepDurationMs(step.DisplayCommand, _boardService.Runtime.EffectiveTestMaxCpuCores),
+                ParallelBatchId = step.ParallelBatchId,
+                OverrideMaxCpuCores = step.OverrideMaxCpuCores,
+                OverrideCoreStartOffset = step.OverrideCoreStartOffset
+            })
+            .ToList();
+
+        SmartTestConfigHealthSnapshot health = SmartTestPresetResolver.BuildConfigHealthSnapshot(
+            reload.EffectiveConfig,
+            reload.ConfigSourcePath,
+            reload.ExternalSmartTestPath,
+            reload.HotReloaded,
+            diagnostics);
+
+        return new SmartTestPreviewResult
+        {
+            ConfigHealth = health,
+            DetectedPreset = detectedProvider?.PresetId ?? previewConfig.SmartTest?.Preset,
+            ForceFull = forceFull,
+            ChangedPaths = effectiveChangedPaths,
+            ProjectGraph = autoDraft?.ProjectGraph ?? [],
+            PreviewSteps = previewSteps,
+            Diagnostics = diagnostics
+        };
+    }
+
+    public SmartTestAutoDraftResult GenerateSmartTestDraft(
+        string? preset = null,
+        bool writeFile = false,
+        string? outputPath = null)
+    {
+        string repoRoot = Path.GetFullPath(_boardService.Config.RepositoryRoot);
+        SmartTestAutoDraftResult draft = SmartTestPresetResolver.GenerateRecommendedDraft(repoRoot, preset);
+        if (!writeFile)
+        {
+            return draft;
+        }
+
+        string relTarget = !string.IsNullOrWhiteSpace(outputPath)
+            ? outputPath.Trim()
+            : (!string.IsNullOrWhiteSpace(_boardService.Config.SmartTestConfigPath)
+                ? _boardService.Config.SmartTestConfigPath.Trim()
+                : "Tools/Testing/SmartTest.json");
+        if (Path.IsPathRooted(relTarget))
+        {
+            throw new ArgumentException($"outputPath 必须为仓库内相对路径：{relTarget}", nameof(outputPath));
+        }
+
+        string rootPrefix = repoRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string fullTarget = Path.GetFullPath(Path.Combine(repoRoot, relTarget));
+        if (!fullTarget.StartsWith(rootPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"outputPath 超出仓库根目录边界：{relTarget}", nameof(outputPath));
+        }
+
+        string? parentDir = Path.GetDirectoryName(fullTarget);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        JsonSerializerOptions writeOpts = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = true,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            Converters = { new JsonStringEnumConverter() }
+        };
+        string json = JsonSerializer.Serialize(draft.RecommendedSmartTest, writeOpts);
+        File.WriteAllText(fullTarget, json, Encoding.UTF8);
+
+        bool refreshed = BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+        _notifier.NotifyChanged("smart_test_config_generated");
+
+        string normalizedRel = NonCodePathClassifier.NormalizePath(Path.GetRelativePath(repoRoot, fullTarget));
+        List<string> notes = [.. draft.Notes, $"已写入分片配置文件：{normalizedRel}"];
+        if (!string.Equals(_boardService.Config.SmartTestConfigPath?.Trim(), normalizedRel, StringComparison.OrdinalIgnoreCase))
+        {
+            notes.Add($"提示：请在 .agentboard.json 中设置 \"smartTestConfigPath\": \"{normalizedRel}\"（或直接提交该文件后合并）。");
+        }
+
+        return new SmartTestAutoDraftResult
+        {
+            DetectedPreset = draft.DetectedPreset,
+            DisplayName = draft.DisplayName,
+            RecommendedVerifyCommands = draft.RecommendedVerifyCommands,
+            RecommendedSmartTest = draft.RecommendedSmartTest,
+            ProjectGraph = draft.ProjectGraph,
+            Notes = notes,
+            WrittenFilePath = normalizedRel,
+            ConfigHotReloaded = refreshed
+        };
     }
 
     private Dictionary<string, long?> ComputeQueuedWaitEstimatesUnderLock(int cpuCores)
@@ -1014,11 +1416,17 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         StringBuilder fullLog = entry.LogBuffer;
 
         TaskItem? entryTask = _boardService.GetTaskDetail(entry.TaskId)?.Task;
+        HotReloadedVerifyConfigResult reloadResult = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, entry.WorkingDirectory);
+        BoardProjectConfig effectiveConfig = reloadResult.EffectiveConfig;
 
         if (!entry.PreStateCaptured)
         {
             fullLog.AppendLine($"[TestRun] RunId={entry.RunId} Task=#{entry.TaskId} Kind={entry.Kind} Preset={entry.VerifyPreset} Filter={entry.Filter ?? "-"}");
             fullLog.AppendLine($"[Worktree] {entry.WorkingDirectory}");
+            if (reloadResult.Diagnostics.Count > 0)
+            {
+                entry.AddDiagnostics(reloadResult.Diagnostics);
+            }
 
             if (entry.Kind == Enum_TestRunKind.Preset)
             {
@@ -1034,27 +1442,35 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 List<string> rawCommands = entry.Steps
                     .Select(s => s.ShellCommand ?? s.DisplayCommand)
                     .ToList();
-                List<ExpandedVerifyStep> expanded = await SmartTestStepExpander.ExpandAsync(
+                SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
                     rawCommands,
                     entry.WorkingDirectory,
-                    _boardService.Config,
+                    effectiveConfig,
                     _processRunner,
                     CancellationToken.None,
                     _boardService.Runtime.EffectiveTestMaxCpuCores,
                     vcsProvider: _vcsProvider,
-                    task: entryTask).ConfigureAwait(false);
-                List<TestRunStepSpec> expandedSpecs = expanded
+                    task: entryTask,
+                    historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
+                List<TestRunStepSpec> expandedSpecs = expandResult.Steps
                     .Select(TestRunStepSpec.FromExpandedVerifyStep)
                     .ToList();
                 lock (_syncRoot)
                 {
                     entry.ReplaceSteps(expandedSpecs);
+                    entry.AddDiagnostics(expandResult.Diagnostics);
                 }
-                fullLog.AppendLine($"[SmartTest] 已按改动面展开为 {expandedSpecs.Count} 个步骤。");
+                effectiveConfig = expandResult.EffectiveConfig;
+                fullLog.AppendLine($"[SmartTest] 已按改动面展开为 {expandedSpecs.Count} 个步骤（{expandResult.ModeSummary ?? "标准模式"}）。");
             }
             else if (entry.StepsExpanded)
             {
                 fullLog.AppendLine($"[SmartTest] 已复用入队前按改动面展开的 {entry.Steps.Count} 个步骤。");
+            }
+
+            foreach (TestDiagnosticItem diag in entry.Diagnostics)
+            {
+                fullLog.AppendLine($"[Diagnostic:{diag.Code}] {diag.Title} - {diag.Message}");
             }
 
             entry.PreStateCaptured = true;
@@ -1069,6 +1485,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         bool allSucceeded = true;
         string? failureMessage = null;
         int totalSteps = entry.Steps.Count;
+        bool profilingEnabled = effectiveConfig.EnableTestProfiling && (effectiveConfig.SmartTest?.Profiling?.Enabled ?? true);
+        string reportTempRoot = Path.Combine(effectiveConfig.ResolveTestReportsRootPath(), entry.RunId);
 
         try
         {
@@ -1081,12 +1499,15 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 Steps = runnerSteps,
                 StartStepIndex = entry.NextStepIndex,
                 WorkingDirectory = entry.WorkingDirectory,
-                Config = _boardService.Config,
+                Config = effectiveConfig,
                 EffectiveTestMaxCpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores,
                 ResolveDynamicResourceBudget = () => ResolveDynamicResourceBudget(entry.TaskId, isMergeVerify: false),
                 ProcessRunner = _processRunner,
                 CancellationToken = CancellationToken.None,
                 OutputSnippetMaxLength = STEP_SNIPPET_LIMIT,
+                ReportTempRootDirectory = reportTempRoot,
+                EnableTestReportCollection = profilingEnabled,
+                ExtraReportGlobs = effectiveConfig.SmartTest?.Profiling?.ExtraReportGlobs,
                 ShouldYieldBeforeBatch = _ => ShouldYieldForHigherPriorityWork(entry),
                 OnBatchStarting = (activeNumbers, batchDisplay) =>
                 {
@@ -1173,6 +1594,50 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             }
 
             fullLog.AppendLine($"[GitAfter] clean={postClean} tree={postTreeHash ?? "-"} commit={verifiedCommitHash ?? "-"} reusableForMerge={reusableForMerge}");
+        }
+
+        if (_testProfiler is not null && profilingEnabled && stepResults.Count > 0)
+        {
+            long totalWallMs = entry.StartedAtUtc.HasValue
+                ? Math.Max(1, (long)(DateTimeOffset.UtcNow - entry.StartedAtUtc.Value).TotalMilliseconds)
+                : stepResults.Sum(s => Math.Max(0, s.DurationMs));
+            int defaultCores = _boardService.Runtime.EffectiveTestMaxCpuCores > 0
+                ? _boardService.Runtime.EffectiveTestMaxCpuCores
+                : Math.Max(1, CpuTopologyHelper.GetSystemTopology().Count);
+            TestRunProfileSummary profile = _testProfiler.RecordRunResults(new TestRunProfileInput
+            {
+                RunId = entry.RunId,
+                TaskId = entry.TaskId,
+                VerifyPreset = entry.VerifyPreset,
+                TotalWallDurationMs = totalWallMs,
+                DefaultAllocatedCores = defaultCores,
+                Steps = stepResults,
+                StepLabelRules = effectiveConfig.StepLabelRules,
+                ProfilingConfig = effectiveConfig.SmartTest?.Profiling,
+                InitialDiagnostics = entry.Diagnostics
+            });
+            lock (_syncRoot)
+            {
+                entry.Profile = profile;
+                entry.AddDiagnostics(profile.Diagnostics);
+            }
+
+            if (profile.TotalCases > 0)
+            {
+                string slowestHint = profile.TopSlowSuites.Count > 0
+                    ? $" | Top1={profile.TopSlowSuites[0].SuiteKey}({profile.TopSlowSuites[0].LatestDurationMs / 1000.0:F1}s)"
+                    : string.Empty;
+                fullLog.AppendLine($"[Profile] 用例={profile.TotalCases}（通过 {profile.PassedCases}/失败 {profile.FailedCases}）| 有效并行度={profile.EffectiveParallelism:F2}x（效率 {profile.ParallelismEfficiencyRatio * 100:F0}%）{slowestHint}");
+            }
+
+            foreach (TestDiagnosticItem diag in profile.Diagnostics)
+            {
+                if (string.Equals(diag.Severity, "Warning", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(diag.Severity, "Error", StringComparison.OrdinalIgnoreCase))
+                {
+                    fullLog.AppendLine($"[Diagnostic:{diag.Code}] {diag.Title} - {diag.Message}");
+                }
+            }
         }
 
         string? logPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
@@ -1471,17 +1936,19 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string resolvedPreset,
         string? normalizedFilter,
         string? normalizedTarget,
-        string? workingDirectory)
+        string? workingDirectory,
+        BoardProjectConfig? overrideConfig = null)
     {
+        BoardProjectConfig cfg = overrideConfig ?? _boardService.Config;
         if (normalizedFilter is not null)
         {
-            string? customTemplate = _boardService.Config.SmartTest?.FilterCommandTemplate;
+            string? customTemplate = cfg.SmartTest?.FilterCommandTemplate;
             if (!string.IsNullOrWhiteSpace(customTemplate))
             {
                 string renderedTarget = !string.IsNullOrWhiteSpace(normalizedTarget)
                     ? normalizedTarget
-                    : (!string.IsNullOrWhiteSpace(_boardService.Config.DefaultTestTarget)
-                        ? _boardService.Config.DefaultTestTarget.Trim()
+                    : (!string.IsNullOrWhiteSpace(cfg.DefaultTestTarget)
+                        ? cfg.DefaultTestTarget.Trim()
                         : string.Empty);
                 string cmd = customTemplate.Trim()
                     .Replace("{filter}", normalizedFilter, StringComparison.OrdinalIgnoreCase)
@@ -1497,7 +1964,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 ]);
             }
 
-            string target = ResolveDefaultFilterTestTarget(normalizedTarget, workingDirectory);
+            string target = ResolveDefaultFilterTestTarget(normalizedTarget, workingDirectory, cfg);
             return (Enum_TestRunKind.Filtered,
             [
                 new TestRunStepSpec
@@ -1515,7 +1982,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             ]);
         }
 
-        List<TestRunStepSpec> steps = _boardService.Config
+        List<TestRunStepSpec> steps = cfg
             .ResolveVerifyCommands(resolvedPreset)
             .Where(cmd => !string.IsNullOrWhiteSpace(cmd))
             .Select(cmd => new TestRunStepSpec
@@ -1533,16 +2000,17 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         return (Enum_TestRunKind.Preset, steps);
     }
 
-    private string ResolveDefaultFilterTestTarget(string? normalizedTarget, string? workingDirectory)
+    private string ResolveDefaultFilterTestTarget(string? normalizedTarget, string? workingDirectory, BoardProjectConfig? overrideConfig = null)
     {
+        BoardProjectConfig cfg = overrideConfig ?? _boardService.Config;
         if (!string.IsNullOrWhiteSpace(normalizedTarget))
         {
             return normalizedTarget;
         }
 
-        if (!string.IsNullOrWhiteSpace(_boardService.Config.DefaultTestTarget))
+        if (!string.IsNullOrWhiteSpace(cfg.DefaultTestTarget))
         {
-            return _boardService.Config.DefaultTestTarget.Trim();
+            return cfg.DefaultTestTarget.Trim();
         }
 
         string? searchRoot = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)

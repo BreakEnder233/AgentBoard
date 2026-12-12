@@ -32,4 +32,6 @@ public sealed class TestRunRecord
     public string? LogFilePath { get; init; }
     public IReadOnlyList<TestRunStepResult> Steps { get; init; } = [];
     public IReadOnlyList<TestRunStepPlanItem> PlannedSteps { get; init; } = [];
+    public IReadOnlyList<TestDiagnosticItem> Diagnostics { get; init; } = [];
+    public TestRunProfileSummary? Profile { get; init; }
 }

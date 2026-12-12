@@ -305,7 +305,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_get_test_queue" => _testHandler.HandleGetTestQueue(args),
+                "board_get_test_queue" => await _testHandler.HandleGetTestQueueAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_logs" => HandleGetLogs(args),
                 "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken).ConfigureAwait(false),

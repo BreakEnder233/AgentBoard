@@ -338,6 +338,149 @@ export interface TestRunStepResult {
   outputSnippet?: string;
 }
 
+export interface TestDiagnosticItem {
+  code: string;
+  severity: 'Info' | 'Warning' | 'Error' | string;
+  title: string;
+  message: string;
+  suggestion?: string | null;
+  stepCommand?: string | null;
+}
+
+export interface StepProfileSummary {
+  stepCommand: string;
+  shortLabel: string;
+  wallDurationMs: number;
+  cumulativeCaseDurationMs: number;
+  allocatedCores: number;
+  effectiveParallelism: number;
+  parallelismEfficiencyRatio: number;
+  totalCases: number;
+  failedCases: number;
+  isSerialBottleneck: boolean;
+}
+
+export interface SlowTestUnitSummary {
+  suiteKey: string;
+  medianDurationMs: number;
+  latestDurationMs: number;
+  caseCount: number;
+  sharePercent: number;
+  deltaVsBaselineMs?: number | null;
+  sampleCount: number;
+}
+
+export interface SlowTestCaseSummary {
+  suiteKey: string;
+  caseName: string;
+  durationMs: number;
+  outcome: string;
+}
+
+export interface DurationRegressionItem {
+  scope: string;
+  targetKey: string;
+  baselineMs: number;
+  currentMs: number;
+  deltaMs: number;
+  deltaPercent: number;
+}
+
+export interface TestRunProfileSummary {
+  runId: string;
+  taskId: number;
+  verifyPreset: string;
+  recordedAtUtc: string;
+  totalCases: number;
+  passedCases: number;
+  failedCases: number;
+  skippedCases: number;
+  wallDurationMs: number;
+  cumulativeCaseDurationMs: number;
+  allocatedCores: number;
+  effectiveParallelism: number;
+  parallelismEfficiencyRatio: number;
+  stepProfiles: StepProfileSummary[];
+  topSlowSuites: SlowTestUnitSummary[];
+  topSlowCases: SlowTestCaseSummary[];
+  regressions: DurationRegressionItem[];
+  diagnostics: TestDiagnosticItem[];
+}
+
+export interface TestRunTrendPoint {
+  runId: string;
+  taskId: number;
+  verifyPreset: string;
+  wallDurationMs: number;
+  cumulativeCaseDurationMs: number;
+  effectiveParallelism: number;
+  totalCases: number;
+  failedCases: number;
+  recordedAtUtc: string;
+}
+
+export interface SmartTestConfigHealthSnapshot {
+  configSourcePath?: string | null;
+  externalSmartTestPath?: string | null;
+  hotReloaded: boolean;
+  preset?: string | null;
+  dynamicShardingEnabled: boolean;
+  profilingEnabled: boolean;
+  status: 'Healthy' | 'Warning' | 'Error' | string;
+  warnings: string[];
+}
+
+export interface TestProfilerRadarReport {
+  generatedAtUtc: string;
+  latestProfile?: TestRunProfileSummary | null;
+  recentRuns: TestRunTrendPoint[];
+  slowestSuites: SlowTestUnitSummary[];
+  flakyTests: Array<{
+    caseKey: string;
+    suiteKey: string;
+    caseName: string;
+    passCount: number;
+    failCount: number;
+    flakyTransitions: number;
+    lastOutcome: string;
+    lastErrorSummary?: string | null;
+    lastSeenAtUtc: string;
+  }>;
+  activeDiagnostics: TestDiagnosticItem[];
+  configHealth?: SmartTestConfigHealthSnapshot | null;
+}
+
+export interface ProjectGraphNodeInfo {
+  id: string;
+  name: string;
+  relativePath: string;
+  directoryPrefix: string;
+  isTestProject: boolean;
+  references: string[];
+  coveredTestIds: string[];
+}
+
+export interface SmartTestAutoDraftResult {
+  detectedPreset: string;
+  displayName: string;
+  recommendedVerifyCommands: string[];
+  recommendedSmartTest: Record<string, unknown>;
+  projectGraph: ProjectGraphNodeInfo[];
+  notes: string[];
+  writtenFilePath?: string | null;
+  configHotReloaded?: boolean;
+}
+
+export interface SmartTestPreviewResult {
+  configHealth: SmartTestConfigHealthSnapshot;
+  detectedPreset?: string | null;
+  forceFull: boolean;
+  changedPaths: string[];
+  projectGraph: ProjectGraphNodeInfo[];
+  previewSteps: TestRunStepPlanItem[];
+  diagnostics: TestDiagnosticItem[];
+}
+
 export interface TestRunStepPlanItem {
   index: number;
   command: string;
@@ -346,6 +489,9 @@ export interface TestRunStepPlanItem {
   actualDurationMs?: number | null;
   estimatedDurationMs?: number | null;
   exitCode?: number | null;
+  parallelBatchId?: string | null;
+  overrideMaxCpuCores?: number | null;
+  overrideCoreStartOffset?: number | null;
 }
 
 export interface TestRunRecord {
@@ -373,6 +519,8 @@ export interface TestRunRecord {
   logFilePath?: string | null;
   steps?: TestRunStepResult[];
   plannedSteps?: TestRunStepPlanItem[];
+  diagnostics?: TestDiagnosticItem[];
+  profile?: TestRunProfileSummary | null;
 }
 
 export interface ActiveMergeStatus {
@@ -424,6 +572,7 @@ export interface TestQueueSnapshot {
   running: TestRunRecord[];
   queued: TestRunRecord[];
   recentCompleted: TestRunRecord[];
+  diagnostics?: TestDiagnosticItem[];
 }
 
 export type SessionActivityKind =

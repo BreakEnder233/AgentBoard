@@ -62,6 +62,7 @@ public sealed class BoardProjectConfig
     public int GitCommandTimeoutSeconds { get; set; } = 0;
     public int SvnCommandTimeoutSeconds { get; set; } = 0;
     public bool SvnAutoCommit { get; set; } = false;
+    public bool EnableTestProfiling { get; set; } = true;
     public SmartTestConfig? SmartTest { get; set; }
     public string? SmartTestConfigPath { get; set; }
     public List<StepLabelRule> StepLabelRules { get; set; } = [];
@@ -181,6 +182,15 @@ public sealed class BoardProjectConfig
         Directory.CreateDirectory(fullDir);
         return fullDir;
     }
+
+    public string ResolveTestReportsRootPath()
+    {
+        string fullDir = Path.GetFullPath(Path.Combine(ResolveDataDirectoryPath(), BoardCoreConsts.DEFAULT_TEST_REPORTS_SUBDIR));
+        Directory.CreateDirectory(fullDir);
+        return fullDir;
+    }
+
+    public BoardProjectConfig CloneShallow() => (BoardProjectConfig)MemberwiseClone();
 
     public IReadOnlyList<string> ResolveVerifyCommands(string? verifyPreset)
     {

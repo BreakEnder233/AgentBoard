@@ -36,6 +36,11 @@ public interface ITestSlotCoordinator
 
     void RecordExternalVerifyStepResult(long taskId, TestRunStepResult stepResult) { }
 
+    void RecordExternalVerifyProfileAndDiagnostics(
+        long taskId,
+        IReadOnlyList<TestDiagnosticItem> diagnostics,
+        TestRunProfileSummary? profile) { }
+
     string? GetActiveMergeVerifyRunId(long taskId) => null;
 
     bool HasActiveOrQueuedRunForTask(long taskId) => false;

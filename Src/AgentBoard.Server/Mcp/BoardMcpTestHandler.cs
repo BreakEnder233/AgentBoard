@@ -83,16 +83,59 @@ internal sealed class BoardMcpTestHandler
 
     public object HandleGetTestQueue(JsonElement args)
     {
-        TestExecutionQueueService queue = _testQueueService ?? throw new InvalidOperationException("托管测试队列服务未启用。");
-        string? runId = McpJsonArgReader.GetString(args, "runId");
-        if (!string.IsNullOrWhiteSpace(runId))
-        {
-            TestRunRecord record = queue.GetRun(runId.Trim())
-                ?? throw new KeyNotFoundException($"找不到测试运行记录：{runId}");
-            return record;
-        }
+        return HandleGetTestQueueAsync(args, CancellationToken.None).GetAwaiter().GetResult();
+    }
 
-        return queue.GetSnapshot();
+    public async Task<object> HandleGetTestQueueAsync(JsonElement args, CancellationToken cancellationToken)
+    {
+        TestExecutionQueueService queue = _testQueueService ?? throw new InvalidOperationException("托管测试队列服务未启用。");
+        string action = McpJsonArgReader.GetString(args, "action")?.Trim().ToLowerInvariant() ?? "queue";
+        switch (action)
+        {
+            case "profiler":
+            {
+                int top = McpJsonArgReader.GetInt(args, "top") ?? 15;
+                string? runId = McpJsonArgReader.GetString(args, "runId");
+                if (!string.IsNullOrWhiteSpace(runId))
+                {
+                    return queue.GetRunProfile(runId.Trim())
+                        ?? throw new KeyNotFoundException($"找不到测试运行 {runId} 的性能画像记录。");
+                }
+                return queue.GetProfilerRadar(top, top);
+            }
+
+            case "preview_smart_test":
+            {
+                string? preset = McpJsonArgReader.GetString(args, "preset");
+                List<string>? changedPaths = McpJsonArgReader.HasProperty(args, "changedPaths")
+                    ? McpJsonArgReader.GetStringList(args, "changedPaths")
+                    : null;
+                bool forceFull = McpJsonArgReader.GetBool(args, "forceFull") ?? false;
+                return await queue.PreviewSmartTestAsync(preset, changedPaths, forceFull, cancellationToken).ConfigureAwait(false);
+            }
+
+            case "generate_smart_test":
+            {
+                string? preset = McpJsonArgReader.GetString(args, "preset");
+                bool writeFile = McpJsonArgReader.GetBool(args, "writeFile") ?? false;
+                string? outputPath = McpJsonArgReader.GetString(args, "outputPath");
+                return queue.GenerateSmartTestDraft(preset, writeFile, outputPath);
+            }
+
+            case "queue":
+            default:
+            {
+                string? runId = McpJsonArgReader.GetString(args, "runId");
+                if (!string.IsNullOrWhiteSpace(runId))
+                {
+                    TestRunRecord record = queue.GetRun(runId.Trim())
+                        ?? throw new KeyNotFoundException($"找不到测试运行记录：{runId}");
+                    return record;
+                }
+
+                return queue.GetSnapshot();
+            }
+        }
     }
 
     private static string BuildWaitTestCommand(string runId, string? repoId)

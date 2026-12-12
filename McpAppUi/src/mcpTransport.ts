@@ -25,6 +25,8 @@ import type {
   RepositoriesListResponse,
   ScheduledTaskItem,
   ScheduleTriggerResult,
+  SmartTestAutoDraftResult,
+  SmartTestPreviewResult,
   SystemControlResult,
   SystemStatusPayload,
   TagItem,
@@ -33,6 +35,7 @@ import type {
   TaskCommitInspection,
   TaskDetailPayload,
   TaskStorageFileInfo,
+  TestProfilerRadarReport,
   TimelineReport,
   UpdateRepositorySettingsPayload,
   UpdateStatusPayload,
@@ -680,6 +683,31 @@ export class McpBoardTransport implements BoardTransport {
 
   shutdownSystem(): Promise<SystemControlResult> {
     return this.callTool<SystemControlResult>('board_manage_system', { action: 'shutdown' });
+  }
+
+  getTestProfiler(top = 15, _recentRuns = 15): Promise<TestProfilerRadarReport> {
+    return this.callTool<TestProfilerRadarReport>('board_get_test_queue', {
+      action: 'profiler',
+      top
+    });
+  }
+
+  previewSmartTest(params?: { preset?: string; changedPaths?: string[]; forceFull?: boolean }): Promise<SmartTestPreviewResult> {
+    return this.callTool<SmartTestPreviewResult>('board_get_test_queue', {
+      action: 'preview_smart_test',
+      preset: params?.preset || undefined,
+      changedPaths: params?.changedPaths,
+      forceFull: params?.forceFull ?? false
+    });
+  }
+
+  generateSmartTest(params?: { preset?: string; writeFile?: boolean; outputPath?: string }): Promise<SmartTestAutoDraftResult> {
+    return this.callTool<SmartTestAutoDraftResult>('board_get_test_queue', {
+      action: 'generate_smart_test',
+      preset: params?.preset || undefined,
+      writeFile: params?.writeFile ?? false,
+      outputPath: params?.outputPath || undefined
+    });
   }
 }
 

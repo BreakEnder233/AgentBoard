@@ -28,6 +28,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     private readonly ITestSlotCoordinator? _testSlotCoordinator;
     private readonly BoardRuntimeController? _runtimeController;
     private readonly IMergeProgressObserver? _mergeProgressObserver;
+    private readonly TestProfilerService? _testProfiler;
     private readonly WorktreeArtifactSanitizer _sanitizer;
     private readonly WorktreePoolManager _poolManager;
     private readonly GitInPlaceWorkspaceManager _inPlaceManager;
@@ -40,13 +41,15 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         BoardRuntimeController? runtimeController = null,
         IMergeProgressObserver? mergeProgressObserver = null,
         TaskBoardService? boardService = null,
-        Func<IReadOnlyCollection<string>>? occupiedWorktreePathsProvider = null)
+        Func<IReadOnlyCollection<string>>? occupiedWorktreePathsProvider = null,
+        TestProfilerService? testProfiler = null)
     {
         _config = config;
         _processRunner = processRunner;
         _testSlotCoordinator = testSlotCoordinator;
         _runtimeController = runtimeController;
         _mergeProgressObserver = mergeProgressObserver;
+        _testProfiler = testProfiler;
         _commitInspector = new GitCommitInspector(config, processRunner);
         _sanitizer = new WorktreeArtifactSanitizer(processRunner, config);
         _inPlaceManager = new GitInPlaceWorkspaceManager(config, processRunner);
@@ -767,15 +770,30 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             CancellationToken ct,
             Action<int, int, string>? reportProgress)
         {
-            List<ExpandedVerifyStep> expandedSteps = await SmartTestStepExpander.ExpandAsync(
+            SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
                 verifyCommands,
                 mergeWorktreePath,
                 _config,
                 _processRunner,
                 ct,
-                _runtimeController?.EffectiveTestMaxCpuCores).ConfigureAwait(false);
+                _runtimeController?.EffectiveTestMaxCpuCores,
+                historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
+            List<ExpandedVerifyStep> expandedSteps = expandResult.Steps;
+            BoardProjectConfig effectiveConfig = expandResult.EffectiveConfig;
+
+            foreach (TestDiagnosticItem diag in expandResult.Diagnostics)
+            {
+                logBuilder.AppendLine($"[Diagnostic:{diag.Code}] {diag.Title} - {diag.Message}");
+            }
 
             string? activeVerifyRunId = _testSlotCoordinator?.GetActiveMergeVerifyRunId(task.Id);
+            string reportRoot = Path.Combine(
+                effectiveConfig.ResolveTestReportsRootPath(),
+                string.IsNullOrWhiteSpace(activeVerifyRunId) ? $"merge-{task.Id}-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}" : activeVerifyRunId);
+            bool profilingEnabled = effectiveConfig.EnableTestProfiling && (effectiveConfig.SmartTest?.Profiling?.Enabled ?? true);
+            List<TestRunStepResult> collectedSteps = [];
+            Stopwatch mergeVerifySw = Stopwatch.StartNew();
+
             _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.Verifying, $"执行合并验证（共 {expandedSteps.Count} 步）", verifyRunId: activeVerifyRunId);
 
             VerifyBatchRunOutcome outcome = await VerifyStepBatchRunner.RunAsync(new VerifyBatchRunRequest
@@ -783,7 +801,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 Steps = expandedSteps,
                 StartStepIndex = 0,
                 WorkingDirectory = mergeWorktreePath,
-                Config = _config,
+                Config = effectiveConfig,
                 EffectiveTestMaxCpuCores = _runtimeController?.EffectiveTestMaxCpuCores,
                 ResolveDynamicResourceBudget = _testSlotCoordinator is not null
                     ? () => _testSlotCoordinator.ResolveDynamicResourceBudget(task.Id, isMergeVerify: true)
@@ -791,6 +809,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 ProcessRunner = _processRunner,
                 CancellationToken = ct,
                 OutputSnippetMaxLength = GitConsts.MAX_LOG_SNIPPET_LENGTH,
+                ReportTempRootDirectory = reportRoot,
+                EnableTestReportCollection = profilingEnabled,
+                ExtraReportGlobs = effectiveConfig.SmartTest?.Profiling?.ExtraReportGlobs,
                 OnBatchStarting = (activeNumbers, display) =>
                 {
                     int completedSoFar = activeNumbers.Count > 0 ? activeNumbers[0] - 1 : 0;
@@ -799,6 +820,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 AppendLogLine = line => logBuilder.AppendLine(line),
                 OnStepCommitted = (stepResult, _) =>
                 {
+                    collectedSteps.Add(stepResult);
                     _testSlotCoordinator?.RecordExternalVerifyStepResult(task.Id, stepResult);
                 },
                 OnBatchCompleted = (completed, total, display) =>
@@ -806,6 +828,31 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     reportProgress?.Invoke(completed, total, display);
                 }
             }).ConfigureAwait(false);
+
+            mergeVerifySw.Stop();
+            if (_testProfiler is not null && profilingEnabled && collectedSteps.Count > 0)
+            {
+                int defaultCores = _runtimeController?.EffectiveTestMaxCpuCores is > 0
+                    ? _runtimeController.EffectiveTestMaxCpuCores
+                    : Math.Max(1, CpuTopologyHelper.GetSystemTopology().Count);
+                TestRunProfileSummary profile = _testProfiler.RecordRunResults(new TestRunProfileInput
+                {
+                    RunId = string.IsNullOrWhiteSpace(activeVerifyRunId) ? $"merge-{task.Id}-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}" : activeVerifyRunId,
+                    TaskId = task.Id,
+                    VerifyPreset = task.VerifyPreset,
+                    TotalWallDurationMs = mergeVerifySw.ElapsedMilliseconds,
+                    DefaultAllocatedCores = defaultCores,
+                    Steps = collectedSteps,
+                    StepLabelRules = effectiveConfig.StepLabelRules,
+                    ProfilingConfig = effectiveConfig.SmartTest?.Profiling,
+                    InitialDiagnostics = expandResult.Diagnostics
+                });
+                _testSlotCoordinator?.RecordExternalVerifyProfileAndDiagnostics(task.Id, profile.Diagnostics, profile);
+            }
+            else if (expandResult.Diagnostics.Count > 0)
+            {
+                _testSlotCoordinator?.RecordExternalVerifyProfileAndDiagnostics(task.Id, expandResult.Diagnostics, profile: null);
+            }
 
             if (!outcome.Succeeded)
             {

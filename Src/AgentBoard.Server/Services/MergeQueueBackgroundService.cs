@@ -1,3 +1,4 @@
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -85,6 +86,11 @@ public sealed class MergeQueueBackgroundService : BackgroundService
             try
             {
                 await _coordinator.ProcessMergeAsync(nextMergeTask, cancellationToken).ConfigureAwait(false);
+                if (BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config))
+                {
+                    _logger.LogInformation("检测到主分支仓库配置已变更，已自动热重载最新验证与 SmartTest 规则。");
+                    _notifier.NotifyChanged("config_hot_reloaded");
+                }
             }
             catch (Exception ex)
             {

@@ -13,4 +13,6 @@ public sealed class TestRunStepPlanItem
     public long? EstimatedDurationMs { get; init; }
     public int? ExitCode { get; init; }
     public string? ParallelBatchId { get; init; }
+    public int? OverrideMaxCpuCores { get; init; }
+    public int? OverrideCoreStartOffset { get; init; }
 }

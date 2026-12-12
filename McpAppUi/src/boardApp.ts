@@ -11,6 +11,7 @@ import { createScheduleModal } from './components/scheduleModal';
 import { createSystemModal, type SystemLifecycleUiMode } from './components/systemModal';
 import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
+import { createTestProfilerModal } from './components/testProfilerModal';
 import { createUpdateModal, formatVersionTag } from './components/updateModal';
 import type { BoardTransport } from './transport';
 import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TestRunRecord, TimelineRangePreset, TimelineReport } from './types';
@@ -257,6 +258,11 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   const docViewer = createDocViewerModal(transport);
   const logViewer = createLogViewerModal(transport);
+  const testProfilerModal = createTestProfilerModal(transport, (title, description) => {
+    if (hasActiveRepo(boardState)) {
+      taskModal.openCreate(boardState, null, { title, description });
+    }
+  });
   const updateModal = createUpdateModal(transport, {
     onOpenUpdateFeedSettings: () => {
       repoManagerModal.open(boardState, 'user');
@@ -386,6 +392,12 @@ export function mountBoardApp(transport: BoardTransport): void {
     onOpenPerformancePlanModal: () => {
       closeAllPopovers();
       void openPerformancePlanModal();
+    },
+    onOpenTestProfilerModal: () => {
+      closeAllPopovers();
+      if (hasActiveRepo(boardState)) {
+        void testProfilerModal.open(boardState);
+      }
     },
     onShowToast: (msg: string) => {
       showToast(msg);
@@ -1510,6 +1522,11 @@ export function mountBoardApp(transport: BoardTransport): void {
   archiveBoxBtn.onclick = () => { closeAllPopovers(); void jumpToArchivedSection(); };
   document.getElementById('menuRepoMgrBtn')!.onclick = () => { closeAllPopovers(); repoManagerModal.open(boardState, 'repos'); };
   document.getElementById('menuPerfPlanBtn')!.onclick = () => { closeAllPopovers(); void openPerformancePlanModal(); };
+  document.getElementById('menuTestProfilerBtn')!.onclick = () => {
+    closeAllPopovers();
+    if (hasActiveRepo(boardState)) void testProfilerModal.open(boardState);
+    else showToast('请先添加或选择一个 Git 仓库');
+  };
   document.getElementById('menuFastForwardMainBtn')!.onclick = () => { closeAllPopovers(); openFastForwardModal(); };
   document.getElementById('menuScheduleBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) scheduleModal.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };
   document.getElementById('menuTagBtn')!.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) tagManager.open(boardState); else showToast('请先添加或选择一个 Git 仓库'); };

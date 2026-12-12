@@ -1,0 +1,354 @@
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Services;
+using AgentBoard.Git.Models;
+
+namespace AgentBoard.Git.Services;
+
+/// <summary>
+/// 历史耗时驱动的动态装箱分片规划器（LPT 最长耗时优先）：
+/// 按隔离桶与机器物理核预算自动将测试单元（类或子目录套件）切分为耗时均衡的多进程并发分片，
+/// 免去人工手写静态分片边界或因新增慢测导致分片失衡的烦恼。
+/// </summary>
+public static class DynamicTestShardPlanner
+{
+    private const int MAX_FILTER_EXPRESSION_LENGTH = 6000;
+
+    public static List<ExpandedVerifyStep> BuildBalancedSteps(
+        IReadOnlyList<DiscoveredTestUnit> allUnits,
+        SuiteShardingConfig suiteConfig,
+        DynamicShardingConfig dynamicConfig,
+        IReadOnlyDictionary<string, long> historicalMediansMs,
+        int budgetCores,
+        HashSet<string>? restrictToSuites = null)
+    {
+        if (allUnits.Count == 0)
+        {
+            return [];
+        }
+
+        List<DiscoveredTestUnit> candidateUnits = restrictToSuites is { Count: > 0 }
+            ? allUnits.Where(u => !string.IsNullOrWhiteSpace(u.SuiteName) && restrictToSuites.Contains(u.SuiteName)).ToList()
+            : allUnits.ToList();
+
+        if (candidateUnits.Count == 0)
+        {
+            return [];
+        }
+
+        SuiteRunnerConfig runner = suiteConfig.Runner;
+        List<ParallelShardCandidate> candidates = [];
+        List<string> tagFilterExclusions = [];
+        HashSet<DiscoveredTestUnit> claimedBySuiteBuckets = [];
+
+        // 1. 先处理配置的隔离桶（例如独占标签或服务端子网池）。
+        List<BucketExecutionPlan> bucketPlans = [];
+        foreach (DynamicShardBucketRule bucket in dynamicConfig.IsolationBuckets)
+        {
+            bool hasSuitePatterns = bucket.MatchSuitePatterns.Count > 0;
+            bool hasFilter = !string.IsNullOrWhiteSpace(bucket.MatchFilter);
+
+            if (!hasSuitePatterns && hasFilter)
+            {
+                // 纯标签过滤器（例如物理/渲染隔离属性）：独立成桶，同时向默认池追加否定过滤。
+                string label = string.IsNullOrWhiteSpace(bucket.Label) ? "Isolated" : bucket.Label;
+                ExpandedVerifyStep tagStep = CoreTestShardPlanner.CreateSuiteStep(
+                    suiteConfig,
+                    label,
+                    bucket.MatchFilter!.Trim(),
+                    bucket.ParallelPolicy);
+                string notClause = NegateSimpleFilter(bucket.MatchFilter!.Trim());
+                if (!string.IsNullOrWhiteSpace(notClause))
+                {
+                    tagFilterExclusions.Add(notClause);
+                }
+
+                int? fixedCores = bucket.DedicatedCores is > 0 ? bucket.DedicatedCores : null;
+                candidates.Add(new ParallelShardCandidate(
+                    tagStep,
+                    string.IsNullOrWhiteSpace(bucket.ParallelGroup) ? dynamicConfig.ParallelGroup : bucket.ParallelGroup,
+                    bucket.CoreWeight,
+                    bucket.MinCores ?? fixedCores,
+                    bucket.MaxCores ?? fixedCores));
+                continue;
+            }
+
+            if (hasSuitePatterns)
+            {
+                ScopePathMatcher.ScopeRuleSet rules = ScopePathMatcher.Compile(bucket.MatchSuitePatterns);
+                List<DiscoveredTestUnit> matched = candidateUnits
+                    .Where(u => !claimedBySuiteBuckets.Contains(u) && MatchesBucket(u, rules))
+                    .ToList();
+                if (matched.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (DiscoveredTestUnit u in matched)
+                {
+                    claimedBySuiteBuckets.Add(u);
+                }
+
+                bucketPlans.Add(new BucketExecutionPlan(
+                    Label: string.IsNullOrWhiteSpace(bucket.Label) ? "Bucket" : bucket.Label,
+                    Units: matched,
+                    Policy: bucket.ParallelPolicy,
+                    MaxShards: Math.Max(1, bucket.MaxShards),
+                    ParallelGroup: bucket.ParallelGroup,
+                    DedicatedCores: bucket.DedicatedCores,
+                    MinCores: bucket.MinCores,
+                    MaxCores: bucket.MaxCores,
+                    CoreWeight: bucket.CoreWeight,
+                    ExtraAndFilter: bucket.MatchFilter));
+            }
+        }
+
+        // 2. 剩余单元进入默认主池进行 LPT 均衡切分。
+        List<DiscoveredTestUnit> defaultUnits = candidateUnits
+            .Where(u => !claimedBySuiteBuckets.Contains(u))
+            .ToList();
+
+        if (defaultUnits.Count > 0)
+        {
+            int autoShardCount = dynamicConfig.TargetShardCount > 0
+                ? dynamicConfig.TargetShardCount
+                : Math.Clamp(
+                    Math.Max(1, budgetCores) / Math.Max(1, dynamicConfig.MinCoresPerShard),
+                    1,
+                    Math.Max(1, dynamicConfig.MaxShards));
+            string extraAnd = tagFilterExclusions.Count > 0
+                ? string.Join(runner.FilterAndJoiner, tagFilterExclusions)
+                : string.Empty;
+
+            bucketPlans.Add(new BucketExecutionPlan(
+                Label: "Logic",
+                Units: defaultUnits,
+                Policy: dynamicConfig.DefaultParallelPolicy,
+                MaxShards: autoShardCount,
+                ParallelGroup: dynamicConfig.ParallelGroup,
+                DedicatedCores: null,
+                MinCores: null,
+                MaxCores: null,
+                CoreWeight: 1,
+                ExtraAndFilter: extraAnd));
+        }
+
+        // 3. 对每个池执行 LPT 装箱并构造并行候选步骤。
+        foreach (BucketExecutionPlan plan in bucketPlans)
+        {
+            List<(long EstMs, string Filter)> packedBins = PackUnitsIntoBalancedBins(
+                plan.Units,
+                plan.MaxShards,
+                dynamicConfig.MinUnitsToShard,
+                runner,
+                historicalMediansMs,
+                Math.Max(10, dynamicConfig.DefaultUnknownUnitDurationMs));
+
+            for (int i = 0; i < packedBins.Count; i++)
+            {
+                var (estMs, binFilter) = packedBins[i];
+                string combinedFilter = string.IsNullOrWhiteSpace(plan.ExtraAndFilter)
+                    ? binFilter
+                    : $"({binFilter}){runner.FilterAndJoiner}{plan.ExtraAndFilter}";
+
+                string shardName = packedBins.Count > 1 ? $"{plan.Label}-{i + 1}" : plan.Label;
+                string labelWithEst = $"{shardName} (~{Math.Max(1, (long)Math.Round(estMs / 1000.0))}s)";
+                ExpandedVerifyStep step = CoreTestShardPlanner.CreateSuiteStep(
+                    suiteConfig,
+                    labelWithEst,
+                    combinedFilter,
+                    plan.Policy);
+
+                int? fixedCores = plan.DedicatedCores is > 0 ? plan.DedicatedCores : null;
+                candidates.Add(new ParallelShardCandidate(
+                    step,
+                    plan.ParallelGroup,
+                    plan.CoreWeight ?? 1,
+                    plan.MinCores ?? fixedCores,
+                    plan.MaxCores ?? fixedCores));
+            }
+        }
+
+        return ParallelCoreBudgetAllocator.Allocate(
+            candidates,
+            budgetCores,
+            suiteConfig.MaxParallelProcessesPerGroup);
+    }
+
+    internal static List<(long EstMs, string Filter)> PackUnitsIntoBalancedBins(
+        List<DiscoveredTestUnit> units,
+        int maxShards,
+        int minUnitsToShard,
+        SuiteRunnerConfig runner,
+        IReadOnlyDictionary<string, long> historicalMediansMs,
+        long defaultUnknownMs)
+    {
+        int targetCount = units.Count < Math.Max(2, minUnitsToShard)
+            ? 1
+            : Math.Clamp(maxShards, 1, units.Count);
+
+        List<(DiscoveredTestUnit Unit, long WeightMs)> weighted = units
+            .Select(u => (u, EstimateUnitDurationMs(u, historicalMediansMs, defaultUnknownMs)))
+            .OrderByDescending(x => x.Item2)
+            .ThenBy(x => x.u.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        List<(long TotalMs, List<DiscoveredTestUnit> Units)> bins = Enumerable.Range(0, targetCount)
+            .Select(_ => (0L, new List<DiscoveredTestUnit>()))
+            .ToList();
+
+        foreach (var (unit, weightMs) in weighted)
+        {
+            int bestIdx = 0;
+            for (int i = 1; i < bins.Count; i++)
+            {
+                if (bins[i].TotalMs < bins[bestIdx].TotalMs)
+                {
+                    bestIdx = i;
+                }
+            }
+
+            bins[bestIdx] = (bins[bestIdx].TotalMs + weightMs, bins[bestIdx].Units);
+            bins[bestIdx].Units.Add(unit);
+        }
+
+        // 若某些分片的类级过滤器过长（>6000字符），将仅落入单个分片的 Suite 折叠为 Suite 级过滤表达式。
+        Dictionary<string, int> suiteBinCounts = new(StringComparer.OrdinalIgnoreCase);
+        foreach (var bin in bins)
+        {
+            foreach (string s in bin.Units.Where(u => !string.IsNullOrWhiteSpace(u.SuiteName)).Select(u => u.SuiteName!).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                suiteBinCounts[s] = suiteBinCounts.GetValueOrDefault(s) + 1;
+            }
+        }
+
+        List<(long EstMs, string Filter)> result = [];
+        foreach (var (totalMs, binUnits) in bins)
+        {
+            if (binUnits.Count == 0)
+            {
+                continue;
+            }
+
+            string filter = BuildFilterForBin(binUnits, runner, suiteBinCounts);
+            if (!string.IsNullOrWhiteSpace(filter))
+            {
+                result.Add((totalMs, filter));
+            }
+        }
+
+        return result;
+    }
+
+    private static string BuildFilterForBin(
+        List<DiscoveredTestUnit> binUnits,
+        SuiteRunnerConfig runner,
+        Dictionary<string, int> suiteBinCounts)
+    {
+        List<string> clauses = binUnits
+            .Select(u => RenderUnitClause(u, runner))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        string joined = string.Join(runner.FilterJoiner, clauses);
+        if (joined.Length <= MAX_FILTER_EXPRESSION_LENGTH)
+        {
+            return joined;
+        }
+
+        // 超出命令行安全长度阈值时，把独占某个 Suite 的类列表折叠为 Suite 过滤表达式。
+        List<string> compacted = [];
+        HashSet<string> collapsedSuites = new(StringComparer.OrdinalIgnoreCase);
+        foreach (DiscoveredTestUnit unit in binUnits)
+        {
+            if (!unit.IsSuiteUnit &&
+                !string.IsNullOrWhiteSpace(unit.SuiteName) &&
+                suiteBinCounts.GetValueOrDefault(unit.SuiteName) == 1)
+            {
+                if (collapsedSuites.Add(unit.SuiteName))
+                {
+                    compacted.Add(runner.SuiteFilterTemplate.Replace("{suite}", unit.SuiteName, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            else
+            {
+                compacted.Add(RenderUnitClause(unit, runner));
+            }
+        }
+
+        return string.Join(runner.FilterJoiner, compacted.Distinct(StringComparer.Ordinal));
+    }
+
+    private static string RenderUnitClause(DiscoveredTestUnit unit, SuiteRunnerConfig runner)
+    {
+        return unit.IsSuiteUnit
+            ? runner.SuiteFilterTemplate.Replace("{suite}", unit.FilterValue, StringComparison.OrdinalIgnoreCase)
+            : runner.ClassFilterTemplate.Replace("{className}", unit.FilterValue, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static long EstimateUnitDurationMs(
+        DiscoveredTestUnit unit,
+        IReadOnlyDictionary<string, long> historicalMediansMs,
+        long defaultUnknownMs)
+    {
+        if (historicalMediansMs.TryGetValue(unit.Key, out long exact))
+        {
+            return Math.Max(1, exact);
+        }
+
+        if (unit.IsSuiteUnit)
+        {
+            string prefix = unit.FilterValue.TrimEnd('.') + ".";
+            long prefixSum = 0;
+            bool anyPrefix = false;
+            foreach (var (key, val) in historicalMediansMs)
+            {
+                if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrWhiteSpace(unit.SuiteName) &&
+                     key.Contains($".{unit.SuiteName}.", StringComparison.OrdinalIgnoreCase)))
+                {
+                    prefixSum += Math.Max(1, val);
+                    anyPrefix = true;
+                }
+            }
+
+            if (anyPrefix)
+            {
+                return prefixSum;
+            }
+        }
+
+        return defaultUnknownMs;
+    }
+
+    private static bool MatchesBucket(DiscoveredTestUnit unit, ScopePathMatcher.ScopeRuleSet rules)
+    {
+        return rules.IsMatch(unit.Key)
+            || (!string.IsNullOrWhiteSpace(unit.SuiteName) && rules.IsMatch(unit.SuiteName))
+            || rules.IsMatch(unit.FilterValue);
+    }
+
+    private static string NegateSimpleFilter(string expr)
+    {
+        if (expr.Contains('=') && !expr.Contains("!=") && !expr.Contains('|') && !expr.Contains('&'))
+        {
+            return expr.Replace("=", "!=", StringComparison.Ordinal);
+        }
+        if (expr.Contains('~') && !expr.Contains("!~") && !expr.Contains('|') && !expr.Contains('&'))
+        {
+            return expr.Replace("~", "!~", StringComparison.Ordinal);
+        }
+        return $"!({expr})";
+    }
+
+    private sealed record BucketExecutionPlan(
+        string Label,
+        List<DiscoveredTestUnit> Units,
+        Enum_TestParallelPolicy Policy,
+        int MaxShards,
+        string? ParallelGroup,
+        int? DedicatedCores,
+        int? MinCores,
+        int? MaxCores,
+        int? CoreWeight,
+        string? ExtraAndFilter);
+}

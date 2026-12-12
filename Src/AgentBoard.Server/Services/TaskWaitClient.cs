@@ -329,6 +329,41 @@ public static class TaskWaitClient
                     Console.WriteLine($"[AgentBoard] 完整日志：{logFilePath}");
                 }
 
+                if (root.TryGetProperty("profile", out JsonElement profEl) && profEl.ValueKind == JsonValueKind.Object)
+                {
+                    int totalCases = profEl.TryGetProperty("totalCases", out JsonElement tcEl) ? tcEl.GetInt32() : 0;
+                    double effPar = profEl.TryGetProperty("effectiveParallelism", out JsonElement epEl) ? epEl.GetDouble() : 0;
+                    double effRatio = profEl.TryGetProperty("parallelismEfficiencyRatio", out JsonElement erEl) ? erEl.GetDouble() : 0;
+                    if (totalCases > 0)
+                    {
+                        string topSuiteText = string.Empty;
+                        if (profEl.TryGetProperty("topSlowSuites", out JsonElement topArr) && topArr.ValueKind == JsonValueKind.Array && topArr.GetArrayLength() > 0)
+                        {
+                            JsonElement top0 = topArr[0];
+                            string sk = top0.TryGetProperty("suiteKey", out JsonElement skEl) ? (skEl.GetString() ?? string.Empty) : string.Empty;
+                            long ld = top0.TryGetProperty("latestDurationMs", out JsonElement ldEl) ? ldEl.GetInt64() : 0;
+                            if (!string.IsNullOrWhiteSpace(sk))
+                            {
+                                topSuiteText = $" | Top1慢测: {sk} ({ld / 1000.0:F1}s)";
+                            }
+                        }
+
+                        Console.WriteLine($"[Profile] 用例={totalCases} | 有效并行度={effPar:F2}x (效率 {effRatio * 100:F0}%){topSuiteText}");
+                    }
+                }
+
+                if (root.TryGetProperty("diagnostics", out JsonElement diagArr) && diagArr.ValueKind == JsonValueKind.Array && diagArr.GetArrayLength() > 0)
+                {
+                    foreach (JsonElement diag in diagArr.EnumerateArray())
+                    {
+                        string severity = diag.TryGetProperty("severity", out JsonElement svEl) ? (svEl.GetString() ?? "Info") : "Info";
+                        string code = diag.TryGetProperty("code", out JsonElement cdEl) ? (cdEl.GetString() ?? string.Empty) : string.Empty;
+                        string title = diag.TryGetProperty("title", out JsonElement ttEl) ? (ttEl.GetString() ?? string.Empty) : string.Empty;
+                        string? suggestion = diag.TryGetProperty("suggestion", out JsonElement sgEl) && sgEl.ValueKind == JsonValueKind.String ? sgEl.GetString() : null;
+                        Console.WriteLine($"[Diagnostic:{severity}:{code}] {title}{(string.IsNullOrWhiteSpace(suggestion) ? string.Empty : $" -> {suggestion}")}");
+                    }
+                }
+
                 if (root.TryGetProperty("steps", out JsonElement stepsEl) && stepsEl.ValueKind == JsonValueKind.Array && stepsEl.GetArrayLength() > 0)
                 {
                     Console.WriteLine();

@@ -6,7 +6,7 @@ namespace AgentBoard.Core.Configuration;
 
 public static class BoardConfigLoader
 {
-    private static readonly JsonSerializerOptions SerializerOptions = new()
+    internal static readonly JsonSerializerOptions SerializerOptions = new()
     {
         PropertyNameCaseInsensitive = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
@@ -16,8 +16,16 @@ public static class BoardConfigLoader
 
     public static BoardProjectConfig Load(string repositoryRoot, string? explicitConfigPath = null)
     {
+        return LoadWithDiagnostics(repositoryRoot, explicitConfigPath).Config;
+    }
+
+    internal static (BoardProjectConfig Config, string? ConfigFilePath, string? ExternalSmartTestPath, string? ExternalLoadError) LoadWithDiagnostics(
+        string repositoryRoot,
+        string? explicitConfigPath = null)
+    {
         string fullRepoRoot = Path.GetFullPath(repositoryRoot);
         string configPath = ResolveConfigFilePath(fullRepoRoot, explicitConfigPath);
+        string? loadedConfigFile = File.Exists(configPath) ? configPath : null;
 
         BoardProjectConfig config;
         if (File.Exists(configPath))
@@ -122,9 +130,13 @@ public static class BoardConfigLoader
             config.OrphanDispatchGraceSeconds = 0;
         }
 
+        string? externalSmartTestPath = null;
+        string? externalLoadError = null;
         if (config.SmartTest is null && !string.IsNullOrWhiteSpace(config.SmartTestConfigPath))
         {
-            config.SmartTest = TryLoadExternalSmartTestConfig(fullRepoRoot, config.SmartTestConfigPath);
+            (config.SmartTest, externalSmartTestPath, externalLoadError) = TryLoadExternalSmartTestConfigWithDiagnostic(
+                fullRepoRoot,
+                config.SmartTestConfigPath);
         }
 
         if (string.IsNullOrWhiteSpace(config.BaseBranch))
@@ -146,10 +158,10 @@ public static class BoardConfigLoader
             ? AgentBoard.Core.Services.TaskGovernanceService.ValidateAndNormalizeScopePatterns(config.DefaultAllowedScopes)
             : [];
 
-        return config;
+        return (config, loadedConfigFile, externalSmartTestPath, externalLoadError);
     }
 
-    private static string ResolveConfigFilePath(string fullRepoRoot, string? explicitConfigPath)
+    internal static string ResolveConfigFilePath(string fullRepoRoot, string? explicitConfigPath)
     {
         if (!string.IsNullOrWhiteSpace(explicitConfigPath))
         {
@@ -166,32 +178,41 @@ public static class BoardConfigLoader
         return File.Exists(alternatePath) ? alternatePath : primaryPath;
     }
 
-    private static SmartTestConfig? TryLoadExternalSmartTestConfig(string repoRoot, string rawRelativePath)
+    internal static (SmartTestConfig? Config, string? ResolvedPath, string? ErrorMessage) TryLoadExternalSmartTestConfigWithDiagnostic(
+        string repoRoot,
+        string rawRelativePath)
     {
         string trimmed = rawRelativePath.Trim();
         if (Path.IsPathRooted(trimmed))
         {
-            return null;
+            return (null, trimmed, $"smartTestConfigPath 必须为仓库内相对路径，当前为绝对路径：{trimmed}");
         }
 
         string fullRoot = Path.GetFullPath(repoRoot);
         string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             + Path.DirectorySeparatorChar;
         string candidate = Path.GetFullPath(Path.Combine(fullRoot, trimmed));
-        if (!candidate.StartsWith(rootPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
-            !File.Exists(candidate))
+        if (!candidate.StartsWith(rootPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
         {
-            return null;
+            return (null, candidate, $"smartTestConfigPath 超出仓库根目录边界：{trimmed}");
+        }
+
+        if (!File.Exists(candidate))
+        {
+            return (null, candidate, $"smartTestConfigPath 指定的文件不存在：{trimmed}");
         }
 
         try
         {
             string json = File.ReadAllText(candidate);
-            return JsonSerializer.Deserialize<SmartTestConfig>(json, SerializerOptions);
+            SmartTestConfig? parsed = JsonSerializer.Deserialize<SmartTestConfig>(json, SerializerOptions);
+            return parsed is null
+                ? (null, candidate, $"smartTestConfigPath 反序列化为空对象：{trimmed}")
+                : (parsed, candidate, null);
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return (null, candidate, $"smartTestConfigPath 解析失败（{trimmed}）：{ex.Message}");
         }
     }
 

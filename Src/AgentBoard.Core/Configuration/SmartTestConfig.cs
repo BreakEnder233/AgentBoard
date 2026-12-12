@@ -3,18 +3,22 @@ using AgentBoard.Core.Enums;
 namespace AgentBoard.Core.Configuration;
 
 /// <summary>
-/// 仓库级、语言无关的智能测试展开与分片配置（支持简单声明分片与高级发现+亲和分片双模式）。
+/// 仓库级、语言无关的智能测试展开与分片配置（支持简单声明分片、高级套件发现、动态装箱分片与零配置预设）。
 /// </summary>
 public sealed class SmartTestConfig
 {
+    public string? Preset { get; set; }
     public List<DeclarativeTestShardConfig> Shards { get; set; } = [];
     public List<string> ZeroImpactPatterns { get; set; } = [];
     public List<string> FallbackFullPatterns { get; set; } = [];
     public List<CommandPruneRuleConfig> CommandPruneRules { get; set; } = [];
     public ParallelBatchRuleConfig? ParallelBatchRule { get; set; }
+    public List<ParallelBatchRuleConfig> ParallelBatchRules { get; set; } = [];
     public string? FilterCommandTemplate { get; set; }
     public string? FallbackCommand { get; set; }
     public SuiteShardingConfig? SuiteSharding { get; set; }
+    public DynamicShardingConfig? DynamicSharding { get; set; }
+    public TestProfilingConfig? Profiling { get; set; }
 }
 
 public sealed class DeclarativeTestShardConfig
@@ -27,6 +31,11 @@ public sealed class DeclarativeTestShardConfig
     public Enum_TestParallelPolicy ParallelPolicy { get; set; } = Enum_TestParallelPolicy.Default;
     public bool AlwaysRun { get; set; }
     public string? RequiredFile { get; set; }
+    public string? ParallelGroup { get; set; }
+    public int? CoreWeight { get; set; }
+    public int? MinCores { get; set; }
+    public int? MaxCores { get; set; }
+    public int? MinBudgetCoresForParallel { get; set; }
 }
 
 public sealed class CommandPruneRuleConfig
@@ -43,6 +52,7 @@ public sealed class ParallelBatchRuleConfig
 {
     public string FirstCommandContains { get; set; } = string.Empty;
     public string SecondCommandContains { get; set; } = string.Empty;
+    public List<string> CommandsContain { get; set; } = [];
     public string BatchId { get; set; } = "build-and-guard";
 }
 
@@ -60,6 +70,8 @@ public sealed class SuiteShardingConfig
     public string ParallelPairBatchId { get; set; } = "physics-and-logic";
     public int ExclusivePairStartOffset { get; set; } = 0;
     public int LogicPairStartOffset { get; set; } = 2;
+    public bool AutoParallelizeSerialGroupShards { get; set; } = false;
+    public int MaxParallelProcessesPerGroup { get; set; } = 0;
 }
 
 public sealed class SuiteRunnerConfig
@@ -109,6 +121,8 @@ public sealed class IsolationDimensionConfig
     public string ExclusiveLabel { get; set; } = "Exclusive";
     public List<string> ExclusiveBearingSuites { get; set; } = [];
     public List<string> FullExclusiveTriggerSuites { get; set; } = [];
+    public string? ExclusiveParallelGroup { get; set; }
+    public int? ExclusiveDedicatedCores { get; set; }
     public string? SerialGroupSuite { get; set; }
     public string? SerialTagFilter { get; set; }
     public string? NotSerialTagFilter { get; set; }
@@ -122,6 +136,11 @@ public sealed class LogicShardConfig
     public bool CatchAll { get; set; }
     public Enum_TestParallelPolicy ParallelPolicy { get; set; } = Enum_TestParallelPolicy.LogicFast;
     public bool PairWithExclusive { get; set; }
+    public string? ParallelGroup { get; set; }
+    public int? CoreWeight { get; set; }
+    public int? MinCores { get; set; }
+    public int? MaxCores { get; set; }
+    public int? MinBudgetCoresForParallel { get; set; }
 }
 
 public sealed class SerialShardConfig
@@ -129,4 +148,49 @@ public sealed class SerialShardConfig
     public string Label { get; set; } = string.Empty;
     public string Filter { get; set; } = string.Empty;
     public Enum_TestParallelPolicy ParallelPolicy { get; set; } = Enum_TestParallelPolicy.ServerSafe;
+    public string? ParallelGroup { get; set; }
+    public int? CoreWeight { get; set; }
+    public int? MinCores { get; set; }
+    public int? MaxCores { get; set; }
+    public int? MinBudgetCoresForParallel { get; set; }
+}
+
+public sealed class DynamicShardingConfig
+{
+    public bool Enabled { get; set; }
+    public int TargetShardCount { get; set; }
+    public int MaxShards { get; set; } = 4;
+    public int MinCoresPerShard { get; set; } = 2;
+    public int MinUnitsToShard { get; set; } = 4;
+    public string ParallelGroup { get; set; } = "auto-balanced-shards";
+    public string DiscoveryMode { get; set; } = "auto";
+    public int DiscoveryCacheSeconds { get; set; } = 300;
+    public List<DynamicShardBucketRule> IsolationBuckets { get; set; } = [];
+    public Enum_TestParallelPolicy DefaultParallelPolicy { get; set; } = Enum_TestParallelPolicy.LogicFast;
+    public long DefaultUnknownUnitDurationMs { get; set; } = 1_000;
+}
+
+public sealed class DynamicShardBucketRule
+{
+    public string Label { get; set; } = string.Empty;
+    public string? MatchFilter { get; set; }
+    public List<string> MatchSuitePatterns { get; set; } = [];
+    public Enum_TestParallelPolicy ParallelPolicy { get; set; } = Enum_TestParallelPolicy.ServerSafe;
+    public int MaxShards { get; set; } = 1;
+    public string? ParallelGroup { get; set; }
+    public int? DedicatedCores { get; set; }
+    public int? MinCores { get; set; }
+    public int? MaxCores { get; set; }
+    public int? CoreWeight { get; set; }
+}
+
+public sealed class TestProfilingConfig
+{
+    public bool Enabled { get; set; } = true;
+    public bool AutoInjectReportArgs { get; set; } = true;
+    public List<string> ExtraReportGlobs { get; set; } = [];
+    public double RegressionThresholdPercent { get; set; } = 25.0;
+    public long RegressionMinDeltaMs { get; set; } = 15_000;
+    public double ShardImbalanceThresholdPercent { get; set; } = 60.0;
+    public double LowParallelismEfficiencyRatio { get; set; } = 0.35;
 }

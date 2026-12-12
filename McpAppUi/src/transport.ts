@@ -23,6 +23,8 @@ import type {
   RepositoriesListResponse,
   ScheduledTaskItem,
   ScheduleTriggerResult,
+  SmartTestAutoDraftResult,
+  SmartTestPreviewResult,
   SystemControlResult,
   SystemStatusPayload,
   TagItem,
@@ -31,6 +33,7 @@ import type {
   TaskCommitInspection,
   TaskDetailPayload,
   TaskStorageFileInfo,
+  TestProfilerRadarReport,
   TimelineReport,
   UpdateRepositorySettingsPayload,
   UpdateStatusPayload,
@@ -137,6 +140,9 @@ export interface BoardTransport {
   getSystemStatus(): Promise<SystemStatusPayload>;
   restartSystem(): Promise<SystemControlResult>;
   shutdownSystem(): Promise<SystemControlResult>;
+  getTestProfiler(top?: number, recentRuns?: number): Promise<TestProfilerRadarReport>;
+  previewSmartTest(params?: { preset?: string; changedPaths?: string[]; forceFull?: boolean }): Promise<SmartTestPreviewResult>;
+  generateSmartTest(params?: { preset?: string; writeFile?: boolean; outputPath?: string }): Promise<SmartTestAutoDraftResult>;
   stopAutoSync(): void;
   resumeAutoSync(): void;
 }
@@ -728,6 +734,25 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<SystemControlResult>('/api/system/stop', {
       method: 'POST',
       body: '{}'
+    });
+  }
+
+  getTestProfiler(top = 15, recentRuns = 15): Promise<TestProfilerRadarReport> {
+    return apiJson<TestProfilerRadarReport>(`/api/tests/profiler${toQueryString({ top, recentRuns })}`);
+  }
+
+  previewSmartTest(params?: { preset?: string; changedPaths?: string[]; forceFull?: boolean }): Promise<SmartTestPreviewResult> {
+    return apiJson<SmartTestPreviewResult>(`/api/tests/smart-config/preview${toQueryString({
+      preset: params?.preset,
+      changedPaths: params?.changedPaths,
+      forceFull: params?.forceFull ? 'true' : undefined
+    })}`);
+  }
+
+  generateSmartTest(params?: { preset?: string; writeFile?: boolean; outputPath?: string }): Promise<SmartTestAutoDraftResult> {
+    return apiJson<SmartTestAutoDraftResult>('/api/tests/smart-config/generate', {
+      method: 'POST',
+      body: JSON.stringify(params || {})
     });
   }
 }

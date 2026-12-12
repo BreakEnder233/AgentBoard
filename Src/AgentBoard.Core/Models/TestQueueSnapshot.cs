@@ -8,4 +8,5 @@ public sealed class TestQueueSnapshot
     public IReadOnlyList<TestRunRecord> Running { get; init; } = [];
     public IReadOnlyList<TestRunRecord> Queued { get; init; } = [];
     public IReadOnlyList<TestRunRecord> RecentCompleted { get; init; } = [];
+    public IReadOnlyList<TestDiagnosticItem> Diagnostics { get; init; } = [];
 }

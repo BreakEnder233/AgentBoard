@@ -1,8 +1,10 @@
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
+using AgentBoard.Git.Services.Presets;
 
 namespace AgentBoard.Git.Services;
 
@@ -44,50 +46,171 @@ public static class SmartTestStepExpander
         IVcsWorkspaceProvider? vcsProvider = null,
         Core.Models.TaskItem? task = null)
     {
+        SmartTestExpansionResult detailed = await ExpandDetailedAsync(
+            rawCommands,
+            workingDirectory,
+            config,
+            processRunner,
+            cancellationToken,
+            effectiveMaxCpuCoresOverride,
+            totalLogicalProcessorsOverride,
+            vcsProvider,
+            task).ConfigureAwait(false);
+        return detailed.Steps;
+    }
+
+    public static async Task<SmartTestExpansionResult> ExpandDetailedAsync(
+        IReadOnlyList<string> rawCommands,
+        string workingDirectory,
+        BoardProjectConfig config,
+        IProcessRunner processRunner,
+        CancellationToken cancellationToken,
+        int? effectiveMaxCpuCoresOverride = null,
+        int? totalLogicalProcessorsOverride = null,
+        IVcsWorkspaceProvider? vcsProvider = null,
+        Core.Models.TaskItem? task = null,
+        IReadOnlyDictionary<string, long>? historicalSuiteDurationsMs = null)
+    {
+        HotReloadedVerifyConfigResult reloadResult = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(config, workingDirectory);
+        BoardProjectConfig effectiveConfig = reloadResult.EffectiveConfig;
+        List<Core.Models.TestDiagnosticItem> diagnostics = [.. reloadResult.Diagnostics];
+
         if (!ContainsSmartToken(rawCommands))
         {
-            return rawCommands
+            List<ExpandedVerifyStep> plainSteps = rawCommands
                 .Select(raw => raw.Trim())
                 .Where(trimmed => !string.IsNullOrWhiteSpace(trimmed))
                 .Select(trimmed => new ExpandedVerifyStep { DisplayCommand = trimmed, ShellCommand = trimmed })
                 .ToList();
+            return new SmartTestExpansionResult
+            {
+                Steps = plainSteps,
+                EffectiveConfig = effectiveConfig,
+                ConfigSourcePath = reloadResult.ConfigSourcePath,
+                ExternalSmartTestPath = reloadResult.ExternalSmartTestPath,
+                ConfigHotReloaded = reloadResult.HotReloaded,
+                ModeSummary = "静态命令步骤"
+            }.WithDiagnostics(diagnostics);
         }
 
-        if (config.SmartTest is null)
+        if (effectiveConfig.SmartTest is null)
         {
-            return BuildUnconfiguredSmartFallback(rawCommands, config);
+            List<ExpandedVerifyStep> fallbackSteps = BuildUnconfiguredSmartFallback(rawCommands, effectiveConfig);
+            diagnostics.Add(new Core.Models.TestDiagnosticItem
+            {
+                Code = "SMART_TEST_UNCONFIGURED_FALLBACK",
+                Severity = "Warning",
+                Title = "智能测试规则未配置，已退化为全量测试",
+                Message = $"当前命令使用了 @smart-test，但仓库未配置 smartTest，已退化为针对 {effectiveConfig.DefaultTestTarget} 的单进程全量执行。",
+                Suggestion = "可在 .agentboard.json 中设置 smartTest.preset = \"auto\"，或通过「测试画像与分片」一键生成 SmartTest.json。"
+            });
+            return new SmartTestExpansionResult
+            {
+                Steps = fallbackSteps,
+                EffectiveConfig = effectiveConfig,
+                UsedUnconfiguredFallback = true,
+                TriggeredFullFallback = true,
+                ConfigSourcePath = reloadResult.ConfigSourcePath,
+                ExternalSmartTestPath = reloadResult.ExternalSmartTestPath,
+                ConfigHotReloaded = reloadResult.HotReloaded,
+                ModeSummary = "未配置 smartTest（全量回退）"
+            }.WithDiagnostics(diagnostics);
         }
 
         IReadOnlyList<string> changedPaths = await CollectChangedPathsAsync(
             workingDirectory,
-            config,
+            effectiveConfig,
             processRunner,
             cancellationToken,
             vcsProvider,
             task).ConfigureAwait(false);
 
+        SmartTestConfig smartTest = effectiveConfig.SmartTest;
+        (smartTest, bool usedAutoPreset, string? appliedPresetId) = SmartTestPresetResolver.ResolveEffectiveSmartTest(
+            workingDirectory,
+            smartTest);
+        if (usedAutoPreset)
+        {
+            effectiveConfig = effectiveConfig.CloneShallow();
+            effectiveConfig.SmartTest = smartTest;
+        }
+
         TestAffinityConfig affinity = SmartTestScopeClassifier.LoadAffinityConfig(
             workingDirectory,
-            config.SmartTest.SuiteSharding?.AffinityFilePath);
+            smartTest.SuiteSharding?.AffinityFilePath);
         HashSet<string> allTestDirs = SmartTestScopeClassifier.DiscoverTestDirectories(
             workingDirectory,
-            config.SmartTest.SuiteSharding?.TestDiscovery);
+            smartTest.SuiteSharding?.TestDiscovery);
 
         int totalLogical = totalLogicalProcessorsOverride ?? Environment.ProcessorCount;
         int effectiveCores = ProcessExecutionPolicyHelper.ResolveEffectiveCpuCores(
-            effectiveMaxCpuCoresOverride ?? config.TestMaxCpuCores,
+            effectiveMaxCpuCoresOverride ?? effectiveConfig.TestMaxCpuCores,
             totalLogical);
 
-        return ExpandFromChangedPaths(
-            rawCommands,
+        ChangedScopeClassification scope = SmartTestScopeClassifier.ClassifyChangedPaths(
             changedPaths,
-            config.SmartTest,
-            allTestDirs,
+            new HashSet<string>(allTestDirs, StringComparer.OrdinalIgnoreCase),
             affinity,
+            smartTest,
+            effectiveConfig.NonCodeDocPatterns);
+
+        IReadOnlyList<DiscoveredTestUnit>? discoveredUnits = null;
+        if (smartTest.DynamicSharding?.Enabled == true &&
+            smartTest.SuiteSharding is not null &&
+            (IsAnyFullToken(rawCommands) || scope.FallbackToFull || (scope.HasCoreTestImpact && scope.TestOnlyClassNames.Count == 0)))
+        {
+            discoveredUnits = await TestUnitDiscoveryService
+                .DiscoverUnitsAsync(workingDirectory, smartTest, processRunner, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        List<ExpandedVerifyStep> expanded = ExpandFromChangedPathsWithScope(
+            rawCommands,
+            scope,
+            smartTest,
             workingDirectory,
             effectiveCores,
             totalLogical,
-            config.NonCodeDocPatterns);
+            discoveredUnits,
+            historicalSuiteDurationsMs);
+
+        if (scope.FallbackToFull && changedPaths.Count > 0 && !IsAnyFullToken(rawCommands))
+        {
+            diagnostics.Add(new TestDiagnosticItem
+            {
+                Code = "SMART_TEST_FULL_FALLBACK",
+                Severity = "Info",
+                Title = "改动命中兜底规则，已切换分片全量验证",
+                Message = $"当前分支共改动 {changedPaths.Count} 个文件，命中全局/未映射路径规则，已自动展开为分片全量测试。",
+                Suggestion = "若属局部业务模块却频繁回退全量，可检查 pathRules 或使用自动预设依赖图。"
+            });
+        }
+
+        return new SmartTestExpansionResult
+        {
+            Steps = expanded,
+            EffectiveConfig = effectiveConfig,
+            UsedAutoPreset = usedAutoPreset,
+            AutoPresetId = appliedPresetId,
+            TriggeredFullFallback = scope.FallbackToFull,
+            ConfigSourcePath = reloadResult.ConfigSourcePath,
+            ExternalSmartTestPath = reloadResult.ExternalSmartTestPath,
+            ConfigHotReloaded = reloadResult.HotReloaded,
+            ModeSummary = usedAutoPreset
+                ? $"自动预设 [{appliedPresetId}]（{expanded.Count} 步）"
+                : (scope.FallbackToFull ? "全量分片模式" : $"增量影响面模式（{expanded.Count} 步）")
+        }.WithDiagnostics(diagnostics);
+    }
+
+    private static bool IsAnyFullToken(IReadOnlyList<string> rawCommands) =>
+        rawCommands.Any(IsFullSmartToken);
+
+    private static SmartTestExpansionResult WithDiagnostics(
+        this SmartTestExpansionResult result,
+        IEnumerable<Core.Models.TestDiagnosticItem> diagnostics)
+    {
+        result.Diagnostics.AddRange(diagnostics);
+        return result;
     }
 
     public static List<ExpandedVerifyStep> BuildStepsForChangedPaths(
@@ -141,6 +264,25 @@ public static class SmartTestStepExpander
             smartTest,
             customNonCodeDocPatterns);
 
+        return ExpandFromChangedPathsWithScope(
+            rawCommands,
+            scope,
+            smartTest,
+            workingDirectory,
+            effectiveCpuCores,
+            totalLogicalProcessors);
+    }
+
+    private static List<ExpandedVerifyStep> ExpandFromChangedPathsWithScope(
+        IReadOnlyList<string> rawCommands,
+        ChangedScopeClassification scope,
+        SmartTestConfig smartTest,
+        string? workingDirectory,
+        int effectiveCpuCores,
+        int totalLogicalProcessors,
+        IReadOnlyList<DiscoveredTestUnit>? discoveredUnits = null,
+        IReadOnlyDictionary<string, long>? historicalSuiteDurationsMs = null)
+    {
         List<ExpandedVerifyStep> expanded = [];
         bool hasCoreTestSteps = false;
 
@@ -161,7 +303,9 @@ public static class SmartTestStepExpander
                     workingDirectory,
                     forceFullSharded,
                     effectiveCpuCores,
-                    totalLogicalProcessors);
+                    totalLogicalProcessors,
+                    discoveredUnits,
+                    historicalSuiteDurationsMs);
                 if (smartSteps.Count > 0 &&
                     (smartTest.SuiteSharding is null || scope.HasCoreTestImpact || forceFullSharded || scope.FallbackToFull))
                 {
@@ -176,7 +320,7 @@ public static class SmartTestStepExpander
         }
 
         ApplyCommandPruneRules(expanded, smartTest, scope, hasCoreTestSteps);
-        return ApplyParallelBatchRule(expanded, smartTest.ParallelBatchRule);
+        return ApplyParallelBatchRules(expanded, smartTest);
     }
 
     private static List<ExpandedVerifyStep> BuildUnconfiguredSmartFallback(
@@ -228,7 +372,9 @@ public static class SmartTestStepExpander
         string? workingDirectory,
         bool forceFullSharded,
         int effectiveCpuCores,
-        int totalLogicalProcessors)
+        int totalLogicalProcessors,
+        IReadOnlyList<DiscoveredTestUnit>? discoveredUnits = null,
+        IReadOnlyDictionary<string, long>? historicalSuiteDurationsMs = null)
     {
         if (smartTest.SuiteSharding is not null)
         {
@@ -248,17 +394,49 @@ public static class SmartTestStepExpander
                 return [];
             }
 
-            List<ExpandedVerifyStep> result = [];
+            List<ParallelShardCandidate> extraCandidates = [];
             foreach (DeclarativeTestShardConfig extra in scope.MatchedExtraSteps)
             {
                 if (FileExistsIfSpecified(workingDirectory, extra.RequiredFile))
                 {
-                    result.Add(ToExpandedStep(extra));
+                    extraCandidates.Add(new ParallelShardCandidate(
+                        ToExpandedStep(extra),
+                        extra.ParallelGroup,
+                        extra.CoreWeight,
+                        extra.MinCores,
+                        extra.MaxCores,
+                        extra.MinBudgetCoresForParallel));
                 }
             }
 
+            int budgetCores = CoreTestShardPlanner.ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors);
+            List<ExpandedVerifyStep> result = extraCandidates.Any(c => !string.IsNullOrWhiteSpace(c.ParallelGroup))
+                ? ParallelCoreBudgetAllocator.Allocate(
+                    extraCandidates,
+                    budgetCores,
+                    suiteConfig.MaxParallelProcessesPerGroup)
+                : extraCandidates.Select(c => c.Step).ToList();
+
+            DynamicShardingConfig? dynCfg = smartTest.DynamicSharding;
+            bool dynamicReady = dynCfg?.Enabled == true && discoveredUnits is { Count: > 0 };
+
             if (forceFullSharded || scope.FallbackToFull)
             {
+                if (dynamicReady)
+                {
+                    List<ExpandedVerifyStep> dynamicSteps = DynamicTestShardPlanner.BuildBalancedSteps(
+                        discoveredUnits!,
+                        suiteConfig,
+                        dynCfg!,
+                        historicalSuiteDurationsMs ?? new Dictionary<string, long>(),
+                        budgetCores);
+                    if (dynamicSteps.Count > 0)
+                    {
+                        result.AddRange(dynamicSteps);
+                        return result;
+                    }
+                }
+
                 result.AddRange(CoreTestShardPlanner.BuildFullShardedSteps(
                     suiteConfig,
                     scope.SelectedSuites,
@@ -270,6 +448,29 @@ public static class SmartTestStepExpander
             if (!scope.HasCoreTestImpact)
             {
                 return result;
+            }
+
+            if (dynamicReady &&
+                scope.TestOnlyClassNames.Count == 0 &&
+                scope.SelectedSuites.Count > 0)
+            {
+                int matchedUnitsCount = discoveredUnits!.Count(u =>
+                    !string.IsNullOrWhiteSpace(u.SuiteName) && scope.SelectedSuites.Contains(u.SuiteName));
+                if (matchedUnitsCount >= Math.Max(2, dynCfg!.MinUnitsToShard))
+                {
+                    List<ExpandedVerifyStep> dynamicAffected = DynamicTestShardPlanner.BuildBalancedSteps(
+                        discoveredUnits!,
+                        suiteConfig,
+                        dynCfg!,
+                        historicalSuiteDurationsMs ?? new Dictionary<string, long>(),
+                        budgetCores,
+                        restrictToSuites: scope.SelectedSuites);
+                    if (dynamicAffected.Count > 0)
+                    {
+                        result.AddRange(dynamicAffected);
+                        return result;
+                    }
+                }
             }
 
             result.AddRange(CoreTestShardPlanner.BuildAffectedSteps(
@@ -284,14 +485,26 @@ public static class SmartTestStepExpander
             ? smartTest.Shards
             : scope.MatchedDeclarativeShards;
 
-        List<ExpandedVerifyStep> declarativeSteps = [];
+        List<ParallelShardCandidate> declarativeCandidates = [];
         foreach (DeclarativeTestShardConfig shard in selectedShards)
         {
             if (FileExistsIfSpecified(workingDirectory, shard.RequiredFile))
             {
-                declarativeSteps.Add(ToExpandedStep(shard));
+                declarativeCandidates.Add(new ParallelShardCandidate(
+                    ToExpandedStep(shard),
+                    shard.ParallelGroup,
+                    shard.CoreWeight,
+                    shard.MinCores,
+                    shard.MaxCores,
+                    shard.MinBudgetCoresForParallel));
             }
         }
+
+        List<ExpandedVerifyStep> declarativeSteps = declarativeCandidates.Any(c => !string.IsNullOrWhiteSpace(c.ParallelGroup))
+            ? ParallelCoreBudgetAllocator.Allocate(
+                declarativeCandidates,
+                CoreTestShardPlanner.ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors))
+            : declarativeCandidates.Select(c => c.Step).ToList();
 
         if (declarativeSteps.Count == 0 &&
             (forceFullSharded || scope.FallbackToFull) &&
@@ -377,42 +590,90 @@ public static class SmartTestStepExpander
         return paths.Any(rules.IsMatch);
     }
 
-    private static List<ExpandedVerifyStep> ApplyParallelBatchRule(
+    private static List<ExpandedVerifyStep> ApplyParallelBatchRules(
         List<ExpandedVerifyStep> steps,
-        ParallelBatchRuleConfig? rule)
+        SmartTestConfig smartTest)
     {
-        if (rule is null ||
-            string.IsNullOrWhiteSpace(rule.FirstCommandContains) ||
-            string.IsNullOrWhiteSpace(rule.SecondCommandContains))
+        List<ParallelBatchRuleConfig> rules = [];
+        if (smartTest.ParallelBatchRule is not null)
+        {
+            rules.Add(smartTest.ParallelBatchRule);
+        }
+        if (smartTest.ParallelBatchRules.Count > 0)
+        {
+            rules.AddRange(smartTest.ParallelBatchRules);
+        }
+
+        if (rules.Count == 0)
         {
             return steps;
         }
 
-        int firstIndex = steps.FindIndex(step => step.DisplayCommand.Contains(rule.FirstCommandContains, StringComparison.OrdinalIgnoreCase));
-        int secondIndex = steps.FindIndex(step => step.DisplayCommand.Contains(rule.SecondCommandContains, StringComparison.OrdinalIgnoreCase));
-        if (firstIndex < 0 || secondIndex < 0 || firstIndex == secondIndex)
+        List<ExpandedVerifyStep> current = steps;
+        foreach (ParallelBatchRuleConfig rule in rules)
+        {
+            current = ApplySingleParallelBatchRule(current, rule);
+        }
+
+        return current;
+    }
+
+    private static List<ExpandedVerifyStep> ApplySingleParallelBatchRule(
+        List<ExpandedVerifyStep> steps,
+        ParallelBatchRuleConfig rule)
+    {
+        List<string> matchTokens = rule.CommandsContain.Count > 0
+            ? rule.CommandsContain.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).ToList()
+            : (!string.IsNullOrWhiteSpace(rule.FirstCommandContains) && !string.IsNullOrWhiteSpace(rule.SecondCommandContains)
+                ? [rule.FirstCommandContains.Trim(), rule.SecondCommandContains.Trim()]
+                : []);
+        if (matchTokens.Count < 2)
         {
             return steps;
         }
 
-        string batchId = string.IsNullOrWhiteSpace(rule.BatchId) ? "build-and-guard" : rule.BatchId;
-        ExpandedVerifyStep first = WithBatchId(steps[firstIndex], batchId);
-        ExpandedVerifyStep second = WithBatchId(steps[secondIndex], batchId);
+        List<int> matchedIndices = [];
+        HashSet<int> claimed = [];
+        foreach (string token in matchTokens)
+        {
+            int foundIdx = -1;
+            for (int i = 0; i < steps.Count; i++)
+            {
+                if (claimed.Contains(i))
+                {
+                    continue;
+                }
 
+                if (steps[i].DisplayCommand.Contains(token, StringComparison.OrdinalIgnoreCase))
+                {
+                    foundIdx = i;
+                    break;
+                }
+            }
+
+            if (foundIdx < 0)
+            {
+                return steps;
+            }
+
+            matchedIndices.Add(foundIdx);
+            claimed.Add(foundIdx);
+        }
+
+        string batchId = string.IsNullOrWhiteSpace(rule.BatchId) ? "build-and-guard" : rule.BatchId.Trim();
+        int insertAnchor = matchedIndices[0];
         List<ExpandedVerifyStep> reordered = new(steps.Count);
+
         for (int i = 0; i < steps.Count; i++)
         {
-            if (i == secondIndex)
+            if (i == insertAnchor)
             {
-                continue;
+                foreach (int idx in matchedIndices)
+                {
+                    reordered.Add(WithBatchId(steps[idx], batchId));
+                }
             }
-
-            if (i == firstIndex)
-            {
-                reordered.Add(first);
-                reordered.Add(second);
-            }
-            else
+            else if (!claimed.Contains(i))
             {
                 reordered.Add(steps[i]);
             }

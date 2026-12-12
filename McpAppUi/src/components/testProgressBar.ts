@@ -100,12 +100,13 @@ function renderStepChips(planned?: TestRunStepPlanItem[]): string {
               ? 'is-fail'
               : '';
         const icon = s.status === 'Succeeded' ? '✓' : s.status === 'Running' ? '●' : s.status === 'Failed' ? '✕' : '○';
+        const coresHint = s.overrideMaxCpuCores && s.overrideMaxCpuCores > 0 ? ` ${s.overrideMaxCpuCores}核` : '';
         const dur = s.actualDurationMs
           ? ` ${formatMsDuration(s.actualDurationMs)}`
           : s.estimatedDurationMs && s.status !== 'Running'
             ? ` ~${formatMsDuration(s.estimatedDurationMs)}`
             : '';
-        return `<span class="step-chip ${cls}" title="${esc(s.command)}">${icon} ${esc(s.shortLabel)}${esc(dur)}</span>`;
+        return `<span class="step-chip ${cls}" title="${esc(s.command)}">${icon} ${esc(s.shortLabel)}${esc(coresHint)}${esc(dur)}</span>`;
       }).join('')}
     </div>
   `;

@@ -15,4 +15,12 @@ public interface ITestQueueStateRepository
     IReadOnlyList<PersistedVerifiedTree> LoadVerifiedTrees();
     void AppendStepDurationSample(PersistedStepDurationSample sample) { }
     IReadOnlyList<PersistedStepDurationSample> LoadRecentStepDurationSamples(int maxSamplesPerKey) => [];
+
+    void AppendTestUnitDurationSamples(IReadOnlyList<PersistedTestUnitDurationSample> samples) { }
+    IReadOnlyList<PersistedTestUnitDurationSample> LoadRecentTestUnitDurationSamples(int maxSamplesPerSuite) => [];
+    void UpsertTestRunProfile(TestRunProfileSummary profile) { }
+    TestRunProfileSummary? LoadTestRunProfile(string runId) => null;
+    IReadOnlyList<TestRunProfileSummary> LoadRecentTestRunProfiles(int limit) => [];
+    void UpsertFlakyRecords(IReadOnlyList<TestFlakyRecord> records) { }
+    IReadOnlyList<TestFlakyRecord> LoadFlakyRecords(int limit) => [];
 }

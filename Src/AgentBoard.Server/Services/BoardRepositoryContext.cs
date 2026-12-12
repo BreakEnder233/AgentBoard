@@ -104,6 +104,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
         MergeProgressTracker = new MergeProgressTracker(notifier);
         TestDurationStats = new TestDurationStatsService(TestQueueStateRepository);
+        TestProfiler = new TestProfilerService(TestQueueStateRepository);
         TestQueueService = new TestExecutionQueueService(
             BoardService,
             processRunner,
@@ -111,7 +112,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             scopedLoggerFactory.CreateLogger<TestExecutionQueueService>(),
             TimelineRepository,
             TestQueueStateRepository,
-            TestDurationStats);
+            TestDurationStats,
+            testProfiler: TestProfiler);
 
         Enum_VcsKind effectiveVcsKind = config.VcsKind == Enum_VcsKind.Auto
             ? BoardRepositoryManager.DetectVcsKind(config.RepositoryRoot)
@@ -127,7 +129,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 TestQueueService,
                 RuntimeController,
                 MergeProgressTracker,
-                BoardService);
+                BoardService,
+                testProfiler: TestProfiler);
             VcsProvider = new GitVcsWorkspaceProvider(GitWorkspaceManager, config, processRunner);
         }
         else if (effectiveVcsKind == Enum_VcsKind.Svn)
@@ -285,6 +288,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public ScheduledTaskService ScheduledTaskService { get; }
     public MergeProgressTracker MergeProgressTracker { get; }
     public TestDurationStatsService TestDurationStats { get; }
+    public TestProfilerService TestProfiler { get; }
     public TestExecutionQueueService TestQueueService { get; }
     public IGitWorkspaceManager? GitWorkspaceManager { get; }
     public IVcsWorkspaceProvider VcsProvider { get; }

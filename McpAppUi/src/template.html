@@ -88,6 +88,7 @@
     <div class="menu-group-label">调度与管理</div>
     <button type="button" id="menuScheduleBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="clock">定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
     <button type="button" id="menuPerfPlanBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="sliders">性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
+    <button type="button" id="menuTestProfilerBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="flask">测试画像与分片</span></button>
     <button type="button" id="menuTagBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="tag">标签管理</span></button>
     <button type="button" id="menuAttachBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="link">绑定现有会话</span></button>
     <div class="menu-sep"></div>
@@ -911,6 +912,27 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 测试性能画像与智能分片弹窗 -->
+  <div id="testProfilerModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="panel-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:15px;">🧪 测试性能画像与智能分片</h2>
+          <div class="view-switch">
+            <button type="button" id="profTabRadarBtn" class="view-btn active">瓶颈雷达</button>
+            <button type="button" id="profTabSlowBtn" class="view-btn">慢测与不稳定</button>
+            <button type="button" id="profTabSmartBtn" class="view-btn">分片预览与生成</button>
+          </div>
+        </div>
+        <div class="action-bar" style="gap:6px;">
+          <button type="button" id="profRefreshBtn" class="btn btn-sm">刷新</button>
+          <button type="button" id="closeTestProfilerBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div id="testProfilerBody" class="panel-body"></div>
     </div>
   </div>
 

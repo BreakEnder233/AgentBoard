@@ -19,77 +19,84 @@ public static class VerifyStepBatchRunner
         int totalSteps = request.Steps.Count;
         int currentIndex = Math.Max(0, request.StartStepIndex);
 
-        while (currentIndex < totalSteps)
+        try
         {
-            if (request.ShouldYieldBeforeBatch?.Invoke(currentIndex) == true)
+            while (currentIndex < totalSteps)
             {
-                return new VerifyBatchRunOutcome
+                if (request.ShouldYieldBeforeBatch?.Invoke(currentIndex) == true)
                 {
-                    Succeeded = true,
-                    Yielded = true,
-                    NextStepIndex = currentIndex
-                };
-            }
-
-            int batchEndIndex = FindBatchEndIndex(request.Steps, currentIndex);
-            int batchSize = batchEndIndex - currentIndex + 1;
-            List<int> activeStepNumbers = new(batchSize);
-            for (int idx = currentIndex; idx <= batchEndIndex; idx++)
-            {
-                activeStepNumbers.Add(idx + 1);
-            }
-
-            string batchDisplay = batchSize > 1
-                ? $"并行批次 ({batchSize} 项进行中)"
-                : request.Steps[currentIndex].DisplayCommand;
-            request.OnBatchStarting?.Invoke(activeStepNumbers, batchDisplay);
-
-            ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(request.WorkingDirectory);
-
-            BatchItemOutcome[] outcomes = await ExecuteBatchStepsAsync(
-                request,
-                currentIndex,
-                batchEndIndex).ConfigureAwait(false);
-
-            List<string> failures = [];
-            foreach (BatchItemOutcome item in outcomes)
-            {
-                WriteOrderedStepLog(request, item, totalSteps);
-                TestRunStepResult stepResult = BuildStepResult(item, request.OutputSnippetMaxLength);
-                request.OnStepCommitted?.Invoke(stepResult, item.StepIndex);
-
-                if (!stepResult.Succeeded)
-                {
-                    failures.Add(item.Exception is not null
-                        ? $"步骤执行异常（{item.Step.DisplayCommand}）：{item.Exception.Message}"
-                        : $"步骤执行失败（exit={stepResult.ExitCode}）：{item.Step.DisplayCommand}");
+                    return new VerifyBatchRunOutcome
+                    {
+                        Succeeded = true,
+                        Yielded = true,
+                        NextStepIndex = currentIndex
+                    };
                 }
-            }
 
-            if (failures.Count > 0)
-            {
-                return new VerifyBatchRunOutcome
+                int batchEndIndex = FindBatchEndIndex(request.Steps, currentIndex);
+                int batchSize = batchEndIndex - currentIndex + 1;
+                List<int> activeStepNumbers = new(batchSize);
+                for (int idx = currentIndex; idx <= batchEndIndex; idx++)
                 {
-                    Succeeded = false,
-                    Yielded = false,
-                    NextStepIndex = currentIndex,
-                    FailureMessage = failures.Count == 1 ? failures[0] : string.Join("；", failures)
-                };
+                    activeStepNumbers.Add(idx + 1);
+                }
+
+                string batchDisplay = batchSize > 1
+                    ? $"并行批次 ({batchSize} 项进行中)"
+                    : request.Steps[currentIndex].DisplayCommand;
+                request.OnBatchStarting?.Invoke(activeStepNumbers, batchDisplay);
+
+                ProcessExecutionPolicyHelper.RemovePerWorktreeTestHostExecutables(request.WorkingDirectory);
+
+                BatchItemOutcome[] outcomes = await ExecuteBatchStepsAsync(
+                    request,
+                    currentIndex,
+                    batchEndIndex).ConfigureAwait(false);
+
+                List<string> failures = [];
+                foreach (BatchItemOutcome item in outcomes)
+                {
+                    WriteOrderedStepLog(request, item, totalSteps);
+                    TestRunStepResult stepResult = BuildStepResult(item, request.OutputSnippetMaxLength);
+                    request.OnStepCommitted?.Invoke(stepResult, item.StepIndex);
+
+                    if (!stepResult.Succeeded)
+                    {
+                        failures.Add(item.Exception is not null
+                            ? $"步骤执行异常（{item.Step.DisplayCommand}）：{item.Exception.Message}"
+                            : $"步骤执行失败（exit={stepResult.ExitCode}）：{item.Step.DisplayCommand}");
+                    }
+                }
+
+                if (failures.Count > 0)
+                {
+                    return new VerifyBatchRunOutcome
+                    {
+                        Succeeded = false,
+                        Yielded = false,
+                        NextStepIndex = currentIndex,
+                        FailureMessage = failures.Count == 1 ? failures[0] : string.Join("；", failures)
+                    };
+                }
+
+                currentIndex = batchEndIndex + 1;
+                string completedDisplay = batchSize > 1
+                    ? $"并行批次 ({batchSize} 项已完成)"
+                    : request.Steps[batchEndIndex].DisplayCommand;
+                request.OnBatchCompleted?.Invoke(currentIndex, totalSteps, completedDisplay);
             }
 
-            currentIndex = batchEndIndex + 1;
-            string completedDisplay = batchSize > 1
-                ? $"并行批次 ({batchSize} 项已完成)"
-                : request.Steps[batchEndIndex].DisplayCommand;
-            request.OnBatchCompleted?.Invoke(currentIndex, totalSteps, completedDisplay);
+            return new VerifyBatchRunOutcome
+            {
+                Succeeded = true,
+                Yielded = false,
+                NextStepIndex = totalSteps
+            };
         }
-
-        return new VerifyBatchRunOutcome
+        finally
         {
-            Succeeded = true,
-            Yielded = false,
-            NextStepIndex = totalSteps
-        };
+            TestReportCollector.TryCleanupDirectory(request.ReportTempRootDirectory);
+        }
     }
 
     private static int FindBatchEndIndex(IReadOnlyList<ExpandedVerifyStep> steps, int startIndex)
@@ -150,37 +157,67 @@ public static class VerifyStepBatchRunner
             dynamicBudget?.UseBelowNormalPriority);
 
         TimeSpan stepTimeout = request.StepTimeout ?? ProcessTimeoutHelper.Resolve(request.Config.VerifyStepTimeoutSeconds);
+        int allocatedCores = ResolveAllocatedCoresForStep(executionOptions);
+        PreparedReportStep prepared = TestReportCollector.PrepareStepForReportCollection(
+            step,
+            request.ReportTempRootDirectory,
+            stepIndex,
+            request.EnableTestReportCollection);
+        ExpandedVerifyStep effectiveStep = prepared.EffectiveStep;
 
         Stopwatch sw = Stopwatch.StartNew();
         try
         {
-            CommandExecutionResult cmdResult = step.ShellCommand is not null
+            CommandExecutionResult cmdResult = effectiveStep.ShellCommand is not null
                 ? await request.ProcessRunner.RunShellCommandAsync(
-                    step.ShellCommand,
+                    effectiveStep.ShellCommand,
                     request.WorkingDirectory,
                     stepTimeout,
                     executionOptions,
                     request.CancellationToken).ConfigureAwait(false)
                 : await request.ProcessRunner.RunAsync(
-                    step.Executable!,
-                    step.Arguments!,
+                    effectiveStep.Executable!,
+                    effectiveStep.Arguments!,
                     request.WorkingDirectory,
                     stepTimeout,
                     executionOptions,
                     request.CancellationToken).ConfigureAwait(false);
 
             sw.Stop();
-            return new BatchItemOutcome(stepIndex, step, cmdResult, sw.ElapsedMilliseconds, Exception: null);
+            ParsedTestReport? parsedReport = TestReportCollector.CollectStepReport(
+                prepared,
+                cmdResult.StandardOutput,
+                request.WorkingDirectory,
+                request.ExtraReportGlobs);
+            return new BatchItemOutcome(stepIndex, step, cmdResult, allocatedCores, parsedReport, sw.ElapsedMilliseconds, Exception: null);
         }
         catch (OperationCanceledException) when (request.CancellationToken.IsCancellationRequested)
         {
+            TestReportCollector.TryCleanupDirectory(prepared.TempReportDir);
             throw;
         }
         catch (Exception ex)
         {
             sw.Stop();
-            return new BatchItemOutcome(stepIndex, step, CommandResult: null, sw.ElapsedMilliseconds, ex);
+            ParsedTestReport? parsedReport = TestReportCollector.CollectStepReport(
+                prepared,
+                standardOutput: null,
+                request.WorkingDirectory,
+                request.ExtraReportGlobs);
+            return new BatchItemOutcome(stepIndex, step, CommandResult: null, allocatedCores, parsedReport, sw.ElapsedMilliseconds, ex);
         }
+    }
+
+    private static int ResolveAllocatedCoresForStep(ProcessExecutionOptions options)
+    {
+        int effective = ProcessExecutionPolicyHelper.ResolveEffectiveCpuCores(options, Environment.ProcessorCount);
+        if (effective > 0)
+        {
+            return effective;
+        }
+
+        IReadOnlyList<CpuCoreInfo> topo = CpuTopologyHelper.GetSystemTopology();
+        return topo.Count > 0 ? topo.Count : Math.Max(1, CpuTopologyHelper.BuildFallbackTopology(Environment.ProcessorCount).Count);
     }
 
     private static void WriteOrderedStepLog(
@@ -219,7 +256,9 @@ public static class VerifyStepBatchRunner
                 ExitCode = item.CommandResult.ExitCode,
                 Succeeded = item.CommandResult.Succeeded,
                 DurationMs = item.DurationMs,
-                OutputSnippet = TrimTail(item.CommandResult.CombinedOutput, snippetMaxLength)
+                OutputSnippet = TrimTail(item.CommandResult.CombinedOutput, snippetMaxLength),
+                AllocatedCores = item.AllocatedCores,
+                CollectedReport = item.CollectedReport
             };
         }
 
@@ -229,7 +268,9 @@ public static class VerifyStepBatchRunner
             ExitCode = -1,
             Succeeded = false,
             DurationMs = item.DurationMs,
-            OutputSnippet = TrimTail(item.Exception?.ToString() ?? string.Empty, snippetMaxLength)
+            OutputSnippet = TrimTail(item.Exception?.ToString() ?? string.Empty, snippetMaxLength),
+            AllocatedCores = item.AllocatedCores,
+            CollectedReport = item.CollectedReport
         };
     }
 
@@ -247,6 +288,8 @@ public static class VerifyStepBatchRunner
         int StepIndex,
         ExpandedVerifyStep Step,
         CommandExecutionResult? CommandResult,
+        int AllocatedCores,
+        ParsedTestReport? CollectedReport,
         long DurationMs,
         Exception? Exception);
 }

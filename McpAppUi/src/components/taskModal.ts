@@ -18,7 +18,11 @@ import {
 } from './modelSelector';
 
 export interface TaskModalController {
-  openCreate(boardState: BoardPayload, presetParentId?: number | null): void;
+  openCreate(
+    boardState: BoardPayload,
+    presetParentId?: number | null,
+    prefill?: { title?: string; description?: string }
+  ): void;
   openEdit(boardState: BoardPayload, task: TaskItem, initialAttachments?: TaskAttachment[]): void;
   refresh(boardState: BoardPayload): void;
   close(): void;
@@ -463,7 +467,11 @@ export function createTaskModal(
     renderDependencyPicker();
   };
 
-  const openCreate = (boardState: BoardPayload, presetParentId: number | null = null) => {
+  const openCreate = (
+    boardState: BoardPayload,
+    presetParentId: number | null = null,
+    prefill?: { title?: string; description?: string }
+  ) => {
     editingTask = null;
     userTouchedModel = false;
     userTouchedPreset = false;
@@ -496,6 +504,12 @@ export function createTaskModal(
       'default'
     );
     renderTaskAttachments();
+    if (prefill?.title) {
+      inTitle.value = prefill.title;
+    }
+    if (prefill?.description) {
+      inDesc.value = prefill.description;
+    }
     initialFormSnapshot = captureFormSnapshot();
     openModal('taskModal', { focusSelector: '#inTitle' });
   };
@@ -535,6 +549,12 @@ export function createTaskModal(
       task.verifyPreset
     );
     renderTaskAttachments();
+    if (prefill?.title) {
+      inTitle.value = prefill.title;
+    }
+    if (prefill?.description) {
+      inDesc.value = prefill.description;
+    }
     initialFormSnapshot = captureFormSnapshot();
     openModal('taskModal', { focusSelector: '#inTitle' });
 

@@ -50,6 +50,7 @@ export interface PopoverCallbacks {
   onRefreshAdapterModels?: (adapterName: string) => Promise<AdapterModelsRefreshResult | null>;
   onApplyPerformancePreset?: (presetId: string) => Promise<void>;
   onOpenPerformancePlanModal?: () => void;
+  onOpenTestProfilerModal?: () => void;
   onShowToast?: (message: string) => void;
 }
 
@@ -162,12 +163,26 @@ export function renderQueuePopoverContent(
        </div>`
     : '';
 
+  const activeDiagnostics = (testQueue?.diagnostics || []).filter(
+    d => d.severity === 'Warning' || d.severity === 'Error'
+  );
+  const diagBanner = activeDiagnostics.length > 0
+    ? `<div class="banner banner-warn" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+         <span>⚠ 检测到 ${activeDiagnostics.length} 项测试效能告警：${esc(activeDiagnostics[0].title)}</span>
+         ${callbacks.onOpenTestProfilerModal ? '<button type="button" class="btn btn-xs" id="popBannerProfilerBtn">查看画像</button>' : ''}
+       </div>`
+    : '';
+
   panel.innerHTML = `
     <div class="section-head" style="margin-bottom:10px;">
       <h3 style="margin:0;font-size:13px;color:var(--text);">🔀 合并与测试队列实况</h3>
-      <span class="text-muted">共享并发上限 ${runningTests.length}/${maxTests}</span>
+      <div class="action-bar" style="gap:6px;">
+        <span class="text-muted">共享并发上限 ${runningTests.length}/${maxTests}</span>
+        ${callbacks.onOpenTestProfilerModal ? '<button type="button" class="btn btn-xs" id="popOpenProfilerBtn">🧪 测试画像</button>' : ''}
+      </div>
     </div>
     ${lockBanner}
+    ${diagBanner}
     <div class="queue-grid">
       <div class="queue-col">
         <div class="queue-col-head">
@@ -209,6 +224,16 @@ export function renderQueuePopoverContent(
         void callbacks.onUpdateRuntime(undefined, undefined, undefined, undefined, true);
       })();
     };
+  }
+
+  for (const id of ['popOpenProfilerBtn', 'popBannerProfilerBtn']) {
+    const profBtn = panel.querySelector<HTMLButtonElement>(`#${id}`);
+    if (profBtn && callbacks.onOpenTestProfilerModal) {
+      profBtn.onclick = () => {
+        panel.classList.add('hidden');
+        callbacks.onOpenTestProfilerModal?.();
+      };
+    }
   }
 }
 

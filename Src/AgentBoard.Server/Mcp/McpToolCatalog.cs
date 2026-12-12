@@ -954,13 +954,20 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_test_queue",
-                description = "查询托管测试队列状态或 runId 详情。",
+                description = "查询托管测试队列状态、runId 详情、测试性能瓶颈雷达或零配置智能分片预览/生成。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
-                        runId = new { type = "string" }
+                        action = new { type = "string", @enum = new[] { "queue", "profiler", "preview_smart_test", "generate_smart_test" } },
+                        runId = new { type = "string" },
+                        top = new { type = "integer" },
+                        changedPaths = new { type = "array", items = new { type = "string" } },
+                        preset = new { type = "string" },
+                        forceFull = new { type = "boolean" },
+                        writeFile = new { type = "boolean" },
+                        outputPath = new { type = "string" }
                     }
                 }
             },

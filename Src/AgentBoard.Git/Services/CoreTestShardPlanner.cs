@@ -24,7 +24,7 @@ public static class CoreTestShardPlanner
         string notExclusive = hasExclusiveTag ? iso!.NotExclusiveTagFilter : string.Empty;
         string notSerial = hasSerialTag ? (iso!.NotSerialTagFilter ?? string.Empty) : string.Empty;
 
-        List<(bool Prioritized, bool PairWithExclusive, ExpandedVerifyStep Step)> logicSteps = [];
+        List<(bool Prioritized, LogicShardConfig Config, ExpandedVerifyStep Step)> logicEntries = [];
         HashSet<string> explicitLogicSuites = new(StringComparer.OrdinalIgnoreCase);
         if (iso is not null && !string.IsNullOrWhiteSpace(iso.SerialGroupSuite))
         {
@@ -63,31 +63,44 @@ public static class CoreTestShardPlanner
 
             string fullFilter = CombineAndFilters(runner.FilterAndJoiner, baseClause, notExclusive, notSerial);
             ExpandedVerifyStep step = CreateSuiteStep(suiteConfig, logicCfg.Label, fullFilter, logicCfg.ParallelPolicy);
-            logicSteps.Add((isPrioritized, logicCfg.PairWithExclusive, step));
+            logicEntries.Add((isPrioritized, logicCfg, step));
         }
 
         ExpandedVerifyStep? exclusiveStep = hasExclusiveTag
             ? CreateSuiteStep(suiteConfig, iso!.ExclusiveLabel, iso.ExclusiveTagFilter, Enum_TestParallelPolicy.StrictSingleThread)
             : null;
 
-        List<ExpandedVerifyStep> serialSteps = suiteConfig.SerialGroupShards
-            .Select(s => CreateSuiteStep(suiteConfig, s.Label, s.Filter, s.ParallelPolicy))
+        List<(SerialShardConfig Config, ExpandedVerifyStep Step)> serialEntries = suiteConfig.SerialGroupShards
+            .Select(s => (s, CreateSuiteStep(suiteConfig, s.Label, s.Filter, s.ParallelPolicy)))
             .ToList();
 
-        int pairIndex = logicSteps.FindIndex(item => item.PairWithExclusive);
-        if (pairIndex < 0 && logicSteps.Count > 0)
+        int budgetCores = ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors);
+
+        if (HasGeneralizedParallelConfig(suiteConfig))
         {
-            pairIndex = logicSteps.Count - 1;
+            List<ExpandedVerifyStep> generalized = BuildGeneralizedFullSteps(
+                suiteConfig,
+                iso,
+                exclusiveStep,
+                logicEntries,
+                serialEntries,
+                budgetCores);
+            return LabelFullShards(suiteConfig, generalized);
         }
 
-        int budgetCores = ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors);
+        int pairIndex = logicEntries.FindIndex(item => item.Config.PairWithExclusive);
+        if (pairIndex < 0 && logicEntries.Count > 0)
+        {
+            pairIndex = logicEntries.Count - 1;
+        }
+
         List<ExpandedVerifyStep> ordered = [];
 
         if (exclusiveStep is not null &&
             pairIndex >= 0 &&
             budgetCores >= suiteConfig.MinCoresForParallelPair)
         {
-            ExpandedVerifyStep pairTarget = logicSteps[pairIndex].Step;
+            ExpandedVerifyStep pairTarget = logicEntries[pairIndex].Step;
             (ExpandedVerifyStep pairedExclusive, ExpandedVerifyStep pairedLogic) = CreatePairedSteps(
                 exclusiveStep,
                 pairTarget,
@@ -96,7 +109,7 @@ public static class CoreTestShardPlanner
 
             ordered.Add(pairedExclusive);
             ordered.Add(pairedLogic);
-            ordered.AddRange(logicSteps
+            ordered.AddRange(logicEntries
                 .Where((_, idx) => idx != pairIndex)
                 .OrderByDescending(item => item.Prioritized ? 1 : 0)
                 .Select(item => item.Step));
@@ -108,13 +121,133 @@ public static class CoreTestShardPlanner
                 ordered.Add(exclusiveStep);
             }
 
-            ordered.AddRange(logicSteps
+            ordered.AddRange(logicEntries
                 .OrderByDescending(item => item.Prioritized ? 1 : 0)
                 .Select(item => item.Step));
         }
 
-        ordered.AddRange(serialSteps);
+        ordered.AddRange(serialEntries.Select(s => s.Step));
         return LabelFullShards(suiteConfig, ordered);
+    }
+
+    private static bool HasGeneralizedParallelConfig(SuiteShardingConfig suiteConfig)
+    {
+        return suiteConfig.AutoParallelizeSerialGroupShards
+            || !string.IsNullOrWhiteSpace(suiteConfig.IsolationDimension?.ExclusiveParallelGroup)
+            || suiteConfig.IsolationDimension?.ExclusiveDedicatedCores is > 0
+            || suiteConfig.LogicFullShards.Any(s =>
+                !string.IsNullOrWhiteSpace(s.ParallelGroup)
+                || s.CoreWeight.HasValue
+                || s.MinCores.HasValue
+                || s.MaxCores.HasValue
+                || s.MinBudgetCoresForParallel.HasValue)
+            || suiteConfig.SerialGroupShards.Any(s =>
+                !string.IsNullOrWhiteSpace(s.ParallelGroup)
+                || s.CoreWeight.HasValue
+                || s.MinCores.HasValue
+                || s.MaxCores.HasValue
+                || s.MinBudgetCoresForParallel.HasValue);
+    }
+
+    private static List<ExpandedVerifyStep> BuildGeneralizedFullSteps(
+        SuiteShardingConfig suiteConfig,
+        IsolationDimensionConfig? iso,
+        ExpandedVerifyStep? exclusiveStep,
+        List<(bool Prioritized, LogicShardConfig Config, ExpandedVerifyStep Step)> logicEntries,
+        List<(SerialShardConfig Config, ExpandedVerifyStep Step)> serialEntries,
+        int budgetCores)
+    {
+        List<ParallelShardCandidate> candidates = [];
+        bool usesGroupForCorePool = !string.IsNullOrWhiteSpace(iso?.ExclusiveParallelGroup)
+            || logicEntries.Any(item => !string.IsNullOrWhiteSpace(item.Config.ParallelGroup));
+
+        if (usesGroupForCorePool)
+        {
+            string? exclusiveGroup = iso?.ExclusiveParallelGroup;
+            if (string.IsNullOrWhiteSpace(exclusiveGroup))
+            {
+                exclusiveGroup = logicEntries
+                    .Where(l => l.Config.PairWithExclusive && !string.IsNullOrWhiteSpace(l.Config.ParallelGroup))
+                    .Select(l => l.Config.ParallelGroup)
+                    .FirstOrDefault();
+            }
+
+            if (exclusiveStep is not null)
+            {
+                int dedicated = iso?.ExclusiveDedicatedCores ?? suiteConfig.ExclusivePairDedicatedCores;
+                candidates.Add(new ParallelShardCandidate(
+                    exclusiveStep,
+                    exclusiveGroup,
+                    CoreWeight: 1,
+                    MinCores: Math.Max(1, dedicated),
+                    MaxCores: Math.Max(1, dedicated),
+                    MinBudgetCoresForParallel: suiteConfig.MinCoresForParallelPair));
+            }
+
+            foreach (var item in logicEntries.OrderByDescending(l => l.Prioritized ? 1 : 0))
+            {
+                candidates.Add(new ParallelShardCandidate(
+                    item.Step,
+                    item.Config.ParallelGroup,
+                    item.Config.CoreWeight,
+                    item.Config.MinCores,
+                    item.Config.MaxCores,
+                    item.Config.MinBudgetCoresForParallel));
+            }
+        }
+        else
+        {
+            int pairIndex = logicEntries.FindIndex(item => item.Config.PairWithExclusive);
+            if (pairIndex < 0 && logicEntries.Count > 0)
+            {
+                pairIndex = logicEntries.Count - 1;
+            }
+
+            if (exclusiveStep is not null &&
+                pairIndex >= 0 &&
+                budgetCores >= suiteConfig.MinCoresForParallelPair)
+            {
+                (ExpandedVerifyStep pairedExclusive, ExpandedVerifyStep pairedLogic) = CreatePairedSteps(
+                    exclusiveStep,
+                    logicEntries[pairIndex].Step,
+                    suiteConfig,
+                    budgetCores);
+                candidates.Add(new ParallelShardCandidate(pairedExclusive, ParallelGroup: null));
+                candidates.Add(new ParallelShardCandidate(pairedLogic, ParallelGroup: null));
+                foreach (var item in logicEntries.Where((_, idx) => idx != pairIndex).OrderByDescending(l => l.Prioritized ? 1 : 0))
+                {
+                    candidates.Add(new ParallelShardCandidate(item.Step, ParallelGroup: null));
+                }
+            }
+            else
+            {
+                if (exclusiveStep is not null)
+                {
+                    candidates.Add(new ParallelShardCandidate(exclusiveStep, ParallelGroup: null));
+                }
+
+                foreach (var item in logicEntries.OrderByDescending(l => l.Prioritized ? 1 : 0))
+                {
+                    candidates.Add(new ParallelShardCandidate(item.Step, ParallelGroup: null));
+                }
+            }
+        }
+
+        foreach (var (cfg, step) in serialEntries)
+        {
+            string? group = !string.IsNullOrWhiteSpace(cfg.ParallelGroup)
+                ? cfg.ParallelGroup
+                : (suiteConfig.AutoParallelizeSerialGroupShards ? "serial-group-parallel" : null);
+            candidates.Add(new ParallelShardCandidate(
+                step,
+                group,
+                cfg.CoreWeight,
+                cfg.MinCores,
+                cfg.MaxCores,
+                cfg.MinBudgetCoresForParallel));
+        }
+
+        return ParallelCoreBudgetAllocator.Allocate(candidates, budgetCores, suiteConfig.MaxParallelProcessesPerGroup);
     }
 
     public static List<ExpandedVerifyStep> BuildAffectedSteps(
@@ -180,7 +313,19 @@ public static class CoreTestShardPlanner
         int budgetCores = ResolveBudgetCores(effectiveCpuCores, totalLogicalProcessors);
         if (exclusiveStep is not null &&
             logicStep is not null &&
-            budgetCores >= suiteConfig.MinCoresForParallelPair)
+            !string.IsNullOrWhiteSpace(iso?.ExclusiveParallelGroup))
+        {
+            int dedicated = iso!.ExclusiveDedicatedCores ?? suiteConfig.ExclusivePairDedicatedCores;
+            List<ParallelShardCandidate> pairCandidates =
+            [
+                new(exclusiveStep, iso.ExclusiveParallelGroup, CoreWeight: 1, MinCores: Math.Max(1, dedicated), MaxCores: Math.Max(1, dedicated), MinBudgetCoresForParallel: suiteConfig.MinCoresForParallelPair),
+                new(logicStep, iso.ExclusiveParallelGroup, CoreWeight: 1, MinBudgetCoresForParallel: suiteConfig.MinCoresForParallelPair)
+            ];
+            result.AddRange(ParallelCoreBudgetAllocator.Allocate(pairCandidates, budgetCores, suiteConfig.MaxParallelProcessesPerGroup));
+        }
+        else if (exclusiveStep is not null &&
+                 logicStep is not null &&
+                 budgetCores >= suiteConfig.MinCoresForParallelPair)
         {
             (ExpandedVerifyStep pairedExclusive, ExpandedVerifyStep pairedLogic) = CreatePairedSteps(
                 exclusiveStep,
@@ -202,9 +347,27 @@ public static class CoreTestShardPlanner
             }
         }
 
-        foreach (SerialShardConfig serialCfg in suiteConfig.SerialGroupShards)
+        bool parallelizeSerial = suiteConfig.AutoParallelizeSerialGroupShards ||
+            suiteConfig.SerialGroupShards.Any(s => !string.IsNullOrWhiteSpace(s.ParallelGroup));
+        if (parallelizeSerial)
         {
-            result.Add(CreateSuiteStep(suiteConfig, serialCfg.Label, serialCfg.Filter, serialCfg.ParallelPolicy));
+            List<ParallelShardCandidate> serialCandidates = suiteConfig.SerialGroupShards
+                .Select(s => new ParallelShardCandidate(
+                    CreateSuiteStep(suiteConfig, s.Label, s.Filter, s.ParallelPolicy),
+                    !string.IsNullOrWhiteSpace(s.ParallelGroup) ? s.ParallelGroup : "serial-group-parallel",
+                    s.CoreWeight,
+                    s.MinCores,
+                    s.MaxCores,
+                    s.MinBudgetCoresForParallel))
+                .ToList();
+            result.AddRange(ParallelCoreBudgetAllocator.Allocate(serialCandidates, budgetCores, suiteConfig.MaxParallelProcessesPerGroup));
+        }
+        else
+        {
+            foreach (SerialShardConfig serialCfg in suiteConfig.SerialGroupShards)
+            {
+                result.Add(CreateSuiteStep(suiteConfig, serialCfg.Label, serialCfg.Filter, serialCfg.ParallelPolicy));
+            }
         }
 
         return result;
@@ -343,7 +506,7 @@ public static class CoreTestShardPlanner
         return (pairedExclusive, pairedLogic);
     }
 
-    private static int ResolveBudgetCores(int effectiveCpuCores, int totalLogicalProcessors)
+    public static int ResolveBudgetCores(int effectiveCpuCores, int totalLogicalProcessors)
     {
         if (effectiveCpuCores > 0)
         {
@@ -430,7 +593,7 @@ public static class CoreTestShardPlanner
         };
     }
 
-    private static ExpandedVerifyStep CreateSuiteStep(
+    internal static ExpandedVerifyStep CreateSuiteStep(
         SuiteShardingConfig suiteConfig,
         string label,
         string filter,

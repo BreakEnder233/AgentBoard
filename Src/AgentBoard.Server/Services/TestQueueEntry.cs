@@ -35,6 +35,8 @@ internal sealed class TestQueueEntry
     public bool PreStateCaptured { get; set; }
     public bool PreClean { get; set; }
     public List<TestRunStepResult> AccumulatedStepResults { get; } = [];
+    public List<TestDiagnosticItem> Diagnostics { get; } = [];
+    public TestRunProfileSummary? Profile { get; set; }
     public StringBuilder LogBuffer { get; } = new();
 
     public Enum_TestRunStatus Status { get; private set; } = Enum_TestRunStatus.Queued;
@@ -112,6 +114,19 @@ internal sealed class TestQueueEntry
         if (CompletedStepCount > TotalStepCount)
         {
             CompletedStepCount = TotalStepCount;
+        }
+    }
+
+    public void AddDiagnostics(IEnumerable<TestDiagnosticItem> items)
+    {
+        foreach (TestDiagnosticItem item in items)
+        {
+            if (!Diagnostics.Any(existing =>
+                string.Equals(existing.Code, item.Code, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(existing.StepCommand, item.StepCommand, StringComparison.OrdinalIgnoreCase)))
+            {
+                Diagnostics.Add(item);
+            }
         }
     }
 
@@ -270,7 +285,9 @@ internal sealed class TestQueueEntry
             ErrorMessage = ErrorMessage,
             LogFilePath = LogFilePath,
             Steps = _stepResults.ToList(),
-            PlannedSteps = planned
+            PlannedSteps = planned,
+            Diagnostics = Diagnostics.ToList(),
+            Profile = Profile
         };
     }
 
@@ -311,6 +328,8 @@ internal sealed class TestQueueEntry
             TestRunStepResult? done = i < _stepResults.Count ? _stepResults[i] : null;
             long? estMs = durationStats?.EstimateStepDurationMs(cmd, cpuCores);
             string? batchId = i < Steps.Count ? Steps[i].ParallelBatchId : null;
+            int? overrideMaxCores = i < Steps.Count ? Steps[i].OverrideMaxCpuCores : null;
+            int? overrideStartOffset = i < Steps.Count ? Steps[i].OverrideCoreStartOffset : null;
 
             string stepStatus;
             if (done is not null)
@@ -344,7 +363,9 @@ internal sealed class TestQueueEntry
                 ActualDurationMs = done?.DurationMs,
                 EstimatedDurationMs = estMs,
                 ExitCode = done?.ExitCode,
-                ParallelBatchId = batchId
+                ParallelBatchId = batchId,
+                OverrideMaxCpuCores = overrideMaxCores,
+                OverrideCoreStartOffset = overrideStartOffset
             });
         }
 
