@@ -133,6 +133,7 @@ public static class CoreTestShardPlanner
     private static bool HasGeneralizedParallelConfig(SuiteShardingConfig suiteConfig)
     {
         return suiteConfig.AutoParallelizeSerialGroupShards
+            || suiteConfig.AutoParallelizeLogicFullShards
             || !string.IsNullOrWhiteSpace(suiteConfig.IsolationDimension?.ExclusiveParallelGroup)
             || suiteConfig.IsolationDimension?.ExclusiveDedicatedCores is > 0
             || suiteConfig.LogicFullShards.Any(s =>
@@ -158,8 +159,11 @@ public static class CoreTestShardPlanner
         int budgetCores)
     {
         List<ParallelShardCandidate> candidates = [];
+        bool autoParallelLogic = suiteConfig.AutoParallelizeLogicFullShards
+            && (logicEntries.Count >= 2 || (exclusiveStep is not null && logicEntries.Count >= 1));
         bool usesGroupForCorePool = !string.IsNullOrWhiteSpace(iso?.ExclusiveParallelGroup)
-            || logicEntries.Any(item => !string.IsNullOrWhiteSpace(item.Config.ParallelGroup));
+            || logicEntries.Any(item => !string.IsNullOrWhiteSpace(item.Config.ParallelGroup))
+            || autoParallelLogic;
 
         if (usesGroupForCorePool)
         {
@@ -171,6 +175,14 @@ public static class CoreTestShardPlanner
                     .Select(l => l.Config.ParallelGroup)
                     .FirstOrDefault();
             }
+            if (string.IsNullOrWhiteSpace(exclusiveGroup) && autoParallelLogic)
+            {
+                exclusiveGroup = exclusiveStep is not null
+                    ? (string.IsNullOrWhiteSpace(suiteConfig.ParallelPairBatchId) ? "exclusive-and-logic" : suiteConfig.ParallelPairBatchId)
+                    : "logic-full-parallel";
+            }
+
+            int defaultCoreMinBudget = exclusiveStep is not null ? suiteConfig.MinCoresForParallelPair : 4;
 
             if (exclusiveStep is not null)
             {
@@ -184,15 +196,20 @@ public static class CoreTestShardPlanner
                     MinBudgetCoresForParallel: suiteConfig.MinCoresForParallelPair));
             }
 
-            foreach (var item in logicEntries.OrderByDescending(l => l.Prioritized ? 1 : 0))
+            foreach (var item in logicEntries
+                .OrderByDescending(l => l.Prioritized ? 1 : 0)
+                .ThenByDescending(l => l.Config.PairWithExclusive ? 1 : 0))
             {
+                string? group = !string.IsNullOrWhiteSpace(item.Config.ParallelGroup)
+                    ? item.Config.ParallelGroup
+                    : (autoParallelLogic ? exclusiveGroup : null);
                 candidates.Add(new ParallelShardCandidate(
                     item.Step,
-                    item.Config.ParallelGroup,
+                    group,
                     item.Config.CoreWeight,
                     item.Config.MinCores,
                     item.Config.MaxCores,
-                    item.Config.MinBudgetCoresForParallel));
+                    item.Config.MinBudgetCoresForParallel ?? (group is not null ? defaultCoreMinBudget : null)));
             }
         }
         else
@@ -238,13 +255,14 @@ public static class CoreTestShardPlanner
             string? group = !string.IsNullOrWhiteSpace(cfg.ParallelGroup)
                 ? cfg.ParallelGroup
                 : (suiteConfig.AutoParallelizeSerialGroupShards ? "serial-group-parallel" : null);
+            int? minBudget = cfg.MinBudgetCoresForParallel ?? (group is not null ? suiteConfig.MinCoresForParallelPair : null);
             candidates.Add(new ParallelShardCandidate(
                 step,
                 group,
                 cfg.CoreWeight,
                 cfg.MinCores,
                 cfg.MaxCores,
-                cfg.MinBudgetCoresForParallel));
+                minBudget));
         }
 
         return ParallelCoreBudgetAllocator.Allocate(candidates, budgetCores, suiteConfig.MaxParallelProcessesPerGroup);
@@ -358,7 +376,7 @@ public static class CoreTestShardPlanner
                     s.CoreWeight,
                     s.MinCores,
                     s.MaxCores,
-                    s.MinBudgetCoresForParallel))
+                    s.MinBudgetCoresForParallel ?? suiteConfig.MinCoresForParallelPair))
                 .ToList();
             result.AddRange(ParallelCoreBudgetAllocator.Allocate(serialCandidates, budgetCores, suiteConfig.MaxParallelProcessesPerGroup));
         }

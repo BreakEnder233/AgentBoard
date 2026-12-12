@@ -163,6 +163,79 @@ public sealed class ConfigHotReloadAndDiagnosticsTests : IDisposable
         Assert.Equal("dotnet test App.sln --no-build", res.Steps[0].DisplayCommand);
     }
 
+    [Fact]
+    public async Task ExpandDetailed_UnconfiguredDotnetRepo_AutoDetectsPresetByDefault_AndRespectsOptOut()
+    {
+        string repoDir = Path.Combine(_tempDir, "dotnet-zero-cfg");
+        Directory.CreateDirectory(Path.Combine(repoDir, "src", "Core"));
+        Directory.CreateDirectory(Path.Combine(repoDir, "tests", "Core.Tests"));
+        Directory.CreateDirectory(Path.Combine(repoDir, "tests", "Api.Tests"));
+
+        File.WriteAllText(Path.Combine(repoDir, "MySolution.sln"), string.Empty, Encoding.UTF8);
+        File.WriteAllText(Path.Combine(repoDir, "src", "Core", "Core.csproj"),
+            """<Project Sdk="Microsoft.NET.Sdk"></Project>""", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(repoDir, "src", "Core", "Entity.cs"),
+            "namespace Core; public class Entity {}", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(repoDir, "tests", "Core.Tests", "Core.Tests.csproj"),
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <PackageReference Include="xunit" Version="2.9.3" />
+                <ProjectReference Include="..\..\src\Core\Core.csproj" />
+              </ItemGroup>
+            </Project>
+            """, Encoding.UTF8);
+        File.WriteAllText(Path.Combine(repoDir, "tests", "Api.Tests", "Api.Tests.csproj"),
+            """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <PackageReference Include="xunit" Version="2.9.3" />
+              </ItemGroup>
+            </Project>
+            """, Encoding.UTF8);
+
+        BoardProjectConfig autoCfg = new()
+        {
+            RepositoryRoot = repoDir,
+            DefaultTestTarget = "MySolution.sln",
+            VerifyCommands = ["@smart-test"]
+        };
+
+        SmartTestExpansionResult autoRes = await SmartTestStepExpander.ExpandDetailedAsync(
+            ["@smart-test"],
+            repoDir,
+            autoCfg,
+            new GitDiffStubRunner(["src/Core/Entity.cs"]),
+            CancellationToken.None);
+
+        Assert.False(autoRes.UsedUnconfiguredFallback);
+        Assert.Contains(autoRes.Diagnostics, d => d.Code == "SMART_TEST_AUTO_DETECTED" && d.Severity == "Info");
+        Assert.DoesNotContain(autoRes.Diagnostics, d => d.Code == "SMART_TEST_UNCONFIGURED_FALLBACK");
+        Assert.Single(autoRes.Steps);
+        Assert.Contains("Core.Tests.csproj", autoRes.Steps[0].DisplayCommand);
+
+        BoardProjectConfig optOutCfg = new()
+        {
+            RepositoryRoot = repoDir,
+            DefaultTestTarget = "MySolution.sln",
+            VerifyCommands = ["@smart-test"],
+            AutoDetectSmartTestWhenUnconfigured = false
+        };
+
+        SmartTestExpansionResult fallbackRes = await SmartTestStepExpander.ExpandDetailedAsync(
+            ["@smart-test"],
+            repoDir,
+            optOutCfg,
+            new GitDiffStubRunner(["src/Core/Entity.cs"]),
+            CancellationToken.None);
+
+        Assert.True(fallbackRes.UsedUnconfiguredFallback);
+        Assert.Contains(fallbackRes.Diagnostics, d => d.Code == "SMART_TEST_UNCONFIGURED_FALLBACK" && d.Severity == "Warning");
+        Assert.DoesNotContain(fallbackRes.Diagnostics, d => d.Code == "SMART_TEST_AUTO_DETECTED");
+        Assert.Single(fallbackRes.Steps);
+        Assert.Equal("dotnet test MySolution.sln --no-build", fallbackRes.Steps[0].DisplayCommand);
+    }
+
     private sealed class GitDiffStubRunner(IReadOnlyList<string> changedFiles) : IProcessRunner
     {
         public Task<CommandExecutionResult> RunAsync(

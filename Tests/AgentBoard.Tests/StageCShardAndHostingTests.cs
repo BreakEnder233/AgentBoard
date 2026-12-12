@@ -58,7 +58,7 @@ public sealed class StageCShardAndHostingTests
         return JsonSerializer.Deserialize<SmartTestConfig>(File.ReadAllText(path), options)!;
     }
 
-    // 行为: AgentBoard/核预算>=6时Physics与纯逻辑核心分片3配对并跑，Server分片全串行；<6自动退化全串行
+    // 行为: AgentBoard/默认开启多核广义并跑时，核预算>=6自动把独占分片与Logic核心分片配对并跑且ServerSafe分片按波次并跑；<6自动退化全串行
     [Fact]
     public void CoreShardPlanner_PairsPhysicsAndLogicAtBudgetGe6_AndDegradesSerialBelow6()
     {
@@ -72,28 +72,44 @@ public sealed class StageCShardAndHostingTests
             effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
 
         Assert.Equal(9, paired8.Count);
-        Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC, paired8[0].ParallelBatchId);
-        Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC, paired8[1].ParallelBatchId);
+        Assert.All(paired8.Take(4), s =>
+        {
+            Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC, s.ParallelBatchId);
+            Assert.Equal(2, s.OverrideMaxCpuCores);
+        });
         Assert.Equal(Enum_TestParallelPolicy.StrictSingleThread, paired8[0].ParallelPolicy);
         Assert.Equal(0, paired8[0].OverrideCoreStartOffset);
-        Assert.Equal(2, paired8[0].OverrideMaxCpuCores);
         Assert.Equal(Enum_TestParallelPolicy.LogicFast, paired8[1].ParallelPolicy);
         Assert.Equal(2, paired8[1].OverrideCoreStartOffset);
-        Assert.Equal(6, paired8[1].OverrideMaxCpuCores);
+        Assert.Equal(8, paired8.Take(4).Sum(s => s.OverrideMaxCpuCores ?? 0));
         Assert.Contains("Isolation=Physics", paired8[0].Arguments![^1]);
         Assert.Contains("FullyQualifiedName!~GalaxyBox.Core.Tests.Server.", paired8[1].Arguments![^1]);
-        Assert.All(paired8.Skip(4), s =>
+
+        Assert.All(paired8.Skip(4).Take(4), s =>
         {
-            Assert.Null(s.ParallelBatchId);
+            Assert.False(string.IsNullOrWhiteSpace(s.ParallelBatchId));
+            Assert.StartsWith("serial-group-parallel", s.ParallelBatchId!, StringComparison.Ordinal);
             Assert.Equal(Enum_TestParallelPolicy.ServerSafe, s.ParallelPolicy);
+            Assert.Equal(2, s.OverrideMaxCpuCores);
         });
+        Assert.Equal(8, paired8.Skip(4).Take(4).Sum(s => s.OverrideMaxCpuCores ?? 0));
+        Assert.Null(paired8[8].ParallelBatchId);
+        Assert.Equal(Enum_TestParallelPolicy.ServerSafe, paired8[8].ParallelPolicy);
 
         List<ExpandedVerifyStep> paired12 = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
             smartTest,
             dirs, TestAffinityConfig.Empty, null, forceFullSharded: true,
             effectiveCpuCoresOverride: 12, totalLogicalProcessorsOverride: 16);
-        Assert.Equal(10, paired12[1].OverrideMaxCpuCores);
+        Assert.Equal(9, paired12.Count);
+        Assert.All(paired12.Take(4), s => Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC, s.ParallelBatchId));
+        Assert.Equal(12, paired12.Take(4).Sum(s => s.OverrideMaxCpuCores ?? 0));
+        Assert.All(paired12.Skip(4), s =>
+        {
+            Assert.StartsWith("serial-group-parallel", s.ParallelBatchId!, StringComparison.Ordinal);
+            Assert.Equal(Enum_TestParallelPolicy.ServerSafe, s.ParallelPolicy);
+        });
+        Assert.Equal(12, paired12.Skip(4).Sum(s => s.OverrideMaxCpuCores ?? 0));
 
         List<ExpandedVerifyStep> serial4 = SmartTestStepExpander.BuildStepsForChangedPaths(
             ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
@@ -102,6 +118,35 @@ public sealed class StageCShardAndHostingTests
             effectiveCpuCoresOverride: 4, totalLogicalProcessorsOverride: 16);
         Assert.Equal(9, serial4.Count);
         Assert.All(serial4, s => Assert.Null(s.ParallelBatchId));
+    }
+
+    // 行为: 显式关闭 AutoParallelizeLogicFullShards 与 AutoParallelizeSerialGroupShards 时回退为仅独占+首配对并跑且 Server 分片全串行
+    [Fact]
+    public void CoreShardPlanner_ExplicitSerialOptOut_RestoresLegacySinglePairAndSerialServer()
+    {
+        string[] dirs = ["Rpg", "Server", "Net", "Content", "Physics"];
+        SmartTestConfig smartTest = LoadSampleSmartTestConfig();
+        smartTest.SuiteSharding!.AutoParallelizeLogicFullShards = false;
+        smartTest.SuiteSharding!.AutoParallelizeSerialGroupShards = false;
+
+        List<ExpandedVerifyStep> paired8 = SmartTestStepExpander.BuildStepsForChangedPaths(
+            ["Engine/src/GalaxyBox.Modding/Contracts/ItemDef.cs"],
+            smartTest,
+            dirs, TestAffinityConfig.Empty, null, forceFullSharded: true,
+            effectiveCpuCoresOverride: 8, totalLogicalProcessorsOverride: 16);
+
+        Assert.Equal(9, paired8.Count);
+        Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC, paired8[0].ParallelBatchId);
+        Assert.Equal(ProcessPolicyConsts.PARALLEL_BATCH_PHYSICS_AND_LOGIC, paired8[1].ParallelBatchId);
+        Assert.Equal(2, paired8[0].OverrideMaxCpuCores);
+        Assert.Equal(6, paired8[1].OverrideMaxCpuCores);
+        Assert.Null(paired8[2].ParallelBatchId);
+        Assert.Null(paired8[3].ParallelBatchId);
+        Assert.All(paired8.Skip(4), s =>
+        {
+            Assert.Null(s.ParallelBatchId);
+            Assert.Equal(Enum_TestParallelPolicy.ServerSafe, s.ParallelPolicy);
+        });
     }
 
     // 行为: AgentBoard/受影响范围同时含Physics与Server时拆出Isolation=Physics并配对非Server逻辑分片

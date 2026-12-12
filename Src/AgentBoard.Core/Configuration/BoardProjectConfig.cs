@@ -63,6 +63,7 @@ public sealed class BoardProjectConfig
     public int SvnCommandTimeoutSeconds { get; set; } = 0;
     public bool SvnAutoCommit { get; set; } = false;
     public bool EnableTestProfiling { get; set; } = true;
+    public bool AutoDetectSmartTestWhenUnconfigured { get; set; } = true;
     public SmartTestConfig? SmartTest { get; set; }
     public string? SmartTestConfigPath { get; set; }
     public List<StepLabelRule> StepLabelRules { get; set; } = [];

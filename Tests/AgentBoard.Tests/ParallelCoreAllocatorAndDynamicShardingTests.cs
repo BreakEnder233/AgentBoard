@@ -267,4 +267,201 @@ public sealed class ParallelCoreAllocatorAndDynamicShardingTests : IDisposable
                           (filter1.Contains("HeavyOneTests") && filter0.Contains("HeavyTwoTests"));
         Assert.True(heavySplit, $"期望两个最慢测试类被 LPT 分配到不同分片；f0={filter0}；f1={filter1}");
     }
+
+    [Fact]
+    public void SmartTestStepExpander_DeclarativeMultiShardsWithoutExplicitGroup_AutoParallelizesByDefault_AndRespectsOptOut()
+    {
+        SmartTestConfig smartTest = new()
+        {
+            FallbackCommand = "dotnet test App.sln",
+            Shards =
+            [
+                new DeclarativeTestShardConfig { Label = "Unit-A", ShellCommand = "dotnet test UnitA.csproj", MatchPatterns = ["src/a/**"] },
+                new DeclarativeTestShardConfig { Label = "Unit-B", ShellCommand = "dotnet test UnitB.csproj", MatchPatterns = ["src/b/**"] },
+                new DeclarativeTestShardConfig { Label = "Unit-C", ShellCommand = "dotnet test UnitC.csproj", MatchPatterns = ["src/c/**"] }
+            ]
+        };
+
+        List<string> changedPaths = ["src/a/A.cs", "src/b/B.cs", "src/c/C.cs"];
+
+        List<ExpandedVerifyStep> parallel12 = SmartTestStepExpander.ExpandFromChangedPaths(
+            ["@smart-test"],
+            changedPaths,
+            smartTest,
+            allTestDirs: [],
+            TestAffinityConfig.Empty,
+            workingDirectory: null,
+            effectiveCpuCores: 12,
+            totalLogicalProcessors: 16);
+
+        Assert.Equal(3, parallel12.Count);
+        Assert.All(parallel12, s =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(s.ParallelBatchId));
+            Assert.StartsWith("declarative-auto-parallel", s.ParallelBatchId!, StringComparison.Ordinal);
+        });
+        Assert.Equal(12, parallel12.Sum(s => s.OverrideMaxCpuCores ?? 0));
+
+        // 核预算不足时自动退化为串行
+        List<ExpandedVerifyStep> serial2 = SmartTestStepExpander.ExpandFromChangedPaths(
+            ["@smart-test"],
+            changedPaths,
+            smartTest,
+            allTestDirs: [],
+            TestAffinityConfig.Empty,
+            workingDirectory: null,
+            effectiveCpuCores: 2,
+            totalLogicalProcessors: 16);
+
+        Assert.Equal(3, serial2.Count);
+        Assert.All(serial2, s => Assert.Null(s.ParallelBatchId));
+
+        // 显式关闭 AutoParallelizeDeclarativeShards 时保持串行
+        smartTest.AutoParallelizeDeclarativeShards = false;
+        List<ExpandedVerifyStep> optOut12 = SmartTestStepExpander.ExpandFromChangedPaths(
+            ["@smart-test"],
+            changedPaths,
+            smartTest,
+            allTestDirs: [],
+            TestAffinityConfig.Empty,
+            workingDirectory: null,
+            effectiveCpuCores: 12,
+            totalLogicalProcessors: 16);
+
+        Assert.Equal(3, optOut12.Count);
+        Assert.All(optOut12, s => Assert.Null(s.ParallelBatchId));
+    }
+
+    [Fact]
+    public async Task ExpandDetailed_SuiteShardingWithNullDynamicConfigAndHistory_AutoEnablesDynamicShardingAndPreservesIsolation()
+    {
+        string repoDir = Path.Combine(_tempDir, "auto-dyn-repo");
+        string testsRoot = Path.Combine(repoDir, "tests", "App.Tests");
+        Directory.CreateDirectory(Path.Combine(testsRoot, "Physics"));
+        Directory.CreateDirectory(Path.Combine(testsRoot, "Server"));
+        Directory.CreateDirectory(Path.Combine(testsRoot, "SlowSuite"));
+        Directory.CreateDirectory(Path.Combine(testsRoot, "FastSuite"));
+        File.WriteAllText(Path.Combine(testsRoot, "App.Tests.csproj"), "<Project />");
+
+        File.WriteAllText(Path.Combine(testsRoot, "Physics", "PhysicsSimTests.cs"),
+            "namespace App.Tests.Physics;\npublic sealed class PhysicsSimTests { }");
+        File.WriteAllText(Path.Combine(testsRoot, "Server", "ServerHostTests.cs"),
+            "namespace App.Tests.Server;\npublic sealed class ServerHostTests { }");
+        File.WriteAllText(Path.Combine(testsRoot, "SlowSuite", "HeavyOneTests.cs"),
+            "namespace App.Tests.SlowSuite;\npublic sealed class HeavyOneTests { }");
+        File.WriteAllText(Path.Combine(testsRoot, "SlowSuite", "HeavyTwoTests.cs"),
+            "namespace App.Tests.SlowSuite;\npublic sealed class HeavyTwoTests { }");
+        File.WriteAllText(Path.Combine(testsRoot, "FastSuite", "FastOneTests.cs"),
+            "namespace App.Tests.FastSuite;\npublic sealed class FastOneTests { }");
+        File.WriteAllText(Path.Combine(testsRoot, "FastSuite", "FastTwoTests.cs"),
+            "namespace App.Tests.FastSuite;\npublic sealed class FastTwoTests { }");
+
+        SmartTestConfig smartTest = new()
+        {
+            FallbackCommand = "dotnet test tests/App.Tests/App.Tests.csproj --no-build",
+            SuiteSharding = new SuiteShardingConfig
+            {
+                Runner = new SuiteRunnerConfig
+                {
+                    Executable = "dotnet",
+                    ArgumentsTemplate = ["test", "tests/App.Tests/App.Tests.csproj", "--no-build", "--filter", "{filter}"],
+                    SuiteFilterTemplate = "FullyQualifiedName~App.Tests.{suite}.",
+                    ClassFilterTemplate = "FullyQualifiedName~{className}"
+                },
+                TestDiscovery = new SuiteTestDiscoveryConfig
+                {
+                    TestRootPath = "tests/App.Tests",
+                    RequiredProjectPath = "tests/App.Tests/App.Tests.csproj",
+                    TestFileSuffix = "Tests.cs"
+                },
+                IsolationDimension = new IsolationDimensionConfig
+                {
+                    ExclusiveTagFilter = "Isolation=Physics",
+                    NotExclusiveTagFilter = "Isolation!=Physics",
+                    ExclusiveLabel = "Physics",
+                    ExclusiveParallelGroup = "core-pool",
+                    ExclusiveDedicatedCores = 2,
+                    SerialGroupSuite = "Server",
+                    NotSerialTagFilter = "Isolation!=Server"
+                },
+                LogicFullShards =
+                [
+                    new LogicShardConfig { Label = "Logic-Slow", Suites = ["SlowSuite"], ParallelPolicy = Enum_TestParallelPolicy.LogicFast },
+                    new LogicShardConfig { Label = "Logic-Fast", CatchAll = true, ParallelPolicy = Enum_TestParallelPolicy.LogicFast }
+                ],
+                SerialGroupShards =
+                [
+                    new SerialShardConfig { Label = "Server-1", Filter = "FullyQualifiedName~App.Tests.Server.Unit", ParallelPolicy = Enum_TestParallelPolicy.ServerSafe },
+                    new SerialShardConfig { Label = "Server-2", Filter = "FullyQualifiedName~App.Tests.Server.E2E", ParallelPolicy = Enum_TestParallelPolicy.ServerSafe }
+                ]
+            }
+        };
+
+        BoardProjectConfig boardCfg = new()
+        {
+            RepositoryRoot = repoDir,
+            VerifyCommands = ["@smart-test"],
+            SmartTest = smartTest
+        };
+
+        Dictionary<string, long> history = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["App.Tests.SlowSuite.HeavyOneTests"] = 40_000,
+            ["App.Tests.SlowSuite.HeavyTwoTests"] = 38_000,
+            ["App.Tests.FastSuite.FastOneTests"] = 500,
+            ["App.Tests.FastSuite.FastTwoTests"] = 500
+        };
+
+        TestUnitDiscoveryService.InvalidateCache();
+        SmartTestExpansionResult expanded = await SmartTestStepExpander.ExpandDetailedAsync(
+            ["@smart-test"],
+            repoDir,
+            boardCfg,
+            new StubProcessRunner(),
+            CancellationToken.None,
+            effectiveMaxCpuCoresOverride: 8,
+            totalLogicalProcessorsOverride: 16,
+            historicalSuiteDurationsMs: history);
+
+        Assert.Contains(expanded.Steps, s =>
+            s.ParallelPolicy == Enum_TestParallelPolicy.StrictSingleThread &&
+            s.Arguments is { Count: > 0 } args &&
+            args[^1].Contains("Isolation=Physics", StringComparison.Ordinal));
+
+        List<ExpandedVerifyStep> logicSteps = expanded.Steps
+            .Where(s => s.ParallelPolicy == Enum_TestParallelPolicy.LogicFast)
+            .ToList();
+        Assert.True(logicSteps.Count >= 2);
+        Assert.All(logicSteps, s =>
+        {
+            string filter = s.Arguments![^1];
+            Assert.Contains("Isolation!=Physics", filter);
+            Assert.Contains("Isolation!=Server", filter);
+            Assert.DoesNotContain("ServerHostTests", filter);
+        });
+
+        List<ExpandedVerifyStep> serverSteps = expanded.Steps
+            .Where(s => s.ParallelPolicy == Enum_TestParallelPolicy.ServerSafe)
+            .ToList();
+        Assert.Equal(2, serverSteps.Count);
+        Assert.All(serverSteps, s => Assert.StartsWith("serial-group-parallel", s.ParallelBatchId ?? string.Empty, StringComparison.Ordinal));
+    }
+
+    private sealed class StubProcessRunner : IProcessRunner
+    {
+        public Task<CommandExecutionResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = string.Empty });
+
+        public Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = string.Empty });
+    }
 }

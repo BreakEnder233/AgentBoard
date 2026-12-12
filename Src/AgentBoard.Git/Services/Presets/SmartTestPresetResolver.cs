@@ -110,7 +110,13 @@ public static class SmartTestPresetResolver
         bool usesSmartToken = config.VerifyCommands.Any(SmartTestStepExpander.IsSmartToken)
             || config.VerifyPresets.Values.Any(list => list.Any(SmartTestStepExpander.IsSmartToken));
 
-        if (usesSmartToken && config.SmartTest is null)
+        ISmartTestPresetProvider? autoDetected = config.SmartTest is null
+            && string.IsNullOrWhiteSpace(config.SmartTestConfigPath)
+            && config.AutoDetectSmartTestWhenUnconfigured
+            ? DetectProvider(config.RepositoryRoot)
+            : null;
+
+        if (usesSmartToken && config.SmartTest is null && autoDetected is null)
         {
             warnings.Add("验证命令包含 @smart-test，但未配置 smartTest 规则（将退化为全量单进程测试）。");
         }
@@ -131,13 +137,19 @@ public static class SmartTestPresetResolver
             ? "Error"
             : (warnings.Count > 0 ? "Warning" : "Healthy");
 
+        string? presetLabel = !string.IsNullOrWhiteSpace(config.SmartTest?.Preset)
+            ? config.SmartTest.Preset
+            : (autoDetected is not null ? $"{autoDetected.PresetId} (默认自动)" : null);
+        bool dynamicEnabled = config.SmartTest?.DynamicSharding?.Enabled
+            ?? (config.SmartTest?.SuiteSharding?.AutoDynamicLogicSharding ?? (autoDetected is not null));
+
         return new SmartTestConfigHealthSnapshot
         {
             ConfigSourcePath = configSourcePath,
             ExternalSmartTestPath = externalSmartTestPath,
             HotReloaded = hotReloaded,
-            Preset = config.SmartTest?.Preset,
-            DynamicShardingEnabled = config.SmartTest?.DynamicSharding?.Enabled ?? false,
+            Preset = presetLabel,
+            DynamicShardingEnabled = dynamicEnabled,
             ProfilingEnabled = config.EnableTestProfiling && (config.SmartTest?.Profiling?.Enabled ?? true),
             Status = status,
             Warnings = warnings.Distinct(StringComparer.OrdinalIgnoreCase).ToList()

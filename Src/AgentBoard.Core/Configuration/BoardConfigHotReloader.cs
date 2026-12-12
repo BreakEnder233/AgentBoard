@@ -222,6 +222,7 @@ public static class BoardConfigHotReloader
         {
             config.DefaultTestTarget,
             config.EnableTestProfiling,
+            config.AutoDetectSmartTestWhenUnconfigured,
             config.VerifyStepTimeoutSeconds,
             config.SetupCommandTimeoutSeconds,
             config.SmartTestConfigPath,
@@ -354,6 +355,7 @@ public static class BoardConfigHotReloader
         target.VerifyStepTimeoutSeconds = source.VerifyStepTimeoutSeconds;
         target.SetupCommandTimeoutSeconds = source.SetupCommandTimeoutSeconds;
         target.EnableTestProfiling = source.EnableTestProfiling;
+        target.AutoDetectSmartTestWhenUnconfigured = source.AutoDetectSmartTestWhenUnconfigured;
     }
 
     private sealed record CachedVerifyConfigEntry(

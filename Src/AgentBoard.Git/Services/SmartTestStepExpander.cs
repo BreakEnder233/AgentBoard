@@ -93,28 +93,47 @@ public static class SmartTestStepExpander
             }.WithDiagnostics(diagnostics);
         }
 
+        ISmartTestPresetProvider? autoDetectedProvider = null;
         if (effectiveConfig.SmartTest is null)
         {
-            List<ExpandedVerifyStep> fallbackSteps = BuildUnconfiguredSmartFallback(rawCommands, effectiveConfig);
-            diagnostics.Add(new Core.Models.TestDiagnosticItem
+            if (string.IsNullOrWhiteSpace(effectiveConfig.SmartTestConfigPath) &&
+                effectiveConfig.AutoDetectSmartTestWhenUnconfigured)
             {
-                Code = "SMART_TEST_UNCONFIGURED_FALLBACK",
-                Severity = "Warning",
-                Title = "智能测试规则未配置，已退化为全量测试",
-                Message = $"当前命令使用了 @smart-test，但仓库未配置 smartTest，已退化为针对 {effectiveConfig.DefaultTestTarget} 的单进程全量执行。",
-                Suggestion = "可在 .agentboard.json 中设置 smartTest.preset = \"auto\"，或通过「测试画像与分片」一键生成 SmartTest.json。"
+                autoDetectedProvider = SmartTestPresetResolver.DetectProvider(workingDirectory);
+            }
+
+            if (autoDetectedProvider is null)
+            {
+                List<ExpandedVerifyStep> fallbackSteps = BuildUnconfiguredSmartFallback(rawCommands, effectiveConfig);
+                diagnostics.Add(new TestDiagnosticItem
+                {
+                    Code = "SMART_TEST_UNCONFIGURED_FALLBACK",
+                    Severity = "Warning",
+                    Title = "智能测试规则未配置，已退化为全量测试",
+                    Message = $"当前命令使用了 @smart-test，但仓库未配置 smartTest，已退化为针对 {effectiveConfig.DefaultTestTarget} 的单进程全量执行。",
+                    Suggestion = "可在 .agentboard.json 中设置 smartTest.preset = \"auto\"，或通过「测试画像与分片」一键生成 SmartTest.json。"
+                });
+                return new SmartTestExpansionResult
+                {
+                    Steps = fallbackSteps,
+                    EffectiveConfig = effectiveConfig,
+                    UsedUnconfiguredFallback = true,
+                    TriggeredFullFallback = true,
+                    ConfigSourcePath = reloadResult.ConfigSourcePath,
+                    ExternalSmartTestPath = reloadResult.ExternalSmartTestPath,
+                    ConfigHotReloaded = reloadResult.HotReloaded,
+                    ModeSummary = "未配置 smartTest（全量回退）"
+                }.WithDiagnostics(diagnostics);
+            }
+
+            diagnostics.Add(new TestDiagnosticItem
+            {
+                Code = "SMART_TEST_AUTO_DETECTED",
+                Severity = "Info",
+                Title = $"已默认启用零配置智能测试预设（{autoDetectedProvider.PresetId}）",
+                Message = "当前仓库未配置 smartTest，已自动识别项目结构并启用影响面分片与并行核分配。",
+                Suggestion = "如需显式固定或关闭自动推导，可在 .agentboard.json 中配置 smartTestConfigPath 或设置 autoDetectSmartTestWhenUnconfigured: false。"
             });
-            return new SmartTestExpansionResult
-            {
-                Steps = fallbackSteps,
-                EffectiveConfig = effectiveConfig,
-                UsedUnconfiguredFallback = true,
-                TriggeredFullFallback = true,
-                ConfigSourcePath = reloadResult.ConfigSourcePath,
-                ExternalSmartTestPath = reloadResult.ExternalSmartTestPath,
-                ConfigHotReloaded = reloadResult.HotReloaded,
-                ModeSummary = "未配置 smartTest（全量回退）"
-            }.WithDiagnostics(diagnostics);
         }
 
         IReadOnlyList<string> changedPaths = await CollectChangedPathsAsync(
@@ -125,11 +144,12 @@ public static class SmartTestStepExpander
             vcsProvider,
             task).ConfigureAwait(false);
 
-        SmartTestConfig smartTest = effectiveConfig.SmartTest;
+        SmartTestConfig smartTest = effectiveConfig.SmartTest
+            ?? new SmartTestConfig { Preset = autoDetectedProvider!.PresetId };
         (smartTest, bool usedAutoPreset, string? appliedPresetId) = SmartTestPresetResolver.ResolveEffectiveSmartTest(
             workingDirectory,
             smartTest);
-        if (usedAutoPreset)
+        if (usedAutoPreset || effectiveConfig.SmartTest is null)
         {
             effectiveConfig = effectiveConfig.CloneShallow();
             effectiveConfig.SmartTest = smartTest;
@@ -154,20 +174,27 @@ public static class SmartTestStepExpander
             smartTest,
             effectiveConfig.NonCodeDocPatterns);
 
+        DynamicShardingConfig? effectiveDynamicCfg = ResolveEffectiveDynamicShardingConfig(
+            smartTest,
+            historicalSuiteDurationsMs);
+        SmartTestConfig smartTestForExpand = effectiveDynamicCfg is not null && !ReferenceEquals(effectiveDynamicCfg, smartTest.DynamicSharding)
+            ? CloneSmartTestWithDynamicSharding(smartTest, effectiveDynamicCfg)
+            : smartTest;
+
         IReadOnlyList<DiscoveredTestUnit>? discoveredUnits = null;
-        if (smartTest.DynamicSharding?.Enabled == true &&
-            smartTest.SuiteSharding is not null &&
+        if (smartTestForExpand.DynamicSharding?.Enabled == true &&
+            smartTestForExpand.SuiteSharding is not null &&
             (IsAnyFullToken(rawCommands) || scope.FallbackToFull || (scope.HasCoreTestImpact && scope.TestOnlyClassNames.Count == 0)))
         {
             discoveredUnits = await TestUnitDiscoveryService
-                .DiscoverUnitsAsync(workingDirectory, smartTest, processRunner, cancellationToken)
+                .DiscoverUnitsAsync(workingDirectory, smartTestForExpand, processRunner, cancellationToken)
                 .ConfigureAwait(false);
         }
 
         List<ExpandedVerifyStep> expanded = ExpandFromChangedPathsWithScope(
             rawCommands,
             scope,
-            smartTest,
+            smartTestForExpand,
             workingDirectory,
             effectiveCores,
             totalLogical,
@@ -200,6 +227,61 @@ public static class SmartTestStepExpander
                 ? $"自动预设 [{appliedPresetId}]（{expanded.Count} 步）"
                 : (scope.FallbackToFull ? "全量分片模式" : $"增量影响面模式（{expanded.Count} 步）")
         }.WithDiagnostics(diagnostics);
+    }
+
+    private static DynamicShardingConfig? ResolveEffectiveDynamicShardingConfig(
+        SmartTestConfig smartTest,
+        IReadOnlyDictionary<string, long>? historicalSuiteDurationsMs)
+    {
+        if (smartTest.SuiteSharding is null)
+        {
+            return smartTest.DynamicSharding?.Enabled == true ? smartTest.DynamicSharding : null;
+        }
+
+        if (smartTest.DynamicSharding is not null)
+        {
+            return smartTest.DynamicSharding.Enabled ? smartTest.DynamicSharding : null;
+        }
+
+        if (!smartTest.SuiteSharding.AutoDynamicLogicSharding)
+        {
+            return null;
+        }
+
+        bool singleOrNoExplicitLogic = smartTest.SuiteSharding.LogicFullShards.Count <= 1;
+        bool hasHistoricalTimings = historicalSuiteDurationsMs is { Count: >= 2 };
+        if (!singleOrNoExplicitLogic && !hasHistoricalTimings)
+        {
+            return null;
+        }
+
+        return new DynamicShardingConfig
+        {
+            Enabled = true,
+            ParallelGroup = string.IsNullOrWhiteSpace(smartTest.SuiteSharding.ParallelPairBatchId)
+                ? "auto-balanced-shards"
+                : smartTest.SuiteSharding.ParallelPairBatchId
+        };
+    }
+
+    private static SmartTestConfig CloneSmartTestWithDynamicSharding(SmartTestConfig source, DynamicShardingConfig dynamicCfg)
+    {
+        return new SmartTestConfig
+        {
+            Preset = source.Preset,
+            AutoParallelizeDeclarativeShards = source.AutoParallelizeDeclarativeShards,
+            Shards = source.Shards,
+            ZeroImpactPatterns = source.ZeroImpactPatterns,
+            FallbackFullPatterns = source.FallbackFullPatterns,
+            CommandPruneRules = source.CommandPruneRules,
+            ParallelBatchRule = source.ParallelBatchRule,
+            ParallelBatchRules = source.ParallelBatchRules,
+            FilterCommandTemplate = source.FilterCommandTemplate,
+            FallbackCommand = source.FallbackCommand,
+            SuiteSharding = source.SuiteSharding,
+            DynamicSharding = dynamicCfg,
+            Profiling = source.Profiling
+        };
     }
 
     private static bool IsAnyFullToken(IReadOnlyList<string> rawCommands) =>
@@ -498,6 +580,20 @@ public static class SmartTestStepExpander
                     shard.MaxCores,
                     shard.MinBudgetCoresForParallel));
             }
+        }
+
+        bool autoParallelizeDeclarative = smartTest.AutoParallelizeDeclarativeShards
+            && declarativeCandidates.Count >= 2
+            && declarativeCandidates.All(c => string.IsNullOrWhiteSpace(c.ParallelGroup));
+        if (autoParallelizeDeclarative)
+        {
+            declarativeCandidates = declarativeCandidates
+                .Select(c => c with
+                {
+                    ParallelGroup = "declarative-auto-parallel",
+                    MinBudgetCoresForParallel = c.MinBudgetCoresForParallel ?? 4
+                })
+                .ToList();
         }
 
         List<ExpandedVerifyStep> declarativeSteps = declarativeCandidates.Any(c => !string.IsNullOrWhiteSpace(c.ParallelGroup))

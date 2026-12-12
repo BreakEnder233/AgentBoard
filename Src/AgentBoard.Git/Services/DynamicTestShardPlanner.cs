@@ -37,11 +37,82 @@ public static class DynamicTestShardPlanner
         }
 
         SuiteRunnerConfig runner = suiteConfig.Runner;
+        IsolationDimensionConfig? iso = suiteConfig.IsolationDimension;
         List<ParallelShardCandidate> candidates = [];
         List<string> tagFilterExclusions = [];
         HashSet<DiscoveredTestUnit> claimedBySuiteBuckets = [];
 
-        // 1. 先处理配置的隔离桶（例如独占标签或服务端子网池）。
+        bool manualHandlesExclusive = iso is not null &&
+            !string.IsNullOrWhiteSpace(iso.ExclusiveTagFilter) &&
+            dynamicConfig.IsolationBuckets.Any(b =>
+                string.Equals(b.MatchFilter?.Trim(), iso.ExclusiveTagFilter.Trim(), StringComparison.OrdinalIgnoreCase));
+        bool manualHandlesSerial = iso is not null &&
+            !string.IsNullOrWhiteSpace(iso.SerialGroupSuite) &&
+            dynamicConfig.IsolationBuckets.Any(b =>
+                b.MatchSuitePatterns.Any(p => p.Contains(iso.SerialGroupSuite, StringComparison.OrdinalIgnoreCase)));
+
+        // 0. 自动继承 SuiteSharding.IsolationDimension 约束，确保物理独占标签与串行组绝不混入默认逻辑池。
+        if (iso is not null && !manualHandlesExclusive && !string.IsNullOrWhiteSpace(iso.ExclusiveTagFilter))
+        {
+            bool shouldRunExclusive = restrictToSuites is null ||
+                iso.ExclusiveBearingSuites.Count == 0 ||
+                restrictToSuites.Overlaps(iso.ExclusiveBearingSuites);
+            if (shouldRunExclusive)
+            {
+                string exclFilter = BuildScopedExclusiveFilter(iso, runner, restrictToSuites);
+                ExpandedVerifyStep exclStep = CoreTestShardPlanner.CreateSuiteStep(
+                    suiteConfig,
+                    iso.ExclusiveLabel,
+                    exclFilter,
+                    Enum_TestParallelPolicy.StrictSingleThread);
+                int dedicated = Math.Max(1, iso.ExclusiveDedicatedCores ?? suiteConfig.ExclusivePairDedicatedCores);
+                string exclGroup = !string.IsNullOrWhiteSpace(iso.ExclusiveParallelGroup)
+                    ? iso.ExclusiveParallelGroup!
+                    : dynamicConfig.ParallelGroup;
+                candidates.Add(new ParallelShardCandidate(
+                    exclStep,
+                    exclGroup,
+                    CoreWeight: 1,
+                    MinCores: dedicated,
+                    MaxCores: dedicated,
+                    MinBudgetCoresForParallel: suiteConfig.MinCoresForParallelPair));
+            }
+
+            string notExcl = !string.IsNullOrWhiteSpace(iso.NotExclusiveTagFilter)
+                ? iso.NotExclusiveTagFilter.Trim()
+                : NegateSimpleFilter(iso.ExclusiveTagFilter.Trim());
+            if (!string.IsNullOrWhiteSpace(notExcl))
+            {
+                tagFilterExclusions.Add(notExcl);
+            }
+        }
+
+        if (iso is not null && !manualHandlesSerial)
+        {
+            HashSet<string> excludedSuiteNames = new(iso.SerialBearingSuites, StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(iso.SerialGroupSuite))
+            {
+                excludedSuiteNames.Add(iso.SerialGroupSuite);
+            }
+
+            if (excludedSuiteNames.Count > 0)
+            {
+                foreach (DiscoveredTestUnit u in candidateUnits)
+                {
+                    if (!string.IsNullOrWhiteSpace(u.SuiteName) && excludedSuiteNames.Contains(u.SuiteName))
+                    {
+                        claimedBySuiteBuckets.Add(u);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(iso.NotSerialTagFilter))
+            {
+                tagFilterExclusions.Add(iso.NotSerialTagFilter.Trim());
+            }
+        }
+
+        // 1. 处理配置的自定义隔离桶。
         List<BucketExecutionPlan> bucketPlans = [];
         foreach (DynamicShardBucketRule bucket in dynamicConfig.IsolationBuckets)
         {
@@ -117,7 +188,7 @@ public static class DynamicTestShardPlanner
                     1,
                     Math.Max(1, dynamicConfig.MaxShards));
             string extraAnd = tagFilterExclusions.Count > 0
-                ? string.Join(runner.FilterAndJoiner, tagFilterExclusions)
+                ? string.Join(runner.FilterAndJoiner, tagFilterExclusions.Distinct(StringComparer.Ordinal))
                 : string.Empty;
 
             bucketPlans.Add(new BucketExecutionPlan(
@@ -169,10 +240,70 @@ public static class DynamicTestShardPlanner
             }
         }
 
+        // 4. 自动追加 SuiteSharding.SerialGroupShards（按 AutoParallelizeSerialGroupShards / ParallelGroup 调度）。
+        if (!manualHandlesSerial && suiteConfig.SerialGroupShards.Count > 0)
+        {
+            bool shouldRunSerialGroup = restrictToSuites is null
+                || (!string.IsNullOrWhiteSpace(iso?.SerialGroupSuite) && restrictToSuites.Contains(iso.SerialGroupSuite))
+                || iso?.SerialBearingSuites.Any(s => restrictToSuites.Contains(s)) == true;
+            if (shouldRunSerialGroup)
+            {
+                foreach (SerialShardConfig serialCfg in suiteConfig.SerialGroupShards)
+                {
+                    ExpandedVerifyStep serialStep = CoreTestShardPlanner.CreateSuiteStep(
+                        suiteConfig,
+                        serialCfg.Label,
+                        serialCfg.Filter,
+                        serialCfg.ParallelPolicy);
+                    string? group = !string.IsNullOrWhiteSpace(serialCfg.ParallelGroup)
+                        ? serialCfg.ParallelGroup
+                        : (suiteConfig.AutoParallelizeSerialGroupShards ? "serial-group-parallel" : null);
+                    int? minBudget = serialCfg.MinBudgetCoresForParallel ?? (group is not null ? suiteConfig.MinCoresForParallelPair : null);
+                    candidates.Add(new ParallelShardCandidate(
+                        serialStep,
+                        group,
+                        serialCfg.CoreWeight,
+                        serialCfg.MinCores,
+                        serialCfg.MaxCores,
+                        minBudget));
+                }
+            }
+        }
+
         return ParallelCoreBudgetAllocator.Allocate(
             candidates,
             budgetCores,
             suiteConfig.MaxParallelProcessesPerGroup);
+    }
+
+    private static string BuildScopedExclusiveFilter(
+        IsolationDimensionConfig iso,
+        SuiteRunnerConfig runner,
+        HashSet<string>? restrictToSuites)
+    {
+        if (restrictToSuites is null ||
+            restrictToSuites.Count == 0 ||
+            (iso.FullExclusiveTriggerSuites.Count > 0 &&
+             restrictToSuites.Any(s => iso.FullExclusiveTriggerSuites.Contains(s, StringComparer.OrdinalIgnoreCase))))
+        {
+            return iso.ExclusiveTagFilter;
+        }
+
+        List<string> matchedBearing = restrictToSuites
+            .Where(s => iso.ExclusiveBearingSuites.Contains(s, StringComparer.OrdinalIgnoreCase))
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (matchedBearing.Count == 0)
+        {
+            return iso.ExclusiveTagFilter;
+        }
+
+        string suiteOr = string.Join(
+            runner.FilterJoiner,
+            matchedBearing.Select(s => runner.SuiteFilterTemplate.Replace("{suite}", s, StringComparison.OrdinalIgnoreCase)));
+        return matchedBearing.Count > 1
+            ? $"({suiteOr}){runner.FilterAndJoiner}{iso.ExclusiveTagFilter}"
+            : $"{suiteOr}{runner.FilterAndJoiner}{iso.ExclusiveTagFilter}";
     }
 
     internal static List<(long EstMs, string Filter)> PackUnitsIntoBalancedBins(

@@ -783,7 +783,9 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         BoardProjectConfig cfg = reload.EffectiveConfig;
         bool usesSmartToken = cfg.VerifyCommands.Any(SmartTestStepExpander.IsSmartToken)
             || cfg.VerifyPresets.Values.Any(cmds => cmds.Any(SmartTestStepExpander.IsSmartToken));
-        if (usesSmartToken && cfg.SmartTest is null && string.IsNullOrWhiteSpace(cfg.SmartTestConfigPath))
+        bool canAutoDetect = cfg.AutoDetectSmartTestWhenUnconfigured
+            && SmartTestPresetResolver.DetectProvider(cfg.RepositoryRoot) is not null;
+        if (usesSmartToken && cfg.SmartTest is null && string.IsNullOrWhiteSpace(cfg.SmartTestConfigPath) && !canAutoDetect)
         {
             list.Add(new TestDiagnosticItem
             {

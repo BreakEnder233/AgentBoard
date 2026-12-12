@@ -8,6 +8,7 @@ namespace AgentBoard.Core.Configuration;
 public sealed class SmartTestConfig
 {
     public string? Preset { get; set; }
+    public bool AutoParallelizeDeclarativeShards { get; set; } = true;
     public List<DeclarativeTestShardConfig> Shards { get; set; } = [];
     public List<string> ZeroImpactPatterns { get; set; } = [];
     public List<string> FallbackFullPatterns { get; set; } = [];
@@ -70,7 +71,9 @@ public sealed class SuiteShardingConfig
     public string ParallelPairBatchId { get; set; } = "physics-and-logic";
     public int ExclusivePairStartOffset { get; set; } = 0;
     public int LogicPairStartOffset { get; set; } = 2;
-    public bool AutoParallelizeSerialGroupShards { get; set; } = false;
+    public bool AutoParallelizeLogicFullShards { get; set; } = true;
+    public bool AutoParallelizeSerialGroupShards { get; set; } = true;
+    public bool AutoDynamicLogicSharding { get; set; } = true;
     public int MaxParallelProcessesPerGroup { get; set; } = 0;
 }
 
@@ -157,7 +160,7 @@ public sealed class SerialShardConfig
 
 public sealed class DynamicShardingConfig
 {
-    public bool Enabled { get; set; }
+    public bool Enabled { get; set; } = true;
     public int TargetShardCount { get; set; }
     public int MaxShards { get; set; } = 4;
     public int MinCoresPerShard { get; set; } = 2;
