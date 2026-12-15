@@ -1,0 +1,135 @@
+schemaVersion: 1
+id: plan-review-implement
+name: 方案审查与隔离开发全流程
+description: 标准端到端工程工作流：只读调研 → 起草方案 → 独立方案审查循环 → 人工审批方案 → 懒隔离开发实现 → 托管测试与独立代码审查闭环 → 自动合并交付（冲突时修复并强制重验）。
+kind: workflow
+entry: explore
+maxTotalSteps: 60
+inputs:
+  planPath:
+    type: string
+    required: false
+    default: plan.md
+    description: 工单专属存储空间内的方案文档相对路径
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 托管测试验证预设（default / affected / fast）
+steps:
+  - id: explore
+    title: 只读调研与上下文整理
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: artifact
+    prompt: |
+      请以只读模式完成需求与代码边界调研（严禁修改仓库代码文件）。
+      工单：#{{task.id}} {{task.title}}
+      需求说明：
+      {{task.description}}
+
+      请将关键调研结论、涉及符号锚点与风险点整理到 `research.md`，为下一步起草实施方案提供准确依据。
+    outputs:
+      - path: research.md
+        required: false
+        role: research
+        description: 调研笔记与关键代码锚点
+    next: draft_plan
+
+  - id: draft_plan
+    title: 起草实施方案
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: plan
+    governanceBridge: submit_plan
+    prompt: |
+      基于调研结论（{{steps.explore.summary}}），在工单专属存储空间编写清晰、可落地的实施方案 `{{inputs.planPath}}`（严禁修改仓库代码）。
+      方案须包含：
+      1. 目标与非目标、架构/接口变更设计；
+      2. 精确的建议修改范围（ProposedScopes）；
+      3. 测试与回滚验证策略。
+    outputs:
+      - path: "{{inputs.planPath}}"
+        required: true
+        role: plan
+        description: 实施方案文档
+    next: plan_review
+
+  - id: plan_review
+    title: 独立方案审查循环
+    kind: subflow
+    uses: builtin:independent-review-loop
+    with:
+      artifact: "{{inputs.planPath}}"
+      criteria: 审查实施方案的完整性、模块边界、并发与异常安全、建议修改范围及测试验证覆盖
+    exits:
+      consensus: approve_plan
+      escalated: $escalate
+
+  - id: approve_plan
+    title: 人工审批实施方案
+    kind: approval
+    prompt: 请审阅已通过独立审查的实施方案 `{{inputs.planPath}}`，确认后将创建隔离工作区进入编码实现阶段。
+    artifactPaths:
+      - "{{inputs.planPath}}"
+    requireNoteOnReject: true
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onApprove: implement
+    onReject: revise_plan
+
+  - id: revise_plan
+    title: 按审批意见修订方案
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: plan
+    governanceBridge: update_plan
+    preserveProposedScopes: true
+    prompt: |
+      人工审批未通过，反馈意见：{{steps.approve_plan.summary}}
+      请据此更新 `{{inputs.planPath}}` 并保持 ProposedScopes 准确完整，完成后将重新进入独立方案审查循环。
+    next: plan_review
+
+  - id: implement
+    title: 隔离工作区编码实现
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: code
+    prompt: |
+      方案 `{{inputs.planPath}}` 已获批，当前已进入隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）。
+      请严格按照方案与批准修改范围完成编码实现及单元测试补充，完成后执行 git add / git commit 确保工作区干净。
+    next: verify_and_review
+
+  - id: verify_and_review
+    title: 托管验证与独立代码审查闭环
+    kind: subflow
+    uses: builtin:code-verify-review-loop
+    with:
+      verifyPreset: "{{inputs.verifyPreset}}"
+    exits:
+      passed: deliver
+      escalated: $escalate
+
+  - id: deliver
+    title: 串行合并队列交付
+    kind: deliver
+    mode: auto
+    summaryTemplate: "工作流 {{run.workflowId}} 已完成方案审查、隔离实现、托管验证与独立代码审查并交付。"
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onMergeFail: fix_merge_conflict
+
+  - id: fix_merge_conflict
+    title: 修复合并冲突并重验
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: code
+    prompt: |
+      交付合并失败（原因：{{steps.deliver.error}} / {{steps.deliver.summary}}）。
+      请在隔离工作区内解决与目标分支的冲突或回归问题并 git commit 保持工作区干净；完成后将强制重新执行托管测试与独立代码审查。
+    next: verify_and_review

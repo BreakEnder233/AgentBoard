@@ -1,0 +1,1320 @@
+using System.Security.Cryptography;
+using System.Text;
+
+namespace AgentBoard.Workflow.Dsl;
+
+public sealed record WorkflowSourceDocument(
+    string CanonicalRef,
+    string BareId,
+    WorkflowSourceLayer Layer,
+    string YamlContent,
+    string SourceSha256,
+    string? RootDirectory,
+    string? FilePath,
+    bool IsReadOnly);
+
+public sealed record WorkflowPromptFileResult(
+    bool Succeeded,
+    string? Content,
+    string? Sha256,
+    WorkflowDiagnostic? Error);
+
+public interface IWorkflowSourceResolver
+{
+    WorkflowSourceDocument? ResolveWorkflow(string workflowRef);
+    WorkflowPromptFileResult ResolvePromptFile(WorkflowSourceDocument ownerDocument, string promptFileRelativePath);
+}
+
+/// <summary>
+/// 编译期工作流展平器：将嵌套 subflow 展平为 &lt;instanceId&gt;/&lt;localStepId&gt;，执行递归环与 5 层深度拦截、
+/// 单遍 {{steps.&lt;local&gt;.*}} 重写、父变量隔离校验、promptFile 内联加载与源码指纹冻结。
+/// </summary>
+public sealed class WorkflowCompiler
+{
+    private readonly IWorkflowSourceResolver? _sourceResolver;
+
+    public WorkflowCompiler(IWorkflowSourceResolver? sourceResolver = null)
+    {
+        _sourceResolver = sourceResolver;
+    }
+
+    public WorkflowCompileResult Compile(WorkflowSourceDocument rootDocument, bool runValidator = true)
+    {
+        ArgumentNullException.ThrowIfNull(rootDocument);
+
+        List<WorkflowDiagnostic> diagnostics = [];
+        WorkflowParseResult parseResult = WorkflowYamlParser.Parse(rootDocument.YamlContent);
+        if (!parseResult.Succeeded || parseResult.Definition is null)
+        {
+            if (parseResult.Error is not null)
+            {
+                diagnostics.Add(parseResult.Error);
+            }
+
+            return new WorkflowCompileResult(false, null, diagnostics);
+        }
+
+        WorkflowDefinition rootDef = parseResult.Definition;
+        if (string.IsNullOrWhiteSpace(rootDef.Id))
+        {
+            rootDef.Id = rootDocument.BareId;
+        }
+        else if (!WorkflowLimits.IsValidBareWorkflowId(rootDef.Id))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_WORKFLOW_ID",
+                $"工作流 ID '{rootDef.Id}' 不符合白名单规则 {WorkflowLimits.BareWorkflowIdRegex()}。"));
+        }
+
+        int maxTotalSteps = rootDef.MaxTotalSteps ?? WorkflowLimits.DefaultMaxTotalSteps;
+        if (maxTotalSteps < 1 || maxTotalSteps > WorkflowLimits.MaxAllowedTotalSteps)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_MAX_TOTAL_STEPS",
+                $"maxTotalSteps 必须在 1..{WorkflowLimits.MaxAllowedTotalSteps} 之间，当前值：{maxTotalSteps}。"));
+        }
+
+        List<CompiledWorkflowStep> compiledSteps = [];
+        Dictionary<string, CompiledSubflowDomain> domains = new(StringComparer.Ordinal);
+        SortedDictionary<string, string> hashParts = new(StringComparer.Ordinal)
+        {
+            [$"workflow:{rootDocument.CanonicalRef}"] = rootDocument.SourceSha256
+        };
+        HashSet<string> activeSubflowStack = new(StringComparer.Ordinal)
+        {
+            rootDocument.CanonicalRef
+        };
+
+        string? resolvedEntry = FlattenDocument(
+            rootDocument,
+            rootDef,
+            instancePrefix: null,
+            parentDomainId: null,
+            subflowStack: [],
+            callerExitTargets: null,
+            depth: 0,
+            activeSubflowStack,
+            compiledSteps,
+            domains,
+            hashParts,
+            diagnostics);
+
+        if (diagnostics.Any(d => !d.IsWarning) || string.IsNullOrWhiteSpace(resolvedEntry))
+        {
+            return new WorkflowCompileResult(false, null, diagnostics);
+        }
+
+        string compositeSha256 = ComputeCompositeSha256(hashParts);
+        CompiledWorkflowGraph graph = new()
+        {
+            SchemaVersion = rootDef.SchemaVersion,
+            WorkflowId = rootDocument.CanonicalRef,
+            SourceLayer = rootDocument.Layer,
+            Name = string.IsNullOrWhiteSpace(rootDef.Name) ? rootDef.Id : rootDef.Name,
+            Description = rootDef.Description ?? string.Empty,
+            Kind = rootDef.Kind,
+            SourceSha256 = compositeSha256,
+            EntryStepId = resolvedEntry,
+            MaxTotalSteps = maxTotalSteps,
+            Inputs = new Dictionary<string, WorkflowInputSpec>(rootDef.Inputs, StringComparer.Ordinal),
+            Exits = [.. rootDef.Exits],
+            Steps = compiledSteps,
+            SubflowDomains = domains
+        };
+
+        if (runValidator)
+        {
+            IReadOnlyList<WorkflowDiagnostic> validationDiagnostics = WorkflowValidator.Validate(graph);
+            diagnostics.AddRange(validationDiagnostics);
+        }
+
+        bool succeeded = !diagnostics.Any(d => !d.IsWarning);
+        return new WorkflowCompileResult(succeeded, succeeded ? graph : null, diagnostics);
+    }
+
+    public WorkflowCompileResult CompileFromYaml(
+        string yamlContent,
+        string canonicalRef = "global:inline",
+        WorkflowSourceLayer layer = WorkflowSourceLayer.Global,
+        string? rootDirectory = null,
+        bool runValidator = true)
+    {
+        string bareId = StripLayerPrefix(canonicalRef);
+        string sha = ComputeSha256(yamlContent ?? string.Empty);
+        WorkflowSourceDocument doc = new(
+            canonicalRef,
+            bareId,
+            layer,
+            yamlContent ?? string.Empty,
+            sha,
+            rootDirectory,
+            FilePath: null,
+            IsReadOnly: layer == WorkflowSourceLayer.Builtin);
+        return Compile(doc, runValidator);
+    }
+
+    private string? FlattenDocument(
+        WorkflowSourceDocument document,
+        WorkflowDefinition def,
+        string? instancePrefix,
+        string? parentDomainId,
+        IReadOnlyList<string> subflowStack,
+        IReadOnlyDictionary<string, (string TargetStepId, bool CrossesParentExit, string? ParentExitName)>? callerExitTargets,
+        int depth,
+        HashSet<string> activeSubflowStack,
+        List<CompiledWorkflowStep> compiledSteps,
+        Dictionary<string, CompiledSubflowDomain> domains,
+        SortedDictionary<string, string> hashParts,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        string scopeLabel = instancePrefix ?? document.CanonicalRef;
+
+        if (def.Steps.Count == 0)
+        {
+            diagnostics.Add(new WorkflowDiagnostic("EMPTY_STEPS", $"工作流 '{scopeLabel}' 至少需要包含一个步骤。"));
+            return null;
+        }
+
+        HashSet<string> localStepIds = new(StringComparer.Ordinal);
+        Dictionary<string, WorkflowStepDefinition> localStepMap = new(StringComparer.Ordinal);
+        foreach (WorkflowStepDefinition step in def.Steps)
+        {
+            if (!WorkflowLimits.IsValidStepId(step.Id))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_STEP_ID",
+                    $"步骤 ID '{step.Id}' 无效（仅允许字母/数字/下划线/连字符且不能以符号开头）。",
+                    step.Id));
+                continue;
+            }
+
+            if (!localStepIds.Add(step.Id))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DUPLICATE_STEP_ID",
+                    $"工作流 '{scopeLabel}' 中存在重复的步骤 ID '{step.Id}'。",
+                    PrefixStepId(instancePrefix, step.Id)));
+                continue;
+            }
+
+            localStepMap[step.Id] = step;
+        }
+
+        HashSet<string> declaredExits = new(StringComparer.Ordinal);
+        if (def.Kind == WorkflowKind.Subflow)
+        {
+            foreach (string exitName in def.Exits)
+            {
+                if (!WorkflowLimits.IsValidStepId(exitName))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_SUBFLOW_EXIT",
+                        $"子流程 '{scopeLabel}' 声明了无效的出口名 '{exitName}'。"));
+                    continue;
+                }
+
+                if (localStepIds.Contains(exitName))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "EXIT_CONFLICTS_WITH_STEP",
+                        $"子流程 '{scopeLabel}' 的出口名 '{exitName}' 与本地步骤 ID 冲突。"));
+                    continue;
+                }
+
+                declaredExits.Add(exitName);
+            }
+        }
+        else if (def.Exits.Count > 0)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "WORKFLOW_EXITS_NOT_ALLOWED",
+                $"顶层 workflow '{scopeLabel}' 不应声明 subflow exits（仅 kind: subflow 可声明 exits）。"));
+        }
+
+        if (string.IsNullOrWhiteSpace(def.Entry) || !localStepMap.ContainsKey(def.Entry))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_ENTRY_STEP",
+                $"工作流 '{scopeLabel}' 的入口步骤 '{def.Entry}' 不存在。"));
+            return null;
+        }
+
+        // First pass: recursively compile any child subflows so we know their resolved entry step IDs
+        // Wait: to wire child subflow exits, we need target resolution for all sibling steps in this document!
+        // Because a step can target a sibling subflow step, we resolve subflow entry points in two phases:
+        // Phase A: flatten child subflows with placeholder exit mappings, or resolve entry IDs first!
+        // Even cleaner: resolve each subflow's entry step ID lazily/deterministically! Since a subflow's entry is always
+        // resolved from its own steps (and any nested subflow chain), we can first determine every local step's
+        // "entry target ID" by expanding child subflows, then wire all edges!
+        // To avoid circular subflow-exit-to-sibling-subflow issues, we collect unresolved edges per subflow exit and resolve after sibling entries are known.
+        Dictionary<string, string> localEntryResolution = new(StringComparer.Ordinal);
+        Dictionary<string, PendingSubflowInvocation> childSubflows = new(StringComparer.Ordinal);
+
+        foreach (WorkflowStepDefinition step in def.Steps)
+        {
+            if (step.Kind != WorkflowStepKind.Subflow)
+            {
+                localEntryResolution[step.Id] = PrefixStepId(instancePrefix, step.Id);
+            }
+            else
+            {
+                string childInstanceId = PrefixStepId(instancePrefix, step.Id);
+                PendingSubflowInvocation? pending = PrepareSubflowInvocation(
+                    document,
+                    def,
+                    step,
+                    childInstanceId,
+                    instancePrefix,
+                    localStepIds,
+                    depth + 1,
+                    activeSubflowStack,
+                    hashParts,
+                    diagnostics);
+                if (pending is not null)
+                {
+                    childSubflows[step.Id] = pending;
+                }
+            }
+        }
+
+        // Resolve entry IDs for child subflows (including nested subflow entry chains)
+        foreach ((string localId, PendingSubflowInvocation pending) in childSubflows)
+        {
+            string? childEntry = ResolveEntryStepIdForSubflow(pending, depth + 1, activeSubflowStack, diagnostics);
+            if (!string.IsNullOrWhiteSpace(childEntry))
+            {
+                localEntryResolution[localId] = childEntry;
+            }
+        }
+
+        if (diagnostics.Any(d => !d.IsWarning))
+        {
+            return null;
+        }
+
+        // Helper to resolve any local target within this document to a concrete compiled step ID or built-in terminal (or standalone subflow exit)
+        (string? TargetId, bool CrossesSubflowExit, string? ExitName) ResolveTarget(string rawTarget, string sourceCompiledId)
+        {
+            if (WorkflowTargets.IsBuiltinTerminal(rawTarget))
+            {
+                return (rawTarget, false, null);
+            }
+
+            if (localEntryResolution.TryGetValue(rawTarget, out string? resolvedLocal))
+            {
+                return (resolvedLocal, false, null);
+            }
+
+            if (def.Kind == WorkflowKind.Subflow && declaredExits.Contains(rawTarget))
+            {
+                if (callerExitTargets is not null)
+                {
+                    if (callerExitTargets.TryGetValue(rawTarget, out (string TargetStepId, bool CrossesParentExit, string? ParentExitName) mapped))
+                    {
+                        return (mapped.TargetStepId, true, rawTarget);
+                    }
+
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "UNMAPPED_SUBFLOW_EXIT",
+                        $"子流程 '{scopeLabel}' 的出口 '{rawTarget}' 未被父流程映射。",
+                        sourceCompiledId));
+                    return (null, true, rawTarget);
+                }
+
+                // Standalone subflow compilation: exit name stays as symbolic exit sink with CrossesSubflowExit=true
+                return ($"$exit:{rawTarget}", true, rawTarget);
+            }
+
+            diagnostics.Add(new WorkflowDiagnostic(
+                "UNKNOWN_TARGET_STEP",
+                $"步骤 '{sourceCompiledId}' 引用了不存在的目标 '{rawTarget}'。",
+                sourceCompiledId));
+            return (null, false, null);
+        }
+
+        // Now flatten all local concrete steps and child subflows in declaration order
+        List<string> domainStepIds = [];
+        foreach (WorkflowStepDefinition step in def.Steps)
+        {
+            if (step.Kind == WorkflowStepKind.Subflow)
+            {
+                if (!childSubflows.TryGetValue(step.Id, out PendingSubflowInvocation? pending))
+                {
+                    continue;
+                }
+
+                Dictionary<string, (string TargetStepId, bool CrossesParentExit, string? ParentExitName)> exitMap = new(StringComparer.Ordinal);
+                foreach ((string exitName, string rawTarget) in step.Exits)
+                {
+                    (string? resolvedTarget, bool crossesParent, string? parentExit) = ResolveTarget(rawTarget, pending.InstanceId);
+                    if (!string.IsNullOrWhiteSpace(resolvedTarget))
+                    {
+                        exitMap[exitName] = (resolvedTarget, crossesParent, parentExit);
+                    }
+                }
+
+                List<string> nextStack = [.. subflowStack, pending.InstanceId];
+                int beforeCount = compiledSteps.Count;
+                activeSubflowStack.Add(pending.SourceDocument.CanonicalRef);
+                string? flattenedEntry = FlattenDocument(
+                    pending.SourceDocument,
+                    pending.Definition,
+                    pending.InstanceId,
+                    parentDomainId: instancePrefix,
+                    subflowStack: nextStack,
+                    callerExitTargets: exitMap,
+                    depth: depth + 1,
+                    activeSubflowStack,
+                    compiledSteps,
+                    domains,
+                    hashParts,
+                    diagnostics);
+                activeSubflowStack.Remove(pending.SourceDocument.CanonicalRef);
+
+                List<string> childStepIds = compiledSteps.Skip(beforeCount).Select(s => s.Id).ToList();
+                domainStepIds.AddRange(childStepIds);
+
+                if (!string.IsNullOrWhiteSpace(flattenedEntry))
+                {
+                    domains[pending.InstanceId] = new CompiledSubflowDomain
+                    {
+                        DomainId = pending.InstanceId,
+                        ParentDomainId = instancePrefix,
+                        SubflowRef = pending.SourceDocument.CanonicalRef,
+                        EntryStepId = flattenedEntry,
+                        StepIds = childStepIds,
+                        InputBindings = pending.RewrittenWithBindings,
+                        ExitMappings = exitMap.ToDictionary(kv => kv.Key, kv => kv.Value.TargetStepId, StringComparer.Ordinal)
+                    };
+                }
+            }
+            else
+            {
+                CompiledWorkflowStep compiled = CompileConcreteStep(
+                    document,
+                    def,
+                    step,
+                    instancePrefix,
+                    subflowStack,
+                    localStepIds,
+                    ResolveTarget,
+                    hashParts,
+                    diagnostics);
+                compiledSteps.Add(compiled);
+                domainStepIds.Add(compiled.Id);
+            }
+        }
+
+        if (instancePrefix is null && def.Kind == WorkflowKind.Subflow)
+        {
+            // Standalone subflow also registers its own root domain for validator clarity
+            domains[document.BareId] = new CompiledSubflowDomain
+            {
+                DomainId = document.BareId,
+                ParentDomainId = null,
+                SubflowRef = document.CanonicalRef,
+                EntryStepId = localEntryResolution[def.Entry],
+                StepIds = domainStepIds,
+                InputBindings = new Dictionary<string, string>(StringComparer.Ordinal),
+                ExitMappings = declaredExits.ToDictionary(e => e, e => $"$exit:{e}", StringComparer.Ordinal)
+            };
+        }
+
+        return localEntryResolution.TryGetValue(def.Entry, out string? entryId) ? entryId : null;
+    }
+
+    private PendingSubflowInvocation? PrepareSubflowInvocation(
+        WorkflowSourceDocument callerDoc,
+        WorkflowDefinition callerDef,
+        WorkflowStepDefinition subflowStep,
+        string childInstanceId,
+        string? callerInstancePrefix,
+        HashSet<string> callerLocalStepIds,
+        int childDepth,
+        HashSet<string> activeSubflowStack,
+        SortedDictionary<string, string> hashParts,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (childDepth > WorkflowLimits.MaxSubflowDepth)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_DEPTH_EXCEEDED",
+                $"子流程调用 '{childInstanceId}' 超过最大嵌套深度限制（{WorkflowLimits.MaxSubflowDepth} 层）。",
+                childInstanceId));
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(subflowStep.Uses))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_USES_REQUIRED",
+                $"subflow 步骤 '{childInstanceId}' 必须声明 uses 引用目标。",
+                childInstanceId));
+            return null;
+        }
+
+        if (_sourceResolver is null)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_RESOLVER_MISSING",
+                $"无法解析子流程 '{subflowStep.Uses}'：未配置工作流源解析器。",
+                childInstanceId));
+            return null;
+        }
+
+        WorkflowSourceDocument? subflowDoc = _sourceResolver.ResolveWorkflow(subflowStep.Uses);
+        if (subflowDoc is null)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_NOT_FOUND",
+                $"subflow 步骤 '{childInstanceId}' 引用的子流程 '{subflowStep.Uses}' 不存在。",
+                childInstanceId));
+            return null;
+        }
+
+        if (activeSubflowStack.Contains(subflowDoc.CanonicalRef))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_RECURSION_DETECTED",
+                $"检测到子流程递归循环调用：'{subflowDoc.CanonicalRef}' 已在当前调用栈中。",
+                childInstanceId));
+            return null;
+        }
+
+        WorkflowParseResult parsedSubflow = WorkflowYamlParser.Parse(subflowDoc.YamlContent);
+        if (!parsedSubflow.Succeeded || parsedSubflow.Definition is null)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_PARSE_FAILED",
+                $"子流程 '{subflowDoc.CanonicalRef}' 解析失败：{parsedSubflow.Error?.Message}",
+                childInstanceId));
+            return null;
+        }
+
+        WorkflowDefinition subDef = parsedSubflow.Definition;
+        if (subDef.Kind != WorkflowKind.Subflow)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_WRONG_KIND",
+                $"subflow 步骤 '{childInstanceId}' 引用的 '{subflowDoc.CanonicalRef}' 必须声明 kind: subflow。",
+                childInstanceId));
+            return null;
+        }
+
+        hashParts[$"workflow:{subflowDoc.CanonicalRef}"] = subflowDoc.SourceSha256;
+
+        // Validate `with` inputs (unknown inputs & missing required inputs)
+        Dictionary<string, string> rewrittenWith = new(StringComparer.Ordinal);
+        foreach ((string key, string rawExpr) in subflowStep.With)
+        {
+            if (!subDef.Inputs.ContainsKey(key))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SUBFLOW_UNKNOWN_INPUT",
+                    $"subflow 步骤 '{childInstanceId}' 传入了子流程 '{subflowDoc.CanonicalRef}' 未声明的参数 '{key}'。",
+                    childInstanceId));
+                continue;
+            }
+
+            string rewritten = ValidateAndRewriteTemplate(
+                rawExpr,
+                callerDef,
+                callerInstancePrefix,
+                callerLocalStepIds,
+                childInstanceId,
+                diagnostics);
+            rewrittenWith[key] = rewritten;
+        }
+
+        foreach ((string inputName, WorkflowInputSpec spec) in subDef.Inputs)
+        {
+            if (!rewrittenWith.ContainsKey(inputName))
+            {
+                if (spec.Required && spec.Default is null)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "SUBFLOW_MISSING_REQUIRED_INPUT",
+                        $"subflow 步骤 '{childInstanceId}' 缺少必填参数 '{inputName}'。",
+                        childInstanceId));
+                }
+                else if (spec.Default is not null)
+                {
+                    rewrittenWith[inputName] = spec.Default;
+                }
+            }
+        }
+
+        // Validate `exits` mappings
+        HashSet<string> declaredExits = new(subDef.Exits, StringComparer.Ordinal);
+        foreach (string requiredExit in declaredExits)
+        {
+            if (!subflowStep.Exits.TryGetValue(requiredExit, out string? mapped) || string.IsNullOrWhiteSpace(mapped))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SUBFLOW_UNMAPPED_EXIT",
+                    $"subflow 步骤 '{childInstanceId}' 必须映射子流程 '{subflowDoc.CanonicalRef}' 声明的出口 '{requiredExit}'。",
+                    childInstanceId));
+            }
+        }
+
+        foreach (string providedExit in subflowStep.Exits.Keys)
+        {
+            if (!declaredExits.Contains(providedExit))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SUBFLOW_UNKNOWN_EXIT",
+                    $"subflow 步骤 '{childInstanceId}' 映射了子流程 '{subflowDoc.CanonicalRef}' 未声明的出口 '{providedExit}'。",
+                    childInstanceId));
+            }
+        }
+
+        // Reject unsupported fields on subflow step
+        if (!string.IsNullOrWhiteSpace(subflowStep.Next))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SUBFLOW_NEXT_NOT_ALLOWED",
+                $"subflow 步骤 '{childInstanceId}' 应通过 exits 映射出口，不可使用 next。",
+                childInstanceId));
+        }
+
+        return new PendingSubflowInvocation(childInstanceId, subflowDoc, subDef, rewrittenWith);
+    }
+
+    private string? ResolveEntryStepIdForSubflow(
+        PendingSubflowInvocation pending,
+        int depth,
+        HashSet<string> activeSubflowStack,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (depth > WorkflowLimits.MaxSubflowDepth)
+        {
+            return null;
+        }
+
+        WorkflowStepDefinition? entryStep = pending.Definition.Steps.FirstOrDefault(
+            s => string.Equals(s.Id, pending.Definition.Entry, StringComparison.Ordinal));
+        if (entryStep is null)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_ENTRY_STEP",
+                $"子流程 '{pending.SourceDocument.CanonicalRef}' 的入口步骤 '{pending.Definition.Entry}' 不存在。",
+                pending.InstanceId));
+            return null;
+        }
+
+        if (entryStep.Kind != WorkflowStepKind.Subflow)
+        {
+            return PrefixStepId(pending.InstanceId, entryStep.Id);
+        }
+
+        // Nested subflow as entry: follow down the chain
+        if (string.IsNullOrWhiteSpace(entryStep.Uses) || _sourceResolver is null)
+        {
+            return null;
+        }
+
+        WorkflowSourceDocument? nestedDoc = _sourceResolver.ResolveWorkflow(entryStep.Uses);
+        if (nestedDoc is null || activeSubflowStack.Contains(nestedDoc.CanonicalRef))
+        {
+            return null;
+        }
+
+        WorkflowParseResult parsed = WorkflowYamlParser.Parse(nestedDoc.YamlContent);
+        if (!parsed.Succeeded || parsed.Definition is null)
+        {
+            return null;
+        }
+
+        string nestedInstanceId = PrefixStepId(pending.InstanceId, entryStep.Id);
+        PendingSubflowInvocation nestedPending = new(nestedInstanceId, nestedDoc, parsed.Definition, new Dictionary<string, string>(StringComparer.Ordinal));
+        activeSubflowStack.Add(pending.SourceDocument.CanonicalRef);
+        string? resolved = ResolveEntryStepIdForSubflow(nestedPending, depth + 1, activeSubflowStack, diagnostics);
+        activeSubflowStack.Remove(pending.SourceDocument.CanonicalRef);
+        return resolved;
+    }
+
+    private CompiledWorkflowStep CompileConcreteStep(
+        WorkflowSourceDocument document,
+        WorkflowDefinition def,
+        WorkflowStepDefinition step,
+        string? instancePrefix,
+        IReadOnlyList<string> subflowStack,
+        HashSet<string> localStepIds,
+        Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
+        SortedDictionary<string, string> hashParts,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        string compiledId = PrefixStepId(instancePrefix, step.Id);
+        string? domainId = instancePrefix ?? (def.Kind == WorkflowKind.Subflow ? document.BareId : null);
+
+        // Resolve prompt + promptFile
+        string? rawPrompt = step.Prompt;
+        if (!string.IsNullOrWhiteSpace(step.PromptFile))
+        {
+            if (_sourceResolver is null)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "PROMPT_FILE_RESOLVER_MISSING",
+                    $"步骤 '{compiledId}' 引用了 promptFile '{step.PromptFile}'，但未配置解析器。",
+                    compiledId));
+            }
+            else
+            {
+                WorkflowPromptFileResult promptResult = _sourceResolver.ResolvePromptFile(document, step.PromptFile);
+                if (!promptResult.Succeeded || promptResult.Content is null)
+                {
+                    diagnostics.Add(promptResult.Error ?? new WorkflowDiagnostic(
+                        "PROMPT_FILE_ERROR",
+                        $"无法加载 promptFile '{step.PromptFile}'。",
+                        compiledId));
+                }
+                else
+                {
+                    hashParts[$"prompt:{document.CanonicalRef}:{step.PromptFile}"] = promptResult.Sha256 ?? ComputeSha256(promptResult.Content);
+                    rawPrompt = string.IsNullOrWhiteSpace(rawPrompt)
+                        ? promptResult.Content
+                        : $"{promptResult.Content}\n\n{rawPrompt}";
+                }
+            }
+        }
+
+        // Validate loop bounds syntax
+        bool hasBoundedLoopConfig = false;
+        string? resolvedOnMaxIterations = null;
+        bool onMaxCrossesExit = false;
+        string? onMaxExitName = null;
+
+        if (step.MaxIterations.HasValue)
+        {
+            if (step.MaxIterations.Value < WorkflowLimits.MinMaxIterations || step.MaxIterations.Value > WorkflowLimits.MaxMaxIterations)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_MAX_ITERATIONS",
+                    $"步骤 '{compiledId}' 的 maxIterations 必须在 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 之间，当前值：{step.MaxIterations.Value}。",
+                    compiledId));
+            }
+
+            if (string.IsNullOrWhiteSpace(step.OnMaxIterations))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "MISSING_ON_MAX_ITERATIONS",
+                    $"步骤 '{compiledId}' 声明了 maxIterations={step.MaxIterations.Value}，必须同时声明合法的 onMaxIterations 目标。",
+                    compiledId));
+            }
+            else
+            {
+                (resolvedOnMaxIterations, onMaxCrossesExit, onMaxExitName) = resolveTarget(step.OnMaxIterations, compiledId);
+                if (!string.IsNullOrWhiteSpace(resolvedOnMaxIterations))
+                {
+                    hasBoundedLoopConfig = step.MaxIterations.Value is >= WorkflowLimits.MinMaxIterations and <= WorkflowLimits.MaxMaxIterations;
+                }
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(step.OnMaxIterations))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "ORPHAN_ON_MAX_ITERATIONS",
+                $"步骤 '{compiledId}' 声明了 onMaxIterations 但未声明 maxIterations。",
+                compiledId));
+        }
+
+        // Parse VerifyMode / DeliverMode
+        WorkflowVerifyMode? verifyMode = step.VerifyMode;
+        WorkflowDeliverMode? deliverMode = step.DeliverMode;
+        if (!string.IsNullOrWhiteSpace(step.Mode))
+        {
+            if (step.Kind == WorkflowStepKind.Verify)
+            {
+                if (TryParseVerifyMode(step.Mode, out WorkflowVerifyMode parsedVerify))
+                {
+                    verifyMode = parsedVerify;
+                }
+                else
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_VERIFY_MODE",
+                        $"verify 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：test_queue, command, check。",
+                        compiledId));
+                }
+            }
+            else if (step.Kind == WorkflowStepKind.Deliver)
+            {
+                if (TryParseDeliverMode(step.Mode, out WorkflowDeliverMode parsedDeliver))
+                {
+                    deliverMode = parsedDeliver;
+                }
+                else
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_DELIVER_MODE",
+                        $"deliver 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：auto, merge_queue, branch_only, complete。",
+                        compiledId));
+                }
+            }
+            else
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "UNEXPECTED_MODE_FIELD",
+                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 mode 字段。",
+                    compiledId));
+            }
+        }
+
+        // Rewrite templates (except verify(command) which forbids templates completely and is checked directly)
+        string? rewrittenPrompt = rawPrompt is not null
+            ? ValidateAndRewriteTemplate(rawPrompt, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : null;
+
+        List<WorkflowArtifactSpec> rewrittenOutputs = step.Outputs.Select(o => new WorkflowArtifactSpec
+        {
+            Path = ValidateAndRewriteTemplate(o.Path, def, instancePrefix, localStepIds, compiledId, diagnostics),
+            Required = o.Required,
+            Role = o.Role,
+            Description = o.Description
+        }).ToList();
+
+        List<string> rewrittenArtifactPaths = step.ArtifactPaths
+            .Select(p => ValidateAndRewriteTemplate(p, def, instancePrefix, localStepIds, compiledId, diagnostics))
+            .ToList();
+
+        string? rewrittenVerifyPreset = step.VerifyPreset is not null
+            ? ValidateAndRewriteTemplate(step.VerifyPreset, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : def.Defaults?.VerifyPreset;
+        string? rewrittenTestTarget = step.TestTarget is not null
+            ? ValidateAndRewriteTemplate(step.TestTarget, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : null;
+        string? rewrittenFilter = step.Filter is not null
+            ? ValidateAndRewriteTemplate(step.Filter, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : null;
+        string? rewrittenSummaryTemplate = step.SummaryTemplate is not null
+            ? ValidateAndRewriteTemplate(step.SummaryTemplate, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : null;
+        string? rewrittenWalkthroughPath = step.WalkthroughPath is not null
+            ? ValidateAndRewriteTemplate(step.WalkthroughPath, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : null;
+
+        WorkflowCheckSpec? rewrittenCheck = null;
+        if (step.Check is not null)
+        {
+            rewrittenCheck = new WorkflowCheckSpec
+            {
+                ArtifactPath = step.Check.ArtifactPath is not null
+                    ? ValidateAndRewriteTemplate(step.Check.ArtifactPath, def, instancePrefix, localStepIds, compiledId, diagnostics)
+                    : null,
+                VerdictField = step.Check.VerdictField,
+                PassValues = [.. step.Check.PassValues],
+                FailValues = [.. step.Check.FailValues],
+                Expression = step.Check.Expression is not null
+                    ? ValidateAndRewriteTemplate(step.Check.Expression, def, instancePrefix, localStepIds, compiledId, diagnostics)
+                    : null,
+                RequireCleanCandidate = step.Check.RequireCleanCandidate,
+                RequireCandidateMatch = step.Check.RequireCandidateMatch
+            };
+        }
+
+        CompiledWorkflowStep compiled = new()
+        {
+            Id = compiledId,
+            LocalStepId = step.Id,
+            Title = step.Title,
+            Description = step.Description,
+            Kind = step.Kind,
+            SourceWorkflowId = document.CanonicalRef,
+            SubflowInstanceId = instancePrefix,
+            SubflowDomainId = domainId,
+            SubflowStack = [.. subflowStack],
+            MaxIterations = step.MaxIterations,
+            OnMaxIterations = resolvedOnMaxIterations,
+            Workspace = step.Workspace ?? def.Defaults?.Workspace ?? WorkflowWorkspaceMode.Inherit,
+            Session = step.Session ?? def.Defaults?.Session ?? WorkflowSessionMode.Reuse,
+            SessionLocalFallback = step.SessionLocalFallback ?? def.Defaults?.SessionLocalFallback ?? WorkflowSessionLocalFallback.SameSession,
+            Adapter = step.Adapter ?? def.Defaults?.Adapter,
+            Model = step.Model ?? def.Defaults?.Model,
+            Prompt = rewrittenPrompt,
+            EvidenceKind = step.EvidenceKind ?? WorkflowEvidenceKind.None,
+            GovernanceBridge = step.GovernanceBridge ?? WorkflowGovernanceBridge.None,
+            PreserveProposedScopes = step.PreserveProposedScopes,
+            Outputs = rewrittenOutputs,
+            ArtifactPaths = rewrittenArtifactPaths,
+            RequireNoteOnReject = step.RequireNoteOnReject,
+            VerifyMode = verifyMode,
+            VerifyPreset = rewrittenVerifyPreset,
+            TestTarget = rewrittenTestTarget,
+            Filter = rewrittenFilter,
+            Command = step.Command,
+            Executable = step.Executable,
+            Args = [.. step.Args],
+            WorkingDirectory = step.WorkingDirectory,
+            TimeoutSeconds = step.TimeoutSeconds,
+            RequireCleanCandidate = step.RequireCleanCandidate ?? (verifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command),
+            Check = rewrittenCheck,
+            DeliverMode = deliverMode,
+            SummaryTemplate = rewrittenSummaryTemplate,
+            WalkthroughPath = rewrittenWalkthroughPath
+        };
+
+        // Wire outgoing edges according to step kind
+        switch (step.Kind)
+        {
+            case WorkflowStepKind.Agent:
+                if (!string.IsNullOrWhiteSpace(step.OnPass) || !string.IsNullOrWhiteSpace(step.OnFail)
+                    || !string.IsNullOrWhiteSpace(step.OnApprove) || !string.IsNullOrWhiteSpace(step.OnReject)
+                    || !string.IsNullOrWhiteSpace(step.OnMergeFail) || step.Branches.Count > 0)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "AGENT_BRANCHES_FORBIDDEN",
+                        $"agent 步骤 '{compiledId}' 不允许声明分支（仅允许单向 next）。",
+                        compiledId));
+                }
+
+                if (string.IsNullOrWhiteSpace(step.Next))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "AGENT_NEXT_REQUIRED",
+                        $"agent 步骤 '{compiledId}' 不能作为终结节点，必须声明单向 next。",
+                        compiledId));
+                }
+                else
+                {
+                    (string? nextTarget, bool crossesExit, string? exitName) = resolveTarget(step.Next, compiledId);
+                    if (!string.IsNullOrWhiteSpace(nextTarget))
+                    {
+                        compiled.Next = nextTarget;
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = nextTarget,
+                            Kind = WorkflowEdgeKind.Next,
+                            IsLoopEdge = false,
+                            IsBoundedLoopEdge = false,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
+                    }
+                }
+                break;
+
+            case WorkflowStepKind.Approval:
+                if (string.IsNullOrWhiteSpace(step.OnApprove))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "APPROVAL_ON_APPROVE_REQUIRED",
+                        $"approval 步骤 '{compiledId}' 必须声明 onApprove。",
+                        compiledId));
+                }
+                else
+                {
+                    (string? approveTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnApprove, compiledId);
+                    if (!string.IsNullOrWhiteSpace(approveTarget))
+                    {
+                        compiled.OnApprove = approveTarget;
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = approveTarget,
+                            Kind = WorkflowEdgeKind.OnApprove,
+                            IsLoopEdge = false,
+                            IsBoundedLoopEdge = false,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(step.OnReject))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "APPROVAL_ON_REJECT_REQUIRED",
+                        $"approval 步骤 '{compiledId}' 必须声明 onReject。",
+                        compiledId));
+                }
+                else
+                {
+                    (string? rejectTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnReject, compiledId);
+                    if (!string.IsNullOrWhiteSpace(rejectTarget))
+                    {
+                        compiled.OnReject = rejectTarget;
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = rejectTarget,
+                            Kind = WorkflowEdgeKind.OnReject,
+                            IsLoopEdge = true,
+                            IsBoundedLoopEdge = hasBoundedLoopConfig,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
+                    }
+                }
+                break;
+
+            case WorkflowStepKind.Verify:
+                if (!verifyMode.HasValue)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "VERIFY_MODE_REQUIRED",
+                        $"verify 步骤 '{compiledId}' 必须声明 mode（test_queue | command | check）。",
+                        compiledId));
+                }
+
+                if (string.IsNullOrWhiteSpace(step.OnPass))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "VERIFY_ON_PASS_REQUIRED",
+                        $"verify 步骤 '{compiledId}' 必须声明 onPass。",
+                        compiledId));
+                }
+                else
+                {
+                    (string? passTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnPass, compiledId);
+                    if (!string.IsNullOrWhiteSpace(passTarget))
+                    {
+                        compiled.OnPass = passTarget;
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = passTarget,
+                            Kind = WorkflowEdgeKind.OnPass,
+                            IsLoopEdge = false,
+                            IsBoundedLoopEdge = false,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(step.OnFail))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "VERIFY_ON_FAIL_REQUIRED",
+                        $"verify 步骤 '{compiledId}' 必须声明 onFail。",
+                        compiledId));
+                }
+                else
+                {
+                    (string? failTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnFail, compiledId);
+                    if (!string.IsNullOrWhiteSpace(failTarget))
+                    {
+                        compiled.OnFail = failTarget;
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = failTarget,
+                            Kind = WorkflowEdgeKind.OnFail,
+                            IsLoopEdge = true,
+                            IsBoundedLoopEdge = hasBoundedLoopConfig,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
+                    }
+                }
+                break;
+
+            case WorkflowStepKind.Decision:
+                if (step.Branches.Count == 0)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "DECISION_BRANCHES_REQUIRED",
+                        $"decision 步骤 '{compiledId}' 至少需要声明一个结构化分支。",
+                        compiledId));
+                }
+
+                HashSet<string> branchNames = new(StringComparer.OrdinalIgnoreCase);
+                foreach (WorkflowDecisionBranch branch in step.Branches)
+                {
+                    if (string.IsNullOrWhiteSpace(branch.Name))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DECISION_BRANCH_NAME_REQUIRED",
+                            $"decision 步骤 '{compiledId}' 存在空名称的分支。",
+                            compiledId));
+                        continue;
+                    }
+
+                    if (!branchNames.Add(branch.Name))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DECISION_DUPLICATE_BRANCH",
+                            $"decision 步骤 '{compiledId}' 存在重复分支名 '{branch.Name}'。",
+                            compiledId));
+                        continue;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(branch.Target))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DECISION_BRANCH_TARGET_REQUIRED",
+                            $"decision 步骤 '{compiledId}' 的分支 '{branch.Name}' 必须声明 target。",
+                            compiledId));
+                        continue;
+                    }
+
+                    (string? branchTarget, bool crossesExit, string? exitName) = resolveTarget(branch.Target, compiledId);
+                    if (!string.IsNullOrWhiteSpace(branchTarget))
+                    {
+                        bool countsTowardLoop = branch.EffectiveCountsTowardLoop;
+                        compiled.Branches.Add(new WorkflowDecisionBranch
+                        {
+                            Name = branch.Name,
+                            Target = branchTarget,
+                            Role = branch.Role,
+                            CountsTowardLoop = countsTowardLoop,
+                            Description = branch.Description
+                        });
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = branchTarget,
+                            Kind = WorkflowEdgeKind.DecisionBranch,
+                            BranchName = branch.Name,
+                            DecisionRole = branch.Role,
+                            IsLoopEdge = countsTowardLoop,
+                            IsBoundedLoopEdge = countsTowardLoop && hasBoundedLoopConfig,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
+                    }
+                }
+                break;
+
+            case WorkflowStepKind.Deliver:
+                if (!deliverMode.HasValue)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "DELIVER_MODE_REQUIRED",
+                        $"deliver 步骤 '{compiledId}' 必须声明 mode（auto | merge_queue | branch_only | complete）。",
+                        compiledId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(step.Next))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "DELIVER_NEXT_NOT_ALLOWED",
+                        $"deliver 步骤 '{compiledId}' 是正常终结节点，不允许声明 next。",
+                        compiledId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(step.OnMergeFail))
+                {
+                    if (deliverMode is WorkflowDeliverMode.Complete or WorkflowDeliverMode.BranchOnly)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DELIVER_ON_MERGE_FAIL_INVALID_MODE",
+                            $"deliver 步骤 '{compiledId}' 的 mode={deliverMode} 不支持 onMergeFail（仅 auto / merge_queue 支持）。",
+                            compiledId));
+                    }
+                    else
+                    {
+                        (string? mergeFailTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnMergeFail, compiledId);
+                        if (!string.IsNullOrWhiteSpace(mergeFailTarget))
+                        {
+                            compiled.OnMergeFail = mergeFailTarget;
+                            compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                            {
+                                FromStepId = compiledId,
+                                ToStepId = mergeFailTarget,
+                                Kind = WorkflowEdgeKind.OnMergeFail,
+                                IsLoopEdge = true,
+                                IsBoundedLoopEdge = hasBoundedLoopConfig,
+                                CrossesSubflowExit = crossesExit,
+                                SourceSubflowExit = exitName
+                            });
+                        }
+                    }
+                }
+                break;
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolvedOnMaxIterations))
+        {
+            compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+            {
+                FromStepId = compiledId,
+                ToStepId = resolvedOnMaxIterations,
+                Kind = WorkflowEdgeKind.OnMaxIterations,
+                IsLoopEdge = false,
+                IsBoundedLoopEdge = false,
+                CrossesSubflowExit = onMaxCrossesExit,
+                SourceSubflowExit = onMaxExitName
+            });
+        }
+
+        return compiled;
+    }
+
+    private static string ValidateAndRewriteTemplate(
+        string template,
+        WorkflowDefinition definingDoc,
+        string? instancePrefix,
+        HashSet<string> localStepIds,
+        string ownerStepId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(template);
+        foreach (WorkflowTemplateToken token in tokens)
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNCLOSED",
+                    $"步骤 '{ownerStepId}' 中存在未闭合的模板占位符 '{{{{{token.Expression}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_EMPTY",
+                    $"步骤 '{ownerStepId}' 中存在空的模板占位符 '{{{{}}}}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (WorkflowTemplateRenderer.KnownBuiltinVariables.Contains(token.Expression))
+            {
+                continue;
+            }
+
+            if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                string inputName = token.Expression["inputs.".Length..];
+                if (string.IsNullOrWhiteSpace(inputName) || !definingDoc.Inputs.ContainsKey(inputName))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNDECLARED_INPUT",
+                        $"步骤 '{ownerStepId}' 引用了当前流程未声明的输入变量 '{{{{{token.Expression}}}}}'（子流程禁止读取未通过 with 显式传入的父变量）。",
+                        ownerStepId));
+                }
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                string remainder = token.Expression["steps.".Length..];
+                int dotIndex = remainder.IndexOf('.');
+                if (dotIndex <= 0 || dotIndex >= remainder.Length - 1)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_INVALID_STEP_REF",
+                        $"步骤 '{ownerStepId}' 的步骤变量引用 '{{{{{token.Expression}}}}}' 格式无效，应为 steps.<stepId>.<field>。",
+                        ownerStepId));
+                    continue;
+                }
+
+                string refStepId = remainder[..dotIndex];
+                // Allow referencing a step inside a local subflow via <localSubflow>/<nestedStep> ONLY if the root segment is a local step!
+                int slashIndex = refStepId.IndexOf('/');
+                string rootLocalStep = slashIndex >= 0 ? refStepId[..slashIndex] : refStepId;
+                if (!localStepIds.Contains(rootLocalStep))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNDECLARED_STEP",
+                        $"步骤 '{ownerStepId}' 引用了不属于当前作用域的步骤变量 '{{{{{token.Expression}}}}}'。",
+                        ownerStepId));
+                }
+                continue;
+            }
+
+            diagnostics.Add(new WorkflowDiagnostic(
+                "TEMPLATE_UNKNOWN_VARIABLE",
+                $"步骤 '{ownerStepId}' 引用了未识别的模板变量 '{{{{{token.Expression}}}}}'。",
+                ownerStepId));
+        }
+
+        if (string.IsNullOrEmpty(instancePrefix))
+        {
+            return template;
+        }
+
+        // Single-pass rewrite of {{steps.<local>.*}} -> {{steps.<instancePrefix>/<local>.*}}
+        return WorkflowTemplateRenderer.RewritePlaceholders(template, expr =>
+        {
+            if (expr.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                string remainder = expr["steps.".Length..];
+                return $"steps.{instancePrefix}/{remainder}";
+            }
+
+            return expr;
+        });
+    }
+
+    private static bool TryParseVerifyMode(string value, out WorkflowVerifyMode mode)
+    {
+        switch (value.Trim().ToLowerInvariant())
+        {
+            case "test_queue":
+            case "testqueue":
+                mode = WorkflowVerifyMode.TestQueue;
+                return true;
+            case "command":
+                mode = WorkflowVerifyMode.Command;
+                return true;
+            case "check":
+                mode = WorkflowVerifyMode.Check;
+                return true;
+            default:
+                mode = default;
+                return false;
+        }
+    }
+
+    private static bool TryParseDeliverMode(string value, out WorkflowDeliverMode mode)
+    {
+        switch (value.Trim().ToLowerInvariant())
+        {
+            case "auto":
+                mode = WorkflowDeliverMode.Auto;
+                return true;
+            case "merge_queue":
+            case "mergequeue":
+                mode = WorkflowDeliverMode.MergeQueue;
+                return true;
+            case "branch_only":
+            case "branchonly":
+                mode = WorkflowDeliverMode.BranchOnly;
+                return true;
+            case "complete":
+                mode = WorkflowDeliverMode.Complete;
+                return true;
+            default:
+                mode = default;
+                return false;
+        }
+    }
+
+    private static string PrefixStepId(string? prefix, string localId)
+    {
+        return string.IsNullOrEmpty(prefix) ? localId : $"{prefix}/{localId}";
+    }
+
+    private static string StripLayerPrefix(string workflowRef)
+    {
+        int colon = workflowRef.IndexOf(':');
+        return colon >= 0 ? workflowRef[(colon + 1)..] : workflowRef;
+    }
+
+    public static string ComputeSha256(string content)
+    {
+        byte[] bytes = SHA256.HashData(Encoding.UTF8.GetBytes(content));
+        return Convert.ToHexStringLower(bytes);
+    }
+
+    private static string ComputeCompositeSha256(SortedDictionary<string, string> parts)
+    {
+        StringBuilder sb = new();
+        foreach ((string key, string hash) in parts)
+        {
+            sb.Append(key).Append('=').Append(hash).Append('\n');
+        }
+
+        return ComputeSha256(sb.ToString());
+    }
+
+    private sealed record PendingSubflowInvocation(
+        string InstanceId,
+        WorkflowSourceDocument SourceDocument,
+        WorkflowDefinition Definition,
+        Dictionary<string, string> RewrittenWithBindings);
+}

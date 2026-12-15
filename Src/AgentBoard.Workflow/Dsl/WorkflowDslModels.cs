@@ -1,0 +1,294 @@
+using System.Text.RegularExpressions;
+
+namespace AgentBoard.Workflow.Dsl;
+
+public static partial class WorkflowLimits
+{
+    public const int MaxYamlBytes = 256 * 1024;
+    public const int MaxYamlEvents = 20_000;
+    public const int MaxYamlNestingDepth = 32;
+    public const int DefaultMaxTotalSteps = 50;
+    public const int MaxAllowedTotalSteps = 200;
+    public const int MaxSubflowDepth = 5;
+    public const int MinMaxIterations = 1;
+    public const int MaxMaxIterations = 50;
+
+    [GeneratedRegex("^[a-z0-9][a-z0-9/_-]{0,95}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
+    public static partial Regex BareWorkflowIdRegex();
+
+    [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
+    public static partial Regex StepIdRegex();
+
+    public static bool IsValidBareWorkflowId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return false;
+        }
+
+        if (!BareWorkflowIdRegex().IsMatch(id))
+        {
+            return false;
+        }
+
+        if (id.StartsWith('/') || id.EndsWith('/') || id.Contains("//", StringComparison.Ordinal) || id.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    public static bool IsValidStepId(string? stepId)
+    {
+        return !string.IsNullOrWhiteSpace(stepId) && StepIdRegex().IsMatch(stepId);
+    }
+}
+
+public static class WorkflowTargets
+{
+    public const string Escalate = "$escalate";
+    public const string Fail = "$fail";
+
+    public static bool IsBuiltinTerminal(string? target)
+    {
+        return string.Equals(target, Escalate, StringComparison.Ordinal)
+            || string.Equals(target, Fail, StringComparison.Ordinal);
+    }
+}
+
+public enum WorkflowKind
+{
+    Workflow = 0,
+    Subflow = 1
+}
+
+public enum WorkflowSourceLayer
+{
+    Builtin = 0,
+    Global = 1,
+    Repo = 2
+}
+
+public enum WorkflowSaveScope
+{
+    Global = 0,
+    Repo = 1,
+    TaskWorktree = 2
+}
+
+public enum WorkflowStepKind
+{
+    Agent = 0,
+    Approval = 1,
+    Verify = 2,
+    Decision = 3,
+    Deliver = 4,
+    Subflow = 5
+}
+
+public enum WorkflowWorkspaceMode
+{
+    Inherit = 0,
+    ReadOnly = 1,
+    Isolated = 2
+}
+
+public enum WorkflowSessionMode
+{
+    Reuse = 0,
+    Fresh = 1
+}
+
+public enum WorkflowSessionLocalFallback
+{
+    SameSession = 0,
+    Subagent = 1,
+    Error = 2
+}
+
+public enum WorkflowVerifyMode
+{
+    TestQueue = 0,
+    Command = 1,
+    Check = 2
+}
+
+public enum WorkflowDeliverMode
+{
+    Auto = 0,
+    MergeQueue = 1,
+    BranchOnly = 2,
+    Complete = 3
+}
+
+public enum WorkflowDecisionRole
+{
+    Pass = 0,
+    Fail = 1,
+    Escalate = 2
+}
+
+public enum WorkflowEvidenceKind
+{
+    None = 0,
+    Plan = 1,
+    Review = 2,
+    Code = 3,
+    Walkthrough = 4,
+    Artifact = 5
+}
+
+public enum WorkflowGovernanceBridge
+{
+    None = 0,
+    SubmitPlan = 1,
+    UpdatePlan = 2,
+    RecordReview = 3,
+    RecordParentAudit = 4
+}
+
+public enum WorkflowEdgeKind
+{
+    Next = 0,
+    OnApprove = 1,
+    OnReject = 2,
+    OnPass = 3,
+    OnFail = 4,
+    DecisionBranch = 5,
+    OnMergeFail = 6,
+    OnMaxIterations = 7
+}
+
+public sealed class WorkflowDefinition
+{
+    public int SchemaVersion { get; set; } = 1;
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public WorkflowKind Kind { get; set; } = WorkflowKind.Workflow;
+    public string Entry { get; set; } = string.Empty;
+    public int? MaxTotalSteps { get; set; }
+    public Dictionary<string, WorkflowInputSpec> Inputs { get; set; } = new(StringComparer.Ordinal);
+    public List<string> Exits { get; set; } = [];
+    public WorkflowDefaultsSpec? Defaults { get; set; }
+    public List<WorkflowStepDefinition> Steps { get; set; } = [];
+}
+
+public sealed class WorkflowInputSpec
+{
+    public string Type { get; set; } = "string";
+    public bool Required { get; set; }
+    public string? Default { get; set; }
+    public string? Description { get; set; }
+}
+
+public sealed class WorkflowDefaultsSpec
+{
+    public string? Adapter { get; set; }
+    public string? Model { get; set; }
+    public WorkflowWorkspaceMode? Workspace { get; set; }
+    public WorkflowSessionMode? Session { get; set; }
+    public WorkflowSessionLocalFallback? SessionLocalFallback { get; set; }
+    public string? VerifyPreset { get; set; }
+}
+
+public sealed class WorkflowArtifactSpec
+{
+    public string Path { get; set; } = string.Empty;
+    public bool Required { get; set; } = true;
+    public string? Role { get; set; }
+    public string? Description { get; set; }
+}
+
+public sealed class WorkflowCheckSpec
+{
+    public string? ArtifactPath { get; set; }
+    public string? VerdictField { get; set; }
+    public List<string> PassValues { get; set; } = [];
+    public List<string> FailValues { get; set; } = [];
+    public string? Expression { get; set; }
+    public bool RequireCleanCandidate { get; set; }
+    public bool RequireCandidateMatch { get; set; }
+}
+
+public sealed class WorkflowDecisionBranch
+{
+    public string Name { get; set; } = string.Empty;
+    public string Target { get; set; } = string.Empty;
+    public WorkflowDecisionRole Role { get; set; } = WorkflowDecisionRole.Pass;
+    public bool? CountsTowardLoop { get; set; }
+    public string? Description { get; set; }
+
+    public bool EffectiveCountsTowardLoop => CountsTowardLoop ?? (Role == WorkflowDecisionRole.Fail);
+}
+
+public sealed class WorkflowStepDefinition
+{
+    public string Id { get; set; } = string.Empty;
+    public string? Title { get; set; }
+    public WorkflowStepKind Kind { get; set; } = WorkflowStepKind.Agent;
+    public string? Description { get; set; }
+
+    // Loop bounds
+    public int? MaxIterations { get; set; }
+    public string? OnMaxIterations { get; set; }
+
+    // Agent fields
+    public WorkflowWorkspaceMode? Workspace { get; set; }
+    public WorkflowSessionMode? Session { get; set; }
+    public WorkflowSessionLocalFallback? SessionLocalFallback { get; set; }
+    public string? Adapter { get; set; }
+    public string? Model { get; set; }
+    public string? Prompt { get; set; }
+    public string? PromptFile { get; set; }
+    public WorkflowEvidenceKind? EvidenceKind { get; set; }
+    public WorkflowGovernanceBridge? GovernanceBridge { get; set; }
+    public bool PreserveProposedScopes { get; set; }
+    public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
+    public string? Next { get; set; }
+
+    // Approval fields
+    public List<string> ArtifactPaths { get; set; } = [];
+    public string? OnApprove { get; set; }
+    public string? OnReject { get; set; }
+    public bool RequireNoteOnReject { get; set; }
+
+    // Verify / Deliver shared 'mode' field (parsed according to Kind)
+    public string? Mode { get; set; }
+
+    // Verify fields
+    public WorkflowVerifyMode? VerifyMode { get; set; }
+    public string? VerifyPreset { get; set; }
+    public string? TestTarget { get; set; }
+    public string? Filter { get; set; }
+    public string? Command { get; set; }
+    public string? Executable { get; set; }
+    public List<string> Args { get; set; } = [];
+    public string? WorkingDirectory { get; set; }
+    public int? TimeoutSeconds { get; set; }
+    public bool? RequireCleanCandidate { get; set; }
+    public WorkflowCheckSpec? Check { get; set; }
+    public string? OnPass { get; set; }
+    public string? OnFail { get; set; }
+
+    // Decision fields
+    public List<WorkflowDecisionBranch> Branches { get; set; } = [];
+
+    // Deliver fields
+    public WorkflowDeliverMode? DeliverMode { get; set; }
+    public string? SummaryTemplate { get; set; }
+    public string? WalkthroughPath { get; set; }
+    public string? OnMergeFail { get; set; }
+
+    // Subflow fields
+    public string? Uses { get; set; }
+    public Dictionary<string, string> With { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> Exits { get; set; } = new(StringComparer.Ordinal);
+}
+
+public sealed record WorkflowDiagnostic(
+    string Code,
+    string Message,
+    string? StepId = null,
+    bool IsWarning = false);

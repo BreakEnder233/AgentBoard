@@ -1,0 +1,106 @@
+schemaVersion: 1
+id: code-verify-review-loop
+name: 代码验证与独立审查闭环
+description: 先通过托管测试队列验证干净候选版本，再由独立新会话审查同一候选版本并桥接 record_review；若审查要求修改则修复后强制回流 run_tests，保证 verifiedFingerprint == reviewedFingerprint == currentFingerprint 且工作区干净。
+kind: subflow
+entry: run_tests
+maxTotalSteps: 40
+inputs:
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 托管测试预设（default / affected / fast）
+  criteria:
+    type: string
+    required: false
+    default: 审查代码改动正确性、边界条件、并发锁序、测试覆盖、作用域合规与技术债
+    description: 代码审查准则
+exits:
+  - passed
+  - escalated
+steps:
+  - id: run_tests
+    title: 托管构建与测试验证
+    kind: verify
+    mode: test_queue
+    verifyPreset: "{{inputs.verifyPreset}}"
+    requireCleanCandidate: true
+    maxIterations: 4
+    onMaxIterations: escalated
+    onPass: review
+    onFail: fix_tests
+
+  - id: fix_tests
+    title: 修复测试或构建问题
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: code
+    prompt: |
+      托管构建/测试未通过（第 {{steps.run_tests.globalAttempt}} 次）：
+      {{steps.run_tests.summary}}
+
+      请在隔离工作区内修复根因并 git commit 保持工作区干净，然后重新进入托管测试验证。
+    next: run_tests
+
+  - id: review
+    title: 独立代码审查（Candidate）
+    kind: agent
+    workspace: isolated
+    session: fresh
+    sessionLocalFallback: subagent
+    evidenceKind: review
+    governanceBridge: record_review
+    prompt: |
+      你正在对已通过托管测试的干净候选版本（Candidate 指纹：`{{steps.run_tests.candidateFingerprint}}`）执行第 {{step.globalAttempt}} 轮独立代码审查。
+      {{harness.auditSubagentGuidance}}
+
+      审查准则：{{inputs.criteria}}
+
+      要求：
+      1. 严禁在审查步骤修改代码文件（必须保持工作区干净且 Candidate 指纹不变）；
+      2. 将审查报告写入运行存储目录下的 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md`；
+      3. 报告中必须包含明确裁决行：`Verdict: PASS` 或 `Verdict: NEEDS_CHANGES`。
+    outputs:
+      - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md
+        required: true
+        role: review
+        description: 针对当前已验证 Candidate 的独立代码审查报告
+    next: verdict_gate
+
+  - id: verdict_gate
+    title: 审查与候选指纹一致性门禁
+    kind: verify
+    mode: check
+    check:
+      artifactPath: reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md
+      verdictField: verdict
+      passValues:
+        - pass
+        - passed
+        - consensus
+        - approved
+      failValues:
+        - fail
+        - failed
+        - needs_changes
+        - rejected
+      requireCleanCandidate: true
+      requireCandidateMatch: true
+    maxIterations: 3
+    onMaxIterations: escalated
+    onPass: passed
+    onFail: fix_review
+
+  - id: fix_review
+    title: 修复代码审查问题并重测
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: code
+    prompt: |
+      独立代码审查未通过或候选指纹失效（裁决摘要：{{steps.verdict_gate.summary}}）。
+      请阅读审查报告 `reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md`，在隔离工作区内完成修复并 git commit 保持工作区干净。
+      修复完成后流程将强制回流托管测试队列重新验证并重新审查。
+    next: run_tests

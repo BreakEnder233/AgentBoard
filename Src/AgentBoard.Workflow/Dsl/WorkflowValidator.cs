@@ -1,0 +1,594 @@
+namespace AgentBoard.Workflow.Dsl;
+
+/// <summary>
+/// 严格图论静态校验器：
+/// 1. agent 无分支、无终结；deliver 为唯一合法正常终结；
+/// 2. decision 全部入边须来自 verify 或 agent(evidenceKind: review)；
+/// 3. verify(mode: command) 禁止任何 {{...}} 模板插值且须为静态命令或无 Shell 可执行文件 + 静态参数；
+/// 4. 有界环静态校验：子流程域 D 内有界循环出边严禁指向 subflow 出口（须闭合在同域 D 内），
+///    剔除显式声明有限 maxIterations(1..50) + onMaxIterations 的循环出边后，剩余无界子图 G_unbounded 经 Kahn 拓扑排序必须严格无环（DAG）；
+/// 5. 验证后结束校验：从 verify.onFail / decision(role: fail) / deliver.onMergeFail 到代码交付型 deliver(auto|merge_queue|branch_only) 必须重经代码验证节点 verify(test_queue|command)。
+/// </summary>
+public static class WorkflowValidator
+{
+    public static IReadOnlyList<WorkflowDiagnostic> Validate(CompiledWorkflowGraph graph)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        List<WorkflowDiagnostic> diagnostics = [];
+
+        if (graph.Steps.Count == 0)
+        {
+            diagnostics.Add(new WorkflowDiagnostic("EMPTY_GRAPH", "编译后的工作流不包含任何步骤。"));
+            return diagnostics;
+        }
+
+        if (graph.MaxTotalSteps < 1 || graph.MaxTotalSteps > WorkflowLimits.MaxAllowedTotalSteps)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_MAX_TOTAL_STEPS",
+                $"maxTotalSteps 必须在 1..{WorkflowLimits.MaxAllowedTotalSteps} 之间。"));
+        }
+
+        Dictionary<string, CompiledWorkflowStep> stepMap = new(StringComparer.Ordinal);
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (!stepMap.TryAdd(step.Id, step))
+            {
+                diagnostics.Add(new WorkflowDiagnostic("DUPLICATE_COMPILED_STEP", $"编译图存在重复步骤 ID '{step.Id}'。", step.Id));
+            }
+        }
+
+        if (!stepMap.ContainsKey(graph.EntryStepId))
+        {
+            diagnostics.Add(new WorkflowDiagnostic("INVALID_ENTRY_STEP", $"入口步骤 '{graph.EntryStepId}' 不存在。"));
+            return diagnostics;
+        }
+
+        ValidateStepSemantics(graph, stepMap, diagnostics);
+        ValidateReachabilityAndTermination(graph, stepMap, diagnostics);
+        ValidateDecisionIncomingEdges(graph, stepMap, diagnostics);
+        ValidateSubflowDomainLoopClosure(graph, stepMap, diagnostics);
+        ValidateUnboundedSubgraphIsDag(graph, stepMap, diagnostics);
+        ValidatePostVerificationDeliveryReachability(graph, stepMap, diagnostics);
+
+        return diagnostics;
+    }
+
+    private static void ValidateStepSemantics(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (step.MaxIterations.HasValue)
+            {
+                if (step.MaxIterations.Value < WorkflowLimits.MinMaxIterations || step.MaxIterations.Value > WorkflowLimits.MaxMaxIterations)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_MAX_ITERATIONS",
+                        $"步骤 '{step.Id}' 的 maxIterations 必须在 {WorkflowLimits.MinMaxIterations}..{WorkflowLimits.MaxMaxIterations} 之间。",
+                        step.Id));
+                }
+
+                if (string.IsNullOrWhiteSpace(step.OnMaxIterations))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "MISSING_ON_MAX_ITERATIONS",
+                        $"步骤 '{step.Id}' 声明了 maxIterations 但缺少 onMaxIterations。",
+                        step.Id));
+                }
+            }
+
+            switch (step.Kind)
+            {
+                case WorkflowStepKind.Agent:
+                    if (string.IsNullOrWhiteSpace(step.Next))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "AGENT_NEXT_REQUIRED",
+                            $"agent 步骤 '{step.Id}' 必须具有单向 next（不可作为终结节点）。",
+                            step.Id));
+                    }
+                    else if (WorkflowTargets.IsBuiltinTerminal(step.Next))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "AGENT_TERMINAL_FORBIDDEN",
+                            $"agent 步骤 '{step.Id}' 不可直接指向终结目标 '{step.Next}'（agent 无终结语义）。",
+                            step.Id));
+                    }
+
+                    if (step.OutgoingEdges.Count != 1 || step.OutgoingEdges[0].Kind != WorkflowEdgeKind.Next)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "AGENT_SINGLE_NEXT_ONLY",
+                            $"agent 步骤 '{step.Id}' 仅允许单条 next 出边。",
+                            step.Id));
+                    }
+                    break;
+
+                case WorkflowStepKind.Verify:
+                    ValidateVerifyStep(step, diagnostics);
+                    break;
+
+                case WorkflowStepKind.Decision:
+                    if (step.Branches.Count == 0)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DECISION_BRANCHES_REQUIRED",
+                            $"decision 步骤 '{step.Id}' 至少需要声明一个分支。",
+                            step.Id));
+                    }
+                    break;
+
+                case WorkflowStepKind.Deliver:
+                    if (!step.DeliverMode.HasValue)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DELIVER_MODE_REQUIRED",
+                            $"deliver 步骤 '{step.Id}' 必须声明 mode。",
+                            step.Id));
+                    }
+                    break;
+            }
+
+            // Validate every outgoing edge target exists
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (!IsValidGraphTarget(edge.ToStepId, graph, stepMap))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "UNKNOWN_EDGE_TARGET",
+                        $"步骤 '{step.Id}' 的出边 ({edge.Kind}) 指向不存在的目标 '{edge.ToStepId}'。",
+                        step.Id));
+                }
+            }
+        }
+    }
+
+    private static void ValidateVerifyStep(CompiledWorkflowStep step, List<WorkflowDiagnostic> diagnostics)
+    {
+        if (!step.VerifyMode.HasValue)
+        {
+            diagnostics.Add(new WorkflowDiagnostic("VERIFY_MODE_REQUIRED", $"verify 步骤 '{step.Id}' 缺少 mode。", step.Id));
+            return;
+        }
+
+        if (step.VerifyMode == WorkflowVerifyMode.Command)
+        {
+            bool hasCommand = !string.IsNullOrWhiteSpace(step.Command);
+            bool hasExecutable = !string.IsNullOrWhiteSpace(step.Executable);
+
+            if (!hasCommand && !hasExecutable)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_COMMAND_EMPTY",
+                    $"verify(mode: command) 步骤 '{step.Id}' 必须提供静态 command 或无 Shell executable。",
+                    step.Id));
+            }
+            else if (hasCommand && hasExecutable)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_COMMAND_AMBIGUOUS",
+                    $"verify(mode: command) 步骤 '{step.Id}' 不能同时声明 command 与 executable。",
+                    step.Id));
+            }
+
+            if (hasCommand && step.Args.Count > 0)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_COMMAND_ARGS_CONFLICT",
+                    $"verify(mode: command) 步骤 '{step.Id}' 使用 command 时不应同时声明 args（args 仅配合 executable 使用）。",
+                    step.Id));
+            }
+
+            if (WorkflowTemplateRenderer.ContainsTemplateToken(step.Command))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_COMMAND_INTERPOLATION_FORBIDDEN",
+                    $"verify(mode: command) 步骤 '{step.Id}' 的 command 严禁包含任何 '{{{{...}}}}' 模板插值。",
+                    step.Id));
+            }
+
+            if (WorkflowTemplateRenderer.ContainsTemplateToken(step.Executable))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_COMMAND_INTERPOLATION_FORBIDDEN",
+                    $"verify(mode: command) 步骤 '{step.Id}' 的 executable 严禁包含任何 '{{{{...}}}}' 模板插值。",
+                    step.Id));
+            }
+
+            if (WorkflowTemplateRenderer.ContainsTemplateToken(step.WorkingDirectory))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_COMMAND_INTERPOLATION_FORBIDDEN",
+                    $"verify(mode: command) 步骤 '{step.Id}' 的 workingDirectory 严禁包含任何 '{{{{...}}}}' 模板插值。",
+                    step.Id));
+            }
+
+            for (int i = 0; i < step.Args.Count; i++)
+            {
+                if (WorkflowTemplateRenderer.ContainsTemplateToken(step.Args[i]))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "VERIFY_COMMAND_INTERPOLATION_FORBIDDEN",
+                        $"verify(mode: command) 步骤 '{step.Id}' 的 args[{i}] 严禁包含任何 '{{{{...}}}}' 模板插值。",
+                        step.Id));
+                }
+            }
+        }
+        else if (step.VerifyMode == WorkflowVerifyMode.Check)
+        {
+            if (step.Check is null
+                || (string.IsNullOrWhiteSpace(step.Check.ArtifactPath)
+                    && string.IsNullOrWhiteSpace(step.Check.Expression)
+                    && string.IsNullOrWhiteSpace(step.Check.VerdictField)))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_CHECK_SPEC_REQUIRED",
+                    $"verify(mode: check) 步骤 '{step.Id}' 必须配置 check 规则（artifactPath / verdictField / expression 至少一项）。",
+                    step.Id));
+            }
+        }
+    }
+
+    private static void ValidateReachabilityAndTermination(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        HashSet<string> visited = new(StringComparer.Ordinal);
+        Queue<string> queue = new();
+        visited.Add(graph.EntryStepId);
+        queue.Enqueue(graph.EntryStepId);
+
+        while (queue.Count > 0)
+        {
+            string currentId = queue.Dequeue();
+            if (!stepMap.TryGetValue(currentId, out CompiledWorkflowStep? current))
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in current.OutgoingEdges)
+            {
+                if (stepMap.ContainsKey(edge.ToStepId) && visited.Add(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (!visited.Contains(step.Id))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "UNREACHABLE_STEP",
+                    $"步骤 '{step.Id}' 从入口 '{graph.EntryStepId}' 不可达。",
+                    step.Id));
+            }
+        }
+
+        if (graph.Kind == WorkflowKind.Workflow)
+        {
+            bool hasReachableDeliver = graph.Steps.Any(s => s.Kind == WorkflowStepKind.Deliver && visited.Contains(s.Id));
+            if (!hasReachableDeliver)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DELIVER_STEP_REQUIRED",
+                    "顶层 workflow 必须至少包含一个可达的 deliver 步骤作为合法正常终结节点。"));
+            }
+        }
+    }
+
+    private static void ValidateDecisionIncomingEdges(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        Dictionary<string, List<CompiledWorkflowStep>> incomingSources = new(StringComparer.Ordinal);
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (!stepMap.ContainsKey(edge.ToStepId))
+                {
+                    continue;
+                }
+
+                if (!incomingSources.TryGetValue(edge.ToStepId, out List<CompiledWorkflowStep>? list))
+                {
+                    list = [];
+                    incomingSources[edge.ToStepId] = list;
+                }
+
+                list.Add(step);
+            }
+        }
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (step.Kind != WorkflowStepKind.Decision)
+            {
+                continue;
+            }
+
+            if (string.Equals(step.Id, graph.EntryStepId, StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DECISION_CANNOT_BE_ENTRY",
+                    $"decision 步骤 '{step.Id}' 不能作为流程入口（全部入边必须来自 verify 或 agent(evidenceKind: review)）。",
+                    step.Id));
+            }
+
+            if (!incomingSources.TryGetValue(step.Id, out List<CompiledWorkflowStep>? sources) || sources.Count == 0)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DECISION_REQUIRES_EVIDENCE_PREDECESSOR",
+                    $"decision 步骤 '{step.Id}' 缺少来自 verify 或 agent(evidenceKind: review) 的入边。",
+                    step.Id));
+                continue;
+            }
+
+            foreach (CompiledWorkflowStep source in sources)
+            {
+                bool isValidPredecessor = source.Kind == WorkflowStepKind.Verify
+                    || (source.Kind == WorkflowStepKind.Agent && source.EvidenceKind == WorkflowEvidenceKind.Review);
+                if (!isValidPredecessor)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "DECISION_INVALID_INCOMING_EDGE",
+                        $"decision 步骤 '{step.Id}' 存在非法入边：来自步骤 '{source.Id}'（类型 {source.Kind}，evidenceKind={source.EvidenceKind}）。decision 全部入边须来自 verify 或 agent(evidenceKind: review)。",
+                        step.Id));
+                }
+            }
+        }
+    }
+
+    private static void ValidateSubflowDomainLoopClosure(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (string.IsNullOrEmpty(step.SubflowDomainId))
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (!edge.IsBoundedLoopEdge)
+                {
+                    continue;
+                }
+
+                if (edge.CrossesSubflowExit)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "BOUNDED_LOOP_CROSSES_SUBFLOW_EXIT",
+                        $"子流程域 '{step.SubflowDomainId}' 内的有界循环出边 '{step.Id} -> {edge.ToStepId}'（{edge.Kind}）严禁指向 subflow 出口，必须闭合在同域 '{step.SubflowDomainId}' 内。",
+                        step.Id));
+                    continue;
+                }
+
+                if (WorkflowTargets.IsBuiltinTerminal(edge.ToStepId) || edge.ToStepId.StartsWith("$exit:", StringComparison.Ordinal))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "BOUNDED_LOOP_EXITS_DOMAIN",
+                        $"子流程域 '{step.SubflowDomainId}' 内的有界循环出边 '{step.Id} -> {edge.ToStepId}' 必须闭合在同域 '{step.SubflowDomainId}' 内。",
+                        step.Id));
+                    continue;
+                }
+
+                if (stepMap.TryGetValue(edge.ToStepId, out CompiledWorkflowStep? targetStep)
+                    && !IsInsideDomain(targetStep, step.SubflowDomainId))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "BOUNDED_LOOP_EXITS_DOMAIN",
+                        $"子流程域 '{step.SubflowDomainId}' 内的有界循环出边 '{step.Id} -> {edge.ToStepId}' 越出了所属子流程域。",
+                        step.Id));
+                }
+            }
+        }
+    }
+
+    private static bool IsInsideDomain(CompiledWorkflowStep targetStep, string domainId)
+    {
+        if (string.Equals(targetStep.SubflowDomainId, domainId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return targetStep.SubflowStack.Any(d => string.Equals(d, domainId, StringComparison.Ordinal));
+    }
+
+    private static void ValidateUnboundedSubgraphIsDag(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        Dictionary<string, int> inDegree = new(StringComparer.Ordinal);
+        Dictionary<string, List<string>> adjacency = new(StringComparer.Ordinal);
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            inDegree[step.Id] = 0;
+            adjacency[step.Id] = [];
+        }
+
+        // Build G_unbounded: include ALL edges EXCEPT explicitly bounded loop edges
+        // (i.e., loop edges on steps with valid finite maxIterations 1..50 AND valid onMaxIterations).
+        // NOTE: onMaxIterations edges and subflow exit edges STAY in G_unbounded!
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (edge.IsBoundedLoopEdge)
+                {
+                    continue;
+                }
+
+                if (!stepMap.ContainsKey(edge.ToStepId))
+                {
+                    continue;
+                }
+
+                adjacency[step.Id].Add(edge.ToStepId);
+                inDegree[edge.ToStepId]++;
+            }
+        }
+
+        Queue<string> zeroInDegree = new();
+        foreach ((string stepId, int deg) in inDegree)
+        {
+            if (deg == 0)
+            {
+                zeroInDegree.Enqueue(stepId);
+            }
+        }
+
+        int visitedCount = 0;
+        while (zeroInDegree.Count > 0)
+        {
+            string u = zeroInDegree.Dequeue();
+            visitedCount++;
+
+            foreach (string v in adjacency[u])
+            {
+                inDegree[v]--;
+                if (inDegree[v] == 0)
+                {
+                    zeroInDegree.Enqueue(v);
+                }
+            }
+        }
+
+        if (visitedCount < graph.Steps.Count)
+        {
+            List<string> cycleNodes = inDegree
+                .Where(kv => kv.Value > 0)
+                .Select(kv => kv.Key)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToList();
+            diagnostics.Add(new WorkflowDiagnostic(
+                "UNBOUNDED_CYCLE_DETECTED",
+                $"无界子图 G_unbounded 存在未声明合法有界循环（maxIterations + onMaxIterations）的环路，涉及步骤：{string.Join(", ", cycleNodes)}。",
+                cycleNodes.FirstOrDefault()));
+        }
+    }
+
+    private static void ValidatePostVerificationDeliveryReachability(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        static bool IsCodeVerifyStep(CompiledWorkflowStep s) =>
+            s.Kind == WorkflowStepKind.Verify
+            && (s.VerifyMode == WorkflowVerifyMode.TestQueue || s.VerifyMode == WorkflowVerifyMode.Command);
+
+        static bool IsCodeDeliverStep(CompiledWorkflowStep s) =>
+            s.Kind == WorkflowStepKind.Deliver
+            && s.DeliverMode is WorkflowDeliverMode.Auto or WorkflowDeliverMode.MergeQueue or WorkflowDeliverMode.BranchOnly;
+
+        // If the graph has no code-delivery deliver steps, nothing to violate
+        if (!graph.Steps.Any(IsCodeDeliverStep))
+        {
+            return;
+        }
+
+        // Check every failure edge: verify.onFail, decision(role: fail), deliver.onMergeFail,
+        // and onMaxIterations on any step that has such a failure loop edge.
+        foreach (CompiledWorkflowStep sourceStep in graph.Steps)
+        {
+            bool stepHasFailureLoop = sourceStep.OutgoingEdges.Any(e =>
+                e.Kind == WorkflowEdgeKind.OnFail
+                || e.Kind == WorkflowEdgeKind.OnMergeFail
+                || (e.Kind == WorkflowEdgeKind.DecisionBranch && e.DecisionRole == WorkflowDecisionRole.Fail));
+
+            foreach (CompiledWorkflowEdge edge in sourceStep.OutgoingEdges)
+            {
+                bool isFailureEdge = edge.Kind == WorkflowEdgeKind.OnFail
+                    || edge.Kind == WorkflowEdgeKind.OnMergeFail
+                    || (edge.Kind == WorkflowEdgeKind.DecisionBranch && edge.DecisionRole == WorkflowDecisionRole.Fail)
+                    || (stepHasFailureLoop && edge.Kind == WorkflowEdgeKind.OnMaxIterations);
+                if (!isFailureEdge)
+                {
+                    continue;
+                }
+
+                if (!stepMap.TryGetValue(edge.ToStepId, out CompiledWorkflowStep? startNode))
+                {
+                    continue;
+                }
+
+                // BFS/DFS from startNode without traversing past any code-verification step verify(test_queue | command)
+                HashSet<string> visited = new(StringComparer.Ordinal);
+                Queue<CompiledWorkflowStep> queue = new();
+                if (!IsCodeVerifyStep(startNode))
+                {
+                    visited.Add(startNode.Id);
+                    queue.Enqueue(startNode);
+                }
+
+                while (queue.Count > 0)
+                {
+                    CompiledWorkflowStep current = queue.Dequeue();
+                    if (IsCodeDeliverStep(current))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "DELIVER_WITHOUT_REVERIFICATION",
+                            $"失败恢复边 '{sourceStep.Id} --({edge.Kind})--> {startNode.Id}' 存在未重新经过代码验证节点 verify(test_queue|command) 即直达代码交付节点 '{current.Id}' 的路径。",
+                            sourceStep.Id));
+                        break;
+                    }
+
+                    foreach (CompiledWorkflowEdge nextEdge in current.OutgoingEdges)
+                    {
+                        if (!stepMap.TryGetValue(nextEdge.ToStepId, out CompiledWorkflowStep? nextStep))
+                        {
+                            continue;
+                        }
+
+                        if (IsCodeVerifyStep(nextStep))
+                        {
+                            // Passing through a code verification node satisfies the re-verification barrier!
+                            continue;
+                        }
+
+                        if (visited.Add(nextStep.Id))
+                        {
+                            queue.Enqueue(nextStep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool IsValidGraphTarget(
+        string targetId,
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap)
+    {
+        if (WorkflowTargets.IsBuiltinTerminal(targetId))
+        {
+            return true;
+        }
+
+        if (stepMap.ContainsKey(targetId))
+        {
+            return true;
+        }
+
+        if (graph.Kind == WorkflowKind.Subflow && targetId.StartsWith("$exit:", StringComparison.Ordinal))
+        {
+            string exitName = targetId["$exit:".Length..];
+            return graph.Exits.Contains(exitName, StringComparer.Ordinal);
+        }
+
+        return false;
+    }
+}

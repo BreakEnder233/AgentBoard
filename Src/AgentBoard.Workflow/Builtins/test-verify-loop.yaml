@@ -1,0 +1,54 @@
+schemaVersion: 1
+id: test-verify-loop
+name: 托管测试验证循环
+description: 通过 AgentBoard 托管测试队列执行构建与测试，失败时自动交由开发会话修复并重新提交后再次进入测试队列，直到测试通过或达到最大修复轮次。
+kind: subflow
+entry: run_tests
+maxTotalSteps: 30
+inputs:
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 托管测试预设（default / affected / fast / docs-only）
+  testTarget:
+    type: string
+    required: false
+    default: ""
+    description: 可选测试目标项目或程序集
+  filter:
+    type: string
+    required: false
+    default: ""
+    description: 可选 dotnet test 过滤表达式
+exits:
+  - passed
+  - escalated
+steps:
+  - id: run_tests
+    title: 托管队列构建与测试
+    kind: verify
+    mode: test_queue
+    verifyPreset: "{{inputs.verifyPreset}}"
+    testTarget: "{{inputs.testTarget}}"
+    filter: "{{inputs.filter}}"
+    requireCleanCandidate: true
+    maxIterations: 4
+    onMaxIterations: escalated
+    onPass: passed
+    onFail: fix_tests
+
+  - id: fix_tests
+    title: 修复构建与测试失败
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: code
+    prompt: |
+      第 {{steps.run_tests.globalAttempt}} 次托管构建/测试未通过，请分析以下失败摘要并定位根因：
+      {{steps.run_tests.summary}}
+
+      要求：
+      1. 在隔离工作区内修复缺陷或同步更新受影响的旧测试断言（严禁靠删除测试或放宽核心断言绕过）；
+      2. 完成后执行 git add / git commit 确保工作区干净，再推进工作流重新触发托管测试。
+    next: run_tests

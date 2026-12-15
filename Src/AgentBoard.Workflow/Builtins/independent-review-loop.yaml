@@ -1,0 +1,91 @@
+schemaVersion: 1
+id: independent-review-loop
+name: 独立审查循环
+description: 面向方案、文档或产物的多轮独立客观审查循环：每轮由独立新会话/子代理审查并落盘审查报告，未达成共识时由作者修订并同步方案元数据，直到达成共识或达到最大轮次升级人工。
+kind: subflow
+entry: review
+maxTotalSteps: 30
+inputs:
+  artifact:
+    type: string
+    required: true
+    description: 待审查的核心产物路径或主题（例如 plan.md）
+  criteria:
+    type: string
+    required: false
+    default: 检查方案完整性、架构边界、安全约束、边界条件与回归风险
+    description: 本轮独立审查的重点检查准则
+  fixPrompt:
+    type: string
+    required: false
+    default: 请逐条回应独立审查报告中的每项发现，完成产物修订并同步更新方案文档与摘要（保留原有 ProposedScopes）。
+    description: 审查未通过时的修订提示
+exits:
+  - consensus
+  - escalated
+steps:
+  - id: review
+    title: 独立审查
+    kind: agent
+    workspace: inherit
+    session: fresh
+    sessionLocalFallback: subagent
+    evidenceKind: review
+    prompt: |
+      你正在执行独立审查循环的第 {{step.globalAttempt}} 轮客观审查（子流程实例：`{{subflow.instanceId}}`）。
+      {{harness.auditSubagentGuidance}}
+
+      待审查目标：`{{inputs.artifact}}`
+      审查准则：{{inputs.criteria}}
+
+      要求：
+      1. 严禁盲信作者结论，独立核对关键假设、接口契约、并发安全、错误处理与边界条件；
+      2. 将结构化审查报告写入运行存储目录下的 `reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md`；
+      3. 报告首行或结尾必须包含明确裁决标记：`Verdict: PASS`（达成共识）或 `Verdict: NEEDS_CHANGES`（需修订），并逐条列出具体问题与修改建议。
+    outputs:
+      - path: reviews/{{subflow.instanceId}}-r{{step.globalAttempt}}.md
+        required: true
+        role: review
+        description: "本轮独立审查报告（须包含 Verdict: PASS 或 Verdict: NEEDS_CHANGES）"
+    next: verdict_gate
+
+  - id: verdict_gate
+    title: 审查裁决门禁
+    kind: verify
+    mode: check
+    check:
+      artifactPath: reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md
+      verdictField: verdict
+      passValues:
+        - pass
+        - passed
+        - consensus
+        - approved
+      failValues:
+        - fail
+        - failed
+        - needs_changes
+        - rejected
+    maxIterations: 3
+    onMaxIterations: escalated
+    onPass: consensus
+    onFail: fix
+
+  - id: fix
+    title: 根据审查意见修订
+    kind: agent
+    workspace: inherit
+    session: reuse
+    evidenceKind: plan
+    governanceBridge: update_plan
+    preserveProposedScopes: true
+    prompt: |
+      上一轮独立审查未达成共识，请阅读审查报告 `reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md`（摘要：{{steps.verdict_gate.summary}}）。
+
+      修订目标：`{{inputs.artifact}}`
+      修订指引：{{inputs.fixPrompt}}
+
+      要求：
+      1. 逐项修复审查发现并更新 `{{inputs.artifact}}`；
+      2. 若正在修订方案文档，同步更新 PlanDocPath 与 PlanSummary，并完整保留既有 ProposedScopes，严禁静默丢失批准范围。
+    next: review

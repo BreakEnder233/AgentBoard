@@ -1,0 +1,712 @@
+using System.Globalization;
+using System.Text.Json;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Storage;
+using AgentBoard.Workflow.Dsl;
+using Microsoft.Data.Sqlite;
+
+namespace AgentBoard.Workflow.Storage;
+
+/// <summary>
+/// SQLite 工作流运行态仓储：
+/// - 共享构造（ISqliteTransactionScope）：与仓库 agent-board.db 共享连接与事务，确保 task_bound 工单与工作流状态单事务原子提交；
+/// - 独立构造（databasePath）：面向 session_local（~/.agentboard/workflow-runs.db），内置独立 WAL 连接与可重入事务作用域。
+/// </summary>
+public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
+{
+    private readonly ISqliteTransactionScope _scope;
+    private readonly StandaloneSqliteTransactionScope? _standaloneScope;
+
+    public SqliteWorkflowRunRepository(ISqliteTransactionScope transactionScope)
+    {
+        _scope = transactionScope ?? throw new ArgumentNullException(nameof(transactionScope));
+    }
+
+    public SqliteWorkflowRunRepository(string databasePath)
+    {
+        if (string.IsNullOrWhiteSpace(databasePath))
+        {
+            throw new ArgumentException("数据库路径不能为空。", nameof(databasePath));
+        }
+
+        string fullPath = Path.GetFullPath(databasePath);
+        string? dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        _standaloneScope = new StandaloneSqliteTransactionScope(fullPath);
+        _scope = _standaloneScope;
+    }
+
+    public void Initialize()
+    {
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                CREATE TABLE IF NOT EXISTS WorkflowRuns (
+                    RunId TEXT PRIMARY KEY,
+                    CarrierKind INTEGER NOT NULL,
+                    TaskId INTEGER NULL,
+                    RepoId TEXT NULL,
+                    WorkflowId TEXT NOT NULL,
+                    WorkflowName TEXT NOT NULL,
+                    WorkflowSourceSha256 TEXT NOT NULL,
+                    CompiledGraphJson TEXT NOT NULL,
+                    InputsJson TEXT NOT NULL,
+                    Status INTEGER NOT NULL,
+                    CurrentStepId TEXT NULL,
+                    CurrentExecutionId TEXT NULL,
+                    ActiveSubflowDomainId TEXT NULL,
+                    CurrentStepToken TEXT NULL,
+                    ApprovalNonce TEXT NULL,
+                    TotalStepsExecuted INTEGER NOT NULL,
+                    StepGlobalAttemptsJson TEXT NOT NULL,
+                    LoopDomainIterationsJson TEXT NOT NULL,
+                    StepOutputsJson TEXT NOT NULL,
+                    StorageDirPath TEXT NULL,
+                    SessionId TEXT NULL,
+                    AdapterName TEXT NULL,
+                    Model TEXT NULL,
+                    LastError TEXT NULL,
+                    OutcomeSummary TEXT NULL,
+                    CreatedAtUtc TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NOT NULL,
+                    CompletedAtUtc TEXT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS IX_WorkflowRuns_TaskId_Status
+                    ON WorkflowRuns(TaskId, Status);
+                CREATE INDEX IF NOT EXISTS IX_WorkflowRuns_Carrier_Status_Updated
+                    ON WorkflowRuns(CarrierKind, Status, UpdatedAtUtc DESC);
+
+                CREATE TABLE IF NOT EXISTS WorkflowStepExecutions (
+                    ExecutionId TEXT PRIMARY KEY,
+                    RunId TEXT NOT NULL,
+                    Sequence INTEGER NOT NULL,
+                    StepId TEXT NOT NULL,
+                    StepKind INTEGER NOT NULL,
+                    SubflowInstanceId TEXT NULL,
+                    SubflowDomainId TEXT NULL,
+                    GlobalAttempt INTEGER NOT NULL,
+                    LoopIteration INTEGER NOT NULL,
+                    StepToken TEXT NOT NULL,
+                    Status INTEGER NOT NULL,
+                    SessionId TEXT NULL,
+                    AdapterName TEXT NULL,
+                    Model TEXT NULL,
+                    TestRunId TEXT NULL,
+                    CandidateFingerprint TEXT NULL,
+                    Verdict TEXT NULL,
+                    NextStepId TEXT NULL,
+                    TransitionEdgeKind TEXT NULL,
+                    OutputJson TEXT NULL,
+                    Error TEXT NULL,
+                    StartedAtUtc TEXT NOT NULL,
+                    EndedAtUtc TEXT NULL,
+                    FOREIGN KEY (RunId) REFERENCES WorkflowRuns(RunId) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS IX_WorkflowStepExecutions_RunId_Sequence
+                    ON WorkflowStepExecutions(RunId, Sequence);
+                """);
+            cmd.ExecuteNonQuery();
+            return 0;
+        });
+    }
+
+    public T ExecuteInTransaction<T>(Func<T> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        if (_standaloneScope is not null)
+        {
+            return _standaloneScope.ExecuteInTransaction(action);
+        }
+
+        // In shared scope mode, caller controls transaction boundary via TaskBoardService.ExecuteWorkflowTaskTransaction;
+        // execute directly within current connection/transaction scope.
+        return _scope.ExecuteWithConnection((_, _) => action());
+    }
+
+    public void InsertRun(WorkflowRunRecord run)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                INSERT INTO WorkflowRuns (
+                    RunId, CarrierKind, TaskId, RepoId, WorkflowId, WorkflowName, WorkflowSourceSha256,
+                    CompiledGraphJson, InputsJson, Status, CurrentStepId, CurrentExecutionId, ActiveSubflowDomainId,
+                    CurrentStepToken, ApprovalNonce, TotalStepsExecuted, StepGlobalAttemptsJson,
+                    LoopDomainIterationsJson, StepOutputsJson, StorageDirPath, SessionId, AdapterName, Model,
+                    LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                ) VALUES (
+                    $runId, $carrierKind, $taskId, $repoId, $workflowId, $workflowName, $workflowSourceSha256,
+                    $compiledGraphJson, $inputsJson, $status, $currentStepId, $currentExecutionId, $activeSubflowDomainId,
+                    $currentStepToken, $approvalNonce, $totalStepsExecuted, $stepGlobalAttemptsJson,
+                    $loopDomainIterationsJson, $stepOutputsJson, $storageDirPath, $sessionId, $adapterName, $model,
+                    $lastError, $outcomeSummary, $createdAtUtc, $updatedAtUtc, $completedAtUtc
+                );
+                """);
+            BindRunParameters(cmd, run);
+            cmd.ExecuteNonQuery();
+            return 0;
+        });
+    }
+
+    public void UpdateRun(WorkflowRunRecord run)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                UPDATE WorkflowRuns SET
+                    CarrierKind = $carrierKind,
+                    TaskId = $taskId,
+                    RepoId = $repoId,
+                    WorkflowId = $workflowId,
+                    WorkflowName = $workflowName,
+                    WorkflowSourceSha256 = $workflowSourceSha256,
+                    CompiledGraphJson = $compiledGraphJson,
+                    InputsJson = $inputsJson,
+                    Status = $status,
+                    CurrentStepId = $currentStepId,
+                    CurrentExecutionId = $currentExecutionId,
+                    ActiveSubflowDomainId = $activeSubflowDomainId,
+                    CurrentStepToken = $currentStepToken,
+                    ApprovalNonce = $approvalNonce,
+                    TotalStepsExecuted = $totalStepsExecuted,
+                    StepGlobalAttemptsJson = $stepGlobalAttemptsJson,
+                    LoopDomainIterationsJson = $loopDomainIterationsJson,
+                    StepOutputsJson = $stepOutputsJson,
+                    StorageDirPath = $storageDirPath,
+                    SessionId = $sessionId,
+                    AdapterName = $adapterName,
+                    Model = $model,
+                    LastError = $lastError,
+                    OutcomeSummary = $outcomeSummary,
+                    CreatedAtUtc = $createdAtUtc,
+                    UpdatedAtUtc = $updatedAtUtc,
+                    CompletedAtUtc = $completedAtUtc
+                WHERE RunId = $runId;
+                """);
+            BindRunParameters(cmd, run);
+            int affected = cmd.ExecuteNonQuery();
+            if (affected == 0)
+            {
+                throw new InvalidOperationException($"工作流运行记录 '{run.RunId}' 不存在，无法更新。");
+            }
+
+            return affected;
+        });
+    }
+
+    public WorkflowRunRecord? GetRun(string runId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {RunSelectColumns}
+                FROM WorkflowRuns
+                WHERE RunId = $runId;
+                """);
+            cmd.Parameters.AddWithValue("$runId", runId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadRun(reader) : null;
+        });
+    }
+
+    public WorkflowRunRecord? GetLatestRunByTaskId(long taskId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {RunSelectColumns}
+                FROM WorkflowRuns
+                WHERE TaskId = $taskId
+                ORDER BY CreatedAtUtc DESC, RunId DESC
+                LIMIT 1;
+                """);
+            cmd.Parameters.AddWithValue("$taskId", taskId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadRun(reader) : null;
+        });
+    }
+
+    public WorkflowRunRecord? GetActiveRunByTaskId(long taskId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {RunSelectColumns}
+                FROM WorkflowRuns
+                WHERE TaskId = $taskId
+                  AND Status IN (0, 1, 2, 3)
+                ORDER BY CreatedAtUtc DESC, RunId DESC
+                LIMIT 1;
+                """);
+            cmd.Parameters.AddWithValue("$taskId", taskId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadRun(reader) : null;
+        });
+    }
+
+    public IReadOnlyList<WorkflowRunRecord> ListRuns(
+        WorkflowCarrierKind? carrierKind = null,
+        WorkflowRunStatus? status = null,
+        bool activeOnly = false,
+        int limit = 100,
+        int offset = 0)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            List<string> conditions = [];
+            if (carrierKind.HasValue)
+            {
+                conditions.Add("CarrierKind = $carrierKind");
+            }
+
+            if (status.HasValue)
+            {
+                conditions.Add("Status = $status");
+            }
+            else if (activeOnly)
+            {
+                conditions.Add("Status IN (0, 1, 2, 3)");
+            }
+
+            string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {RunSelectColumns}
+                FROM WorkflowRuns
+                {whereClause}
+                ORDER BY UpdatedAtUtc DESC, RunId DESC
+                LIMIT $limit OFFSET $offset;
+                """);
+            if (carrierKind.HasValue)
+            {
+                cmd.Parameters.AddWithValue("$carrierKind", (int)carrierKind.Value);
+            }
+
+            if (status.HasValue)
+            {
+                cmd.Parameters.AddWithValue("$status", (int)status.Value);
+            }
+
+            cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 1000));
+            cmd.Parameters.AddWithValue("$offset", Math.Max(0, offset));
+
+            List<WorkflowRunRecord> list = [];
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadRun(reader));
+            }
+
+            return list;
+        });
+    }
+
+    public void InsertStepExecution(WorkflowStepExecutionRecord execution)
+    {
+        ArgumentNullException.ThrowIfNull(execution);
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                INSERT INTO WorkflowStepExecutions (
+                    ExecutionId, RunId, Sequence, StepId, StepKind, SubflowInstanceId, SubflowDomainId,
+                    GlobalAttempt, LoopIteration, StepToken, Status, SessionId, AdapterName, Model,
+                    TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
+                    Error, StartedAtUtc, EndedAtUtc
+                ) VALUES (
+                    $executionId, $runId, $sequence, $stepId, $stepKind, $subflowInstanceId, $subflowDomainId,
+                    $globalAttempt, $loopIteration, $stepToken, $status, $sessionId, $adapterName, $model,
+                    $testRunId, $candidateFingerprint, $verdict, $nextStepId, $transitionEdgeKind, $outputJson,
+                    $error, $startedAtUtc, $endedAtUtc
+                );
+                """);
+            BindExecutionParameters(cmd, execution);
+            cmd.ExecuteNonQuery();
+            return 0;
+        });
+    }
+
+    public void UpdateStepExecution(WorkflowStepExecutionRecord execution)
+    {
+        ArgumentNullException.ThrowIfNull(execution);
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                UPDATE WorkflowStepExecutions SET
+                    Sequence = $sequence,
+                    StepId = $stepId,
+                    StepKind = $stepKind,
+                    SubflowInstanceId = $subflowInstanceId,
+                    SubflowDomainId = $subflowDomainId,
+                    GlobalAttempt = $globalAttempt,
+                    LoopIteration = $loopIteration,
+                    StepToken = $stepToken,
+                    Status = $status,
+                    SessionId = $sessionId,
+                    AdapterName = $adapterName,
+                    Model = $model,
+                    TestRunId = $testRunId,
+                    CandidateFingerprint = $candidateFingerprint,
+                    Verdict = $verdict,
+                    NextStepId = $nextStepId,
+                    TransitionEdgeKind = $transitionEdgeKind,
+                    OutputJson = $outputJson,
+                    Error = $error,
+                    StartedAtUtc = $startedAtUtc,
+                    EndedAtUtc = $endedAtUtc
+                WHERE ExecutionId = $executionId;
+                """);
+            BindExecutionParameters(cmd, execution);
+            int affected = cmd.ExecuteNonQuery();
+            if (affected == 0)
+            {
+                throw new InvalidOperationException($"步骤执行记录 '{execution.ExecutionId}' 不存在，无法更新。");
+            }
+
+            return affected;
+        });
+    }
+
+    public WorkflowStepExecutionRecord? GetStepExecution(string executionId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {ExecutionSelectColumns}
+                FROM WorkflowStepExecutions
+                WHERE ExecutionId = $executionId;
+                """);
+            cmd.Parameters.AddWithValue("$executionId", executionId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadExecution(reader) : null;
+        });
+    }
+
+    public IReadOnlyList<WorkflowStepExecutionRecord> GetStepExecutions(string runId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT {ExecutionSelectColumns}
+                FROM WorkflowStepExecutions
+                WHERE RunId = $runId
+                ORDER BY Sequence ASC, ExecutionId ASC;
+                """);
+            cmd.Parameters.AddWithValue("$runId", runId);
+            List<WorkflowStepExecutionRecord> list = [];
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadExecution(reader));
+            }
+
+            return list;
+        });
+    }
+
+    public IReadOnlyList<string> PruneTerminalRuns(
+        WorkflowCarrierKind carrierKind,
+        int maxKeepCount,
+        TimeSpan maxAge,
+        DateTimeOffset nowUtc)
+    {
+        return ExecuteInTransaction(() => _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            List<(string RunId, DateTimeOffset CompletedOrUpdated)> terminalRuns = [];
+            using (SqliteCommand selectCmd = CreateCommand(conn, tx, """
+                SELECT RunId, COALESCE(CompletedAtUtc, UpdatedAtUtc)
+                FROM WorkflowRuns
+                WHERE CarrierKind = $carrierKind
+                  AND Status IN (4, 5, 6, 7)
+                ORDER BY COALESCE(CompletedAtUtc, UpdatedAtUtc) DESC, RunId DESC;
+                """))
+            {
+                selectCmd.Parameters.AddWithValue("$carrierKind", (int)carrierKind);
+                using SqliteDataReader reader = selectCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    string id = reader.GetString(0);
+                    DateTimeOffset ts = DateTimeOffset.Parse(reader.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+                    terminalRuns.Add((id, ts));
+                }
+            }
+
+            DateTimeOffset cutoff = nowUtc - maxAge;
+            int keepLimit = Math.Max(0, maxKeepCount);
+            List<string> toDelete = [];
+            for (int i = 0; i < terminalRuns.Count; i++)
+            {
+                if (i >= keepLimit || terminalRuns[i].CompletedOrUpdated < cutoff)
+                {
+                    toDelete.Add(terminalRuns[i].RunId);
+                }
+            }
+
+            foreach (string runId in toDelete)
+            {
+                using SqliteCommand delExec = CreateCommand(conn, tx, "DELETE FROM WorkflowStepExecutions WHERE RunId = $runId;");
+                delExec.Parameters.AddWithValue("$runId", runId);
+                delExec.ExecuteNonQuery();
+
+                using SqliteCommand delRun = CreateCommand(conn, tx, "DELETE FROM WorkflowRuns WHERE RunId = $runId;");
+                delRun.Parameters.AddWithValue("$runId", runId);
+                delRun.ExecuteNonQuery();
+            }
+
+            return (IReadOnlyList<string>)toDelete;
+        }));
+    }
+
+    private const string RunSelectColumns = """
+        RunId, CarrierKind, TaskId, RepoId, WorkflowId, WorkflowName, WorkflowSourceSha256,
+        CompiledGraphJson, InputsJson, Status, CurrentStepId, CurrentExecutionId, ActiveSubflowDomainId,
+        CurrentStepToken, ApprovalNonce, TotalStepsExecuted, StepGlobalAttemptsJson,
+        LoopDomainIterationsJson, StepOutputsJson, StorageDirPath, SessionId, AdapterName, Model,
+        LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+        """;
+
+    private const string ExecutionSelectColumns = """
+        ExecutionId, RunId, Sequence, StepId, StepKind, SubflowInstanceId, SubflowDomainId,
+        GlobalAttempt, LoopIteration, StepToken, Status, SessionId, AdapterName, Model,
+        TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
+        Error, StartedAtUtc, EndedAtUtc
+        """;
+
+    private static void BindRunParameters(SqliteCommand cmd, WorkflowRunRecord run)
+    {
+        cmd.Parameters.AddWithValue("$runId", run.RunId);
+        cmd.Parameters.AddWithValue("$carrierKind", (int)run.CarrierKind);
+        cmd.Parameters.AddWithValue("$taskId", (object?)run.TaskId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$repoId", (object?)run.RepoId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$workflowId", run.WorkflowId);
+        cmd.Parameters.AddWithValue("$workflowName", run.WorkflowName);
+        cmd.Parameters.AddWithValue("$workflowSourceSha256", run.WorkflowSourceSha256);
+        cmd.Parameters.AddWithValue("$compiledGraphJson", run.CompiledGraphJson);
+        cmd.Parameters.AddWithValue("$inputsJson", run.InputsJson);
+        cmd.Parameters.AddWithValue("$status", (int)run.Status);
+        cmd.Parameters.AddWithValue("$currentStepId", (object?)run.CurrentStepId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$currentExecutionId", (object?)run.CurrentExecutionId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$activeSubflowDomainId", (object?)run.ActiveSubflowDomainId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$currentStepToken", (object?)run.CurrentStepToken ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$approvalNonce", (object?)run.ApprovalNonce ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$totalStepsExecuted", run.TotalStepsExecuted);
+        cmd.Parameters.AddWithValue("$stepGlobalAttemptsJson", JsonSerializer.Serialize(run.StepGlobalAttempts, BoardJsonOptions.McpCompact));
+        cmd.Parameters.AddWithValue("$loopDomainIterationsJson", JsonSerializer.Serialize(run.LoopDomainIterations, BoardJsonOptions.McpCompact));
+        cmd.Parameters.AddWithValue("$stepOutputsJson", JsonSerializer.Serialize(run.StepOutputs, BoardJsonOptions.McpCompact));
+        cmd.Parameters.AddWithValue("$storageDirPath", (object?)run.StorageDirPath ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$sessionId", (object?)run.SessionId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$adapterName", (object?)run.AdapterName ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$model", (object?)run.Model ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$lastError", (object?)run.LastError ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$outcomeSummary", (object?)run.OutcomeSummary ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$createdAtUtc", run.CreatedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$updatedAtUtc", run.UpdatedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$completedAtUtc", run.CompletedAtUtc.HasValue ? run.CompletedAtUtc.Value.ToString("O") : DBNull.Value);
+    }
+
+    private static WorkflowRunRecord ReadRun(SqliteDataReader reader)
+    {
+        string attemptsJson = reader.GetString(16);
+        string loopsJson = reader.GetString(17);
+        string outputsJson = reader.GetString(18);
+
+        return new WorkflowRunRecord
+        {
+            RunId = reader.GetString(0),
+            CarrierKind = (WorkflowCarrierKind)reader.GetInt32(1),
+            TaskId = reader.IsDBNull(2) ? null : reader.GetInt64(2),
+            RepoId = reader.IsDBNull(3) ? null : reader.GetString(3),
+            WorkflowId = reader.GetString(4),
+            WorkflowName = reader.GetString(5),
+            WorkflowSourceSha256 = reader.GetString(6),
+            CompiledGraphJson = reader.GetString(7),
+            InputsJson = reader.GetString(8),
+            Status = (WorkflowRunStatus)reader.GetInt32(9),
+            CurrentStepId = reader.IsDBNull(10) ? null : reader.GetString(10),
+            CurrentExecutionId = reader.IsDBNull(11) ? null : reader.GetString(11),
+            ActiveSubflowDomainId = reader.IsDBNull(12) ? null : reader.GetString(12),
+            CurrentStepToken = reader.IsDBNull(13) ? null : reader.GetString(13),
+            ApprovalNonce = reader.IsDBNull(14) ? null : reader.GetString(14),
+            TotalStepsExecuted = reader.GetInt32(15),
+            StepGlobalAttempts = DeserializeDict<int>(attemptsJson),
+            LoopDomainIterations = DeserializeDict<int>(loopsJson),
+            StepOutputs = DeserializeDict<WorkflowStepOutput>(outputsJson),
+            StorageDirPath = reader.IsDBNull(19) ? null : reader.GetString(19),
+            SessionId = reader.IsDBNull(20) ? null : reader.GetString(20),
+            AdapterName = reader.IsDBNull(21) ? null : reader.GetString(21),
+            Model = reader.IsDBNull(22) ? null : reader.GetString(22),
+            LastError = reader.IsDBNull(23) ? null : reader.GetString(23),
+            OutcomeSummary = reader.IsDBNull(24) ? null : reader.GetString(24),
+            CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(25), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(26), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            CompletedAtUtc = reader.IsDBNull(27)
+                ? null
+                : DateTimeOffset.Parse(reader.GetString(27), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+        };
+    }
+
+    private static void BindExecutionParameters(SqliteCommand cmd, WorkflowStepExecutionRecord execution)
+    {
+        cmd.Parameters.AddWithValue("$executionId", execution.ExecutionId);
+        cmd.Parameters.AddWithValue("$runId", execution.RunId);
+        cmd.Parameters.AddWithValue("$sequence", execution.Sequence);
+        cmd.Parameters.AddWithValue("$stepId", execution.StepId);
+        cmd.Parameters.AddWithValue("$stepKind", (int)execution.StepKind);
+        cmd.Parameters.AddWithValue("$subflowInstanceId", (object?)execution.SubflowInstanceId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$subflowDomainId", (object?)execution.SubflowDomainId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$globalAttempt", execution.GlobalAttempt);
+        cmd.Parameters.AddWithValue("$loopIteration", execution.LoopIteration);
+        cmd.Parameters.AddWithValue("$stepToken", execution.StepToken);
+        cmd.Parameters.AddWithValue("$status", (int)execution.Status);
+        cmd.Parameters.AddWithValue("$sessionId", (object?)execution.SessionId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$adapterName", (object?)execution.AdapterName ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$model", (object?)execution.Model ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$testRunId", (object?)execution.TestRunId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$candidateFingerprint", (object?)execution.CandidateFingerprint ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$verdict", (object?)execution.Verdict ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$nextStepId", (object?)execution.NextStepId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$transitionEdgeKind", (object?)execution.TransitionEdgeKind ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$outputJson", execution.Output is not null
+            ? JsonSerializer.Serialize(execution.Output, BoardJsonOptions.McpCompact)
+            : DBNull.Value);
+        cmd.Parameters.AddWithValue("$error", (object?)execution.Error ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$startedAtUtc", execution.StartedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("$endedAtUtc", execution.EndedAtUtc.HasValue ? execution.EndedAtUtc.Value.ToString("O") : DBNull.Value);
+    }
+
+    private static WorkflowStepExecutionRecord ReadExecution(SqliteDataReader reader)
+    {
+        return new WorkflowStepExecutionRecord
+        {
+            ExecutionId = reader.GetString(0),
+            RunId = reader.GetString(1),
+            Sequence = reader.GetInt32(2),
+            StepId = reader.GetString(3),
+            StepKind = (WorkflowStepKind)reader.GetInt32(4),
+            SubflowInstanceId = reader.IsDBNull(5) ? null : reader.GetString(5),
+            SubflowDomainId = reader.IsDBNull(6) ? null : reader.GetString(6),
+            GlobalAttempt = reader.GetInt32(7),
+            LoopIteration = reader.GetInt32(8),
+            StepToken = reader.GetString(9),
+            Status = (WorkflowStepExecutionStatus)reader.GetInt32(10),
+            SessionId = reader.IsDBNull(11) ? null : reader.GetString(11),
+            AdapterName = reader.IsDBNull(12) ? null : reader.GetString(12),
+            Model = reader.IsDBNull(13) ? null : reader.GetString(13),
+            TestRunId = reader.IsDBNull(14) ? null : reader.GetString(14),
+            CandidateFingerprint = reader.IsDBNull(15) ? null : reader.GetString(15),
+            Verdict = reader.IsDBNull(16) ? null : reader.GetString(16),
+            NextStepId = reader.IsDBNull(17) ? null : reader.GetString(17),
+            TransitionEdgeKind = reader.IsDBNull(18) ? null : reader.GetString(18),
+            Output = reader.IsDBNull(19)
+                ? null
+                : JsonSerializer.Deserialize<WorkflowStepOutput>(reader.GetString(19), BoardJsonOptions.McpCompact),
+            Error = reader.IsDBNull(20) ? null : reader.GetString(20),
+            StartedAtUtc = DateTimeOffset.Parse(reader.GetString(21), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            EndedAtUtc = reader.IsDBNull(22)
+                ? null
+                : DateTimeOffset.Parse(reader.GetString(22), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+        };
+    }
+
+    private static Dictionary<string, TValue> DeserializeDict<TValue>(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return new Dictionary<string, TValue>(StringComparer.Ordinal);
+        }
+
+        Dictionary<string, TValue>? raw = JsonSerializer.Deserialize<Dictionary<string, TValue>>(json, BoardJsonOptions.McpCompact);
+        return raw is null
+            ? new Dictionary<string, TValue>(StringComparer.Ordinal)
+            : new Dictionary<string, TValue>(raw, StringComparer.Ordinal);
+    }
+
+    private static SqliteCommand CreateCommand(SqliteConnection connection, SqliteTransaction? transaction, string sql)
+    {
+        SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = sql;
+        return cmd;
+    }
+
+    private sealed class StandaloneSqliteTransactionScope : ISqliteTransactionScope
+    {
+        private readonly string _connectionString;
+        private readonly Lock _syncRoot = new();
+        private SqliteConnection? _ambientConnection;
+        private SqliteTransaction? _ambientTransaction;
+
+        public StandaloneSqliteTransactionScope(string databasePath)
+        {
+            SqliteConnectionStringBuilder builder = new()
+            {
+                DataSource = databasePath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Cache = SqliteCacheMode.Shared
+            };
+            _connectionString = builder.ToString();
+        }
+
+        public T ExecuteWithConnection<T>(Func<SqliteConnection, SqliteTransaction?, T> callback)
+        {
+            lock (_syncRoot)
+            {
+                if (_ambientConnection is not null)
+                {
+                    return callback(_ambientConnection, _ambientTransaction);
+                }
+
+                using SqliteConnection conn = OpenConnection();
+                return callback(conn, null);
+            }
+        }
+
+        public T ExecuteInTransaction<T>(Func<T> action)
+        {
+            lock (_syncRoot)
+            {
+                if (_ambientConnection is not null)
+                {
+                    return action();
+                }
+
+                using SqliteConnection conn = OpenConnection();
+                using SqliteTransaction tx = conn.BeginTransaction();
+                _ambientConnection = conn;
+                _ambientTransaction = tx;
+                try
+                {
+                    T result = action();
+                    tx.Commit();
+                    return result;
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+                finally
+                {
+                    _ambientTransaction = null;
+                    _ambientConnection = null;
+                }
+            }
+        }
+
+        private SqliteConnection OpenConnection()
+        {
+            SqliteConnection connection = new(_connectionString);
+            connection.Open();
+            using SqliteCommand pragma = connection.CreateCommand();
+            pragma.CommandText = "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;";
+            pragma.ExecuteNonQuery();
+            return connection;
+        }
+    }
+}

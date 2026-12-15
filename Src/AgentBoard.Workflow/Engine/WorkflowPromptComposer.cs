@@ -1,0 +1,298 @@
+using System.Text;
+using System.Text.Json;
+using AgentBoard.Core.Constants;
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Storage;
+
+namespace AgentBoard.Workflow.Engine;
+
+public sealed class WorkflowPromptComposeOptions
+{
+    public string AuditSubagentGuidance { get; init; } =
+        "请派遣一个全新的独立子代理（严禁复用上一轮子代理）执行本轮客观审查，并将完整结论写入指定审查产物文件。";
+    public long? TaskId { get; init; }
+    public string? TaskTitle { get; init; }
+    public string? TaskDescription { get; init; }
+    public string? TaskBranch { get; init; }
+    public string? TaskWorktreePath { get; init; }
+    public bool IsInPlaceWorkspace { get; init; }
+}
+
+public sealed record RenderedWorkflowArtifact(
+    string Path,
+    bool Required,
+    string? Role,
+    string? Description);
+
+public sealed record ComposedWorkflowStepPrompt(
+    string StepId,
+    string StepTitle,
+    WorkflowStepKind StepKind,
+    int GlobalAttempt,
+    int LoopIteration,
+    WorkflowSessionMode EffectiveSessionMode,
+    bool AutoUpgradedToFreshForFirstIsolated,
+    WorkflowSessionLocalFallback? AppliedSessionLocalFallback,
+    string RenderedPrompt,
+    string FullPrompt,
+    IReadOnlyList<RenderedWorkflowArtifact> RenderedOutputs,
+    IReadOnlyList<string> RenderedArtifactPaths,
+    string? RenderedVerifyPreset,
+    string? RenderedTestTarget,
+    string? RenderedFilter,
+    string? RenderedSummary,
+    string? RenderedWalkthroughPath,
+    WorkflowTemplateContext TemplateContext);
+
+/// <summary>
+/// 工作流步骤提示词与上下文组装器：
+/// - 单遍词法渲染模板与子流程参数绑定（绝不二次展开、子流程严格隔离未传入父变量）；
+/// - 自动处理首次从 WorktreePath==null 进入 isolated 且非 InPlace 时升级 session=fresh；
+/// - 自动处理 session_local 模式下 session=fresh 按 sessionLocalFallback 降级指引。
+/// </summary>
+public static class WorkflowPromptComposer
+{
+    public static WorkflowTemplateContext BuildTemplateContext(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        WorkflowPromptComposeOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+        options ??= new WorkflowPromptComposeOptions();
+
+        Dictionary<string, string> rootInputs = ResolveRootInputs(run, graph);
+        int globalAttempt = run.StepGlobalAttempts.TryGetValue(step.Id, out int ga) ? ga : 1;
+        string loopKey = WorkflowRuntimeEngine.BuildLoopKey(step.SubflowDomainId, step.Id);
+        int loopIteration = run.LoopDomainIterations.TryGetValue(loopKey, out int li) ? li : 0;
+
+        // Evaluate subflow input bindings level-by-level (single-pass at each level, never re-scanning resolved values)
+        IReadOnlyDictionary<string, string> effectiveInputs = rootInputs;
+        foreach (string domainId in step.SubflowStack)
+        {
+            if (!graph.SubflowDomains.TryGetValue(domainId, out CompiledSubflowDomain? domain))
+            {
+                effectiveInputs = new Dictionary<string, string>(StringComparer.Ordinal);
+                continue;
+            }
+
+            WorkflowTemplateContext callerCtx = new()
+            {
+                RunId = run.RunId,
+                WorkflowId = run.WorkflowId,
+                StorageDir = run.StorageDirPath ?? string.Empty,
+                StepId = step.Id,
+                StepLocalId = step.LocalStepId,
+                SubflowInstanceId = domain.ParentDomainId ?? string.Empty,
+                StepGlobalAttempt = globalAttempt,
+                StepLoopIteration = loopIteration,
+                AuditSubagentGuidance = options.AuditSubagentGuidance,
+                TaskId = options.TaskId ?? run.TaskId,
+                TaskTitle = options.TaskTitle,
+                TaskDescription = options.TaskDescription,
+                TaskBranch = options.TaskBranch,
+                TaskWorktreePath = options.TaskWorktreePath,
+                Inputs = effectiveInputs,
+                Steps = run.StepOutputs
+            };
+
+            Dictionary<string, string> bound = new(StringComparer.Ordinal);
+            foreach ((string key, string expr) in domain.InputBindings)
+            {
+                bound[key] = WorkflowTemplateRenderer.Render(expr, callerCtx);
+            }
+
+            effectiveInputs = bound;
+        }
+
+        return new WorkflowTemplateContext
+        {
+            RunId = run.RunId,
+            WorkflowId = run.WorkflowId,
+            StorageDir = run.StorageDirPath ?? string.Empty,
+            StepId = step.Id,
+            StepLocalId = step.LocalStepId,
+            SubflowInstanceId = step.SubflowInstanceId ?? string.Empty,
+            StepGlobalAttempt = globalAttempt,
+            StepLoopIteration = loopIteration,
+            AuditSubagentGuidance = options.AuditSubagentGuidance,
+            TaskId = options.TaskId ?? run.TaskId,
+            TaskTitle = options.TaskTitle,
+            TaskDescription = options.TaskDescription,
+            TaskBranch = options.TaskBranch,
+            TaskWorktreePath = options.TaskWorktreePath,
+            Inputs = effectiveInputs,
+            Steps = run.StepOutputs
+        };
+    }
+
+    public static ComposedWorkflowStepPrompt Compose(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        WorkflowPromptComposeOptions? options = null)
+    {
+        options ??= new WorkflowPromptComposeOptions();
+        WorkflowTemplateContext ctx = BuildTemplateContext(run, graph, step, options);
+
+        // V4 rule: first transition from WorktreePath==null into isolated (non-InPlace) auto-upgrades session to Fresh
+        bool autoUpgradeFresh = run.CarrierKind == WorkflowCarrierKind.TaskBound
+            && step.Kind == WorkflowStepKind.Agent
+            && step.Workspace == WorkflowWorkspaceMode.Isolated
+            && string.IsNullOrWhiteSpace(options.TaskWorktreePath)
+            && !options.IsInPlaceWorkspace
+            && step.Session != WorkflowSessionMode.Fresh;
+
+        WorkflowSessionMode effectiveSession = autoUpgradeFresh ? WorkflowSessionMode.Fresh : step.Session;
+        WorkflowSessionLocalFallback? appliedFallback = null;
+        if (run.CarrierKind == WorkflowCarrierKind.SessionLocal
+            && step.Kind == WorkflowStepKind.Agent
+            && step.Session == WorkflowSessionMode.Fresh)
+        {
+            appliedFallback = step.SessionLocalFallback;
+            effectiveSession = WorkflowSessionMode.Reuse;
+        }
+
+        string renderedPrompt = WorkflowTemplateRenderer.Render(step.Prompt, ctx);
+        List<RenderedWorkflowArtifact> renderedOutputs = step.Outputs
+            .Select(o => new RenderedWorkflowArtifact(
+                WorkflowTemplateRenderer.Render(o.Path, ctx),
+                o.Required,
+                o.Role,
+                o.Description))
+            .ToList();
+
+        List<string> renderedArtifactPaths = step.ArtifactPaths
+            .Select(p => WorkflowTemplateRenderer.Render(p, ctx))
+            .ToList();
+
+        string? renderedVerifyPreset = step.VerifyPreset is not null ? WorkflowTemplateRenderer.Render(step.VerifyPreset, ctx) : null;
+        string? renderedTestTarget = step.TestTarget is not null ? WorkflowTemplateRenderer.Render(step.TestTarget, ctx) : null;
+        string? renderedFilter = step.Filter is not null ? WorkflowTemplateRenderer.Render(step.Filter, ctx) : null;
+        string? renderedSummary = step.SummaryTemplate is not null ? WorkflowTemplateRenderer.Render(step.SummaryTemplate, ctx) : null;
+        string? renderedWalkthroughPath = step.WalkthroughPath is not null ? WorkflowTemplateRenderer.Render(step.WalkthroughPath, ctx) : null;
+
+        string title = string.IsNullOrWhiteSpace(step.Title) ? step.LocalStepId : step.Title;
+        StringBuilder full = new();
+        full.Append("## 工作流步骤：").Append(title).Append(" (`").Append(step.Id).AppendLine("`)");
+        full.Append("- 工作流：`").Append(graph.WorkflowId).Append("`（RunId：`").Append(run.RunId).AppendLine("`）");
+        full.Append("- 步骤类型：`").Append(step.Kind).Append("` | 全局尝试：`#").Append(ctx.StepGlobalAttempt)
+            .Append("` | 域循环计数：`").Append(ctx.StepLoopIteration).AppendLine("`");
+        if (!string.IsNullOrWhiteSpace(run.CurrentStepToken))
+        {
+            full.Append("- StepToken：`").Append(run.CurrentStepToken).AppendLine("`");
+        }
+
+        if (appliedFallback.HasValue)
+        {
+            full.AppendLine();
+            if (appliedFallback.Value == WorkflowSessionLocalFallback.Subagent)
+            {
+                full.AppendLine("### 独立会话降级指引（session_local -> subagent）");
+                full.AppendLine(ctx.AuditSubagentGuidance);
+            }
+            else if (appliedFallback.Value == WorkflowSessionLocalFallback.SameSession)
+            {
+                full.AppendLine("### 独立会话降级指引（session_local -> same_session）");
+                full.AppendLine("当前运行在轻量单会话模式下，请以客观独立的视角重新核验本步骤目标，勿盲信前序结论。");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(renderedPrompt))
+        {
+            full.AppendLine();
+            full.AppendLine("### 执行指令");
+            full.AppendLine(renderedPrompt.Trim());
+        }
+
+        if (renderedOutputs.Count > 0)
+        {
+            full.AppendLine();
+            full.AppendLine("### 期望产物（相对 run.storageDir）");
+            foreach (RenderedWorkflowArtifact artifact in renderedOutputs)
+            {
+                full.Append("- `").Append(artifact.Path).Append('`');
+                if (artifact.Required)
+                {
+                    full.Append("（必填）");
+                }
+                if (!string.IsNullOrWhiteSpace(artifact.Description))
+                {
+                    full.Append("：").Append(artifact.Description);
+                }
+                full.AppendLine();
+            }
+        }
+
+        if (step.Kind == WorkflowStepKind.Decision && step.Branches.Count > 0)
+        {
+            full.AppendLine();
+            full.AppendLine("### 可选结构化分支（推进时须显式指定 branchName）");
+            foreach (WorkflowDecisionBranch branch in step.Branches)
+            {
+                full.Append("- `").Append(branch.Name).Append("` (role=`").Append(branch.Role)
+                    .Append("`, target=`").Append(branch.Target).Append('`');
+                if (branch.EffectiveCountsTowardLoop)
+                {
+                    full.Append(", countsTowardLoop=true");
+                }
+                full.Append(')');
+                if (!string.IsNullOrWhiteSpace(branch.Description))
+                {
+                    full.Append("：").Append(branch.Description);
+                }
+                full.AppendLine();
+            }
+        }
+
+        return new ComposedWorkflowStepPrompt(
+            step.Id,
+            title,
+            step.Kind,
+            ctx.StepGlobalAttempt,
+            ctx.StepLoopIteration,
+            effectiveSession,
+            autoUpgradeFresh,
+            appliedFallback,
+            renderedPrompt,
+            full.ToString().TrimEnd(),
+            renderedOutputs,
+            renderedArtifactPaths,
+            renderedVerifyPreset,
+            renderedTestTarget,
+            renderedFilter,
+            renderedSummary,
+            renderedWalkthroughPath,
+            ctx);
+    }
+
+    public static Dictionary<string, string> ResolveRootInputs(WorkflowRunRecord run, CompiledWorkflowGraph graph)
+    {
+        Dictionary<string, string> result = new(StringComparer.Ordinal);
+        foreach ((string key, WorkflowInputSpec spec) in graph.Inputs)
+        {
+            if (spec.Default is not null)
+            {
+                result[key] = spec.Default;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(run.InputsJson))
+        {
+            Dictionary<string, string>? provided = JsonSerializer.Deserialize<Dictionary<string, string>>(
+                run.InputsJson,
+                BoardJsonOptions.McpCompact);
+            if (provided is not null)
+            {
+                foreach ((string key, string val) in provided)
+                {
+                    result[key] = val;
+                }
+            }
+        }
+
+        return result;
+    }
+}

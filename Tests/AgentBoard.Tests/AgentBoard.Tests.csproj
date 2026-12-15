@@ -17,6 +17,7 @@
     <ProjectReference Include="..\..\Src\AgentBoard.Core\AgentBoard.Core.csproj" />
     <ProjectReference Include="..\..\Src\AgentBoard.Git\AgentBoard.Git.csproj" />
     <ProjectReference Include="..\..\Src\AgentBoard.Adapters\AgentBoard.Adapters.csproj" />
+    <ProjectReference Include="..\..\Src\AgentBoard.Workflow\AgentBoard.Workflow.csproj" />
     <ProjectReference Include="..\..\Src\AgentBoard.Server\AgentBoard.Server.csproj" />
   </ItemGroup>
 
