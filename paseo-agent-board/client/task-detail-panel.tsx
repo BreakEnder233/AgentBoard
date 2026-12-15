@@ -73,6 +73,7 @@ export function TaskDetailPanel({
   const [newDocPath, setNewDocPath] = useState("plan.md");
 
   const [approvalNote, setApprovalNote] = useState("");
+  const [approvalNoteError, setApprovalNoteError] = useState<string | null>(null);
   const [retryMode, setRetryMode] = useState<"ResumeFailedStep" | "RestartWorkflow">("ResumeFailedStep");
   const [abortConfirmOpen, setAbortConfirmOpen] = useState(false);
 
@@ -108,7 +109,12 @@ export function TaskDetailPanel({
 
   const wfRun = wfRunQuery.data?.workflowRun ?? null;
   const wfApprovalQuery = useQuery({
-    queryKey: ["agentboard", "workflowApproval", task?.workflowRunId ?? "", wfRun?.run.currentStepId ?? ""],
+    queryKey: [
+      "agentboard",
+      "workflowApproval",
+      task?.workflowRunId ?? "",
+      wfRun?.run.currentExecutionId ?? wfRun?.run.currentStepId ?? "",
+    ],
     queryFn: () => runQuery({ kind: "workflow-approval", runId: task!.workflowRunId! }),
     enabled: Boolean(
       isWorkflowApprovalWait &&
@@ -118,6 +124,32 @@ export function TaskDetailPanel({
   });
   const pendingApproval = wfRun?.pendingApproval ?? wfApprovalQuery.data?.workflowApproval ?? null;
   const wfPreview = wfValidateQuery.data?.workflowValidation?.preview ?? null;
+
+  // [P0-5] 所有 Hook 必须在任何条件早返回之前调用
+  const stepProgressNodes = useMemo(() => {
+    if (!task) return [];
+    const execs = wfRun?.executions ?? [];
+    const byStep = new Map(execs.map((e) => [e.stepId, e]));
+    if (wfPreview?.nodes?.length) {
+      return wfPreview.nodes.map((node) => ({
+        id: node.id,
+        label: node.label || node.id,
+        kind: node.kind,
+        exec: byStep.get(node.id),
+      }));
+    }
+    const seen = new Set<string>();
+    const list: Array<{ id: string; label: string; kind: string; exec?: (typeof execs)[number] }> = [];
+    for (const ex of execs) {
+      if (seen.has(ex.stepId)) continue;
+      seen.add(ex.stepId);
+      list.push({ id: ex.stepId, label: ex.stepId, kind: ex.stepKind, exec: byStep.get(ex.stepId) });
+    }
+    if (wfRun?.run.currentStepId && !seen.has(wfRun.run.currentStepId)) {
+      list.push({ id: wfRun.run.currentStepId, label: wfRun.run.currentStepId, kind: "step" });
+    }
+    return list;
+  }, [task, wfPreview, wfRun]);
 
   const invalidateDetail = () => {
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "taskDetail", taskId] });
@@ -221,7 +253,8 @@ export function TaskDetailPanel({
   const isServerSideWorkflowStep =
     isWorkflowTask &&
     (isWorkflowApprovalWait ||
-      task.status === "WaitingVerify" ||
+      wfRun?.run.status === "WaitingVerify" ||
+      wfRun?.run.status === "WaitingApproval" ||
       latestExec?.stepKind === "Verify" ||
       latestExec?.stepKind === "Deliver" ||
       latestExec?.stepKind === "Approval" ||
@@ -233,30 +266,6 @@ export function TaskDetailPanel({
     ["Running", "Planning", "Waiting"].includes(task.status) &&
     (detail.isStaleSession || !task.sessionId || detail.liveSessionState === "NotFound");
 
-  const stepProgressNodes = useMemo(() => {
-    const execs = wfRun?.executions ?? [];
-    const byStep = new Map(execs.map((e) => [e.stepId, e]));
-    if (wfPreview?.nodes?.length) {
-      return wfPreview.nodes.map((node) => ({
-        id: node.id,
-        label: node.label || node.id,
-        kind: node.kind,
-        exec: byStep.get(node.id),
-      }));
-    }
-    const seen = new Set<string>();
-    const list: Array<{ id: string; label: string; kind: string; exec?: (typeof execs)[number] }> = [];
-    for (const ex of execs) {
-      if (seen.has(ex.stepId)) continue;
-      seen.add(ex.stepId);
-      list.push({ id: ex.stepId, label: ex.stepId, kind: ex.stepKind, exec: byStep.get(ex.stepId) });
-    }
-    if (wfRun?.run.currentStepId && !seen.has(wfRun.run.currentStepId)) {
-      list.push({ id: wfRun.run.currentStepId, label: wfRun.run.currentStepId, kind: "step" });
-    }
-    return list;
-  }, [wfPreview, wfRun]);
-
   return (
     <PanelContainer
       title={`#${task.id} ${task.title}`}
@@ -265,7 +274,7 @@ export function TaskDetailPanel({
       onClose={onClose}
       headerRight={
         <>
-          <StatusBadge status={task.status} theme={theme} />
+          <StatusBadge status={task.status} waitKind={task.waitKind} theme={theme} />
           <BoardButton label="刷新" size="xs" theme={theme} onPress={() => void detailQuery.refetch()} />
         </>
       }
@@ -303,24 +312,39 @@ export function TaskDetailPanel({
             gap: 8,
           }}
         >
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <Text style={{ color: "#d97706", fontSize: 13, fontWeight: "700" }}>⚠ 工作流人工审批关卡</Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-              {pendingApproval?.stepId ?? wfRun?.run.currentStepId ?? "approval"}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {pendingApproval?.requireNoteOnReject ? (
+                <Text style={{ color: "#d97706", fontSize: 10, fontWeight: "700" }}>[驳回必填说明]</Text>
+              ) : null}
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                {pendingApproval?.stepId ?? wfRun?.run.currentStepId ?? "approval"}
+              </Text>
+            </View>
           </View>
           <Text style={{ color: colors.foreground, fontSize: 12 }}>
             {pendingApproval?.prompt || task.waitReason || "请审阅当前工作流阶段产物并决定批准或驳回。"}
           </Text>
           <TextInput
             value={approvalNote}
-            onChangeText={setApprovalNote}
+            onChangeText={(val) => {
+              setApprovalNote(val);
+              if (approvalNoteError) setApprovalNoteError(null);
+            }}
             multiline
             numberOfLines={2}
-            placeholder="填写审批意见或驳回修改建议（可选）..."
+            placeholder={
+              pendingApproval?.requireNoteOnReject
+                ? "填写审批意见（驳回时必须填写原因说明）..."
+                : "填写审批意见或驳回修改建议（可选）..."
+            }
             placeholderTextColor={colors.foregroundMuted}
             style={{ ...inputStyle, minHeight: 54 }}
           />
+          {approvalNoteError ? (
+            <Text style={{ color: "#ef4444", fontSize: 11 }}>{approvalNoteError}</Text>
+          ) : null}
           <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 }}>
             {!pendingApproval?.approvalNonce ? (
               <BoardButton
@@ -338,13 +362,19 @@ export function TaskDetailPanel({
               theme={theme}
               onPress={() => {
                 if (!pendingApproval?.approvalNonce || !task.workflowRunId) return;
+                const trimmedNote = approvalNote.trim();
+                if (pendingApproval.requireNoteOnReject && !trimmedNote) {
+                  setApprovalNoteError("该审批步骤要求驳回时必须填写原因说明。");
+                  return;
+                }
+                setApprovalNoteError(null);
                 onAction(
                   {
                     action: "workflow-approval",
                     runId: task.workflowRunId,
                     approved: false,
                     approvalNonce: pendingApproval.approvalNonce,
-                    note: approvalNote.trim() || undefined,
+                    note: trimmedNote || undefined,
                   },
                   () => {
                     setApprovalNote("");
@@ -548,7 +578,7 @@ export function TaskDetailPanel({
       {abortConfirmOpen ? (
         <View style={{ padding: 10, borderRadius: 8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: "#ef4444", gap: 8 }}>
           <Text style={{ color: "#ef4444", fontSize: 12, fontWeight: "700" }}>
-            确认强制中止工作流并撤销工单 #{task.id}？（工作树与执行记录将保留供排查）
+            确认强制中止工作流并撤销当前工单 #{task.id}？仅中止当前工单及其运行实例，下游依赖工单将保持阻塞（不会连带取消），工作树与执行记录将保留供排查。
           </Text>
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
             <BoardButton label="取消" size="xs" theme={theme} onPress={() => setAbortConfirmOpen(false)} />
@@ -564,7 +594,7 @@ export function TaskDetailPanel({
                   {
                     action: "cancel",
                     taskId: task.id,
-                    cascadePolicy: "CancelDependents",
+                    cascadePolicy: "KeepDependentsBlocked",
                     cleanupWorktree: false,
                     reason: "用户在详情面板强制中止工作流",
                   },
@@ -592,7 +622,7 @@ export function TaskDetailPanel({
             <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>工作流执行进度</Text>
             <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
               {task.workflowId ?? "Workflow"} · {wfRun?.run.status ?? (task.workflowRunId ? "加载中…" : "待启动")} · 步数{" "}
-              {wfRun?.run.totalStepsExecuted ?? 0}/{wfPreview?.maxTotalSteps ?? 50}
+              {wfRun?.run.totalStepsExecuted ?? 0}/{wfRun?.maxTotalSteps || wfPreview?.maxTotalSteps || 50}
             </Text>
           </View>
           {stepProgressNodes.length > 0 ? (
@@ -601,7 +631,11 @@ export function TaskDetailPanel({
                 const isCurrent = wfRun?.run.currentStepId === node.id;
                 let status = node.exec?.status ?? "Pending";
                 if (isCurrent && isWorkflowApprovalWait) status = "WaitingApproval";
-                else if (isCurrent && (task.status === "Running" || task.status === "WaitingVerify") && status === "Pending") {
+                else if (
+                  isCurrent &&
+                  (task.status === "Running" || wfRun?.run.status === "Running" || wfRun?.run.status === "WaitingVerify") &&
+                  status === "Pending"
+                ) {
                   status = "Running";
                 }
                 const st = getStepStatusStyle(status);

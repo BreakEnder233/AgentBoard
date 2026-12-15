@@ -1,7 +1,7 @@
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import type { RpcInput } from "@getpaseo/plugin";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   type BoardSnapshotOutput,
@@ -304,9 +304,13 @@ export function ScheduleManagerPanel({
   });
   const workflowInputSpecs = parseWorkflowInputsFromYaml(workflowItemQuery.data?.workflowItem?.yamlContent);
   const [workflowInputValues, setWorkflowInputValues] = useState<Record<string, string>>({});
+  const [editingOriginal, setEditingOriginal] = useState<ScheduledTask | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const openEdit = (sch: ScheduledTask) => {
     setEditingId(sch.id);
+    setEditingOriginal(sch);
+    setFormError(null);
     setName(sch.name);
     setKind(sch.scheduleKind === "Cron" ? "Cron" : "Interval");
     setIntervalMinutes(String(sch.intervalMinutes));
@@ -316,11 +320,14 @@ export function ScheduleManagerPanel({
     setPrecheckCommand(sch.precheckCommand ?? "");
     setExecutionMode(sch.executionMode || "AutoImplement");
     setWorkflowId(sch.workflowId ?? "");
+    setWorkflowInputValues(sch.workflowInputs ? { ...sch.workflowInputs } : {});
     setFormOpen(true);
   };
 
   const openNew = () => {
     setEditingId(null);
+    setEditingOriginal(null);
+    setFormError(null);
     setName("");
     setKind("Interval");
     setIntervalMinutes("60");
@@ -330,12 +337,43 @@ export function ScheduleManagerPanel({
     setPrecheckCommand("");
     setExecutionMode("AutoImplement");
     setWorkflowId("");
+    setWorkflowInputValues({});
     setFormOpen(true);
   };
 
   const submitForm = () => {
-    if (!name.trim() || !titleTemplate.trim()) return;
-    if (executionMode === "Workflow" && !workflowId.trim()) return;
+    if (!name.trim() || !titleTemplate.trim()) {
+      setFormError("请填写定时任务名称和工单标题模板。");
+      return;
+    }
+    if (executionMode === "Workflow" && !workflowId.trim()) {
+      setFormError("选择工作流模式时请指定工作流模板。");
+      return;
+    }
+
+    let normalizedInputs: Record<string, string> | undefined;
+    if (executionMode === "Workflow" && workflowId.trim()) {
+      const merged: Record<string, string> = {};
+      for (const spec of workflowInputSpecs) {
+        const rawVal = workflowInputValues[spec.name] ?? spec.defaultValue ?? "";
+        if (spec.required && !rawVal.trim()) {
+          setFormError(`请填写工作流必填参数：${spec.name}`);
+          return;
+        }
+        if (rawVal !== "") {
+          merged[spec.name] = rawVal;
+        }
+      }
+      for (const [k, v] of Object.entries(workflowInputValues)) {
+        if (v !== "") merged[k] = v;
+      }
+      if (Object.keys(merged).length > 0) {
+        normalizedInputs = merged;
+      }
+    }
+
+    setFormError(null);
+    const orig = editingOriginal;
     const payload = {
       name: name.trim(),
       scheduleKind: kind,
@@ -344,15 +382,21 @@ export function ScheduleManagerPanel({
       taskTitleTemplate: titleTemplate.trim(),
       taskDescription: description.trim(),
       precheckCommand: precheckCommand.trim() || null,
-      adapterName: snapshot.defaultAdapter,
-      model: snapshot.defaultModel,
-      priority: 50,
+      clearPrecheckCommand: editingId !== null && !precheckCommand.trim(),
+      precheckTimeoutSeconds: orig ? orig.precheckTimeoutSeconds : 0,
+      adapterName: orig ? orig.adapterName : snapshot.defaultAdapter,
+      model: orig ? orig.model : snapshot.defaultModel,
+      priority: orig ? orig.priority : 50,
+      verifyPreset: orig ? orig.verifyPreset : "default",
+      tagIds: orig ? orig.tagIds : [],
       executionMode,
       workflowId: executionMode === "Workflow" ? workflowId.trim() : null,
       clearWorkflowId: editingId !== null && executionMode !== "Workflow",
-      autoMerge: snapshot.autoMergeByDefault,
-      publishImmediately: true,
-      enabled: true,
+      ...(executionMode === "Workflow" && normalizedInputs ? { workflowInputs: normalizedInputs } : {}),
+      clearWorkflowInputs: editingId !== null && (executionMode !== "Workflow" || !normalizedInputs),
+      autoMerge: orig ? orig.autoMerge : snapshot.autoMergeByDefault,
+      publishImmediately: orig ? orig.publishImmediately : true,
+      enabled: orig ? orig.enabled : true,
     };
     if (editingId) {
       onAction({ action: "update-schedule", scheduleId: editingId, schedule: payload });
@@ -402,7 +446,10 @@ export function ScheduleManagerPanel({
                     label={`${wf.name || wf.bareId} (${wf.canonicalRef})`}
                     active={workflowId === wf.canonicalRef}
                     theme={theme}
-                    onPress={() => setWorkflowId(wf.canonicalRef)}
+                    onPress={() => {
+                      setWorkflowId(wf.canonicalRef);
+                      setWorkflowInputValues({});
+                    }}
                   />
                 ))}
               </View>
@@ -436,9 +483,6 @@ export function ScheduleManagerPanel({
                         />
                       </View>
                     ))}
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
-                      提示：当前定时任务运行时将使用工作流默认值（如有特殊参数要求请一并写入需求说明）。
-                    </Text>
                   </View>
                 ) : (
                   <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
@@ -448,6 +492,7 @@ export function ScheduleManagerPanel({
               ) : null}
             </View>
           ) : null}
+          {formError ? <Text style={{ color: "#ef4444", fontSize: 11 }}>{formError}</Text> : null}
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
             <BoardButton label="取消" size="xs" theme={theme} onPress={() => setFormOpen(false)} />
             <BoardButton label="保存" variant="primary" size="xs" disabled={busy} theme={theme} onPress={submitForm} />
@@ -580,7 +625,7 @@ export function TagManagerPanel({
     setDescription(tag.description);
     setDefaultModel(tag.defaultModel ?? "");
     setDefaultWorkflowId(tag.defaultWorkflowId ?? "");
-    setWorkflowInputValues({});
+    setWorkflowInputValues(tag.defaultWorkflowInputs ? { ...tag.defaultWorkflowInputs } : {});
   };
 
   const resetForm = () => {
@@ -596,13 +641,26 @@ export function TagManagerPanel({
   const saveTag = () => {
     if (!name.trim()) return;
     const trimmedWf = defaultWorkflowId.trim();
+    const mergedInputs: Record<string, string> = {};
+    if (trimmedWf) {
+      for (const spec of workflowInputSpecs) {
+        const val = workflowInputValues[spec.name] ?? spec.defaultValue ?? "";
+        if (val !== "") mergedInputs[spec.name] = val;
+      }
+      for (const [k, v] of Object.entries(workflowInputValues)) {
+        if (v !== "") mergedInputs[k] = v;
+      }
+    }
+    const hasInputs = Object.keys(mergedInputs).length > 0;
     const tagPayload: Record<string, unknown> = {
       name: name.trim(),
       color: color.trim() || "#6366f1",
       description: description.trim(),
       defaultModel: defaultModel.trim() || null,
       defaultWorkflowId: trimmedWf || null,
+      ...(trimmedWf && hasInputs ? { defaultWorkflowInputs: mergedInputs } : {}),
       ...(editingId !== null && !trimmedWf ? { clearDefaultWorkflowId: true } : {}),
+      ...(editingId !== null && (!trimmedWf || !hasInputs) ? { clearDefaultWorkflowInputs: true } : {}),
     };
     if (editingId) {
       onAction({ action: "update-tag", tagId: editingId, tag: tagPayload });
@@ -709,9 +767,6 @@ export function TagManagerPanel({
                     />
                   </View>
                 ))}
-                <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
-                  提示：当前工单运行时暂未持久化自定义 inputs 列，参数将使用工作流默认值。
-                </Text>
               </View>
             ) : (
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>该工作流未声明额外 inputs 参数。</Text>
@@ -1839,11 +1894,13 @@ function StepperBox({
 export function SessionLocalWorkflowsPanel({
   theme,
   busy,
+  presetWorkflowId,
   onAction,
   onClose,
 }: {
   theme: PluginScreenProps["theme"];
   busy: boolean;
+  presetWorkflowId?: string | null;
   onAction: (payload: ActionPayload, onDone?: () => void) => void;
   onClose: () => void;
 }) {
@@ -1854,10 +1911,19 @@ export function SessionLocalWorkflowsPanel({
 
   const [activeOnly, setActiveOnly] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [launchOpen, setLaunchOpen] = useState(false);
-  const [launchWfId, setLaunchWfId] = useState("");
+  const [launchOpen, setLaunchOpen] = useState(Boolean(presetWorkflowId));
+  const [launchWfId, setLaunchWfId] = useState(presetWorkflowId ?? "");
   const [launchInputs, setLaunchInputs] = useState<Record<string, string>>({});
   const [approvalNote, setApprovalNote] = useState("");
+  const [approvalNoteError, setApprovalNoteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (presetWorkflowId) {
+      setLaunchOpen(true);
+      setLaunchWfId(presetWorkflowId);
+      setLaunchInputs({});
+    }
+  }, [presetWorkflowId]);
 
   const runsQuery = useQuery({
     queryKey: ["agentboard", "sessionLocalRuns", activeOnly],
@@ -1881,8 +1947,20 @@ export function SessionLocalWorkflowsPanel({
     detail && (detail.run.waitingApproval || detail.run.status === "WaitingApproval"),
   );
 
+  const detailValidateQuery = useQuery({
+    queryKey: ["agentboard", "workflowValidate", detail?.run.workflowId ?? ""],
+    queryFn: () => runQuery({ kind: "workflow-validate", workflowId: detail!.run.workflowId }),
+    enabled: Boolean(detail?.run.workflowId),
+  });
+  const detailPreview = detailValidateQuery.data?.workflowValidation?.preview ?? null;
+
   const approvalQuery = useQuery({
-    queryKey: ["agentboard", "workflowApproval", effectiveSelectedRunId ?? "", detail?.run.currentStepId ?? ""],
+    queryKey: [
+      "agentboard",
+      "workflowApproval",
+      effectiveSelectedRunId ?? "",
+      detail?.run.currentExecutionId ?? detail?.run.currentStepId ?? "",
+    ],
     queryFn: () => runQuery({ kind: "workflow-approval", runId: effectiveSelectedRunId! }),
     enabled: Boolean(effectiveSelectedRunId && isWaitingApproval && !detail?.pendingApproval?.approvalNonce),
   });
@@ -1902,8 +1980,33 @@ export function SessionLocalWorkflowsPanel({
   });
   const launchSpecs = parseWorkflowInputsFromYaml(launchItemQuery.data?.workflowItem?.yamlContent);
 
+  const stepProgressNodes = useMemo(() => {
+    const execs = detail?.executions ?? [];
+    const byStep = new Map(execs.map((e) => [e.stepId, e]));
+    if (detailPreview?.nodes?.length) {
+      return detailPreview.nodes.map((node) => ({
+        id: node.id,
+        label: node.label || node.id,
+        kind: node.kind,
+        exec: byStep.get(node.id),
+      }));
+    }
+    const seen = new Set<string>();
+    const list: Array<{ id: string; label: string; kind: string; exec?: (typeof execs)[number] }> = [];
+    for (const ex of execs) {
+      if (seen.has(ex.stepId)) continue;
+      seen.add(ex.stepId);
+      list.push({ id: ex.stepId, label: ex.stepId, kind: ex.stepKind, exec: byStep.get(ex.stepId) });
+    }
+    if (detail?.run.currentStepId && !seen.has(detail.run.currentStepId)) {
+      list.push({ id: detail.run.currentStepId, label: detail.run.currentStepId, kind: "step" });
+    }
+    return list;
+  }, [detail, detailPreview]);
+
   const refreshLocalRuns = () => {
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "sessionLocalRuns"] });
+    void queryClient.invalidateQueries({ queryKey: ["agentboard", "sessionLocalBadge"] });
     if (effectiveSelectedRunId) {
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun", effectiveSelectedRunId] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowApproval", effectiveSelectedRunId] });
@@ -2058,7 +2161,8 @@ export function SessionLocalWorkflowsPanel({
         <View style={{ padding: 10, borderRadius: 8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, gap: 8 }}>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
             <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700", flex: 1 }}>
-              运行详情 · {detail.run.runId} ({detail.run.status})
+              运行详情 · {detail.run.runId} ({detail.run.status}) · 步数 {detail.run.totalStepsExecuted}/
+              {detail.maxTotalSteps || detailPreview?.maxTotalSteps || 50}
             </Text>
             {!detail.run.isTerminal ? (
               <BoardButton
@@ -2086,21 +2190,36 @@ export function SessionLocalWorkflowsPanel({
 
           {isWaitingApproval ? (
             <View style={{ padding: 10, borderRadius: 8, backgroundColor: "#f59e0b18", borderWidth: 1.5, borderColor: "#f59e0b", gap: 6 }}>
-              <Text style={{ color: "#d97706", fontSize: 12, fontWeight: "700" }}>
-                ⚠ 人工审批关卡 · {pendingApproval?.stepId ?? detail.run.currentStepId ?? "approval"}
-              </Text>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                <Text style={{ color: "#d97706", fontSize: 12, fontWeight: "700" }}>
+                  ⚠ 人工审批关卡 · {pendingApproval?.stepId ?? detail.run.currentStepId ?? "approval"}
+                </Text>
+                {pendingApproval?.requireNoteOnReject ? (
+                  <Text style={{ color: "#d97706", fontSize: 10, fontWeight: "700" }}>[驳回必填说明]</Text>
+                ) : null}
+              </View>
               <Text style={{ color: colors.foreground, fontSize: 12 }}>
-                {pendingApproval?.prompt || "请审阅当前轻量工作流阶段输出后决定批准或驳回。"}
+                {pendingApproval?.prompt || detail.currentPrompt?.prompt || "请审阅当前轻量工作流阶段输出后决定批准或驳回。"}
               </Text>
               <TextInput
                 value={approvalNote}
-                onChangeText={setApprovalNote}
+                onChangeText={(val) => {
+                  setApprovalNote(val);
+                  if (approvalNoteError) setApprovalNoteError(null);
+                }}
                 multiline
                 numberOfLines={2}
-                placeholder="填写审批意见或驳回原因..."
+                placeholder={
+                  pendingApproval?.requireNoteOnReject
+                    ? "填写审批意见（驳回时必须填写原因）..."
+                    : "填写审批意见或驳回原因..."
+                }
                 placeholderTextColor={colors.foregroundMuted}
                 style={{ ...inputStyle, minHeight: 48 }}
               />
+              {approvalNoteError ? (
+                <Text style={{ color: "#ef4444", fontSize: 11 }}>{approvalNoteError}</Text>
+              ) : null}
               <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 }}>
                 {!pendingApproval?.approvalNonce ? (
                   <BoardButton label="刷新审批凭证" size="xs" theme={theme} onPress={() => void approvalQuery.refetch()} />
@@ -2113,13 +2232,19 @@ export function SessionLocalWorkflowsPanel({
                   theme={theme}
                   onPress={() => {
                     if (!pendingApproval?.approvalNonce) return;
+                    const trimmedNote = approvalNote.trim();
+                    if (pendingApproval.requireNoteOnReject && !trimmedNote) {
+                      setApprovalNoteError("该审批步骤要求驳回时必须填写原因说明。");
+                      return;
+                    }
+                    setApprovalNoteError(null);
                     onAction(
                       {
                         action: "workflow-approval",
                         runId: detail.run.runId,
                         approved: false,
                         approvalNonce: pendingApproval.approvalNonce,
-                        note: approvalNote.trim() || undefined,
+                        note: trimmedNote || undefined,
                       },
                       () => {
                         setApprovalNote("");
@@ -2136,6 +2261,7 @@ export function SessionLocalWorkflowsPanel({
                   theme={theme}
                   onPress={() => {
                     if (!pendingApproval?.approvalNonce) return;
+                    setApprovalNoteError(null);
                     onAction(
                       {
                         action: "workflow-approval",
@@ -2152,6 +2278,61 @@ export function SessionLocalWorkflowsPanel({
                   }}
                 />
               </View>
+            </View>
+          ) : null}
+
+          {/* 步骤进度条 */}
+          {stepProgressNodes.length > 0 ? (
+            <View style={{ gap: 5 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>步骤进度</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                {stepProgressNodes.map((node, idx) => {
+                  const isCurrent = detail.run.currentStepId === node.id;
+                  let status = node.exec?.status ?? "Pending";
+                  if (isCurrent && isWaitingApproval) status = "WaitingApproval";
+                  else if (isCurrent && detail.run.status === "Running" && status === "Pending") status = "Running";
+                  const st = getStepStatusStyle(status);
+                  return (
+                    <View key={node.id} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                      {idx > 0 ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>→</Text> : null}
+                      <View
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 4,
+                          borderRadius: 6,
+                          borderWidth: isCurrent ? 1.5 : 1,
+                          borderColor: isCurrent ? st.color : colors.border,
+                          backgroundColor: st.bg,
+                        }}
+                      >
+                        <Text style={{ color: st.color, fontSize: 11, fontWeight: "600" }}>
+                          {st.icon} {node.label}
+                          {node.exec && node.exec.loopIteration > 0 ? ` (L${node.exec.loopIteration})` : ""}
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
+
+          {/* 当前步骤 Prompt 展示 */}
+          {detail.currentPrompt && !detail.run.isTerminal ? (
+            <View style={{ gap: 4, padding: 8, borderRadius: 6, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "700" }}>
+                  当前步骤提示词 ({detail.currentPrompt.stepId ?? detail.run.currentStepId ?? "step"})
+                </Text>
+                {detail.currentPrompt.effectiveSessionMode ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                    {detail.currentPrompt.effectiveSessionMode}
+                  </Text>
+                ) : null}
+              </View>
+              <Text style={{ color: colors.foreground, fontSize: 11 }} selectable>
+                {detail.currentPrompt.fullPrompt || detail.currentPrompt.prompt || "（当前步骤为服务端自动执行或等待中）"}
+              </Text>
             </View>
           ) : null}
 
@@ -2181,6 +2362,264 @@ export function SessionLocalWorkflowsPanel({
               );
             })}
           </View>
+        </View>
+      ) : null}
+    </PanelContainer>
+  );
+}
+
+/* ===================== 10. 只读流程库浏览与步骤图预览面板 ===================== */
+export function WorkflowLibraryPanel({
+  theme,
+  onStartSessionLocal,
+  onClose,
+}: {
+  theme: PluginScreenProps["theme"];
+  onStartSessionLocal?: (workflowId: string) => void;
+  onClose: () => void;
+}) {
+  const colors = theme.colors;
+  const inputStyle = getInputStyle(theme);
+  const runQuery = useRpc(queryBoardDataRpc);
+
+  const [layerFilter, setLayerFilter] = useState<string>("");
+  const [kindFilter, setKindFilter] = useState<string>("");
+  const [search, setSearch] = useState("");
+  const [selectedRef, setSelectedRef] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<"graph" | "mermaid" | "yaml">("graph");
+
+  const listQuery = useQuery({
+    queryKey: ["agentboard", "workflowLibrary", "all"],
+    queryFn: () => runQuery({ kind: "workflows", includeShadowed: false }),
+  });
+
+  const allWorkflows = listQuery.data?.workflows ?? [];
+  const filteredWorkflows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allWorkflows.filter((w) => {
+      if (layerFilter && w.layer.toLowerCase() !== layerFilter.toLowerCase()) return false;
+      if (kindFilter && w.kind.toLowerCase() !== kindFilter.toLowerCase()) return false;
+      if (!q) return true;
+      return (
+        w.canonicalRef.toLowerCase().includes(q) ||
+        w.bareId.toLowerCase().includes(q) ||
+        w.name.toLowerCase().includes(q) ||
+        w.description.toLowerCase().includes(q)
+      );
+    });
+  }, [allWorkflows, layerFilter, kindFilter, search]);
+
+  const effectiveRef =
+    selectedRef && filteredWorkflows.some((w) => w.canonicalRef === selectedRef)
+      ? selectedRef
+      : (filteredWorkflows[0]?.canonicalRef ?? null);
+  const selectedSummary = filteredWorkflows.find((w) => w.canonicalRef === effectiveRef) ?? null;
+
+  const itemQuery = useQuery({
+    queryKey: ["agentboard", "workflowItem", effectiveRef ?? ""],
+    queryFn: () => runQuery({ kind: "workflow-item", workflowId: effectiveRef! }),
+    enabled: Boolean(effectiveRef),
+  });
+
+  const previewQuery = useQuery({
+    queryKey: ["agentboard", "workflowPreview", effectiveRef ?? ""],
+    queryFn: () => runQuery({ kind: "workflow-preview", workflowId: effectiveRef! }),
+    enabled: Boolean(effectiveRef),
+  });
+
+  const preview = previewQuery.data?.workflowPreview ?? null;
+  const graph = preview?.graph ?? null;
+  const item = itemQuery.data?.workflowItem ?? null;
+
+  return (
+    <PanelContainer
+      title="工作流模板库 (只读预览)"
+      subtitle={`共 ${allWorkflows.length} 个模板（repo > global > builtin）`}
+      theme={theme}
+      onClose={onClose}
+      headerRight={
+        <BoardButton label="刷新" size="xs" theme={theme} onPress={() => void listQuery.refetch()} />
+      }
+    >
+      <View style={{ gap: 6 }}>
+        <TextInput
+          value={search}
+          onChangeText={setSearch}
+          placeholder="搜索模板 ID、名称或描述..."
+          placeholderTextColor={colors.foregroundMuted}
+          style={inputStyle}
+        />
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {(
+            [
+              { key: "", label: "全部层级" },
+              { key: "Builtin", label: "内置" },
+              { key: "Global", label: "全局" },
+              { key: "Repo", label: "仓库" },
+            ] as const
+          ).map((opt) => (
+            <ChipButton
+              key={opt.key || "all-layer"}
+              label={opt.label}
+              active={layerFilter === opt.key}
+              theme={theme}
+              onPress={() => setLayerFilter(opt.key)}
+            />
+          ))}
+          {(
+            [
+              { key: "", label: "全部类型" },
+              { key: "Workflow", label: "主流程" },
+              { key: "Subflow", label: "子流程" },
+            ] as const
+          ).map((opt) => (
+            <ChipButton
+              key={opt.key || "all-kind"}
+              label={opt.label}
+              active={kindFilter === opt.key}
+              theme={theme}
+              onPress={() => setKindFilter(opt.key)}
+            />
+          ))}
+        </View>
+      </View>
+
+      {filteredWorkflows.length === 0 ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          {listQuery.isLoading ? "正在加载工作流模板库…" : "没有匹配的工作流模板。"}
+        </Text>
+      ) : (
+        <View style={{ gap: 6 }}>
+          {filteredWorkflows.map((w) => {
+            const active = w.canonicalRef === effectiveRef;
+            return (
+              <Pressable
+                key={w.canonicalRef}
+                accessibilityRole="button"
+                onPress={() => setSelectedRef(w.canonicalRef)}
+                style={{
+                  padding: 8,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface0,
+                  borderWidth: active ? 1.5 : 1,
+                  borderColor: active ? colors.foreground : colors.border,
+                  gap: 2,
+                }}
+              >
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700", flex: 1 }}>
+                    {w.name || w.bareId}
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                    {w.layer} · {w.kind === "Subflow" ? "子流程" : "主流程"}
+                    {w.hasCommandVerify ? " · command" : ""}
+                  </Text>
+                </View>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{w.canonicalRef}</Text>
+                {w.description ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11 }} numberOfLines={2}>
+                    {w.description}
+                  </Text>
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+
+      {effectiveRef && selectedSummary ? (
+        <View style={{ padding: 10, borderRadius: 8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, gap: 8 }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>
+                {selectedSummary.name || selectedSummary.bareId} ({selectedSummary.canonicalRef})
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                层级：{selectedSummary.layer} · {selectedSummary.isReadOnly ? "只读内置" : "自定义"}
+                {selectedSummary.hasCommandVerify ? " · 含 verify(command)" : ""}
+              </Text>
+            </View>
+            {onStartSessionLocal && selectedSummary.kind !== "Subflow" && !selectedSummary.hasCommandVerify ? (
+              <BoardButton
+                label="▶ 轻量运行"
+                variant="primary"
+                size="xs"
+                theme={theme}
+                onPress={() => onStartSessionLocal(selectedSummary.canonicalRef)}
+              />
+            ) : null}
+          </View>
+
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            <ChipButton label="展平步骤图" active={inspectorTab === "graph"} theme={theme} onPress={() => setInspectorTab("graph")} />
+            <ChipButton label="Mermaid 源码" active={inspectorTab === "mermaid"} theme={theme} onPress={() => setInspectorTab("mermaid")} />
+            <ChipButton label="YAML 定义" active={inspectorTab === "yaml"} theme={theme} onPress={() => setInspectorTab("yaml")} />
+          </View>
+
+          {preview?.diagnostics?.length ? (
+            <View style={{ gap: 3, padding: 6, borderRadius: 6, backgroundColor: "#f59e0b18", borderWidth: 1, borderColor: "#f59e0b66" }}>
+              {preview.diagnostics.map((d, idx) => (
+                <Text key={`${d.code}-${idx}`} style={{ color: d.isWarning ? "#d97706" : "#ef4444", fontSize: 11 }}>
+                  [{d.code}] {d.message}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+
+          {inspectorTab === "graph" ? (
+            previewQuery.isLoading ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>正在生成展平步骤图…</Text>
+            ) : graph ? (
+              <View style={{ gap: 6 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                  入口：{graph.entryStepId} · 节点 {graph.nodeCount ?? graph.nodes.length} · 连边{" "}
+                  {graph.edgeCount ?? graph.edges?.length ?? 0} · 步数熔断 {graph.maxTotalSteps}
+                </Text>
+                {graph.loopBoundaries.length > 0 ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                    有界循环：
+                    {graph.loopBoundaries
+                      .map((b) => `${b.subflowDomainId || b.stepId} (≤${b.maxIterations}→${b.onMaxIterations ?? "$escalate"})`)
+                      .join(" · ")}
+                  </Text>
+                ) : null}
+                <View style={{ gap: 4 }}>
+                  {graph.nodes.map((node, idx) => {
+                    const outEdges = (graph.edges ?? []).filter((e) => e.fromStepId === node.id);
+                    return (
+                      <View key={node.id} style={{ padding: 6, borderRadius: 6, backgroundColor: colors.surface1, gap: 2 }}>
+                        <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                          #{idx + 1} {node.id} ({node.kind})
+                          {node.label && node.label !== node.id ? ` · ${node.label}` : ""}
+                        </Text>
+                        {outEdges.length > 0 ? (
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                            {outEdges
+                              .map((e) => `${e.branchName || e.kind} → ${e.toStepId}${e.isLoopEdge ? " 🔁" : ""}`)
+                              .join("  |  ")}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>暂无展平步骤图数据。</Text>
+            )
+          ) : inspectorTab === "mermaid" ? (
+            <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1 }}>
+              <Text style={{ color: colors.foreground, fontSize: 11 }} selectable>
+                {preview?.mermaid || graph?.mermaid || "// 暂无 Mermaid 流程图源码"}
+              </Text>
+            </View>
+          ) : (
+            <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1 }}>
+              <Text style={{ color: colors.foreground, fontSize: 11 }} selectable>
+                {itemQuery.isLoading ? "正在读取 YAML…" : (item?.yamlContent || "# 暂无 YAML 内容")}
+              </Text>
+            </View>
+          )}
         </View>
       ) : null}
     </PanelContainer>

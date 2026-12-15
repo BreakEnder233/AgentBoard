@@ -33,7 +33,9 @@ import type {
   UpdateInstallMode,
   UpdateOperationState,
   UpdateStatus,
+  WorkflowCurrentPrompt,
   WorkflowItem,
+  WorkflowPreviewGraphOutput,
   WorkflowRunDetail,
   WorkflowRunSummary,
   WorkflowSummary,
@@ -239,6 +241,7 @@ function parseTag(raw: unknown): BoardTag | null {
     defaultVerifyPreset: asNullableString(obj.defaultVerifyPreset),
     defaultRequireWalkthrough: asNullableBoolean(obj.defaultRequireWalkthrough),
     defaultWorkflowId: asNullableString(obj.defaultWorkflowId),
+    defaultWorkflowInputs: parseNullableStringRecord(obj.defaultWorkflowInputs),
     promptHint: asNullableString(obj.promptHint),
     sortOrder: asNumber(obj.sortOrder, 0),
   };
@@ -272,6 +275,7 @@ function parseTask(raw: unknown): BoardTask | null {
     status: asString(obj.status, "Unknown"),
     executionMode: asString(obj.executionMode, "AutoImplement"),
     workflowId: asNullableString(obj.workflowId),
+    workflowInputs: parseNullableStringRecord(obj.workflowInputs),
     workflowRunId: asNullableString(obj.workflowRunId),
     waitKind: asNullableString(obj.waitKind),
     waitReason: asNullableString(obj.waitReason),
@@ -397,6 +401,7 @@ function parseScheduledTask(raw: unknown): ScheduledTask | null {
     priority: asNumber(obj.priority, 50),
     executionMode: asString(obj.executionMode, "AutoImplement"),
     workflowId: asNullableString(obj.workflowId),
+    workflowInputs: parseNullableStringRecord(obj.workflowInputs),
     autoMerge: asBoolean(obj.autoMerge, true),
     adapterName: asString(obj.adapterName, "paseo"),
     model: asString(obj.model, "pro"),
@@ -513,6 +518,13 @@ function parseStringRecord(raw: unknown): Record<string, string> {
     }
   }
   return result;
+}
+
+function parseNullableStringRecord(raw: unknown): Record<string, string> | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const result = parseStringRecord(obj);
+  return Object.keys(result).length > 0 ? result : null;
 }
 
 function parseSubtaskProgressMap(raw: unknown): Record<string, SubtaskProgress> {
@@ -743,6 +755,7 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
       staleSessionTaskIds: asNumberArray(snapshot.staleSessionTaskIds),
       subtaskProgressByTaskId: parseSubtaskProgressMap(snapshot.subtaskProgressByTaskId),
       statusEnteredAtUtcByTaskId: parseStringRecord(snapshot.statusEnteredAtUtcByTaskId),
+      workflowRunStatusByTaskId: parseStringRecord(data.workflowRunStatusByTaskId),
       mergeQueue,
       testQueue,
       performancePlan: parsePerformancePlan(data.performancePlan),
@@ -1163,7 +1176,11 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
       }
 
       case "workflows": {
-        const qs = toQueryString({ kind: input.workflowKind });
+        const qs = toQueryString({
+          kind: input.workflowKind,
+          layer: input.layer,
+          includeShadowed: input.includeShadowed,
+        });
         const res = await fetchWithTimeout(`${serverUrl}/api/workflows${qs}`, { method: "GET" }, 8000);
         if (!res.ok) return { ok: false, error: `获取工作流列表失败（HTTP ${res.status}）` };
         const raw = asRecord(await res.json());
@@ -1229,6 +1246,24 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         return { ok: true, error: null, workflowValidation: raw };
       }
 
+      case "workflow-preview": {
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/workflows/preview-graph`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              workflowId: input.workflowId,
+              yamlContent: input.yamlContent,
+            }),
+          },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `预览工作流步骤图失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as WorkflowPreviewGraphOutput;
+        return { ok: true, error: null, workflowPreview: raw };
+      }
+
       case "workflow-runs": {
         const qs = toQueryString({
           carrier: input.carrier || "session_local",
@@ -1280,9 +1315,34 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
                 endedAtUtc: asNullableString(ex.endedAtUtc),
               }))
           : [];
+        const rawPrompt = asRecord(raw.currentPrompt);
+        const currentPrompt: WorkflowCurrentPrompt | null = rawPrompt
+          ? {
+              runId: asString(rawPrompt.runId, run.runId),
+              taskId: asNullableNumber(rawPrompt.taskId),
+              repoId: asNullableString(rawPrompt.repoId),
+              workflowId: asString(rawPrompt.workflowId, run.workflowId),
+              workflowName: asString(rawPrompt.workflowName, run.workflowName),
+              status: asString(rawPrompt.status, run.status),
+              isTerminal: asBoolean(rawPrompt.isTerminal, Boolean(run.isTerminal)),
+              waitingApproval: asBoolean(rawPrompt.waitingApproval, Boolean(run.waitingApproval)),
+              storageDirPath: asNullableString(rawPrompt.storageDirPath),
+              stepId: asNullableString(rawPrompt.stepId),
+              stepTitle: asNullableString(rawPrompt.stepTitle),
+              stepKind: asNullableString(rawPrompt.stepKind),
+              globalAttempt: asNullableNumber(rawPrompt.globalAttempt),
+              loopIteration: asNullableNumber(rawPrompt.loopIteration),
+              effectiveSessionMode: asNullableString(rawPrompt.effectiveSessionMode),
+              prompt: asNullableString(rawPrompt.prompt),
+              fullPrompt: asNullableString(rawPrompt.fullPrompt),
+              outcomeSummary: asNullableString(rawPrompt.outcomeSummary),
+              lastError: asNullableString(rawPrompt.lastError),
+            }
+          : null;
         const workflowRun: WorkflowRunDetail = {
           run,
           maxTotalSteps: asNumber(raw.maxTotalSteps, 50),
+          currentPrompt,
           executions,
           pendingApproval: parseWorkflowPendingApproval(raw.pendingApproval, run.runId),
         };
@@ -1442,6 +1502,9 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (req.workflowId && req.workflowId.trim().length > 0) {
           payload.workflowId = req.workflowId.trim();
         }
+        if (req.workflowInputs && Object.keys(req.workflowInputs).length > 0) {
+          payload.workflowInputs = req.workflowInputs;
+        }
         body = JSON.stringify(payload);
         defaultOkMessage = "已创建工单。";
         break;
@@ -1459,6 +1522,8 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (req.executionMode !== undefined) payload.executionMode = req.executionMode;
         if (req.workflowId !== undefined) payload.workflowId = req.workflowId ? req.workflowId.trim() : null;
         if (req.clearWorkflowId) payload.clearWorkflowId = true;
+        if (req.workflowInputs !== undefined) payload.workflowInputs = req.workflowInputs;
+        if (req.clearWorkflowInputs) payload.clearWorkflowInputs = true;
         if (req.priority !== undefined) payload.priority = Math.round(req.priority);
         if (req.autoMerge !== undefined) payload.autoMerge = req.autoMerge;
         if (req.adapterName !== undefined) payload.adapterName = req.adapterName.trim();
@@ -2015,6 +2080,7 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     staleSessionTaskIds: [],
     subtaskProgressByTaskId: {},
     statusEnteredAtUtcByTaskId: {},
+    workflowRunStatusByTaskId: {},
     mergeQueue: null,
     testQueue: null,
     performancePlan: null,

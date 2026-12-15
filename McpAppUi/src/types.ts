@@ -8,6 +8,7 @@ export interface TagItem {
   defaultVerifyPreset?: string | null;
   defaultRequireWalkthrough?: boolean | null;
   defaultWorkflowId?: string | null;
+  defaultWorkflowInputs?: Record<string, string> | null;
   promptHint?: string | null;
   sortOrder: number;
 }
@@ -173,6 +174,7 @@ export interface ScheduledTaskItem {
   priority: number;
   executionMode: string;
   workflowId?: string | null;
+  workflowInputs?: Record<string, string> | null;
   autoMerge: boolean;
   adapterName: string;
   model: string;
@@ -223,6 +225,7 @@ export interface TaskItem {
   priority: number;
   executionMode: string;
   workflowId?: string | null;
+  workflowInputs?: Record<string, string> | null;
   workflowRunId?: string | null;
   dispatchMode?: string;
   status: string;
@@ -286,6 +289,8 @@ export interface BatchUpdateTasksPayload {
   executionMode?: string;
   workflowId?: string;
   clearWorkflowId?: boolean;
+  workflowInputs?: Record<string, string>;
+  clearWorkflowInputs?: boolean;
   autoMerge?: boolean;
   requireWalkthrough?: boolean;
   adapterName?: string;
@@ -778,6 +783,7 @@ export interface BoardPayload {
   connectedCollabWaiterTaskIds?: number[];
   connectedMergeWaiterTaskIds?: number[];
   pendingMergeRetryTaskIds?: number[];
+  workflowRunStatusByTaskId?: Record<string, string>;
   testQueue?: TestQueueSnapshot | null;
   mergeQueue?: MergeQueueSnapshot | null;
   performancePlan?: PerformancePlanSnapshot | null;

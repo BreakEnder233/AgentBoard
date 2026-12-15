@@ -77,6 +77,19 @@ export function createSessionLocalWorkflowDrawer(
   let launchInputSpecs: WorkflowInputSpec[] = [];
   let launchSeq = 0;
 
+  const getApprovalKey = (runId: string, detail?: WorkflowRunDetailPayload | null): string =>
+    `${runId}:${detail?.run.currentExecutionId || detail?.run.currentStepId || ''}`;
+
+  const clearApprovalCacheForRun = (runId: string): void => {
+    const prefix = `${runId}:`;
+    for (const key of [...approvalCache.keys()]) {
+      if (key === runId || key.startsWith(prefix)) approvalCache.delete(key);
+    }
+    for (const key of [...approvalErrorMap.keys()]) {
+      if (key === runId || key.startsWith(prefix)) approvalErrorMap.delete(key);
+    }
+  };
+
   const notifyCounts = (allRuns: WorkflowRunSummary[]) => {
     const activeCount = allRuns.filter(r => !r.isTerminal).length;
     const approvalCount = allRuns.filter(r => r.waitingApproval || r.status === 'WaitingApproval').length;
@@ -167,16 +180,50 @@ export function createSessionLocalWorkflowDrawer(
     }
 
     if (!selectedDetail) {
-      detailHostEl.innerHTML = '<div class="empty-col" style="padding:20px;">选择左侧一条轻量工作流运行以查看步骤进度、提示词或执行人工审批。</div>';
+      if (detailHostEl.dataset.wfLocalSig !== '__empty__') {
+        detailHostEl.dataset.wfLocalSig = '__empty__';
+        detailHostEl.innerHTML = '<div class="empty-col" style="padding:20px;">选择左侧一条轻量工作流运行以查看步骤进度、提示词或执行人工审批。</div>';
+      }
       return;
     }
 
     const { run, executions, currentPrompt } = selectedDetail;
     const isApprovalWait = run.waitingApproval || run.status === 'WaitingApproval';
-    const pendingApproval = selectedDetail.pendingApproval || approvalCache.get(run.runId) || null;
-    const approvalErr = approvalErrorMap.get(run.runId);
+    const approvalKey = getApprovalKey(run.runId, selectedDetail);
+    const pendingApproval = selectedDetail.pendingApproval || approvalCache.get(approvalKey) || null;
+    const approvalErr = approvalErrorMap.get(approvalKey);
     const preview = previewCache.get(run.workflowId);
     const statusMeta = getWorkflowRunStatusMeta(run.status);
+    const maxSteps = selectedDetail.maxTotalSteps || preview?.preview?.maxTotalSteps || 50;
+
+    const detailSig = JSON.stringify({
+      runId: run.runId,
+      status: run.status,
+      isTerminal: run.isTerminal,
+      waitingApproval: isApprovalWait,
+      currentStepId: run.currentStepId,
+      currentExecutionId: run.currentExecutionId,
+      totalStepsExecuted: run.totalStepsExecuted,
+      maxSteps,
+      lastError: run.lastError,
+      outcomeSummary: run.outcomeSummary,
+      execLen: executions.length,
+      lastExecStatus: executions[executions.length - 1]?.status,
+      lastExecEnded: executions[executions.length - 1]?.endedAtUtc,
+      loopDomains: run.loopDomainIterations,
+      hasPreview: Boolean(preview?.preview?.nodes?.length),
+      approvalStep: pendingApproval?.stepId,
+      approvalNonce: pendingApproval?.approvalNonce || '',
+      requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
+      approvalErr,
+      promptStep: currentPrompt?.stepId,
+      promptText: currentPrompt?.fullPrompt || currentPrompt?.prompt || ''
+    });
+
+    if (detailHostEl.dataset.wfLocalSig === detailSig) {
+      return;
+    }
+    detailHostEl.dataset.wfLocalSig = detailSig;
 
     let approvalCardHtml = '';
     if (isApprovalWait) {
@@ -190,7 +237,7 @@ export function createSessionLocalWorkflowDrawer(
             ${pendingApproval?.requireNoteOnReject ? '<span class="tag tag-warn">驳回必填说明</span>' : ''}
           </div>
           <div class="wf-approval-prompt">${esc(promptText)}</div>
-          <textarea id="wfLocalApprovalNote" rows="2" placeholder="填写审批备注或驳回原因...">${esc(draftNote)}</textarea>
+          <textarea id="wfLocalApprovalNote" rows="2" placeholder="${pendingApproval?.requireNoteOnReject ? '填写审批备注（驳回时必须填写原因）...' : '填写审批备注或驳回原因...'}">${esc(draftNote)}</textarea>
           <div class="action-bar" style="justify-content:space-between;align-items:center;">
             <span class="text-faint" style="font-size:11px;">
               ${nonce
@@ -270,7 +317,7 @@ export function createSessionLocalWorkflowDrawer(
             <button type="button" class="btn btn-xs" id="wfLocalCopyIdBtn" title="复制 Run ID">${esc(run.runId)}</button>
           </div>
           <div class="text-faint" style="font-size:11px;margin-top:3px;">
-            模板: <code>${esc(run.workflowId)}</code> · 步数 ${run.totalStepsExecuted}/${selectedDetail.maxTotalSteps || 50}
+            模板: <code>${esc(run.workflowId)}</code> · 步数 ${run.totalStepsExecuted}/${maxSteps}
             ${run.storageDirPath ? ` · 存储: <code class="mono">${esc(run.storageDirPath)}</code>` : ''}
           </div>
         </div>
@@ -337,25 +384,36 @@ export function createSessionLocalWorkflowDrawer(
         noteEl.oninput = () => approvalDraftByRun.set(run.runId, noteEl.value);
       }
       document.getElementById('wfLocalRefreshNonceBtn')?.addEventListener('click', () => {
-        approvalCache.delete(run.runId);
-        approvalErrorMap.delete(run.runId);
+        clearApprovalCacheForRun(run.runId);
+        delete detailHostEl.dataset.wfLocalSig;
         void selectRun(run.runId);
       });
       const resolve = async (approved: boolean) => {
-        const nonce = selectedDetail?.pendingApproval?.approvalNonce || approvalCache.get(run.runId)?.approvalNonce;
+        const currentApproval = selectedDetail?.pendingApproval || approvalCache.get(getApprovalKey(run.runId, selectedDetail));
+        const nonce = currentApproval?.approvalNonce;
         if (!nonce) {
           showToast('尚未获取到审批凭证 (approvalNonce)');
           return;
         }
-        const note = (document.getElementById('wfLocalApprovalNote') as HTMLTextAreaElement | null)?.value.trim() || undefined;
+        const noteElNow = document.getElementById('wfLocalApprovalNote') as HTMLTextAreaElement | null;
+        const note = noteElNow?.value.trim() || undefined;
+        if (!approved && currentApproval?.requireNoteOnReject && !note) {
+          showToast('该审批步骤要求驳回时必须填写原因说明');
+          noteElNow?.focus();
+          return;
+        }
         try {
           await transport.resolveWorkflowApproval(run.runId, { approved, approvalNonce: nonce, note });
           approvalDraftByRun.delete(run.runId);
-          approvalCache.delete(run.runId);
+          clearApprovalCacheForRun(run.runId);
+          delete detailHostEl.dataset.wfLocalSig;
           showToast(approved ? '已批准轻量流程继续执行' : '已驳回轻量流程当前步骤');
           await loadRuns(run.runId);
         } catch (err) {
           showToast(`审批失败：${(err as Error).message}`);
+          clearApprovalCacheForRun(run.runId);
+          delete detailHostEl.dataset.wfLocalSig;
+          await selectRun(run.runId);
         }
       };
       document.getElementById('wfLocalApproveBtn')?.addEventListener('click', () => { void resolve(true); });
@@ -372,15 +430,21 @@ export function createSessionLocalWorkflowDrawer(
       selectedDetail = detail;
 
       const isApproval = detail.run.waitingApproval || detail.run.status === 'WaitingApproval';
-      if (isApproval && !detail.pendingApproval?.approvalNonce) {
+      const key = getApprovalKey(runId, detail);
+      if (!isApproval) {
+        clearApprovalCacheForRun(runId);
+      } else if (detail.pendingApproval?.approvalNonce) {
+        approvalCache.set(key, detail.pendingApproval);
+        approvalErrorMap.delete(key);
+      } else if (!approvalCache.get(key)?.approvalNonce) {
         try {
           const ap = await transport.getWorkflowApproval(runId);
           if (selectedRunId === runId) {
-            approvalCache.set(runId, ap);
-            approvalErrorMap.delete(runId);
+            approvalCache.set(key, ap);
+            approvalErrorMap.delete(key);
           }
         } catch (err) {
-          approvalErrorMap.set(runId, (err as Error).message);
+          approvalErrorMap.set(key, (err as Error).message);
         }
       }
 
@@ -397,6 +461,7 @@ export function createSessionLocalWorkflowDrawer(
         renderDetail();
       }
     } catch (err) {
+      delete detailHostEl.dataset.wfLocalSig;
       detailHostEl.innerHTML = `<div class="banner banner-err">读取运行详情失败：${esc((err as Error).message)}</div>`;
     }
   };

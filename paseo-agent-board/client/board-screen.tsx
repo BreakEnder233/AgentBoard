@@ -8,6 +8,7 @@ import {
   type BoardTask,
   type SubtaskProgress,
   getBoardSnapshotRpc,
+  queryBoardDataRpc,
   runBoardActionRpc,
 } from "../shared/board";
 import { CreateTaskPanel } from "./create-task-panel";
@@ -23,6 +24,7 @@ import {
   SoftwareUpdatePanel,
   SystemControlPanel,
   TagManagerPanel,
+  WorkflowLibraryPanel,
 } from "./management-panels";
 import { PerformancePlanPanel } from "./performance-panel";
 import { TaskDetailPanel } from "./task-detail-panel";
@@ -53,6 +55,7 @@ type ActiveToolPanel =
   | "create"
   | "schedules"
   | "sessionLocal"
+  | "workflowLibrary"
   | "perf"
   | "tags"
   | "attach"
@@ -92,6 +95,7 @@ function computeTimeFromUtc(preset: TimePreset): string | undefined {
 export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProps) {
   const queryClient = useQueryClient();
   const fetchSnapshot = useRpc(getBoardSnapshotRpc);
+  const runQuery = useRpc(queryBoardDataRpc);
   const executeAction = useRpc(runBoardActionRpc);
 
   const [activeView, setActiveView] = useState<ActiveView>("board");
@@ -101,6 +105,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
   const [editingTask, setEditingTask] = useState<BoardTask | null>(null);
   const [subtaskParentId, setSubtaskParentId] = useState<number | null>(null);
   const [logsInitialTaskId, setLogsInitialTaskId] = useState<number | null>(null);
+  const [sessionLocalPresetWfId, setSessionLocalPresetWfId] = useState<string | null>(null);
 
   // 筛选状态（对齐 McpAppUi filterbar）
   const [searchText, setSearchText] = useState("");
@@ -135,6 +140,24 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
     refetchInterval: 5000,
   });
 
+  const sessionLocalBadgeQuery = useQuery({
+    queryKey: ["agentboard", "sessionLocalBadge"],
+    queryFn: () => runQuery({ kind: "workflow-runs", carrier: "session_local", activeOnly: true, limit: 30 }),
+    enabled: Boolean(boardQuery.data?.online),
+    refetchInterval: 5000,
+  });
+  const activeSessionLocalRuns = sessionLocalBadgeQuery.data?.workflowRuns ?? [];
+  const sessionLocalActiveCount = activeSessionLocalRuns.filter((r) => !r.isTerminal).length;
+  const sessionLocalApprovalCount = activeSessionLocalRuns.filter(
+    (r) => r.waitingApproval || r.status === "WaitingApproval",
+  ).length;
+  const sessionLocalBtnLabel =
+    sessionLocalApprovalCount > 0
+      ? `⚡ 轻量流程 (${sessionLocalActiveCount}·⏳${sessionLocalApprovalCount})`
+      : sessionLocalActiveCount > 0
+        ? `⚡ 轻量流程 (${sessionLocalActiveCount})`
+        : "⚡ 轻量流程";
+
   const actionMutation = useMutation({
     mutationFn: executeAction,
     onSuccess: (res, variables) => {
@@ -148,6 +171,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
         setActiveTool(null);
       }
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["agentboard", "sessionLocalBadge"] });
       if (selectedTaskId) {
         void queryClient.invalidateQueries({ queryKey: ["agentboard", "taskDetail", selectedTaskId] });
       }
@@ -192,11 +216,22 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
     }
   }, [data?.performancePlan]);
 
-  // 分区一：需介入、待审核 (Failed & PlanReady)
+  const isAttentionTask = (t: BoardTask) =>
+    !t.isArchived &&
+    (t.status === "Failed" || t.status === "PlanReady" || (t.status === "Waiting" && t.waitKind === "WorkflowApproval"));
+
+  const testingTaskIds = useMemo(() => {
+    const set = new Set<number>();
+    for (const run of data?.testQueue?.running ?? []) set.add(run.taskId);
+    for (const run of data?.testQueue?.queued ?? []) set.add(run.taskId);
+    return set;
+  }, [data?.testQueue]);
+
+  // 分区一：需介入、待审核 (Failed, PlanReady & Waiting+WorkflowApproval)
   const attentionTasks = useMemo(() => {
     const entered = data?.statusEnteredAtUtcByTaskId ?? {};
     return allTasks
-      .filter((t) => !t.isArchived && (t.status === "Failed" || t.status === "PlanReady"))
+      .filter(isAttentionTask)
       .sort((a, b) => {
         const ta = new Date(entered[String(a.id)] || a.updatedAtUtc || 0).getTime();
         const tb = new Date(entered[String(b.id)] || b.updatedAtUtc || 0).getTime();
@@ -206,7 +241,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
 
   // 分区二：主看板 (未开始、进行中、已完成)
   const mainAllTasks = useMemo(
-    () => allTasks.filter((t) => !t.isArchived && t.status !== "Failed" && t.status !== "PlanReady"),
+    () => allTasks.filter((t) => !t.isArchived && !isAttentionTask(t)),
     [allTasks],
   );
   const mainFilteredTasks = useMemo(() => {
@@ -405,12 +440,24 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
               </>
             ) : null}
             {data?.online ? (
-              <ChipButton
-                label="⚡ 轻量流程"
-                active={activeTool === "sessionLocal"}
-                theme={theme}
-                onPress={() => toggleTool("sessionLocal")}
-              />
+              <>
+                <ChipButton
+                  label="📚 流程库"
+                  active={activeTool === "workflowLibrary"}
+                  theme={theme}
+                  onPress={() => toggleTool("workflowLibrary")}
+                />
+                <ChipButton
+                  label={sessionLocalBtnLabel}
+                  active={activeTool === "sessionLocal"}
+                  accentColor={sessionLocalApprovalCount > 0 ? "#f59e0b" : undefined}
+                  theme={theme}
+                  onPress={() => {
+                    setSessionLocalPresetWfId(null);
+                    toggleTool("sessionLocal");
+                  }}
+                />
+              </>
             ) : null}
             <BoardButton
               label={overlapWarningCount > 0 ? `更多 (${overlapWarningCount})` : "更多"}
@@ -463,7 +510,16 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                 <BoardButton label="模型与工作树" size="xs" theme={theme} onPress={() => toggleTool("maintenance")} />
               </>
             ) : null}
-            <BoardButton label="轻量流程 (session_local)" size="xs" theme={theme} onPress={() => toggleTool("sessionLocal")} />
+            <BoardButton label="流程库预览 (Workflow Library)" size="xs" theme={theme} onPress={() => toggleTool("workflowLibrary")} />
+            <BoardButton
+              label="轻量流程 (session_local)"
+              size="xs"
+              theme={theme}
+              onPress={() => {
+                setSessionLocalPresetWfId(null);
+                toggleTool("sessionLocal");
+              }}
+            />
             <BoardButton label="仓库管理" size="xs" theme={theme} onPress={() => toggleTool("repos")} />
             <BoardButton label="软件更新" size="xs" theme={theme} onPress={() => toggleTool("update")} />
             <BoardButton label="系统" size="xs" theme={theme} onPress={() => toggleTool("system")} />
@@ -694,7 +750,22 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
         <SessionLocalWorkflowsPanel
           theme={theme}
           busy={actionMutation.isPending}
+          presetWorkflowId={sessionLocalPresetWfId}
           onAction={runAction}
+          onClose={() => {
+            setSessionLocalPresetWfId(null);
+            setActiveTool(null);
+          }}
+        />
+      ) : null}
+
+      {data?.online && activeTool === "workflowLibrary" ? (
+        <WorkflowLibraryPanel
+          theme={theme}
+          onStartSessionLocal={(workflowId) => {
+            setSessionLocalPresetWfId(workflowId);
+            setActiveTool("sessionLocal");
+          }}
           onClose={() => setActiveTool(null)}
         />
       ) : null}
@@ -908,6 +979,8 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                   tags={task.tagIds.map((id) => tagById.get(id)).filter((x): x is BoardTag => Boolean(x))}
                   unreadCount={data.unreadMessageCounts[String(task.id)] ?? 0}
                   isStale={staleSet.has(task.id)}
+                  workflowRunStatus={data.workflowRunStatusByTaskId?.[String(task.id)]}
+                  isTestingNow={testingTaskIds.has(task.id)}
                   subtaskProgress={data.subtaskProgressByTaskId[String(task.id)]}
                   canStartNow={false}
                   theme={theme}
@@ -996,6 +1069,8 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                       tags={t.tagIds.map((id) => tagById.get(id)).filter((x): x is BoardTag => Boolean(x))}
                       unreadCount={data.unreadMessageCounts[String(t.id)] ?? 0}
                       isStale={staleSet.has(t.id)}
+                      workflowRunStatus={data.workflowRunStatusByTaskId?.[String(t.id)]}
+                      isTestingNow={testingTaskIds.has(t.id)}
                       subtaskProgress={data.subtaskProgressByTaskId[String(t.id)]}
                       canStartNow={canStartNow}
                       theme={theme}
@@ -1082,6 +1157,8 @@ function TaskCard({
   tags,
   unreadCount,
   isStale,
+  workflowRunStatus,
+  isTestingNow,
   subtaskProgress,
   canStartNow,
   theme,
@@ -1097,6 +1174,8 @@ function TaskCard({
   tags: BoardTag[];
   unreadCount: number;
   isStale: boolean;
+  workflowRunStatus?: string;
+  isTestingNow?: boolean;
   subtaskProgress?: SubtaskProgress;
   canStartNow: boolean;
   theme: PluginScreenProps["theme"];
@@ -1106,12 +1185,16 @@ function TaskCard({
   onAction: (action: "publish" | "approve-plan" | "retry" | "start-now" | "force-wake" | "archive") => void;
 }) {
   const colors = theme.colors;
-  const accent = STATUS_ACCENT[task.status] ?? colors.border;
   const isWorkflowTask = task.executionMode === "Workflow" || Boolean(task.workflowId || task.workflowRunId);
   const isWorkflowApproval = task.status === "Waiting" && task.waitKind === "WorkflowApproval";
+  const accent = isWorkflowApproval ? (STATUS_ACCENT.PlanReady ?? "#f59e0b") : (STATUS_ACCENT[task.status] ?? colors.border);
+  const isWorkflowVerifyPhase = isWorkflowTask && (workflowRunStatus === "WaitingVerify" || Boolean(isTestingNow));
   const isWorkflowServerPhase =
     isWorkflowTask &&
-    (isWorkflowApproval || task.status === "WaitingVerify" || (task.status === "Running" && !task.managedSessionId && !task.sessionId));
+    (isWorkflowApproval ||
+      isWorkflowVerifyPhase ||
+      workflowRunStatus === "WaitingApproval" ||
+      (task.status === "Running" && !task.managedSessionId && !task.sessionId));
   const effectiveStale = isWorkflowServerPhase ? false : isStale;
 
   return (
@@ -1160,7 +1243,7 @@ function TaskCard({
             #{task.id} {task.title}
           </Text>
         </View>
-        <StatusBadge status={task.status} theme={theme} />
+        <StatusBadge status={task.status} waitKind={task.waitKind} theme={theme} />
       </View>
 
       {/* 标签 & 告警徽标 */}
@@ -1176,15 +1259,11 @@ function TaskCard({
               </Text>
             </View>
           ) : null}
-          {isWorkflowApproval ? (
-            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#f59e0b22" }}>
-              <Text style={{ color: "#d97706", fontSize: 10, fontWeight: "600" }}>⏳ 待审批</Text>
-            </View>
-          ) : task.status === "WaitingVerify" && isWorkflowTask ? (
+          {isWorkflowVerifyPhase ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#3b82f622" }}>
               <Text style={{ color: "#3b82f6", fontSize: 10, fontWeight: "600" }}>Verify步骤</Text>
             </View>
-          ) : isWorkflowTask && task.workflowRunId && task.status === "Running" && !task.managedSessionId && !task.sessionId ? (
+          ) : !isWorkflowApproval && isWorkflowTask && task.workflowRunId && task.status === "Running" && !task.managedSessionId && !task.sessionId ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#64748b22" }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>流程调度中</Text>
             </View>

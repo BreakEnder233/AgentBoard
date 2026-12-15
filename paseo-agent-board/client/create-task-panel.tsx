@@ -72,7 +72,9 @@ export function CreateTaskPanel({
         : "AutoImplement",
   );
   const [workflowId, setWorkflowId] = useState(editingTask?.workflowId ?? "");
-  const [workflowInputValues, setWorkflowInputValues] = useState<Record<string, string>>({});
+  const [workflowInputValues, setWorkflowInputValues] = useState<Record<string, string>>(
+    editingTask?.workflowInputs ? { ...editingTask.workflowInputs } : {},
+  );
   const [userTouchedWorkflow, setUserTouchedWorkflow] = useState(Boolean(editingTask?.workflowId));
   const [priorityText, setPriorityText] = useState(String(editingTask?.priority ?? 50));
   const [adapterName, setAdapterName] = useState(
@@ -148,20 +150,57 @@ export function CreateTaskPanel({
     setSelectedTagIds((prev) => {
       const exists = prev.includes(tagId);
       const next = exists ? prev.filter((id) => id !== tagId) : [...prev, tagId];
+
+      const tagById = new Map(snapshot.tags.map((t) => [t.id, t]));
+      let resolvedModel: string | null = null;
+      let resolvedPreset: string | null = null;
+      let resolvedRequireWt: boolean | null = null;
+      let resolvedWorkflowId: string | null = null;
+      let resolvedWorkflowInputs: Record<string, string> | null = null;
+
+      for (const tid of next) {
+        let cursor: number | null | undefined = tid;
+        const seen = new Set<number>();
+        while (cursor && !seen.has(cursor)) {
+          seen.add(cursor);
+          const tag = tagById.get(cursor);
+          if (!tag) break;
+          if (!resolvedModel && tag.defaultModel) resolvedModel = tag.defaultModel;
+          if (!resolvedPreset && tag.defaultVerifyPreset) resolvedPreset = tag.defaultVerifyPreset;
+          if (resolvedRequireWt === null && tag.defaultRequireWalkthrough !== null && tag.defaultRequireWalkthrough !== undefined) {
+            resolvedRequireWt = tag.defaultRequireWalkthrough;
+          }
+          if (!resolvedWorkflowId && tag.defaultWorkflowId) {
+            resolvedWorkflowId = tag.defaultWorkflowId;
+            if (tag.defaultWorkflowInputs && Object.keys(tag.defaultWorkflowInputs).length > 0) {
+              resolvedWorkflowInputs = { ...tag.defaultWorkflowInputs };
+            }
+          } else if (
+            !resolvedWorkflowInputs &&
+            tag.defaultWorkflowInputs &&
+            Object.keys(tag.defaultWorkflowInputs).length > 0
+          ) {
+            resolvedWorkflowInputs = { ...tag.defaultWorkflowInputs };
+          }
+          cursor = tag.parentId;
+        }
+      }
+
       if (!exists) {
-        const tag = snapshot.tags.find((t) => t.id === tagId);
-        if (tag?.defaultModel) {
-          setModel(tag.defaultModel);
-        }
-        if (tag?.defaultVerifyPreset) {
-          setVerifyPreset(tag.defaultVerifyPreset);
-        }
-        if (tag?.defaultRequireWalkthrough !== null && tag?.defaultRequireWalkthrough !== undefined) {
-          setRequireWalkthrough(tag.defaultRequireWalkthrough);
-        }
-        if (!isEditing && !isWorkflowLocked && !userTouchedWorkflow && tag?.defaultWorkflowId) {
+        if (resolvedModel) setModel(resolvedModel);
+        if (resolvedPreset) setVerifyPreset(resolvedPreset);
+        if (resolvedRequireWt !== null) setRequireWalkthrough(resolvedRequireWt);
+      }
+
+      if (!isEditing && !isWorkflowLocked && !userTouchedWorkflow) {
+        if (resolvedWorkflowId) {
           setExecutionMode("Workflow");
-          setWorkflowId(tag.defaultWorkflowId);
+          setWorkflowId(resolvedWorkflowId);
+          setWorkflowInputValues(resolvedWorkflowInputs ? { ...resolvedWorkflowInputs } : {});
+        } else if (executionMode === "Workflow") {
+          setExecutionMode("AutoImplement");
+          setWorkflowId("");
+          setWorkflowInputValues({});
         }
       }
       return next;
@@ -183,10 +222,36 @@ export function CreateTaskPanel({
       setLocalError("工作流编排模式请选择工作流模板。");
       return;
     }
+
+    let normalizedInputs: Record<string, string> | undefined;
+    if (executionMode === "Workflow" && workflowId.trim() && !isWorkflowLocked) {
+      const merged: Record<string, string> = {};
+      for (const spec of workflowInputSpecs) {
+        const rawVal = workflowInputValues[spec.name] ?? spec.defaultValue ?? "";
+        if (spec.required && !rawVal.trim()) {
+          setLocalError(`请填写工作流必填参数：${spec.name}`);
+          return;
+        }
+        if (rawVal !== "") {
+          merged[spec.name] = rawVal;
+        }
+      }
+      for (const [k, v] of Object.entries(workflowInputValues)) {
+        if (v !== "") merged[k] = v;
+      }
+      if (Object.keys(merged).length > 0) {
+        normalizedInputs = merged;
+      }
+    }
+
     const parsedPriority = Number(priorityText.trim());
     const priority = Number.isFinite(parsedPriority) ? Math.round(parsedPriority) : 50;
     const parentTaskId = parseOptionalId(parentTaskIdText);
     const dependencyIds = parseIdList(dependencyIdsText);
+
+    const hadSavedInputs = Boolean(
+      editingTask?.workflowInputs && Object.keys(editingTask.workflowInputs).length > 0,
+    );
 
     setLocalError(null);
     onSubmit(
@@ -196,6 +261,12 @@ export function CreateTaskPanel({
         executionMode,
         workflowId: executionMode === "Workflow" ? workflowId.trim() || undefined : undefined,
         clearWorkflowId: isEditing && !isWorkflowLocked && executionMode !== "Workflow" && Boolean(editingTask?.workflowId),
+        workflowInputs: !isWorkflowLocked && executionMode === "Workflow" ? normalizedInputs : undefined,
+        clearWorkflowInputs:
+          isEditing &&
+          !isWorkflowLocked &&
+          hadSavedInputs &&
+          (executionMode !== "Workflow" || !normalizedInputs),
         priority,
         autoMerge,
         adapterName,
@@ -390,9 +461,6 @@ export function CreateTaskPanel({
                     />
                   </View>
                 ))}
-                <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
-                  提示：当前工单运行时默认按工作流默认值执行，如有特殊要求请一并补充到需求描述。
-                </Text>
               </View>
             ) : (
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>

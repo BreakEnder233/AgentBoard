@@ -5,6 +5,7 @@ import {
   collectWorkflowInputValues,
   loadWorkflowCatalog,
   loadWorkflowInputs,
+  normalizeWorkflowInputsForSubmit,
   renderDynamicWorkflowInputsHtml,
   renderWorkflowOptionsHtml
 } from '../utils/workflowUi';
@@ -220,6 +221,9 @@ export function createTaskModal(
     priority: inPriority.value,
     mode: inMode.value,
     workflowId: inWorkflowId.value,
+    workflowInputs: inMode.value === 'Workflow'
+      ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
+      : {},
     autoMerge: inAutoMerge.value,
     parent: inParent.value,
     adapter: inAdapter.value,
@@ -377,6 +381,7 @@ export function createTaskModal(
     let defaultPreset: string | null = null;
     let defaultRequireWt: boolean | null = null;
     let defaultWorkflowId: string | null = null;
+    let defaultWorkflowInputs: Record<string, string> | null = null;
     for (const tid of selectedTagIds) {
       let cursor: number | null | undefined = tid;
       const seen = new Set<number>();
@@ -386,7 +391,14 @@ export function createTaskModal(
         if (!tag) break;
         if (!defaultModel && tag.defaultModel) defaultModel = tag.defaultModel;
         if (!defaultPreset && tag.defaultVerifyPreset) defaultPreset = tag.defaultVerifyPreset;
-        if (!defaultWorkflowId && tag.defaultWorkflowId) defaultWorkflowId = tag.defaultWorkflowId;
+        if (!defaultWorkflowId && tag.defaultWorkflowId) {
+          defaultWorkflowId = tag.defaultWorkflowId;
+          if (tag.defaultWorkflowInputs && Object.keys(tag.defaultWorkflowInputs).length > 0) {
+            defaultWorkflowInputs = { ...tag.defaultWorkflowInputs };
+          }
+        } else if (!defaultWorkflowInputs && tag.defaultWorkflowInputs && Object.keys(tag.defaultWorkflowInputs).length > 0) {
+          defaultWorkflowInputs = { ...tag.defaultWorkflowInputs };
+        }
         if (defaultRequireWt === null && typeof tag.defaultRequireWalkthrough === 'boolean') {
           defaultRequireWt = tag.defaultRequireWalkthrough;
         }
@@ -434,10 +446,12 @@ export function createTaskModal(
     if (!userTouchedMode && !userTouchedWorkflow) {
       if (defaultWorkflowId) {
         inMode.value = 'Workflow';
-        void syncWorkflowSection(false, defaultWorkflowId);
+        workflowInputValues = defaultWorkflowInputs ? { ...defaultWorkflowInputs } : {};
+        void syncWorkflowSection(true, defaultWorkflowId);
       } else if (inMode.value === 'Workflow') {
         inMode.value = 'AutoImplement';
         inWorkflowId.value = '';
+        workflowInputValues = {};
         void syncWorkflowSection(false, '');
       }
     }
@@ -638,7 +652,7 @@ export function createTaskModal(
     userTouchedMode = true;
     userTouchedWorkflow = Boolean(task.workflowId);
     workflowInputSpecs = [];
-    workflowInputValues = {};
+    workflowInputValues = task.workflowInputs ? { ...task.workflowInputs } : {};
     followDefaultModel = task.modelSource === 'default';
     selectedTierKey = task.modelSource?.startsWith('tier:')
       ? normalizeTierKey(task.modelSource.slice('tier:'.length))
@@ -681,7 +695,7 @@ export function createTaskModal(
       task.model,
       task.verifyPreset
     );
-    void syncWorkflowSection(false, initialWfId);
+    void syncWorkflowSection(true, initialWfId);
     renderTaskAttachments();
     initialFormSnapshot = captureFormSnapshot();
     openModal('taskModal', { focusSelector: '#inTitle' });
@@ -756,6 +770,20 @@ export function createTaskModal(
           showToast('选择工作流编排模式时必须指定工作流模板');
           return;
         }
+        let normalizedWorkflowInputs: Record<string, string> | undefined;
+        if (!lockedWorkflow && inMode.value === 'Workflow' && inWorkflowId.value) {
+          const collectedInputs = {
+            ...workflowInputValues,
+            ...collectWorkflowInputValues(inWorkflowInputsHost)
+          };
+          for (const spec of workflowInputSpecs) {
+            if (spec.required && !(collectedInputs[spec.name] ?? '').trim()) {
+              showToast(`请填写工作流必填参数：${spec.name}`);
+              return;
+            }
+          }
+          normalizedWorkflowInputs = normalizeWorkflowInputsForSubmit(collectedInputs);
+        }
         const payload: Record<string, unknown> = {
           title: inTitle.value.trim(),
           description: inDesc.value.trim(),
@@ -774,8 +802,18 @@ export function createTaskModal(
             delete payload.executionMode;
           } else if (inMode.value === 'Workflow' && inWorkflowId.value) {
             payload.workflowId = inWorkflowId.value;
-          } else if (editingTask.workflowId) {
-            payload.clearWorkflowId = true;
+            if (normalizedWorkflowInputs) {
+              payload.workflowInputs = normalizedWorkflowInputs;
+            } else if (editingTask.workflowInputs && Object.keys(editingTask.workflowInputs).length > 0) {
+              payload.clearWorkflowInputs = true;
+            }
+          } else {
+            if (editingTask.workflowId) {
+              payload.clearWorkflowId = true;
+            }
+            if (editingTask.workflowInputs && Object.keys(editingTask.workflowInputs).length > 0) {
+              payload.clearWorkflowInputs = true;
+            }
           }
           if (userTouchedModel) {
             if (followDefaultModel) {
@@ -813,6 +851,9 @@ export function createTaskModal(
           if (parentTaskId) payload.parentTaskId = parentTaskId;
           if (inMode.value === 'Workflow' && inWorkflowId.value) {
             payload.workflowId = inWorkflowId.value;
+            if (normalizedWorkflowInputs) {
+              payload.workflowInputs = normalizedWorkflowInputs;
+            }
           }
           payload.publishImmediately = inPublish.checked;
           const created = await transport.createTask(payload);

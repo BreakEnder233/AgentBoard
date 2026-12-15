@@ -3,8 +3,10 @@ import type { BatchUpdateTasksPayload, BoardPayload, ModelTierKey, TaskItem, Wor
 import { STATUS_LABELS, buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
 import {
+  collectWorkflowInputValues,
   loadWorkflowCatalog,
   loadWorkflowInputs,
+  normalizeWorkflowInputsForSubmit,
   renderDynamicWorkflowInputsHtml,
   renderWorkflowOptionsHtml
 } from '../utils/workflowUi';
@@ -134,6 +136,7 @@ export function createBatchEditModal(
     }
     if (seq !== workflowLoadSeq) return;
     inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, {}, allLocked, 'be');
+    updateChangeSummary();
   };
 
   const getEditableTasks = (): TaskItem[] =>
@@ -297,10 +300,18 @@ export function createBatchEditModal(
 
     if (inClearWorkflow.checked && !inClearWorkflow.disabled) {
       payload.clearWorkflowId = true;
+      payload.clearWorkflowInputs = true;
       labels.push('清空工作流绑定');
     } else if (inWorkflowId.value && !beWorkflowWrap.classList.contains('hidden')) {
       payload.workflowId = inWorkflowId.value;
       labels.push(`工作流 → ${inWorkflowId.value}`);
+      if (!isAllWorkflowLocked()) {
+        const normalizedInputs = normalizeWorkflowInputsForSubmit(collectWorkflowInputValues(inWorkflowInputsHost));
+        if (normalizedInputs) {
+          payload.workflowInputs = normalizedInputs;
+          labels.push(`工作流参数 (${Object.keys(normalizedInputs).length} 项)`);
+        }
+      }
     }
     markFieldModified(inWorkflowId, Boolean(inWorkflowId.value || inClearWorkflow.checked));
 
@@ -399,6 +410,7 @@ export function createBatchEditModal(
     void syncWorkflowSection();
     updateChangeSummary();
   };
+  inWorkflowInputsHost.oninput = updateChangeSummary;
   inAutoMerge.onchange = updateChangeSummary;
   inRequireWalkthrough.onchange = updateChangeSummary;
   inPreset.onchange = updateChangeSummary;

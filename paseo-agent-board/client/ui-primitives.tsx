@@ -312,9 +312,20 @@ export function ChipButton({
   );
 }
 
-export function StatusBadge({ status, theme }: { status: string; theme: BoardTheme }) {
-  const accent = STATUS_ACCENT[status] ?? theme.colors.foregroundMuted;
-  const label = STATUS_LABELS[status] ?? status;
+export function StatusBadge({
+  status,
+  waitKind,
+  theme,
+}: {
+  status: string;
+  waitKind?: string | null;
+  theme: BoardTheme;
+}) {
+  const isWorkflowApproval = status === "Waiting" && waitKind === "WorkflowApproval";
+  const accent = isWorkflowApproval
+    ? (STATUS_ACCENT.PlanReady ?? "#f59e0b")
+    : (STATUS_ACCENT[status] ?? theme.colors.foregroundMuted);
+  const label = isWorkflowApproval ? "待审批" : (STATUS_LABELS[status] ?? status);
   return (
     <View
       style={{

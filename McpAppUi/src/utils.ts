@@ -67,12 +67,20 @@ export const MESSAGE_KIND_LABELS: Record<string, string> = {
   Notice: '提醒'
 };
 
+export function getTaskStatusLabel(status: string, waitKind?: string | null): string {
+  if (status === 'Waiting' && waitKind === 'WorkflowApproval') {
+    return '待审批';
+  }
+  return STATUS_LABELS[status] || status;
+}
+
 export function esc(value: unknown): string {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
+    .replaceAll('"', '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export function shortHash(hash?: string | null): string {

@@ -242,7 +242,8 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         {
             Name = "工作流默认标签",
             Color = "#6366f1",
-            DefaultWorkflowId = "builtin:plan-review-implement"
+            DefaultWorkflowId = "builtin:plan-review-implement",
+            DefaultWorkflowInputs = new Dictionary<string, string> { ["target"] = "ui-r1" }
         });
 
         TaskItem wfTask = _boardService.CreateTask(new CreateTaskRequest
@@ -250,6 +251,7 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
             Title = "Workflow UI 快照验证单",
             ExecutionMode = Enum_ExecutionMode.Workflow,
             WorkflowId = "builtin:plan-review-implement",
+            WorkflowInputs = new Dictionary<string, string> { ["focus"] = "frontend" },
             TagIds = [wfTag.Id],
             PublishImmediately = true
         });
@@ -265,6 +267,9 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         string json = System.Text.Json.JsonSerializer.Serialize(payload, jsonOpts);
         Assert.Contains("\"Workflow\"", json);
         Assert.Contains("builtin:plan-review-implement", json);
+        Assert.Contains("workflowRunStatusByTaskId", json);
+        Assert.Contains("defaultWorkflowInputs", json);
+        Assert.Contains("workflowInputs", json);
         Assert.DoesNotContain("approvalNonce", json, StringComparison.OrdinalIgnoreCase);
 
         string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
@@ -277,16 +282,90 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("wfApprovalNote", appJs);
         Assert.Contains("wfRetryMode", appJs);
         Assert.Contains("actWorkflowAbort", appJs);
+        Assert.Contains("workflowRunStatusByTaskId", appJs);
+        Assert.Contains("workflowInputs", appJs);
+        Assert.Contains("clearWorkflowInputs", appJs);
+        Assert.Contains("defaultWorkflowInputs", appJs);
+        Assert.Contains("clearDefaultWorkflowInputs", appJs);
+        Assert.Contains("KeepDependentsBlocked", appJs);
+        Assert.Contains("requireNoteOnReject", appJs);
+        Assert.DoesNotContain("暂未持久化自定义 inputs", appJs);
+        Assert.DoesNotContain("WaitingVerify\"===t.status", appJs);
+        Assert.DoesNotContain("t.status===\"WaitingVerify\"", appJs);
         Assert.Contains("workflowLibraryModal", indexHtml);
         Assert.Contains("sessionLocalModal", indexHtml);
         Assert.Contains("wfLibTrustCommandVerify", indexHtml);
         Assert.Contains("tagDefaultWorkflowId", indexHtml);
         Assert.Contains("board_workflow_approval", mcpAppHtml);
         Assert.Contains("wfApprovalNote", mcpAppHtml);
+        Assert.Contains("workflowRunStatusByTaskId", mcpAppHtml);
+        Assert.Contains("workflowInputs", mcpAppHtml);
+        Assert.Contains("KeepDependentsBlocked", mcpAppHtml);
+        Assert.DoesNotContain("暂未持久化自定义 inputs", mcpAppHtml);
         Assert.Contains("workflowLibraryModal", mcpAppHtml);
         Assert.Contains("sessionLocalModal", mcpAppHtml);
         Assert.Contains("tagDefaultWorkflowId", mcpAppHtml);
         Assert.Equal("builtin:plan-review-implement", wfTask.WorkflowId);
+    }
+
+    // 行为: AgentBoard/双端 UI 审计 R1 修复契约校验（Paseo Hooks 顺序、WorkflowInputs 接入、状态一致性与安全中止策略）
+    [Fact]
+    public void WorkflowUiAuditR1Contracts_EnforceHooksInputsStatusAndAbortPolicies()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+
+        string paseoDetailPath = Path.Combine(repoRoot, "paseo-agent-board", "client", "task-detail-panel.tsx");
+        string paseoDetail = File.ReadAllText(paseoDetailPath);
+        int memoIdx = paseoDetail.IndexOf("const stepProgressNodes = useMemo(", StringComparison.Ordinal);
+        int earlyReturnIdx = paseoDetail.IndexOf("if (detailQuery.isLoading && !task)", StringComparison.Ordinal);
+        Assert.True(memoIdx > 0 && earlyReturnIdx > 0 && memoIdx < earlyReturnIdx,
+            "TaskDetailPanel 中的 stepProgressNodes useMemo 必须位于所有条件早返回之前。");
+        Assert.DoesNotContain("task.status === \"WaitingVerify\"", paseoDetail);
+        Assert.Contains("wfRun?.run.status === \"WaitingVerify\"", paseoDetail);
+        Assert.Contains("cascadePolicy: \"KeepDependentsBlocked\"", paseoDetail);
+        Assert.Contains("waitKind={task.waitKind}", paseoDetail);
+        Assert.Contains("requireNoteOnReject", paseoDetail);
+
+        string paseoBoard = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "board-screen.tsx"));
+        Assert.DoesNotContain("task.status === \"WaitingVerify\"", paseoBoard);
+        Assert.Contains("t.waitKind === \"WorkflowApproval\"", paseoBoard);
+        Assert.Contains("workflowRunStatusByTaskId", paseoBoard);
+        Assert.Contains("WorkflowLibraryPanel", paseoBoard);
+        Assert.Contains("sessionLocalBadge", paseoBoard);
+
+        string paseoCreate = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "create-task-panel.tsx"));
+        Assert.Contains("editingTask?.workflowInputs", paseoCreate);
+        Assert.Contains("clearWorkflowInputs", paseoCreate);
+        Assert.Contains("tag.parentId", paseoCreate);
+        Assert.DoesNotContain("默认按工作流默认值执行", paseoCreate);
+
+        string paseoPanels = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "management-panels.tsx"));
+        Assert.Contains("editingOriginal", paseoPanels);
+        Assert.Contains("defaultWorkflowInputs", paseoPanels);
+        Assert.Contains("clearDefaultWorkflowInputs", paseoPanels);
+        Assert.Contains("detail.currentPrompt", paseoPanels);
+        Assert.Contains("export function WorkflowLibraryPanel", paseoPanels);
+        Assert.DoesNotContain("暂未持久化自定义 inputs", paseoPanels);
+
+        string paseoServer = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "server", "board.ts"));
+        Assert.Contains("workflowRunStatusByTaskId", paseoServer);
+        Assert.Contains("case \"workflow-preview\":", paseoServer);
+        Assert.Contains("currentPrompt,", paseoServer);
+        Assert.Contains("defaultWorkflowInputs:", paseoServer);
+        Assert.Contains("workflowInputs:", paseoServer);
+
+        string mcpDetail = File.ReadAllText(Path.Combine(repoRoot, "McpAppUi", "src", "components", "detailDrawer.ts"));
+        Assert.DoesNotContain("t.status === 'WaitingVerify'", mcpDetail);
+        Assert.DoesNotContain("task.status === 'WaitingVerify'", mcpDetail);
+        Assert.Contains("getWorkflowApprovalCacheKey", mcpDetail);
+        Assert.Contains("clearWorkflowApprovalCacheForRun", mcpDetail);
+        Assert.Contains("effectiveSessionActivity", mcpDetail);
+        Assert.Contains("'KeepDependentsBlocked'", mcpDetail);
+        Assert.Contains("驳回必填说明", mcpDetail);
+
+        string mcpUtils = File.ReadAllText(Path.Combine(repoRoot, "McpAppUi", "src", "utils.ts"));
+        Assert.Contains("&#39;", mcpUtils);
+        Assert.Contains("getTaskStatusLabel", mcpUtils);
     }
 
     private TaskItem CreateAndRunTask(string title, int priority = 50)

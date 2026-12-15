@@ -7,6 +7,7 @@ import {
   formatShortWorkflowRef,
   loadWorkflowCatalog,
   loadWorkflowInputs,
+  normalizeWorkflowInputsForSubmit,
   renderDynamicWorkflowInputsHtml,
   renderWorkflowOptionsHtml
 } from '../utils/workflowUi';
@@ -159,10 +160,10 @@ export function createTagManagerModal(
     inDesc.value = tag.description || '';
     inDefaultPreset.value = tag.defaultVerifyPreset || '';
     inDefaultWalkthrough.value = tag.defaultRequireWalkthrough === true ? 'true' : tag.defaultRequireWalkthrough === false ? 'false' : '';
-    workflowInputValues = {};
+    workflowInputValues = tag.defaultWorkflowInputs ? { ...tag.defaultWorkflowInputs } : {};
     inPromptHint.value = tag.promptHint || '';
     inSortOrder.value = String(tag.sortOrder || 0);
-    void syncTagWorkflowSection(false, tag.defaultWorkflowId || '');
+    void syncTagWorkflowSection(true, tag.defaultWorkflowId || '');
   };
 
   const renderTree = () => {
@@ -259,6 +260,12 @@ export function createTagManagerModal(
         };
 
         const selectedDefaultModel = defaultModelSelector?.getValue() || '';
+        const collectedWorkflowInputs = inDefaultWorkflowId.value
+          ? normalizeWorkflowInputsForSubmit({
+              ...workflowInputValues,
+              ...collectWorkflowInputValues(inWorkflowInputsHost)
+            })
+          : undefined;
         if (editingTagId !== null) {
           if (parentVal !== null) payload.parentId = parentVal;
           else payload.clearParentId = true;
@@ -269,8 +276,14 @@ export function createTagManagerModal(
           if (inDefaultWalkthrough.value === 'true') payload.defaultRequireWalkthrough = true;
           else if (inDefaultWalkthrough.value === 'false') payload.defaultRequireWalkthrough = false;
           else payload.clearDefaultRequireWalkthrough = true;
-          if (inDefaultWorkflowId.value) payload.defaultWorkflowId = inDefaultWorkflowId.value;
-          else payload.clearDefaultWorkflowId = true;
+          if (inDefaultWorkflowId.value) {
+            payload.defaultWorkflowId = inDefaultWorkflowId.value;
+            if (collectedWorkflowInputs) payload.defaultWorkflowInputs = collectedWorkflowInputs;
+            else payload.clearDefaultWorkflowInputs = true;
+          } else {
+            payload.clearDefaultWorkflowId = true;
+            payload.clearDefaultWorkflowInputs = true;
+          }
           if (inPromptHint.value.trim()) payload.promptHint = inPromptHint.value.trim();
           else payload.clearPromptHint = true;
 
@@ -282,7 +295,10 @@ export function createTagManagerModal(
           if (inDefaultPreset.value) payload.defaultVerifyPreset = inDefaultPreset.value;
           if (inDefaultWalkthrough.value === 'true') payload.defaultRequireWalkthrough = true;
           else if (inDefaultWalkthrough.value === 'false') payload.defaultRequireWalkthrough = false;
-          if (inDefaultWorkflowId.value) payload.defaultWorkflowId = inDefaultWorkflowId.value;
+          if (inDefaultWorkflowId.value) {
+            payload.defaultWorkflowId = inDefaultWorkflowId.value;
+            if (collectedWorkflowInputs) payload.defaultWorkflowInputs = collectedWorkflowInputs;
+          }
           if (inPromptHint.value.trim()) payload.promptHint = inPromptHint.value.trim();
 
           await transport.createTag(payload);

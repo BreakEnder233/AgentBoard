@@ -242,6 +242,9 @@ export function createWorkflowLibraryModal(
   let activeTab: InspectorTab = 'graph';
   let isNewDraft = false;
   let loading = false;
+  let saving = false;
+
+  const normalizeEditableWorkflowId = (raw: string): string => raw.trim().replace(/^(global|repo):/i, '');
 
   const syncTabs = () => {
     modal.querySelectorAll<HTMLButtonElement>('[data-wflib-tab]').forEach(btn => {
@@ -271,9 +274,9 @@ export function createWorkflowLibraryModal(
     }
 
     const hasCmd = Boolean(validationState?.hasCommandVerify ?? selectedItem?.hasCommandVerify);
+    const isMcp = transport.mode === 'mcp';
     trustWrapEl.classList.toggle('hidden', !hasCmd);
     if (hasCmd) {
-      const isMcp = transport.mode === 'mcp';
       trustCheckbox.disabled = isMcp;
       if (isMcp) {
         trustCheckbox.checked = false;
@@ -284,6 +287,12 @@ export function createWorkflowLibraryModal(
     } else {
       trustCheckbox.checked = false;
     }
+
+    const blockedByMcpCmd = hasCmd && isMcp;
+    saveBtn.disabled = saving || blockedByMcpCmd;
+    saveBtn.title = blockedByMcpCmd
+      ? 'MCP 通道禁止保存含 verify(mode: command) 的工作流，请前往浏览器 Web 看板人工授信保存'
+      : '';
   };
 
   const renderList = () => {
@@ -431,12 +440,12 @@ export function createWorkflowLibraryModal(
 
   const validateCurrentYaml = async (useRefOnly = false) => {
     const yamlContent = yamlTextarea.value;
-    const bareId = saveBareIdInput.value.trim() || selectedItem?.bareId || 'inline';
-    const scope = saveScopeSelect.value as 'global' | 'repo';
+    const bareId = normalizeEditableWorkflowId(saveBareIdInput.value) || selectedItem?.bareId || 'inline';
+    const scope = (saveScopeSelect.value === 'repo' && listPayload?.hasRepoLibrary ? 'repo' : 'global') as 'global' | 'repo';
     try {
       const payload = useRefOnly && selectedItem && !isNewDraft
         ? { workflowId: selectedItem.canonicalRef }
-        : { workflowId: `${scope}:${bareId}`, yamlContent, scope };
+        : { workflowId: bareId, yamlContent, scope };
       const res = await transport.validateWorkflow(payload);
       validationState = res;
       if (!res.preview) {
@@ -502,7 +511,7 @@ export function createWorkflowLibraryModal(
   };
 
   const saveCurrentWorkflow = async () => {
-    const bareId = saveBareIdInput.value.trim();
+    const bareId = normalizeEditableWorkflowId(saveBareIdInput.value);
     if (!bareId) {
       showToast('请输入合法的工作流 ID（小写字母/数字/连字符/下划线/斜杠）');
       return;
@@ -514,6 +523,7 @@ export function createWorkflowLibraryModal(
       return;
     }
     const trustCommandVerify = transport.mode === 'web' && trustCheckbox.checked;
+    saving = true;
     saveBtn.disabled = true;
     saveBtn.textContent = '保存中…';
     try {
@@ -531,8 +541,9 @@ export function createWorkflowLibraryModal(
     } catch (err) {
       showToast(`保存失败：${(err as Error).message}`);
     } finally {
-      saveBtn.disabled = false;
+      saving = false;
       saveBtn.textContent = '保存到流程库';
+      syncTrustAndScopeUi();
     }
   };
 

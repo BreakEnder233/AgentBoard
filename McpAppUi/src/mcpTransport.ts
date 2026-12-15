@@ -308,12 +308,12 @@ export class McpBoardTransport implements BoardTransport {
     });
   }
 
-  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; status?: string; activeOnly?: boolean; limit?: number; offset?: number } = {}): Promise<WorkflowRunListPayload> {
+  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {
     return this.callTool<WorkflowRunListPayload>('board_workflow_run', {
       action: 'status',
       carrier: params.carrier ?? 'session_local',
-      activeOnly: params.activeOnly,
-      limit: params.limit
+      ...(params.activeOnly !== undefined ? { activeOnly: params.activeOnly } : {}),
+      ...(params.limit !== undefined ? { limit: params.limit } : {})
     });
   }
 

@@ -17,7 +17,7 @@ import type {
   TaskItem,
   TestRunRecord
 } from '../types';
-import { STATUS_LABELS, confirmAction, esc, formatCountdown, formatDuration, shortHash } from '../utils';
+import { STATUS_LABELS, confirmAction, esc, formatCountdown, formatDuration, getTaskStatusLabel, shortHash } from '../utils';
 import { formatShortWorkflowRef } from '../utils/workflowUi';
 import { svgIcon } from '../utils/icons';
 
@@ -212,9 +212,16 @@ export function renderBoardView(
     selectedTaskIds: uiState.selectedTaskIds
   };
 
-  // 1. 分区一：【需介入、待审核】按进入该状态的先后顺序排序
+  // 1. 分区一：【需介入、待审核】按进入该状态的先后顺序排序（含工作流人工审批）
+  const isAttentionTask = (t: TaskItem): boolean =>
+    !t.isArchived && (
+      t.status === 'Failed'
+      || t.status === 'PlanReady'
+      || (t.status === 'Waiting' && t.waitKind === 'WorkflowApproval')
+    );
+
   const attentionTasks = snapshot.tasks
-    .filter(t => !t.isArchived && (t.status === 'Failed' || t.status === 'PlanReady'))
+    .filter(isAttentionTask)
     .sort((a, b) => {
       const ta = resolveStatusEnteredMs(a, statusEnteredAtByTask);
       const tb = resolveStatusEnteredMs(b, statusEnteredAtByTask);
@@ -223,7 +230,7 @@ export function renderBoardView(
 
   // 2. 分区二：【未开始、进行中、已完成】按父子关系成树，同级按单号升序
   const mainTasks = snapshot.tasks.filter(
-    t => !t.isArchived && t.status !== 'Failed' && t.status !== 'PlanReady'
+    t => !t.isArchived && !isAttentionTask(t)
   );
   const mainForest = buildTaskForest(mainTasks);
   const mainParentIds = collectParentIds(mainForest);
@@ -1030,16 +1037,28 @@ function renderHorizontalCard(
   const blockingSchedules = ctx.blockingSchedulesByTaskId.get(t.id) || [];
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
-  const isWorkflowServerPhase = isWorkflowTask && (isWorkflowApproval || t.status === 'WaitingVerify' || (t.status === 'Running' && !t.sessionId));
-  const isStale = isWorkflowServerPhase ? false : ctx.staleSet.has(t.id);
+  const wfRunStatus = ctx.boardState.workflowRunStatusByTaskId?.[String(t.id)];
   const sessionActivity = ctx.sessionActivities[String(t.id)];
+  const isWorkflowVerifyPhase = isWorkflowTask && (wfRunStatus === 'WaitingVerify' || sessionActivity?.kind === 'WaitingTest');
+  const isWorkflowServerPhase = isWorkflowTask && (
+    isWorkflowApproval
+    || isWorkflowVerifyPhase
+    || wfRunStatus === 'WaitingApproval'
+    || (t.status === 'Running' && !t.sessionId)
+  );
+  const isStale = isWorkflowServerPhase ? false : ctx.staleSet.has(t.id);
+  const effectiveSessionActivity = isWorkflowServerPhase && sessionActivity && (
+    sessionActivity.kind === 'SuspectedStale' || sessionActivity.kind === 'SessionNotFound'
+  )
+    ? undefined
+    : sessionActivity;
   const unread = ctx.unreadCounts[String(t.id)] || 0;
   const attachmentCount = ctx.boardState.snapshot.attachmentCounts?.[String(t.id)] || 0;
   const isMergeLocked = ctx.boardState.snapshot.mergeLockTaskId === t.id;
   const testRun = ctx.testRunByTaskMap.get(t.id);
 
   const stateCardCls = `card-st-${t.status}`;
-  const keyExtraCls = t.status === 'Failed' ? 'task-key-err' : t.status === 'PlanReady' ? 'task-key-warn' : '';
+  const keyExtraCls = t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApproval) ? 'task-key-warn' : '';
   const scheduleWarnCls = blockingSchedules.length > 0 ? 'card-schedule-warn' : '';
   const archivedCls = t.isArchived ? 'card-is-archived' : '';
   const isSelected = ctx.selectedTaskIds.has(t.id);
@@ -1114,7 +1133,7 @@ function renderHorizontalCard(
     if (testHtml) centerBlocks.push(`<div class="row-progress-slot">${testHtml}</div>`);
   }
 
-  const activityBadge = renderSessionActivityBadge(sessionActivity, isStale);
+  const activityBadge = renderSessionActivityBadge(effectiveSessionActivity, isStale);
   if (activityBadge) {
     centerBlocks.push(activityBadge);
   }
@@ -1149,11 +1168,9 @@ function renderHorizontalCard(
   if (isWorkflowTask) {
     const shortRef = formatShortWorkflowRef(t.workflowId) || 'Workflow';
     badges.push(`<span class="tag tag-wf" title="工作流：${esc(t.workflowId || 'Workflow')}${t.workflowRunId ? ` (${esc(t.workflowRunId)})` : ''}">WF:${esc(shortRef)}</span>`);
-    if (isWorkflowApproval) {
-      badges.push('<span class="tag tag-warn">待审批</span>');
-    } else if (t.status === 'WaitingVerify') {
+    if (isWorkflowVerifyPhase) {
       badges.push('<span class="tag tag-plan">Verify步骤</span>');
-    } else if (t.workflowRunId && t.status === 'Running' && !t.sessionId) {
+    } else if (!isWorkflowApproval && t.workflowRunId && t.status === 'Running' && !t.sessionId) {
       badges.push('<span class="tag">流程调度中</span>');
     }
   }
@@ -1179,7 +1196,7 @@ function renderHorizontalCard(
   if (!t.isArchived && canManualStartQueuedTask(t, ctx)) {
     actions.push(`<button type="button" class="btn btn-primary btn-xs card-start-now-btn" data-task-id="${t.id}" title="立即开始执行">${svgIcon('play', 11)}<span>立即执行</span></button>`);
   }
-  if (!t.isArchived && t.status === 'Failed') {
+  if (!t.isArchived && (t.status === 'Failed' || t.status === 'Cancelled')) {
     actions.push(`<button type="button" class="btn btn-primary btn-xs card-retry-btn" data-task-id="${t.id}">${svgIcon('rotate-ccw', 11)}<span>重新激活</span></button>`);
   }
   if (!t.isArchived && t.status === 'PlanReady') {
@@ -1203,7 +1220,7 @@ function renderHorizontalCard(
         </label>
         ${toggleHtml}
         <span class="task-key ${keyExtraCls}">#${t.id}</span>
-        <span class="status-badge st-${esc(t.status)}">${esc(STATUS_LABELS[t.status] || t.status)}</span>
+        <span class="status-badge st-${esc(t.status)}">${esc(getTaskStatusLabel(t.status, t.waitKind))}</span>
         <div class="row-title-wrap">
           <div class="row-title" title="${esc(t.title)}">${esc(t.title)}</div>
           ${subExcerptHtml}

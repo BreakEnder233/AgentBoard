@@ -27,6 +27,7 @@ import {
   formatCountdown,
   formatDuration,
   formatTime,
+  getTaskStatusLabel,
   shortHash,
   showToast
 } from '../utils';
@@ -80,6 +81,24 @@ const workflowFetchInFlight = new Set<string>();
 const workflowApprovalDraftByRun = new Map<string, string>();
 const workflowRetryModeByTask = new Map<number, WorkflowRetryMode>();
 
+function getWorkflowApprovalCacheKey(runId: string, wfRun?: WorkflowRunDetailPayload): string {
+  return `${runId}:${wfRun?.run.currentExecutionId || wfRun?.run.currentStepId || ''}`;
+}
+
+function clearWorkflowApprovalCacheForRun(runId: string): void {
+  const prefix = `${runId}:`;
+  for (const key of [...workflowApprovalCache.keys()]) {
+    if (key === runId || key.startsWith(prefix)) {
+      workflowApprovalCache.delete(key);
+    }
+  }
+  for (const key of [...workflowApprovalError.keys()]) {
+    if (key === runId || key.startsWith(prefix)) {
+      workflowApprovalError.delete(key);
+    }
+  }
+}
+
 export function resetDetailDrawerState(): void {
   mountedTaskId = null;
   msgUploadingCount = 0;
@@ -105,13 +124,14 @@ export function renderDetailDrawer(
   const t = detail.task;
   const bodyEl = document.getElementById('detailBody')!;
 
+  const isWorkflowApprovalHeader = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
   const detailIdEl = document.getElementById('detailId')!;
   detailIdEl.textContent = `#${t.id}`;
-  detailIdEl.className = `task-key task-key-lg ${t.status === 'Failed' ? 'task-key-err' : t.status === 'PlanReady' ? 'task-key-warn' : ''}`;
+  detailIdEl.className = `task-key task-key-lg ${t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApprovalHeader) ? 'task-key-warn' : ''}`;
   detailIdEl.onclick = () => copyTextWithToast(`#${t.id}`, '已复制工单编号');
 
   const st = document.getElementById('detailStatus')!;
-  st.textContent = STATUS_LABELS[t.status] || t.status;
+  st.textContent = getTaskStatusLabel(t.status, t.waitKind);
   st.className = `status-badge st-${t.status}`;
   document.getElementById('detailTitle')!.textContent = t.title;
 
@@ -208,16 +228,26 @@ function updateDynamicSlots(
   const currentWfExec = wfRun?.executions?.find(e => e.stepId === wfRun.run.currentStepId)
     || wfRun?.executions?.[wfRun.executions.length - 1];
   const currentStepKind = currentWfExec?.stepKind;
+  const isWorkflowVerifyPhase = isWorkflowTask && (
+    wfRun?.run.status === 'WaitingVerify'
+    || sessionActivity?.kind === 'WaitingTest'
+    || currentStepKind === 'Verify'
+  );
   const isServerSideWorkflowStep = isWorkflowTask && (
     isWorkflowApproval
-    || t.status === 'WaitingVerify'
-    || currentStepKind === 'Verify'
+    || isWorkflowVerifyPhase
+    || wfRun?.run.status === 'WaitingApproval'
     || currentStepKind === 'Deliver'
     || currentStepKind === 'Approval'
     || (t.status === 'Running' && !t.sessionId)
   );
   const effectiveLiveSessionState = isServerSideWorkflowStep ? undefined : liveSessionState;
   const effectiveIsStaleSession = isServerSideWorkflowStep ? false : isStaleSession;
+  const effectiveSessionActivity = isServerSideWorkflowStep && sessionActivity && (
+    sessionActivity.kind === 'SuspectedStale' || sessionActivity.kind === 'SessionNotFound'
+  )
+    ? undefined
+    : sessionActivity;
 
   const actions: string[] = [];
   if (!['Done', 'Cancelled'].includes(t.status)) {
@@ -609,8 +639,8 @@ function updateDynamicSlots(
         ${waitingInfoRow}
         <div class="kv-k">关联会话</div>
         <div class="mono">
-          ${esc(t.sessionTitle || '-')}${liveSessionState ? ` [${esc(liveSessionState)}]` : ''}${renderDetailActivityTag(sessionActivity)}<br/>
-          ${sessionActivity?.lastUpdateTimeUtc ? `<span class="text-muted">最近活跃：${esc(formatTime(sessionActivity.lastUpdateTimeUtc))}</span><br/>` : ''}
+          ${esc(t.sessionTitle || '-')}${effectiveLiveSessionState ? ` [${esc(effectiveLiveSessionState)}]` : ''}${renderDetailActivityTag(effectiveSessionActivity)}<br/>
+          ${effectiveSessionActivity?.lastUpdateTimeUtc ? `<span class="text-muted">最近活跃：${esc(formatTime(effectiveSessionActivity.lastUpdateTimeUtc))}</span><br/>` : ''}
           ${sessionOpenHint ? `${esc(sessionOpenHint)} <button type="button" class="btn btn-xs" id="copySessionBtn">复制</button>` : '-'}
           ${extraSessionsHtml}
         </div>
@@ -1406,14 +1436,14 @@ function bindDynamicSlotEvents(
 
   wire('actWorkflowAbort', async () => {
     const ok = await confirmAction(
-      `确定强制中止工单 #${task.id} 的工作流运行并撤销工单吗？（将保留工作树与日志供排查）`,
+      `确定强制中止工单 #${task.id} 的工作流运行并撤销当前工单吗？仅中止当前工单及其运行实例，下游依赖工单将保持阻塞（不会连带取消），并保留工作树与日志供排查。`,
       '强制中止工作流',
       '确认中止',
       true
     );
     if (!ok) return;
-    await transport.cancelTask(task.id, 'CancelDependents', false, '用户在详情抽屉强制中止工作流');
-    showToast(`工单 #${task.id} 工作流已中止并撤销`);
+    await transport.cancelTask(task.id, 'KeepDependentsBlocked', false, '用户在详情抽屉强制中止工作流');
+    showToast(`工单 #${task.id} 工作流已中止并撤销（下游依赖保持阻塞）`);
     await callbacks.onRefresh();
   });
 
@@ -1604,7 +1634,7 @@ function renderWorkflowStepProgressHtml(
     let derivedStatus = ex?.status || 'Pending';
     if (isCurrent && task.status === 'Waiting' && task.waitKind === 'WorkflowApproval') {
       derivedStatus = 'WaitingApproval';
-    } else if (isCurrent && (runStatus === 'Running' || task.status === 'Running' || task.status === 'WaitingVerify')) {
+    } else if (isCurrent && (runStatus === 'Running' || runStatus === 'WaitingVerify' || task.status === 'Running')) {
       if (!ex || ex.status === 'Pending' || ex.status === 'Running') {
         derivedStatus = 'Running';
       }
@@ -1702,9 +1732,11 @@ function renderWorkflowDetailSlot(
   const wfRun = runId ? workflowRunCache.get(runId) : undefined;
   const preview = task.workflowId ? workflowPreviewCache.get(task.workflowId) : undefined;
   const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
-  const cachedApproval = runId ? workflowApprovalCache.get(runId) : undefined;
+  const approvalCacheKey = runId ? getWorkflowApprovalCacheKey(runId, wfRun) : '';
+  const cachedApproval = approvalCacheKey ? workflowApprovalCache.get(approvalCacheKey) : undefined;
   const pendingApproval = wfRun?.pendingApproval || cachedApproval || null;
-  const approvalErr = runId ? workflowApprovalError.get(runId) : undefined;
+  const approvalErr = approvalCacheKey ? workflowApprovalError.get(approvalCacheKey) : undefined;
+  const maxSteps = wfRun?.maxTotalSteps || preview?.preview?.maxTotalSteps || 50;
 
   const sig = JSON.stringify({
     taskId: task.id,
@@ -1715,13 +1747,16 @@ function renderWorkflowDetailSlot(
     runId,
     runStatus: wfRun?.run.status,
     currentStepId: wfRun?.run.currentStepId,
+    currentExecutionId: wfRun?.run.currentExecutionId,
     totalSteps: wfRun?.run.totalStepsExecuted,
+    maxSteps,
     execLen: wfRun?.executions?.length || 0,
     lastExec: wfRun?.executions?.[wfRun.executions.length - 1]?.status,
     lastExecUpdated: wfRun?.executions?.[wfRun.executions.length - 1]?.endedAtUtc,
     hasPreview: Boolean(preview?.preview?.nodes?.length),
     approvalStep: pendingApproval?.stepId,
-    approvalHasNonce: Boolean(pendingApproval?.approvalNonce),
+    approvalNonce: pendingApproval?.approvalNonce || '',
+    requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
     approvalErr
   });
 
@@ -1745,10 +1780,13 @@ function renderWorkflowDetailSlot(
       <div class="wf-approval-card">
         <div class="wf-approval-head">
           <span class="wf-approval-title">⚠ 工作流人工审批关卡</span>
-          <span class="tag tag-warn">${esc(pendingApproval?.stepId || wfRun?.run.currentStepId || 'approval')}</span>
+          <span class="action-bar" style="gap:4px;">
+            <span class="tag tag-warn">${esc(pendingApproval?.stepId || wfRun?.run.currentStepId || 'approval')}</span>
+            ${pendingApproval?.requireNoteOnReject ? '<span class="tag tag-warn">驳回必填说明</span>' : ''}
+          </span>
         </div>
         <div class="wf-approval-prompt">${esc(promptText)}</div>
-        <textarea id="wfApprovalNote" rows="2" placeholder="填写审批意见或驳回修改指导（驳回时建议填写原因）...">${esc(draftVal)}</textarea>
+        <textarea id="wfApprovalNote" rows="2" placeholder="${pendingApproval?.requireNoteOnReject ? '填写审批意见（驳回时必须填写原因说明）...' : '填写审批意见或驳回修改指导（驳回时建议填写原因）...'}">${esc(draftVal)}</textarea>
         <div class="action-bar" style="justify-content:space-between;align-items:center;">
           <span class="text-faint" style="font-size:11px;">
             ${nonce
@@ -1767,7 +1805,6 @@ function renderWorkflowDetailSlot(
     `;
   }
 
-  const maxSteps = preview?.preview?.maxTotalSteps || 50;
   const totalExecuted = wfRun?.run.totalStepsExecuted ?? 0;
   const runStatusText = wfRun?.run.status || (task.workflowRunId ? '加载中…' : '待启动');
 
@@ -1796,29 +1833,40 @@ function renderWorkflowDetailSlot(
       };
     }
 
+    const refreshApprovalMetadata = () => {
+      clearWorkflowApprovalCacheForRun(runId);
+      const key = getWorkflowApprovalCacheKey(runId, workflowRunCache.get(runId));
+      void transport.getWorkflowApproval(runId).then(res => {
+        workflowApprovalCache.set(key, res);
+        workflowApprovalError.delete(key);
+        renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+      }).catch(err => {
+        workflowApprovalError.set(key, (err as Error).message);
+        renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+      });
+    };
+
     const refreshBtn = document.getElementById('actWfRefreshApproval') as HTMLButtonElement | null;
     if (refreshBtn) {
-      refreshBtn.onclick = () => {
-        workflowApprovalCache.delete(runId);
-        workflowApprovalError.delete(runId);
-        void transport.getWorkflowApproval(runId).then(res => {
-          workflowApprovalCache.set(runId, res);
-          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
-        }).catch(err => {
-          workflowApprovalError.set(runId, (err as Error).message);
-          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
-        });
-      };
+      refreshBtn.onclick = refreshApprovalMetadata;
     }
 
     const resolveApproval = async (approved: boolean) => {
-      const latestApproval = workflowRunCache.get(runId)?.pendingApproval || workflowApprovalCache.get(runId);
+      const currentRun = workflowRunCache.get(runId);
+      const currentKey = getWorkflowApprovalCacheKey(runId, currentRun);
+      const latestApproval = currentRun?.pendingApproval || workflowApprovalCache.get(currentKey);
       const nonce = latestApproval?.approvalNonce;
       if (!nonce) {
         showToast('尚未获取到审批凭证 (approvalNonce)，请稍候或点击刷新审批凭证');
         return;
       }
-      const note = (document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null)?.value.trim() || undefined;
+      const noteElNow = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
+      const note = noteElNow?.value.trim() || undefined;
+      if (!approved && latestApproval?.requireNoteOnReject && !note) {
+        showToast('该审批步骤要求驳回时必须填写原因说明');
+        noteElNow?.focus();
+        return;
+      }
       const approveBtn = document.getElementById('actWfApprove') as HTMLButtonElement | null;
       const rejectBtn = document.getElementById('actWfReject') as HTMLButtonElement | null;
       if (approveBtn) approveBtn.disabled = true;
@@ -1830,12 +1878,15 @@ function renderWorkflowDetailSlot(
           note
         });
         workflowApprovalDraftByRun.delete(runId);
-        workflowApprovalCache.delete(runId);
+        clearWorkflowApprovalCacheForRun(runId);
         workflowRunLastFetchAt.delete(runId);
         showToast(approved ? '已批准工作流审批，工作流将继续推进' : '已驳回当前工作流步骤');
         await callbacks.onRefresh();
       } catch (err) {
         showToast(`工作流审批操作失败：${(err as Error).message}`);
+        clearWorkflowApprovalCacheForRun(runId);
+        workflowRunLastFetchAt.delete(runId);
+        refreshApprovalMetadata();
         if (approveBtn) approveBtn.disabled = false;
         if (rejectBtn) rejectBtn.disabled = false;
       }
@@ -1893,9 +1944,12 @@ async function hydrateWorkflowData(
           transport.getWorkflowRun(runId)
             .then(res => {
               workflowRunCache.set(runId, res);
-              if (res.pendingApproval?.approvalNonce) {
-                workflowApprovalCache.set(runId, res.pendingApproval);
-                workflowApprovalError.delete(runId);
+              if (res.run.status !== 'WaitingApproval' && !res.run.waitingApproval) {
+                clearWorkflowApprovalCacheForRun(runId);
+              } else if (res.pendingApproval?.approvalNonce) {
+                const key = getWorkflowApprovalCacheKey(runId, res);
+                workflowApprovalCache.set(key, res.pendingApproval);
+                workflowApprovalError.delete(key);
               }
               runUpdated = true;
               return true;
@@ -1908,24 +1962,30 @@ async function hydrateWorkflowData(
 
     const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
     if (isApprovalWait) {
-      const hasNonce = Boolean(workflowRunCache.get(runId)?.pendingApproval?.approvalNonce || workflowApprovalCache.get(runId)?.approvalNonce);
-      const appKey = `approval:${runId}`;
+      const currentRun = workflowRunCache.get(runId);
+      const approvalKey = getWorkflowApprovalCacheKey(runId, currentRun);
+      const hasNonce = Boolean(currentRun?.pendingApproval?.approvalNonce || workflowApprovalCache.get(approvalKey)?.approvalNonce);
+      const appKey = `approval:${approvalKey}`;
       if (!hasNonce && !workflowFetchInFlight.has(appKey)) {
         workflowFetchInFlight.add(appKey);
         tasks.push(
           transport.getWorkflowApproval(runId)
             .then(res => {
-              workflowApprovalCache.set(runId, res);
-              workflowApprovalError.delete(runId);
+              const latestKey = getWorkflowApprovalCacheKey(runId, workflowRunCache.get(runId));
+              workflowApprovalCache.set(latestKey, res);
+              workflowApprovalError.delete(latestKey);
               return true;
             })
             .catch(err => {
-              workflowApprovalError.set(runId, (err as Error).message);
+              const latestKey = getWorkflowApprovalCacheKey(runId, workflowRunCache.get(runId));
+              workflowApprovalError.set(latestKey, (err as Error).message);
               return true;
             })
             .finally(() => { workflowFetchInFlight.delete(appKey); })
         );
       }
+    } else {
+      clearWorkflowApprovalCacheForRun(runId);
     }
   }
 

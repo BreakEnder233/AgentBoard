@@ -7,6 +7,7 @@ import {
   formatShortWorkflowRef,
   loadWorkflowCatalog,
   loadWorkflowInputs,
+  normalizeWorkflowInputsForSubmit,
   renderDynamicWorkflowInputsHtml,
   renderWorkflowOptionsHtml
 } from '../utils/workflowUi';
@@ -282,9 +283,9 @@ export function createScheduleModal(
     inAutoMerge.value = item.autoMerge ? 'true' : 'false';
     inEnabled.checked = item.enabled;
     inPublish.checked = item.publishImmediately;
-    workflowInputValues = {};
+    workflowInputValues = item.workflowInputs ? { ...item.workflowInputs } : {};
     syncKindVisibility();
-    void syncWorkflowSection(initialWfId, false);
+    void syncWorkflowSection(initialWfId, true);
     populateSelectors(item.adapterName, item.model, item.verifyPreset);
   };
 
@@ -533,6 +534,20 @@ export function createScheduleModal(
           showToast('选择工作流编排模式时请选择工作流模板');
           return;
         }
+        let normalizedWorkflowInputs: Record<string, string> | undefined;
+        if (inMode.value === 'Workflow' && inWorkflowId.value) {
+          const collectedInputs = {
+            ...workflowInputValues,
+            ...collectWorkflowInputValues(inWorkflowInputsHost)
+          };
+          for (const spec of workflowInputSpecs) {
+            if (spec.required && !(collectedInputs[spec.name] ?? '').trim()) {
+              showToast(`请填写工作流必填参数：${spec.name}`);
+              return;
+            }
+          }
+          normalizedWorkflowInputs = normalizeWorkflowInputsForSubmit(collectedInputs);
+        }
         const precheckCommand = inPrecheckCommand.value.trim();
         const parsedTimeout = Number(inPrecheckTimeout.value);
         const precheckTimeoutSeconds = Number.isFinite(parsedTimeout) && inPrecheckTimeout.value.trim() !== ''
@@ -551,6 +566,8 @@ export function createScheduleModal(
           executionMode: inMode.value,
           workflowId: inMode.value === 'Workflow' ? inWorkflowId.value : null,
           clearWorkflowId: editingScheduleId !== null && inMode.value !== 'Workflow',
+          ...(inMode.value === 'Workflow' && normalizedWorkflowInputs ? { workflowInputs: normalizedWorkflowInputs } : {}),
+          clearWorkflowInputs: editingScheduleId !== null && (inMode.value !== 'Workflow' || !normalizedWorkflowInputs),
           autoMerge: inAutoMerge.value === 'true',
           adapterName: inAdapter.value,
           model: modelSelector?.getValue() || 'pro',

@@ -89,7 +89,7 @@ export interface BoardTransport {
   previewWorkflowGraph(params: { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowPreviewGraphPayload>;
   saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean }): Promise<WorkflowSavePayload>;
   deleteWorkflow(workflowId: string, layer?: 'global' | 'repo'): Promise<WorkflowDeletePayload>;
-  listWorkflowRuns(params?: { carrier?: 'session_local' | 'task_bound'; status?: string; activeOnly?: boolean; limit?: number; offset?: number }): Promise<WorkflowRunListPayload>;
+  listWorkflowRuns(params?: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number }): Promise<WorkflowRunListPayload>;
   startSessionLocalWorkflow(payload: { workflowId: string; inputs?: Record<string, string>; sessionId?: string; adapterName?: string; model?: string }): Promise<{ succeeded: boolean; run?: import('./types').WorkflowRunSummary; currentPrompt?: import('./types').WorkflowCurrentPromptPayload | null }>;
   cancelSessionLocalWorkflow(runId: string, reason?: string): Promise<unknown>;
   getWorkflowRun(runId: string): Promise<WorkflowRunDetailPayload>;
@@ -418,13 +418,11 @@ export class WebBoardTransport implements BoardTransport {
     });
   }
 
-  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; status?: string; activeOnly?: boolean; limit?: number; offset?: number } = {}): Promise<WorkflowRunListPayload> {
+  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {
     return apiJson<WorkflowRunListPayload>(`/api/workflows/runs${toQueryString({
       carrier: params.carrier ?? 'session_local',
-      status: params.status,
       activeOnly: params.activeOnly,
-      limit: params.limit,
-      offset: params.offset
+      limit: params.limit
     })}`);
   }
 

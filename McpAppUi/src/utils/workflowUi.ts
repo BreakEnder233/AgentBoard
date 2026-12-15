@@ -134,10 +134,7 @@ export function renderDynamicWorkflowInputsHtml(
     `;
   }).join('');
 
-  return `
-    <div class="wf-inputs-grid">${rows}</div>
-    <div class="text-faint" style="font-size:11px;">提示：当前工单运行时暂未持久化自定义 inputs 列，参数将使用工作流默认值（如有特殊要求请一并写入需求描述）。</div>
-  `;
+  return `<div class="wf-inputs-grid">${rows}</div>`;
 }
 
 export function collectWorkflowInputValues(container: HTMLElement): Record<string, string> {
@@ -151,15 +148,23 @@ export function collectWorkflowInputValues(container: HTMLElement): Record<strin
   return result;
 }
 
-const workflowListCache: { repoId: string | null; items: WorkflowLibrarySummary[] } = {
-  repoId: null,
-  items: []
-};
+export function normalizeWorkflowInputsForSubmit(values: Record<string, string>): Record<string, string> | undefined {
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(values)) {
+    const key = k.trim();
+    if (!key) continue;
+    if (v !== '') {
+      normalized[key] = v;
+    }
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+const workflowListCache = new Map<string, WorkflowLibrarySummary[]>();
 const workflowInputsCache = new Map<string, WorkflowInputSpec[]>();
 
 export function invalidateWorkflowCatalogCache(): void {
-  workflowListCache.repoId = null;
-  workflowListCache.items = [];
+  workflowListCache.clear();
   workflowInputsCache.clear();
 }
 
@@ -205,14 +210,17 @@ export async function loadWorkflowCatalog(
   repoId: string | null | undefined,
   forceRefresh = false
 ): Promise<WorkflowLibrarySummary[]> {
-  const normalizedRepo = repoId ?? null;
-  if (!forceRefresh && workflowListCache.items.length > 0 && workflowListCache.repoId === normalizedRepo) {
-    return workflowListCache.items;
+  const cacheKey = repoId ?? '__global__';
+  if (!forceRefresh) {
+    const cached = workflowListCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
   }
   const res = await transport.listWorkflows({ kind: 'workflow' });
-  workflowListCache.repoId = normalizedRepo;
-  workflowListCache.items = res.workflows || [];
-  return workflowListCache.items;
+  const items = res.workflows || [];
+  workflowListCache.set(cacheKey, items);
+  return items;
 }
 
 export async function loadWorkflowInputs(
