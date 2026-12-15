@@ -33,6 +33,7 @@ public sealed class PaseoHarnessAdapterTests
     {
         string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
         runner.Enqueue(new PaseoCliResult(
             0,
             $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
@@ -53,12 +54,13 @@ public sealed class PaseoHarnessAdapterTests
 
         Assert.Equal("ag_paseo_001", result.SessionId);
         Assert.Equal("paseo agent open ag_paseo_001", result.OpenHint);
-        Assert.Equal(3, runner.Invocations.Count);
-        Assert.Equal("project", runner.Invocations[0][0]);
-        Assert.Equal("workspace", runner.Invocations[1][0]);
-        Assert.Contains("prj_galaxybox", runner.Invocations[1]);
-        Assert.Contains("[#42][Dev] 适配测试", runner.Invocations[1]);
-        IReadOnlyList<string> args = runner.Invocations[2];
+        Assert.Equal(4, runner.Invocations.Count);
+        Assert.Equal(["workspace", "ls", "--json"], runner.Invocations[0]);
+        Assert.Equal("project", runner.Invocations[1][0]);
+        Assert.Equal("workspace", runner.Invocations[2][0]);
+        Assert.Contains("prj_galaxybox", runner.Invocations[2]);
+        Assert.Contains("[#42][Dev] 适配测试", runner.Invocations[2]);
+        IReadOnlyList<string> args = runner.Invocations[3];
         Assert.Equal("run", args[0]);
         Assert.Contains("--workspace", args);
         Assert.Contains("wks_task_42", args);
@@ -85,6 +87,7 @@ public sealed class PaseoHarnessAdapterTests
             }
         });
         runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
         runner.Enqueue(new PaseoCliResult(1, string.Empty, "create failed"));
         runner.Enqueue(new PaseoCliResult(0, """{"id":"ag_paseo_002"}""", string.Empty));
         runner.Enqueue(new PaseoCliResult(0, """{"ok":true}""", string.Empty));
@@ -100,10 +103,10 @@ public sealed class PaseoHarnessAdapterTests
         }, CancellationToken.None);
 
         Assert.Equal("ag_paseo_002", result.SessionId);
-        Assert.Equal(4, runner.Invocations.Count);
-        Assert.Contains("--cwd", runner.Invocations[2]);
-        Assert.Contains(repoRoot, runner.Invocations[2]);
-        Assert.Equal("send", runner.Invocations[3][0]);
+        Assert.Equal(5, runner.Invocations.Count);
+        Assert.Contains("--cwd", runner.Invocations[3]);
+        Assert.Contains(repoRoot, runner.Invocations[3]);
+        Assert.Equal("send", runner.Invocations[4][0]);
         Assert.Equal("多行任务\n详细说明", capturedPromptFromFile);
     }
 
@@ -224,6 +227,7 @@ public sealed class PaseoHarnessAdapterTests
                 }
             }
         });
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
         runner.Enqueue(new PaseoCliResult(
             0,
             $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
@@ -249,12 +253,12 @@ public sealed class PaseoHarnessAdapterTests
         }, CancellationToken.None);
 
         Assert.Equal("ag_paseo_397", result.SessionId);
-        Assert.Equal(4, runner.Invocations.Count);
-        IReadOnlyList<string> runArgs = runner.Invocations[2];
+        Assert.Equal(5, runner.Invocations.Count);
+        IReadOnlyList<string> runArgs = runner.Invocations[3];
         Assert.Equal("run", runArgs[0]);
         Assert.NotEqual(longPrompt, runArgs[^1]);
         Assert.True(runArgs[^1].Length < 500);
-        Assert.Equal("send", runner.Invocations[3][0]);
+        Assert.Equal("send", runner.Invocations[4][0]);
         Assert.Equal(longPrompt, capturedPromptFromFile);
     }
 
@@ -264,6 +268,7 @@ public sealed class PaseoHarnessAdapterTests
     {
         string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
         runner.Enqueue(new PaseoCliResult(
             0,
             $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",
@@ -293,6 +298,7 @@ public sealed class PaseoHarnessAdapterTests
     {
         string repoRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
         FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
+        runner.Enqueue(new PaseoCliResult(0, "[]", string.Empty));
         runner.Enqueue(new PaseoCliResult(
             0,
             $$"""[{"projectId":"prj_galaxybox","path":"{{repoRoot.Replace("\\", "\\\\")}}"}]""",

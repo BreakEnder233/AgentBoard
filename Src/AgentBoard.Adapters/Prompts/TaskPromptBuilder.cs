@@ -12,8 +12,19 @@ public static class TaskPromptBuilder
 {
     public static string BuildSessionTitle(TaskItem task)
     {
-        string modePrefix = task.ExecutionMode == Enum_ExecutionMode.PlanOnly ? "Plan" : "Dev";
+        string modePrefix = task.ExecutionMode switch
+        {
+            Enum_ExecutionMode.PlanOnly => "Plan",
+            Enum_ExecutionMode.Workflow => "Flow",
+            _ => "Dev"
+        };
         return $"[#{task.Id}][{modePrefix}] {task.Title}";
+    }
+
+    public static string BuildWorkflowStepSessionTitle(TaskItem task, string stepId)
+    {
+        string normalizedStep = string.IsNullOrWhiteSpace(stepId) ? "step" : stepId.Trim();
+        return $"[#{task.Id}][Flow:{normalizedStep}] {task.Title}";
     }
 
     public static string BuildSessionTitle(TaskDetailSnapshot detail)
@@ -292,6 +303,228 @@ public static class TaskPromptBuilder
         return sb.ToString();
     }
 
+    /// <summary>
+    /// 构造工作流步骤的初始提示词：复用父单共享前缀、预水合上下文、范围/附件/存储空间与前置交付记录，
+    /// 同时彻底剥离传统 PlanOnly / AutoImplement 的手工生命周期流转指令，由工作流引擎统一编排。
+    /// </summary>
+    public static string BuildWorkflowStepInitialPrompt(
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        string stepId,
+        string stepPrompt,
+        string? worktreePath = null,
+        string? branchName = null,
+        string? workspaceMode = null,
+        IReadOnlyList<string>? tagPromptHints = null,
+        HarnessPromptProfile? promptProfile = null,
+        HydratedContextPack? hydratedContext = null,
+        VcsCapabilities? vcsCapabilities = null)
+    {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
+        VcsCapabilities vcs = vcsCapabilities ?? VcsCapabilities.GitDefault;
+        TaskItem task = detail.Task;
+        string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId);
+        string repoIdMeta = string.IsNullOrWhiteSpace(config.RepositoryId) ? string.Empty : $"ID：`{config.RepositoryId}`，";
+        ParentContextSnapshot? parentCtx = detail.ParentContext;
+        bool hasSharedParentPrefix = parentCtx is not null && !string.IsNullOrWhiteSpace(parentCtx.SharedContextInlineContent);
+        StringBuilder sb = new();
+
+        if (hasSharedParentPrefix && parentCtx is not null)
+        {
+            sb.AppendLine($"## 共享项目与父单调研上下文（所属父工单 #{parentCtx.ParentTaskId}：{parentCtx.ParentTitle}）");
+            sb.AppendLine($"- 仓库：{config.RepositoryName}（{repoIdMeta}主分支：`{config.BaseBranch}`）");
+            if (!string.IsNullOrWhiteSpace(config.RepositoryId))
+            {
+                sb.AppendLine($"- **多仓库精准定位**：调用看板 MCP 工具时请始终携带 `repoId=\"{config.RepositoryId}\"`，避免用户切换看板视图时操作到其他仓库。");
+            }
+            sb.AppendLine($"- 父单共享调研底稿：`{parentCtx.SharedContextDocRelativePath}`（本地路径：`{parentCtx.SharedContextDocAbsolutePath}`）");
+            sb.AppendLine();
+            sb.AppendLine(parentCtx.SharedContextInlineContent);
+            if (parentCtx.SharedContextTruncated)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"> 注：父单底稿共 {parentCtx.SharedContextTotalLines} 行（{FormatFileSize(parentCtx.SharedContextTotalBytes)}），上方仅内联预算内前段；如需其余细节请按需分段读取 `{parentCtx.SharedContextDocAbsolutePath}`。");
+            }
+
+            AppendParentReferenceFiles(sb, parentCtx, profile);
+            sb.AppendLine();
+            sb.AppendLine("---");
+            sb.AppendLine();
+        }
+
+        sb.AppendLine($"你正在执行工作流编排工单 **#{task.Id}：{task.Title}** 的步骤 **`{stepId}`**。");
+        if (!hasSharedParentPrefix)
+        {
+            sb.AppendLine($"- 仓库：{config.RepositoryName}（{repoIdMeta}主分支：`{config.BaseBranch}`）");
+            if (!string.IsNullOrWhiteSpace(config.RepositoryId))
+            {
+                sb.AppendLine($"- **多仓库精准定位**：调用看板 MCP 工具时请始终携带 `repoId=\"{config.RepositoryId}\"`，避免用户切换看板视图时操作到其他仓库。");
+            }
+        }
+        sb.AppendLine($"- 优先级：{task.Priority}");
+        sb.AppendLine($"- 执行模式：工作流编排（Workflow：`{task.WorkflowId ?? "未指定"}`，当前步骤：`{stepId}`）");
+        if (!string.IsNullOrWhiteSpace(detail.StorageDirPath))
+        {
+            sb.AppendLine($"- 工单专属存储空间：`{detail.StorageDirPath}`（用于存放方案文档、审查报告、截图等相对路径文件，归档后永久可查）");
+        }
+        if (detail.ParentTask is not null)
+        {
+            sb.AppendLine($"- 所属父工单：**#{detail.ParentTask.Id}：{detail.ParentTask.Title}**（状态：{detail.ParentTask.Status}）");
+        }
+        if (detail.Tags.Count > 0)
+        {
+            sb.AppendLine($"- 标签：{string.Join(" / ", detail.Tags.Select(t => t.Name))}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 任务需求");
+        sb.AppendLine(string.IsNullOrWhiteSpace(task.Description) ? "（无额外描述，请按标题与代码上下文处理）" : task.Description);
+
+        if (!hasSharedParentPrefix && parentCtx is not null && parentCtx.ReferenceFiles.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"## 父单参考文档与资源（父单 #{parentCtx.ParentTaskId}）");
+            AppendParentReferenceFiles(sb, parentCtx, profile);
+        }
+
+        if (hydratedContext is not null && hydratedContext.HasContent)
+        {
+            AppendHydratedContextSection(sb, hydratedContext, profile);
+        }
+
+        AppendGovernanceSection(sb, task, config, repoArgSuffix, includeLegacySubmitHints: false);
+
+        if (task.ExcludedScopes.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 已排除区域（无需修改，请勿冗余探索）");
+            sb.AppendLine("- 以下目录或文件已确认与本工单无关，请勿翻查或改动：");
+            foreach (string scope in task.ExcludedScopes)
+            {
+                sb.AppendLine($"- `{scope}`");
+            }
+        }
+
+        if (detail.Attachments.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单附件与参考图");
+            sb.AppendLine($"- 以下附件由工单创建者或设计师附带；如需查看参考图或文件内容，请直接使用{FormatFileReadToolDescription(profile)}打开对应的本地绝对路径：");
+            foreach (TaskAttachment att in detail.Attachments)
+            {
+                string kindTag = att.IsImage ? "图片" : "文件";
+                string sizeText = FormatFileSize(att.SizeBytes);
+                string relPart = string.IsNullOrWhiteSpace(att.RelativePath) ? string.Empty : $"，相对路径：`{att.RelativePath}`";
+                string captionPart = string.IsNullOrWhiteSpace(att.Caption) ? string.Empty : $"（说明：{att.Caption}）";
+                sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{sizeText}，{att.MimeType}{relPart}）{captionPart} — 路径：`{att.StoragePath}`");
+            }
+        }
+
+        if (detail.WorkspaceFiles.Count > 0 || !string.IsNullOrWhiteSpace(detail.StorageDirPath))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单专属存储空间与文档维护");
+            if (!string.IsNullOrWhiteSpace(detail.StorageDirPath))
+            {
+                sb.AppendLine($"- 专属目录：`{detail.StorageDirPath}`（**独立于代码工作区，工单归档后永久保留**）。");
+            }
+            sb.AppendLine("- 可通过 `board_manage_attachments` 或文件工具在该目录下读写计划文档、审查报告与相对路径资源。");
+
+            HashSet<string> listedAttachmentIds = detail.Attachments.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+            List<TaskStorageFileInfo> unshownFiles = detail.WorkspaceFiles
+                .Where(f => string.IsNullOrEmpty(f.AttachmentId) || !listedAttachmentIds.Contains(f.AttachmentId))
+                .ToList();
+            if (unshownFiles.Count > 0)
+            {
+                sb.AppendLine("- 存储空间内其他文档与资源：");
+                foreach (TaskStorageFileInfo file in unshownFiles)
+                {
+                    string roleBadge = file.Role switch
+                    {
+                        "walkthrough" => "Walkthrough",
+                        "plan" => "方案文档",
+                        "markdown" => "Markdown",
+                        "image" => "图片",
+                        "text" => "文本",
+                        _ => "文件"
+                    };
+                    string captionPart = string.IsNullOrWhiteSpace(file.Caption) ? string.Empty : $"（说明：{file.Caption}）";
+                    sb.AppendLine($"  - [{roleBadge}] `{file.RelativePath}`（{FormatFileSize(file.SizeBytes)}，{file.MimeType}）{captionPart} — 本地路径：`{file.StoragePath}`");
+                }
+            }
+        }
+
+        List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();
+        if (unreadMessages.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单信箱未读消息（启动时已附带）");
+            foreach (TaskMessage msg in unreadMessages)
+            {
+                string sender = msg.SenderRole == Enum_MessageSenderRole.User
+                    ? "用户"
+                    : msg.FromTaskId.HasValue ? $"工单 #{msg.FromTaskId.Value}" : msg.SenderRole.ToString();
+                string contentText = string.IsNullOrWhiteSpace(msg.Content) ? "（仅附带附件）" : msg.Content;
+                sb.AppendLine($"- [消息#{msg.Id}][{msg.Kind}][{sender}] {contentText}");
+            }
+        }
+
+        if (tagPromptHints is not null && tagPromptHints.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单类型附加指引");
+            foreach (string hint in tagPromptHints)
+            {
+                sb.AppendLine($"- {hint}");
+            }
+        }
+
+        if (detail.Prerequisites.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 前置已完成工单交付记录");
+            foreach (PrerequisiteHandoff pre in detail.Prerequisites)
+            {
+                string hashPart = string.IsNullOrWhiteSpace(pre.MergedCommitHash) ? "无" : pre.MergedCommitHash[..Math.Min(12, pre.MergedCommitHash.Length)];
+                sb.AppendLine($"- 工单 #{pre.TaskId}《{pre.Title}》（提交：`{hashPart}`）：{pre.CompletionSummary ?? "已完成合入"}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 工作流执行与工作区边界");
+        bool isReadOnlyStep = string.Equals(workspaceMode, "read_only", StringComparison.OrdinalIgnoreCase) ||
+                              string.IsNullOrWhiteSpace(worktreePath);
+        if (isReadOnlyStep)
+        {
+            sb.AppendLine($"- 当前步骤工作区模式：**只读（read_only）**，仓库只读根目录：`{config.RepositoryRoot}`。");
+            sb.AppendLine("- **严禁修改仓库源码文件**；文档与审查产物请写入工单专属存储空间。");
+        }
+        else
+        {
+            string branchPart = string.IsNullOrWhiteSpace(branchName) ? string.Empty : $"（分支：`{branchName}`）";
+            if (vcs.UsesInPlaceWorkspace)
+            {
+                sb.AppendLine($"- 当前步骤工作区模式：**原地受影响文件备份（isolated / InPlaceBackup）**，工作目录：`{worktreePath}`{branchPart}。");
+            }
+            else
+            {
+                sb.AppendLine($"- 当前步骤工作区模式：**独立隔离工作区（isolated）**，专属工作目录：`{worktreePath}`{branchPart}。");
+                sb.AppendLine($"- 所有代码修改、构建与提交均须在 `{worktreePath}` 内完成，严禁改动主目录 `{config.RepositoryRoot}`。");
+            }
+            if (vcs.SupportsLocalCommit)
+            {
+                sb.AppendLine("- 严禁自行 `git merge` 主分支或 `git push`。");
+            }
+        }
+        sb.AppendLine("- **生命周期托管**：本工单由工作流引擎统一编排各阶段推进、验证与交付门禁；请专注完成下方当前步骤的目标，完成后直接简明汇报并结束本轮，由工作流引擎接管下一步。");
+
+        sb.AppendLine();
+        sb.AppendLine($"## 当前工作流步骤指令（{stepId}）");
+        sb.AppendLine(string.IsNullOrWhiteSpace(stepPrompt) ? "（请按当前步骤上下文与目标推进执行。）" : stepPrompt.Trim());
+
+        return sb.ToString();
+    }
+
     public static string BuildMergeRetryPrompt(
         TaskItem task,
         string failureReason,
@@ -542,11 +775,12 @@ public static class TaskPromptBuilder
         StringBuilder sb,
         TaskItem task,
         BoardProjectConfig config,
-        string repoArgSuffix)
+        string repoArgSuffix,
+        bool includeLegacySubmitHints = true)
     {
         if (task.AllowedScopes.Count == 0 &&
             config.ScopeEnforcement != Enum_ScopeEnforcementMode.RequireScope &&
-            config.ReviewPolicy == Enum_ReviewPolicy.None)
+            (!includeLegacySubmitHints || config.ReviewPolicy == Enum_ReviewPolicy.None))
         {
             return;
         }
@@ -565,7 +799,7 @@ public static class TaskPromptBuilder
             {
                 sb.AppendLine($"  - ... 等共 {task.AllowedScopes.Count} 项");
             }
-            if (task.ParentTaskId.HasValue)
+            if (includeLegacySubmitHints && task.ParentTaskId.HasValue)
             {
                 sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 提交申请（`paths` 填仓库相对路径：单文件填精确路径如 `Src/Foo.cs`，目录请带 `/**` 或末尾 `/` 如 `Src/Foo/**`）；若未自动批准，系统会自动唤醒父单 `#{task.ParentTaskId.Value}` 的设计师会话评估，请调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[]{repoArgSuffix})` 等待裁决（不要直接调用 `board_report_blocked` 标记失败）。");
             }
@@ -579,7 +813,7 @@ public static class TaskPromptBuilder
             sb.AppendLine("- **仓库已开启强制范围校验（RequireScope）**：开工前或交卷前必须通过方案审批或扩范围获得明确批准路径。");
         }
 
-        if (config.ReviewPolicy != Enum_ReviewPolicy.None)
+        if (includeLegacySubmitHints && config.ReviewPolicy != Enum_ReviewPolicy.None)
         {
             sb.AppendLine($"- **交付前需完成代码审阅记录（ReviewPolicy={config.ReviewPolicy}）**：在提交 `board_submit_for_merge` 前调用 `board_manage_governance(action=\"record_review\", taskId={task.Id}{repoArgSuffix}, verdict=\"Passed\", candidateFingerprint=\"...\")` 绑定最新候选版本。");
         }

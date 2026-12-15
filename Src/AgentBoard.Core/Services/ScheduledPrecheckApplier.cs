@@ -266,6 +266,15 @@ internal sealed class ScheduledPrecheckApplier
         List<TaskItem> createdTasks = [];
         foreach (var (draft, issueKey, resolvedTags) in pendingCreations)
         {
+            string? resolvedWorkflowId = !string.IsNullOrWhiteSpace(draft.WorkflowId)
+                ? draft.WorkflowId.Trim()
+                : (draft.ExecutionMode.HasValue && draft.ExecutionMode.Value != Enum_ExecutionMode.Workflow
+                    ? null
+                    : schedule.WorkflowId);
+            Enum_ExecutionMode? resolvedExecutionMode = !string.IsNullOrWhiteSpace(resolvedWorkflowId)
+                ? Enum_ExecutionMode.Workflow
+                : (draft.ExecutionMode ?? schedule.ExecutionMode);
+
             TaskItem created = _boardService.CreateTask(new CreateTaskRequest
             {
                 Title = !string.IsNullOrWhiteSpace(draft.Title)
@@ -277,7 +286,8 @@ internal sealed class ScheduledPrecheckApplier
                 Priority = draft.Priority.HasValue
                     ? Math.Clamp(draft.Priority.Value, BoardCoreConsts.MIN_PRIORITY, BoardCoreConsts.MAX_PRIORITY)
                     : schedule.Priority,
-                ExecutionMode = draft.ExecutionMode ?? schedule.ExecutionMode,
+                ExecutionMode = resolvedExecutionMode,
+                WorkflowId = resolvedWorkflowId,
                 AutoMerge = draft.AutoMerge ?? schedule.AutoMerge,
                 AdapterName = !string.IsNullOrWhiteSpace(draft.AdapterName) ? draft.AdapterName.Trim() : schedule.AdapterName,
                 Model = !string.IsNullOrWhiteSpace(draft.Model) ? draft.Model.Trim() : schedule.Model,

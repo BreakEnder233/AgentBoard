@@ -53,6 +53,31 @@ internal sealed class GitInPlaceWorkspaceManager
         return File.Exists(path);
     }
 
+    public bool HasActiveLease(long taskId)
+    {
+        lock (_lock)
+        {
+            GitInPlaceManifest? manifest = TryLoadManifest(taskId);
+            if (manifest is not { IsDelivered: false, IsRolledBack: false })
+            {
+                return false;
+            }
+
+            if (_activeTaskId == taskId)
+            {
+                return true;
+            }
+
+            if (TryReadActiveMarker(out long diskId) && diskId == taskId)
+            {
+                _activeTaskId = diskId;
+                return true;
+            }
+
+            return false;
+        }
+    }
+
     public bool HasActiveInPlaceHolder(out long holderTaskId)
     {
         lock (_lock)

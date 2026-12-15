@@ -16,7 +16,7 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
         HasOverlapWarning, OverlapWarningMessage, OverlapWarningAtUtc, SkippedCount,
         CreatedAtUtc, UpdatedAtUtc,
         PrecheckCommand, PrecheckTimeoutSeconds, LastPrecheckAtUtc, LastPrecheckOutcome,
-        LastPrecheckSummary, HealthySkipCount
+        LastPrecheckSummary, HealthySkipCount, WorkflowId
         """;
 
     private readonly string _connectionString;
@@ -80,7 +80,7 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
                     HasOverlapWarning, OverlapWarningMessage, OverlapWarningAtUtc, SkippedCount,
                     CreatedAtUtc, UpdatedAtUtc,
                     PrecheckCommand, PrecheckTimeoutSeconds, LastPrecheckAtUtc, LastPrecheckOutcome,
-                    LastPrecheckSummary, HealthySkipCount
+                    LastPrecheckSummary, HealthySkipCount, WorkflowId
                 ) VALUES (
                     $name, $enabled, $scheduleKind, $intervalMinutes, $cronExpression,
                     $taskTitleTemplate, $taskDescription, $priority, $executionMode, $autoMerge,
@@ -89,7 +89,7 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
                     $hasOverlapWarning, $overlapWarningMessage, $overlapWarningAtUtc, $skippedCount,
                     $createdAtUtc, $updatedAtUtc,
                     $precheckCommand, $precheckTimeoutSeconds, $lastPrecheckAtUtc, $lastPrecheckOutcome,
-                    $lastPrecheckSummary, $healthySkipCount
+                    $lastPrecheckSummary, $healthySkipCount, $workflowId
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -137,6 +137,7 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
                     LastPrecheckOutcome = $lastPrecheckOutcome,
                     LastPrecheckSummary = $lastPrecheckSummary,
                     HealthySkipCount = $healthySkipCount,
+                    WorkflowId = $workflowId,
                     UpdatedAtUtc = $updatedAtUtc
                 WHERE Id = $id;
                 """;
@@ -189,6 +190,7 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
         command.Parameters.AddWithValue("$lastPrecheckOutcome", (int)schedule.LastPrecheckOutcome);
         command.Parameters.AddWithValue("$lastPrecheckSummary", (object?)schedule.LastPrecheckSummary ?? DBNull.Value);
         command.Parameters.AddWithValue("$healthySkipCount", schedule.HealthySkipCount);
+        command.Parameters.AddWithValue("$workflowId", (object?)schedule.WorkflowId ?? DBNull.Value);
         command.Parameters.AddWithValue("$createdAtUtc", schedule.CreatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$updatedAtUtc", schedule.UpdatedAtUtc.ToString("O"));
     }
@@ -237,7 +239,8 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
             LastPrecheckAtUtc = reader.IsDBNull(28) ? null : DateTimeOffset.Parse(reader.GetString(28)),
             LastPrecheckOutcome = outcome,
             LastPrecheckSummary = reader.IsDBNull(30) ? null : reader.GetString(30),
-            HealthySkipCount = reader.IsDBNull(31) ? 0 : reader.GetInt32(31)
+            HealthySkipCount = reader.IsDBNull(31) ? 0 : reader.GetInt32(31),
+            WorkflowId = reader.IsDBNull(32) ? null : reader.GetString(32)
         };
     }
 }

@@ -13,6 +13,8 @@ public sealed class UpdateScheduledTaskRequest
     public string? TaskDescription { get; set; }
     public int? Priority { get; set; }
     public Enum_ExecutionMode? ExecutionMode { get; set; }
+    public string? WorkflowId { get; set; }
+    public bool ClearWorkflowId { get; set; }
     public bool? AutoMerge { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }

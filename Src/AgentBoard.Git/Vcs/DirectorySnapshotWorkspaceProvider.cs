@@ -72,6 +72,39 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         return Path.Combine(_config.ResolveWorktreeRootPath(), $"snapshot-task-{taskId}");
     }
 
+    public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (task is null || string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
+        {
+            return Task.FromResult(false);
+        }
+
+        BaselineManifest? manifest = LoadManifestOrNull(task.Id);
+        if (manifest is null || manifest.IsDelivered || manifest.IsRolledBack)
+        {
+            return Task.FromResult(false);
+        }
+
+        if (manifest.IsInPlaceBackup)
+        {
+            lock (_inPlaceLock)
+            {
+                bool holdsLock = _activeInPlaceTaskId == task.Id ||
+                    (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId == task.Id);
+                if (!holdsLock)
+                {
+                    return Task.FromResult(false);
+                }
+
+                _activeInPlaceTaskId = task.Id;
+                return Task.FromResult(RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
+            }
+        }
+
+        return Task.FromResult(!RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
+    }
+
     public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken)
     {
         WorkspaceSizeProbeResult probe = GetEffectiveProbe(forceRefresh: refreshRemote, cancellationToken);

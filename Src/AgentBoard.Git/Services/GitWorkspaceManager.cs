@@ -75,6 +75,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
     internal bool IsInPlaceTaskWorkspace(long taskId) => _inPlaceManager.HasManifest(taskId);
 
+    internal bool HasActiveInPlaceLease(long taskId) => _inPlaceManager.HasActiveLease(taskId);
+
     internal bool HasActiveInPlaceHolder(out long holderTaskId) => _inPlaceManager.HasActiveInPlaceHolder(out holderTaskId);
 
     internal string GetInPlaceBackupPath(long taskId) => _inPlaceManager.GetBackupRootPath(taskId);

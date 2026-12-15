@@ -171,7 +171,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         Dictionary<string, object?> payload = new()
         {
             ["title"] = request.SessionTitle,
-            ["model"] = NormalizeAntigravityModelForLaunch(request.Task.Model),
+            ["model"] = NormalizeAntigravityModelForLaunch(request.EffectiveModel),
             ["tags"] = request.Tags,
             ["prompt"] = new[]
             {

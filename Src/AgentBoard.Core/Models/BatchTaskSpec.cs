@@ -11,7 +11,8 @@ public sealed class BatchTaskSpec
     public long? ParentTaskId { get; set; }
     public string? ParentTempKey { get; set; }
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
-    public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public Enum_ExecutionMode? ExecutionMode { get; set; }
+    public string? WorkflowId { get; set; }
     public bool? AutoMerge { get; set; }
     public bool? RequireWalkthrough { get; set; }
     public string? AdapterName { get; set; }

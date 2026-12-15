@@ -13,6 +13,8 @@ public sealed class UpdateTagRequest
     public bool ClearDefaultVerifyPreset { get; set; }
     public bool? DefaultRequireWalkthrough { get; set; }
     public bool ClearDefaultRequireWalkthrough { get; set; }
+    public string? DefaultWorkflowId { get; set; }
+    public bool ClearDefaultWorkflowId { get; set; }
     public string? PromptHint { get; set; }
     public bool ClearPromptHint { get; set; }
     public int? SortOrder { get; set; }

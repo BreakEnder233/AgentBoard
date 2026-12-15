@@ -19,4 +19,13 @@ public sealed class CliHarnessProfile
     public bool UseGuidSessionId { get; init; }
     public string OpenHintTemplate { get; init; } = string.Empty;
     public HarnessPromptProfile? PromptProfile { get; init; }
+
+    /// <summary>
+    /// 是否支持按本适配器签发的 SessionId 原地续发消息。
+    /// 仅当 <see cref="UseGuidSessionId"/> 为 true（由 CLI 真实识别该会话 ID，如 Claude Code）
+    /// 且配置了续发参数模板时返回 true；非 GUID 伪会话 ID（如 Codex）必须诚实返回 false。
+    /// </summary>
+    public bool SupportsSessionResume =>
+        UseGuidSessionId &&
+        (ResumeArgumentTemplates.Count > 0 || StdinResumeArgumentTemplates.Count > 0);
 }

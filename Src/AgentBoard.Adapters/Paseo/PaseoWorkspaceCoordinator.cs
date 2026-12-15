@@ -11,6 +11,34 @@ internal sealed class PaseoWorkspaceCoordinator
         _cliRunner = cliRunner;
     }
 
+    public async Task<(string? WorkspaceId, bool NewlyCreated)> FindOrCreateTaskWorkspaceAsync(
+        long taskId,
+        string repoWorkingDir,
+        string workspaceTitle,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(repoWorkingDir))
+        {
+            return (null, false);
+        }
+
+        if (taskId > 0)
+        {
+            string? existingWorkspaceId = await TryFindExistingTaskWorkspaceAsync(taskId, repoWorkingDir, cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(existingWorkspaceId))
+            {
+                return (existingWorkspaceId, false);
+            }
+        }
+
+        string? createdWorkspaceId = await CreateTaskWorkspaceAsync(repoWorkingDir, workspaceTitle, cancellationToken)
+            .ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(createdWorkspaceId)
+            ? (null, false)
+            : (createdWorkspaceId, true);
+    }
+
     public async Task<string?> CreateTaskWorkspaceAsync(
         string repoWorkingDir,
         string workspaceTitle,
@@ -109,25 +137,56 @@ internal sealed class PaseoWorkspaceCoordinator
         }
     }
 
-    public async Task<string?> TryGetAgentWorkspaceIdAsync(string sessionId, CancellationToken cancellationToken)
+    public async Task<(string? WorkspaceId, bool HasOtherActiveAgents)> TryGetAgentWorkspaceOwnershipAsync(
+        string sessionId,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
         {
-            return null;
+            return (null, false);
         }
 
         try
         {
-            // paseo inspect 不返回 workspaceId，需通过全局会话列表按 id 匹配。
+            // paseo inspect 不返回 workspaceId，需通过全局会话列表按 id 匹配，并顺便判断同工作区是否仍有其他活跃会话。
             PaseoCliResult listResult = await _cliRunner
                 .RunAsync(["ls", "--global", "--all", "--json"], workingDirectory: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (!listResult.IsSuccess || string.IsNullOrWhiteSpace(listResult.StdOut))
+            {
+                return (null, false);
+            }
+
+            return ExtractAgentWorkspaceOwnership(listResult.StdOut, sessionId);
+        }
+        catch
+        {
+            return (null, false);
+        }
+    }
+
+    public async Task<string?> TryGetAgentWorkspaceIdAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        (string? workspaceId, _) = await TryGetAgentWorkspaceOwnershipAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return workspaceId;
+    }
+
+    private async Task<string?> TryFindExistingTaskWorkspaceAsync(
+        long taskId,
+        string repoWorkingDir,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            PaseoCliResult listResult = await _cliRunner
+                .RunAsync(["workspace", "ls", "--json"], workingDirectory: null, cancellationToken)
                 .ConfigureAwait(false);
             if (!listResult.IsSuccess || string.IsNullOrWhiteSpace(listResult.StdOut))
             {
                 return null;
             }
 
-            return ExtractAgentWorkspaceId(listResult.StdOut, sessionId);
+            return TryFindActiveTaskWorkspaceId(listResult.StdOut, taskId, repoWorkingDir);
         }
         catch
         {
@@ -229,6 +288,167 @@ internal sealed class PaseoWorkspaceCoordinator
         }
 
         return null;
+    }
+
+    internal static (string? WorkspaceId, bool HasOtherActiveAgents) ExtractAgentWorkspaceOwnership(string json, string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return (null, false);
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            JsonElement arrayEl = root;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("agents", out JsonElement nested))
+            {
+                arrayEl = nested;
+            }
+
+            if (arrayEl.ValueKind != JsonValueKind.Array)
+            {
+                return (ExtractWorkspaceId(json), false);
+            }
+
+            string? targetWorkspaceId = null;
+            List<(string Id, string? WorkspaceId, bool IsArchived)> entries = [];
+            foreach (JsonElement item in arrayEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                string? id = TryGetString(item, "id") ?? TryGetString(item, "agentId");
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    continue;
+                }
+
+                string? itemWsId = TryGetString(item, "workspaceId");
+                if (string.IsNullOrWhiteSpace(itemWsId) &&
+                    item.TryGetProperty("workspace", out JsonElement itemWs) &&
+                    itemWs.ValueKind == JsonValueKind.Object)
+                {
+                    itemWsId = TryGetString(itemWs, "workspaceId") ?? TryGetString(itemWs, "id");
+                }
+
+                string? trimmedWsId = string.IsNullOrWhiteSpace(itemWsId) ? null : itemWsId.Trim();
+                bool isArchived = IsItemArchived(item);
+                entries.Add((id.Trim(), trimmedWsId, isArchived));
+
+                if (string.Equals(id.Trim(), sessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    targetWorkspaceId = trimmedWsId;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(targetWorkspaceId))
+            {
+                return (null, false);
+            }
+
+            bool hasOtherActive = entries.Any(entry =>
+                !entry.IsArchived &&
+                !string.Equals(entry.Id, sessionId.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(entry.WorkspaceId, targetWorkspaceId, StringComparison.OrdinalIgnoreCase));
+
+            return (targetWorkspaceId, hasOtherActive);
+        }
+        catch
+        {
+            return (null, false);
+        }
+    }
+
+    internal static string? TryFindActiveTaskWorkspaceId(string json, long taskId, string? repoWorkingDir)
+    {
+        if (string.IsNullOrWhiteSpace(json) || taskId <= 0)
+        {
+            return null;
+        }
+
+        string taskMarker = $"[#{taskId}]";
+        string? normalizedTargetPath = string.IsNullOrWhiteSpace(repoWorkingDir)
+            ? null
+            : NormalizePathForCompare(repoWorkingDir);
+        StringComparison pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement arrayEl = doc.RootElement;
+            if (arrayEl.ValueKind == JsonValueKind.Object &&
+                arrayEl.TryGetProperty("workspaces", out JsonElement nested))
+            {
+                arrayEl = nested;
+            }
+
+            if (arrayEl.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            foreach (JsonElement item in arrayEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object || IsItemArchived(item))
+                {
+                    continue;
+                }
+
+                string? wsId = TryGetString(item, "workspaceId") ?? TryGetString(item, "id");
+                string? wsName = TryGetString(item, "title") ?? TryGetString(item, "name");
+                if (string.IsNullOrWhiteSpace(wsId) || string.IsNullOrWhiteSpace(wsName))
+                {
+                    continue;
+                }
+
+                if (!wsName.Contains(taskMarker, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string? wsPath = TryGetString(item, "path") ?? TryGetString(item, "cwd");
+                if (!string.IsNullOrWhiteSpace(normalizedTargetPath) &&
+                    !string.IsNullOrWhiteSpace(wsPath) &&
+                    !string.Equals(NormalizePathForCompare(wsPath), normalizedTargetPath, pathComparison))
+                {
+                    continue;
+                }
+
+                return wsId.Trim();
+            }
+        }
+        catch
+        {
+            // 忽略解析异常。
+        }
+
+        return null;
+    }
+
+    private static bool IsItemArchived(JsonElement item)
+    {
+        if (item.TryGetProperty("archived", out JsonElement archivedEl) &&
+            archivedEl.ValueKind == JsonValueKind.True)
+        {
+            return true;
+        }
+
+        if (item.TryGetProperty("archivedAt", out JsonElement archivedAtEl) &&
+            archivedAtEl.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(archivedAtEl.GetString()))
+        {
+            return true;
+        }
+
+        string? status = TryGetString(item, "status");
+        return string.Equals(status, "archived", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static string? ExtractAgentWorkspaceId(string json, string sessionId)

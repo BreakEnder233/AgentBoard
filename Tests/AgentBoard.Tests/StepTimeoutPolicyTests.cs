@@ -494,6 +494,8 @@ public sealed class StepTimeoutPolicyTests : IDisposable
         public Task<VcsApplyResult> ApplyToBaselineAsync(TaskItem task, VcsCandidateSnapshot? expectedSubmittedCandidate, Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard, CancellationToken cancellationToken) =>
             Task.FromResult(new VcsApplyResult { Succeeded = true });
         public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) =>
+            Task.FromResult(!string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath));
     }
 
     private sealed class StubAdapter : IHarnessAdapter

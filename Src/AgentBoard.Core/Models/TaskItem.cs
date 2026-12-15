@@ -13,6 +13,8 @@ public sealed class TaskItem
     public string Description { get; set; } = string.Empty;
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public string? WorkflowId { get; set; }
+    public string? WorkflowRunId { get; set; }
     public Enum_SessionDispatchMode DispatchMode { get; set; } = Enum_SessionDispatchMode.CreateNewSession;
     public Enum_TaskStatus Status { get; set; } = Enum_TaskStatus.Draft;
     public bool AutoMerge { get; set; } = true;
@@ -23,6 +25,7 @@ public sealed class TaskItem
     public string? SessionId { get; set; }
     public string? SessionTitle { get; set; }
     public List<string> SessionIds { get; set; } = [];
+    public List<TaskSessionRecord> SessionRecords { get; set; } = [];
     public string? BranchName { get; set; }
     public string? WorktreePath { get; set; }
     public string? PlanSummary { get; set; }
@@ -53,6 +56,7 @@ public sealed class TaskItem
     public DateTimeOffset? WaitTimeoutAtUtc { get; set; }
     public List<long> WaitingForTaskIds { get; set; } = [];
     public Enum_WaitMode WaitMode { get; set; } = Enum_WaitMode.All;
+    public Enum_WaitKind WaitKind { get; set; } = Enum_WaitKind.None;
     public Enum_TaskStatus? WaitResumeStatus { get; set; }
     public string? WaitReason { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }

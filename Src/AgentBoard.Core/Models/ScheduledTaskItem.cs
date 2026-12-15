@@ -15,6 +15,7 @@ public sealed class ScheduledTaskItem
     public string TaskDescription { get; set; } = string.Empty;
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public string? WorkflowId { get; set; }
     public bool AutoMerge { get; set; } = true;
     public string AdapterName { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
     public string Model { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;

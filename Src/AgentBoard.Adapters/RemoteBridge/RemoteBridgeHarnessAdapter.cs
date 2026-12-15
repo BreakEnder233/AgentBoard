@@ -311,7 +311,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             ["taskId"] = request.Task.Id,
             ["sessionTitle"] = request.SessionTitle,
             ["prompt"] = request.Prompt,
-            ["model"] = request.Task.Model,
+            ["model"] = request.EffectiveModel,
             ["executionMode"] = request.ExecutionMode.ToString(),
             ["worktreePath"] = request.WorktreePath,
             ["tags"] = request.Tags

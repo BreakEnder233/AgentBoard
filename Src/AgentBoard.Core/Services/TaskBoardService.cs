@@ -19,6 +19,7 @@ public sealed class TaskBoardService
     private readonly TaskStorageService _storageService;
     private readonly BoardRuntimeController _runtimeController;
     private readonly TaskGovernanceService? _governanceService;
+    private volatile IWorkflowRuntimeStateProbe? _workflowStateProbe;
     private readonly Lock _mutationLock = new();
 
     public TaskBoardService(
@@ -32,7 +33,8 @@ public sealed class TaskBoardService
         IScheduledTaskRepository? scheduledTaskRepository = null,
         TaskAttachmentService? attachmentService = null,
         TaskStorageService? storageService = null,
-        TaskGovernanceService? governanceService = null)
+        TaskGovernanceService? governanceService = null,
+        IWorkflowRuntimeStateProbe? workflowStateProbe = null)
     {
         _repository = repository;
         _config = config;
@@ -44,6 +46,7 @@ public sealed class TaskBoardService
         _attachmentService = attachmentService;
         _storageService = storageService ?? new TaskStorageService(repository, config, notifier, attachmentService);
         _runtimeController = runtimeController ?? new BoardRuntimeController(config, notifier);
+        _workflowStateProbe = workflowStateProbe;
         if (governanceService is not null)
         {
             _governanceService = governanceService;
@@ -64,6 +67,59 @@ public sealed class TaskBoardService
     public BoardRuntimeController Runtime => _runtimeController;
     public TaskStorageService Storage => _storageService;
     public TaskGovernanceService? Governance => _governanceService;
+    public IWorkflowRuntimeStateProbe? WorkflowStateProbe => _workflowStateProbe;
+
+    public void AttachWorkflowRuntimeStateProbe(IWorkflowRuntimeStateProbe? probe)
+    {
+        _workflowStateProbe = probe;
+    }
+
+    /// <summary>
+    /// 工作流引擎专用单向事务入口：严格遵循 _mutationLock → _syncRoot(ExecuteInTransaction) 锁序，
+    /// 并在全部锁释放后再发送变更通知，确保 Tasks 与 WorkflowRuns 跨表写入原子且零死锁。
+    /// </summary>
+    public TResult ExecuteWorkflowTaskTransaction<TResult>(
+        Func<ITaskRepository, TResult> action,
+        Func<TResult, string?>? notificationReasonSelector = null)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+
+        TResult result = default!;
+        lock (_mutationLock)
+        {
+            _repository.ExecuteInTransaction(() =>
+            {
+                result = action(_repository);
+            });
+        }
+
+        string? reason = notificationReasonSelector?.Invoke(result);
+        if (!string.IsNullOrWhiteSpace(reason))
+        {
+            _notifier.NotifyChanged(reason);
+        }
+
+        return result;
+    }
+
+    public TResult ExecuteWorkflowTaskTransaction<TResult>(
+        Func<ITaskRepository, TResult> action,
+        string? notificationReason)
+    {
+        return ExecuteWorkflowTaskTransaction(action, notificationReason is null ? null : _ => notificationReason);
+    }
+
+    public void ExecuteWorkflowTaskTransaction(
+        Action<ITaskRepository> action,
+        string? notificationReason = null)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        ExecuteWorkflowTaskTransaction<int>(repo =>
+        {
+            action(repo);
+            return 0;
+        }, notificationReason);
+    }
 
     public BoardSnapshot GetBoardSnapshot(TaskFilterQuery? filter = null)
     {
@@ -325,6 +381,7 @@ public sealed class TaskBoardService
                         ParentTaskId = resolvedParentId,
                         Priority = spec.Priority,
                         ExecutionMode = spec.ExecutionMode,
+                        WorkflowId = spec.WorkflowId,
                         AutoMerge = spec.AutoMerge,
                         RequireWalkthrough = spec.RequireWalkthrough,
                         AdapterName = spec.AdapterName,
@@ -436,9 +493,12 @@ public sealed class TaskBoardService
                 task.Priority = request.Priority.Value;
             }
 
-            if (request.ExecutionMode.HasValue)
+            if (request.ExecutionMode.HasValue || request.ClearWorkflowId || request.WorkflowId is not null)
             {
-                task.ExecutionMode = request.ExecutionMode.Value;
+                (Enum_ExecutionMode nextExecutionMode, string? nextWorkflowId) =
+                    ResolveUpdatedExecutionModeAndWorkflowId(task, request.ExecutionMode, request.WorkflowId, request.ClearWorkflowId);
+                task.ExecutionMode = nextExecutionMode;
+                task.WorkflowId = nextWorkflowId;
             }
 
             if (request.AutoMerge.HasValue)
@@ -687,6 +747,8 @@ public sealed class TaskBoardService
 
         bool hasFieldChange = request.Priority.HasValue
             || request.ExecutionMode.HasValue
+            || request.ClearWorkflowId
+            || request.WorkflowId is not null
             || request.AutoMerge.HasValue
             || request.RequireWalkthrough.HasValue
             || request.UseDefaultModel
@@ -766,6 +828,18 @@ public sealed class TaskBoardService
                 {
                     Enum_TaskStatus previousStatus = task.Status;
                     bool preExecution = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
+
+                    bool modeOrWorkflowRequested = request.ExecutionMode.HasValue || request.ClearWorkflowId || request.WorkflowId is not null;
+                    Enum_ExecutionMode nextExecutionMode = task.ExecutionMode;
+                    string? nextWorkflowId = task.WorkflowId;
+                    if (modeOrWorkflowRequested)
+                    {
+                        (nextExecutionMode, nextWorkflowId) = ResolveUpdatedExecutionModeAndWorkflowId(
+                            task,
+                            request.ExecutionMode,
+                            request.WorkflowId,
+                            request.ClearWorkflowId);
+                    }
 
                     // 先校验所有可能失败的约束，确保单个工单要么全部成功要么完全回滚
                     long? nextParentId = task.ParentTaskId;
@@ -859,9 +933,10 @@ public sealed class TaskBoardService
                     {
                         task.Priority = request.Priority.Value;
                     }
-                    if (request.ExecutionMode.HasValue)
+                    if (modeOrWorkflowRequested)
                     {
-                        task.ExecutionMode = request.ExecutionMode.Value;
+                        task.ExecutionMode = nextExecutionMode;
+                        task.WorkflowId = nextWorkflowId;
                     }
                     if (request.AutoMerge.HasValue)
                     {
@@ -1089,6 +1164,7 @@ public sealed class TaskBoardService
             foreach (TaskItem task in allTasks)
             {
                 if (task.IsArchived ||
+                    !string.IsNullOrWhiteSpace(task.WorkflowRunId) ||
                     task.Status is not (Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued))
                 {
                     continue;
@@ -1465,6 +1541,28 @@ public sealed class TaskBoardService
         return updated;
     }
 
+    public bool RequiresInPlaceWorkspace(TaskItem task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath))
+        {
+            return true;
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
+        {
+            return true;
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.Workflow)
+        {
+            IWorkflowRuntimeStateProbe? probe = _workflowStateProbe;
+            return probe is not null && probe.RequiresInPlaceWorkspace(task);
+        }
+
+        return false;
+    }
+
     public bool HasActiveInPlaceWorkspaceHolder(long? excludeTaskId, out long holderTaskId)
     {
         lock (_mutationLock)
@@ -1474,7 +1572,7 @@ public sealed class TaskBoardService
         }
     }
 
-    private static bool HasActiveInPlaceWorkspaceHolder(
+    private bool HasActiveInPlaceWorkspaceHolder(
         IReadOnlyList<TaskItem> allTasks,
         long? excludeTaskId,
         out long holderTaskId)
@@ -1492,9 +1590,9 @@ public sealed class TaskBoardService
             }
 
             bool isActiveWriteTask =
-                (other.ExecutionMode == Enum_ExecutionMode.AutoImplement &&
-                 other.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued) ||
-                !string.IsNullOrWhiteSpace(other.WorktreePath);
+                !string.IsNullOrWhiteSpace(other.WorktreePath) ||
+                (other.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued &&
+                 RequiresInPlaceWorkspace(other));
             if (isActiveWriteTask)
             {
                 holderTaskId = other.Id;
@@ -1504,6 +1602,26 @@ public sealed class TaskBoardService
 
         holderTaskId = 0;
         return false;
+    }
+
+    private int GetQueuedClaimPriorityTier(TaskItem task)
+    {
+        // Invariant B（4 档续跑优先级）：
+        // 1) 已持有工作区（含原地锁持有者恢复），优先完成并释锁防止死锁；
+        // 2) 已有活跃 WorkflowRunId 且下一步需要原地工作区的续跑工单；
+        // 3) 已有活跃 WorkflowRunId 的其他续跑工单（只读/服务端步骤）；
+        // 4) 全新未启动工单。
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath))
+        {
+            return 1;
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.Workflow && !string.IsNullOrWhiteSpace(task.WorkflowRunId))
+        {
+            return RequiresInPlaceWorkspace(task) ? 2 : 3;
+        }
+
+        return 4;
     }
 
     public TaskItem? TryClaimNextQueuedTask(Func<TaskItem, bool>? canDispatchTask = null)
@@ -1528,7 +1646,7 @@ public sealed class TaskBoardService
 
             bool CanDispatchWithInPlaceGate(TaskItem task) =>
                 (!usesInPlaceWorkspace ||
-                 task.ExecutionMode != Enum_ExecutionMode.AutoImplement ||
+                 !RequiresInPlaceWorkspace(task) ||
                  !HasActiveInPlaceWorkspaceHolder(allTasks, task.Id, out _)) &&
                 (canDispatchTask is null || canDispatchTask(task));
 
@@ -1555,7 +1673,8 @@ public sealed class TaskBoardService
                                    !IsPriorityWrapUpTask(task, allTasks) &&
                                    AreTaskPrerequisitesSatisfied(task, allTasks, taskById) &&
                                    CanDispatchWithInPlaceGate(task))
-                    .OrderByDescending(task => task.Priority)
+                    .OrderBy(GetQueuedClaimPriorityTier)
+                    .ThenByDescending(task => task.Priority)
                     .ThenBy(task => task.Id)
                     .FirstOrDefault();
             }
@@ -1576,9 +1695,12 @@ public sealed class TaskBoardService
             {
                 _repository.UpdateTask(candidate);
                 _repository.RecordStageTransition(candidate.Id, candidate.Status, now, "调度器认领开始执行");
-                string message = candidate.ExecutionMode == Enum_ExecutionMode.PlanOnly
-                    ? "调度器已认领工单，开始制定方案（Plan-only 模式）。"
-                    : "调度器已认领工单，开始自动开发。";
+                string message = candidate.ExecutionMode switch
+                {
+                    Enum_ExecutionMode.PlanOnly => "调度器已认领工单，开始制定方案（Plan-only 模式）。",
+                    Enum_ExecutionMode.Workflow => "调度器已认领工单，开始执行工作流。",
+                    _ => "调度器已认领工单，开始自动开发。"
+                };
                 _repository.AppendEvent(candidate.Id, Enum_EventKind.StatusChanged, message);
             });
 
@@ -1627,7 +1749,7 @@ public sealed class TaskBoardService
             }
 
             if (_runtimeController.UsesInPlaceWorkspace &&
-                candidate.ExecutionMode == Enum_ExecutionMode.AutoImplement &&
+                RequiresInPlaceWorkspace(candidate) &&
                 HasActiveInPlaceWorkspaceHolder(allTasks, candidate.Id, out long holderId))
             {
                 throw new InvalidOperationException(
@@ -1653,9 +1775,12 @@ public sealed class TaskBoardService
             {
                 _repository.UpdateTask(candidate);
                 _repository.RecordStageTransition(candidate.Id, candidate.Status, now, "用户手动触发开始执行");
-                string message = candidate.ExecutionMode == Enum_ExecutionMode.PlanOnly
-                    ? "用户已手动开始工单，正在制定方案（Plan-only 模式）。"
-                    : "用户已手动开始工单，正在派发自动开发。";
+                string message = candidate.ExecutionMode switch
+                {
+                    Enum_ExecutionMode.PlanOnly => "用户已手动开始工单，正在制定方案（Plan-only 模式）。",
+                    Enum_ExecutionMode.Workflow => "用户已手动开始工单，正在派发工作流执行。",
+                    _ => "用户已手动开始工单，正在派发自动开发。"
+                };
                 _repository.AppendEvent(candidate.Id, Enum_EventKind.StatusChanged, message);
             });
 
@@ -1749,21 +1874,60 @@ public sealed class TaskBoardService
         return updated;
     }
 
+    public static string ResolveCurrentSessionAdapter(TaskItem task, string? sessionId = null)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        string? targetSessionId = !string.IsNullOrWhiteSpace(sessionId)
+            ? sessionId.Trim()
+            : task.SessionId?.Trim();
+
+        if (!string.IsNullOrWhiteSpace(targetSessionId) && task.SessionRecords.Count > 0)
+        {
+            for (int i = task.SessionRecords.Count - 1; i >= 0; i--)
+            {
+                TaskSessionRecord record = task.SessionRecords[i];
+                if (string.Equals(record.SessionId, targetSessionId, StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(record.AdapterName))
+                {
+                    return record.AdapterName.Trim();
+                }
+            }
+        }
+
+        return task.AdapterName;
+    }
+
     public TaskItem BindExecutionContext(
         long taskId,
         string sessionId,
         string sessionTitle,
         string? branchName,
-        string? worktreePath)
+        string? worktreePath,
+        string? adapterName = null,
+        string? model = null,
+        string? stepId = null)
     {
         TaskItem updated;
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             RecordAssociatedSession(task, task.SessionId);
+            if (!string.IsNullOrWhiteSpace(task.SessionId))
+            {
+                EnsureSessionRecord(task, task.SessionId, task.AdapterName, task.Model, stepId: null, now);
+            }
+
             task.SessionId = sessionId;
             task.SessionTitle = sessionTitle;
             RecordAssociatedSession(task, sessionId);
+            UpsertSessionRecord(
+                task,
+                sessionId,
+                string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim(),
+                string.IsNullOrWhiteSpace(model) ? task.Model : model.Trim(),
+                string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim(),
+                now);
             if (!string.IsNullOrWhiteSpace(branchName))
             {
                 task.BranchName = branchName;
@@ -1774,7 +1938,7 @@ public sealed class TaskBoardService
                 task.WorktreePath = worktreePath;
             }
 
-            task.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            task.UpdatedAtUtc = now;
             _repository.ExecuteInTransaction(() =>
             {
                 _repository.UpdateTask(task);
@@ -2475,6 +2639,7 @@ public sealed class TaskBoardService
             }
 
             RecordAssociatedSession(task, trimmed);
+            EnsureSessionRecord(task, trimmed, task.AdapterName, task.Model, stepId: null, DateTimeOffset.UtcNow);
             task.UpdatedAtUtc = DateTimeOffset.UtcNow;
             _repository.ExecuteInTransaction(() =>
             {
@@ -2526,6 +2691,7 @@ public sealed class TaskBoardService
                 SessionId = request.SessionId.Trim(),
                 SessionTitle = title,
                 SessionIds = [request.SessionId.Trim()],
+                SessionRecords = [new TaskSessionRecord(request.SessionId.Trim(), adapterName, _config.DefaultModel, null, now)],
                 BaselineCommitHash = string.IsNullOrWhiteSpace(baselineCommitHash) ? null : baselineCommitHash.Trim(),
                 AutoCompleteOnIdlePush = request.AutoCompleteOnIdlePush,
                 CreatedAtUtc = now,
@@ -2690,6 +2856,10 @@ public sealed class TaskBoardService
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             TaskItem caller = RequireTask(taskById, callerTaskId);
+            if (caller.Status == Enum_TaskStatus.Waiting && caller.WaitKind == Enum_WaitKind.WorkflowApproval)
+            {
+                throw new InvalidOperationException($"工单 #{callerTaskId} 正在等待工作流审批（WorkflowApproval），禁止通过协作等待覆盖。");
+            }
             if (!TaskStateMachine.CanEnterWaiting(caller.Status))
             {
                 throw new InvalidOperationException($"工单 #{callerTaskId} 当前状态为 {caller.Status}，不能进入等待状态。");
@@ -2710,6 +2880,7 @@ public sealed class TaskBoardService
                 caller.WaitResumeStatus = caller.Status;
             }
             caller.Status = Enum_TaskStatus.Waiting;
+            caller.WaitKind = Enum_WaitKind.Collaboration;
             caller.WaitingSinceUtc = now;
             caller.WaitTimeoutAtUtc = now.AddSeconds(clampedTimeout);
             caller.WaitingForTaskIds = distinctTargets;
@@ -2749,6 +2920,11 @@ public sealed class TaskBoardService
                 return task;
             }
 
+            if (task.WaitKind == Enum_WaitKind.WorkflowApproval)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 正在等待工作流审批（WorkflowApproval），禁止通过常规等待唤醒绕过审批门禁。");
+            }
+
             DateTimeOffset now = DateTimeOffset.UtcNow;
             Enum_TaskStatus restoredStatus = task.WaitResumeStatus ?? Enum_TaskStatus.Running;
             task.Status = restoredStatus;
@@ -2766,6 +2942,81 @@ public sealed class TaskBoardService
         }
 
         _notifier.NotifyChanged($"task_resumed:{updated.Id}");
+        return updated;
+    }
+
+    public TaskItem BeginWorkflowApprovalWait(long taskId, string? reason = null)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (!TaskStateMachine.CanEnterWaiting(task.Status))
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能进入工作流审批等待状态。");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (task.Status != Enum_TaskStatus.Waiting)
+            {
+                task.WaitResumeStatus = task.Status;
+            }
+            task.Status = Enum_TaskStatus.Waiting;
+            task.WaitKind = Enum_WaitKind.WorkflowApproval;
+            task.WaitingSinceUtc = now;
+            task.WaitTimeoutAtUtc = null;
+            task.WaitingForTaskIds = [];
+            task.WaitReason = string.IsNullOrWhiteSpace(reason) ? "等待工作流审批" : reason.Trim();
+            task.UpdatedAtUtc = now;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.RecordStageTransition(task.Id, Enum_TaskStatus.Waiting, now, task.WaitReason);
+                _repository.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.WaitingStarted,
+                    $"已进入工作流审批等待（已释放并发执行槽）：{task.WaitReason}");
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_workflow_approval_waiting:{updated.Id}");
+        return updated;
+    }
+
+    public TaskItem ResumeFromWorkflowApproval(
+        long taskId,
+        string resumeReason,
+        Enum_TaskStatus? targetStatusOverride = null)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (task.Status != Enum_TaskStatus.Waiting || task.WaitKind != Enum_WaitKind.WorkflowApproval)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前未处于工作流审批等待状态（Status={task.Status}, WaitKind={task.WaitKind}）。");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            Enum_TaskStatus restoredStatus = targetStatusOverride ?? task.WaitResumeStatus ?? Enum_TaskStatus.Running;
+            task.Status = restoredStatus;
+            ClearWaitingFields(task);
+            task.UpdatedAtUtc = now;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.RecordStageTransition(task.Id, task.Status, now, resumeReason);
+                _repository.AppendEvent(task.Id, Enum_EventKind.WaitingResumed, $"工作流审批已裁决，状态恢复为 {task.Status}：{resumeReason}");
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_workflow_approval_resumed:{updated.Id}");
         return updated;
     }
 
@@ -2938,6 +3189,7 @@ public sealed class TaskBoardService
                 .Where(item => item.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
                                item.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning &&
                                string.IsNullOrWhiteSpace(item.SessionId) &&
+                               (_workflowStateProbe is null || !_workflowStateProbe.IsServerSideStepActive(item.Id)) &&
                                (excludeTaskIds is null || !excludeTaskIds.Contains(item.Id)))
                 .ToList();
 
@@ -2989,6 +3241,11 @@ public sealed class TaskBoardService
             if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
             {
                 throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单，不支持重置回排队。");
+            }
+
+            if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.WorkflowApproval)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 正在等待工作流审批（WorkflowApproval），禁止直接重置回排队绕过审批门禁。");
             }
 
             if (task.Status is not (Enum_TaskStatus.Running or Enum_TaskStatus.Planning or Enum_TaskStatus.Waiting or Enum_TaskStatus.Failed))
@@ -3079,9 +3336,12 @@ public sealed class TaskBoardService
 
         List<long> distinctTags = request.TagIds.Distinct().ToList();
         _tagService?.EnsureTagsExist(distinctTags);
-        (string? inheritedModel, string? inheritedPreset) = _tagService is not null
+        (string? inheritedModel, string? inheritedPreset, string? inheritedWorkflowId) = _tagService is not null
             ? _tagService.ResolveInheritedDefaults(distinctTags)
-            : (null, null);
+            : (null, null, null);
+
+        (Enum_ExecutionMode resolvedExecutionMode, string? resolvedWorkflowId) =
+            ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, inheritedWorkflowId);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         Enum_TaskStatus initialStatus = request.PublishImmediately
@@ -3129,7 +3389,8 @@ public sealed class TaskBoardService
             Title = request.Title.Trim(),
             Description = request.Description.Trim(),
             Priority = request.Priority,
-            ExecutionMode = request.ExecutionMode,
+            ExecutionMode = resolvedExecutionMode,
+            WorkflowId = resolvedWorkflowId,
             Status = initialStatus,
             AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
             RequireWalkthrough = resolvedRequireWalkthrough,
@@ -3182,6 +3443,7 @@ public sealed class TaskBoardService
 
     private static void ClearWaitingFields(TaskItem task)
     {
+        task.WaitKind = Enum_WaitKind.None;
         task.WaitingSinceUtc = null;
         task.WaitTimeoutAtUtc = null;
         task.WaitingForTaskIds = [];
@@ -3201,6 +3463,175 @@ public sealed class TaskBoardService
         {
             task.SessionIds.Add(trimmed);
         }
+    }
+
+    private static void EnsureSessionRecord(
+        TaskItem task,
+        string? sessionId,
+        string adapterName,
+        string model,
+        string? stepId,
+        DateTimeOffset createdAtUtc)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+
+        string trimmed = sessionId.Trim();
+        if (task.SessionRecords.Any(r => string.Equals(r.SessionId, trimmed, StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, createdAtUtc));
+    }
+
+    private static void UpsertSessionRecord(
+        TaskItem task,
+        string? sessionId,
+        string adapterName,
+        string model,
+        string? stepId,
+        DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+
+        string trimmed = sessionId.Trim();
+        int existingIndex = task.SessionRecords.FindIndex(r =>
+            string.Equals(r.SessionId, trimmed, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex >= 0)
+        {
+            DateTimeOffset originalCreated = task.SessionRecords[existingIndex].CreatedAtUtc == default
+                ? nowUtc
+                : task.SessionRecords[existingIndex].CreatedAtUtc;
+            task.SessionRecords[existingIndex] = new TaskSessionRecord(trimmed, adapterName, model, stepId, originalCreated);
+        }
+        else
+        {
+            task.SessionRecords.Add(new TaskSessionRecord(trimmed, adapterName, model, stepId, nowUtc));
+        }
+    }
+
+    public static string? NormalizeOptionalWorkflowId(string? workflowId)
+    {
+        return string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
+    }
+
+    public static (Enum_ExecutionMode ExecutionMode, string? WorkflowId) ResolveExecutionModeAndWorkflowId(
+        Enum_ExecutionMode? requestedMode,
+        string? requestedWorkflowId,
+        string? inheritedWorkflowId)
+    {
+        string? explicitWorkflowId = NormalizeOptionalWorkflowId(requestedWorkflowId);
+        string? normalizedInherited = NormalizeOptionalWorkflowId(inheritedWorkflowId);
+
+        // 优先级：显式 workflowId -> Workflow > executionMode == null && 标签继承 DefaultWorkflowId -> Workflow > executionMode ?? AutoImplement
+        if (explicitWorkflowId is not null)
+        {
+            return (Enum_ExecutionMode.Workflow, explicitWorkflowId);
+        }
+
+        if (requestedMode is null && normalizedInherited is not null)
+        {
+            return (Enum_ExecutionMode.Workflow, normalizedInherited);
+        }
+
+        if (requestedMode == Enum_ExecutionMode.Workflow)
+        {
+            if (normalizedInherited is not null)
+            {
+                return (Enum_ExecutionMode.Workflow, normalizedInherited);
+            }
+
+            throw new ArgumentException("Workflow 执行模式必须指定有效的 WorkflowId（或通过标签继承 DefaultWorkflowId）。");
+        }
+
+        return (requestedMode ?? Enum_ExecutionMode.AutoImplement, null);
+    }
+
+    private static (Enum_ExecutionMode NextMode, string? NextWorkflowId) ResolveUpdatedExecutionModeAndWorkflowId(
+        TaskItem task,
+        Enum_ExecutionMode? requestedMode,
+        string? requestedWorkflowId,
+        bool clearWorkflowId)
+    {
+        string? normalizedRequestedWorkflowId = requestedWorkflowId is not null
+            ? NormalizeOptionalWorkflowId(requestedWorkflowId)
+            : null;
+
+        bool modeSpecified = requestedMode.HasValue;
+        bool workflowSpecified = clearWorkflowId || requestedWorkflowId is not null;
+
+        Enum_ExecutionMode nextMode = task.ExecutionMode;
+        string? nextWorkflowId = task.WorkflowId;
+
+        if (clearWorkflowId)
+        {
+            nextWorkflowId = null;
+        }
+        else if (requestedWorkflowId is not null)
+        {
+            nextWorkflowId = normalizedRequestedWorkflowId;
+        }
+
+        if (modeSpecified)
+        {
+            nextMode = requestedMode!.Value;
+            if (nextMode != Enum_ExecutionMode.Workflow && !workflowSpecified)
+            {
+                nextWorkflowId = null;
+            }
+        }
+        else if (nextWorkflowId is not null && workflowSpecified)
+        {
+            nextMode = Enum_ExecutionMode.Workflow;
+        }
+        else if (clearWorkflowId && task.ExecutionMode == Enum_ExecutionMode.Workflow)
+        {
+            throw new ArgumentException("Workflow 执行模式不能清空 WorkflowId；如需退出工作流模式，请同时切换 ExecutionMode。");
+        }
+
+        bool modeActuallyChanged = nextMode != task.ExecutionMode;
+        bool workflowActuallyChanged = !string.Equals(nextWorkflowId, task.WorkflowId, StringComparison.Ordinal);
+
+        bool isPreExecution = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
+        bool isWorkflowRunLocked = !string.IsNullOrWhiteSpace(task.WorkflowRunId);
+        bool isExecutionLocked = !isPreExecution || isWorkflowRunLocked;
+
+        if (isExecutionLocked)
+        {
+            if (modeActuallyChanged)
+            {
+                string lockReason = isWorkflowRunLocked
+                    ? $"已绑定活跃工作流运行 {task.WorkflowRunId}"
+                    : $"已进入执行阶段（{task.Status}）";
+                throw new InvalidOperationException($"工单 #{task.Id} {lockReason}，禁止修改 ExecutionMode。");
+            }
+
+            if (workflowActuallyChanged)
+            {
+                string lockReason = isWorkflowRunLocked
+                    ? $"已绑定活跃工作流运行 {task.WorkflowRunId}"
+                    : $"已进入执行阶段（{task.Status}）";
+                throw new InvalidOperationException($"工单 #{task.Id} {lockReason}，禁止修改 WorkflowId。");
+            }
+        }
+
+        if (nextMode == Enum_ExecutionMode.Workflow && string.IsNullOrWhiteSpace(nextWorkflowId))
+        {
+            throw new ArgumentException("Workflow 执行模式必须指定有效的 WorkflowId。");
+        }
+
+        if (nextMode != Enum_ExecutionMode.Workflow && !string.IsNullOrWhiteSpace(nextWorkflowId))
+        {
+            throw new ArgumentException($"非 Workflow 执行模式（{nextMode}）不能同时设置 WorkflowId。");
+        }
+
+        return (nextMode, nextWorkflowId);
     }
 
     private TaskItem RequireTask(long taskId)

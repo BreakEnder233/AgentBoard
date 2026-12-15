@@ -13,7 +13,8 @@ public sealed class CreateScheduledTaskRequest
     public string TaskTitleTemplate { get; set; } = string.Empty;
     public string TaskDescription { get; set; } = string.Empty;
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
-    public Enum_ExecutionMode ExecutionMode { get; set; } = Enum_ExecutionMode.AutoImplement;
+    public Enum_ExecutionMode? ExecutionMode { get; set; }
+    public string? WorkflowId { get; set; }
     public bool? AutoMerge { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }

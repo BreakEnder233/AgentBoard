@@ -154,7 +154,8 @@ public static class ScheduledPrecheckReportParser
             !TryReadOptionalString(item, "description", out string? description, out errorMessage) ||
             !TryReadOptionalString(item, "model", out string? model, out errorMessage) ||
             !TryReadOptionalString(item, "verifyPreset", out string? verifyPreset, out errorMessage) ||
-            !TryReadOptionalString(item, "adapterName", out string? adapterName, out errorMessage))
+            !TryReadOptionalString(item, "adapterName", out string? adapterName, out errorMessage) ||
+            !TryReadOptionalString(item, "workflowId", out string? workflowId, out errorMessage))
         {
             return false;
         }
@@ -180,6 +181,7 @@ public static class ScheduledPrecheckReportParser
             Description = description,
             Model = model,
             ExecutionMode = executionMode,
+            WorkflowId = workflowId,
             Priority = priority,
             VerifyPreset = verifyPreset,
             AutoMerge = autoMerge,

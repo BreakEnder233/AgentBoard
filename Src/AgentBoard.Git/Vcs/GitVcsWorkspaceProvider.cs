@@ -367,6 +367,31 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         return string.IsNullOrWhiteSpace(effectiveStatus);
     }
 
+    public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (task is null || string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
+        {
+            return Task.FromResult(false);
+        }
+
+        if (_gitManager is GitWorkspaceManager concreteManager)
+        {
+            if (RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot) ||
+                concreteManager.IsInPlaceTaskWorkspace(task.Id))
+            {
+                return Task.FromResult(concreteManager.HasActiveInPlaceLease(task.Id));
+            }
+        }
+        else if (RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot))
+        {
+            return Task.FromResult(false);
+        }
+
+        string gitMarker = Path.Combine(task.WorktreePath, ".git");
+        return Task.FromResult(File.Exists(gitMarker) || Directory.Exists(gitMarker));
+    }
+
     private string FilterInPlaceStatusIfNeeded(long taskId, string porcelainOutput)
     {
         if (string.IsNullOrWhiteSpace(porcelainOutput))

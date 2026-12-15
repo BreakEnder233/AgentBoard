@@ -12,6 +12,7 @@ public sealed class ScheduledPrecheckTaskDraft
     public string? Description { get; init; }
     public string? Model { get; init; }
     public Enum_ExecutionMode? ExecutionMode { get; init; }
+    public string? WorkflowId { get; init; }
     public int? Priority { get; init; }
     public string? VerifyPreset { get; init; }
     public bool? AutoMerge { get; init; }

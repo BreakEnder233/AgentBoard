@@ -10,6 +10,8 @@ public sealed class UpdateTaskRequest
     public bool ClearParentTaskId { get; set; }
     public int? Priority { get; set; }
     public Enum_ExecutionMode? ExecutionMode { get; set; }
+    public string? WorkflowId { get; set; }
+    public bool ClearWorkflowId { get; set; }
     public bool? AutoMerge { get; set; }
     public bool? RequireWalkthrough { get; set; }
     public string? WalkthroughDocPath { get; set; }

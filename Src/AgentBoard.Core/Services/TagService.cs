@@ -45,6 +45,7 @@ public sealed class TagService
                 DefaultModel = NormalizeOptional(request.DefaultModel),
                 DefaultVerifyPreset = NormalizeOptional(request.DefaultVerifyPreset),
                 DefaultRequireWalkthrough = request.DefaultRequireWalkthrough,
+                DefaultWorkflowId = NormalizeOptional(request.DefaultWorkflowId),
                 PromptHint = NormalizeOptional(request.PromptHint),
                 SortOrder = request.SortOrder,
                 CreatedAtUtc = now,
@@ -124,6 +125,15 @@ public sealed class TagService
             else if (request.DefaultRequireWalkthrough.HasValue)
             {
                 existing.DefaultRequireWalkthrough = request.DefaultRequireWalkthrough.Value;
+            }
+
+            if (request.ClearDefaultWorkflowId)
+            {
+                existing.DefaultWorkflowId = null;
+            }
+            else if (request.DefaultWorkflowId is not null)
+            {
+                existing.DefaultWorkflowId = NormalizeOptional(request.DefaultWorkflowId);
             }
 
             if (request.ClearPromptHint)
@@ -211,16 +221,17 @@ public sealed class TagService
         return expanded;
     }
 
-    public (string? DefaultModel, string? DefaultVerifyPreset) ResolveInheritedDefaults(IReadOnlyList<long> tagIds)
+    public (string? DefaultModel, string? DefaultVerifyPreset, string? DefaultWorkflowId) ResolveInheritedDefaults(IReadOnlyList<long> tagIds)
     {
         if (tagIds.Count == 0)
         {
-            return (null, null);
+            return (null, null, null);
         }
 
         Dictionary<long, TagItem> tagById = _tagRepository.GetAllTags().ToDictionary(t => t.Id);
         string? resolvedModel = null;
         string? resolvedPreset = null;
+        string? resolvedWorkflowId = null;
 
         foreach (long tagId in tagIds)
         {
@@ -230,15 +241,16 @@ public sealed class TagService
             {
                 resolvedModel ??= current.DefaultModel;
                 resolvedPreset ??= current.DefaultVerifyPreset;
-                if (resolvedModel is not null && resolvedPreset is not null)
+                resolvedWorkflowId ??= current.DefaultWorkflowId;
+                if (resolvedModel is not null && resolvedPreset is not null && resolvedWorkflowId is not null)
                 {
-                    return (resolvedModel, resolvedPreset);
+                    return (resolvedModel, resolvedPreset, resolvedWorkflowId);
                 }
                 cursor = current.ParentId;
             }
         }
 
-        return (resolvedModel, resolvedPreset);
+        return (resolvedModel, resolvedPreset, resolvedWorkflowId);
     }
 
     public bool? ResolveInheritedRequireWalkthrough(IReadOnlyList<long> tagIds)

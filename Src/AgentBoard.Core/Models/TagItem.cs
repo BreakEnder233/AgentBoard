@@ -12,6 +12,7 @@ public sealed class TagItem
     public string? DefaultModel { get; set; }
     public string? DefaultVerifyPreset { get; set; }
     public bool? DefaultRequireWalkthrough { get; set; }
+    public string? DefaultWorkflowId { get; set; }
     public string? PromptHint { get; set; }
     public int SortOrder { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }

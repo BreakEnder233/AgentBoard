@@ -222,6 +222,44 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
     public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
         => _snapshotEngine.ExportBytesAsync(task, relativePath, cancellationToken);
 
+    public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (task is null || string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
+        {
+            return Task.FromResult(false);
+        }
+
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is not null)
+        {
+            if (inPlaceManifest.IsDelivered || inPlaceManifest.IsRolledBack)
+            {
+                return Task.FromResult(false);
+            }
+
+            lock (_inPlaceLock)
+            {
+                bool holdsLock = _activeInPlaceTaskId == task.Id ||
+                    (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId == task.Id);
+                if (!holdsLock)
+                {
+                    return Task.FromResult(false);
+                }
+
+                _activeInPlaceTaskId = task.Id;
+                return Task.FromResult(RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
+            }
+        }
+
+        if (RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot))
+        {
+            return Task.FromResult(false);
+        }
+
+        return _snapshotEngine.HasActiveWorkspaceAsync(task, cancellationToken);
+    }
+
     public async Task HydrateExpandedScopesAsync(TaskItem task, IReadOnlyList<string> addedPaths, CancellationToken cancellationToken)
     {
         if (addedPaths.Count == 0)

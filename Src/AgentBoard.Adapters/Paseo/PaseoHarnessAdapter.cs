@@ -117,14 +117,14 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir)
                 ? _fallbackWorkingDir
                 : (request.WorktreePath ?? Directory.GetCurrentDirectory()));
-        string? taskWorkspaceId = await _workspaceCoordinator
-            .CreateTaskWorkspaceAsync(repoWorkingDir, request.SessionTitle, cancellationToken)
+        (string? taskWorkspaceId, bool workspaceNewlyCreated) = await _workspaceCoordinator
+            .FindOrCreateTaskWorkspaceAsync(request.Task.Id, repoWorkingDir, request.SessionTitle, cancellationToken)
             .ConfigureAwait(false);
 
         string? createdAgentId = null;
         try
         {
-            (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.Task.Model);
+            (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.EffectiveModel);
 
             List<string> args =
             [
@@ -198,7 +198,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         }
         catch
         {
-            await CleanupFailedLaunchAsync(createdAgentId, taskWorkspaceId).ConfigureAwait(false);
+            await CleanupFailedLaunchAsync(createdAgentId, taskWorkspaceId, workspaceNewlyCreated).ConfigureAwait(false);
             throw;
         }
     }
@@ -281,8 +281,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             return false;
         }
 
-        string? workspaceId = await _workspaceCoordinator
-            .TryGetAgentWorkspaceIdAsync(sessionId, cancellationToken)
+        (string? workspaceId, bool hasOtherActiveAgents) = await _workspaceCoordinator
+            .TryGetAgentWorkspaceOwnershipAsync(sessionId, cancellationToken)
             .ConfigureAwait(false);
 
         PaseoCliResult result = await _cliRunner
@@ -290,7 +290,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             .ConfigureAwait(false);
 
         bool archivedOrAlreadyArchived = result.IsSuccess || IsAlreadyArchivedError(result);
-        if (archivedOrAlreadyArchived)
+        if (archivedOrAlreadyArchived && !hasOtherActiveAgents)
         {
             await _workspaceCoordinator
                 .TryArchiveTaskWorkspaceIfOwnedAsync(workspaceId, cancellationToken)
@@ -406,7 +406,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         }
     }
 
-    private async Task CleanupFailedLaunchAsync(string? createdAgentId, string? taskWorkspaceId)
+    private async Task CleanupFailedLaunchAsync(string? createdAgentId, string? taskWorkspaceId, bool workspaceNewlyCreated)
     {
         if (!string.IsNullOrWhiteSpace(createdAgentId))
         {
@@ -422,9 +422,13 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             }
         }
 
-        await _workspaceCoordinator
-            .TryArchiveTaskWorkspaceIfOwnedAsync(taskWorkspaceId, CancellationToken.None)
-            .ConfigureAwait(false);
+        // 仅回滚本次新建的工作区；复用既有共享工单工作区时严禁因单步启动失败而误毁整个工作区。
+        if (workspaceNewlyCreated)
+        {
+            await _workspaceCoordinator
+                .TryArchiveTaskWorkspaceIfOwnedAsync(taskWorkspaceId, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
     }
 
     private DaemonProbeSnapshot ProbeDaemon()

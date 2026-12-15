@@ -24,7 +24,7 @@ public sealed class SqliteTagRepository : ITagRepository
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
                 SELECT Id, Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
-                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc
+                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId
                 FROM Tags
                 ORDER BY SortOrder ASC, Id ASC;
                 """;
@@ -45,7 +45,7 @@ public sealed class SqliteTagRepository : ITagRepository
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
                 SELECT Id, Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
-                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc
+                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId
                 FROM Tags
                 WHERE Id = $id;
                 """;
@@ -64,10 +64,10 @@ public sealed class SqliteTagRepository : ITagRepository
             command.CommandText = """
                 INSERT INTO Tags (
                     Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
-                    DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc
+                    DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId
                 ) VALUES (
                     $name, $parentId, $color, $description, $defaultModel, $defaultVerifyPreset,
-                    $defaultRequireWalkthrough, $promptHint, $sortOrder, $createdAtUtc, $updatedAtUtc
+                    $defaultRequireWalkthrough, $promptHint, $sortOrder, $createdAtUtc, $updatedAtUtc, $defaultWorkflowId
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -95,7 +95,8 @@ public sealed class SqliteTagRepository : ITagRepository
                     DefaultRequireWalkthrough = $defaultRequireWalkthrough,
                     PromptHint = $promptHint,
                     SortOrder = $sortOrder,
-                    UpdatedAtUtc = $updatedAtUtc
+                    UpdatedAtUtc = $updatedAtUtc,
+                    DefaultWorkflowId = $defaultWorkflowId
                 WHERE Id = $id;
                 """;
             command.Parameters.AddWithValue("$id", tag.Id);
@@ -241,6 +242,7 @@ public sealed class SqliteTagRepository : ITagRepository
         command.Parameters.AddWithValue("$sortOrder", tag.SortOrder);
         command.Parameters.AddWithValue("$createdAtUtc", tag.CreatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$updatedAtUtc", tag.UpdatedAtUtc.ToString("O"));
+        command.Parameters.AddWithValue("$defaultWorkflowId", (object?)tag.DefaultWorkflowId ?? DBNull.Value);
     }
 
     private static TagItem ReadTag(SqliteDataReader reader)
@@ -258,7 +260,8 @@ public sealed class SqliteTagRepository : ITagRepository
             PromptHint = reader.IsDBNull(8) ? null : reader.GetString(8),
             SortOrder = reader.GetInt32(9),
             CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(10)),
-            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(11))
+            UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(11)),
+            DefaultWorkflowId = reader.IsDBNull(12) ? null : reader.GetString(12)
         };
     }
 }

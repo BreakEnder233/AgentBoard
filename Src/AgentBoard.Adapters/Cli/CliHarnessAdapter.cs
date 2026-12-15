@@ -113,7 +113,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 ? request.RepositoryRoot
                 : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory()));
 
-        string? resolvedModel = ResolveLaunchModel(request.Task.Model);
+        string? resolvedModel = ResolveLaunchModel(request.EffectiveModel);
         IReadOnlyList<string> effectiveDirectTemplates = BuildTemplatesWithModelFlag(_profile.ArgumentTemplates, resolvedModel);
         IReadOnlyList<string> effectiveStdinTemplates = BuildTemplatesWithModelFlag(_profile.StdinArgumentTemplates, resolvedModel);
 
@@ -171,7 +171,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
     public async Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
     {
-        if ((_profile.ResumeArgumentTemplates.Count == 0 && _profile.StdinResumeArgumentTemplates.Count == 0) ||
+        if (!_profile.SupportsSessionResume ||
             string.IsNullOrWhiteSpace(sessionId) ||
             string.IsNullOrWhiteSpace(prompt))
         {

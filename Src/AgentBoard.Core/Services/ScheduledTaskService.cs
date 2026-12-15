@@ -85,9 +85,12 @@ public sealed class ScheduledTaskService
 
         List<long> distinctTags = request.TagIds.Distinct().ToList();
         _tagService?.EnsureTagsExist(distinctTags);
-        (string? inheritedModel, string? inheritedPreset) = _tagService is not null
+        (string? inheritedModel, string? inheritedPreset, string? inheritedWorkflowId) = _tagService is not null
             ? _tagService.ResolveInheritedDefaults(distinctTags)
-            : (null, null);
+            : (null, null, null);
+
+        (Enum_ExecutionMode resolvedExecutionMode, string? resolvedWorkflowId) =
+            TaskBoardService.ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, inheritedWorkflowId);
 
         DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
         DateTimeOffset? nextRunAtUtc = request.Enabled
@@ -106,7 +109,8 @@ public sealed class ScheduledTaskService
             TaskTitleTemplate = request.TaskTitleTemplate.Trim(),
             TaskDescription = request.TaskDescription.Trim(),
             Priority = request.Priority,
-            ExecutionMode = request.ExecutionMode,
+            ExecutionMode = resolvedExecutionMode,
+            WorkflowId = resolvedWorkflowId,
             AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
             AdapterName = string.IsNullOrWhiteSpace(request.AdapterName)
                 ? (UserModelTiersConfig.TryNormalizeTierKey(
@@ -189,9 +193,48 @@ public sealed class ScheduledTaskService
                 schedule.TaskDescription = request.TaskDescription.Trim();
             }
             schedule.Priority = nextPriority;
-            if (request.ExecutionMode.HasValue)
+            if (request.ExecutionMode.HasValue || request.ClearWorkflowId || request.WorkflowId is not null)
             {
-                schedule.ExecutionMode = request.ExecutionMode.Value;
+                string? nextWorkflowId = request.ClearWorkflowId
+                    ? null
+                    : request.WorkflowId is not null
+                        ? TaskBoardService.NormalizeOptionalWorkflowId(request.WorkflowId)
+                        : schedule.WorkflowId;
+                Enum_ExecutionMode nextExecutionMode = request.ExecutionMode ?? schedule.ExecutionMode;
+
+                if (request.ExecutionMode.HasValue &&
+                    request.ExecutionMode.Value != Enum_ExecutionMode.Workflow &&
+                    !request.ClearWorkflowId &&
+                    request.WorkflowId is null)
+                {
+                    nextWorkflowId = null;
+                }
+                else if (!request.ExecutionMode.HasValue &&
+                         !request.ClearWorkflowId &&
+                         nextWorkflowId is not null &&
+                         request.WorkflowId is not null)
+                {
+                    nextExecutionMode = Enum_ExecutionMode.Workflow;
+                }
+                else if (request.ClearWorkflowId &&
+                         !request.ExecutionMode.HasValue &&
+                         nextExecutionMode == Enum_ExecutionMode.Workflow)
+                {
+                    throw new ArgumentException("Workflow 执行模式不能清空 WorkflowId；如需退出工作流模式，请同时切换 ExecutionMode。");
+                }
+
+                if (nextExecutionMode == Enum_ExecutionMode.Workflow && string.IsNullOrWhiteSpace(nextWorkflowId))
+                {
+                    throw new ArgumentException("Workflow 执行模式必须指定有效的 WorkflowId。");
+                }
+
+                if (nextExecutionMode != Enum_ExecutionMode.Workflow && !string.IsNullOrWhiteSpace(nextWorkflowId))
+                {
+                    throw new ArgumentException($"非 Workflow 执行模式（{nextExecutionMode}）不能同时设置 WorkflowId。");
+                }
+
+                schedule.ExecutionMode = nextExecutionMode;
+                schedule.WorkflowId = nextWorkflowId;
             }
             if (request.AutoMerge.HasValue)
             {
@@ -642,6 +685,7 @@ public sealed class ScheduledTaskService
             ScheduledTaskId = schedule.Id,
             Priority = schedule.Priority,
             ExecutionMode = schedule.ExecutionMode,
+            WorkflowId = schedule.WorkflowId,
             AutoMerge = schedule.AutoMerge,
             AdapterName = schedule.AdapterName,
             Model = schedule.Model,
