@@ -648,16 +648,17 @@ export function TaskDetailPanel({
               {wfRun.executions.slice(-8).reverse().map((ex) => {
                 const st = getStepStatusStyle(ex.status);
                 return (
-                  <View key={ex.id} style={{ padding: 6, borderRadius: 6, backgroundColor: colors.surface1, gap: 2 }}>
+                  <View key={ex.executionId} style={{ padding: 6, borderRadius: 6, backgroundColor: colors.surface1, gap: 2 }}>
                     <Text style={{ color: st.color, fontSize: 11, fontWeight: "600" }}>
-                      {st.icon} {ex.stepId} ({ex.stepKind}) · #{ex.attempt}
+                      {st.icon} {ex.stepId} ({ex.stepKind}) · #{ex.globalAttempt}
                       {ex.loopIteration > 0 ? `/循环#${ex.loopIteration}` : ""}
-                      {ex.selectedBranch ? ` · 分支:${ex.selectedBranch}` : ""}
+                      {ex.transitionEdgeKind ? ` · ${ex.transitionEdgeKind}` : ""}
                       {ex.verdict ? ` · ${ex.verdict}` : ""}
+                      {ex.nextStepId ? ` → ${ex.nextStepId}` : ""}
                     </Text>
-                    {ex.errorMessage || ex.summary || ex.reason ? (
+                    {ex.error || ex.summary ? (
                       <Text style={{ color: colors.foregroundMuted, fontSize: 11 }} numberOfLines={2}>
-                        {ex.errorMessage || ex.summary || ex.reason}
+                        {ex.error || ex.summary}
                       </Text>
                     ) : null}
                   </View>

@@ -739,6 +739,132 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         }
     }
 
+    // 行为: HTTP POST /api/workflows/save 仅在无 taskId、非 task_worktree 且人工显式传 trustCommandVerify=true 时允许保存 verify(mode: command)，MCP 通道仍强拒
+    [Fact]
+    public async Task WorkflowSave_TrustCommandVerify_RequiresExplicitHttpFlagWithoutTaskIdAndMcpRemainsBlocked()
+    {
+        string userHome = Path.Combine(_tempRoot, "home-trust-cmd");
+        UserBoardConfigStore userConfigStore = new(userHome);
+        BoardChangeNotifier notifier = new();
+        HarnessAdapterRegistry registry = new([new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, true)]);
+        BoardLogStore logStore = new(Path.Combine(userHome, "logs"), Path.Combine(userHome, "test-logs"), 7, 10);
+        BoardRepositoryManager repoManager = new(userConfigStore, notifier, registry, new ProcessRunner(), logStore, NullLoggerFactory.Instance);
+        SessionLocalWorkflowService wfService = new(userConfigStore, notifier, NullLogger<SessionLocalWorkflowService>.Instance);
+        repoManager.AttachSessionLocalWorkflowService(wfService);
+        repoManager.InitializeFromStartup(explicitRepoPath: null);
+
+        MultiRepoMcpDispatcher mcp = new(repoManager, NullLogger<MultiRepoMcpDispatcher>.Instance, sessionLocalWorkflowService: wfService);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+        builder.Services.AddSingleton(repoManager);
+        builder.Services.AddSingleton(wfService);
+
+        await using WebApplication app = builder.Build();
+        app.MapWorkflowApi();
+        await app.StartAsync();
+
+        try
+        {
+            string baseAddress = app.Urls.First();
+            using HttpClient http = new() { BaseAddress = new Uri(baseAddress) };
+
+            string cmdFlowYaml = """
+                schemaVersion: 1
+                id: trusted-cmd-flow
+                name: 受信任命令校验流
+                kind: workflow
+                entry: cmd_check
+                steps:
+                  - id: cmd_check
+                    title: 静态命令验证
+                    kind: verify
+                    mode: command
+                    command: "dotnet --version"
+                    onPass: done
+                    onFail: $fail
+                  - id: done
+                    title: 完成
+                    kind: deliver
+                    mode: complete
+                """;
+
+            // 1. 默认不传 trustCommandVerify -> 拒绝
+            HttpResponseMessage defaultResp = await http.PostAsJsonAsync("/api/workflows/save", new
+            {
+                workflowId = "trusted-cmd-flow",
+                yamlContent = cmdFlowYaml,
+                scope = "global"
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, defaultResp.StatusCode);
+            string defaultErr = await defaultResp.Content.ReadAsStringAsync();
+            Assert.Contains("COMMAND_VERIFY_SAVE_FORBIDDEN", defaultErr, StringComparison.Ordinal);
+
+            // 2. 显式 trustCommandVerify = false -> 拒绝
+            HttpResponseMessage falseResp = await http.PostAsJsonAsync("/api/workflows/save", new
+            {
+                workflowId = "trusted-cmd-flow",
+                yamlContent = cmdFlowYaml,
+                scope = "global",
+                trustCommandVerify = false
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, falseResp.StatusCode);
+
+            // 3. 带 taskId 即使 trustCommandVerify = true -> 仍拒绝
+            HttpResponseMessage withTaskResp = await http.PostAsJsonAsync("/api/workflows/save", new
+            {
+                workflowId = "trusted-cmd-flow",
+                yamlContent = cmdFlowYaml,
+                scope = "global",
+                taskId = 99L,
+                trustCommandVerify = true
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, withTaskResp.StatusCode);
+            string withTaskErr = await withTaskResp.Content.ReadAsStringAsync();
+            Assert.Contains("COMMAND_VERIFY_SAVE_FORBIDDEN", withTaskErr, StringComparison.Ordinal);
+
+            // 4. task_worktree scope 即使 trustCommandVerify = true 且无 taskId -> 拒绝
+            HttpResponseMessage wtScopeResp = await http.PostAsJsonAsync("/api/workflows/save", new
+            {
+                workflowId = "trusted-cmd-flow",
+                yamlContent = cmdFlowYaml,
+                scope = "task_worktree",
+                trustCommandVerify = true
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, wtScopeResp.StatusCode);
+
+            // 5. 无 taskId 且 trustCommandVerify = true (scope=global) -> 放行并落盘
+            HttpResponseMessage trustedResp = await http.PostAsJsonAsync("/api/workflows/save", new
+            {
+                workflowId = "trusted-cmd-flow",
+                yamlContent = cmdFlowYaml,
+                scope = "global",
+                trustCommandVerify = true
+            });
+            Assert.Equal(HttpStatusCode.OK, trustedResp.StatusCode);
+            using JsonDocument savedDoc = JsonDocument.Parse(await trustedResp.Content.ReadAsStringAsync());
+            Assert.True(savedDoc.RootElement.GetProperty("saved").GetBoolean());
+            Assert.True(savedDoc.RootElement.GetProperty("hasCommandVerify").GetBoolean());
+            Assert.Equal("global:trusted-cmd-flow", savedDoc.RootElement.GetProperty("canonicalRef").GetString());
+
+            // 6. MCP 通道即使尝试传 trustCommandVerify=true 仍必须强拒
+            string mcpErr = await CallToolExpectErrorAsync(mcp, "board_manage_workflows", new
+            {
+                action = "save",
+                workflowId = "mcp-cmd-flow",
+                yamlContent = cmdFlowYaml.Replace("trusted-cmd-flow", "mcp-cmd-flow"),
+                scope = "global",
+                trustCommandVerify = true
+            });
+            Assert.Contains("COMMAND_VERIFY_SAVE_FORBIDDEN", mcpErr, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
     private static (BoardRepositoryManager Manager, MultiRepoMcpDispatcher Dispatcher) CreateManagerAndDispatcher(
         string userHome,
         ITaskBoundWorkflowRunRouter? wftRouter = null)

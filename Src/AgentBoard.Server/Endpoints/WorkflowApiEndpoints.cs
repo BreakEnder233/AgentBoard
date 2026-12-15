@@ -21,6 +21,7 @@ public sealed class SaveWorkflowApiRequest
     public string? Scope { get; set; }
     public string? Layer { get; set; }
     public long? TaskId { get; set; }
+    public bool? TrustCommandVerify { get; set; }
 }
 
 public sealed class StartSessionLocalWorkflowApiRequest
@@ -209,18 +210,40 @@ public static class WorkflowApiEndpoints
             SaveWorkflowApiRequest request,
             HttpContext httpContext,
             BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            SessionLocalWorkflowService workflowService,
+            ILoggerFactory loggerFactory) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                string? rawScope = request.Scope ?? request.Layer;
+                string normalizedScope = (rawScope ?? string.Empty).Trim().ToLowerInvariant();
+                bool isTaskWorktreeScope = normalizedScope is "task_worktree" or "taskworktree" or "worktree";
+                bool allowCommandVerify = request.TrustCommandVerify == true
+                    && !request.TaskId.HasValue
+                    && !isTaskWorktreeScope;
+
                 BoardMcpWorkflowHandler handler = new(repoManager, workflowService);
                 object result = handler.SaveWorkflowInternal(
                     request.WorkflowId,
                     request.YamlContent,
-                    request.Scope ?? request.Layer,
+                    rawScope,
                     request.TaskId,
                     repoSelector,
-                    rejectCommandVerify: true);
+                    rejectCommandVerify: !allowCommandVerify);
+
+                if (allowCommandVerify)
+                {
+                    ILogger logger = loggerFactory.CreateLogger("WorkflowTrustAudit");
+                    string remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "<local>";
+                    string userAgent = httpContext.Request.Headers.UserAgent.FirstOrDefault() ?? "<unknown>";
+                    logger.LogInformation(
+                        "WorkflowCommandVerifyTrustAudit action=save_trusted_command_verify source=user:http_api workflowId={WorkflowId} scope={Scope} remoteIp={RemoteIp} userAgent={UserAgent}",
+                        request.WorkflowId,
+                        rawScope ?? "<default>",
+                        remoteIp,
+                        userAgent);
+                }
+
                 return Results.Ok(result);
             }));
 

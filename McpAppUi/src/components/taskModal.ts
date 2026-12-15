@@ -129,7 +129,7 @@ export function createTaskModal(
     }
 
     try {
-      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.repository?.repoId);
+      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
     } catch {
       workflowCatalog = [];
     }
@@ -683,12 +683,6 @@ export function createTaskModal(
     );
     void syncWorkflowSection(false, initialWfId);
     renderTaskAttachments();
-    if (prefill?.title) {
-      inTitle.value = prefill.title;
-    }
-    if (prefill?.description) {
-      inDesc.value = prefill.description;
-    }
     initialFormSnapshot = captureFormSnapshot();
     openModal('taskModal', { focusSelector: '#inTitle' });
 

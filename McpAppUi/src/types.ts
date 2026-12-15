@@ -1218,7 +1218,18 @@ export interface WorkflowGraphPreviewNode {
   deliverMode?: string | null;
   maxIterations?: number | null;
   onMaxIterations?: string | null;
+  localStepId?: string | null;
+  title?: string | null;
+  subflowStack?: string[];
+  isEntry?: boolean;
+  isTerminal?: boolean;
+  evidenceKind?: string;
+  governanceBridge?: string;
+  inDegree?: number;
+  outDegree?: number;
 }
+
+export type WorkflowGraphNode = WorkflowGraphPreviewNode;
 
 export interface WorkflowGraphPreviewEdge {
   fromStepId: string;
@@ -1229,6 +1240,9 @@ export interface WorkflowGraphPreviewEdge {
   isLoopEdge?: boolean;
   isBoundedLoopEdge?: boolean;
   crossesSubflowExit?: boolean;
+  sourceSubflowExit?: string | null;
+  isTerminalTarget?: boolean;
+  maxIterations?: number | null;
 }
 
 export interface WorkflowGraphLoopBoundary {
@@ -1236,6 +1250,18 @@ export interface WorkflowGraphLoopBoundary {
   subflowDomainId?: string | null;
   maxIterations: number;
   onMaxIterations?: string | null;
+  loopKey?: string | null;
+  boundedEdgeTargets?: string[];
+  cycleStepIds?: string[];
+}
+
+export interface WorkflowGraphSubflowDomainPreview {
+  domainId: string;
+  parentDomainId?: string | null;
+  subflowRef: string;
+  entryStepId: string;
+  stepIds: string[];
+  exitMappings: Record<string, string>;
 }
 
 export interface WorkflowGraphPreview {
@@ -1249,6 +1275,44 @@ export interface WorkflowGraphPreview {
   edges: WorkflowGraphPreviewEdge[];
   loopBoundaries: WorkflowGraphLoopBoundary[];
   mermaid?: string;
+  subflowDomains?: WorkflowGraphSubflowDomainPreview[];
+  terminalTargets?: string[];
+  nodeCount?: number;
+  edgeCount?: number;
+  subflowDomainCount?: number;
+  loopBoundaryCount?: number;
+}
+
+export interface WorkflowPreviewGraphPayload {
+  valid: boolean;
+  hasCommandVerify: boolean;
+  diagnostics: WorkflowDiagnosticItem[];
+  mermaid?: string | null;
+  graph?: WorkflowGraphPreview | null;
+}
+
+export interface WorkflowSavePayload {
+  saved: boolean;
+  scope: string;
+  canonicalRef: string;
+  bareId: string;
+  layer: WorkflowSourceLayer;
+  filePath?: string | null;
+  sourceSha256: string;
+  hasCommandVerify: boolean;
+  diagnostics: WorkflowDiagnosticItem[];
+}
+
+export interface WorkflowDeletePayload {
+  deleted: boolean;
+  workflowId: string;
+  layer: WorkflowSourceLayer;
+}
+
+export interface WorkflowRunListPayload {
+  carrierKind: string;
+  repoId?: string | null;
+  runs: WorkflowRunSummary[];
 }
 
 export interface WorkflowValidatePayload {

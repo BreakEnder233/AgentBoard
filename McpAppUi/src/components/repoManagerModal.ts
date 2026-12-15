@@ -40,6 +40,8 @@ import { attachPathPicker } from './pathPickerModal';
 export interface RepoManagerCallbacks {
   onRepositoryChanged: () => Promise<void>;
   onUserConfigUpdated: () => Promise<void>;
+  onOpenWorkflowLibrary?: () => void;
+  onOpenSessionLocal?: () => void;
 }
 
 /**
@@ -230,6 +232,17 @@ export function renderZeroRepoEmptyView(
           <button type="submit" class="btn btn-primary btn-sm">保存个人偏好</button>
         </form>
       </div>
+
+      <div class="empty-workspace-card" style="margin-top:14px;">
+        <div class="section-head" style="margin-bottom:6px;">
+          <h3 style="margin:0;font-size:13px;">${svgIcon('zap', 15)}<span>无仓库工作流能力（Global / Builtin &amp; session_local）</span></h3>
+          <div class="action-bar">
+            <button type="button" id="emptyOpenSessionLocalBtn" class="btn btn-primary btn-sm">⚡ 轻量活跃流程 (session_local)</button>
+            <button type="button" id="emptyOpenWorkflowLibBtn" class="btn btn-sm">打开流程库</button>
+          </div>
+        </div>
+        <p class="text-muted" style="font-size:12px;margin:0;">无需关联 Git 仓库即可浏览与编辑全局/内置工作流模板，或启动并审批轻量级 session_local (wfl_*) 运行。</p>
+      </div>
     </div>
   `;
 
@@ -332,6 +345,13 @@ export function renderZeroRepoEmptyView(
       showToast(`保存失败：${(err as Error).message}`);
     });
   };
+
+  mainEl.querySelector<HTMLButtonElement>('#emptyOpenSessionLocalBtn')?.addEventListener('click', () => {
+    callbacks.onOpenSessionLocal?.();
+  });
+  mainEl.querySelector<HTMLButtonElement>('#emptyOpenWorkflowLibBtn')?.addEventListener('click', () => {
+    callbacks.onOpenWorkflowLibrary?.();
+  });
 }
 
 /**

@@ -35,6 +35,7 @@ import type {
   UpdateStatus,
   WorkflowItem,
   WorkflowRunDetail,
+  WorkflowRunSummary,
   WorkflowSummary,
   WorkflowValidateOutput,
   queryBoardDataRpc,
@@ -891,6 +892,63 @@ function emptyTaskDetail(error: string): TaskDetailOutput {
   };
 }
 
+function parseWorkflowRunSummary(raw: unknown): WorkflowRunSummary | null {
+  const r = asRecord(raw);
+  if (!r) return null;
+  const runId = asString(r.runId);
+  if (!runId) return null;
+  const loopRaw = asRecord(r.loopDomainIterations) ?? {};
+  const loopDomainIterations: Record<string, number> = {};
+  for (const [k, v] of Object.entries(loopRaw)) {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      loopDomainIterations[k] = v;
+    }
+  }
+  return {
+    runId,
+    carrierKind: asString(r.carrierKind || r.carrier, "SessionLocal"),
+    taskId: asNullableNumber(r.taskId),
+    repoId: asNullableString(r.repoId),
+    workflowId: asString(r.workflowId),
+    workflowName: asString(r.workflowName),
+    workflowSourceSha256: asString(r.workflowSourceSha256 || r.workflowSha256),
+    status: asString(r.status),
+    isTerminal: asBoolean(r.isTerminal, false),
+    waitingApproval: asBoolean(r.waitingApproval, false),
+    currentStepId: asNullableString(r.currentStepId),
+    currentExecutionId: asNullableString(r.currentExecutionId),
+    activeSubflowDomainId: asNullableString(r.activeSubflowDomainId),
+    totalStepsExecuted: asNumber(r.totalStepsExecuted, 0),
+    loopDomainIterations,
+    outcomeSummary: asNullableString(r.outcomeSummary),
+    lastError: asNullableString(r.lastError),
+    createdAtUtc: asString(r.createdAtUtc),
+    updatedAtUtc: asString(r.updatedAtUtc),
+    completedAtUtc: asNullableString(r.completedAtUtc),
+  };
+}
+
+function parseWorkflowPendingApproval(raw: unknown, fallbackRunId: string) {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if (obj.waitingApproval === false && !asString(obj.stepId)) {
+    return null;
+  }
+  return {
+    runId: asString(obj.runId, fallbackRunId),
+    waitingApproval: asBoolean(obj.waitingApproval, true),
+    workflowId: asNullableString(obj.workflowId),
+    workflowName: asNullableString(obj.workflowName),
+    stepId: asString(obj.stepId),
+    stepTitle: asNullableString(obj.stepTitle),
+    prompt: asString(obj.prompt),
+    requireNoteOnReject: asBoolean(obj.requireNoteOnReject, false),
+    approvalNonce: asNullableString(obj.approvalNonce),
+    createdAtUtc: asString(obj.createdAtUtc || obj.requestedAtUtc),
+    updatedAtUtc: asNullableString(obj.updatedAtUtc),
+  };
+}
+
 function encodeTaskFilePath(relativePath: string): string {
   return relativePath
     .replace(/\\/g, "/")
@@ -1171,6 +1229,22 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         return { ok: true, error: null, workflowValidation: raw };
       }
 
+      case "workflow-runs": {
+        const qs = toQueryString({
+          carrier: input.carrier || "session_local",
+          activeOnly: input.activeOnly,
+          limit: input.limit ?? 50,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/workflows/runs${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `读取工作流运行列表失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json());
+        const list = Array.isArray(raw?.runs) ? raw.runs : [];
+        const workflowRuns = list
+          .map(parseWorkflowRunSummary)
+          .filter((item): item is WorkflowRunSummary => item !== null);
+        return { ok: true, error: null, workflowRuns };
+      }
+
       case "workflow-run": {
         if (!input.runId) return { ok: false, error: "缺少 runId" };
         const res = await fetchWithTimeout(
@@ -1179,8 +1253,40 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
           8000,
         );
         if (!res.ok) return { ok: false, error: `读取工作流运行状态失败（HTTP ${res.status}）` };
-        const raw = (await res.json()) as WorkflowRunDetail;
-        return { ok: true, error: null, workflowRun: raw };
+        const raw = asRecord(await res.json());
+        const run = parseWorkflowRunSummary(raw?.run);
+        if (!raw || !run) return { ok: false, error: "工作流运行详情格式异常" };
+        const executions = Array.isArray(raw.executions)
+          ? raw.executions
+              .map(asRecord)
+              .filter((x): x is Record<string, unknown> => x !== null)
+              .map((ex) => ({
+                executionId: asString(ex.executionId),
+                sequence: asNumber(ex.sequence, 0),
+                stepId: asString(ex.stepId),
+                stepKind: asString(ex.stepKind),
+                subflowInstanceId: asNullableString(ex.subflowInstanceId),
+                subflowDomainId: asNullableString(ex.subflowDomainId),
+                globalAttempt: asNumber(ex.globalAttempt ?? ex.attempt, 1),
+                loopIteration: asNumber(ex.loopIteration, 0),
+                status: asString(ex.status),
+                verdict: asNullableString(ex.verdict),
+                nextStepId: asNullableString(ex.nextStepId),
+                transitionEdgeKind: asNullableString(ex.transitionEdgeKind),
+                summary: asNullableString(ex.summary),
+                artifactPath: asNullableString(ex.artifactPath),
+                error: asNullableString(ex.error ?? ex.errorMessage),
+                startedAtUtc: asString(ex.startedAtUtc),
+                endedAtUtc: asNullableString(ex.endedAtUtc),
+              }))
+          : [];
+        const workflowRun: WorkflowRunDetail = {
+          run,
+          maxTotalSteps: asNumber(raw.maxTotalSteps, 50),
+          executions,
+          pendingApproval: parseWorkflowPendingApproval(raw.pendingApproval, run.runId),
+        };
+        return { ok: true, error: null, workflowRun };
       }
 
       case "workflow-approval": {
@@ -1191,16 +1297,8 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
           8000,
         );
         if (!res.ok) return { ok: false, error: `读取工作流审批详情失败（HTTP ${res.status}）` };
-        const raw = asRecord(await res.json());
-        const workflowApproval = raw
-          ? {
-              runId: asString(raw.runId, input.runId),
-              stepId: asString(raw.stepId),
-              prompt: asString(raw.prompt),
-              approvalNonce: asNullableString(raw.approvalNonce),
-              requestedAtUtc: asString(raw.requestedAtUtc),
-            }
-          : null;
+        const raw = await res.json();
+        const workflowApproval = parseWorkflowPendingApproval(raw, input.runId);
         return { ok: true, error: null, workflowApproval };
       }
     }
@@ -1482,6 +1580,31 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
           note: input.note?.trim() || undefined,
         });
         defaultOkMessage = input.approved ? "已批准工作流人工审批。" : "已驳回当前工作流步骤。";
+        break;
+      }
+
+      case "workflow-start-local": {
+        const wfId = input.workflowId?.trim() ?? "";
+        if (!wfId) return { ok: false, message: "缺少工作流模板 ID。" };
+        url = `${serverUrl}/api/workflows/runs`;
+        method = "POST";
+        body = JSON.stringify({
+          workflowId: wfId,
+          inputs: input.workflowInputs && Object.keys(input.workflowInputs).length > 0 ? input.workflowInputs : undefined,
+          adapterName: input.adapterName?.trim() || undefined,
+          model: input.modelId?.trim() || undefined,
+        });
+        defaultOkMessage = `已启动轻量工作流 (${wfId})。`;
+        break;
+      }
+
+      case "workflow-cancel-local": {
+        const runId = input.runId?.trim() ?? "";
+        if (!runId) return { ok: false, message: "缺少工作流运行编号 runId。" };
+        url = `${serverUrl}/api/workflows/runs/${encodeURIComponent(runId)}/cancel`;
+        method = "POST";
+        body = JSON.stringify({ reason: input.reason?.trim() || "用户在 Paseo 面板取消轻量工作流" });
+        defaultOkMessage = `已取消轻量工作流 ${runId}。`;
         break;
       }
 

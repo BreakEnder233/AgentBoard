@@ -19,6 +19,7 @@ import {
   RepoManagerPanel,
   ResourceAdaptersPanel,
   ScheduleManagerPanel,
+  SessionLocalWorkflowsPanel,
   SoftwareUpdatePanel,
   SystemControlPanel,
   TagManagerPanel,
@@ -51,6 +52,7 @@ type ActiveToolPanel =
   | "queue"
   | "create"
   | "schedules"
+  | "sessionLocal"
   | "perf"
   | "tags"
   | "attach"
@@ -402,6 +404,14 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                 />
               </>
             ) : null}
+            {data?.online ? (
+              <ChipButton
+                label="⚡ 轻量流程"
+                active={activeTool === "sessionLocal"}
+                theme={theme}
+                onPress={() => toggleTool("sessionLocal")}
+              />
+            ) : null}
             <BoardButton
               label={overlapWarningCount > 0 ? `更多 (${overlapWarningCount})` : "更多"}
               variant={moreMenuOpen ? "primary" : overlapWarningCount > 0 ? "warn" : "default"}
@@ -453,6 +463,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                 <BoardButton label="模型与工作树" size="xs" theme={theme} onPress={() => toggleTool("maintenance")} />
               </>
             ) : null}
+            <BoardButton label="轻量流程 (session_local)" size="xs" theme={theme} onPress={() => toggleTool("sessionLocal")} />
             <BoardButton label="仓库管理" size="xs" theme={theme} onPress={() => toggleTool("repos")} />
             <BoardButton label="软件更新" size="xs" theme={theme} onPress={() => toggleTool("update")} />
             <BoardButton label="系统" size="xs" theme={theme} onPress={() => toggleTool("system")} />
@@ -679,6 +690,15 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
         />
       ) : null}
 
+      {data?.online && activeTool === "sessionLocal" ? (
+        <SessionLocalWorkflowsPanel
+          theme={theme}
+          busy={actionMutation.isPending}
+          onAction={runAction}
+          onClose={() => setActiveTool(null)}
+        />
+      ) : null}
+
       {data?.online && data.performancePlan && activeTool === "perf" ? (
         <PerformancePlanPanel
           plan={data.performancePlan}
@@ -847,8 +867,9 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
           <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
             请点击顶部「📁 未选择仓库」切换或添加本地 Git 仓库。
           </Text>
-          <View style={{ flexDirection: "row" }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <BoardButton label="打开仓库管理" variant="primary" theme={theme} onPress={() => toggleTool("repos")} />
+            <BoardButton label="⚡ 轻量活跃流程 (session_local)" theme={theme} onPress={() => toggleTool("sessionLocal")} />
           </View>
         </View>
       ) : data?.online && activeView === "timeline" ? (
@@ -1090,7 +1111,7 @@ function TaskCard({
   const isWorkflowApproval = task.status === "Waiting" && task.waitKind === "WorkflowApproval";
   const isWorkflowServerPhase =
     isWorkflowTask &&
-    (isWorkflowApproval || task.status === "WaitingVerify" || (task.status === "Running" && !task.managedSessionId));
+    (isWorkflowApproval || task.status === "WaitingVerify" || (task.status === "Running" && !task.managedSessionId && !task.sessionId));
   const effectiveStale = isWorkflowServerPhase ? false : isStale;
 
   return (
@@ -1163,7 +1184,7 @@ function TaskCard({
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#3b82f622" }}>
               <Text style={{ color: "#3b82f6", fontSize: 10, fontWeight: "600" }}>Verify步骤</Text>
             </View>
-          ) : isWorkflowTask && task.workflowRunId && task.status === "Running" && !task.managedSessionId ? (
+          ) : isWorkflowTask && task.workflowRunId && task.status === "Running" && !task.managedSessionId && !task.sessionId ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#64748b22" }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>流程调度中</Text>
             </View>

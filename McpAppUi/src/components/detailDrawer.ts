@@ -9,7 +9,7 @@ import type {
   TaskDetailPayload,
   TaskItem,
   TaskStorageFileInfo,
-  WorkflowGraphNode,
+  WorkflowGraphPreviewNode,
   WorkflowPendingApprovalPayload,
   WorkflowRetryMode,
   WorkflowRunDetailPayload,
@@ -214,7 +214,7 @@ function updateDynamicSlots(
     || currentStepKind === 'Verify'
     || currentStepKind === 'Deliver'
     || currentStepKind === 'Approval'
-    || (t.status === 'Running' && !t.managedSessionId && !t.sessionId)
+    || (t.status === 'Running' && !t.sessionId)
   );
   const effectiveLiveSessionState = isServerSideWorkflowStep ? undefined : liveSessionState;
   const effectiveIsStaleSession = isServerSideWorkflowStep ? false : isStaleSession;
@@ -1114,6 +1114,7 @@ function bindDynamicSlotEvents(
       onSaved: callbacks.onRefresh
     });
   }
+  const auditReportPath = payload.detail.governance?.latestParentAuditReportPath || null;
   const readParentAuditBtn = document.getElementById('detailReadParentAuditBtn');
   if (readParentAuditBtn && auditReportPath) {
     readParentAuditBtn.onclick = () => callbacks.onOpenDocument({
@@ -1130,7 +1131,8 @@ function bindDynamicSlotEvents(
       void (async () => {
         const ok = await confirmAction(
           `确认由人工签发父单 #${task.id} 的独立审计通过结论吗？（确认后将允许执行收尾关闭）`,
-          { title: '确认父单审计通过', confirmText: '确认通过' }
+          '确认父单审计通过',
+          '确认通过'
         );
         if (!ok) return;
         approveParentAuditBtn.disabled = true;
@@ -1405,7 +1407,9 @@ function bindDynamicSlotEvents(
   wire('actWorkflowAbort', async () => {
     const ok = await confirmAction(
       `确定强制中止工单 #${task.id} 的工作流运行并撤销工单吗？（将保留工作树与日志供排查）`,
-      { title: '强制中止工作流', confirmText: '确认中止' }
+      '强制中止工作流',
+      '确认中止',
+      true
     );
     if (!ok) return;
     await transport.cancelTask(task.id, 'CancelDependents', false, '用户在详情抽屉强制中止工作流');
@@ -1606,8 +1610,8 @@ function renderWorkflowStepProgressHtml(
       }
     }
     const meta = getStepStatusMeta(derivedStatus);
-    const iterText = ex && (ex.attempt > 1 || ex.loopIteration > 0)
-      ? `<span class="wf-step-iter">#${ex.attempt}${ex.loopIteration > 0 ? `/L${ex.loopIteration}` : ''}</span>`
+    const iterText = ex && (ex.globalAttempt > 1 || ex.loopIteration > 0)
+      ? `<span class="wf-step-iter">#${ex.globalAttempt}${ex.loopIteration > 0 ? `/L${ex.loopIteration}` : ''}</span>`
       : '';
     return `
       ${idx > 0 ? '<span class="wf-step-arrow" aria-hidden="true">→</span>' : ''}
@@ -1644,11 +1648,11 @@ function renderWorkflowLoopRecordsHtml(
 
   const rowsHtml = executions.slice(-12).reverse().map(ex => {
     const meta = getStepStatusMeta(ex.status);
-    const branchText = ex.selectedBranch ? `分支:${ex.selectedBranch}` : '';
+    const edgeText = ex.transitionEdgeKind ? `边:${ex.transitionEdgeKind}` : '';
     const verdictText = ex.verdict ? `结论:${ex.verdict}` : '';
-    const exitText = typeof ex.exitCode === 'number' ? `exit:${ex.exitCode}` : '';
-    const loopTag = ex.loopIteration > 0 ? `循环#${ex.loopIteration}` : `第${ex.attempt}次`;
-    const note = ex.errorMessage || ex.summary || ex.reason || '';
+    const nextText = ex.nextStepId ? `→ ${ex.nextStepId}` : '';
+    const loopTag = ex.loopIteration > 0 ? `循环#${ex.loopIteration}` : `第${ex.globalAttempt}次`;
+    const note = ex.error || ex.summary || '';
     const dur = ex.endedAtUtc
       ? formatDuration(Math.max(0, (new Date(ex.endedAtUtc).getTime() - new Date(ex.startedAtUtc).getTime()) / 1000))
       : '进行中';
@@ -1657,9 +1661,9 @@ function renderWorkflowLoopRecordsHtml(
         <span class="wf-exec-badge ${meta.cls}">${meta.icon} ${esc(ex.stepId)}</span>
         <span class="tag">${esc(ex.stepKind)}</span>
         <span class="tag">${esc(loopTag)}</span>
-        ${branchText ? `<span class="tag tag-plan">${esc(branchText)}</span>` : ''}
+        ${edgeText ? `<span class="tag tag-plan">${esc(edgeText)}</span>` : ''}
         ${verdictText ? `<span class="tag">${esc(verdictText)}</span>` : ''}
-        ${exitText ? `<span class="tag">${esc(exitText)}</span>` : ''}
+        ${nextText ? `<span class="tag">${esc(nextText)}</span>` : ''}
         <span class="text-faint wf-exec-dur">${esc(dur)}</span>
         ${note ? `<div class="wf-exec-note">${esc(note)}</div>` : ''}
       </div>
@@ -1820,7 +1824,11 @@ function renderWorkflowDetailSlot(
       if (approveBtn) approveBtn.disabled = true;
       if (rejectBtn) rejectBtn.disabled = true;
       try {
-        await transport.resolveWorkflowApproval(runId, approved, nonce, note);
+        await transport.resolveWorkflowApproval(runId, {
+          approved,
+          approvalNonce: nonce,
+          note
+        });
         workflowApprovalDraftByRun.delete(runId);
         workflowApprovalCache.delete(runId);
         workflowRunLastFetchAt.delete(runId);

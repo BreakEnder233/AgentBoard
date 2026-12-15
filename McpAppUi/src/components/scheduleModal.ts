@@ -3,6 +3,7 @@ import type { BoardPayload, ScheduledTaskItem, WorkflowInputSpec, WorkflowLibrar
 import { STATUS_LABELS, buildFlatTagTree, describePrecheckOutcome, esc, formatTime, resolveDefaultAdapterName, showToast } from '../utils';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
 import {
+  collectWorkflowInputValues,
   formatShortWorkflowRef,
   loadWorkflowCatalog,
   loadWorkflowInputs,
@@ -63,6 +64,7 @@ export function createScheduleModal(
   let modelSelector: ModelSelectorController | null = null;
   let workflowCatalog: WorkflowLibrarySummary[] = [];
   let workflowInputSpecs: WorkflowInputSpec[] = [];
+  let workflowInputValues: Record<string, string> = {};
   let workflowLoadSeq = 0;
 
   const syncKindVisibility = () => {
@@ -71,7 +73,7 @@ export function createScheduleModal(
     cronWrap.classList.toggle('hidden', !isCron);
   };
 
-  const syncWorkflowSection = async (explicitWorkflowId?: string | null) => {
+  const syncWorkflowSection = async (explicitWorkflowId?: string | null, preserveInputs = true) => {
     const isWorkflowMode = inMode.value === 'Workflow';
     schWorkflowWrap.classList.toggle('hidden', !isWorkflowMode);
     if (!isWorkflowMode) {
@@ -82,13 +84,16 @@ export function createScheduleModal(
     }
 
     const seq = ++workflowLoadSeq;
+    workflowInputValues = preserveInputs
+      ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
+      : {};
     const currentValue = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inWorkflowId.value;
     if (currentValue && !Array.from(inWorkflowId.options).some(o => o.value === currentValue)) {
       inWorkflowId.innerHTML = `<option value="">— 请选择工作流模板 —</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
       inWorkflowId.value = currentValue;
     }
     try {
-      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.repository?.repoId);
+      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
     } catch {
       workflowCatalog = [];
     }
@@ -115,7 +120,7 @@ export function createScheduleModal(
       workflowInputSpecs = [];
     }
     if (seq !== workflowLoadSeq) return;
-    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, {}, false, 'sch');
+    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, false, 'sch');
   };
 
   const renderTierBar = () => {
@@ -238,11 +243,12 @@ export function createScheduleModal(
     inWorkflowId.innerHTML = '<option value="">— 请选择工作流模板 —</option>';
     inWorkflowId.value = '';
     workflowInputSpecs = [];
+    workflowInputValues = {};
     inAutoMerge.value = currentBoard?.config.autoMergeByDefault === false ? 'false' : 'true';
     inEnabled.checked = true;
     inPublish.checked = true;
     syncKindVisibility();
-    void syncWorkflowSection('');
+    void syncWorkflowSection('', false);
     populateSelectors();
   };
 
@@ -276,8 +282,9 @@ export function createScheduleModal(
     inAutoMerge.value = item.autoMerge ? 'true' : 'false';
     inEnabled.checked = item.enabled;
     inPublish.checked = item.publishImmediately;
+    workflowInputValues = {};
     syncKindVisibility();
-    void syncWorkflowSection(initialWfId);
+    void syncWorkflowSection(initialWfId, false);
     populateSelectors(item.adapterName, item.model, item.verifyPreset);
   };
 
@@ -485,10 +492,11 @@ export function createScheduleModal(
 
   inKind.onchange = syncKindVisibility;
   inMode.onchange = () => {
-    void syncWorkflowSection();
+    void syncWorkflowSection(undefined, true);
   };
   inWorkflowId.onchange = () => {
-    void syncWorkflowSection(inWorkflowId.value);
+    workflowInputValues = {};
+    void syncWorkflowSection(inWorkflowId.value, false);
   };
   inAdapter.onchange = () => {
     const nextAdapter = inAdapter.value;

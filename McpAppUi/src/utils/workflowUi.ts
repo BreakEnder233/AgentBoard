@@ -157,6 +157,49 @@ const workflowListCache: { repoId: string | null; items: WorkflowLibrarySummary[
 };
 const workflowInputsCache = new Map<string, WorkflowInputSpec[]>();
 
+export function invalidateWorkflowCatalogCache(): void {
+  workflowListCache.repoId = null;
+  workflowListCache.items = [];
+  workflowInputsCache.clear();
+}
+
+export function getWorkflowRunStatusMeta(status?: string | null): { cls: string; label: string } {
+  switch (status) {
+    case 'Completed':
+      return { cls: 'tag-hash', label: '已完成' };
+    case 'WaitingApproval':
+      return { cls: 'tag-warn', label: '待人工审批' };
+    case 'Running':
+      return { cls: 'tag-wf', label: '运行中' };
+    case 'Failed':
+    case 'Escalated':
+      return { cls: 'tag-err', label: status === 'Escalated' ? '已升级' : '失败' };
+    case 'Cancelled':
+      return { cls: '', label: '已取消' };
+    default:
+      return { cls: '', label: status || '未知' };
+  }
+}
+
+export function getWorkflowStepStatusMeta(status?: string | null): { cls: string; icon: string; label: string } {
+  switch (status) {
+    case 'Completed':
+    case 'Done':
+      return { cls: 'is-done', icon: '✓', label: '已完成' };
+    case 'Running':
+      return { cls: 'is-running', icon: '●', label: '执行中' };
+    case 'WaitingApproval':
+      return { cls: 'is-approval', icon: '⏳', label: '待审批' };
+    case 'Failed':
+    case 'Escalated':
+      return { cls: 'is-failed', icon: '✕', label: status === 'Escalated' ? '升级中断' : '失败' };
+    case 'Cancelled':
+      return { cls: 'is-cancelled', icon: '⊘', label: '已中止' };
+    default:
+      return { cls: 'is-pending', icon: '○', label: '待执行' };
+  }
+}
+
 export async function loadWorkflowCatalog(
   transport: BoardTransport,
   repoId: string | null | undefined,
@@ -174,10 +217,11 @@ export async function loadWorkflowCatalog(
 
 export async function loadWorkflowInputs(
   transport: BoardTransport,
-  workflowId: string
+  workflowId: string,
+  forceRefresh = false
 ): Promise<WorkflowInputSpec[]> {
   if (!workflowId) return [];
-  const cached = workflowInputsCache.get(workflowId);
+  const cached = !forceRefresh ? workflowInputsCache.get(workflowId) : undefined;
   if (cached) return cached;
   const item = await transport.getWorkflow(workflowId);
   const parsed = parseWorkflowInputsFromYaml(item.yamlContent);

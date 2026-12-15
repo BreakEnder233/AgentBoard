@@ -598,7 +598,7 @@ export const workflowLoopBoundarySchema = z.object({
   stepId: z.string(),
   subflowDomainId: z.string().nullable().optional(),
   maxIterations: z.number(),
-  onMaxIterations: z.string(),
+  onMaxIterations: z.string().nullable().optional(),
 });
 
 export const workflowGraphPreviewSchema = z.object({
@@ -616,7 +616,8 @@ export const workflowGraphPreviewSchema = z.object({
 export type WorkflowGraphPreview = z.infer<typeof workflowGraphPreviewSchema>;
 
 export const workflowDiagnosticSchema = z.object({
-  severity: z.string(),
+  severity: z.string().optional(),
+  isWarning: z.boolean().optional(),
   code: z.string(),
   message: z.string(),
   stepId: z.string().nullable().optional(),
@@ -624,8 +625,11 @@ export const workflowDiagnosticSchema = z.object({
 
 export const workflowValidateOutputSchema = z.object({
   valid: z.boolean(),
+  hasCommandVerify: z.boolean().optional(),
+  sessionLocalCompatible: z.boolean().optional(),
   workflowId: z.string().nullable().optional(),
   diagnostics: z.array(workflowDiagnosticSchema),
+  sessionLocalDiagnostics: z.array(workflowDiagnosticSchema).optional(),
   preview: workflowGraphPreviewSchema.nullable().optional(),
 });
 
@@ -633,57 +637,66 @@ export type WorkflowValidateOutput = z.infer<typeof workflowValidateOutputSchema
 
 export const workflowRunSummarySchema = z.object({
   runId: z.string(),
-  carrier: z.string(),
+  carrierKind: z.string(),
   taskId: z.number().nullable().optional(),
   repoId: z.string().nullable().optional(),
   workflowId: z.string(),
   workflowName: z.string(),
-  workflowSha256: z.string(),
+  workflowSourceSha256: z.string(),
   status: z.string(),
+  isTerminal: z.boolean().optional(),
+  waitingApproval: z.boolean().optional(),
   currentStepId: z.string().nullable().optional(),
+  currentExecutionId: z.string().nullable().optional(),
+  activeSubflowDomainId: z.string().nullable().optional(),
   totalStepsExecuted: z.number(),
   loopDomainIterations: z.record(z.string(), z.number()),
+  outcomeSummary: z.string().nullable().optional(),
   lastError: z.string().nullable().optional(),
   createdAtUtc: z.string(),
   updatedAtUtc: z.string(),
   completedAtUtc: z.string().nullable().optional(),
 });
 
+export type WorkflowRunSummary = z.infer<typeof workflowRunSummarySchema>;
+
 export const workflowStepExecutionSchema = z.object({
-  id: z.number(),
-  runId: z.string(),
+  executionId: z.string(),
+  sequence: z.number(),
   stepId: z.string(),
   stepKind: z.string(),
   subflowInstanceId: z.string().nullable().optional(),
   subflowDomainId: z.string().nullable().optional(),
-  stepOrder: z.number(),
-  attempt: z.number(),
+  globalAttempt: z.number(),
   loopIteration: z.number(),
   status: z.string(),
-  adapterName: z.string().nullable().optional(),
-  model: z.string().nullable().optional(),
-  sessionId: z.string().nullable().optional(),
-  testRunId: z.string().nullable().optional(),
-  exitCode: z.number().nullable().optional(),
-  selectedBranch: z.string().nullable().optional(),
   verdict: z.string().nullable().optional(),
-  reason: z.string().nullable().optional(),
+  nextStepId: z.string().nullable().optional(),
+  transitionEdgeKind: z.string().nullable().optional(),
   summary: z.string().nullable().optional(),
-  errorMessage: z.string().nullable().optional(),
+  artifactPath: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
   startedAtUtc: z.string(),
   endedAtUtc: z.string().nullable().optional(),
 });
 
 export const workflowPendingApprovalSchema = z.object({
   runId: z.string(),
+  waitingApproval: z.boolean().optional(),
+  workflowId: z.string().nullable().optional(),
+  workflowName: z.string().nullable().optional(),
   stepId: z.string(),
+  stepTitle: z.string().nullable().optional(),
   prompt: z.string(),
+  requireNoteOnReject: z.boolean().optional(),
   approvalNonce: z.string().nullable().optional(),
-  requestedAtUtc: z.string(),
+  createdAtUtc: z.string(),
+  updatedAtUtc: z.string().nullable().optional(),
 });
 
 export const workflowRunDetailSchema = z.object({
   run: workflowRunSummarySchema,
+  maxTotalSteps: z.number().optional(),
   executions: z.array(workflowStepExecutionSchema),
   pendingApproval: workflowPendingApprovalSchema.nullable().optional(),
 });
@@ -771,12 +784,15 @@ export const queryBoardDataRpc = defineRpc({
       "workflows",
       "workflow-item",
       "workflow-validate",
+      "workflow-runs",
       "workflow-run",
       "workflow-approval",
     ]),
     taskId: z.number().optional(),
     workflowId: z.string().optional(),
     workflowKind: z.string().optional(),
+    carrier: z.string().optional(),
+    activeOnly: z.boolean().optional(),
     runId: z.string().optional(),
     yamlContent: z.string().optional(),
     relativePath: z.string().optional(),
@@ -805,6 +821,7 @@ export const queryBoardDataRpc = defineRpc({
     workflows: z.array(workflowSummarySchema).optional(),
     workflowItem: workflowItemSchema.nullable().optional(),
     workflowValidation: workflowValidateOutputSchema.nullable().optional(),
+    workflowRuns: z.array(workflowRunSummarySchema).optional(),
     workflowRun: workflowRunDetailSchema.nullable().optional(),
     workflowApproval: workflowPendingApprovalSchema.nullable().optional(),
   }),
@@ -830,6 +847,8 @@ export const runBoardActionRpc = defineRpc({
       "cancel",
       "archive",
       "workflow-approval",
+      "workflow-start-local",
+      "workflow-cancel-local",
       "send-message",
       "ack-messages",
       "write-task-file",
@@ -922,6 +941,8 @@ export const runBoardActionRpc = defineRpc({
     forceDuringMerge: z.boolean().optional(),
     userConfig: z.record(z.string(), z.unknown()).optional(),
     runId: z.string().optional(),
+    workflowId: z.string().optional(),
+    workflowInputs: z.record(z.string(), z.string()).optional(),
     approved: z.boolean().optional(),
     approvalNonce: z.string().optional(),
     note: z.string().optional(),

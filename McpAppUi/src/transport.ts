@@ -39,11 +39,15 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  WorkflowDeletePayload,
   WorkflowItemPayload,
   WorkflowListPayload,
   WorkflowPendingApprovalPayload,
+  WorkflowPreviewGraphPayload,
   WorkflowRetryMode,
   WorkflowRunDetailPayload,
+  WorkflowRunListPayload,
+  WorkflowSavePayload,
   WorkflowValidatePayload
 } from './types';
 
@@ -81,7 +85,13 @@ export interface BoardTransport {
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean, reason?: string): Promise<unknown>;
   listWorkflows(params?: { layer?: string; kind?: string; includeShadowed?: boolean }): Promise<WorkflowListPayload>;
   getWorkflow(workflowId: string): Promise<WorkflowItemPayload>;
-  validateWorkflow(workflowId: string): Promise<WorkflowValidatePayload>;
+  validateWorkflow(input: string | { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowValidatePayload>;
+  previewWorkflowGraph(params: { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowPreviewGraphPayload>;
+  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean }): Promise<WorkflowSavePayload>;
+  deleteWorkflow(workflowId: string, layer?: 'global' | 'repo'): Promise<WorkflowDeletePayload>;
+  listWorkflowRuns(params?: { carrier?: 'session_local' | 'task_bound'; status?: string; activeOnly?: boolean; limit?: number; offset?: number }): Promise<WorkflowRunListPayload>;
+  startSessionLocalWorkflow(payload: { workflowId: string; inputs?: Record<string, string>; sessionId?: string; adapterName?: string; model?: string }): Promise<{ succeeded: boolean; run?: import('./types').WorkflowRunSummary; currentPrompt?: import('./types').WorkflowCurrentPromptPayload | null }>;
+  cancelSessionLocalWorkflow(runId: string, reason?: string): Promise<unknown>;
   getWorkflowRun(runId: string): Promise<WorkflowRunDetailPayload>;
   getWorkflowApproval(runId: string): Promise<WorkflowPendingApprovalPayload>;
   resolveWorkflowApproval(
@@ -380,10 +390,55 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<WorkflowItemPayload>(`/api/workflows/item${toQueryString({ ref: workflowId })}`);
   }
 
-  validateWorkflow(workflowId: string): Promise<WorkflowValidatePayload> {
+  validateWorkflow(input: string | { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowValidatePayload> {
+    const body = typeof input === 'string' ? { workflowId: input } : input;
     return apiJson<WorkflowValidatePayload>('/api/workflows/validate', {
       method: 'POST',
-      body: JSON.stringify({ workflowId })
+      body: JSON.stringify(body)
+    });
+  }
+
+  previewWorkflowGraph(params: { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowPreviewGraphPayload> {
+    return apiJson<WorkflowPreviewGraphPayload>('/api/workflows/preview-graph', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  }
+
+  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean }): Promise<WorkflowSavePayload> {
+    return apiJson<WorkflowSavePayload>('/api/workflows/save', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  deleteWorkflow(workflowId: string, layer?: 'global' | 'repo'): Promise<WorkflowDeletePayload> {
+    return apiJson<WorkflowDeletePayload>(`/api/workflows/item${toQueryString({ ref: workflowId, layer })}`, {
+      method: 'DELETE'
+    });
+  }
+
+  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; status?: string; activeOnly?: boolean; limit?: number; offset?: number } = {}): Promise<WorkflowRunListPayload> {
+    return apiJson<WorkflowRunListPayload>(`/api/workflows/runs${toQueryString({
+      carrier: params.carrier ?? 'session_local',
+      status: params.status,
+      activeOnly: params.activeOnly,
+      limit: params.limit,
+      offset: params.offset
+    })}`);
+  }
+
+  startSessionLocalWorkflow(payload: { workflowId: string; inputs?: Record<string, string>; sessionId?: string; adapterName?: string; model?: string }): Promise<{ succeeded: boolean; run?: import('./types').WorkflowRunSummary; currentPrompt?: import('./types').WorkflowCurrentPromptPayload | null }> {
+    return apiJson('/api/workflows/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  cancelSessionLocalWorkflow(runId: string, reason?: string): Promise<unknown> {
+    return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {})
     });
   }
 

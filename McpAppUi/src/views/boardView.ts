@@ -1030,7 +1030,7 @@ function renderHorizontalCard(
   const blockingSchedules = ctx.blockingSchedulesByTaskId.get(t.id) || [];
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
-  const isWorkflowServerPhase = isWorkflowTask && (isWorkflowApproval || t.status === 'WaitingVerify' || (t.status === 'Running' && !t.managedSessionId));
+  const isWorkflowServerPhase = isWorkflowTask && (isWorkflowApproval || t.status === 'WaitingVerify' || (t.status === 'Running' && !t.sessionId));
   const isStale = isWorkflowServerPhase ? false : ctx.staleSet.has(t.id);
   const sessionActivity = ctx.sessionActivities[String(t.id)];
   const unread = ctx.unreadCounts[String(t.id)] || 0;
@@ -1153,7 +1153,7 @@ function renderHorizontalCard(
       badges.push('<span class="tag tag-warn">待审批</span>');
     } else if (t.status === 'WaitingVerify') {
       badges.push('<span class="tag tag-plan">Verify步骤</span>');
-    } else if (t.workflowRunId && t.status === 'Running' && !t.managedSessionId) {
+    } else if (t.workflowRunId && t.status === 'Running' && !t.sessionId) {
       badges.push('<span class="tag">流程调度中</span>');
     }
   }

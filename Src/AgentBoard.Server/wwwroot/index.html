@@ -3679,6 +3679,226 @@ body {
   white-space: pre-wrap;
 }
 
+/* ---------- Workflow Library & session_local Panels (Phase 3B) ---------- */
+.wf-lib-modal-card {
+  width: min(1080px, 96vw);
+}
+.wf-lib-split {
+  display: grid;
+  grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.wf-lib-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.wf-lib-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wf-lib-filters input,
+.wf-lib-filters select {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.wf-lib-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.wf-lib-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wf-lib-item:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+.wf-lib-item.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+.wf-lib-item.is-approval-item {
+  border-left: 3px solid var(--warn, #f59e0b);
+}
+.wf-lib-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.wf-lib-item-name {
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wf-lib-item-ref {
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+.wf-lib-item-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.wf-lib-item-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.wf-lib-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.wf-lib-detail-head,
+.wf-local-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.wf-lib-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wf-lib-graph-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wf-lib-meta-box {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wf-lib-meta-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.wf-lib-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.wf-lib-node-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 48vh;
+  overflow-y: auto;
+}
+.wf-lib-node-card {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wf-lib-node-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+}
+.wf-lib-node-edges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wf-lib-edge-pill {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+}
+.wf-lib-edge-pill.is-loop {
+  border-color: var(--warn, #f59e0b);
+}
+.wf-lib-edge-pill.is-term {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+.wf-lib-code-pre,
+.wf-local-prompt-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 46vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.wf-lib-yaml-editor {
+  width: 100%;
+  min-height: 260px;
+  resize: vertical;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.wf-lib-save-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+@media (max-width: 780px) {
+  .wf-lib-split {
+    grid-template-columns: 1fr;
+  }
+}
+
 
 /* 时间线与并行度视图：共享对齐坐标系 + 顶部固定曲线与时间刻度 + 独立滚动泳道 + 贯穿准星 */
 .timeline-page {
@@ -4076,6 +4296,10 @@ body {
         <i id="queueLiveDot" class="live-dot"></i>
         <span id="queuePillText" class="status-pill-text">验证空闲</span>
       </button>
+      <button id="sessionLocalBtn" class="btn btn-sm" title="查看与管理无需仓库的轻量工作流 (session_local)">
+        <span>轻量流程</span>
+        <span id="sessionLocalBadge" class="icon-dot-badge hidden">0</span>
+      </button>
       <span class="topbar-divider" aria-hidden="true"></span>
       <button id="pauseDispatchBtn" class="btn btn-sm" title="暂停或恢复自动派发新任务">暂停</button>
       <button id="createBtn" class="btn btn-primary btn-sm">+ 新建</button>
@@ -4131,6 +4355,8 @@ body {
     </div>
     <div class="menu-sep"></div>
     <div class="menu-group-label">调度与管理</div>
+    <button type="button" id="menuWorkflowLibraryBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="git-merge">流程库管理</span><span id="menuWorkflowLibMeta" class="text-muted">YAML / 图</span></button>
+    <button type="button" id="menuSessionWorkflowsBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="zap">轻量流程 (session_local)</span><span id="menuSessionLocalMeta" class="text-muted"></span></button>
     <button type="button" id="menuScheduleBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="clock">定时任务</span><span id="menuScheduleMeta" class="text-muted"></span></button>
     <button type="button" id="menuPerfPlanBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="sliders">性能计划</span><span id="menuPerfPlanMeta" class="text-muted"></span></button>
     <button type="button" id="menuTestProfilerBtn" class="menu-item"><span class="menu-item-label" data-menu-icon="flask">测试画像与分片</span></button>
@@ -4654,6 +4880,16 @@ body {
               <option value="false">默认不强制要求 Walkthrough</option>
             </select>
           </label>
+          <div id="tagWorkflowWrap" class="workflow-form-section">
+            <label class="field">
+              <span>默认工作流模板（可选，未显式指定模式建单时自动继承 Workflow）</span>
+              <select id="tagDefaultWorkflowId">
+                <option value="">（不指定 / 继承父级或默认）</option>
+              </select>
+              <span id="tagWorkflowMeta" class="text-faint" style="font-size:11px;"></span>
+            </label>
+            <div id="tagWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
+          </div>
           <label class="field">
             <span>附加提示词指引（可选，派发会话时自动附带）</span>
             <textarea id="tagPromptHint" rows="3" placeholder="例如：执行前请先阅读项目规范文档，改动完成后运行相关测试"></textarea>
@@ -5023,6 +5259,141 @@ body {
         </div>
       </div>
       <div id="testProfilerBody" class="panel-body"></div>
+    </div>
+  </div>
+
+  <!-- 工作流流程库管理弹窗 -->
+  <div id="workflowLibraryModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide wf-lib-modal-card">
+      <div class="panel-header">
+        <div>
+          <h2 style="margin:0;font-size:15px;">工作流流程库（Repo &gt; Global &gt; Builtin）</h2>
+          <div id="wfLibRootHint" class="text-muted" style="font-size:11px;margin-top:2px;"></div>
+        </div>
+        <div class="action-bar">
+          <button type="button" id="wfLibNewBtn" class="btn btn-primary btn-sm">+ 新建流程</button>
+          <button type="button" id="wfLibRefreshBtn" class="btn btn-sm">刷新</button>
+          <button type="button" id="closeWorkflowLibraryBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div class="panel-body wf-lib-split">
+        <div class="wf-lib-sidebar">
+          <div class="wf-lib-filters">
+            <input id="wfLibSearch" type="text" placeholder="搜索 ID / 名称 / 描述..." />
+            <div class="field-row">
+              <select id="wfLibLayerFilter">
+                <option value="">全部层级</option>
+                <option value="Repo">仓库 (Repo)</option>
+                <option value="Global">全局 (Global)</option>
+                <option value="Builtin">内置 (Builtin)</option>
+              </select>
+              <select id="wfLibKindFilter">
+                <option value="">全部类型</option>
+                <option value="Workflow">主流程 (Workflow)</option>
+                <option value="Subflow">子流程 (Subflow)</option>
+              </select>
+            </div>
+            <label class="checkbox-inline" style="font-size:11.5px;">
+              <input id="wfLibIncludeShadowed" type="checkbox" checked />
+              <span>显示被高优先级遮蔽的同名流程</span>
+            </label>
+          </div>
+          <div id="wfLibList" class="wf-lib-list"></div>
+        </div>
+        <div class="wf-lib-inspector">
+          <div class="wf-lib-detail-head">
+            <div style="min-width:0;flex:1;">
+              <h3 id="wfLibDetailTitle" style="margin:0;font-size:14px;">请选择左侧工作流模板</h3>
+              <div id="wfLibDetailMeta" class="text-muted mono" style="font-size:11px;margin-top:2px;word-break:break-all;"></div>
+            </div>
+            <div id="wfLibDetailActions" class="action-bar"></div>
+          </div>
+          <div id="wfLibDetailDiag"></div>
+          <div class="view-switch" style="align-self:flex-start;">
+            <button type="button" class="view-btn active" data-wflib-tab="graph">展平步骤图</button>
+            <button type="button" class="view-btn" data-wflib-tab="mermaid">Mermaid 源码</button>
+            <button type="button" class="view-btn" data-wflib-tab="yaml">YAML 编辑 / 复制保存</button>
+          </div>
+          <div id="wfLibPaneGraph" class="wf-lib-pane"></div>
+          <div id="wfLibPaneMermaid" class="wf-lib-pane hidden">
+            <div class="action-bar" style="justify-content:flex-end;margin-bottom:6px;">
+              <button type="button" id="wfLibCopyMermaidBtn" class="btn btn-sm">复制 Mermaid 源码</button>
+            </div>
+            <pre id="wfLibMermaidCode" class="wf-lib-code-pre"></pre>
+          </div>
+          <div id="wfLibPaneYaml" class="wf-lib-pane hidden">
+            <textarea id="wfLibYamlEditor" class="wf-lib-yaml-editor mono" rows="16" spellcheck="false" placeholder="在此编写或修改工作流 YAML..."></textarea>
+            <div class="wf-lib-save-bar">
+              <div class="field-row">
+                <label class="field">
+                  <span>目标流程 ID (bareId)</span>
+                  <input id="wfLibSaveId" type="text" class="mono" placeholder="例如：my-review-flow" />
+                </label>
+                <label class="field">
+                  <span>保存目标库 (Scope)</span>
+                  <select id="wfLibSaveScope">
+                    <option value="global">全局库 (global:~/.agentboard/workflows)</option>
+                    <option value="repo">仓库库 (repo:.agentboard/workflows)</option>
+                  </select>
+                </label>
+              </div>
+              <div id="wfLibTrustWrap" class="banner banner-warn hidden" style="margin:0;">
+                <label class="checkbox-inline" style="font-size:12px;color:var(--text);">
+                  <input id="wfLibTrustCommandVerify" type="checkbox" />
+                  <span><strong>人工授信 verify(command)</strong>（允许保存含静态命令校验的工作流）</span>
+                </label>
+                <div id="wfLibTrustHint" class="text-muted" style="font-size:11px;margin-top:4px;"></div>
+              </div>
+              <div class="action-bar" style="justify-content:flex-end;">
+                <button type="button" id="wfLibValidateBtn" class="btn btn-sm">校验与预览</button>
+                <button type="button" id="wfLibSaveBtn" class="btn btn-primary btn-sm">保存到流程库</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻量活跃流程 (session_local) 抽屉/弹窗（零仓库模式亦可用） -->
+  <div id="sessionLocalModal" class="overlay hidden">
+    <div class="modal-card modal-card-wide wf-lib-modal-card">
+      <div class="panel-header">
+        <div>
+          <h2 style="margin:0;font-size:15px;">轻量活跃流程（session_local · wfl_*）</h2>
+          <div class="text-muted" style="font-size:11px;margin-top:2px;">零仓库模式亦可使用，支持查看运行进度、当前提示词、人工审批与取消运行</div>
+        </div>
+        <div class="action-bar">
+          <label class="checkbox-inline" style="font-size:11.5px;">
+            <input id="wfLocalActiveOnly" type="checkbox" />
+            <span>仅看活跃/待审批</span>
+          </label>
+          <button type="button" id="wfLocalToggleLaunchBtn" class="btn btn-primary btn-sm">+ 启动轻量流程</button>
+          <button type="button" id="wfLocalRefreshBtn" class="btn btn-sm">刷新</button>
+          <button type="button" id="closeSessionLocalModalBtn" class="btn btn-sm">✕</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div id="wfLocalLaunchWrap" class="workflow-form-section hidden">
+          <form id="wfLocalLaunchForm" class="stack-sm">
+            <div class="field-row" style="align-items:flex-end;">
+              <label class="field" style="flex:2;">
+                <span>选择工作流模板（自动过滤含 verify(command) 的模板）</span>
+                <select id="wfLocalLaunchWfId"></select>
+              </label>
+              <button type="submit" id="wfLocalLaunchSubmitBtn" class="btn btn-primary btn-sm">启动 wfl_* 运行</button>
+            </div>
+            <div id="wfLocalLaunchMeta" class="text-faint" style="font-size:11px;"></div>
+            <div id="wfLocalLaunchInputsHost" class="workflow-inputs-host hidden"></div>
+          </form>
+        </div>
+        <div class="wf-lib-split">
+          <div class="wf-lib-sidebar">
+            <div id="wfLocalRunList" class="wf-lib-list"></div>
+          </div>
+          <div id="wfLocalDetailHost" class="wf-lib-inspector"></div>
+        </div>
+      </div>
     </div>
   </div>
 

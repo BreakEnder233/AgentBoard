@@ -8,11 +8,13 @@ import { renderPerformancePlanModal, type PerformancePlanModalCallbacks } from '
 import { positionPopover, renderQueuePopoverContent, renderResourcePopoverContent } from './components/queuePopover';
 import { createRepoManagerModal, renderRepoSwitcherPopover, renderZeroRepoEmptyView } from './components/repoManagerModal';
 import { createScheduleModal } from './components/scheduleModal';
+import { createSessionLocalWorkflowDrawer } from './components/sessionLocalWorkflowDrawer';
 import { createSystemModal, type SystemLifecycleUiMode } from './components/systemModal';
 import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
 import { createTestProfilerModal } from './components/testProfilerModal';
 import { createUpdateModal, formatVersionTag } from './components/updateModal';
+import { createWorkflowLibraryModal } from './components/workflowLibraryModal';
 import type { BoardTransport } from './transport';
 import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TestRunRecord, TimelineRangePreset, TimelineReport } from './types';
 import { buildFilterParams, buildFlatTagTree, confirmAction, esc, formatMsDuration, showToast } from './utils';
@@ -101,6 +103,9 @@ export function mountBoardApp(transport: BoardTransport): void {
   const clearFilterBtn = document.getElementById('clearFilterBtn')!;
   const activeFilterCountEl = document.getElementById('activeFilterCount')!;
   const archiveBoxBtn = document.getElementById('archiveBoxBtn')!;
+
+  const sessionLocalBtn = document.getElementById('sessionLocalBtn')!;
+  const sessionLocalBadge = document.getElementById('sessionLocalBadge')!;
 
   const initToolbarAndMenuIcons = () => {
     refreshBtn.innerHTML = `${svgIcon('refresh', 13)}<span>刷新</span>`;
@@ -307,6 +312,41 @@ export function mountBoardApp(transport: BoardTransport): void {
     },
     openUserTierConfig
   );
+
+  const sessionLocalDrawer = createSessionLocalWorkflowDrawer(transport, {
+    onCountsChanged: (activeCount, approvalCount) => {
+      const metaEl = document.getElementById('menuSessionLocalMeta');
+      if (metaEl) {
+        metaEl.textContent = approvalCount > 0
+          ? `⚠ ${approvalCount} 待审`
+          : activeCount > 0 ? `${activeCount} 运行` : '';
+      }
+      if (approvalCount > 0) {
+        sessionLocalBadge.textContent = String(approvalCount);
+        sessionLocalBadge.classList.remove('hidden');
+        sessionLocalBtn.classList.add('btn-warn');
+      } else if (activeCount > 0) {
+        sessionLocalBadge.textContent = String(activeCount);
+        sessionLocalBadge.classList.remove('hidden');
+        sessionLocalBtn.classList.remove('btn-warn');
+      } else {
+        sessionLocalBadge.classList.add('hidden');
+        sessionLocalBtn.classList.remove('btn-warn');
+      }
+    },
+    onOpenLibrary: (wfId) => {
+      void workflowLibraryModal.open(wfId);
+    }
+  });
+
+  const workflowLibraryModal = createWorkflowLibraryModal(transport, {
+    onLibraryChanged: async () => {
+      await refreshAll(false, true);
+    },
+    onStartSessionLocal: (wfId) => {
+      void sessionLocalDrawer.open(wfId);
+    }
+  });
 
   const popoverCallbacks = {
     onSelectTask: (taskId: number) => { void openDetail(taskId, false); },
@@ -538,7 +578,9 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (btn) btn.onclick = () => { void refreshAll(false, true); };
   }
 
-  function hasActiveRepo(state: BoardPayload | null): state is BoardPayload {
+  type ActiveBoardPayload = BoardPayload & { hasActiveRepository: true; snapshot: NonNullable<BoardPayload['snapshot']> };
+
+  function hasActiveRepo(state: BoardPayload | null): state is ActiveBoardPayload {
     return Boolean(state && state.hasActiveRepository !== false && state.snapshot);
   }
 
@@ -1068,6 +1110,12 @@ export function mountBoardApp(transport: BoardTransport): void {
         },
         onUserConfigUpdated: async () => {
           await refreshAll(false, true);
+        },
+        onOpenWorkflowLibrary: () => {
+          void workflowLibraryModal.open();
+        },
+        onOpenSessionLocal: () => {
+          void sessionLocalDrawer.open();
         }
       });
       return;
@@ -1424,6 +1472,8 @@ export function mountBoardApp(transport: BoardTransport): void {
       if (selectedTaskId !== null && hasActiveRepo(boardState)) {
         await openDetail(selectedTaskId, true);
       }
+      void workflowLibraryModal.refreshIfOpen();
+      void sessionLocalDrawer.refreshIfOpen();
     } catch (err) {
       if (isUpdateReconnecting || systemLifecycleMode !== 'normal') return;
       const msg = (err as Error).message || String(err);
@@ -1519,7 +1569,10 @@ export function mountBoardApp(transport: BoardTransport): void {
   // 顶栏与菜单动作
   refreshBtn.onclick = () => { void refreshAll(false, true); };
   createBtn.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) taskModal.openCreate(boardState, null); };
+  sessionLocalBtn.onclick = () => { closeAllPopovers(); void sessionLocalDrawer.open(); };
   archiveBoxBtn.onclick = () => { closeAllPopovers(); void jumpToArchivedSection(); };
+  document.getElementById('menuWorkflowLibraryBtn')!.onclick = () => { closeAllPopovers(); void workflowLibraryModal.open(); };
+  document.getElementById('menuSessionWorkflowsBtn')!.onclick = () => { closeAllPopovers(); void sessionLocalDrawer.open(); };
   document.getElementById('menuRepoMgrBtn')!.onclick = () => { closeAllPopovers(); repoManagerModal.open(boardState, 'repos'); };
   document.getElementById('menuPerfPlanBtn')!.onclick = () => { closeAllPopovers(); void openPerformancePlanModal(); };
   document.getElementById('menuTestProfilerBtn')!.onclick = () => {

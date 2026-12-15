@@ -1,0 +1,512 @@
+import type { BoardTransport } from '../transport';
+import type {
+  WorkflowInputSpec,
+  WorkflowLibrarySummary,
+  WorkflowPendingApprovalPayload,
+  WorkflowRunDetailPayload,
+  WorkflowRunSummary,
+  WorkflowValidatePayload
+} from '../types';
+import { confirmAction, copyTextWithToast, esc, formatTime, showToast } from '../utils';
+import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import {
+  collectWorkflowInputValues,
+  formatShortWorkflowRef,
+  getWorkflowRunStatusMeta,
+  getWorkflowStepStatusMeta,
+  loadWorkflowCatalog,
+  loadWorkflowInputs,
+  renderWorkflowOptionsHtml
+} from '../utils/workflowUi';
+
+export interface SessionLocalDrawerController {
+  open(presetWorkflowId?: string): Promise<void>;
+  refreshBadge(): Promise<void>;
+  refreshIfOpen(): Promise<void>;
+  close(): void;
+}
+
+function renderLocalInputsHtml(specs: WorkflowInputSpec[]): string {
+  if (specs.length === 0) {
+    return '<div class="text-faint" style="font-size:11px;">该工作流未声明额外 inputs 参数，可直接启动。</div>';
+  }
+  const rows = specs.map(spec => {
+    const val = spec.defaultValue ?? '';
+    const reqMark = spec.required ? ' <span style="color:var(--err);">*</span>' : '';
+    const desc = spec.description ? `<span class="text-faint" style="font-size:11px;">${esc(spec.description)}</span>` : '';
+    return `
+      <label class="field">
+        <span>${esc(spec.name)}${reqMark} <code class="text-faint">(${esc(spec.type || 'string')})</code></span>
+        <input type="text" data-wf-input="${esc(spec.name)}" value="${esc(val)}" placeholder="${esc(spec.defaultValue ?? `输入 ${spec.name}`)}" />
+        ${desc}
+      </label>
+    `;
+  }).join('');
+  return `<div class="wf-inputs-grid">${rows}</div>`;
+}
+
+export function createSessionLocalWorkflowDrawer(
+  transport: BoardTransport,
+  callbacks: {
+    onCountsChanged?: (activeCount: number, approvalCount: number) => void;
+    onOpenLibrary?: (workflowId?: string) => void;
+  } = {}
+): SessionLocalDrawerController {
+  const modal = document.getElementById('sessionLocalModal')!;
+  const closeBtn = document.getElementById('closeSessionLocalModalBtn') as HTMLButtonElement;
+  const refreshBtn = document.getElementById('wfLocalRefreshBtn') as HTMLButtonElement;
+  const activeOnlyCheckbox = document.getElementById('wfLocalActiveOnly') as HTMLInputElement;
+  const toggleLaunchBtn = document.getElementById('wfLocalToggleLaunchBtn') as HTMLButtonElement;
+  const launchWrapEl = document.getElementById('wfLocalLaunchWrap')!;
+  const launchForm = document.getElementById('wfLocalLaunchForm') as HTMLFormElement;
+  const launchWfSelect = document.getElementById('wfLocalLaunchWfId') as HTMLSelectElement;
+  const launchWfMeta = document.getElementById('wfLocalLaunchMeta')!;
+  const launchInputsHost = document.getElementById('wfLocalLaunchInputsHost')!;
+  const launchSubmitBtn = document.getElementById('wfLocalLaunchSubmitBtn') as HTMLButtonElement;
+  const runListEl = document.getElementById('wfLocalRunList')!;
+  const detailHostEl = document.getElementById('wfLocalDetailHost')!;
+
+  let runs: WorkflowRunSummary[] = [];
+  let selectedRunId: string | null = null;
+  let selectedDetail: WorkflowRunDetailPayload | null = null;
+  let approvalCache = new Map<string, WorkflowPendingApprovalPayload>();
+  let approvalErrorMap = new Map<string, string>();
+  let approvalDraftByRun = new Map<string, string>();
+  let previewCache = new Map<string, WorkflowValidatePayload>();
+  let launchCatalog: WorkflowLibrarySummary[] = [];
+  let launchInputSpecs: WorkflowInputSpec[] = [];
+  let launchSeq = 0;
+
+  const notifyCounts = (allRuns: WorkflowRunSummary[]) => {
+    const activeCount = allRuns.filter(r => !r.isTerminal).length;
+    const approvalCount = allRuns.filter(r => r.waitingApproval || r.status === 'WaitingApproval').length;
+    callbacks.onCountsChanged?.(activeCount, approvalCount);
+  };
+
+  const syncLaunchInputs = async (explicitWorkflowId?: string) => {
+    const seq = ++launchSeq;
+    const wfId = explicitWorkflowId !== undefined ? explicitWorkflowId : launchWfSelect.value;
+    try {
+      launchCatalog = await loadWorkflowCatalog(transport, null);
+    } catch {
+      launchCatalog = [];
+    }
+    if (seq !== launchSeq) return;
+
+    const compatible = launchCatalog.filter(w => (!w.kind || w.kind === 'Workflow') && !w.hasCommandVerify);
+    launchWfSelect.innerHTML = renderWorkflowOptionsHtml(compatible, wfId, '— 选择可轻量运行的工作流 —');
+    launchWfSelect.value = wfId;
+
+    const matched = compatible.find(w => w.canonicalRef === wfId);
+    launchWfMeta.textContent = matched?.description || '';
+
+    if (!wfId) {
+      launchInputSpecs = [];
+      launchInputsHost.innerHTML = '';
+      launchInputsHost.classList.add('hidden');
+      return;
+    }
+
+    launchInputsHost.classList.remove('hidden');
+    launchInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载参数定义…</div>';
+    try {
+      launchInputSpecs = await loadWorkflowInputs(transport, wfId);
+    } catch {
+      launchInputSpecs = [];
+    }
+    if (seq !== launchSeq) return;
+    launchInputsHost.innerHTML = renderLocalInputsHtml(launchInputSpecs);
+  };
+
+  const renderRunList = () => {
+    const visibleRuns = activeOnlyCheckbox.checked
+      ? runs.filter(r => !r.isTerminal)
+      : runs;
+
+    if (visibleRuns.length === 0) {
+      runListEl.innerHTML = `<div class="empty-col" style="padding:14px;">${
+        activeOnlyCheckbox.checked
+          ? '暂无进行中的轻量流程（可取消勾选“仅看活跃”查看历史记录，或点击“+ 启动轻量流程”）。'
+          : '暂无 session_local 轻量流程记录。无需关联 Git 仓库即可随时启动。'
+      }</div>`;
+      return;
+    }
+
+    runListEl.innerHTML = visibleRuns.map(r => {
+      const meta = getWorkflowRunStatusMeta(r.status);
+      const isSelected = selectedRunId === r.runId;
+      const isApproval = r.waitingApproval || r.status === 'WaitingApproval';
+      return `
+        <button type="button" class="wf-lib-item ${isSelected ? 'is-selected' : ''}${isApproval ? ' is-approval-item' : ''}" data-local-run="${esc(r.runId)}">
+          <div class="wf-lib-item-top">
+            <strong class="wf-lib-item-name">${esc(r.workflowName || formatShortWorkflowRef(r.workflowId))}</strong>
+            <span class="tag ${meta.cls}">${esc(meta.label)}</span>
+          </div>
+          <div class="wf-lib-item-ref mono">${esc(r.runId)}</div>
+          <div class="wf-lib-item-badges">
+            <span class="tag">步数 ${r.totalStepsExecuted}</span>
+            ${r.currentStepId ? `<span class="tag tag-plan">当前: ${esc(r.currentStepId)}</span>` : ''}
+            <span class="text-faint" style="font-size:10.5px;">${esc(formatTime(r.updatedAtUtc))}</span>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    runListEl.querySelectorAll<HTMLButtonElement>('[data-local-run]').forEach(btn => {
+      btn.onclick = () => {
+        const rid = btn.dataset.localRun;
+        if (rid) void selectRun(rid);
+      };
+    });
+  };
+
+  const renderDetail = () => {
+    const prevNote = document.getElementById('wfLocalApprovalNote') as HTMLTextAreaElement | null;
+    if (prevNote && selectedRunId) {
+      approvalDraftByRun.set(selectedRunId, prevNote.value);
+    }
+
+    if (!selectedDetail) {
+      detailHostEl.innerHTML = '<div class="empty-col" style="padding:20px;">选择左侧一条轻量工作流运行以查看步骤进度、提示词或执行人工审批。</div>';
+      return;
+    }
+
+    const { run, executions, currentPrompt } = selectedDetail;
+    const isApprovalWait = run.waitingApproval || run.status === 'WaitingApproval';
+    const pendingApproval = selectedDetail.pendingApproval || approvalCache.get(run.runId) || null;
+    const approvalErr = approvalErrorMap.get(run.runId);
+    const preview = previewCache.get(run.workflowId);
+    const statusMeta = getWorkflowRunStatusMeta(run.status);
+
+    let approvalCardHtml = '';
+    if (isApprovalWait) {
+      const nonce = pendingApproval?.approvalNonce || '';
+      const promptText = pendingApproval?.prompt || currentPrompt?.prompt || '工作流暂停在人工审批关卡，请审阅当前阶段输出后批准或驳回。';
+      const draftNote = approvalDraftByRun.get(run.runId) || '';
+      approvalCardHtml = `
+        <div class="wf-approval-card">
+          <div class="wf-approval-head">
+            <span class="wf-approval-title">⚠ 人工审批关卡 (${esc(pendingApproval?.stepId || run.currentStepId || 'approval')})</span>
+            ${pendingApproval?.requireNoteOnReject ? '<span class="tag tag-warn">驳回必填说明</span>' : ''}
+          </div>
+          <div class="wf-approval-prompt">${esc(promptText)}</div>
+          <textarea id="wfLocalApprovalNote" rows="2" placeholder="填写审批备注或驳回原因...">${esc(draftNote)}</textarea>
+          <div class="action-bar" style="justify-content:space-between;align-items:center;">
+            <span class="text-faint" style="font-size:11px;">
+              ${nonce
+                ? '审批凭证 (approvalNonce) 已就绪'
+                : approvalErr
+                  ? `获取审批凭证失败：${esc(approvalErr)}`
+                  : '正在安全通道获取审批凭证…'}
+            </span>
+            <div class="action-bar">
+              ${!nonce ? '<button type="button" class="btn btn-sm" id="wfLocalRefreshNonceBtn">刷新审批凭证</button>' : ''}
+              <button type="button" class="btn btn-danger btn-sm" id="wfLocalRejectBtn" ${nonce ? '' : 'disabled'}>✕ 驳回</button>
+              <button type="button" class="btn btn-success btn-sm" id="wfLocalApproveBtn" ${nonce ? '' : 'disabled'}>✓ 批准并继续</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Step progress pills
+    const latestExecByStep = new Map(executions.map(e => [e.stepId, e]));
+    const nodes = preview?.preview?.nodes?.length
+      ? preview.preview.nodes.map(n => ({ id: n.id, label: n.label || n.id, kind: n.kind }))
+      : executions.reduce<Array<{ id: string; label: string; kind: string }>>((acc, ex) => {
+          if (!acc.some(item => item.id === ex.stepId)) {
+            acc.push({ id: ex.stepId, label: ex.stepId, kind: ex.stepKind });
+          }
+          return acc;
+        }, []);
+
+    const progressHtml = nodes.length > 0
+      ? `<div class="wf-progress-strip">${nodes.map((n, idx) => {
+          const ex = latestExecByStep.get(n.id);
+          const isCur = run.currentStepId === n.id;
+          let st = ex?.status || 'Pending';
+          if (isCur && isApprovalWait) st = 'WaitingApproval';
+          else if (isCur && run.status === 'Running' && (!ex || ex.status === 'Pending')) st = 'Running';
+          const sm = getWorkflowStepStatusMeta(st);
+          const iter = ex && (ex.globalAttempt > 1 || ex.loopIteration > 0)
+            ? `<span class="wf-step-iter">#${ex.globalAttempt}${ex.loopIteration > 0 ? `/L${ex.loopIteration}` : ''}</span>`
+            : '';
+          return `
+            ${idx > 0 ? '<span class="wf-step-arrow">→</span>' : ''}
+            <div class="wf-step-pill ${sm.cls}${isCur ? ' is-current' : ''}">
+              <span>${sm.icon}</span>
+              <span class="wf-step-name">${esc(n.label)}</span>
+              <span class="wf-step-kind">${esc(n.kind)}</span>
+              ${iter}
+            </div>
+          `;
+        }).join('')}</div>`
+      : '<div class="text-faint" style="font-size:11.5px;">暂无步骤节点数据</div>';
+
+    const loopEntries = Object.entries(run.loopDomainIterations || {});
+    const loopBadges = loopEntries.map(([d, c]) => `<span class="tag tag-wf">🔁 ${esc(d)}: ${c}</span>`).join(' ');
+
+    const execRowsHtml = executions.slice(-15).reverse().map(ex => {
+      const sm = getWorkflowStepStatusMeta(ex.status);
+      const note = ex.error || ex.summary || '';
+      return `
+        <div class="wf-exec-row">
+          <span class="wf-exec-badge ${sm.cls}">${sm.icon} ${esc(ex.stepId)}</span>
+          <span class="tag">${esc(ex.stepKind)}</span>
+          <span class="tag">${ex.loopIteration > 0 ? `循环#${ex.loopIteration}` : `第${ex.globalAttempt}次`}</span>
+          ${ex.verdict ? `<span class="tag">结论:${esc(ex.verdict)}</span>` : ''}
+          ${ex.nextStepId ? `<span class="tag">→ ${esc(ex.nextStepId)}</span>` : ''}
+          ${note ? `<div class="wf-exec-note">${esc(note)}</div>` : ''}
+        </div>
+      `;
+    }).join('');
+
+    detailHostEl.innerHTML = `
+      <div class="wf-local-detail-head">
+        <div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong>${esc(run.workflowName || run.workflowId)}</strong>
+            <span class="tag ${statusMeta.cls}">${esc(statusMeta.label)}</span>
+            <button type="button" class="btn btn-xs" id="wfLocalCopyIdBtn" title="复制 Run ID">${esc(run.runId)}</button>
+          </div>
+          <div class="text-faint" style="font-size:11px;margin-top:3px;">
+            模板: <code>${esc(run.workflowId)}</code> · 步数 ${run.totalStepsExecuted}/${selectedDetail.maxTotalSteps || 50}
+            ${run.storageDirPath ? ` · 存储: <code class="mono">${esc(run.storageDirPath)}</code>` : ''}
+          </div>
+        </div>
+        <div class="action-bar">
+          ${callbacks.onOpenLibrary ? '<button type="button" class="btn btn-xs" id="wfLocalViewTplBtn">查看模板图</button>' : ''}
+          ${!run.isTerminal ? '<button type="button" class="btn btn-danger btn-xs" id="wfLocalCancelRunBtn">取消运行</button>' : ''}
+        </div>
+      </div>
+
+      ${run.lastError ? `<div class="banner banner-err">${esc(run.lastError)}</div>` : ''}
+      ${run.outcomeSummary ? `<div class="banner banner-info">${esc(run.outcomeSummary)}</div>` : ''}
+      ${approvalCardHtml}
+
+      <div class="section">
+        <div class="section-head">
+          <h3>步骤进度</h3>
+          <div class="wf-loop-domains">${loopBadges || '<span class="text-faint">无循环迭代</span>'}</div>
+        </div>
+        ${progressHtml}
+      </div>
+
+      ${currentPrompt && !run.isTerminal ? `
+        <div class="section">
+          <div class="section-head">
+            <h3>当前步骤提示词 (${esc(currentPrompt.stepId || '')})</h3>
+            ${currentPrompt.effectiveSessionMode ? `<span class="tag">${esc(currentPrompt.effectiveSessionMode)}</span>` : ''}
+          </div>
+          <pre class="wf-local-prompt-pre">${esc(currentPrompt.fullPrompt || currentPrompt.prompt || '（当前步骤为服务端自动执行或等待中）')}</pre>
+        </div>
+      ` : ''}
+
+      <div class="section">
+        <div class="section-head">
+          <h3>执行历史 (${executions.length})</h3>
+        </div>
+        <div class="wf-exec-list">${execRowsHtml || '<div class="text-faint" style="font-size:11.5px;">暂无执行记录</div>'}</div>
+      </div>
+    `;
+
+    document.getElementById('wfLocalCopyIdBtn')?.addEventListener('click', () => {
+      copyTextWithToast(run.runId, '已复制 session_local Run ID');
+    });
+    document.getElementById('wfLocalViewTplBtn')?.addEventListener('click', () => {
+      close();
+      callbacks.onOpenLibrary?.(run.workflowId);
+    });
+    document.getElementById('wfLocalCancelRunBtn')?.addEventListener('click', () => {
+      void (async () => {
+        const ok = await confirmAction(`确定取消轻量流程 ${run.runId} 吗？`, '取消轻量流程', '确认取消', true);
+        if (!ok) return;
+        try {
+          await transport.cancelSessionLocalWorkflow(run.runId, '用户在轻量流程面板取消运行');
+          showToast(`已取消 ${run.runId}`);
+          await loadRuns(run.runId);
+        } catch (err) {
+          showToast(`取消失败：${(err as Error).message}`);
+        }
+      })();
+    });
+
+    if (isApprovalWait) {
+      const noteEl = document.getElementById('wfLocalApprovalNote') as HTMLTextAreaElement | null;
+      if (noteEl) {
+        noteEl.oninput = () => approvalDraftByRun.set(run.runId, noteEl.value);
+      }
+      document.getElementById('wfLocalRefreshNonceBtn')?.addEventListener('click', () => {
+        approvalCache.delete(run.runId);
+        approvalErrorMap.delete(run.runId);
+        void selectRun(run.runId);
+      });
+      const resolve = async (approved: boolean) => {
+        const nonce = selectedDetail?.pendingApproval?.approvalNonce || approvalCache.get(run.runId)?.approvalNonce;
+        if (!nonce) {
+          showToast('尚未获取到审批凭证 (approvalNonce)');
+          return;
+        }
+        const note = (document.getElementById('wfLocalApprovalNote') as HTMLTextAreaElement | null)?.value.trim() || undefined;
+        try {
+          await transport.resolveWorkflowApproval(run.runId, { approved, approvalNonce: nonce, note });
+          approvalDraftByRun.delete(run.runId);
+          approvalCache.delete(run.runId);
+          showToast(approved ? '已批准轻量流程继续执行' : '已驳回轻量流程当前步骤');
+          await loadRuns(run.runId);
+        } catch (err) {
+          showToast(`审批失败：${(err as Error).message}`);
+        }
+      };
+      document.getElementById('wfLocalApproveBtn')?.addEventListener('click', () => { void resolve(true); });
+      document.getElementById('wfLocalRejectBtn')?.addEventListener('click', () => { void resolve(false); });
+    }
+  };
+
+  const selectRun = async (runId: string) => {
+    selectedRunId = runId;
+    renderRunList();
+    try {
+      const detail = await transport.getWorkflowRun(runId);
+      if (selectedRunId !== runId) return;
+      selectedDetail = detail;
+
+      const isApproval = detail.run.waitingApproval || detail.run.status === 'WaitingApproval';
+      if (isApproval && !detail.pendingApproval?.approvalNonce) {
+        try {
+          const ap = await transport.getWorkflowApproval(runId);
+          if (selectedRunId === runId) {
+            approvalCache.set(runId, ap);
+            approvalErrorMap.delete(runId);
+          }
+        } catch (err) {
+          approvalErrorMap.set(runId, (err as Error).message);
+        }
+      }
+
+      if (detail.run.workflowId && !previewCache.has(detail.run.workflowId)) {
+        try {
+          const pv = await transport.validateWorkflow(detail.run.workflowId);
+          previewCache.set(detail.run.workflowId, pv);
+        } catch {
+          // ignore preview load failure
+        }
+      }
+
+      if (selectedRunId === runId) {
+        renderDetail();
+      }
+    } catch (err) {
+      detailHostEl.innerHTML = `<div class="banner banner-err">读取运行详情失败：${esc((err as Error).message)}</div>`;
+    }
+  };
+
+  const loadRuns = async (preferredRunId?: string) => {
+    try {
+      const res = await transport.listWorkflowRuns({ carrier: 'session_local', limit: 50 });
+      runs = res.runs || [];
+      notifyCounts(runs);
+      renderRunList();
+
+      const targetId = preferredRunId
+        || (selectedRunId && runs.some(r => r.runId === selectedRunId) ? selectedRunId : null)
+        || runs.find(r => !r.isTerminal)?.runId
+        || runs[0]?.runId
+        || null;
+
+      if (targetId) {
+        await selectRun(targetId);
+      } else {
+        selectedRunId = null;
+        selectedDetail = null;
+        renderDetail();
+      }
+    } catch (err) {
+      runListEl.innerHTML = `<div class="banner banner-err">${esc((err as Error).message)}</div>`;
+    }
+  };
+
+  const close = () => {
+    closeModal('sessionLocalModal');
+  };
+
+  registerModal({ id: 'sessionLocalModal', onClose: close });
+  closeBtn.onclick = close;
+  refreshBtn.onclick = () => { void loadRuns(); };
+  activeOnlyCheckbox.onchange = renderRunList;
+
+  toggleLaunchBtn.onclick = () => {
+    const nextOpen = launchWrapEl.classList.contains('hidden');
+    launchWrapEl.classList.toggle('hidden', !nextOpen);
+    if (nextOpen) {
+      void syncLaunchInputs();
+    }
+  };
+  launchWfSelect.onchange = () => {
+    void syncLaunchInputs(launchWfSelect.value);
+  };
+
+  launchForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    void (async () => {
+      const wfId = launchWfSelect.value;
+      if (!wfId) {
+        showToast('请选择要启动的工作流模板');
+        return;
+      }
+      const inputs = collectWorkflowInputValues(launchInputsHost);
+      for (const spec of launchInputSpecs) {
+        if (spec.required && !(inputs[spec.name] ?? '').trim()) {
+          showToast(`请填写必填参数：${spec.name}`);
+          return;
+        }
+      }
+      launchSubmitBtn.disabled = true;
+      launchSubmitBtn.textContent = '启动中…';
+      try {
+        const res = await transport.startSessionLocalWorkflow({
+          workflowId: wfId,
+          inputs: Object.keys(inputs).length > 0 ? inputs : undefined
+        });
+        const newRunId = res.run?.runId;
+        launchWrapEl.classList.add('hidden');
+        showToast(newRunId ? `已启动轻量流程 ${newRunId}` : '已启动轻量流程');
+        await loadRuns(newRunId);
+      } catch (err) {
+        showToast(`启动失败：${(err as Error).message}`);
+      } finally {
+        launchSubmitBtn.disabled = false;
+        launchSubmitBtn.textContent = '启动 wfl_* 运行';
+      }
+    })();
+  });
+
+  return {
+    async open(presetWorkflowId?: string) {
+      openModal('sessionLocalModal');
+      if (presetWorkflowId) {
+        launchWrapEl.classList.remove('hidden');
+        await syncLaunchInputs(presetWorkflowId);
+      } else {
+        launchWrapEl.classList.add('hidden');
+      }
+      await loadRuns();
+    },
+    async refreshBadge() {
+      try {
+        const res = await transport.listWorkflowRuns({ carrier: 'session_local', activeOnly: true, limit: 30 });
+        notifyCounts(res.runs || []);
+      } catch {
+        // ignore transient badge polling error
+      }
+    },
+    async refreshIfOpen() {
+      if (!modal.classList.contains('hidden')) {
+        await loadRuns();
+      } else {
+        await this.refreshBadge();
+      }
+    },
+    close
+  };
+}

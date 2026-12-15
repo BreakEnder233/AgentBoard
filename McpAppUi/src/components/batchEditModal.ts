@@ -104,7 +104,7 @@ export function createBatchEditModal(
     const seq = ++workflowLoadSeq;
     const currentVal = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inWorkflowId.value;
     try {
-      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.repository?.repoId);
+      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
     } catch {
       workflowCatalog = [];
     }

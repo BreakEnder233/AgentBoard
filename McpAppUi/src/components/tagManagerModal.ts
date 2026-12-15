@@ -1,7 +1,15 @@
 import type { BoardTransport } from '../transport';
-import type { BoardPayload, TagItem } from '../types';
+import type { BoardPayload, TagItem, WorkflowInputSpec, WorkflowLibrarySummary } from '../types';
 import { buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import {
+  collectWorkflowInputValues,
+  formatShortWorkflowRef,
+  loadWorkflowCatalog,
+  loadWorkflowInputs,
+  renderDynamicWorkflowInputsHtml,
+  renderWorkflowOptionsHtml
+} from '../utils/workflowUi';
 import { mountColorPicker, PRESET_TAG_COLORS, type ColorPickerController } from './colorPicker';
 import { mountModelSelector, type ModelSelectorController } from './modelSelector';
 
@@ -25,6 +33,9 @@ export function createTagManagerModal(
   const inDefaultModelHost = document.getElementById('tagDefaultModelHost')!;
   const inDefaultPreset = document.getElementById('tagDefaultPreset') as HTMLSelectElement;
   const inDefaultWalkthrough = document.getElementById('tagDefaultWalkthrough') as HTMLSelectElement;
+  const inDefaultWorkflowId = document.getElementById('tagDefaultWorkflowId') as HTMLSelectElement;
+  const inWorkflowMeta = document.getElementById('tagWorkflowMeta')!;
+  const inWorkflowInputsHost = document.getElementById('tagWorkflowInputsHost')!;
   const inPromptHint = document.getElementById('tagPromptHint') as HTMLTextAreaElement;
   const inSortOrder = document.getElementById('tagSortOrder') as HTMLInputElement;
   const deletePolicySelect = document.getElementById('tagDeletePolicy') as HTMLSelectElement;
@@ -36,6 +47,54 @@ export function createTagManagerModal(
   let currentBoard: BoardPayload | null = null;
   let editingTagId: number | null = null;
   let defaultModelSelector: ModelSelectorController | null = null;
+  let workflowCatalog: WorkflowLibrarySummary[] = [];
+  let workflowInputSpecs: WorkflowInputSpec[] = [];
+  let workflowInputValues: Record<string, string> = {};
+  let workflowLoadSeq = 0;
+
+  const syncTagWorkflowSection = async (preserveInputs = true, explicitWorkflowId?: string | null) => {
+    const seq = ++workflowLoadSeq;
+    workflowInputValues = preserveInputs
+      ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
+      : {};
+    const currentValue = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inDefaultWorkflowId.value;
+    if (currentValue && !Array.from(inDefaultWorkflowId.options).some(o => o.value === currentValue)) {
+      inDefaultWorkflowId.innerHTML = `<option value="">（不指定 / 继承父级或默认）</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+      inDefaultWorkflowId.value = currentValue;
+    }
+
+    try {
+      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+    } catch {
+      workflowCatalog = [];
+    }
+    if (seq !== workflowLoadSeq) return;
+
+    inDefaultWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue, '（不指定 / 继承父级或默认）');
+    inDefaultWorkflowId.value = currentValue;
+
+    const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
+    inWorkflowMeta.textContent = selectedWf
+      ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
+      : '';
+
+    if (!currentValue) {
+      workflowInputSpecs = [];
+      inWorkflowInputsHost.classList.add('hidden');
+      inWorkflowInputsHost.innerHTML = '';
+      return;
+    }
+
+    inWorkflowInputsHost.classList.remove('hidden');
+    inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
+    try {
+      workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
+    } catch {
+      workflowInputSpecs = [];
+    }
+    if (seq !== workflowLoadSeq) return;
+    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, false, 'tag');
+  };
 
   const populateParentAndPresets = (excludeTagId: number | null, selectedModel = '') => {
     if (!currentBoard) return;
@@ -82,8 +141,12 @@ export function createTagManagerModal(
     colorPicker.setValue(PRESET_TAG_COLORS[0]);
     inSortOrder.value = '0';
     inDefaultWalkthrough.value = '';
+    workflowInputValues = {};
+    inDefaultWorkflowId.innerHTML = '<option value="">（不指定 / 继承父级或默认）</option>';
+    inDefaultWorkflowId.value = '';
     populateParentAndPresets(null, '');
     inParent.value = presetParentId ? String(presetParentId) : '';
+    void syncTagWorkflowSection(false, '');
   };
 
   const startEdit = (tag: TagItem) => {
@@ -96,8 +159,10 @@ export function createTagManagerModal(
     inDesc.value = tag.description || '';
     inDefaultPreset.value = tag.defaultVerifyPreset || '';
     inDefaultWalkthrough.value = tag.defaultRequireWalkthrough === true ? 'true' : tag.defaultRequireWalkthrough === false ? 'false' : '';
+    workflowInputValues = {};
     inPromptHint.value = tag.promptHint || '';
     inSortOrder.value = String(tag.sortOrder || 0);
+    void syncTagWorkflowSection(false, tag.defaultWorkflowId || '');
   };
 
   const renderTree = () => {
@@ -115,6 +180,7 @@ export function createTagManagerModal(
           <strong>${esc(tag.name)}</strong>
           ${tag.defaultModel ? `<span class="tag">${esc(tag.defaultModel)}</span>` : ''}
           ${tag.defaultVerifyPreset ? `<span class="tag">${esc(tag.defaultVerifyPreset)}</span>` : ''}
+          ${tag.defaultWorkflowId ? `<span class="tag tag-wf">WF:${esc(formatShortWorkflowRef(tag.defaultWorkflowId))}</span>` : ''}
           ${tag.defaultRequireWalkthrough === true ? '<span class="tag tag-warn">需WT</span>' : tag.defaultRequireWalkthrough === false ? '<span class="tag">免WT</span>' : ''}
         </div>
         <div class="action-bar">
@@ -164,6 +230,10 @@ export function createTagManagerModal(
 
   document.getElementById('closeTagModalBtn')!.onclick = close;
   document.getElementById('resetTagFormBtn')!.onclick = () => resetForm();
+  inDefaultWorkflowId.onchange = () => {
+    workflowInputValues = {};
+    void syncTagWorkflowSection(false, inDefaultWorkflowId.value);
+  };
   document.getElementById('seedDefaultTagsBtn')!.onclick = () => {
     void (async () => {
       try {
@@ -199,6 +269,8 @@ export function createTagManagerModal(
           if (inDefaultWalkthrough.value === 'true') payload.defaultRequireWalkthrough = true;
           else if (inDefaultWalkthrough.value === 'false') payload.defaultRequireWalkthrough = false;
           else payload.clearDefaultRequireWalkthrough = true;
+          if (inDefaultWorkflowId.value) payload.defaultWorkflowId = inDefaultWorkflowId.value;
+          else payload.clearDefaultWorkflowId = true;
           if (inPromptHint.value.trim()) payload.promptHint = inPromptHint.value.trim();
           else payload.clearPromptHint = true;
 
@@ -210,6 +282,7 @@ export function createTagManagerModal(
           if (inDefaultPreset.value) payload.defaultVerifyPreset = inDefaultPreset.value;
           if (inDefaultWalkthrough.value === 'true') payload.defaultRequireWalkthrough = true;
           else if (inDefaultWalkthrough.value === 'false') payload.defaultRequireWalkthrough = false;
+          if (inDefaultWorkflowId.value) payload.defaultWorkflowId = inDefaultWorkflowId.value;
           if (inPromptHint.value.trim()) payload.promptHint = inPromptHint.value.trim();
 
           await transport.createTag(payload);

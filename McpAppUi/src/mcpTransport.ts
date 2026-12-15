@@ -41,11 +41,15 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  WorkflowDeletePayload,
   WorkflowItemPayload,
   WorkflowListPayload,
   WorkflowPendingApprovalPayload,
+  WorkflowPreviewGraphPayload,
   WorkflowRetryMode,
   WorkflowRunDetailPayload,
+  WorkflowRunListPayload,
+  WorkflowSavePayload,
   WorkflowValidatePayload
 } from './types';
 import { setHostThemeHint } from './utils/theme';
@@ -278,8 +282,51 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<WorkflowItemPayload>('board_manage_workflows', { action: 'get', workflowId });
   }
 
-  validateWorkflow(workflowId: string): Promise<WorkflowValidatePayload> {
-    return this.callTool<WorkflowValidatePayload>('board_manage_workflows', { action: 'validate', workflowId });
+  validateWorkflow(input: string | { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowValidatePayload> {
+    const payload = typeof input === 'string' ? { workflowId: input } : input;
+    return this.callTool<WorkflowValidatePayload>('board_manage_workflows', { action: 'validate', ...payload });
+  }
+
+  previewWorkflowGraph(params: { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowPreviewGraphPayload> {
+    return this.callTool<WorkflowPreviewGraphPayload>('board_manage_workflows', { action: 'preview_graph', ...params });
+  }
+
+  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean }): Promise<WorkflowSavePayload> {
+    return this.callTool<WorkflowSavePayload>('board_manage_workflows', {
+      action: 'save',
+      workflowId: payload.workflowId,
+      yamlContent: payload.yamlContent,
+      scope: payload.scope
+    });
+  }
+
+  deleteWorkflow(workflowId: string, layer?: 'global' | 'repo'): Promise<WorkflowDeletePayload> {
+    return this.callTool<WorkflowDeletePayload>('board_manage_workflows', {
+      action: 'delete',
+      workflowId,
+      ...(layer ? { layer } : {})
+    });
+  }
+
+  listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; status?: string; activeOnly?: boolean; limit?: number; offset?: number } = {}): Promise<WorkflowRunListPayload> {
+    return this.callTool<WorkflowRunListPayload>('board_workflow_run', {
+      action: 'status',
+      carrier: params.carrier ?? 'session_local',
+      activeOnly: params.activeOnly,
+      limit: params.limit
+    });
+  }
+
+  startSessionLocalWorkflow(payload: { workflowId: string; inputs?: Record<string, string>; sessionId?: string; adapterName?: string; model?: string }): Promise<{ succeeded: boolean; run?: import('./types').WorkflowRunSummary; currentPrompt?: import('./types').WorkflowCurrentPromptPayload | null }> {
+    return this.callTool('board_workflow_run', { action: 'start', ...payload });
+  }
+
+  cancelSessionLocalWorkflow(runId: string, reason?: string): Promise<unknown> {
+    return this.callTool('board_workflow_run', {
+      action: 'cancel',
+      runId,
+      ...(reason ? { reason } : {})
+    });
   }
 
   getWorkflowRun(runId: string): Promise<WorkflowRunDetailPayload> {

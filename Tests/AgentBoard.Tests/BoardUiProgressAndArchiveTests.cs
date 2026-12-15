@@ -277,8 +277,15 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("wfApprovalNote", appJs);
         Assert.Contains("wfRetryMode", appJs);
         Assert.Contains("actWorkflowAbort", appJs);
+        Assert.Contains("workflowLibraryModal", indexHtml);
+        Assert.Contains("sessionLocalModal", indexHtml);
+        Assert.Contains("wfLibTrustCommandVerify", indexHtml);
+        Assert.Contains("tagDefaultWorkflowId", indexHtml);
         Assert.Contains("board_workflow_approval", mcpAppHtml);
         Assert.Contains("wfApprovalNote", mcpAppHtml);
+        Assert.Contains("workflowLibraryModal", mcpAppHtml);
+        Assert.Contains("sessionLocalModal", mcpAppHtml);
+        Assert.Contains("tagDefaultWorkflowId", mcpAppHtml);
         Assert.Equal("builtin:plan-review-implement", wfTask.WorkflowId);
     }
 
