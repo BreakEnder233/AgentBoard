@@ -132,6 +132,40 @@ if (!string.IsNullOrWhiteSpace(waitTestRunId))
     return;
 }
 
+string? waitWorkflowStepRaw = ReadArgValue(args, "--wait-workflow-step");
+if (!string.IsNullOrWhiteSpace(waitWorkflowStepRaw))
+{
+    string wfRunId = waitWorkflowStepRaw.Trim();
+    string? wfExecId = ReadArgValue(args, "--execution-id")?.Trim();
+    if (string.IsNullOrWhiteSpace(wfExecId))
+    {
+        int sepIdx = wfRunId.IndexOf(':');
+        if (sepIdx > 0 && sepIdx < wfRunId.Length - 1)
+        {
+            wfExecId = wfRunId[(sepIdx + 1)..].Trim();
+            wfRunId = wfRunId[..sepIdx].Trim();
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(wfRunId) || string.IsNullOrWhiteSpace(wfExecId))
+    {
+        Console.Error.WriteLine("用法：--wait-workflow-step <runId> --execution-id <executionId> [--server-url <url>] [--repo-id <repoId>]");
+        Environment.Exit(2);
+        return;
+    }
+
+    string serverUrl = ResolveCliServerUrl(args);
+    using CancellationTokenSource cts = new();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cts.Cancel();
+    };
+    int exitCode = await TaskWaitClient.RunWorkflowStepWaitAsync(serverUrl, wfRunId, wfExecId, cts.Token, waitRepoId).ConfigureAwait(false);
+    Environment.Exit(exitCode);
+    return;
+}
+
 // 防止从某个 Paseo 会话内拉起 --daemon 时继承其临时会话上下文；否则该会话归档后 Paseo 会拒绝创建新会话。
 PaseoCliRunner.ClearCurrentProcessTransientPaseoContextEnvVars();
 

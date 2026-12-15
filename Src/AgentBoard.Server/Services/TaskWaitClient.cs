@@ -410,6 +410,89 @@ public static class TaskWaitClient
         return 0;
     }
 
+    public static async Task<int> RunWorkflowStepWaitAsync(
+        string serverBaseUrl,
+        string runId,
+        string executionId,
+        CancellationToken cancellationToken,
+        string? repoId = null)
+    {
+        string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
+        string endpoint = AppendRepoQuery(
+            $"{normalizedBaseUrl}/api/workflows/runs/{Uri.EscapeDataString(runId)}/executions/{Uri.EscapeDataString(executionId)}/wait",
+            repoId);
+        using HttpClient httpClient = new() { Timeout = Timeout.InfiniteTimeSpan };
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                using HttpResponseMessage response = await httpClient.GetAsync(endpoint, cancellationToken).ConfigureAwait(false);
+                string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+                if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Conflict)
+                {
+                    Console.Error.WriteLine($"找不到工作流步骤执行记录 {runId}/{executionId} 或仓库不可用（HTTP {(int)response.StatusCode}）：{body}");
+                    return 2;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                using JsonDocument doc = JsonDocument.Parse(body);
+                JsonElement root = doc.RootElement;
+                string outcome = root.TryGetProperty("outcome", out JsonElement outEl) ? (outEl.GetString() ?? string.Empty) : string.Empty;
+                string runStatus = root.TryGetProperty("runStatus", out JsonElement rsEl) ? rsEl.ToString() : string.Empty;
+                string? stepId = root.TryGetProperty("stepId", out JsonElement sidEl) && sidEl.ValueKind == JsonValueKind.String ? sidEl.GetString() : null;
+                string? nextStepId = root.TryGetProperty("nextStepId", out JsonElement nsEl) && nsEl.ValueKind == JsonValueKind.String ? nsEl.GetString() : null;
+                string? nextExecId = root.TryGetProperty("nextExecutionId", out JsonElement neEl) && neEl.ValueKind == JsonValueKind.String ? neEl.GetString() : null;
+                string? verdict = root.TryGetProperty("verdict", out JsonElement vEl) && vEl.ValueKind == JsonValueKind.String ? vEl.GetString() : null;
+                string? summary = root.TryGetProperty("summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String ? sumEl.GetString() : null;
+                string? error = root.TryGetProperty("error", out JsonElement errEl) && errEl.ValueKind == JsonValueKind.String ? errEl.GetString() : null;
+
+                Console.WriteLine($"[AgentBoard] 工作流步骤状态已变更（RunId={runId}, ExecutionId={executionId}, Step={stepId ?? "-"}, Outcome={outcome}, RunStatus={runStatus}）");
+                if (!string.IsNullOrWhiteSpace(verdict))
+                {
+                    Console.WriteLine($"[AgentBoard] Verdict：{verdict}");
+                }
+                if (!string.IsNullOrWhiteSpace(nextStepId))
+                {
+                    Console.WriteLine($"[AgentBoard] 下一节点：{nextStepId}（ExecutionId={nextExecId ?? "-"}）");
+                }
+                if (!string.IsNullOrWhiteSpace(summary))
+                {
+                    Console.WriteLine($"[AgentBoard] 摘要：{summary}");
+                }
+                if (!string.IsNullOrWhiteSpace(error) && !string.Equals(error, summary, StringComparison.Ordinal))
+                {
+                    Console.WriteLine($"[AgentBoard] 错误：{error}");
+                }
+
+                return 0;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return 0;
+            }
+            catch
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return 0;
+                }
+            }
+        }
+
+        return 0;
+    }
+
     private static string AppendRepoQuery(string endpoint, string? repoId)
     {
         if (string.IsNullOrWhiteSpace(repoId))

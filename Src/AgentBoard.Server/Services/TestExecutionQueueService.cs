@@ -37,6 +37,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private readonly TestDurationStatsService? _durationStats;
     private readonly TestProfilerService? _testProfiler;
     private IVcsWorkspaceProvider? _vcsProvider;
+    private volatile Action<long, string, string>? _workflowTestCancelHandler;
     private readonly Lock _syncRoot = new();
     private readonly List<TestQueueEntry> _queued = [];
     private readonly Dictionary<string, TestQueueEntry> _running = new(StringComparer.OrdinalIgnoreCase);
@@ -70,6 +71,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     public void SetVcsProvider(IVcsWorkspaceProvider vcsProvider)
     {
         _vcsProvider = vcsProvider;
+    }
+
+    public void SetWorkflowTestCancelHandler(Action<long, string, string>? handler)
+    {
+        _workflowTestCancelHandler = handler;
     }
 
     public async Task<MergeConflictPrecheckResult> CheckMergeConflictsBeforeTestAsync(
@@ -112,20 +118,51 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? filter = null,
         string? testTarget = null)
     {
-        (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
-            PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget);
-        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false, initialDiagnostics: reloadDiagnostics);
+        return EnqueueTaskTestRunInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: false);
     }
 
-    public async Task<TestRunRecord> EnqueueTaskTestRunAsync(
+    public Task<TestRunRecord> EnqueueWorkflowManagedTestRunAsync(
         long taskId,
         string? verifyPreset = null,
         string? filter = null,
         string? testTarget = null,
         CancellationToken cancellationToken = default)
     {
+        return EnqueueTaskTestRunAsyncInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: true, cancellationToken);
+    }
+
+    public Task<TestRunRecord> EnqueueTaskTestRunAsync(
+        long taskId,
+        string? verifyPreset = null,
+        string? filter = null,
+        string? testTarget = null,
+        CancellationToken cancellationToken = default)
+    {
+        return EnqueueTaskTestRunAsyncInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: false, cancellationToken);
+    }
+
+    private TestRunRecord EnqueueTaskTestRunInternal(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget,
+        bool isWorkflowManaged)
+    {
         (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
-            PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget);
+            PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget, isWorkflowManaged);
+        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false, initialDiagnostics: reloadDiagnostics, isWorkflowManaged: isWorkflowManaged);
+    }
+
+    private async Task<TestRunRecord> EnqueueTaskTestRunAsyncInternal(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget,
+        bool isWorkflowManaged,
+        CancellationToken cancellationToken)
+    {
+        (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
+            PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget, isWorkflowManaged);
 
         bool stepsExpanded = false;
         List<TestDiagnosticItem> diagnostics = [.. reloadDiagnostics];
@@ -152,18 +189,24 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             stepsExpanded = true;
         }
 
-        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics);
+        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics, isWorkflowManaged: isWorkflowManaged);
     }
 
     private (TaskItem Task, BoardProjectConfig EffectiveConfig, IReadOnlyList<TestDiagnosticItem> ReloadDiagnostics, string ResolvedPreset, string? NormalizedFilter, string? NormalizedTarget, Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) PrepareTaskTestRun(
         long taskId,
         string? verifyPreset,
         string? filter,
-        string? testTarget)
+        string? testTarget,
+        bool isWorkflowManaged)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         TaskItem task = detail.Task;
+
+        if (!isWorkflowManaged && _boardService.WorkflowStateProbe?.IsWaitingVerify(task.Id) == true)
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 当前处于工作流托管测试等待状态（WaitingVerify），禁止外部测试请求顶替或并发提交。");
+        }
 
         if (string.IsNullOrWhiteSpace(task.WorktreePath) || !Directory.Exists(task.WorktreePath))
         {
@@ -187,7 +230,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         Enum_TestRunKind kind,
         List<TestRunStepSpec> steps,
         bool stepsExpanded,
-        IReadOnlyList<TestDiagnosticItem>? initialDiagnostics = null)
+        IReadOnlyList<TestDiagnosticItem>? initialDiagnostics = null,
+        bool isWorkflowManaged = false)
     {
         string runId = BuildRunId(task.Id);
         int retryTotal = task.RetryCount + task.UpstreamConflictRetryCount;
@@ -217,7 +261,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             isExternalSlotLease: false,
             testTarget: normalizedTarget,
             stepsExpanded: stepsExpanded,
-            stepLabelRules: effectiveConfig.StepLabelRules);
+            stepLabelRules: effectiveConfig.StepLabelRules,
+            isWorkflowManaged: isWorkflowManaged);
         if (initialDiagnostics is { Count: > 0 })
         {
             entry.AddDiagnostics(initialDiagnostics);
@@ -227,6 +272,16 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         List<TestQueueEntry> cancelledOld = [];
         lock (_syncRoot)
         {
+            if (!isWorkflowManaged && _boardService.WorkflowStateProbe?.IsWaitingVerify(task.Id) == true)
+            {
+                throw new InvalidOperationException($"工单 #{task.Id} 当前处于工作流托管测试等待状态（WaitingVerify），禁止外部测试请求顶替或并发提交。");
+            }
+
+            if (!isWorkflowManaged && _queued.Any(e => e.TaskId == task.Id && e.IsWorkflowManaged))
+            {
+                throw new InvalidOperationException($"工单 #{task.Id} 已有工作流托管验证测试在排队中，禁止外部测试请求顶替。");
+            }
+
             // 同工单若有尚未开跑的旧排队测试，直接替换为最新请求；绝不顶替正在运行的测试任务。
             for (int i = _queued.Count - 1; i >= 0; i--)
             {
@@ -713,6 +768,22 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         cancelled.SlotGrantedTcs?.TrySetCanceled();
         cancelled.SignalCompleted();
         _notifier.NotifyChanged($"test_queue_cancelled:{cancelled.TaskId}");
+
+        if (cancelled.IsWorkflowManaged || _boardService.WorkflowStateProbe?.IsWaitingVerify(cancelled.TaskId) == true)
+        {
+            try
+            {
+                _workflowTestCancelHandler?.Invoke(
+                    cancelled.TaskId,
+                    cancelled.RunId,
+                    cancelled.Summary ?? "排队中的工作流托管测试任务已被人工取消。");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "回调处理工作流托管测试取消事件失败（TaskId={TaskId}, RunId={RunId}）", cancelled.TaskId, cancelled.RunId);
+            }
+        }
+
         return true;
     }
 

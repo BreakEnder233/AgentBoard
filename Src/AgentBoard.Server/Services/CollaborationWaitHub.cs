@@ -48,13 +48,20 @@ public sealed class CollaborationWaitHub
     public ForceWakeResult ForceWakeWithDetails(long callerTaskId, string? reason = null)
     {
         string wakeReason = string.IsNullOrWhiteSpace(reason) ? "用户从看板强制唤醒了等待中的会话。" : reason.Trim();
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(callerTaskId);
+        if (detail is not null
+            && detail.Task.Status == Enum_TaskStatus.Waiting
+            && detail.Task.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            throw new InvalidOperationException($"工单 #{callerTaskId} 正在等待工作流审批（WorkflowApproval），禁止通过强制唤醒绕过审批门禁。");
+        }
+
         ActiveWaitRegistration? registration;
         lock (_syncRoot)
         {
             _waiters.Remove(callerTaskId, out registration);
         }
 
-        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(callerTaskId);
         List<long> targetIds = detail?.Task.WaitingForTaskIds.ToList() ?? [];
 
         if (detail is not null && detail.Task.Status == Enum_TaskStatus.Waiting)
@@ -83,6 +90,12 @@ public sealed class CollaborationWaitHub
                 CallerTaskId = callerTaskId,
                 Reason = $"找不到工单 #{callerTaskId}。"
             };
+        }
+
+        if (initialDetail.Task.Status == Enum_TaskStatus.Waiting
+            && initialDetail.Task.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            throw new InvalidOperationException($"工单 #{callerTaskId} 正在等待工作流审批（WorkflowApproval），不支持通过协作等待监听或唤醒。");
         }
 
         CollaborationWakeSignal? immediate = EvaluateWakeCondition(callerTaskId);
@@ -234,6 +247,11 @@ public sealed class CollaborationWaitHub
         if (caller.Status != Enum_TaskStatus.Waiting)
         {
             return BuildSignal("RESUMED", callerTaskId, $"工单 #{callerTaskId} 当前状态已变更为 {caller.Status}，结束等待。", targetIds, consumeMessages: true);
+        }
+
+        if (caller.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            return null;
         }
 
         // 检查最大等待超时（超时后固定唤醒并吐出所有未读消息）。

@@ -99,7 +99,8 @@ public static class BoardApiEndpoints
                 {
                     try
                     {
-                        openHint = adapterRegistry.Resolve(detail.Task.AdapterName).BuildSessionOpenHint(detail.Task.SessionId);
+                        string currentAdapter = TaskBoardService.ResolveCurrentSessionAdapter(detail.Task);
+                        openHint = adapterRegistry.Resolve(currentAdapter).BuildSessionOpenHint(detail.Task.SessionId);
                     }
                     catch
                     {
@@ -368,12 +369,21 @@ public static class BoardApiEndpoints
                     request?.Unresolved).ConfigureAwait(false));
             }).ConfigureAwait(false));
 
-        app.MapPost("/api/tasks/{taskId:long}/retry", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
-            ExecuteSafe(() =>
+        app.MapPost("/api/tasks/{taskId:long}/retry", async (
+            long taskId,
+            RetryTaskApiRequest? request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                return Results.Ok(ctx.BoardService.RetryTask(taskId));
-            }));
+                TaskItem updated = await ctx.Coordinator.RetryTaskAsync(
+                    taskId,
+                    request?.RetryMode ?? AgentBoard.Core.Enums.Enum_WorkflowRetryMode.ResumeFailedStep,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(updated);
+            }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/start-now", (long taskId, HttpContext httpContext, BoardRepositoryManager repoManager) =>
             ExecuteSafe(() =>
@@ -382,16 +392,21 @@ public static class BoardApiEndpoints
                 return Results.Ok(ctx.Coordinator.ManualStartQueuedTask(taskId));
             }));
 
-        app.MapPost("/api/tasks/{taskId:long}/requeue", (
+        app.MapPost("/api/tasks/{taskId:long}/requeue", async (
             long taskId,
             RequeueTaskApiRequest? request,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager) =>
-            ExecuteSafe(() =>
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
-                return Results.Ok(ctx.BoardService.RequeueActiveOrStaleTask(taskId, request?.Reason));
-            }));
+                TaskItem updated = await ctx.Coordinator.RequeueTaskAsync(
+                    taskId,
+                    request?.Reason,
+                    cancellationToken).ConfigureAwait(false);
+                return Results.Ok(updated);
+            }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/cancel", async (
             long taskId,

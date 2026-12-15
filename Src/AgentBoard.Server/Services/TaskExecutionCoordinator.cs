@@ -13,12 +13,19 @@ using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Server.Services;
 
+public sealed record StepWorkspaceEnsureResult(
+    VcsWorkspaceLease? Lease,
+    bool NewlyAcquired,
+    bool BlockedByInPlaceHolder = false,
+    long InPlaceHolderTaskId = 0);
+
 public sealed class TaskExecutionCoordinator
 {
     private readonly TaskBoardService _boardService;
     private readonly IGitWorkspaceManager? _gitManager;
     private readonly IVcsWorkspaceProvider _vcsProvider;
     private readonly TaskGovernanceService? _governanceService;
+    private readonly TaskDeliveryGateService? _deliveryGateService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
     private readonly TagService? _tagService;
@@ -33,6 +40,8 @@ public sealed class TaskExecutionCoordinator
     private readonly ConcurrentDictionary<long, DateTimeOffset> _inFlightDispatches = new();
     private readonly Lock _inFlightDrainLock = new();
     private TaskCompletionSource<bool>? _inFlightDrainTcs;
+    private WorkflowCoordinator? _workflowCoordinator;
+    private IWorkflowMergeObserver? _workflowMergeObserver;
 
     private sealed record CachedLiveSessionStatus(AdapterSessionStatus? Status, DateTimeOffset FetchedAtUtc);
     private readonly ConcurrentDictionary<string, CachedLiveSessionStatus> _liveStatusCache = new(StringComparer.Ordinal);
@@ -54,7 +63,8 @@ public sealed class TaskExecutionCoordinator
         AdapterPromptProfileResolver? promptProfileResolver = null,
         IVcsWorkspaceProvider? vcsProvider = null,
         TaskGovernanceService? governanceService = null,
-        IProcessRunner? processRunner = null)
+        IProcessRunner? processRunner = null,
+        TaskDeliveryGateService? deliveryGateService = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -62,6 +72,7 @@ public sealed class TaskExecutionCoordinator
             ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, processRunner ?? new ProcessRunner())
             : new DirectorySnapshotWorkspaceProvider(boardService.Config));
         _governanceService = governanceService;
+        _deliveryGateService = deliveryGateService;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
         _logger = logger;
@@ -73,6 +84,17 @@ public sealed class TaskExecutionCoordinator
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager, _vcsProvider);
         _mergeRetryCoordinator = new MergeRetryCoordinator(boardService, adapterRegistry, mergeWaitHub, messageService, logger);
+    }
+
+    public void AttachWorkflowCoordinator(WorkflowCoordinator workflowCoordinator)
+    {
+        _workflowCoordinator = workflowCoordinator ?? throw new ArgumentNullException(nameof(workflowCoordinator));
+        _workflowMergeObserver = workflowCoordinator;
+    }
+
+    public void AttachWorkflowMergeObserver(IWorkflowMergeObserver? observer)
+    {
+        _workflowMergeObserver = observer;
     }
 
     public bool IsAdapterAvailable(string adapterName)
@@ -91,7 +113,7 @@ public sealed class TaskExecutionCoordinator
     {
         SyncIsolationStateToRuntime();
         if (_vcsProvider.Capabilities.UsesInPlaceWorkspace &&
-            task.ExecutionMode == Enum_ExecutionMode.AutoImplement &&
+            _boardService.RequiresInPlaceWorkspace(task) &&
             _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out _))
         {
             return false;
@@ -102,7 +124,94 @@ public sealed class TaskExecutionCoordinator
             return _wakeHub.HasActiveWaiter(task.Id);
         }
 
+        if (task.ExecutionMode == Enum_ExecutionMode.Workflow && _workflowCoordinator is not null)
+        {
+            string? nextAdapter = _workflowCoordinator.ResolveNextStepAdapter(task, out bool requiresAdapter);
+            if (!requiresAdapter)
+            {
+                return true;
+            }
+
+            return IsAdapterAvailable(string.IsNullOrWhiteSpace(nextAdapter) ? task.AdapterName : nextAdapter);
+        }
+
         return IsAdapterAvailable(task.AdapterName);
+    }
+
+    /// <summary>
+    /// 为工作流隔离步骤按需获取或复用任务工作区（懒隔离）：
+    /// - 若工单已持有有效活跃工作区，直接复用并返回 NewlyAcquired=false，严禁重复调用 IsolateAsync；
+    /// - 若处于 InPlaceBackup 模式且主工作区正被其他工单占用，返回 BlockedByInPlaceHolder=true 供调用方单事务退回 Queued 释槽；
+    /// - 仅在首次创建并返回 NewlyAcquired=true 时，后续派发失败才允许回滚原地工作区。
+    /// </summary>
+    public async Task<StepWorkspaceEnsureResult> EnsureTaskWorkspaceForStepAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        SyncIsolationStateToRuntime();
+
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath)
+            && await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
+        {
+            VcsWorkspaceLease existingLease = new()
+            {
+                WorkspacePath = task.WorktreePath,
+                BranchName = task.BranchName,
+                BaselineId = task.BaselineCommitHash ?? string.Empty,
+                IsInPlace = _vcsProvider.Capabilities.UsesInPlaceWorkspace
+            };
+            return new StepWorkspaceEnsureResult(existingLease, NewlyAcquired: false);
+        }
+
+        if (_vcsProvider.Capabilities.UsesInPlaceWorkspace
+            && _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long holderTaskId))
+        {
+            return new StepWorkspaceEnsureResult(
+                Lease: null,
+                NewlyAcquired: false,
+                BlockedByInPlaceHolder: true,
+                InPlaceHolderTaskId: holderTaskId);
+        }
+
+        VcsWorkspaceLease lease = await IsolateWithTimeoutAsync(task, cancellationToken).ConfigureAwait(false);
+        SyncIsolationStateToRuntime();
+        _boardService.BindWorktreeLocation(task.Id, lease.BranchName, lease.WorkspacePath, lease.BaselineId);
+        return new StepWorkspaceEnsureResult(lease, NewlyAcquired: true);
+    }
+
+    public async Task ReleaseInPlaceOnStepFailureAsync(
+        bool newlyAcquired,
+        VcsWorkspaceLease? lease,
+        long taskId)
+    {
+        if (!newlyAcquired || lease is null || !lease.IsInPlace)
+        {
+            return;
+        }
+
+        await ReleaseInPlaceOnDispatchFailureAsync(true, taskId, lease.BranchName, lease.WorkspacePath)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<VcsWorkspaceLease> IsolateWithTimeoutAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        int worktreeTimeoutSeconds = _boardService.Config.DispatchWorktreeTimeoutSeconds;
+        if (worktreeTimeoutSeconds > 0)
+        {
+            using CancellationTokenSource worktreeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            worktreeCts.CancelAfter(TimeSpan.FromSeconds(worktreeTimeoutSeconds));
+            try
+            {
+                return await _vcsProvider.IsolateAsync(task, worktreeCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"创建专属隔离工作区超时（超过 {worktreeTimeoutSeconds} 秒）。");
+            }
+        }
+
+        return await _vcsProvider.IsolateAsync(task, cancellationToken).ConfigureAwait(false);
     }
 
     private void SyncIsolationStateToRuntime()
@@ -161,6 +270,17 @@ public sealed class TaskExecutionCoordinator
 
         try
         {
+            if (task.ExecutionMode == Enum_ExecutionMode.Workflow)
+            {
+                if (_workflowCoordinator is null)
+                {
+                    throw new InvalidOperationException($"工单 #{task.Id} 为 Workflow 模式，但当前上下文尚未装配 WorkflowCoordinator。");
+                }
+
+                await _workflowCoordinator.DispatchClaimedWorkflowTaskAsync(task, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             if (task.ExecutionMode == Enum_ExecutionMode.AutoImplement)
             {
                 _governanceService?.ValidatePlanAndResolveStartScope(task);
@@ -512,10 +632,11 @@ public sealed class TaskExecutionCoordinator
             return null;
         }
 
-        string cacheKey = BuildLiveStatusCacheKey(task.AdapterName, task.SessionId);
+        string resolvedAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task);
+        string cacheKey = BuildLiveStatusCacheKey(resolvedAdapterName, task.SessionId);
         try
         {
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(resolvedAdapterName);
             if (!adapter.IsAvailable)
             {
                 return null;
@@ -541,7 +662,8 @@ public sealed class TaskExecutionCoordinator
             return null;
         }
 
-        string cacheKey = BuildLiveStatusCacheKey(task.AdapterName, task.SessionId!);
+        string resolvedAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task);
+        string cacheKey = BuildLiveStatusCacheKey(resolvedAdapterName, task.SessionId!);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (_liveStatusCache.TryGetValue(cacheKey, out CachedLiveSessionStatus? cached)
             && now - cached.FetchedAtUtc <= LiveStatusCacheTtl)
@@ -601,7 +723,7 @@ public sealed class TaskExecutionCoordinator
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
         try
         {
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(TaskBoardService.ResolveCurrentSessionAdapter(task));
             if (!adapter.IsAvailable || string.IsNullOrWhiteSpace(task.SessionId))
             {
                 return null;
@@ -630,7 +752,7 @@ public sealed class TaskExecutionCoordinator
 
         try
         {
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(TaskBoardService.ResolveCurrentSessionAdapter(task));
             if (!adapter.IsAvailable)
             {
                 return null;
@@ -747,6 +869,62 @@ public sealed class TaskExecutionCoordinator
         return updated;
     }
 
+    public async Task<TaskItem> RetryTaskAsync(
+        long taskId,
+        Enum_WorkflowRetryMode retryMode = Enum_WorkflowRetryMode.ResumeFailedStep,
+        CancellationToken cancellationToken = default)
+    {
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
+        if (detail is not null
+            && detail.Task.ExecutionMode == Enum_ExecutionMode.Workflow
+            && _workflowCoordinator is not null)
+        {
+            return await _workflowCoordinator
+                .RetryWorkflowTaskAsync(taskId, retryMode, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return _boardService.RetryTask(taskId);
+    }
+
+    public async Task<TaskItem> RequeueTaskAsync(
+        long taskId,
+        string? reason = null,
+        CancellationToken cancellationToken = default)
+    {
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
+        if (detail is not null
+            && detail.Task.ExecutionMode == Enum_ExecutionMode.Workflow
+            && _workflowCoordinator is not null)
+        {
+            return await _workflowCoordinator
+                .RequeueWorkflowTaskAsync(taskId, reason, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (detail is not null
+            && !string.IsNullOrWhiteSpace(detail.Task.SessionId)
+            && detail.Task.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession
+            && !(detail.Task.Status == Enum_TaskStatus.Waiting && detail.Task.WaitKind == Enum_WaitKind.WorkflowApproval))
+        {
+            try
+            {
+                string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(detail.Task);
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(adapterName);
+                if (adapter.IsAvailable)
+                {
+                    await adapter.CancelSessionAsync(detail.Task.SessionId, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "重置工单 #{TaskId} 回排队前中止旧会话 {SessionId} 失败", taskId, detail.Task.SessionId);
+            }
+        }
+
+        return _boardService.RequeueActiveOrStaleTask(taskId, reason);
+    }
+
     public async Task<IReadOnlyList<TaskItem>> CancelTaskAsync(
         long taskId,
         Enum_CancelCascadePolicy cascadePolicy,
@@ -758,15 +936,26 @@ public sealed class TaskExecutionCoordinator
 
         foreach (TaskItem item in cancelledTasks)
         {
+            _workflowCoordinator?.CancelActiveRunForTask(item.Id, reason ?? "工单已撤销");
             _wakeHub.NotifyCancelled(item.Id, reason ?? "工单已撤销");
-            _collaborationWaitHub?.ForceWake(item.Id, reason ?? "工单已撤销");
+            if (!(item.Status == Enum_TaskStatus.Waiting && item.WaitKind == Enum_WaitKind.WorkflowApproval))
+            {
+                try
+                {
+                    _collaborationWaitHub?.ForceWake(item.Id, reason ?? "工单已撤销");
+                }
+                catch (InvalidOperationException)
+                {
+                    // 忽略等待状态已变更导致的唤醒异常。
+                }
+            }
             _mergeWaitHub?.NotifyCancelled(item.Id, reason ?? "工单已撤销");
 
             if (!string.IsNullOrWhiteSpace(item.SessionId) && item.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
             {
                 try
                 {
-                    IHarnessAdapter adapter = _adapterRegistry.Resolve(item.AdapterName);
+                    IHarnessAdapter adapter = _adapterRegistry.Resolve(TaskBoardService.ResolveCurrentSessionAdapter(item));
                     await adapter.CancelSessionAsync(item.SessionId, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
@@ -775,7 +964,13 @@ public sealed class TaskExecutionCoordinator
                 }
             }
 
-            if (cleanupWorktree && !string.IsNullOrWhiteSpace(item.WorktreePath))
+            bool mustForceReleaseInPlace = _vcsProvider.Capabilities.UsesInPlaceWorkspace
+                && (!string.IsNullOrWhiteSpace(item.WorktreePath)
+                    || await _vcsProvider.HasActiveWorkspaceAsync(item, cancellationToken).ConfigureAwait(false));
+            bool shouldReleaseWorkspace = (cleanupWorktree && !string.IsNullOrWhiteSpace(item.WorktreePath))
+                || mustForceReleaseInPlace;
+
+            if (shouldReleaseWorkspace)
             {
                 try
                 {
@@ -843,12 +1038,23 @@ public sealed class TaskExecutionCoordinator
                     ? applyResult.DeliveredFiles.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase)
                     : preMergeChangedPaths;
 
-                _boardService.MarkMergeSucceeded(
-                    task.Id,
-                    applyResult.DeliveredRef,
-                    applyResult.OutputLog,
-                    clearWorktreeLocation: worktreeCleaned,
-                    changedFiles: deliveredChangedPaths);
+                bool handledByWorkflow = false;
+                if (_workflowMergeObserver?.HasActiveWorkflowRun(task.Id) == true)
+                {
+                    handledByWorkflow = await _workflowMergeObserver
+                        .OnMergeSucceededAsync(task, applyResult, worktreeCleaned, deliveredChangedPaths, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                if (!handledByWorkflow)
+                {
+                    _boardService.MarkMergeSucceeded(
+                        task.Id,
+                        applyResult.DeliveredRef,
+                        applyResult.OutputLog,
+                        clearWorktreeLocation: worktreeCleaned,
+                        changedFiles: deliveredChangedPaths);
+                }
 
                 if (applyResult.PushedToRemote && !applyResult.LocalBaseBranchUpdated && !string.IsNullOrWhiteSpace(applyResult.LocalBaseBranchSyncMessage))
                 {
@@ -867,6 +1073,19 @@ public sealed class TaskExecutionCoordinator
 
             string failureReason = applyResult.FailureReason ?? "未知交付错误";
 
+            // 活跃 Workflow 拥有合并失败单控权：彻底跳过 MarkMergeRetryNeededWithOutcome 与 MergeRetryCoordinator，
+            // 由 IWorkflowMergeObserver 清 MergeLockTaskId 并单事务推进 onMergeFail。
+            if (_workflowMergeObserver?.HasActiveWorkflowRun(task.Id) == true)
+            {
+                bool handledByWorkflow = await _workflowMergeObserver
+                    .OnMergeFailedAsync(task, applyResult, failureReason, cancellationToken)
+                    .ConfigureAwait(false);
+                if (handledByWorkflow)
+                {
+                    return;
+                }
+            }
+
             MergeRetryOutcome retryOutcome = _boardService.MarkMergeRetryNeededWithOutcome(
                 task.Id,
                 failureReason,
@@ -877,7 +1096,7 @@ public sealed class TaskExecutionCoordinator
 
             if (updated.Status == Enum_TaskStatus.Running)
             {
-                HarnessPromptProfile retryProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
+                HarnessPromptProfile retryProfile = _promptProfileResolver.ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(updated));
                 string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
                     updated,
                     failureReason,
@@ -927,29 +1146,40 @@ public sealed class TaskExecutionCoordinator
             }
         }
 
+        foreach (TaskSessionRecord rec in task.SessionRecords)
+        {
+            if (!string.IsNullOrWhiteSpace(rec.SessionId) && seenSessions.Add(rec.SessionId.Trim()))
+            {
+                allSessionIds.Add(rec.SessionId.Trim());
+            }
+        }
+
         if (allSessionIds.Count > 0)
         {
-            try
+            foreach (string sid in allSessionIds)
             {
-                IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
-                if (adapter.IsAvailable)
+                try
                 {
-                    foreach (string sid in allSessionIds)
+                    string sessionAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task, sid);
+                    IHarnessAdapter adapter = _adapterRegistry.Resolve(sessionAdapterName);
+                    if (!adapter.IsAvailable)
                     {
-                        bool isCurrentSession = string.Equals(sid, task.SessionId, StringComparison.OrdinalIgnoreCase);
-                        bool ok = await adapter.MarkSessionMergedAsync(
-                            sid,
-                            task.Id,
-                            isCurrentSession ? task.SessionTitle : null,
-                            mergedCommitHash,
-                            cancellationToken).ConfigureAwait(false);
-                        updatedMetadata |= ok;
+                        continue;
                     }
+
+                    bool isCurrentSession = string.Equals(sid, task.SessionId, StringComparison.OrdinalIgnoreCase);
+                    bool ok = await adapter.MarkSessionMergedAsync(
+                        sid,
+                        task.Id,
+                        isCurrentSession ? task.SessionTitle : null,
+                        mergedCommitHash,
+                        cancellationToken).ConfigureAwait(false);
+                    updatedMetadata |= ok;
                 }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "同步更新工单 #{TaskId} 关联会话合入状态失败", task.Id);
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "同步更新工单 #{TaskId} 关联会话 {SessionId} 合入状态失败", task.Id, sid);
+                }
             }
         }
 
@@ -984,7 +1214,9 @@ public sealed class TaskExecutionCoordinator
         CancellationToken cancellationToken,
         string? walkthroughDocPath = null,
         string? walkthroughContent = null,
-        IReadOnlyList<string>? unresolved = null)
+        IReadOnlyList<string>? unresolved = null,
+        bool? autoMergeOverride = null,
+        bool skipTestCheck = false)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -1005,6 +1237,14 @@ public sealed class TaskExecutionCoordinator
             _boardService.Config.ScopeEnforcement != Enum_ScopeEnforcementMode.RequireScope &&
             _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.None;
         bool applyCodeGates = !isParentWrapUpWithoutWorktree && !isUnscopedExternal;
+        bool effectiveAutoMerge = autoMergeOverride ?? detail.Task.AutoMerge;
+
+        if (applyCodeGates && _deliveryGateService is not null)
+        {
+            await _deliveryGateService
+                .EnsureSubmitTestVerificationAsync(detail.Task, skipTestCheck, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         VcsCandidateSnapshot? candidate = null;
         IReadOnlySet<string>? preChangedPaths = null;
@@ -1017,7 +1257,7 @@ public sealed class TaskExecutionCoordinator
                 _governanceService.EnsureScopeAllowedForDelivery(detail.Task, preChangedPaths, notifyParentOnBlock: true);
             }
 
-            if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null && !detail.Task.AutoMerge)
+            if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null && !effectiveAutoMerge)
             {
                 // 分支交付模式先跑 Git 分支/干净度校验，保留原有标准报错信息。
                 await _gitManager.VerifyBranchReadyForDeliveryAsync(detail.Task, cancellationToken).ConfigureAwait(false);
@@ -1069,7 +1309,7 @@ public sealed class TaskExecutionCoordinator
             _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentCandidateFingerprint: null);
         }
 
-        if (!detail.Task.AutoMerge)
+        if (!effectiveAutoMerge)
         {
             string deliveredRef;
             if (_vcsProvider.Capabilities.SupportsLocalCommit && _gitManager is not null)

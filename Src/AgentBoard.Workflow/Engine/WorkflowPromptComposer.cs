@@ -15,6 +15,11 @@ public sealed class WorkflowPromptComposeOptions
     public string? TaskDescription { get; init; }
     public string? TaskBranch { get; init; }
     public string? TaskWorktreePath { get; init; }
+    /// <summary>
+    /// 指示在进入当前步骤之前工单是否已经持有工作区；未指定时回退为 !string.IsNullOrWhiteSpace(TaskWorktreePath)。
+    /// 当发生首次 null → isolated 切换时，显式传入 false 可同时触发 session=fresh 自动升级并在提示词中渲染新建的 TaskWorktreePath。
+    /// </summary>
+    public bool? HadWorktreeBeforeStep { get; init; }
     public bool IsInPlaceWorkspace { get; init; }
 }
 
@@ -138,10 +143,11 @@ public static class WorkflowPromptComposer
         WorkflowTemplateContext ctx = BuildTemplateContext(run, graph, step, options);
 
         // V4 rule: first transition from WorktreePath==null into isolated (non-InPlace) auto-upgrades session to Fresh
+        bool hadWorktreeBefore = options.HadWorktreeBeforeStep ?? !string.IsNullOrWhiteSpace(options.TaskWorktreePath);
         bool autoUpgradeFresh = run.CarrierKind == WorkflowCarrierKind.TaskBound
             && step.Kind == WorkflowStepKind.Agent
             && step.Workspace == WorkflowWorkspaceMode.Isolated
-            && string.IsNullOrWhiteSpace(options.TaskWorktreePath)
+            && !hadWorktreeBefore
             && !options.IsInPlaceWorkspace
             && step.Session != WorkflowSessionMode.Fresh;
 

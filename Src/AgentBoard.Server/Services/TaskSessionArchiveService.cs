@@ -138,7 +138,7 @@ public sealed partial class TaskSessionArchiveService
     {
 
         // 并行拉取各工单外部会话列表与归档同步，避免树形归档时 N+1 串行阻塞。
-        Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)> sessionsByTask =
+        Dictionary<long, List<(string AdapterName, string SessionId)>> sessionsByTask =
             await CollectAllTaskSessionsParallelAsync(targetDetails, cancellationToken).ConfigureAwait(false);
         HashSet<string> succeededKeys =
             await SyncUniqueSessionsParallelAsync(targetDetails, sessionsByTask, archived, actionText, cancellationToken).ConfigureAwait(false);
@@ -149,13 +149,13 @@ public sealed partial class TaskSessionArchiveService
 
         foreach (TaskDetailSnapshot detail in targetDetails)
         {
-            (_, List<string> taskSessionIds) = sessionsByTask[detail.Task.Id];
+            List<(string AdapterName, string SessionId)> taskSessions = sessionsByTask[detail.Task.Id];
             int taskArchivedCount = 0;
             int taskFailedCount = 0;
 
-            foreach (string sessionId in taskSessionIds)
+            foreach ((string adapterName, string sessionId) in taskSessions)
             {
-                string dedupKey = $"{detail.Task.AdapterName}:{sessionId}";
+                string dedupKey = $"{adapterName}:{sessionId}";
                 bool isFirst = uniqueKeys.Add(dedupKey);
                 if (succeededKeys.Contains(dedupKey))
                 {
@@ -174,7 +174,7 @@ public sealed partial class TaskSessionArchiveService
             string taskNote = BuildPerTaskNote(
                 detail.Task.AdapterName,
                 actionText,
-                taskSessionIds,
+                taskSessions.Select(s => s.SessionId).ToList(),
                 taskArchivedCount,
                 taskFailedCount);
             TaskItem updated = _boardService.ArchiveTask(detail.Task.Id, archived, taskNote);
@@ -254,7 +254,7 @@ public sealed partial class TaskSessionArchiveService
     {
         try
         {
-            Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)> sessionsByTask =
+            Dictionary<long, List<(string AdapterName, string SessionId)>> sessionsByTask =
                 await CollectAllTaskSessionsParallelAsync(targetDetails, CancellationToken.None).ConfigureAwait(false);
             HashSet<string> succeededKeys =
                 await SyncUniqueSessionsParallelAsync(targetDetails, sessionsByTask, archived, actionText, CancellationToken.None).ConfigureAwait(false);
@@ -262,9 +262,9 @@ public sealed partial class TaskSessionArchiveService
             HashSet<string> uniqueKeys = new(StringComparer.OrdinalIgnoreCase);
             foreach (TaskDetailSnapshot detail in targetDetails)
             {
-                foreach (string sid in sessionsByTask[detail.Task.Id].SessionIds)
+                foreach ((string adapterName, string sid) in sessionsByTask[detail.Task.Id])
                 {
-                    uniqueKeys.Add($"{detail.Task.AdapterName}:{sid}");
+                    uniqueKeys.Add($"{adapterName}:{sid}");
                 }
             }
 
@@ -284,19 +284,19 @@ public sealed partial class TaskSessionArchiveService
         }
     }
 
-    private async Task<Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)>> CollectAllTaskSessionsParallelAsync(
+    private async Task<Dictionary<long, List<(string AdapterName, string SessionId)>>> CollectAllTaskSessionsParallelAsync(
         List<TaskDetailSnapshot> targetDetails,
         CancellationToken cancellationToken)
     {
         using SemaphoreSlim gate = new(MAX_PARALLEL_ADAPTER_CALLS);
-        Task<(long TaskId, IHarnessAdapter? Adapter, List<string> SessionIds)>[] tasks = targetDetails.Select(async detail =>
+        Task<(long TaskId, List<(string AdapterName, string SessionId)> Sessions)>[] tasks = targetDetails.Select(async detail =>
         {
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                IHarnessAdapter? adapter = TryResolveAdapter(detail.Task.AdapterName);
-                List<string> ids = await CollectTaskSessionIdsAsync(detail, adapter, cancellationToken).ConfigureAwait(false);
-                return (detail.Task.Id, adapter, ids);
+                List<(string AdapterName, string SessionId)> sessions =
+                    await CollectTaskSessionsWithAdaptersAsync(detail, cancellationToken).ConfigureAwait(false);
+                return (detail.Task.Id, sessions);
             }
             finally
             {
@@ -305,12 +305,12 @@ public sealed partial class TaskSessionArchiveService
         }).ToArray();
 
         var results = await Task.WhenAll(tasks).ConfigureAwait(false);
-        return results.ToDictionary(item => item.TaskId, item => (item.Adapter, item.SessionIds));
+        return results.ToDictionary(item => item.TaskId, item => item.Sessions);
     }
 
     private async Task<HashSet<string>> SyncUniqueSessionsParallelAsync(
         List<TaskDetailSnapshot> targetDetails,
-        Dictionary<long, (IHarnessAdapter? Adapter, List<string> SessionIds)> sessionsByTask,
+        Dictionary<long, List<(string AdapterName, string SessionId)>> sessionsByTask,
         bool archived,
         string actionText,
         CancellationToken cancellationToken)
@@ -318,11 +318,14 @@ public sealed partial class TaskSessionArchiveService
         Dictionary<string, (long TaskId, IHarnessAdapter? Adapter, string SessionId)> uniqueTargets = new(StringComparer.OrdinalIgnoreCase);
         foreach (TaskDetailSnapshot detail in targetDetails)
         {
-            (IHarnessAdapter? adapter, List<string> sessionIds) = sessionsByTask[detail.Task.Id];
-            foreach (string sessionId in sessionIds)
+            List<(string AdapterName, string SessionId)> sessions = sessionsByTask[detail.Task.Id];
+            foreach ((string adapterName, string sessionId) in sessions)
             {
-                string dedupKey = $"{detail.Task.AdapterName}:{sessionId}";
-                uniqueTargets.TryAdd(dedupKey, (detail.Task.Id, adapter, sessionId));
+                string dedupKey = $"{adapterName}:{sessionId}";
+                if (!uniqueTargets.ContainsKey(dedupKey))
+                {
+                    uniqueTargets[dedupKey] = (detail.Task.Id, TryResolveAdapter(adapterName), sessionId);
+                }
             }
         }
 
@@ -495,28 +498,68 @@ public sealed partial class TaskSessionArchiveService
         return ordered;
     }
 
-    private async Task<List<string>> CollectTaskSessionIdsAsync(
+    private async Task<List<(string AdapterName, string SessionId)>> CollectTaskSessionsWithAdaptersAsync(
         TaskDetailSnapshot detail,
-        IHarnessAdapter? adapter,
         CancellationToken cancellationToken)
     {
-        List<string> sessionIds = [];
-        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        List<(string AdapterName, string SessionId)> sessions = [];
+        HashSet<string> seenKeys = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> adaptersToQuery = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddSession(string? rawSessionId, string? explicitAdapterName = null)
+        {
+            if (string.IsNullOrWhiteSpace(rawSessionId))
+            {
+                return;
+            }
+
+            string trimmed = rawSessionId.Trim();
+            if (trimmed.StartsWith(SYNTHETIC_BOUND_PREFIX, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            string adapterName = !string.IsNullOrWhiteSpace(explicitAdapterName)
+                ? explicitAdapterName.Trim()
+                : TaskBoardService.ResolveCurrentSessionAdapter(detail.Task, trimmed);
+            string key = $"{adapterName}:{trimmed}";
+            if (seenKeys.Add(key))
+            {
+                sessions.Add((adapterName, trimmed));
+            }
+            adaptersToQuery.Add(adapterName);
+        }
+
+        if (!string.IsNullOrWhiteSpace(detail.Task.AdapterName))
+        {
+            adaptersToQuery.Add(detail.Task.AdapterName.Trim());
+        }
+
+        foreach (TaskSessionRecord rec in detail.Task.SessionRecords)
+        {
+            AddSession(rec.SessionId, rec.AdapterName);
+        }
 
         foreach (string sid in detail.Task.SessionIds)
         {
-            AddValidSessionId(sessionIds, seen, sid);
+            AddSession(sid);
         }
 
-        AddValidSessionId(sessionIds, seen, detail.Task.SessionId);
+        AddSession(detail.Task.SessionId);
 
         foreach (string sid in ExtractSessionIdsFromEvents(detail.Events))
         {
-            AddValidSessionId(sessionIds, seen, sid);
+            AddSession(sid);
         }
 
-        if (adapter is not null && adapter.IsAvailable)
+        foreach (string adapterName in adaptersToQuery.ToList())
         {
+            IHarnessAdapter? adapter = TryResolveAdapter(adapterName);
+            if (adapter is null || !adapter.IsAvailable)
+            {
+                continue;
+            }
+
             try
             {
                 IReadOnlyList<string> discovered = await adapter
@@ -524,16 +567,16 @@ public sealed partial class TaskSessionArchiveService
                     .ConfigureAwait(false);
                 foreach (string sid in discovered)
                 {
-                    AddValidSessionId(sessionIds, seen, sid);
+                    AddSession(sid, adapterName);
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "查询工单 #{TaskId} 的外部关联会话列表失败，将仅使用本地记录", detail.Task.Id);
+                _logger.LogWarning(ex, "查询工单 #{TaskId} 在适配器 {Adapter} 的外部关联会话列表失败，将仅使用本地记录", detail.Task.Id, adapterName);
             }
         }
 
-        return sessionIds;
+        return sessions;
     }
 
     private IHarnessAdapter? TryResolveAdapter(string adapterName)

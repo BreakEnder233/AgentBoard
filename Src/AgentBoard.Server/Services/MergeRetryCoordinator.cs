@@ -259,7 +259,7 @@ public sealed class MergeRetryCoordinator
 
         try
         {
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(TaskBoardService.ResolveCurrentSessionAdapter(task));
             if (!adapter.IsAvailable)
             {
                 return null;

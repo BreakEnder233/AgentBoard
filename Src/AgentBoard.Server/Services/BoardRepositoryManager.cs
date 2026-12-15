@@ -65,6 +65,37 @@ public sealed class BoardRepositoryManager : IHostedService
     public PerformancePlanService? PerformancePlanService => _performancePlanService;
     public SessionLocalWorkflowService SessionLocalWorkflowService => _sessionLocalWorkflowService ?? EnsureSessionLocalWorkflowService();
 
+    public BoardRepositoryContext? FindContextOwningWorkflowRun(string runId)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            return null;
+        }
+
+        List<BoardRepositoryContext> snapshot;
+        lock (_syncRoot)
+        {
+            snapshot = _contexts.Values.ToList();
+        }
+
+        foreach (BoardRepositoryContext ctx in snapshot)
+        {
+            try
+            {
+                if (ctx.WorkflowRunRepository.GetRun(runId) is not null)
+                {
+                    return ctx;
+                }
+            }
+            catch
+            {
+                // 忽略单个仓库只读探查失败，继续查找其余已加载仓库。
+            }
+        }
+
+        return null;
+    }
+
     public void AttachPerformancePlanService(PerformancePlanService performancePlanService)
     {
         _performancePlanService = performancePlanService;
@@ -1294,7 +1325,8 @@ public sealed class BoardRepositoryManager : IHostedService
                 _adapterRegistry,
                 _processRunner,
                 _performancePlanService,
-                _loggerFactory);
+                _loggerFactory,
+                Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"));
 
             lock (_syncRoot)
             {

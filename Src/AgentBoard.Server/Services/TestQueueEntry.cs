@@ -27,6 +27,7 @@ internal sealed class TestQueueEntry
     public IReadOnlyList<StepLabelRule>? StepLabelRules { get; }
     public DateTimeOffset EnqueuedAtUtc { get; }
     public bool IsExternalSlotLease { get; }
+    public bool IsWorkflowManaged { get; }
     public TaskCompletionSource<bool>? SlotGrantedTcs { get; }
     public TaskCompletionSource<TestRunRecord> CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -82,7 +83,8 @@ internal sealed class TestQueueEntry
         bool isExternalSlotLease = false,
         string? testTarget = null,
         bool stepsExpanded = false,
-        IReadOnlyList<StepLabelRule>? stepLabelRules = null)
+        IReadOnlyList<StepLabelRule>? stepLabelRules = null,
+        bool isWorkflowManaged = false)
     {
         RunId = runId;
         SpanRunId = runId;
@@ -100,6 +102,7 @@ internal sealed class TestQueueEntry
         TotalStepCount = steps.Count;
         EnqueuedAtUtc = enqueuedAtUtc;
         IsExternalSlotLease = isExternalSlotLease;
+        IsWorkflowManaged = isWorkflowManaged;
         if (isExternalSlotLease)
         {
             SlotGrantedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);

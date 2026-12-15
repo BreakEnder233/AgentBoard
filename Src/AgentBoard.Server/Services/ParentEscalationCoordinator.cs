@@ -116,8 +116,10 @@ public sealed class ParentEscalationCoordinator
         }
 
         // 场景 2：目标工单处于 Waiting 但无在线 waiter（如服务端重启/长连接断开）收到可唤醒消息 -> 恢复并追发原会话；
+        // 注意：WaitKind=WorkflowApproval 严禁经由消息自动恢复或绕过审批门禁。
         // 场景 3：用户（SenderRole=User）向暂停/挂起中的非终态工单（Blocked/PlanReady/Failed）发送消息 -> 追发原会话提醒处理。
-        bool isOfflineWaitingWake = targetTask.Status == Enum_TaskStatus.Waiting;
+        bool isOfflineWaitingWake = targetTask.Status == Enum_TaskStatus.Waiting
+            && targetTask.WaitKind != Enum_WaitKind.WorkflowApproval;
         bool isUserPokeToPausedTask =
             message.SenderRole == Enum_MessageSenderRole.User &&
             targetTask.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.PlanReady or Enum_TaskStatus.Failed;
@@ -169,6 +171,11 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
+        if (latest.Status == Enum_TaskStatus.Waiting && latest.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            return false;
+        }
+
         if (resumeFromWaiting && latest.Status == Enum_TaskStatus.Waiting)
         {
             _boardService.ResumeFromWaiting(
@@ -191,20 +198,26 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
+        if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            return false;
+        }
+
         string? sessionId = ResolveDesignerSessionId(task);
         if (string.IsNullOrWhiteSpace(sessionId))
         {
             return false;
         }
 
+        string resolvedAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task, sessionId);
         IHarnessAdapter adapter;
         try
         {
-            adapter = _adapterRegistry.Resolve(task.AdapterName);
+            adapter = _adapterRegistry.Resolve(resolvedAdapterName);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "工单 #{TaskId} 适配器 {Adapter} 解析失败，无法追发唤醒消息", task.Id, task.AdapterName);
+            _logger.LogWarning(ex, "工单 #{TaskId} 适配器 {Adapter} 解析失败，无法追发唤醒消息", task.Id, resolvedAdapterName);
             return false;
         }
 
@@ -271,24 +284,41 @@ public sealed class ParentEscalationCoordinator
         string? existingDesignerSessionId = ResolveDesignerSessionId(parent);
         if (!string.IsNullOrWhiteSpace(existingDesignerSessionId))
         {
-            bool sent = await adapter
-                .SendPromptToSessionAsync(existingDesignerSessionId, prompt, cancellationToken)
-                .ConfigureAwait(false);
-            if (sent)
+            string sessionAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(parent, existingDesignerSessionId);
+            IHarnessAdapter? sessionAdapter = adapter;
+            if (!string.Equals(sessionAdapterName, adapter.Name, StringComparison.OrdinalIgnoreCase))
             {
-                _boardService.AppendTaskNotice(
-                    parent.Id,
-                    $"已自动唤醒原设计师会话（{existingDesignerSessionId}）评估子工单 #{escalation.ChildTaskId} 的{FormatKindLabel(escalation.EscalationKind)}。");
-                _boardService.AppendTaskNotice(
-                    escalation.ChildTaskId,
-                    $"已自动通知父单 #{parent.Id} 的原设计师会话进行评估裁决，请等待裁决结果。");
-                _logger.LogInformation(
-                    "已通过 {Adapter} 向父单 #{ParentTaskId} 原设计师会话 {SessionId} 投递仲裁请求（子单 #{ChildTaskId}）",
-                    adapter.Name,
-                    parent.Id,
-                    existingDesignerSessionId,
-                    escalation.ChildTaskId);
-                return true;
+                try
+                {
+                    sessionAdapter = _adapterRegistry.Resolve(sessionAdapterName);
+                }
+                catch
+                {
+                    sessionAdapter = null;
+                }
+            }
+
+            if (sessionAdapter is not null && sessionAdapter.IsAvailable)
+            {
+                bool sent = await sessionAdapter
+                    .SendPromptToSessionAsync(existingDesignerSessionId, prompt, cancellationToken)
+                    .ConfigureAwait(false);
+                if (sent)
+                {
+                    _boardService.AppendTaskNotice(
+                        parent.Id,
+                        $"已自动唤醒原设计师会话（{existingDesignerSessionId}）评估子工单 #{escalation.ChildTaskId} 的{FormatKindLabel(escalation.EscalationKind)}。");
+                    _boardService.AppendTaskNotice(
+                        escalation.ChildTaskId,
+                        $"已自动通知父单 #{parent.Id} 的原设计师会话进行评估裁决，请等待裁决结果。");
+                    _logger.LogInformation(
+                        "已通过 {Adapter} 向父单 #{ParentTaskId} 原设计师会话 {SessionId} 投递仲裁请求（子单 #{ChildTaskId}）",
+                        sessionAdapter.Name,
+                        parent.Id,
+                        existingDesignerSessionId,
+                        escalation.ChildTaskId);
+                    return true;
+                }
             }
         }
 

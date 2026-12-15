@@ -411,6 +411,146 @@ public static class WorkflowApiEndpoints
 
                 return Results.Ok(BoardMcpWorkflowHandler.BuildSanitizedOperationPayload(resolved));
             }));
+
+        app.MapGet("/api/workflows/runs/{runId}/executions/{executionId}/wait", async (
+            string runId,
+            string executionId,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            SessionLocalWorkflowService workflowService) =>
+        {
+            string normalizedRunId = runId.Trim();
+            string normalizedExecId = executionId.Trim();
+
+            try
+            {
+                if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
+                {
+                    string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                    BoardRepositoryContext? ctx = !string.IsNullOrWhiteSpace(repoSelector)
+                        ? repoManager.TryGetContext(repoSelector)
+                        : repoManager.FindContextOwningWorkflowRun(normalizedRunId) ?? repoManager.TryGetContext(null);
+
+                    if (ctx is null)
+                    {
+                        return Results.NotFound(new { error = $"找不到工作流运行 '{normalizedRunId}' 或对应仓库不可用。" });
+                    }
+
+                    WorkflowStepWaitSignal? signal = await ctx.WorkflowCoordinator
+                        .WaitForStepExecutionAsync(normalizedRunId, normalizedExecId, httpContext.RequestAborted)
+                        .ConfigureAwait(false);
+                    return signal is null
+                        ? Results.NotFound(new { error = $"找不到工作流运行 '{normalizedRunId}' 的步骤执行记录 '{normalizedExecId}'。" })
+                        : Results.Ok(signal);
+                }
+
+                if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
+                {
+                    SessionLocalWorkflowRunSnapshot? snapshot = workflowService.GetRunSnapshot(normalizedRunId);
+                    if (snapshot is null)
+                    {
+                        return Results.NotFound(new { error = $"找不到 session_local 工作流运行 '{normalizedRunId}'。" });
+                    }
+
+                    WorkflowStepExecutionRecord? targetExec = snapshot.Executions
+                        .FirstOrDefault(e => string.Equals(e.ExecutionId, normalizedExecId, StringComparison.Ordinal));
+                    if (targetExec is null)
+                    {
+                        return Results.NotFound(new { error = $"找不到步骤执行记录 '{normalizedExecId}'。" });
+                    }
+
+                    WorkflowStepWaitSignal BuildSessionLocalSignal(SessionLocalWorkflowRunSnapshot snap, WorkflowStepExecutionRecord exec)
+                    {
+                        string outcome = snap.Run.Status switch
+                        {
+                            WorkflowRunStatus.Completed => "RUN_COMPLETED",
+                            WorkflowRunStatus.Escalated => "RUN_ESCALATED",
+                            WorkflowRunStatus.Failed => "RUN_FAILED",
+                            WorkflowRunStatus.Cancelled => "RUN_CANCELLED",
+                            WorkflowRunStatus.WaitingApproval => "APPROVAL_WAITING",
+                            _ => exec.Status == WorkflowStepExecutionStatus.Failed ? "STEP_FAILED" : "STEP_COMPLETED"
+                        };
+
+                        return new WorkflowStepWaitSignal
+                        {
+                            Outcome = outcome,
+                            RunId = snap.Run.RunId,
+                            ExecutionId = exec.ExecutionId,
+                            TaskId = snap.Run.TaskId,
+                            RunStatus = snap.Run.Status,
+                            ExecutionStatus = exec.Status,
+                            StepId = exec.StepId,
+                            StepKind = exec.StepKind,
+                            NextStepId = snap.Run.CurrentStepId,
+                            NextExecutionId = snap.Run.CurrentExecutionId,
+                            NextStepKind = !string.IsNullOrWhiteSpace(snap.Run.CurrentStepId)
+                                ? snap.Graph.FindStep(snap.Run.CurrentStepId)?.Kind
+                                : null,
+                            Verdict = exec.Verdict,
+                            Summary = exec.Output?.Summary ?? snap.Run.OutcomeSummary,
+                            Error = exec.Error ?? snap.Run.LastError,
+                            IsTerminal = snap.Run.IsTerminal,
+                            SignaledAtUtc = DateTimeOffset.UtcNow
+                        };
+                    }
+
+                    bool IsStillActive(SessionLocalWorkflowRunSnapshot snap, WorkflowStepExecutionRecord exec) =>
+                        !snap.Run.IsTerminal
+                        && string.Equals(snap.Run.CurrentExecutionId, normalizedExecId, StringComparison.Ordinal)
+                        && !exec.EndedAtUtc.HasValue;
+
+                    if (!IsStillActive(snapshot, targetExec))
+                    {
+                        return Results.Ok(BuildSessionLocalSignal(snapshot, targetExec));
+                    }
+
+                    (Guid subId, var reader) = repoManager.Notifier.Subscribe();
+                    try
+                    {
+                        while (!httpContext.RequestAborted.IsCancellationRequested)
+                        {
+                            SessionLocalWorkflowRunSnapshot? latest = workflowService.GetRunSnapshot(normalizedRunId);
+                            if (latest is null)
+                            {
+                                return Results.NotFound(new { error = $"找不到工作流运行 '{normalizedRunId}'。" });
+                            }
+
+                            WorkflowStepExecutionRecord? latestExec = latest.Executions
+                                .FirstOrDefault(e => string.Equals(e.ExecutionId, normalizedExecId, StringComparison.Ordinal))
+                                ?? targetExec;
+                            if (!IsStillActive(latest, latestExec))
+                            {
+                                return Results.Ok(BuildSessionLocalSignal(latest, latestExec));
+                            }
+
+                            using CancellationTokenSource delayCts = CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted);
+                            delayCts.CancelAfter(TimeSpan.FromSeconds(5));
+                            try
+                            {
+                                await reader.WaitToReadAsync(delayCts.Token).ConfigureAwait(false);
+                                while (reader.TryRead(out _)) { }
+                            }
+                            catch (OperationCanceledException) when (!httpContext.RequestAborted.IsCancellationRequested)
+                            {
+                                // 定时重检
+                            }
+                        }
+
+                        return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+                    }
+                    finally
+                    {
+                        repoManager.Notifier.Unsubscribe(subId);
+                    }
+                }
+
+                return Results.BadRequest(new { error = $"无效的工作流运行 ID '{normalizedRunId}'。" });
+            }
+            catch (OperationCanceledException)
+            {
+                return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+            }
+        });
     }
 
     private static BoardRepositoryContext? ResolveOptionalOrThrowIfExplicitMissing(

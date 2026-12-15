@@ -195,6 +195,22 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                 break;
             }
 
+            // 前置检查：工作流服务端步骤（verify/deliver/步骤流转间隙）不依赖 Agent 会话，严禁误判为孤儿退回排队。
+            if (_boardService.WorkflowStateProbe?.IsServerSideStepActive(task.Id) == true)
+            {
+                _managedIdleSinceUtc.Remove(task.Id);
+                _missingSessionNotifiedTaskIds.Remove(task.Id);
+                _remoteActivityCache.Remove(task.Id);
+                bool waitingVerify = _boardService.WorkflowStateProbe.IsWaitingVerify(task.Id);
+                activities.Add(new SessionActivityStatus
+                {
+                    TaskId = task.Id,
+                    Kind = waitingVerify ? Enum_SessionActivityKind.WaitingTest : Enum_SessionActivityKind.Active,
+                    Detail = waitingVerify ? "工作流托管验证执行中" : "工作流服务端步骤执行中"
+                });
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(task.SessionId))
             {
                 _managedIdleSinceUtc.Remove(task.Id);
@@ -437,6 +453,11 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         DateTimeOffset now = DateTimeOffset.UtcNow;
         foreach (TaskItem waitingTask in _boardService.GetWaitingTasks())
         {
+            if (waitingTask.WaitKind == Enum_WaitKind.WorkflowApproval)
+            {
+                continue;
+            }
+
             if (waitingTask.WaitTimeoutAtUtc.HasValue &&
                 now >= waitingTask.WaitTimeoutAtUtc.Value &&
                 !_collaborationWaitHub.HasActiveWaiter(waitingTask.Id))

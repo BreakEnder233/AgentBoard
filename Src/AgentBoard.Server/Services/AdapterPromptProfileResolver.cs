@@ -40,7 +40,7 @@ public sealed class AdapterPromptProfileResolver
             TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
             if (detail is not null)
             {
-                return ResolveForAdapter(detail.Task.AdapterName);
+                return ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(detail.Task));
             }
         }
 

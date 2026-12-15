@@ -9,6 +9,7 @@ using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
+using AgentBoard.Workflow.Storage;
 using Microsoft.Data.Sqlite;
 
 namespace AgentBoard.Server.Services;
@@ -30,7 +31,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         HarnessAdapterRegistry adapterRegistry,
         IProcessRunner processRunner,
         PerformancePlanService? performancePlanService,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        string? globalWorkflowsRoot = null)
     {
         Registration = registration;
         Config = config;
@@ -50,6 +52,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         SqliteTaskRepository taskRepo = new(databasePath);
         taskRepo.Initialize();
         TaskRepository = taskRepo;
+        SqliteWorkflowRunRepository workflowRunRepo = new(taskRepo);
+        workflowRunRepo.Initialize();
+        WorkflowRunRepository = workflowRunRepo;
         TagRepository = new SqliteTagRepository(databasePath);
         TimelineRepository = new SqliteTaskTimelineRepository(databasePath);
         MessageRepository = new SqliteTaskMessageRepository(databasePath);
@@ -161,6 +166,38 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         WakeHub = new SessionWakeHub(notifier);
         CollaborationWaitHub = new CollaborationWaitHub(BoardService, MessageService, notifier);
         MergeWaitHub = new MergeWaitHub(BoardService, notifier);
+        WorkflowWaitHub = new WorkflowWaitHub(notifier);
+        DeliveryGateService = new TaskDeliveryGateService(
+            BoardService,
+            VcsProvider,
+            GovernanceService,
+            TestQueueService,
+            StorageService);
+        string resolvedGlobalWorkflowsRoot = !string.IsNullOrWhiteSpace(globalWorkflowsRoot)
+            ? globalWorkflowsRoot
+            : Path.Combine(UserBoardConfigStore.ResolveUserHomeDirectory(), "workflows");
+        WorkflowCoordinator = new WorkflowCoordinator(
+            BoardService,
+            WorkflowRunRepository,
+            VcsProvider,
+            adapterRegistry,
+            PromptProfileResolver,
+            DeliveryGateService,
+            WorkflowWaitHub,
+            processRunner,
+            resolvedGlobalWorkflowsRoot,
+            scopedLoggerFactory.CreateLogger<WorkflowCoordinator>(),
+            TestQueueService,
+            GovernanceService,
+            StorageService,
+            TagService,
+            MergeWaitHub);
+        WorkflowStartupRecoveryService = new WorkflowStartupRecoveryService(
+            BoardService,
+            WorkflowRunRepository,
+            WorkflowCoordinator,
+            scopedLoggerFactory.CreateLogger<WorkflowStartupRecoveryService>(),
+            TestQueueService);
         ParentEscalationCoordinator = new ParentEscalationCoordinator(
             BoardService,
             adapterRegistry,
@@ -197,7 +234,10 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             PromptProfileResolver,
             VcsProvider,
             GovernanceService,
-            processRunner);
+            processRunner,
+            DeliveryGateService);
+        Coordinator.AttachWorkflowCoordinator(WorkflowCoordinator);
+        WorkflowCoordinator.AttachTaskCoordinator(Coordinator);
 
         McpDispatcher = new BoardMcpToolDispatcher(
             BoardService,
@@ -271,6 +311,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public BoardLogStore LogStore { get; }
     public BoardRuntimeController RuntimeController { get; }
     public ITaskRepository TaskRepository { get; }
+    public IWorkflowRunRepository WorkflowRunRepository { get; }
     public ITagRepository TagRepository { get; }
     public ITaskTimelineRepository TimelineRepository { get; }
     public ITaskMessageRepository MessageRepository { get; }
@@ -302,6 +343,10 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public SessionWakeHub WakeHub { get; }
     public CollaborationWaitHub CollaborationWaitHub { get; }
     public MergeWaitHub MergeWaitHub { get; }
+    public WorkflowWaitHub WorkflowWaitHub { get; }
+    public TaskDeliveryGateService DeliveryGateService { get; }
+    public WorkflowCoordinator WorkflowCoordinator { get; }
+    public WorkflowStartupRecoveryService WorkflowStartupRecoveryService { get; }
     public ParentEscalationCoordinator ParentEscalationCoordinator { get; }
     public BoardSnapshotPayloadBuilder SnapshotPayloadBuilder { get; }
     public TaskExecutionCoordinator Coordinator { get; }
@@ -327,6 +372,11 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
             _workersStarted = true;
         }
+
+        // 强制顺序：先执行 task_bound 工作流启动期确定性恢复并预热探针，再启动全部后台 Worker。
+        await WorkflowStartupRecoveryService
+            .RecoverBeforeWorkersStartAsync(cancellationToken)
+            .ConfigureAwait(false);
 
         foreach (BackgroundService worker in _workers)
         {
