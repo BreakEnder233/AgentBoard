@@ -172,12 +172,20 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
       }
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "snapshot"] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "sessionLocalBadge"] });
+      if (variables.action === "workflow-approval") {
+        void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun"] });
+        void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowApproval"] });
+      }
       if (selectedTaskId) {
         void queryClient.invalidateQueries({ queryKey: ["agentboard", "taskDetail", selectedTaskId] });
       }
     },
-    onError: (err) => {
+    onError: (err, variables) => {
       setFeedback({ text: err instanceof Error ? err.message : "执行失败", isError: true });
+      if (variables.action === "workflow-approval") {
+        void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun"] });
+        void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowApproval"] });
+      }
     },
   });
 

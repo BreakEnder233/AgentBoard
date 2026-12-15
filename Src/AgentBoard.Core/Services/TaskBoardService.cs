@@ -1931,47 +1931,73 @@ public sealed class TaskBoardService
         {
             TaskItem task = RequireTask(taskId);
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            RecordAssociatedSession(task, task.SessionId);
-            if (!string.IsNullOrWhiteSpace(task.SessionId))
-            {
-                EnsureSessionRecord(task, task.SessionId, task.AdapterName, task.Model, stepId: null, now);
-            }
-
-            task.SessionId = sessionId;
-            task.SessionTitle = sessionTitle;
-            RecordAssociatedSession(task, sessionId);
-            UpsertSessionRecord(
-                task,
-                sessionId,
-                string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim(),
-                string.IsNullOrWhiteSpace(model) ? task.Model : model.Trim(),
-                string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim(),
-                now);
-            if (!string.IsNullOrWhiteSpace(branchName))
-            {
-                task.BranchName = branchName;
-            }
-
-            if (!string.IsNullOrWhiteSpace(worktreePath))
-            {
-                task.WorktreePath = worktreePath;
-            }
-
-            task.UpdatedAtUtc = now;
             _repository.ExecuteInTransaction(() =>
             {
-                _repository.UpdateTask(task);
-                _repository.AppendEvent(
-                    task.Id,
-                    Enum_EventKind.SessionStarted,
-                    $"已拉起会话：{sessionTitle}",
-                    $"SessionId={sessionId}; Worktree={worktreePath ?? "(未分配)"}");
+                ApplyExecutionContextInTransaction(
+                    _repository,
+                    task,
+                    sessionId,
+                    sessionTitle,
+                    branchName,
+                    worktreePath,
+                    adapterName,
+                    model,
+                    stepId,
+                    now);
             });
             updated = task;
         }
 
         _notifier.NotifyChanged($"task_session_started:{updated.Id}");
         return updated;
+    }
+
+    public static void ApplyExecutionContextInTransaction(
+        ITaskRepository repository,
+        TaskItem task,
+        string sessionId,
+        string sessionTitle,
+        string? branchName,
+        string? worktreePath,
+        string? adapterName = null,
+        string? model = null,
+        string? stepId = null,
+        DateTimeOffset? nowUtc = null)
+    {
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        RecordAssociatedSession(task, task.SessionId);
+        if (!string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            EnsureSessionRecord(task, task.SessionId, task.AdapterName, task.Model, stepId: null, now);
+        }
+
+        task.SessionId = sessionId;
+        task.SessionTitle = sessionTitle;
+        RecordAssociatedSession(task, sessionId);
+        UpsertSessionRecord(
+            task,
+            sessionId,
+            string.IsNullOrWhiteSpace(adapterName) ? task.AdapterName : adapterName.Trim(),
+            string.IsNullOrWhiteSpace(model) ? task.Model : model.Trim(),
+            string.IsNullOrWhiteSpace(stepId) ? null : stepId.Trim(),
+            now);
+        if (!string.IsNullOrWhiteSpace(branchName))
+        {
+            task.BranchName = branchName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(worktreePath))
+        {
+            task.WorktreePath = worktreePath;
+        }
+
+        task.UpdatedAtUtc = now;
+        repository.UpdateTask(task);
+        repository.AppendEvent(
+            task.Id,
+            Enum_EventKind.SessionStarted,
+            $"已拉起会话：{sessionTitle}",
+            $"SessionId={sessionId}; Worktree={worktreePath ?? "(未分配)"}");
     }
 
     public TaskItem MarkPlanSubmitted(
@@ -2114,6 +2140,8 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            EnsureNotWorkflowApprovalWaiting(task, "启动开发");
+            EnsureNotActiveWorkflowLegacyLifecycle(task, "启动开发");
             if (!TaskStateMachine.CanStartImplementation(task.Status) && task.Status != Enum_TaskStatus.Running)
             {
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能切换到开发状态。");

@@ -426,6 +426,7 @@ public sealed class BoardMcpToolDispatcher
     private async Task<object> HandleApprovePlanAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        EnsureNotWorkflowManagedForMcp(taskId, "board_approve_plan");
         bool launchNewSession = McpJsonArgReader.GetBool(args, "launchNewSession") ?? true;
         IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
             ? McpJsonArgReader.GetStringList(args, "approvedScopes")
@@ -964,6 +965,7 @@ public sealed class BoardMcpToolDispatcher
     private async Task<object> HandleStartImplementationAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        EnsureNotWorkflowManagedForMcp(taskId, "board_start_implementation");
         IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
             ? McpJsonArgReader.GetStringList(args, "approvedScopes")
             : null;

@@ -1473,29 +1473,53 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 if (sent)
                 {
                     DateTimeOffset now = DateTimeOffset.UtcNow;
-                    _boardService.ExecuteWorkflowTaskTransaction(repo =>
+                    (bool updated, WorkflowRunRecord currentRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
                     {
-                        exec.SessionId = task.SessionId;
-                        exec.AdapterName = targetAdapterName;
-                        exec.Model = effectiveModel;
-                        exec.Status = WorkflowStepExecutionStatus.Running;
-                        _workflowRepository.UpdateStepExecution(exec);
+                        WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
+                        WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
+                        if (latestRun is null
+                            || latestRun.IsTerminal
+                            || latestExec is null
+                            || IsStepExecutionTerminal(latestExec)
+                            || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal))
+                        {
+                            return (false, latestRun ?? run);
+                        }
 
-                        run.SessionId = task.SessionId;
-                        run.AdapterName = targetAdapterName;
-                        run.Model = effectiveModel;
-                        run.UpdatedAtUtc = now;
-                        _workflowRepository.UpdateRun(run);
+                        latestExec.SessionId = task.SessionId;
+                        latestExec.AdapterName = targetAdapterName;
+                        latestExec.Model = effectiveModel;
+                        latestExec.Status = WorkflowStepExecutionStatus.Running;
+                        _workflowRepository.UpdateStepExecution(latestExec);
+
+                        latestRun.SessionId = task.SessionId;
+                        latestRun.AdapterName = targetAdapterName;
+                        latestRun.Model = effectiveModel;
+                        latestRun.UpdatedAtUtc = now;
+                        _workflowRepository.UpdateRun(latestRun);
 
                         repo.AppendEvent(
                             task.Id,
                             Enum_EventKind.SystemNotice,
                             $"工作流步骤 '{step.Id}' 已复用原会话 {task.SessionId}（Adapter={targetAdapterName}）。",
                             $"StepId={step.Id}; SessionId={task.SessionId}");
-                    }, $"workflow_step_dispatched:{taskId}");
+                        return (true, latestRun);
+                    }, r => r.Item1 ? $"workflow_step_dispatched:{taskId}" : null);
 
-                    StateProbe.UpdateFromRun(taskId, run, graph);
-                    return BuildOperationSuccess(run, graph, taskId, composed);
+                    if (updated)
+                    {
+                        StateProbe.UpdateFromRun(taskId, currentRun, graph);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "工作流运行 {RunId} 步骤 '{StepId}'（Exec={ExecId}）在追发原会话期间已终结或步骤已切换，放弃覆盖写回",
+                            run.RunId,
+                            step.Id,
+                            exec.ExecutionId);
+                    }
+
+                    return BuildOperationSuccess(currentRun, graph, taskId, composed);
                 }
             }
 
@@ -1536,34 +1560,75 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             AdapterLaunchResult launched = await LaunchWithTimeoutAsync(adapter, launchRequest, cancellationToken)
                 .ConfigureAwait(false);
 
-            _boardService.BindExecutionContext(
-                task.Id,
-                launched.SessionId,
-                launched.SessionTitle,
-                branchName,
-                worktreePath,
-                adapterName: targetAdapterName,
-                model: effectiveModel,
-                stepId: step.Id);
-
             DateTimeOffset boundAt = DateTimeOffset.UtcNow;
-            _boardService.ExecuteWorkflowTaskTransaction(repo =>
+            (bool updatedAfterLaunch, WorkflowRunRecord currentRunAfterLaunch) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
             {
-                exec.SessionId = launched.SessionId;
-                exec.AdapterName = targetAdapterName;
-                exec.Model = effectiveModel;
-                exec.Status = WorkflowStepExecutionStatus.Running;
-                _workflowRepository.UpdateStepExecution(exec);
+                WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
+                WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
+                TaskItem? latestTask = repo.GetTask(task.Id);
+                if (latestRun is null
+                    || latestRun.IsTerminal
+                    || latestExec is null
+                    || IsStepExecutionTerminal(latestExec)
+                    || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal)
+                    || latestTask is null
+                    || TaskStateMachine.IsTerminal(latestTask.Status))
+                {
+                    return (false, latestRun ?? run);
+                }
 
-                run.SessionId = launched.SessionId;
-                run.AdapterName = targetAdapterName;
-                run.Model = effectiveModel;
-                run.UpdatedAtUtc = boundAt;
-                _workflowRepository.UpdateRun(run);
-            }, $"workflow_step_dispatched:{taskId}");
+                TaskBoardService.ApplyExecutionContextInTransaction(
+                    repo,
+                    latestTask,
+                    launched.SessionId,
+                    launched.SessionTitle,
+                    branchName,
+                    worktreePath,
+                    adapterName: targetAdapterName,
+                    model: effectiveModel,
+                    stepId: step.Id,
+                    nowUtc: boundAt);
 
-            StateProbe.UpdateFromRun(taskId, run, graph);
-            return BuildOperationSuccess(run, graph, taskId, composed);
+                latestExec.SessionId = launched.SessionId;
+                latestExec.AdapterName = targetAdapterName;
+                latestExec.Model = effectiveModel;
+                latestExec.Status = WorkflowStepExecutionStatus.Running;
+                _workflowRepository.UpdateStepExecution(latestExec);
+
+                latestRun.SessionId = launched.SessionId;
+                latestRun.AdapterName = targetAdapterName;
+                latestRun.Model = effectiveModel;
+                latestRun.UpdatedAtUtc = boundAt;
+                _workflowRepository.UpdateRun(latestRun);
+                return (true, latestRun);
+            }, r => r.Item1 ? $"workflow_step_dispatched:{taskId}" : null);
+
+            if (updatedAfterLaunch)
+            {
+                StateProbe.UpdateFromRun(taskId, currentRunAfterLaunch, graph);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "工作流运行 {RunId} 步骤 '{StepId}'（Exec={ExecId}）在拉起新会话期间已终结或步骤已切换，放弃写回并尝试中止孤儿会话 {SessionId}",
+                    run.RunId,
+                    step.Id,
+                    exec.ExecutionId,
+                    launched.SessionId);
+                try
+                {
+                    if (adapter.IsAvailable)
+                    {
+                        await adapter.CancelSessionAsync(launched.SessionId, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception cancelEx)
+                {
+                    _logger.LogWarning(cancelEx, "中止工作流孤儿会话 {SessionId} 时发生异常", launched.SessionId);
+                }
+            }
+
+            return BuildOperationSuccess(currentRunAfterLaunch, graph, taskId, composed);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1701,17 +1766,41 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string? filter = string.IsNullOrWhiteSpace(composed.RenderedFilter) ? null : composed.RenderedFilter.Trim();
         string? testTarget = string.IsNullOrWhiteSpace(composed.RenderedTestTarget) ? null : composed.RenderedTestTarget.Trim();
 
-        // 先落盘 WaitingVerify 状态并更新探针，防止入队瞬间有外部测试请求顶替。
+        // 先落盘 WaitingVerify 状态并更新探针，防止入队瞬间有外部测试请求顶替；
+        // 异步检查工作区/指纹期间若工作流已被取消或步骤已切换，严禁写回旧状态或继续入队测试。
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        (bool enteredWaitingVerify, WorkflowRunRecord currentRunBeforeEnqueue) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
         {
-            run.Status = WorkflowRunStatus.WaitingVerify;
-            run.UpdatedAtUtc = now;
-            exec.Status = WorkflowStepExecutionStatus.WaitingVerify;
-            _workflowRepository.UpdateStepExecution(exec);
-            _workflowRepository.UpdateRun(run);
-        }, $"workflow_waiting_verify:{taskId}");
-        StateProbe.UpdateFromRun(taskId, run, graph);
+            WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
+            WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
+            if (latestRun is null
+                || latestRun.IsTerminal
+                || latestExec is null
+                || IsStepExecutionTerminal(latestExec)
+                || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal))
+            {
+                return (false, latestRun ?? run);
+            }
+
+            latestRun.Status = WorkflowRunStatus.WaitingVerify;
+            latestRun.UpdatedAtUtc = now;
+            latestExec.Status = WorkflowStepExecutionStatus.WaitingVerify;
+            _workflowRepository.UpdateStepExecution(latestExec);
+            _workflowRepository.UpdateRun(latestRun);
+            return (true, latestRun);
+        }, r => r.Item1 ? $"workflow_waiting_verify:{taskId}" : null);
+
+        if (!enteredWaitingVerify)
+        {
+            _logger.LogWarning(
+                "工作流运行 {RunId} 验证步骤 '{StepId}'（Exec={ExecId}）在入队前已终结或步骤已切换，放弃入队托管测试",
+                run.RunId,
+                step.Id,
+                exec.ExecutionId);
+            return BuildOperationSuccess(currentRunBeforeEnqueue, graph, taskId, composed);
+        }
+
+        StateProbe.UpdateFromRun(taskId, currentRunBeforeEnqueue, graph);
 
         TestRunRecord testRun;
         try
@@ -1936,7 +2025,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         if (!string.IsNullOrWhiteSpace(step.WorkingDirectory))
         {
             if (!WorkflowLibraryStore.TryResolveSandboxedPath(workingDir, step.WorkingDirectory, out string? resolvedWorkDir, out string? dirErr)
-                || resolvedWorkDir is null)
+                || resolvedWorkDir is null
+                || !WorkflowLibraryStore.EnsureNoSymlinkEscape(workingDir, resolvedWorkDir, out dirErr))
             {
                 return await AdvanceServerStepAndNotifyAsync(
                     taskId,
@@ -2882,6 +2972,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         return await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
     }
+
+    private static bool IsStepExecutionTerminal(WorkflowStepExecutionRecord exec) =>
+        exec.Status is WorkflowStepExecutionStatus.Completed
+            or WorkflowStepExecutionStatus.Failed
+            or WorkflowStepExecutionStatus.Skipped
+            or WorkflowStepExecutionStatus.Cancelled;
 
     private async Task TryCancelSessionSafeAsync(TaskItem task, string sessionId, CancellationToken cancellationToken)
     {

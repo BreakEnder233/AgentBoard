@@ -869,6 +869,19 @@ public sealed class TaskExecutionCoordinator : IDisposable
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
+        if (detail.Task.Status == Enum_TaskStatus.Waiting && detail.Task.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            throw new InvalidOperationException(
+                $"工单 #{taskId} 当前处于工作流人工审批门禁（Waiting/WorkflowApproval），禁止通过「启动开发」绕过审批。");
+        }
+
+        if (detail.Task.ExecutionMode == Enum_ExecutionMode.Workflow
+            && !string.IsNullOrWhiteSpace(detail.Task.WorkflowRunId))
+        {
+            throw new InvalidOperationException(
+                $"工单 #{taskId} 正由活跃工作流运行 {detail.Task.WorkflowRunId} 编排，禁止直接调用旧生命周期操作「启动开发」。");
+        }
+
         List<string>? resolvedScopes = approvedScopes is not null ? [.. approvedScopes] : null;
         long? planVersionId = null;
         if (_governanceService is not null)

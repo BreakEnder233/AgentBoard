@@ -1103,6 +1103,447 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
         Assert.Equal(1, h.BoardService.GetTaskDetail(task.Id)!.Task.CurrentPlanVersion);
     }
 
+    // 行为: [R2-P0] Running(read_only) 与 Waiting(WorkflowApproval) 活跃工作流工单调用 StartImplementationAsync / MarkImplementationStarted / board_start_implementation / board_approve_plan 均被拒绝且严禁触发 IsolateAsync
+    [Fact]
+    public async Task R2_P0_StartImplementation_And_ApprovePlan_RejectActiveWorkflowAndApprovalWithoutCallingIsolate()
+    {
+        using AuditTestHarness h = new(_tempRoot);
+        string yaml = """
+            schemaVersion: 1
+            id: r2-start-impl-bypass
+            name: R2 StartImplementation 旁路封堵测试
+            kind: workflow
+            entry: draft
+            steps:
+              - id: draft
+                kind: agent
+                workspace: read_only
+                session: reuse
+                prompt: 起草内容
+                next: gate
+              - id: gate
+                kind: approval
+                prompt: 请审批
+                onApprove: done_step
+                onReject: draft
+                maxIterations: 2
+                onMaxIterations: $escalate
+              - id: done_step
+                kind: deliver
+                mode: complete
+                summaryTemplate: 完成
+            """;
+        h.SaveRepoWorkflow("r2-start-impl-bypass", yaml);
+
+        TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "R2-P0 StartImplementation 旁路测试",
+            WorkflowId = "repo:r2-start-impl-bypass",
+            AdapterName = "primary",
+            Model = "model-a",
+            PublishImmediately = true
+        });
+
+        TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        TaskItem runningTask = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Running, runningTask.Status);
+        Assert.Null(runningTask.WorktreePath);
+        Assert.Equal(0, h.VcsProvider.IsolateCallCount);
+
+        // 场景 1：Running(read_only) 活跃工作流 -> 全部 4 条路径拒绝，且严禁调用 IsolateAsync
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.Coordinator.StartImplementationAsync(task.Id, launchNewSession: false, CancellationToken.None));
+        Assert.Throws<InvalidOperationException>(() =>
+            h.BoardService.MarkImplementationStarted(task.Id, "task/bypass", Path.Combine(_tempRoot, "wt-bypass")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CallMcpAsync(h.McpDispatcher, "board_start_implementation", new { taskId = task.Id }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CallMcpAsync(h.McpDispatcher, "board_approve_plan", new { taskId = task.Id }));
+
+        Assert.Equal(0, h.VcsProvider.IsolateCallCount);
+        TaskItem afterRunningAttempts = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Running, afterRunningAttempts.Status);
+        Assert.Null(afterRunningAttempts.WorktreePath);
+
+        // 场景 2：推进至 Waiting(WorkflowApproval) -> 全部 4 条路径拒绝，且严禁调用 IsolateAsync
+        string runId = runningTask.WorkflowRunId!;
+        WorkflowRunRecord run = h.WorkflowRepo.GetRun(runId)!;
+        WorkflowTaskOperationResult adv = await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            Summary = "已起草"
+        }, CancellationToken.None);
+        Assert.True(adv.Succeeded);
+        Assert.Equal(WorkflowRunStatus.WaitingApproval, adv.Run!.Status);
+
+        TaskItem waitingTask = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Waiting, waitingTask.Status);
+        Assert.Equal(Enum_WaitKind.WorkflowApproval, waitingTask.WaitKind);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.Coordinator.StartImplementationAsync(task.Id, launchNewSession: false, CancellationToken.None));
+        Assert.Throws<InvalidOperationException>(() =>
+            h.BoardService.MarkImplementationStarted(task.Id, "task/bypass", Path.Combine(_tempRoot, "wt-bypass")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CallMcpAsync(h.McpDispatcher, "board_start_implementation", new { taskId = task.Id }));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CallMcpAsync(h.McpDispatcher, "board_approve_plan", new { taskId = task.Id }));
+
+        Assert.Equal(0, h.VcsProvider.IsolateCallCount);
+        TaskItem afterWaitingAttempts = h.BoardService.GetTaskDetail(task.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Waiting, afterWaitingAttempts.Status);
+        Assert.Equal(Enum_WaitKind.WorkflowApproval, afterWaitingAttempts.WaitKind);
+        Assert.Null(afterWaitingAttempts.WorktreePath);
+    }
+
+    // 行为: [R2-P1] LaunchWithTimeoutAsync / SendPromptToSessionAsync / StartManagedTestVerifyStepAsync 异步期间若工作流已被取消，绝不写回旧对象复活 Cancelled 终态
+    [Fact]
+    public async Task R2_P1_WorkflowCoordinator_AsyncDispatchAndVerify_DoNotResurrectCancelledRun()
+    {
+        // 1) LaunchWithTimeoutAsync 期间并发取消：不写回 Run/Exec/Task，且尽力中止刚拉起的孤儿会话
+        using (AuditTestHarness h = new(_tempRoot))
+        {
+            string yaml = """
+                schemaVersion: 1
+                id: r2-toctou-launch
+                name: R2 拉起会话取消竞态
+                kind: workflow
+                entry: s1
+                steps:
+                  - id: s1
+                    kind: agent
+                    workspace: read_only
+                    session: fresh
+                    prompt: 启动步骤
+                    next: d1
+                  - id: d1
+                    kind: deliver
+                    mode: complete
+                """;
+            h.SaveRepoWorkflow("r2-toctou-launch", yaml);
+
+            TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+            {
+                Title = "R2-P1 Launch TOCTOU",
+                WorkflowId = "repo:r2-toctou-launch",
+                AdapterName = "primary",
+                Model = "model-a",
+                PublishImmediately = true
+            });
+
+            bool cancelledDuringLaunch = false;
+            h.PrimaryAdapter.OnLaunchSession = (req, launchedId) =>
+            {
+                if (!cancelledDuringLaunch && req.Task.Id == task.Id)
+                {
+                    cancelledDuringLaunch = true;
+                    h.Coordinator.CancelTaskAsync(
+                        task.Id,
+                        Enum_CancelCascadePolicy.DetachDependents,
+                        cleanupWorktree: false,
+                        reason: "并发取消（Launch）",
+                        CancellationToken.None).GetAwaiter().GetResult();
+                }
+            };
+
+            TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+            await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+            Assert.True(cancelledDuringLaunch);
+            TaskItem afterTask = h.BoardService.GetTaskDetail(task.Id)!.Task;
+            Assert.Equal(Enum_TaskStatus.Cancelled, afterTask.Status);
+            Assert.Null(afterTask.SessionId);
+
+            WorkflowRunRecord finalRun = h.WorkflowRepo.GetRun(afterTask.WorkflowRunId!)!;
+            Assert.Equal(WorkflowRunStatus.Cancelled, finalRun.Status);
+            Assert.True(finalRun.IsTerminal);
+            Assert.False(h.WorkflowCoordinator.HasActiveWorkflowRun(task.Id));
+            Assert.Contains("primary-sess-1", h.PrimaryAdapter.CancelledSessionIds);
+        }
+
+        // 2) SendPromptToSessionAsync 复用会话期间并发取消：不覆盖终态 Run/Exec
+        using (AuditTestHarness h = new(_tempRoot))
+        {
+            string yaml = """
+                schemaVersion: 1
+                id: r2-toctou-reuse
+                name: R2 复用会话取消竞态
+                kind: workflow
+                entry: s1
+                steps:
+                  - id: s1
+                    kind: agent
+                    workspace: read_only
+                    session: reuse
+                    prompt: 第一步
+                    next: s2
+                  - id: s2
+                    kind: agent
+                    workspace: read_only
+                    session: reuse
+                    prompt: 第二步
+                    next: d1
+                  - id: d1
+                    kind: deliver
+                    mode: complete
+                """;
+            h.SaveRepoWorkflow("r2-toctou-reuse", yaml);
+
+            TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+            {
+                Title = "R2-P1 SendPrompt TOCTOU",
+                WorkflowId = "repo:r2-toctou-reuse",
+                AdapterName = "primary",
+                Model = "model-a",
+                PublishImmediately = true
+            });
+
+            TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+            await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+            string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+            string token1 = h.WorkflowRepo.GetRun(runId)!.CurrentStepToken!;
+
+            bool cancelledDuringReuse = false;
+            h.PrimaryAdapter.OnSendPrompt = (sessionId, _) =>
+            {
+                if (!cancelledDuringReuse)
+                {
+                    cancelledDuringReuse = true;
+                    h.Coordinator.CancelTaskAsync(
+                        task.Id,
+                        Enum_CancelCascadePolicy.DetachDependents,
+                        cleanupWorktree: false,
+                        reason: "并发取消（Reuse）",
+                        CancellationToken.None).GetAwaiter().GetResult();
+                }
+            };
+
+            await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+            {
+                StepToken = token1,
+                Summary = "第一步完成"
+            }, CancellationToken.None);
+
+            Assert.True(cancelledDuringReuse);
+            WorkflowRunRecord finalRun = h.WorkflowRepo.GetRun(runId)!;
+            Assert.Equal(WorkflowRunStatus.Cancelled, finalRun.Status);
+            Assert.True(finalRun.IsTerminal);
+            Assert.False(h.WorkflowCoordinator.HasActiveWorkflowRun(task.Id));
+            WorkflowStepExecutionRecord? s2Exec = h.WorkflowRepo.GetStepExecutions(runId).LastOrDefault(e => e.StepId == "s2");
+            Assert.NotNull(s2Exec);
+            Assert.NotEqual(WorkflowStepExecutionStatus.Running, s2Exec!.Status);
+            Assert.Equal(WorkflowStepExecutionStatus.Cancelled, s2Exec.Status);
+        }
+
+        // 3) StartManagedTestVerifyStepAsync 异步检查指纹期间并发取消：不写回 WaitingVerify 且不入队托管测试
+        using (AuditTestHarness h = new(_tempRoot, enableTestQueue: true))
+        {
+            string yaml = """
+                schemaVersion: 1
+                id: r2-toctou-verify
+                name: R2 托管测试入队前取消竞态
+                kind: workflow
+                entry: work
+                steps:
+                  - id: work
+                    kind: agent
+                    workspace: isolated
+                    session: reuse
+                    prompt: 实现改动
+                    next: run_tests
+                  - id: run_tests
+                    kind: verify
+                    mode: test_queue
+                    requireCleanCandidate: true
+                    maxIterations: 2
+                    onMaxIterations: $escalate
+                    onPass: d1
+                    onFail: work
+                  - id: d1
+                    kind: deliver
+                    mode: complete
+                """;
+            h.SaveRepoWorkflow("r2-toctou-verify", yaml);
+
+            TaskItem task = h.BoardService.CreateTask(new CreateTaskRequest
+            {
+                Title = "R2-P1 StartManagedTestVerify TOCTOU",
+                WorkflowId = "repo:r2-toctou-verify",
+                AdapterName = "primary",
+                Model = "model-a",
+                PublishImmediately = true
+            });
+
+            TaskItem claimed = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+            await h.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+            string runId = h.BoardService.GetTaskDetail(task.Id)!.Task.WorkflowRunId!;
+            string token1 = h.WorkflowRepo.GetRun(runId)!.CurrentStepToken!;
+
+            bool cancelledDuringVerifyPrecheck = false;
+            h.VcsProvider.OnCaptureCandidate = capturedTask =>
+            {
+                if (!cancelledDuringVerifyPrecheck && capturedTask.Id == task.Id)
+                {
+                    cancelledDuringVerifyPrecheck = true;
+                    h.Coordinator.CancelTaskAsync(
+                        task.Id,
+                        Enum_CancelCascadePolicy.DetachDependents,
+                        cleanupWorktree: false,
+                        reason: "并发取消（VerifyPrecheck）",
+                        CancellationToken.None).GetAwaiter().GetResult();
+                }
+            };
+
+            await h.WorkflowCoordinator.AdvanceFromAgentAsync(runId, new WorkflowAdvanceRequest
+            {
+                StepToken = token1,
+                Summary = "代码就绪"
+            }, CancellationToken.None);
+
+            Assert.True(cancelledDuringVerifyPrecheck);
+            WorkflowRunRecord finalRun = h.WorkflowRepo.GetRun(runId)!;
+            Assert.Equal(WorkflowRunStatus.Cancelled, finalRun.Status);
+            Assert.True(finalRun.IsTerminal);
+            Assert.False(h.WorkflowCoordinator.HasActiveWorkflowRun(task.Id));
+            WorkflowStepExecutionRecord? verifyExec = h.WorkflowRepo.GetStepExecutions(runId).LastOrDefault(e => e.StepId == "run_tests");
+            Assert.NotNull(verifyExec);
+            Assert.NotEqual(WorkflowStepExecutionStatus.WaitingVerify, verifyExec!.Status);
+            Assert.Equal(WorkflowStepExecutionStatus.Cancelled, verifyExec.Status);
+            TestQueueSnapshot queueSnap = h.TestQueueService!.GetSnapshot();
+            Assert.Empty(queueSnap.Running);
+            Assert.Empty(queueSnap.Queued);
+            Assert.Empty(queueSnap.RecentCompleted);
+        }
+    }
+
+    // 行为: [R2-P1] TaskDeliveryGateService.ResolveArtifactContent 拒绝符号链接逃逸与超限产物；ExecuteCommandVerifyStepAsync 拒绝 workingDirectory 符号链接逃逸
+    [Fact]
+    public async Task R2_P1_DeliveryGateArtifactAndCommandVerifyWorkingDir_RejectSymlinkEscapeAndOversizedArtifact()
+    {
+        using AuditTestHarness h = new(_tempRoot, reviewPolicy: Enum_ReviewPolicy.Agent);
+        string outsideDir = Path.Combine(_tempRoot, "r2-outside-secret");
+        Directory.CreateDirectory(outsideDir);
+        File.WriteAllText(Path.Combine(outsideDir, "review.md"), "Verdict: PASS");
+
+        // 1) TaskDeliveryGateService.ResolveArtifactContent：符号链接逃逸 + 超 2MB 产物拒绝
+        string reviewYaml = """
+            schemaVersion: 1
+            id: r2-artifact-sandbox
+            name: R2 桥接产物沙箱校验
+            kind: workflow
+            entry: review_step
+            steps:
+              - id: review_step
+                kind: agent
+                workspace: isolated
+                session: reuse
+                evidenceKind: review
+                governanceBridge: record_review
+                prompt: 审查
+                next: d1
+              - id: d1
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("r2-artifact-sandbox", reviewYaml);
+
+        TaskItem reviewTask = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "R2-P1 桥接产物沙箱测试",
+            WorkflowId = "repo:r2-artifact-sandbox",
+            AdapterName = "primary",
+            Model = "model-a",
+            PublishImmediately = true
+        });
+        TaskItem claimedReview = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimedReview, CancellationToken.None);
+
+        string reviewRunId = h.BoardService.GetTaskDetail(reviewTask.Id)!.Task.WorkflowRunId!;
+        WorkflowRunRecord reviewRun = h.WorkflowRepo.GetRun(reviewRunId)!;
+        string storageDir = h.StorageService.GetTaskStorageDir(reviewTask.Id, createIfMissing: true);
+
+        string storageJunction = Path.Combine(storageDir, "sub");
+        Assert.True(TryCreateDirectoryJunctionOrSymlink(storageJunction, outsideDir), "无法创建测试目录联接");
+
+        InvalidOperationException symlinkEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.WorkflowCoordinator.AdvanceFromAgentAsync(reviewRunId, new WorkflowAdvanceRequest
+            {
+                StepToken = reviewRun.CurrentStepToken!,
+                Summary = "尝试通过联接读取外部评审文件",
+                ArtifactPath = "sub/review.md"
+            }, CancellationToken.None));
+        Assert.Contains("ARTIFACT_SANDBOX_VIOLATION", symlinkEx.Message, StringComparison.Ordinal);
+
+        string hugePath = Path.Combine(storageDir, "huge-review.md");
+        File.WriteAllText(hugePath, new string('X', WorkflowLimits.MaxCheckArtifactBytes + 64));
+        InvalidOperationException sizeEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            h.WorkflowCoordinator.AdvanceFromAgentAsync(reviewRunId, new WorkflowAdvanceRequest
+            {
+                StepToken = reviewRun.CurrentStepToken!,
+                Summary = "尝试读取超限评审文件",
+                ArtifactPath = "huge-review.md"
+            }, CancellationToken.None));
+        Assert.Contains("ARTIFACT_TOO_LARGE", sizeEx.Message, StringComparison.Ordinal);
+
+        // 2) WorkflowCoordinator.ExecuteCommandVerifyStepAsync：workingDirectory 符号链接逃逸返回 WORKING_DIR_SANDBOX_VIOLATION
+        string cmdYaml = """
+            schemaVersion: 1
+            id: r2-cmd-workdir-sandbox
+            name: R2 命令验证工作目录符号链接沙箱
+            kind: workflow
+            entry: run_cmd
+            steps:
+              - id: run_cmd
+                kind: verify
+                mode: command
+                workingDirectory: escaped_dir
+                executable: dotnet
+                args:
+                  - "--version"
+                requireCleanCandidate: true
+                maxIterations: 2
+                onMaxIterations: $escalate
+                onPass: d1
+                onFail: fix_step
+              - id: fix_step
+                kind: agent
+                workspace: isolated
+                session: reuse
+                prompt: 修复
+                next: run_cmd
+              - id: d1
+                kind: deliver
+                mode: complete
+            """;
+        h.SaveRepoWorkflow("r2-cmd-workdir-sandbox", cmdYaml);
+
+        TaskItem cmdTask = h.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "R2-P1 workingDirectory 联接逃逸测试",
+            WorkflowId = "repo:r2-cmd-workdir-sandbox",
+            AdapterName = "primary",
+            Model = "model-a",
+            PublishImmediately = true
+        });
+        VcsWorkspaceLease cmdLease = await h.VcsProvider.IsolateAsync(cmdTask, CancellationToken.None);
+        h.BoardService.BindWorktreeLocation(cmdTask.Id, cmdLease.BranchName, cmdLease.WorkspacePath, cmdLease.BaselineId);
+
+        string worktreeJunction = Path.Combine(cmdLease.WorkspacePath, "escaped_dir");
+        Assert.True(TryCreateDirectoryJunctionOrSymlink(worktreeJunction, outsideDir), "无法创建工作区目录联接");
+
+        TaskItem claimedCmd = h.BoardService.TryClaimNextQueuedTask(h.Coordinator.CanDispatchTask)!;
+        await h.Coordinator.DispatchClaimedTaskAsync(claimedCmd, CancellationToken.None);
+
+        string cmdRunId = h.BoardService.GetTaskDetail(cmdTask.Id)!.Task.WorkflowRunId!;
+        WorkflowRunRecord cmdRun = h.WorkflowRepo.GetRun(cmdRunId)!;
+        Assert.Equal("fix_step", cmdRun.CurrentStepId);
+        WorkflowStepExecutionRecord? cmdExec = h.WorkflowRepo.GetStepExecutions(cmdRunId).FirstOrDefault(e => e.StepId == "run_cmd");
+        Assert.NotNull(cmdExec);
+        Assert.Equal("WORKING_DIR_SANDBOX_VIOLATION", cmdExec!.Error);
+    }
+
     private static bool TryCreateDirectoryJunctionOrSymlink(string linkPath, string targetPath)
     {
         if (OperatingSystem.IsWindows())
@@ -1179,6 +1620,7 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
         public StubAdapter PrimaryAdapter { get; }
         public StubAdapter SecondaryAdapter { get; }
         public HarnessAdapterRegistry AdapterRegistry { get; }
+        public TestExecutionQueueService? TestQueueService { get; }
         public WorkflowCoordinator WorkflowCoordinator { get; }
         public TaskExecutionCoordinator Coordinator { get; }
         public BoardSnapshotPayloadBuilder SnapshotPayloadBuilder { get; }
@@ -1189,7 +1631,8 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
             Enum_ReviewPolicy reviewPolicy = Enum_ReviewPolicy.None,
             bool requireTestBeforeSubmit = false,
             bool usesInPlaceWorkspace = false,
-            int isolateDelayMs = 0)
+            int isolateDelayMs = 0,
+            bool enableTestQueue = false)
         {
             RootDir = Path.Combine(parentTempRoot, $"h-{Guid.NewGuid():N}");
             RepoRoot = Path.Combine(RootDir, "repo");
@@ -1258,7 +1701,18 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
             MergeWaitHub mergeHub = new(BoardService, Notifier);
             WorkflowWaitHub wfWaitHub = new(Notifier);
             AdapterPromptProfileResolver profileResolver = new(AdapterRegistry, BoardService);
-            TaskDeliveryGateService gateService = new(BoardService, VcsProvider, GovernanceService, testQueueService: null, storageService: StorageService);
+            ProcessRunner processRunner = new();
+            if (enableTestQueue)
+            {
+                TestQueueService = new TestExecutionQueueService(
+                    BoardService,
+                    processRunner,
+                    Notifier,
+                    NullLogger<TestExecutionQueueService>.Instance,
+                    vcsProvider: VcsProvider);
+            }
+
+            TaskDeliveryGateService gateService = new(BoardService, VcsProvider, GovernanceService, testQueueService: TestQueueService, storageService: StorageService);
 
             WorkflowCoordinator = new WorkflowCoordinator(
                 BoardService,
@@ -1268,10 +1722,10 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
                 profileResolver,
                 gateService,
                 wfWaitHub,
-                new ProcessRunner(),
+                processRunner,
                 globalWfDir,
                 NullLogger<WorkflowCoordinator>.Instance,
-                testQueueService: null,
+                testQueueService: TestQueueService,
                 governanceService: GovernanceService,
                 storageService: StorageService,
                 tagService: TagService,
@@ -1333,6 +1787,9 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
         private int _seq;
         public List<AdapterLaunchRequest> LaunchedRequests { get; } = [];
         public List<(string SessionId, string Prompt)> SentFollowups { get; } = [];
+        public List<string> CancelledSessionIds { get; } = [];
+        public Action<AdapterLaunchRequest, string>? OnLaunchSession { get; set; }
+        public Action<string, string>? OnSendPrompt { get; set; }
 
         public string Name => name;
         public HarnessCapabilities Capabilities => new() { DisplayName = name };
@@ -1343,6 +1800,7 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
         {
             LaunchedRequests.Add(request);
             string id = $"{name}-sess-{Interlocked.Increment(ref _seq)}";
+            OnLaunchSession?.Invoke(request, id);
             return Task.FromResult(new AdapterLaunchResult
             {
                 SessionId = id,
@@ -1353,13 +1811,18 @@ public sealed class WorkflowAuditR1FixesTests : IDisposable
         public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
         {
             SentFollowups.Add((sessionId, prompt));
+            OnSendPrompt?.Invoke(sessionId, prompt);
             return Task.FromResult(true);
         }
 
         public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken) =>
             Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Running });
 
-        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
+        {
+            CancelledSessionIds.Add(sessionId);
+            return Task.FromResult(true);
+        }
         public Task<bool> ArchiveSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> UnarchiveSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> SetSessionMergedStatusAsync(string sessionId, bool merged, string? commitHash, CancellationToken cancellationToken) => Task.FromResult(true);

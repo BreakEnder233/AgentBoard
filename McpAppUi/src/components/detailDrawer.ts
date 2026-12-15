@@ -97,6 +97,10 @@ function clearWorkflowApprovalCacheForRun(runId: string): void {
       workflowApprovalError.delete(key);
     }
   }
+  const cachedRun = workflowRunCache.get(runId);
+  if (cachedRun && cachedRun.pendingApproval) {
+    workflowRunCache.set(runId, { ...cachedRun, pendingApproval: null });
+  }
 }
 
 export function resetDetailDrawerState(): void {
@@ -1734,7 +1738,7 @@ function renderWorkflowDetailSlot(
   const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
   const approvalCacheKey = runId ? getWorkflowApprovalCacheKey(runId, wfRun) : '';
   const cachedApproval = approvalCacheKey ? workflowApprovalCache.get(approvalCacheKey) : undefined;
-  const pendingApproval = wfRun?.pendingApproval || cachedApproval || null;
+  const pendingApproval = cachedApproval || wfRun?.pendingApproval || null;
   const approvalErr = approvalCacheKey ? workflowApprovalError.get(approvalCacheKey) : undefined;
   const maxSteps = wfRun?.maxTotalSteps || preview?.preview?.maxTotalSteps || 50;
 
@@ -1854,7 +1858,7 @@ function renderWorkflowDetailSlot(
     const resolveApproval = async (approved: boolean) => {
       const currentRun = workflowRunCache.get(runId);
       const currentKey = getWorkflowApprovalCacheKey(runId, currentRun);
-      const latestApproval = currentRun?.pendingApproval || workflowApprovalCache.get(currentKey);
+      const latestApproval = workflowApprovalCache.get(currentKey) || currentRun?.pendingApproval;
       const nonce = latestApproval?.approvalNonce;
       if (!nonce) {
         showToast('尚未获取到审批凭证 (approvalNonce)，请稍候或点击刷新审批凭证');

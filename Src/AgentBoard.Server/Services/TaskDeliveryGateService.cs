@@ -450,10 +450,28 @@ public sealed class TaskDeliveryGateService
             return (trimmed, null);
         }
 
-        if (WorkflowLibraryStore.TryResolveSandboxedPath(storageDir, trimmed, out string? fullPath, out _)
-            && fullPath is not null
-            && File.Exists(fullPath))
+        if (!WorkflowLibraryStore.TryResolveSandboxedPath(storageDir, trimmed, out string? fullPath, out string? pathErr)
+            || fullPath is null)
         {
+            throw new InvalidOperationException(
+                $"[ARTIFACT_SANDBOX_VIOLATION] {pathErr ?? $"产物路径 '{trimmed}' 越出工单存储沙箱目录。"}");
+        }
+
+        if (!WorkflowLibraryStore.EnsureNoSymlinkEscape(storageDir, fullPath, out string? symlinkErr))
+        {
+            throw new InvalidOperationException(
+                $"[ARTIFACT_SANDBOX_VIOLATION] {symlinkErr ?? $"产物路径 '{trimmed}' 包含指向存储目录外部的符号链接或目录联接。"}");
+        }
+
+        if (File.Exists(fullPath))
+        {
+            FileInfo fileInfo = new(fullPath);
+            if (fileInfo.Length > WorkflowLimits.MaxCheckArtifactBytes)
+            {
+                throw new InvalidOperationException(
+                    $"[ARTIFACT_TOO_LARGE] 产物文件 '{trimmed}' 大小（{fileInfo.Length} 字节）超过允许上限（{WorkflowLimits.MaxCheckArtifactBytes} 字节）。");
+            }
+
             try
             {
                 return (trimmed, File.ReadAllText(fullPath));
