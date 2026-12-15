@@ -117,6 +117,129 @@ public sealed class HarnessCapabilitiesAndPromptTests
         }
     }
 
+    // 行为: AgentBoard/父单独立审计轮次提示词按不同Harness生成独立子代理指引并受仓库开关与子单有效性控制
+    [Fact]
+    public void TaskPromptBuilder_ParentAuditRound_EmitsHarnessSpecificGuidanceAndRespectsConfigAndSubtaskFilter()
+    {
+        TaskItem parent = new()
+        {
+            Id = 100,
+            Title = "统筹总单",
+            Description = "重构并验收核心能力",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AutoMerge = false
+        };
+        TaskItem doneSub = new()
+        {
+            Id = 101,
+            ParentTaskId = 100,
+            Title = "子单1",
+            Status = Enum_TaskStatus.Done,
+            MergedCommitHash = "abcdef1234567890",
+            CompletionSummary = "已完成重构",
+            ChangedFiles = ["Src/Core/Engine.cs", "Tests/EngineTests.cs"]
+        };
+        TaskItem cancelledSub = new()
+        {
+            Id = 102,
+            ParentTaskId = 100,
+            Title = "已作废子单",
+            Status = Enum_TaskStatus.Cancelled
+        };
+
+        TaskDetailSnapshot parentDetail = new()
+        {
+            Task = parent,
+            Subtasks = [doneSub, cancelledSub],
+            Prerequisites = [],
+            Dependents = [],
+            Events = [],
+            Attachments = [],
+            Messages = []
+        };
+
+        BoardProjectConfig enabledConfig = new()
+        {
+            RepositoryId = "repo-audit-1",
+            RepositoryName = "AuditRepo",
+            RepositoryRoot = "D:/Workspace/AuditRepo",
+            RequireParentAuditRound = true
+        };
+
+        // 1. 开启开关且存在有效子单时，各 Harness 生成各自独立子代理审计指引、技术债/程序边界审查要求、record_parent_audit 与子单改动文件预览
+        string agPrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.Antigravity);
+        Assert.Contains("父单验收前独立审计轮次", agPrompt);
+        Assert.Contains("清理技术债", agPrompt);
+        Assert.Contains("不干净的程序边界", agPrompt);
+        Assert.Contains("record_parent_audit", agPrompt);
+        Assert.Contains("invoke_subagent", agPrompt);
+        Assert.Contains("Src/Core/Engine.cs", agPrompt);
+
+        foreach (HarnessPromptProfile nonAgProfile in new[]
+        {
+            HarnessPromptProfile.ClaudeCode,
+            HarnessPromptProfile.Codex,
+            HarnessPromptProfile.Paseo,
+            HarnessPromptProfile.Generic
+        })
+        {
+            string prompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: nonAgProfile);
+            Assert.Contains("父单验收前独立审计轮次", prompt);
+            Assert.Contains("record_parent_audit", prompt);
+            Assert.Contains("严禁复用历史轮次的子代理", prompt);
+            Assert.DoesNotContain("invoke_subagent", prompt);
+        }
+
+        string claudePrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.ClaudeCode);
+        Assert.Contains("Claude Code 内置子代理工具", claudePrompt);
+
+        string codexPrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.Codex);
+        Assert.Contains("spawn_agent", codexPrompt);
+
+        string paseoPrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.Paseo);
+        Assert.Contains("create_agent", paseoPrompt);
+
+        // 2. 仓库关闭 RequireParentAuditRound 时，不输出父单独立审计轮次章节
+        BoardProjectConfig disabledConfig = new()
+        {
+            RepositoryId = "repo-audit-1",
+            RepositoryName = "AuditRepo",
+            RepositoryRoot = "D:/Workspace/AuditRepo",
+            RequireParentAuditRound = false
+        };
+        string disabledPrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, disabledConfig, null, null, promptProfile: HarnessPromptProfile.Antigravity);
+        Assert.DoesNotContain("父单验收前独立审计轮次", disabledPrompt);
+        Assert.DoesNotContain("record_parent_audit", disabledPrompt);
+
+        // 3. 普通叶子子单（无子单）与仅含 Cancelled 子单的父单，不输出父单独立审计章节
+        TaskDetailSnapshot leafDetail = new()
+        {
+            Task = doneSub,
+            Subtasks = [],
+            Prerequisites = [],
+            Dependents = [],
+            Events = [],
+            Attachments = [],
+            Messages = []
+        };
+        string leafPrompt = TaskPromptBuilder.BuildInitialPrompt(leafDetail, enabledConfig, "D:/wt/101", "task/t-101", promptProfile: HarnessPromptProfile.Antigravity);
+        Assert.DoesNotContain("父单验收前独立审计轮次", leafPrompt);
+        Assert.DoesNotContain("record_parent_audit", leafPrompt);
+
+        TaskDetailSnapshot cancelledOnlyDetail = new()
+        {
+            Task = parent,
+            Subtasks = [cancelledSub],
+            Prerequisites = [],
+            Dependents = [],
+            Events = [],
+            Attachments = [],
+            Messages = []
+        };
+        string cancelledOnlyPrompt = TaskPromptBuilder.BuildInitialPrompt(cancelledOnlyDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.Antigravity);
+        Assert.DoesNotContain("父单验收前独立审计轮次", cancelledOnlyPrompt);
+    }
+
     private static TaskDetailSnapshot BuildSampleDetail()
     {
         TaskItem task = new()

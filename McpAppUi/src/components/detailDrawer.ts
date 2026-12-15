@@ -14,6 +14,7 @@ import {
   MESSAGE_KIND_LABELS,
   STAGE_COLORS,
   STATUS_LABELS,
+  confirmAction,
   copyTextWithToast,
   describePrecheckOutcome,
   esc,
@@ -334,6 +335,41 @@ function updateDynamicSlots(
     ? workspaceFiles.find(f => f.relativePath.toLowerCase() === t.planDocPath!.toLowerCase())
     : workspaceFiles.find(f => f.role === 'plan');
 
+  const gov = detail.governance;
+  const hasEffectiveSubtasks = (detail.subtasks || []).some(s => s.status !== 'Cancelled');
+  const auditRoundCount = gov?.parentAuditRoundCount ?? 0;
+  const auditPassed = gov?.latestParentAuditVerdict === 'Passed' && !gov?.parentAuditStale;
+  const auditReportPath = gov?.latestParentAuditReportPath || null;
+  const showParentAuditCard = hasEffectiveSubtasks && Boolean(gov?.requireParentAuditRound || auditRoundCount > 0);
+  const parentAuditCardHtml = showParentAuditCard
+    ? `
+      <div class="section">
+        <div class="wt-banner-card ${auditPassed ? 'wt-ready' : 'wt-missing'}">
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:600;font-size:13px;">
+              ${auditPassed
+                ? `✅ 父单独立审计已达成共识（第 ${auditRoundCount} 轮）`
+                : auditRoundCount > 0
+                  ? (gov?.parentAuditStale
+                    ? `⚠️ 第 ${auditRoundCount} 轮独立审计已过期（出现新改动，须派新独立子代理重审）`
+                    : `🔄 第 ${auditRoundCount} 轮独立审计未达成共识（${esc(gov?.latestParentAuditVerdict || 'Pending')}，待修正并重审）`)
+                  : '🛡️ 收尾前需完成独立子代理审计轮次（达成共识前禁止关闭）'}
+            </div>
+            <div class="text-muted mono" style="font-size:11.5px;margin-top:2px;">
+              ${gov?.latestParentAuditorId
+                ? `最新审查：${esc(gov.latestParentAuditorId)}${auditReportPath ? ` · ${esc(auditReportPath)}` : ''}`
+                : '须派遣独立子代理审查完整改动并清理技术债与不干净的程序边界。'}
+            </div>
+          </div>
+          <div class="action-bar">
+            ${auditReportPath ? '<button type="button" class="btn btn-xs" id="detailReadParentAuditBtn">📖 阅读审计报告</button>' : ''}
+            ${!isTerminal && !t.isArchived && !auditPassed ? '<button type="button" class="btn btn-primary btn-xs" id="detailApproveParentAuditBtn">👤 人工确认审计通过</button>' : ''}
+          </div>
+        </div>
+      </div>
+    `
+    : '';
+
   const walkthroughCardHtml = (t.requireWalkthrough || walkthroughFile)
     ? `
       <div class="section">
@@ -462,6 +498,7 @@ function updateDynamicSlots(
 
   document.getElementById('detailSlotInfo')!.innerHTML = `
     ${walkthroughCardHtml}
+    ${parentAuditCardHtml}
     <div class="section">
       <h3>需求描述</h3>
       <div class="desc-box">${esc(t.description || '（无详细描述）')}</div>
@@ -1015,6 +1052,41 @@ function bindDynamicSlotEvents(
       initialTemplate: 'walkthrough',
       onSaved: callbacks.onRefresh
     });
+  }
+  const readParentAuditBtn = document.getElementById('detailReadParentAuditBtn');
+  if (readParentAuditBtn && auditReportPath) {
+    readParentAuditBtn.onclick = () => callbacks.onOpenDocument({
+      taskId: task.id,
+      taskTitle: task.title,
+      relativePath: auditReportPath,
+      mode: 'preview',
+      readOnly: true
+    });
+  }
+  const approveParentAuditBtn = document.getElementById('detailApproveParentAuditBtn') as HTMLButtonElement | null;
+  if (approveParentAuditBtn) {
+    approveParentAuditBtn.onclick = () => {
+      void (async () => {
+        const ok = await confirmAction(
+          `确认由人工签发父单 #${task.id} 的独立审计通过结论吗？（确认后将允许执行收尾关闭）`,
+          { title: '确认父单审计通过', confirmText: '确认通过' }
+        );
+        if (!ok) return;
+        approveParentAuditBtn.disabled = true;
+        try {
+          await transport.recordParentAudit(task.id, {
+            verdict: 'Passed',
+            auditorId: `user:ui-${Date.now()}`,
+            summary: '人工在看板确认父单独立审计通过'
+          });
+          showToast(`已记录父单 #${task.id} 审计通过`);
+          await callbacks.onRefresh();
+        } catch (err) {
+          showToast(`记录父单审计失败：${(err as Error).message}`);
+          approveParentAuditBtn.disabled = false;
+        }
+      })();
+    };
   }
   const readPlanBtn = document.getElementById('detailReadPlanBtn');
   if (readPlanBtn && planFile) {

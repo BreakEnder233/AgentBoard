@@ -76,6 +76,7 @@ export function renderRepoSwitcherPopover(
               ${renderIsolationTag(repo)}
               ${(repo.defaultAllowedScopes?.length ?? 0) > 0 ? `<span class="tag" title="默认允许范围：${esc(repo.defaultAllowedScopes!.join(', '))}">限范围</span>` : ''}
               ${repo.requireWalkthroughByDefault ? '<span class="tag tag-warn" title="该仓库已开启强制 Walkthrough">需WT</span>' : ''}
+              ${repo.requireParentAuditRound === false ? '<span class="tag" title="该仓库已关闭父单独立审计轮次">免审计</span>' : ''}
               ${statusPill}
             </div>
           </div>
@@ -456,6 +457,10 @@ export function createRepoManagerModal(
                 <input type="checkbox" data-mgr-wt-toggle="${esc(repo.id)}" ${repo.requireWalkthroughByDefault ? 'checked' : ''} />
                 <span>强制要求 Walkthrough（关闭工单前必交总结文档，默认关闭）</span>
               </label>
+              <label class="checkbox-inline" style="margin-top:4px;font-size:11.5px;">
+                <input type="checkbox" data-mgr-audit-toggle="${esc(repo.id)}" ${repo.requireParentAuditRound !== false ? 'checked' : ''} />
+                <span>父单收尾前启用独立审计轮次（须派独立子代理循环审查完整改动、清理技术债与程序边界直到共识，默认开启）</span>
+              </label>
               <div class="field-row" style="margin-top:6px;gap:8px;align-items:end;flex-wrap:wrap;">
                 <label class="field" style="flex:1;min-width:140px;font-size:11.5px;">
                   <span>最低审阅策略（ReviewPolicy）</span>
@@ -645,6 +650,25 @@ export function createRepoManagerModal(
         }).catch(err => {
           cb.checked = !enabled;
           showToast(`更新仓库 Walkthrough 开关失败：${(err as Error).message}`);
+        }).finally(() => {
+          cb.disabled = false;
+        });
+      };
+    });
+
+    bodyEl.querySelectorAll<HTMLInputElement>('[data-mgr-audit-toggle]').forEach(cb => {
+      cb.onchange = () => {
+        const repoId = cb.dataset.mgrAuditToggle || '';
+        if (!repoId) return;
+        const enabled = cb.checked;
+        cb.disabled = true;
+        void transport.updateRepositorySettings(repoId, { requireParentAuditRound: enabled }).then(async (res) => {
+          latestRepos = res.repositories || latestRepos;
+          showToast(`已为仓库「${res.repository.name}」${enabled ? '开启' : '关闭'}父单收尾前独立审计轮次`);
+          await callbacks.onUserConfigUpdated();
+        }).catch(err => {
+          cb.checked = !enabled;
+          showToast(`更新父单独立审计开关失败：${(err as Error).message}`);
         }).finally(() => {
           cb.disabled = false;
         });

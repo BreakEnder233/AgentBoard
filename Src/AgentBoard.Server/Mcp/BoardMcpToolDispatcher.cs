@@ -1213,6 +1213,63 @@ public sealed class BoardMcpToolDispatcher
                     reviewerRole: "agent");
             }
 
+            case "record_parent_audit":
+            {
+                string rawVerdict = McpJsonArgReader.RequireString(args, "verdict");
+                Enum_ReviewVerdict verdict = McpJsonArgReader.ParseEnum(rawVerdict, Enum_ReviewVerdict.None);
+                string auditorId = McpJsonArgReader.GetString(args, "auditorId")
+                    ?? McpJsonArgReader.GetString(args, "reviewer")
+                    ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(auditorId))
+                {
+                    throw new ArgumentException("记录父单独立审计轮次必须提供唯一的独立审查子代理标识（auditorId）。");
+                }
+
+                TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                string? parentCandidateFingerprint = null;
+                if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath) && _vcsProvider is not null)
+                {
+                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(snap.Fingerprint))
+                    {
+                        parentCandidateFingerprint = snap.Fingerprint;
+                    }
+                }
+
+                string? summary = McpJsonArgReader.GetString(args, "summary");
+                IReadOnlyList<string>? findings = McpJsonArgReader.HasProperty(args, "findings")
+                    ? McpJsonArgReader.GetStringList(args, "findings")
+                    : null;
+                string? reportPath = McpJsonArgReader.GetString(args, "reportPath");
+                string? reportContent = McpJsonArgReader.GetString(args, "reportContent");
+
+                TaskParentAuditRound round = _governanceService.RecordParentAuditRound(
+                    detail.Task,
+                    detail.Subtasks,
+                    verdict,
+                    auditorId,
+                    auditorRole: "independent_subagent",
+                    parentCandidateFingerprint: parentCandidateFingerprint,
+                    summary: summary,
+                    findings: findings,
+                    reportPath: reportPath,
+                    reportContent: reportContent);
+                string nextStepHint = round.Verdict == Enum_ReviewVerdict.Passed
+                    ? "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并调用 board_complete_task 或 board_submit_for_merge 关闭父单）。"
+                    : $"第 {round.RoundNumber} 轮审计未达成共识（{round.Verdict}）。请由父单修正全部问题，修正后必须派遣全新的独立子代理（不可复用 auditorId='{round.AuditorId}'）重新审查。";
+                return new
+                {
+                    auditRound = round,
+                    round.RoundNumber,
+                    verdict = round.Verdict.ToString(),
+                    consensusReached = round.Verdict == Enum_ReviewVerdict.Passed,
+                    round.AggregateFingerprint,
+                    round.ParentCandidateFingerprint,
+                    nextStepHint
+                };
+            }
+
             case "export_report":
             {
                 if (_reportExportService is null)

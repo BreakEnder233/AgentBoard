@@ -40,6 +40,8 @@ public sealed class BoardProjectConfig
     public bool HasExplicitDefaultAllowedScopes { get; set; }
     [JsonIgnore]
     public bool HasExplicitWorkspaceIsolationMode { get; set; }
+    [JsonIgnore]
+    public bool HasExplicitRequireParentAuditRound { get; set; }
     public string BaseBranch { get; set; } = BoardCoreConsts.DEFAULT_BASE_BRANCH;
     public string RemoteName { get; set; } = BoardCoreConsts.DEFAULT_REMOTE_NAME;
     public Enum_VcsKind VcsKind { get; set; } = Enum_VcsKind.Auto;
@@ -93,6 +95,7 @@ public sealed class BoardProjectConfig
     public bool RequireWaitMergeAfterSubmit { get; set; } = false;
     public bool RequireTestBeforeSubmit { get; set; } = false;
     public bool RequireWalkthroughByDefault { get; set; } = false;
+    public bool RequireParentAuditRound { get; set; } = true;
     public int ContextHydrationMaxTotalBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_TOTAL_BYTES;
     public int ContextHydrationMaxSnippetBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_SNIPPET_BYTES;
     public int ContextHydrationMaxRefs { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_REFS;

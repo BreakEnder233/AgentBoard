@@ -13,6 +13,7 @@ public sealed class AddRepositoryApiRequest
     public bool CreateInitialCommit { get; set; } = true;
     public bool Activate { get; set; } = true;
     public bool? RequireWalkthrough { get; set; }
+    public bool? RequireParentAuditRound { get; set; }
     public Enum_VcsKind? VcsKind { get; set; }
     public Enum_WorkspaceIsolationMode? WorkspaceIsolationMode { get; set; }
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
@@ -26,6 +27,7 @@ public sealed class AddRepositoryApiRequest
 public sealed class UpdateRepositorySettingsApiRequest
 {
     public bool? RequireWalkthrough { get; set; }
+    public bool? RequireParentAuditRound { get; set; }
     public string? Name { get; set; }
     public string? BaseBranch { get; set; }
     public Enum_VcsKind? VcsKind { get; set; }

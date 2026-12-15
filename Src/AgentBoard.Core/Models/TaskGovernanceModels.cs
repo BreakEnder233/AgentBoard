@@ -16,6 +16,12 @@ public sealed class TaskGovernanceSummary
     public Enum_ReviewVerdict LatestReviewVerdict { get; set; } = Enum_ReviewVerdict.None;
     public bool LatestReviewStale { get; set; }
     public bool DeliveredByteVerified { get; set; }
+    public bool RequireParentAuditRound { get; set; }
+    public int ParentAuditRoundCount { get; set; }
+    public Enum_ReviewVerdict LatestParentAuditVerdict { get; set; } = Enum_ReviewVerdict.None;
+    public string? LatestParentAuditorId { get; set; }
+    public string? LatestParentAuditReportPath { get; set; }
+    public bool ParentAuditStale { get; set; }
 }
 
 public sealed class TaskGovernanceDetail
@@ -33,4 +39,9 @@ public sealed class TaskGovernanceDetail
     public IReadOnlyList<TaskReviewRecord> Reviews { get; set; } = [];
     public TaskDeliveredChangeSet? LatestDelivery { get; set; }
     public IReadOnlyList<TaskRoundRecord> Rounds { get; set; } = [];
+    public bool RequireParentAuditRound { get; set; } = true;
+    public TaskParentAuditRound? LatestParentAudit { get; set; }
+    public IReadOnlyList<TaskParentAuditRound> ParentAuditRounds { get; set; } = [];
+    public bool ParentAuditSatisfied { get; set; }
+    public bool ParentAuditStale { get; set; }
 }

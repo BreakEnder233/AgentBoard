@@ -3,6 +3,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Antigravity;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
@@ -527,6 +528,50 @@ public static class BoardApiEndpoints
                     request.Reviewer ?? "user",
                     reviewerRole: "user");
                 return Results.Ok(record);
+            }).ConfigureAwait(false));
+
+        app.MapPost("/api/tasks/{taskId:long}/governance/parent-audit", async (
+            long taskId,
+            RecordParentAuditApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            CancellationToken cancellationToken) =>
+            await ExecuteSafeAsync(async () =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskDetailSnapshot detail = ctx.BoardService.GetTaskDetail(taskId)
+                    ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                string? parentCandidateFingerprint = null;
+                if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
+                {
+                    AgentBoard.Core.Vcs.VcsCandidateSnapshot snap = await ctx.VcsProvider
+                        .CaptureCandidateAsync(detail.Task, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(snap.Fingerprint))
+                    {
+                        parentCandidateFingerprint = snap.Fingerprint;
+                    }
+                }
+
+                string auditorId = string.IsNullOrWhiteSpace(request.AuditorId)
+                    ? $"user:ui-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}"
+                    : request.AuditorId.Trim();
+                TaskParentAuditRound auditRound = ctx.GovernanceService.RecordParentAuditRound(
+                    detail.Task,
+                    detail.Subtasks,
+                    request.Verdict,
+                    auditorId,
+                    auditorRole: "user",
+                    parentCandidateFingerprint: parentCandidateFingerprint,
+                    summary: request.Summary,
+                    findings: request.Findings,
+                    reportPath: request.ReportPath,
+                    reportContent: request.ReportContent);
+                return Results.Ok(new
+                {
+                    auditRound,
+                    consensusReached = auditRound.Verdict == Enum_ReviewVerdict.Passed
+                });
             }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/governance/export-report", (

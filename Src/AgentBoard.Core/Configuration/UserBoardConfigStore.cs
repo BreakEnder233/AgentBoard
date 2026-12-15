@@ -271,7 +271,8 @@ public sealed class UserBoardConfigStore
         List<string>? defaultAllowedScopes = null,
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
-        string? defaultModel = null)
+        string? defaultModel = null,
+        bool? requireParentAuditRound = null)
     {
         string normalizedPath = NormalizeRepositoryPath(repositoryPath);
         lock (_syncRoot)
@@ -301,6 +302,7 @@ public sealed class UserBoardConfigStore
                     DataDirectoryOverride = string.IsNullOrWhiteSpace(dataDirectoryOverride) ? null : dataDirectoryOverride.Trim(),
                     WorktreeRootOverride = string.IsNullOrWhiteSpace(worktreeRootOverride) ? null : worktreeRootOverride.Trim(),
                     RequireWalkthrough = requireWalkthrough,
+                    RequireParentAuditRound = requireParentAuditRound,
                     VcsKind = vcsKind,
                     ScopeEnforcement = scopeEnforcement,
                     ReviewPolicy = reviewPolicy,
@@ -344,6 +346,11 @@ public sealed class UserBoardConfigStore
                 if (requireWalkthrough.HasValue)
                 {
                     existing.RequireWalkthrough = requireWalkthrough.Value;
+                }
+
+                if (requireParentAuditRound.HasValue)
+                {
+                    existing.RequireParentAuditRound = requireParentAuditRound.Value;
                 }
 
                 if (vcsKind.HasValue)
@@ -416,7 +423,8 @@ public sealed class UserBoardConfigStore
         List<string>? defaultAllowedScopes = null,
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
-        string? defaultModel = null)
+        string? defaultModel = null,
+        bool? requireParentAuditRound = null)
     {
         lock (_syncRoot)
         {
@@ -431,6 +439,11 @@ public sealed class UserBoardConfigStore
             if (requireWalkthrough.HasValue)
             {
                 target.RequireWalkthrough = requireWalkthrough.Value;
+            }
+
+            if (requireParentAuditRound.HasValue)
+            {
+                target.RequireParentAuditRound = requireParentAuditRound.Value;
             }
 
             if (!string.IsNullOrWhiteSpace(displayName))
@@ -764,6 +777,7 @@ public sealed class UserBoardConfigStore
             DataDirectoryOverride = source.DataDirectoryOverride,
             WorktreeRootOverride = source.WorktreeRootOverride,
             RequireWalkthrough = source.RequireWalkthrough,
+            RequireParentAuditRound = source.RequireParentAuditRound,
             VcsKind = source.VcsKind,
             ScopeEnforcement = source.ScopeEnforcement,
             ReviewPolicy = source.ReviewPolicy,

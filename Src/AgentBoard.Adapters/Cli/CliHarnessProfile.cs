@@ -1,3 +1,4 @@
+using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Cli;
@@ -17,4 +18,5 @@ public sealed class CliHarnessProfile
     public Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? DynamicModelDiscoverer { get; init; }
     public bool UseGuidSessionId { get; init; }
     public string OpenHintTemplate { get; init; } = string.Empty;
+    public HarnessPromptProfile? PromptProfile { get; init; }
 }

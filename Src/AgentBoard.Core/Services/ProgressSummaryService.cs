@@ -77,8 +77,10 @@ public sealed class ProgressSummaryService
                     ? $"branch:{task.DeliveredBranchHash[..Math.Min(12, task.DeliveredBranchHash.Length)]}"
                     : "pending"));
 
-        List<TaskItem> subtasks = allTasks.Where(t => t.ParentTaskId == taskId && !t.IsArchived).OrderBy(t => t.Id).ToList();
+        List<TaskItem> allSubtasks = allTasks.Where(t => t.ParentTaskId == taskId).OrderBy(t => t.Id).ToList();
+        List<TaskItem> subtasks = allSubtasks.Where(t => !t.IsArchived).ToList();
         ProgressSubtaskRollup? rollup = subtasks.Count > 0 ? BuildSubtaskRollup(subtasks) : null;
+        TaskGovernanceSummary govSummary = _governanceService.BuildCompactSummary(task, liveCandidateFingerprint, allSubtasks);
 
         List<string> recentEventTexts = events
             .TakeLast(5)
@@ -101,7 +103,7 @@ public sealed class ProgressSummaryService
             VerifyStatus = string.IsNullOrWhiteSpace(latestVerifyStatus) ? (latestRound?.TestStatus ?? "none") : latestVerifyStatus,
             DeliveryStatus = deliveryStatus,
             Unresolved = latestRound?.Unresolved.Take(6).Select(u => TruncateChars(u, 80)).ToList() ?? [],
-            NextAction = DetermineNextAction(task, scopeStatus, reviewStatus),
+            NextAction = DetermineNextAction(task, scopeStatus, reviewStatus, govSummary),
             SubtaskRollup = rollup,
             SampleOutOfScope = scopeEval.ExcludedViolations.Concat(scopeEval.OutOfScopeFiles).Take(6).ToList(),
             RecentEvents = recentEventTexts,
@@ -258,12 +260,22 @@ public sealed class ProgressSummaryService
         return Encoding.UTF8.GetByteCount(json);
     }
 
-    private static string DetermineNextAction(TaskItem task, string scopeStatus, string reviewStatus)
+    private static string DetermineNextAction(
+        TaskItem task,
+        string scopeStatus,
+        string reviewStatus,
+        TaskGovernanceSummary? govSummary = null)
     {
         if (task.Status == Enum_TaskStatus.PlanReady) return "审批方案并开工";
         if (task.Status == Enum_TaskStatus.Failed) return "排查失败原因或重试";
         if (scopeStatus == "violation") return "处理范围越界或申请扩范围";
         if (reviewStatus is "stale" or "needschanges" or "blocked") return "针对当前版本重审";
+        if (govSummary is { RequireParentAuditRound: true } &&
+            task.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning &&
+            (govSummary.LatestParentAuditVerdict != Enum_ReviewVerdict.Passed || govSummary.ParentAuditStale))
+        {
+            return "完成父单独立子代理审计轮次并达成共识后再收尾";
+        }
         if (task.Status == Enum_TaskStatus.Done) return "已完成";
         if (task.Status == Enum_TaskStatus.MergeQueued) return "等待合并队列完成";
         return "继续执行或等待推进";

@@ -429,6 +429,22 @@ public sealed class TaskExecutionCoordinator
         string? walkthroughDocPath = null,
         string? walkthroughContent = null)
     {
+        TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
+        if (_governanceService is not null && detail is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+        {
+            string? parentCandidateFingerprint = null;
+            if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
+            {
+                VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(snap.Fingerprint))
+                {
+                    parentCandidateFingerprint = snap.Fingerprint;
+                }
+            }
+
+            _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentCandidateFingerprint);
+        }
+
         // 先校验 Walkthrough（如提供内容则先写入），避免未填 Walkthrough 时多余执行 git 查询。
         string? validatedWalkthrough = _boardService.PrepareAndValidateWalkthroughForClosure(
             taskId,
@@ -444,7 +460,8 @@ public sealed class TaskExecutionCoordinator
             resolvedHash,
             completionSummary,
             autoDetected,
-            validatedWalkthrough);
+            validatedWalkthrough,
+            skipParentAuditValidation: true);
         string hashText = string.IsNullOrWhiteSpace(resolvedHash) ? "-" : resolvedHash[..Math.Min(12, resolvedHash.Length)];
         _mergeWaitHub?.NotifyMerged(
             taskId,
@@ -1039,9 +1056,17 @@ public sealed class TaskExecutionCoordinator
                     ? candidate.ChangedPaths
                     : (preChangedPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase));
                 _governanceService.EnsureScopeAllowedForDelivery(detail.Task, changedForScope, candidate.Fingerprint, notifyParentOnBlock: true);
+                if (TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+                {
+                    _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
+                }
                 _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
                 _governanceService.RecordSubmittedCandidate(detail.Task, candidate, unresolved);
             }
+        }
+        else if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+        {
+            _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, parentCandidateFingerprint: null);
         }
 
         if (!detail.Task.AutoMerge)

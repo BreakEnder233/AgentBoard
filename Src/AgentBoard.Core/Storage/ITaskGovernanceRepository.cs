@@ -25,4 +25,8 @@ public interface ITaskGovernanceRepository
     long InsertOrUpdateRound(TaskRoundRecord round);
     IReadOnlyList<TaskRoundRecord> GetRounds(long taskId);
     TaskRoundRecord? GetLatestRound(long taskId);
+
+    long InsertParentAuditRound(TaskParentAuditRound round);
+    IReadOnlyList<TaskParentAuditRound> GetParentAuditRounds(long taskId);
+    TaskParentAuditRound? GetLatestParentAuditRound(long taskId);
 }

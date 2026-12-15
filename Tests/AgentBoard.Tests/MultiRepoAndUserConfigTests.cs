@@ -604,6 +604,121 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         }
     }
 
+    // 行为: 仓库级RequireParentAuditRound默认开启，支持.agentboard.json与MCP仓库更新覆盖并在重加载后持久化
+    [Fact]
+    public async Task RepoParentAuditRound_DefaultsToEnabled_CanBeConfiguredByProjectFileAndMcpUpdateAndPersists()
+    {
+        string userHome = Path.Combine(_tempRoot, "audit-user-home");
+        string repoAPath = Path.Combine(_tempRoot, "audit-repo-a");
+        string repoBPath = Path.Combine(_tempRoot, "audit-repo-b");
+
+        (BoardRepositoryManager manager, MultiRepoMcpDispatcher mcp) = CreateManagerAndDispatcher(
+            userHome,
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, isAvailable: true));
+        manager.InitializeFromStartup(explicitRepoPath: null);
+
+        BoardRepositorySummary sumA = await manager.AddOrCreateRepositoryAsync(repoAPath, "AuditRepoA", "main", true, true, true, activate: true);
+        BoardRepositorySummary sumB = await manager.AddOrCreateRepositoryAsync(repoBPath, "AuditRepoB", "main", true, true, true, activate: false);
+
+        Assert.True(sumA.RequireParentAuditRound);
+        Assert.True(manager.ResolveRequiredContext(sumA.Id).Config.RequireParentAuditRound);
+
+        JsonSerializerOptions webOpts = new(JsonSerializerDefaults.Web)
+        {
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        };
+        using (JsonDocument boardDoc = JsonDocument.Parse(JsonSerializer.Serialize(manager.BuildBoardPayload(null, sumA.Id), webOpts)))
+        {
+            Assert.True(boardDoc.RootElement.GetProperty("config").GetProperty("requireParentAuditRound").GetBoolean());
+        }
+
+        string disableReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 41,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_manage_repositories",
+                arguments = new
+                {
+                    action = "update",
+                    repoId = sumA.Id,
+                    requireParentAuditRound = false
+                }
+            }
+        });
+        string? disableResp = await mcp.HandleJsonRpcAsync(disableReq, CancellationToken.None);
+        Assert.NotNull(disableResp);
+        using (JsonDocument doc = JsonDocument.Parse(disableResp!))
+        {
+            JsonElement res = doc.RootElement.GetProperty("result");
+            Assert.False(res.GetProperty("isError").GetBoolean());
+            Assert.False(res.GetProperty("structuredContent").GetProperty("repository").GetProperty("requireParentAuditRound").GetBoolean());
+        }
+
+        Assert.False(manager.ResolveRequiredContext(sumA.Id).Config.RequireParentAuditRound);
+        using (JsonDocument boardDocAfter = JsonDocument.Parse(JsonSerializer.Serialize(manager.BuildBoardPayload(null, sumA.Id), webOpts)))
+        {
+            Assert.False(boardDocAfter.RootElement.GetProperty("config").GetProperty("requireParentAuditRound").GetBoolean());
+        }
+
+        // repoB 通过项目配置文件关闭父单独立审计轮次
+        File.WriteAllText(
+            Path.Combine(repoBPath, BoardCoreConsts.DEFAULT_CONFIG_FILE_NAME),
+            """
+            {
+              "requireParentAuditRound": false
+            }
+            """);
+        BoardProjectConfig loadedB = BoardConfigLoader.Load(repoBPath);
+        Assert.True(loadedB.HasExplicitRequireParentAuditRound);
+        Assert.False(loadedB.RequireParentAuditRound);
+
+        foreach (BoardRepositoryContext ctx in manager.GetAllLoadedContexts())
+        {
+            await ctx.DisposeAsync();
+        }
+
+        (BoardRepositoryManager reloadedMgr, MultiRepoMcpDispatcher reloadedMcp) = CreateManagerAndDispatcher(
+            userHome,
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, isAvailable: true));
+        reloadedMgr.InitializeFromStartup(explicitRepoPath: null);
+
+        Assert.False(reloadedMgr.ResolveRequiredContext(sumA.Id).Config.RequireParentAuditRound);
+        Assert.False(reloadedMgr.ResolveRequiredContext(sumB.Id).Config.RequireParentAuditRound);
+
+        // 通过 MCP 将 repoB 重新开启并确认覆写生效
+        string enableBReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 42,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_manage_repositories",
+                arguments = new
+                {
+                    action = "update",
+                    repoId = sumB.Id,
+                    requireParentAuditRound = true
+                }
+            }
+        });
+        string? enableBResp = await reloadedMcp.HandleJsonRpcAsync(enableBReq, CancellationToken.None);
+        Assert.NotNull(enableBResp);
+        using (JsonDocument doc = JsonDocument.Parse(enableBResp!))
+        {
+            Assert.False(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+        }
+        Assert.True(reloadedMgr.ResolveRequiredContext(sumB.Id).Config.RequireParentAuditRound);
+
+        foreach (BoardRepositoryContext ctx in reloadedMgr.GetAllLoadedContexts())
+        {
+            await ctx.DisposeAsync();
+        }
+    }
+
     private sealed class StubHarnessAdapter : IHarnessAdapter
     {
         public StubHarnessAdapter(string name, bool isAvailable)

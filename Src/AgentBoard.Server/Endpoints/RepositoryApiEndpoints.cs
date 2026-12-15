@@ -41,7 +41,8 @@ public static class RepositoryApiEndpoints
                     defaultAllowedScopes: request.DefaultAllowedScopes,
                     workspaceIsolationMode: request.WorkspaceIsolationMode,
                     defaultAdapter: request.DefaultAdapter,
-                    defaultModel: request.DefaultModel).ConfigureAwait(false);
+                    defaultModel: request.DefaultModel,
+                    requireParentAuditRound: request.RequireParentAuditRound).ConfigureAwait(false);
                 return Results.Created($"/api/repos/{summary.Id}", new
                 {
                     repository = summary,
@@ -70,7 +71,8 @@ public static class RepositoryApiEndpoints
                     cancellationToken: cancellationToken,
                     workspaceIsolationMode: request.WorkspaceIsolationMode,
                     defaultAdapter: request.DefaultAdapter,
-                    defaultModel: request.DefaultModel).ConfigureAwait(false);
+                    defaultModel: request.DefaultModel,
+                    requireParentAuditRound: request.RequireParentAuditRound).ConfigureAwait(false);
                 return Results.Ok(new
                 {
                     repository = updated,

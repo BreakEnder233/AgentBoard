@@ -292,6 +292,10 @@ public static class BoardConfigLoader
                 {
                     config.HasExplicitWorkspaceIsolationMode = true;
                 }
+                else if (string.Equals(prop.Name, "requireParentAuditRound", StringComparison.OrdinalIgnoreCase))
+                {
+                    config.HasExplicitRequireParentAuditRound = true;
+                }
             }
         }
         catch

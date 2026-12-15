@@ -445,6 +445,299 @@ public sealed class GovernanceGatesAndLedgerTests : IDisposable
         Assert.True(delivered!.ByteVerified);
     }
 
+    // 行为: 父单验收前必须经独立子代理多轮循环审计直到共识，不可复用历史审查者，新改动使旧审计失效且满足Agent评审策略
+    [Fact]
+    public async Task ParentAuditRound_BlocksClosureUntilConsensus_RejectsReusedAuditor_InvalidatesOnChanges_AndWorksWithMcpAndAgentReview()
+    {
+        (BoardProjectConfig config, TaskBoardService board, TaskGovernanceService gov, TaskExecutionCoordinator coordinator, GitWorkspaceManager gitManager) =
+            await CreateRealGitHarnessAsync(reviewPolicy: Enum_ReviewPolicy.Agent, requireParentAuditRound: true);
+        Assert.True(config.RequireParentAuditRound);
+
+        BoardMcpToolDispatcher mcp = CreateMcpDispatcher(config, board, gov, coordinator, gitManager, out TaskReportExportService reportExport, out ProgressSummaryService progressSvc);
+
+        // 1. 创建统筹父单（PlanOnly）与子单 1
+        TaskItem parent = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "统筹父单-独立审计闭环",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AutoMerge = false,
+            PublishImmediately = false
+        });
+        TaskItem child1 = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "子单1-实现核心逻辑",
+            ParentTaskId = parent.Id,
+            AllowedScopes = ["src/**"],
+            PublishImmediately = true
+        });
+        board.UpdateTask(parent.Id, new UpdateTaskRequest { DependencyIds = [child1.Id] });
+        board.PublishTask(parent.Id);
+
+        // 调度并完成子单 1
+        TaskItem claimedChild1 = board.TryClaimNextQueuedTask(t => t.Id == child1.Id)!;
+        WorktreeLease child1Lease = await gitManager.CreateTaskWorktreeAsync(claimedChild1.Id, CancellationToken.None);
+        board.BindExecutionContext(claimedChild1.Id, "child1-sess", claimedChild1.Title, child1Lease.BranchName, child1Lease.WorktreePath);
+        board.BindWorktreeLocation(claimedChild1.Id, child1Lease.BranchName, child1Lease.WorktreePath, child1Lease.BaseCommitHash);
+        await WriteAndCommitAsync(child1Lease.WorktreePath, "src/a.txt", "child1-change\n", "child1 change");
+        string child1Fp = (await new GitVcsWorkspaceProvider(gitManager, config, _runner).CaptureCandidateAsync(board.GetTaskDetail(claimedChild1.Id)!.Task, CancellationToken.None)).Fingerprint;
+        gov.RecordReview(claimedChild1.Id, Enum_ReviewVerdict.Passed, child1Lease.BaseCommitHash, child1Fp, null, null, "LGTM", null, "reviewer-1", "agent");
+        await coordinator.SubmitTaskDeliverableAsync(claimedChild1.Id, "子单1提交", CancellationToken.None);
+        await coordinator.ProcessMergeAsync(board.GetTaskDetail(claimedChild1.Id)!.Task, CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Done, board.GetTaskDetail(child1.Id)!.Task.Status);
+
+        // 父单解锁并进入 Running（模拟收尾会话）
+        TaskItem claimedParent = board.TryClaimNextQueuedTask(t => t.Id == parent.Id)!;
+        board.BindExecutionContext(parent.Id, "parent-wrapup-sess", $"[#{parent.Id}][收尾] {parent.Title}", null, null);
+        Assert.Contains("审计", progressSvc.BuildProgress(parent.Id).NextAction);
+
+        // 2. 未做独立审计直接调用 board_complete_task 必须被拦截（PARENT_AUDIT_REQUIRED）
+        JsonElement blockedErr = await CallMcpExpectErrorAsync(mcp, "board_complete_task", new
+        {
+            taskId = parent.Id,
+            summary = "试图跳过独立审计收尾"
+        });
+        string blockedText = blockedErr.GetProperty("content")[0].GetProperty("text").GetString()!;
+        using (JsonDocument blockedPayload = JsonDocument.Parse(blockedText))
+        {
+            Assert.Contains("独立子代理审查", blockedPayload.RootElement.GetProperty("error").GetString()!);
+        }
+        GovernanceGateException reqEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            coordinator.CompleteTaskManuallyAsync(parent.Id, null, "试图直接完成", false, CancellationToken.None));
+        Assert.Equal("PARENT_AUDIT_REQUIRED", reqEx.Code);
+
+        // 3. 第 1 轮独立审计发现技术债与边界问题（NeedsChanges）
+        JsonElement round1Res = await CallMcpToolAsync(mcp, "board_manage_governance", new
+        {
+            taskId = parent.Id,
+            action = "record_parent_audit",
+            verdict = "NeedsChanges",
+            auditorId = "auditor-r1",
+            findings = new[] { "存在重复逻辑", "跨层边界需清理" },
+            summary = "第1轮发现技术债与边界问题",
+            reportContent = "# 第1轮独立审计\n- 存在重复逻辑\n- 跨层边界需清理\n"
+        });
+        Assert.Equal(1, round1Res.GetProperty("roundNumber").GetInt32());
+        Assert.False(round1Res.GetProperty("consensusReached").GetBoolean());
+        Assert.Contains(board.GetTaskDetail(parent.Id)!.Events, e => e.Kind == Enum_EventKind.ParentAuditRecorded);
+        Assert.Equal("audit-round-1.md", board.GetTaskDetail(parent.Id)!.Governance!.LatestParentAuditReportPath);
+
+        // 第 1 轮为 NeedsChanges，仍禁止关单（PARENT_AUDIT_NOT_PASSED）
+        GovernanceGateException notPassedEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            coordinator.CompleteTaskManuallyAsync(parent.Id, null, "未复审强关", false, CancellationToken.None));
+        Assert.Equal("PARENT_AUDIT_NOT_PASSED", notPassedEx.Code);
+
+        // 4. 严禁复用历史审查子代理 ID（PARENT_AUDIT_AUDITOR_REUSED）
+        GovernanceGateException reuseEx = Assert.Throws<GovernanceGateException>(() =>
+            gov.RecordParentAuditRound(
+                board.GetTaskDetail(parent.Id)!.Task,
+                board.GetTaskDetail(parent.Id)!.Subtasks,
+                Enum_ReviewVerdict.Passed,
+                auditorId: "auditor-r1",
+                summary: "企图复用旧子代理通过"));
+        Assert.Equal("PARENT_AUDIT_AUDITOR_REUSED", reuseEx.Code);
+
+        // 5. 路径 A：父单派发修复子单完成整改并合入
+        TaskItem fixChild = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "子单2-清理技术债与边界",
+            ParentTaskId = parent.Id,
+            AllowedScopes = ["src/**"],
+            PublishImmediately = true
+        });
+        TaskItem claimedFix = board.TryClaimNextQueuedTask(t => t.Id == fixChild.Id)!;
+        WorktreeLease fixLease = await gitManager.CreateTaskWorktreeAsync(claimedFix.Id, CancellationToken.None);
+        board.BindExecutionContext(claimedFix.Id, "fix-sess", claimedFix.Title, fixLease.BranchName, fixLease.WorktreePath);
+        board.BindWorktreeLocation(claimedFix.Id, fixLease.BranchName, fixLease.WorktreePath, fixLease.BaseCommitHash);
+        await WriteAndCommitAsync(fixLease.WorktreePath, "src/a.txt", "clean-boundary-v2\n", "clean boundary");
+        string fixFp = (await new GitVcsWorkspaceProvider(gitManager, config, _runner).CaptureCandidateAsync(board.GetTaskDetail(claimedFix.Id)!.Task, CancellationToken.None)).Fingerprint;
+        gov.RecordReview(claimedFix.Id, Enum_ReviewVerdict.Passed, fixLease.BaseCommitHash, fixFp, null, null, "LGTM", null, "reviewer-2", "agent");
+        await coordinator.SubmitTaskDeliverableAsync(claimedFix.Id, "清理完成", CancellationToken.None);
+        await coordinator.ProcessMergeAsync(board.GetTaskDetail(claimedFix.Id)!.Task, CancellationToken.None);
+
+        // 6. 派第 2 个全新独立子代理审查，双方达成共识 Passed
+        JsonElement round2Res = await CallMcpToolAsync(mcp, "board_manage_governance", new
+        {
+            taskId = parent.Id,
+            action = "record_parent_audit",
+            verdict = "Passed",
+            auditorId = "auditor-r2",
+            summary = "第2轮独立审查确认技术债与边界已清理，达成共识",
+            reportContent = "# 第2轮独立审计\n结论：Passed\n"
+        });
+        Assert.Equal(2, round2Res.GetProperty("roundNumber").GetInt32());
+        Assert.True(round2Res.GetProperty("consensusReached").GetBoolean());
+        Assert.True(gov.GetGovernanceDetail(parent.Id).ParentAuditSatisfied);
+
+        // 验证导出报告包含父单独立审计轮次记录章节
+        var (reportFile, _) = reportExport.ExportReport(parent.Id);
+        (_, string reportText, _, _, _) = board.Storage.ReadTextDocument(parent.Id, reportFile.RelativePath);
+        Assert.Contains("## 父单独立审计轮次记录", reportText);
+        Assert.Contains("auditor-r1", reportText);
+        Assert.Contains("auditor-r2", reportText);
+
+        // 7. 路径 B：父单开启工作区做收尾修改（新工作区会使第 2 轮共识失效 -> PARENT_AUDIT_STALE）
+        board.UpdateTask(parent.Id, new UpdateTaskRequest { AutoMerge = true });
+        await coordinator.StartImplementationAsync(parent.Id, launchNewSession: false, CancellationToken.None);
+        TaskItem parentInWt = board.GetTaskDetail(parent.Id)!.Task;
+        Assert.False(string.IsNullOrWhiteSpace(parentInWt.WorktreePath));
+        await WriteAndCommitAsync(parentInWt.WorktreePath!, "src/allowed.txt", "parent-polish\n", "parent polish");
+
+        GovernanceGateException staleEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            coordinator.SubmitTaskDeliverableAsync(parent.Id, "未复审工作区新改动", CancellationToken.None));
+        Assert.Equal("PARENT_AUDIT_STALE", staleEx.Code);
+
+        // 8. 派第 3 个全新独立子代理对父单工作区新改动审查通过 -> 直接放行 submit_for_merge（且 ReviewPolicy=Agent 无需重复调 record_review）
+        JsonElement round3Res = await CallMcpToolAsync(mcp, "board_manage_governance", new
+        {
+            taskId = parent.Id,
+            action = "record_parent_audit",
+            verdict = "Passed",
+            auditorId = "auditor-r3",
+            summary = "第3轮审查父单工作区收尾改动通过"
+        });
+        Assert.Equal(3, round3Res.GetProperty("roundNumber").GetInt32());
+        Assert.True(round3Res.GetProperty("consensusReached").GetBoolean());
+
+        JsonElement submitRes = await CallMcpToolAsync(mcp, "board_submit_for_merge", new
+        {
+            taskId = parent.Id,
+            summary = "独立审计全部通过并提交合并"
+        });
+        Assert.Equal("MergeQueued", submitRes.GetProperty("status").GetString());
+        await coordinator.ProcessMergeAsync(board.GetTaskDetail(parent.Id)!.Task, CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Done, board.GetTaskDetail(parent.Id)!.Task.Status);
+
+        // 9. 验证无工作区父单在第 2 轮（无后续改动）后可直接 board_complete_task 完成收尾
+        TaskItem parentSimple = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "统筹父单-无工作区直接收尾",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AutoMerge = false,
+            PublishImmediately = false
+        });
+        TaskItem subSimple = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "子单A",
+            ParentTaskId = parentSimple.Id,
+            PublishImmediately = true
+        });
+        board.UpdateTask(parentSimple.Id, new UpdateTaskRequest { DependencyIds = [subSimple.Id] });
+        board.PublishTask(parentSimple.Id);
+        board.TryClaimNextQueuedTask(t => t.Id == subSimple.Id);
+        board.MarkCompletedManually(subSimple.Id, "subhash-a", "子单A已完成");
+
+        board.TryClaimNextQueuedTask(t => t.Id == parentSimple.Id);
+        await CallMcpToolAsync(mcp, "board_manage_governance", new
+        {
+            taskId = parentSimple.Id,
+            action = "record_parent_audit",
+            verdict = "Passed",
+            auditorId = "auditor-simple-1",
+            summary = "无额外修改，共识通过"
+        });
+        JsonElement completeRes = await CallMcpToolAsync(mcp, "board_complete_task", new
+        {
+            taskId = parentSimple.Id,
+            summary = "审计通过后正式收尾"
+        });
+        Assert.Equal("Done", completeRes.GetProperty("status").GetString());
+    }
+
+    // 行为: 关闭仓库RequireParentAuditRound开关、无子单或仅含已取消子单的工单不受父单独立审计门禁拦截
+    [Fact]
+    public async Task ParentAuditRound_DisabledInRepo_OrNoEffectiveSubtasks_DoesNotBlockClosure()
+    {
+        // 1. 仓库关闭 RequireParentAuditRound 时，带已完成子单的父单可直接完成
+        (BoardProjectConfig cfgOff, TaskBoardService boardOff, _, TaskExecutionCoordinator coordOff, _) =
+            await CreateRealGitHarnessAsync(requireParentAuditRound: false, subDir: "repo-off");
+        Assert.False(cfgOff.RequireParentAuditRound);
+
+        TaskItem parentOff = boardOff.CreateTask(new CreateTaskRequest { Title = "关闭审计的父单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = false });
+        TaskItem subOff = boardOff.CreateTask(new CreateTaskRequest { Title = "子单", ParentTaskId = parentOff.Id, PublishImmediately = true });
+        boardOff.UpdateTask(parentOff.Id, new UpdateTaskRequest { DependencyIds = [subOff.Id] });
+        boardOff.PublishTask(parentOff.Id);
+        boardOff.TryClaimNextQueuedTask(t => t.Id == subOff.Id);
+        boardOff.MarkCompletedManually(subOff.Id, "sub-done", "完成");
+        boardOff.TryClaimNextQueuedTask(t => t.Id == parentOff.Id);
+
+        TaskItem doneParentOff = await coordOff.CompleteTaskManuallyAsync(parentOff.Id, null, "免审计收尾", false, CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Done, doneParentOff.Status);
+
+        // 2. 开启 RequireParentAuditRound 时，无子单与仅有已取消子单的工单同样不被拦截
+        (BoardProjectConfig cfgOn, TaskBoardService boardOn, _, TaskExecutionCoordinator coordOn, _) =
+            await CreateRealGitHarnessAsync(requireParentAuditRound: true, subDir: "repo-on");
+        Assert.True(cfgOn.RequireParentAuditRound);
+
+        TaskItem solo = boardOn.CreateTask(new CreateTaskRequest { Title = "普通单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        boardOn.TryClaimNextQueuedTask(t => t.Id == solo.Id);
+        TaskItem doneSolo = await coordOn.CompleteTaskManuallyAsync(solo.Id, null, "完成", false, CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Done, doneSolo.Status);
+
+        TaskItem cancelledOnlyParent = boardOn.CreateTask(new CreateTaskRequest { Title = "仅取消子单的父单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem cancelledSub = boardOn.CreateTask(new CreateTaskRequest { Title = "被取消子单", ParentTaskId = cancelledOnlyParent.Id, PublishImmediately = true });
+        boardOn.CancelTask(cancelledSub.Id, Enum_CancelCascadePolicy.DetachDependents, "作废");
+        boardOn.TryClaimNextQueuedTask(t => t.Id == cancelledOnlyParent.Id);
+        TaskItem doneParentCancelledSub = await coordOn.CompleteTaskManuallyAsync(cancelledOnlyParent.Id, null, "完成", false, CancellationToken.None);
+        Assert.Equal(Enum_TaskStatus.Done, doneParentCancelledSub.Status);
+    }
+
+    private BoardMcpToolDispatcher CreateMcpDispatcher(
+        BoardProjectConfig config,
+        TaskBoardService board,
+        TaskGovernanceService gov,
+        TaskExecutionCoordinator coordinator,
+        GitWorkspaceManager gitManager,
+        out TaskReportExportService reportExportService,
+        out ProgressSummaryService progressSummaryService)
+    {
+        SqliteTaskRepository taskRepo = new(config.ResolveDatabasePath());
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        reportExportService = new TaskReportExportService(taskRepo, gov, board.Storage);
+        progressSummaryService = new ProgressSummaryService(taskRepo, govRepo, gov);
+        GitVcsWorkspaceProvider vcs = new(gitManager, config, _runner);
+        return new BoardMcpToolDispatcher(
+            board,
+            coordinator,
+            new HarnessAdapterRegistry([]),
+            new SessionWakeHub(new BoardChangeNotifier()),
+            vcsProvider: vcs,
+            governanceService: gov,
+            progressService: progressSummaryService,
+            reportExportService: reportExportService);
+    }
+
+    private static async Task<JsonElement> CallMcpToolAsync(BoardMcpToolDispatcher mcp, string toolName, object arguments)
+    {
+        string? raw = await mcp.HandleJsonRpcAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "tools/call",
+            @params = new { name = toolName, arguments }
+        }), CancellationToken.None);
+        Assert.NotNull(raw);
+        using JsonDocument doc = JsonDocument.Parse(raw!);
+        JsonElement result = doc.RootElement.GetProperty("result");
+        Assert.False(result.GetProperty("isError").GetBoolean(), result.GetProperty("content")[0].GetProperty("text").GetString());
+        return result.GetProperty("structuredContent").Clone();
+    }
+
+    private static async Task<JsonElement> CallMcpExpectErrorAsync(BoardMcpToolDispatcher mcp, string toolName, object arguments)
+    {
+        string? raw = await mcp.HandleJsonRpcAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "tools/call",
+            @params = new { name = toolName, arguments }
+        }), CancellationToken.None);
+        Assert.NotNull(raw);
+        using JsonDocument doc = JsonDocument.Parse(raw!);
+        JsonElement result = doc.RootElement.GetProperty("result");
+        Assert.True(result.GetProperty("isError").GetBoolean());
+        return result.Clone();
+    }
+
     private async Task<(
         BoardProjectConfig Config,
         TaskBoardService Board,
@@ -452,15 +745,18 @@ public sealed class GovernanceGatesAndLedgerTests : IDisposable
         TaskExecutionCoordinator Coordinator,
         GitWorkspaceManager GitManager)> CreateRealGitHarnessAsync(
         bool allowSelfExpand = false,
-        Enum_ReviewPolicy reviewPolicy = Enum_ReviewPolicy.None)
+        Enum_ReviewPolicy reviewPolicy = Enum_ReviewPolicy.None,
+        bool requireParentAuditRound = true,
+        string? subDir = null)
     {
-        string bareDir = Path.Combine(_rootDir, "remote.git");
-        string repoDir = Path.Combine(_rootDir, "repo");
-        string wtRoot = Path.Combine(_rootDir, "wt");
-        string dataDir = Path.Combine(_rootDir, "data");
+        string baseRoot = string.IsNullOrWhiteSpace(subDir) ? _rootDir : CreateDir(Path.Combine(_rootDir, subDir));
+        string bareDir = Path.Combine(baseRoot, "remote.git");
+        string repoDir = Path.Combine(baseRoot, "repo");
+        string wtRoot = Path.Combine(baseRoot, "wt");
+        string dataDir = Path.Combine(baseRoot, "data");
         Directory.CreateDirectory(dataDir);
 
-        await RequireGitAsync(["init", "--bare", "--initial-branch=main", bareDir], _rootDir);
+        await RequireGitAsync(["init", "--bare", "--initial-branch=main", bareDir], baseRoot);
         await RequireGitAsync(["init", "--initial-branch=main"], CreateDir(repoDir));
         await RequireGitAsync(["config", "user.name", "Test User"], repoDir);
         await RequireGitAsync(["config", "user.email", "test@local"], repoDir);
@@ -486,6 +782,7 @@ public sealed class GovernanceGatesAndLedgerTests : IDisposable
             VcsKind = Enum_VcsKind.Git,
             AllowAgentSelfExpandScope = allowSelfExpand,
             ReviewPolicy = reviewPolicy,
+            RequireParentAuditRound = requireParentAuditRound,
             ScopeEnforcement = Enum_ScopeEnforcementMode.EnforceWhenDeclared
         };
 

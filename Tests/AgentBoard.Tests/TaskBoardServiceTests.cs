@@ -179,7 +179,8 @@ public sealed class TaskBoardServiceTests : IDisposable
 
         TaskItem? claimedDone = _service.TryClaimNextQueuedTask(t => t.Id == subDone.Id);
         Assert.Equal(subDone.Id, claimedDone!.Id);
-        _service.MarkCompletedManually(subDone.Id, "done-hash", "已完成", autoDetected: false);
+        // 本用例专注测试父单级联撤销对跨已终结中间层孙单的处理，跳过中层夹具节点的父单审计门禁
+        _service.MarkCompletedManually(subDone.Id, "done-hash", "已完成", autoDetected: false, skipParentAuditValidation: true);
 
         IReadOnlyList<TaskItem> cancelled1 = _service.CancelTask(parent1.Id, Enum_CancelCascadePolicy.KeepDependentsBlocked, "需求取消");
         Assert.Equal(4, cancelled1.Count);

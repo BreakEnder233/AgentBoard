@@ -14,6 +14,7 @@ public sealed class RegisteredRepositoryEntry
     public string? DataDirectoryOverride { get; set; }
     public string? WorktreeRootOverride { get; set; }
     public bool? RequireWalkthrough { get; set; }
+    public bool? RequireParentAuditRound { get; set; }
     public Enum_VcsKind? VcsKind { get; set; }
     public Enum_ScopeEnforcementMode? ScopeEnforcement { get; set; }
     public Enum_ReviewPolicy? ReviewPolicy { get; set; }

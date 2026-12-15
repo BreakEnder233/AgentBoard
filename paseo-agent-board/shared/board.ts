@@ -267,6 +267,7 @@ export const boardRepositorySummarySchema = z.object({
   runningTaskCount: z.number(),
   mergeQueuedCount: z.number(),
   vcsKind: z.string(),
+  requireParentAuditRound: z.boolean().optional(),
 });
 
 export type BoardRepositorySummary = z.infer<typeof boardRepositorySummarySchema>;
@@ -395,6 +396,7 @@ export const boardSnapshotOutputSchema = z.object({
   defaultModel: z.string(),
   autoMergeByDefault: z.boolean(),
   requireWalkthroughByDefault: z.boolean(),
+  requireParentAuditRound: z.boolean(),
   verifyPresets: z.array(z.string()),
   adapters: z.array(boardAdapterSchema),
   modelsByAdapter: z.record(z.string(), z.array(boardModelOptionSchema)),
@@ -701,6 +703,7 @@ export const runBoardActionRpc = defineRpc({
       "cleanup-worktrees",
       "switch-repo",
       "add-repo",
+      "update-repo",
       "remove-repo",
       "update-user-config",
       "update_check",

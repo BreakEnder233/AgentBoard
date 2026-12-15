@@ -716,33 +716,14 @@ public sealed class TaskGovernanceService
         TaskItem task = _taskRepository.GetTask(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
-        string? normalizedReportPath = string.IsNullOrWhiteSpace(reportPath) ? null : reportPath.Trim();
-        string? reportSha256 = null;
-        if (!string.IsNullOrWhiteSpace(reportContent))
-        {
-            string targetRel = !string.IsNullOrWhiteSpace(normalizedReportPath)
-                ? (_storageService.TryNormalizeTaskStoragePath(taskId, normalizedReportPath) ?? "review-report.md")
-                : "review-report.md";
-            _storageService.WriteTextDocument(taskId, targetRel, reportContent, "代码/产物评审报告");
-            normalizedReportPath = targetRel;
-            byte[] bytes = Encoding.UTF8.GetBytes(reportContent);
-            reportSha256 = ComputeBytesSha256(bytes);
-        }
-        else if (!string.IsNullOrWhiteSpace(normalizedReportPath))
-        {
-            string? storageRel = _storageService.TryNormalizeTaskStoragePath(taskId, normalizedReportPath);
-            if (!string.IsNullOrWhiteSpace(storageRel))
-            {
-                string full = TaskAttachmentService.ResolvePathWithinTaskDir(
-                    _storageService.GetTaskStorageDir(taskId, createIfMissing: false),
-                    storageRel);
-                if (File.Exists(full))
-                {
-                    reportSha256 = ComputeFileSha256(full);
-                    normalizedReportPath = storageRel;
-                }
-            }
-        }
+        string? normalizedReportPath;
+        string? reportSha256;
+        (normalizedReportPath, reportSha256) = ResolveAndPersistReportDocument(
+            taskId,
+            reportPath,
+            reportContent,
+            defaultFileName: "review-report.md",
+            caption: "代码/产物评审报告");
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         TaskReviewRecord record = new()
@@ -789,6 +770,16 @@ public sealed class TaskGovernanceService
             return;
         }
 
+        if (_config.ReviewPolicy == Enum_ReviewPolicy.Agent)
+        {
+            TaskParentAuditRound? latestAudit = _govRepository.GetLatestParentAuditRound(task.Id);
+            if (latestAudit is { Verdict: Enum_ReviewVerdict.Passed } &&
+                string.Equals(latestAudit.ParentCandidateFingerprint, currentCandidateFingerprint, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
         TaskReviewRecord? latest = _govRepository.GetLatestReview(task.Id);
         if (latest is null)
         {
@@ -831,6 +822,190 @@ public sealed class TaskGovernanceService
                 $"仓库要求必须由人工签发评审通过结论（RequiredHuman），当前最新评审角色为 {latest.ReviewerRole}。",
                 candidateFingerprint: currentCandidateFingerprint,
                 suggestedActions: ["请在看板界面由人工确认评审通过"]);
+        }
+    }
+
+    public static bool HasEffectiveSubtasks(IEnumerable<TaskItem>? subtasks)
+    {
+        return subtasks?.Any(s => s.Status != Enum_TaskStatus.Cancelled) == true;
+    }
+
+    public static string ComputeParentAuditFingerprint(
+        long parentTaskId,
+        IEnumerable<TaskItem> subtasks,
+        string? parentCandidateFingerprint = null)
+    {
+        StringBuilder sb = new();
+        sb.Append($"parent:{parentTaskId}\n");
+        foreach (TaskItem sub in subtasks
+            .Where(s => s.Status != Enum_TaskStatus.Cancelled)
+            .OrderBy(s => s.Id))
+        {
+            sb.Append($"sub:{sub.Id}|{(int)sub.Status}|{sub.MergedCommitHash ?? string.Empty}|{sub.DeliveredBranchHash ?? string.Empty}\n");
+        }
+
+        string candidatePart = string.IsNullOrWhiteSpace(parentCandidateFingerprint)
+            ? "none"
+            : parentCandidateFingerprint.Trim();
+        sb.Append($"candidate:{candidatePart}");
+        string sha = ComputeBytesSha256(Encoding.UTF8.GetBytes(sb.ToString()));
+        return $"parent-audit:{sha[..32]}";
+    }
+
+    public TaskParentAuditRound RecordParentAuditRound(
+        TaskItem task,
+        IReadOnlyList<TaskItem> subtasks,
+        Enum_ReviewVerdict verdict,
+        string auditorId,
+        string auditorRole = "independent_subagent",
+        string? parentCandidateFingerprint = null,
+        string? summary = null,
+        IReadOnlyList<string>? findings = null,
+        string? reportPath = null,
+        string? reportContent = null)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (verdict == Enum_ReviewVerdict.None)
+        {
+            throw new ArgumentException("父单审计结论不能为 None（请使用 Passed / NeedsChanges / Blocked）。", nameof(verdict));
+        }
+
+        if (string.IsNullOrWhiteSpace(auditorId))
+        {
+            throw new ArgumentException("记录父单独立审计轮次必须提供唯一的独立审查子代理标识（auditorId）。", nameof(auditorId));
+        }
+
+        string trimmedAuditorId = auditorId.Trim();
+        string normalizedRole = string.IsNullOrWhiteSpace(auditorRole) ? "independent_subagent" : auditorRole.Trim();
+        List<string> normalizedFindings = findings?
+            .Where(f => !string.IsNullOrWhiteSpace(f))
+            .Select(f => f.Trim())
+            .ToList() ?? [];
+        string? normalizedSummary = string.IsNullOrWhiteSpace(summary) ? null : summary.Trim();
+
+        if (verdict == Enum_ReviewVerdict.NeedsChanges &&
+            normalizedFindings.Count == 0 &&
+            normalizedSummary is null)
+        {
+            throw new ArgumentException("审计结论为 NeedsChanges 时必须填写发现的问题清单（findings）或整改说明（summary）。", nameof(findings));
+        }
+
+        IReadOnlyList<TaskParentAuditRound> existingRounds = _govRepository.GetParentAuditRounds(task.Id);
+        int nextRound = (existingRounds.Count > 0 ? existingRounds.Max(r => r.RoundNumber) : 0) + 1;
+
+        if (!string.Equals(normalizedRole, "user", StringComparison.OrdinalIgnoreCase) &&
+            existingRounds.Any(r => string.Equals(r.AuditorId, trimmedAuditorId, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new GovernanceGateException(
+                "PARENT_AUDIT_AUDITOR_REUSED",
+                task.Id,
+                $"第 {nextRound} 轮审计不能复用历史轮次的审查子代理标识 '{trimmedAuditorId}'，必须派遣全新的独立子代理重新审查。",
+                suggestedActions: ["派遣全新独立子代理重新审查，并传入本轮唯一的 auditorId"]);
+        }
+
+        string? normalizedCandidateFp = string.IsNullOrWhiteSpace(parentCandidateFingerprint)
+            ? null
+            : parentCandidateFingerprint.Trim();
+        string aggregateFingerprint = ComputeParentAuditFingerprint(task.Id, subtasks, normalizedCandidateFp);
+        (string? normalizedReportPath, string? reportSha256) = ResolveAndPersistReportDocument(
+            task.Id,
+            reportPath,
+            reportContent,
+            defaultFileName: $"audit-round-{nextRound}.md",
+            caption: $"父单第 {nextRound} 轮独立审计报告");
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        TaskParentAuditRound round = new()
+        {
+            TaskId = task.Id,
+            RoundNumber = nextRound,
+            AuditorId = trimmedAuditorId,
+            AuditorRole = normalizedRole,
+            AggregateFingerprint = aggregateFingerprint,
+            ParentCandidateFingerprint = normalizedCandidateFp,
+            Verdict = verdict,
+            Summary = normalizedSummary,
+            Findings = normalizedFindings,
+            ReportPath = normalizedReportPath,
+            ReportSha256 = reportSha256,
+            AuditedAtUtc = now
+        };
+
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            _govRepository.InsertParentAuditRound(round);
+
+            IReadOnlyList<TaskRoundRecord> ledgerRounds = _govRepository.GetRounds(task.Id);
+            int nextLedgerRound = (ledgerRounds.Count > 0 ? ledgerRounds.Max(r => r.RoundNumber) : 0) + 1;
+            _govRepository.InsertOrUpdateRound(new TaskRoundRecord
+            {
+                TaskId = task.Id,
+                RoundNumber = nextLedgerRound,
+                TriggerEvent = "ParentAuditRound",
+                PlanVersion = task.CurrentPlanVersion,
+                ScopeRevision = task.CurrentScopeRevision,
+                CandidateFingerprint = aggregateFingerprint,
+                ReviewVerdict = verdict,
+                Unresolved = normalizedFindings,
+                OpenedAtUtc = now,
+                ClosedAtUtc = now
+            });
+
+            task.UpdatedAtUtc = now;
+            _taskRepository.UpdateTask(task);
+            _taskRepository.AppendEvent(
+                task.Id,
+                Enum_EventKind.ParentAuditRecorded,
+                $"第 {nextRound} 轮父单独立审计：{verdict}（审查子代理：{trimmedAuditorId}，问题数：{normalizedFindings.Count}）",
+                normalizedSummary ?? normalizedReportPath);
+        });
+
+        _notifier.NotifyChanged($"task_parent_audit_recorded:{task.Id}");
+        return round;
+    }
+
+    public void ValidateParentAuditForClosure(
+        TaskItem task,
+        IReadOnlyList<TaskItem> subtasks,
+        string? parentCandidateFingerprint = null)
+    {
+        if (!_config.RequireParentAuditRound || !HasEffectiveSubtasks(subtasks))
+        {
+            return;
+        }
+
+        string currentFingerprint = ComputeParentAuditFingerprint(task.Id, subtasks, parentCandidateFingerprint);
+        TaskParentAuditRound? latest = _govRepository.GetLatestParentAuditRound(task.Id);
+        if (latest is null)
+        {
+            throw new GovernanceGateException(
+                "PARENT_AUDIT_REQUIRED",
+                task.Id,
+                $"仓库已开启父单独立审计轮次（RequireParentAuditRound=true），父工单 #{task.Id} 收尾前必须派遣独立子代理审查完整改动（清理技术债与不干净的程序边界）并达成共识。",
+                candidateFingerprint: currentFingerprint,
+                suggestedActions: [$"派遣独立审查子代理完成审查后，调用 board_manage_governance(action=\"record_parent_audit\", taskId={task.Id}, verdict=\"Passed\", auditorId=\"<唯一ID>\", summary=\"...\")"]);
+        }
+
+        if (latest.Verdict != Enum_ReviewVerdict.Passed)
+        {
+            throw new GovernanceGateException(
+                "PARENT_AUDIT_NOT_PASSED",
+                task.Id,
+                $"父工单 #{task.Id} 第 {latest.RoundNumber} 轮独立审计结论为 {latest.Verdict}（非 Passed），尚未达成共识，禁止收尾。请由父单修正全部问题并派遣新的独立子代理重新审查。",
+                candidateFingerprint: currentFingerprint,
+                suggestedActions: [$"修正问题后派遣新的独立子代理复审，并调用 board_manage_governance(action=\"record_parent_audit\", taskId={task.Id}, verdict=\"Passed\", auditorId=\"<新唯一ID>\", summary=\"...\")"]);
+        }
+
+        if (!string.Equals(latest.AggregateFingerprint, currentFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            string auditedShort = latest.AggregateFingerprint[..Math.Min(18, latest.AggregateFingerprint.Length)];
+            string currentShort = currentFingerprint[..Math.Min(18, currentFingerprint.Length)];
+            throw new GovernanceGateException(
+                "PARENT_AUDIT_STALE",
+                task.Id,
+                $"父工单 #{task.Id} 在第 {latest.RoundNumber} 轮独立审计通过后出现了新的子单交付或父单改动，旧共识已失效（已审计指纹 {auditedShort}，当前指纹 {currentShort}），必须派遣新的独立子代理重新审查直到达成共识。",
+                candidateFingerprint: currentFingerprint,
+                suggestedActions: [$"派遣新的独立子代理重新审查最新改动，并调用 board_manage_governance(action=\"record_parent_audit\", taskId={task.Id}, verdict=\"Passed\", auditorId=\"<新唯一ID>\", summary=\"...\")"]);
         }
     }
 
@@ -1024,6 +1199,14 @@ public sealed class TaskGovernanceService
         IReadOnlyList<TaskReviewRecord> reviews = _govRepository.GetReviews(taskId);
         TaskDeliveredChangeSet? latestDelivery = _govRepository.GetLatestDeliveredChangeSet(taskId);
         IReadOnlyList<TaskRoundRecord> rounds = _govRepository.GetRounds(taskId);
+        IReadOnlyList<TaskParentAuditRound> parentAuditRounds = _govRepository.GetParentAuditRounds(taskId);
+        TaskParentAuditRound? latestParentAudit = parentAuditRounds.FirstOrDefault();
+        List<TaskItem> subtasks = _taskRepository.GetAllTasks().Where(t => t.ParentTaskId == taskId).ToList();
+        bool hasEffectiveSubtasks = HasEffectiveSubtasks(subtasks);
+        bool requireParentAudit = _config.RequireParentAuditRound && hasEffectiveSubtasks;
+        bool parentAuditStale = IsParentAuditStale(task, subtasks, latestParentAudit);
+        bool parentAuditSatisfied = !requireParentAudit ||
+            (latestParentAudit is { Verdict: Enum_ReviewVerdict.Passed } && !parentAuditStale);
 
         return new TaskGovernanceDetail
         {
@@ -1039,11 +1222,19 @@ public sealed class TaskGovernanceService
             LatestReview = reviews.FirstOrDefault(),
             Reviews = reviews,
             LatestDelivery = latestDelivery,
-            Rounds = rounds
+            Rounds = rounds,
+            RequireParentAuditRound = requireParentAudit,
+            LatestParentAudit = latestParentAudit,
+            ParentAuditRounds = parentAuditRounds,
+            ParentAuditSatisfied = parentAuditSatisfied,
+            ParentAuditStale = parentAuditStale
         };
     }
 
-    public TaskGovernanceSummary BuildCompactSummary(TaskItem task, string? currentCandidateFingerprint = null)
+    public TaskGovernanceSummary BuildCompactSummary(
+        TaskItem task,
+        string? currentCandidateFingerprint = null,
+        IReadOnlyList<TaskItem>? subtasks = null)
     {
         TaskReviewRecord? latestReview = _govRepository.GetLatestReview(task.Id);
         bool stale = latestReview is not null &&
@@ -1053,6 +1244,13 @@ public sealed class TaskGovernanceService
         IReadOnlyDictionary<long, int> pendingMap = _govRepository.GetPendingExpandCountsByTask();
         pendingMap.TryGetValue(task.Id, out int pendingCount);
         TaskDeliveredChangeSet? delivery = _govRepository.GetLatestDeliveredChangeSet(task.Id);
+
+        IReadOnlyList<TaskItem> resolvedSubtasks = subtasks
+            ?? _taskRepository.GetAllTasks().Where(t => t.ParentTaskId == task.Id).ToList();
+        bool hasEffectiveSubtasks = HasEffectiveSubtasks(resolvedSubtasks);
+        IReadOnlyList<TaskParentAuditRound> parentAuditRounds = _govRepository.GetParentAuditRounds(task.Id);
+        TaskParentAuditRound? latestParentAudit = parentAuditRounds.FirstOrDefault();
+        bool parentAuditStale = IsParentAuditStale(task, resolvedSubtasks, latestParentAudit, currentCandidateFingerprint);
 
         return new TaskGovernanceSummary
         {
@@ -1064,8 +1262,78 @@ public sealed class TaskGovernanceService
             PendingExpandCount = pendingCount,
             LatestReviewVerdict = task.LatestReviewVerdict,
             LatestReviewStale = stale,
-            DeliveredByteVerified = delivery?.ByteVerified ?? false
+            DeliveredByteVerified = delivery?.ByteVerified ?? false,
+            RequireParentAuditRound = _config.RequireParentAuditRound && hasEffectiveSubtasks,
+            ParentAuditRoundCount = parentAuditRounds.Count,
+            LatestParentAuditVerdict = latestParentAudit?.Verdict ?? Enum_ReviewVerdict.None,
+            LatestParentAuditorId = latestParentAudit?.AuditorId,
+            LatestParentAuditReportPath = latestParentAudit?.ReportPath,
+            ParentAuditStale = parentAuditStale
         };
+    }
+
+    private (string? ReportPath, string? ReportSha256) ResolveAndPersistReportDocument(
+        long taskId,
+        string? reportPath,
+        string? reportContent,
+        string defaultFileName,
+        string caption)
+    {
+        string? normalizedReportPath = string.IsNullOrWhiteSpace(reportPath) ? null : reportPath.Trim();
+        string? reportSha256 = null;
+        if (!string.IsNullOrWhiteSpace(reportContent))
+        {
+            string targetRel = !string.IsNullOrWhiteSpace(normalizedReportPath)
+                ? (_storageService.TryNormalizeTaskStoragePath(taskId, normalizedReportPath) ?? defaultFileName)
+                : defaultFileName;
+            _storageService.WriteTextDocument(taskId, targetRel, reportContent, caption);
+            normalizedReportPath = targetRel;
+            byte[] bytes = Encoding.UTF8.GetBytes(reportContent);
+            reportSha256 = ComputeBytesSha256(bytes);
+        }
+        else if (!string.IsNullOrWhiteSpace(normalizedReportPath))
+        {
+            string? storageRel = _storageService.TryNormalizeTaskStoragePath(taskId, normalizedReportPath);
+            if (!string.IsNullOrWhiteSpace(storageRel))
+            {
+                string full = TaskAttachmentService.ResolvePathWithinTaskDir(
+                    _storageService.GetTaskStorageDir(taskId, createIfMissing: false),
+                    storageRel);
+                if (File.Exists(full))
+                {
+                    reportSha256 = ComputeFileSha256(full);
+                    normalizedReportPath = storageRel;
+                }
+            }
+        }
+
+        return (normalizedReportPath, reportSha256);
+    }
+
+    private static bool IsParentAuditStale(
+        TaskItem task,
+        IReadOnlyList<TaskItem> subtasks,
+        TaskParentAuditRound? latestAudit,
+        string? currentCandidateFingerprint = null)
+    {
+        if (latestAudit is null)
+        {
+            return false;
+        }
+
+        if (currentCandidateFingerprint is null && !string.IsNullOrWhiteSpace(task.WorktreePath))
+        {
+            if (string.IsNullOrWhiteSpace(latestAudit.ParentCandidateFingerprint))
+            {
+                return true;
+            }
+
+            string subtaskCheckFp = ComputeParentAuditFingerprint(task.Id, subtasks, latestAudit.ParentCandidateFingerprint);
+            return !string.Equals(latestAudit.AggregateFingerprint, subtaskCheckFp, StringComparison.OrdinalIgnoreCase);
+        }
+
+        string expectedFp = ComputeParentAuditFingerprint(task.Id, subtasks, currentCandidateFingerprint);
+        return !string.Equals(latestAudit.AggregateFingerprint, expectedFp, StringComparison.OrdinalIgnoreCase);
     }
 
     private void UpdateLatestRoundOutOfScopeCount(TaskItem task, int count, string? candidateFingerprint)

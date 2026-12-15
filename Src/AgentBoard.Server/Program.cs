@@ -271,7 +271,8 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverClaudeCodeModelsAsync(cancellationToken: ct),
         UseGuidSessionId = true,
-        OpenHintTemplate = "claude --resume {sessionId}"
+        OpenHintTemplate = "claude --resume {sessionId}",
+        PromptProfile = AgentBoard.Adapters.Models.HarnessPromptProfile.ClaudeCode
     }));
 
 builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
@@ -287,7 +288,8 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         ModelFlagInsertIndex = 1,
         BuiltInModels = CliModelDiscovery.BuildCodexBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverCodexModelsAsync(cancellationToken: ct),
-        OpenHintTemplate = "codex resume {sessionId}"
+        OpenHintTemplate = "codex resume {sessionId}",
+        PromptProfile = AgentBoard.Adapters.Models.HarnessPromptProfile.Codex
     }));
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();

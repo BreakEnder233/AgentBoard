@@ -931,7 +931,22 @@ export function RepoManagerPanel({
                 {repo.path} · 活跃 {repo.activeTaskCount} / 运行 {repo.runningTaskCount}
               </Text>
             </View>
-            <View style={{ flexDirection: "row", gap: 6 }}>
+            <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+              <ChipButton
+                label={`父单审计: ${repo.requireParentAuditRound !== false ? "开" : "关"}`}
+                active={repo.requireParentAuditRound !== false}
+                disabled={busy}
+                theme={theme}
+                onPress={() =>
+                  onAction({
+                    action: "update-repo",
+                    repoId: repo.id,
+                    repoPayload: {
+                      requireParentAuditRound: repo.requireParentAuditRound === false,
+                    },
+                  })
+                }
+              />
               {!repo.isActive ? (
                 <BoardButton
                   label="切换"

@@ -406,6 +406,78 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         });
     }
 
+    public long InsertParentAuditRound(TaskParentAuditRound round)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                INSERT INTO TaskParentAuditRounds (
+                    TaskId, RoundNumber, AuditorId, AuditorRole, AggregateFingerprint, ParentCandidateFingerprint,
+                    Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc
+                ) VALUES (
+                    $taskId, $roundNumber, $auditorId, $auditorRole, $aggregateFingerprint, $parentCandidateFingerprint,
+                    $verdict, $summary, $findingsJson, $reportPath, $reportSha256, $auditedAtUtc
+                );
+                SELECT last_insert_rowid();
+                """);
+            cmd.Parameters.AddWithValue("$taskId", round.TaskId);
+            cmd.Parameters.AddWithValue("$roundNumber", round.RoundNumber);
+            cmd.Parameters.AddWithValue("$auditorId", round.AuditorId);
+            cmd.Parameters.AddWithValue("$auditorRole", round.AuditorRole);
+            cmd.Parameters.AddWithValue("$aggregateFingerprint", round.AggregateFingerprint);
+            cmd.Parameters.AddWithValue("$parentCandidateFingerprint", (object?)round.ParentCandidateFingerprint ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$verdict", (int)round.Verdict);
+            cmd.Parameters.AddWithValue("$summary", (object?)round.Summary ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$findingsJson", round.Findings.Count > 0 ? JsonSerializer.Serialize(round.Findings, BoardJsonOptions.McpCompact) : DBNull.Value);
+            cmd.Parameters.AddWithValue("$reportPath", (object?)round.ReportPath ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$reportSha256", (object?)round.ReportSha256 ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$auditedAtUtc", round.AuditedAtUtc.ToString("O"));
+            long id = (long)(cmd.ExecuteScalar() ?? throw new InvalidOperationException("插入父单独立审计轮次失败。"));
+            round.Id = id;
+            return id;
+        });
+    }
+
+    public IReadOnlyList<TaskParentAuditRound> GetParentAuditRounds(long taskId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            List<TaskParentAuditRound> list = [];
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                SELECT Id, TaskId, RoundNumber, AuditorId, AuditorRole, AggregateFingerprint, ParentCandidateFingerprint,
+                       Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc
+                FROM TaskParentAuditRounds
+                WHERE TaskId = $taskId
+                ORDER BY RoundNumber DESC, Id DESC;
+                """);
+            cmd.Parameters.AddWithValue("$taskId", taskId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadParentAuditRound(reader));
+            }
+            return list;
+        });
+    }
+
+    public TaskParentAuditRound? GetLatestParentAuditRound(long taskId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                SELECT Id, TaskId, RoundNumber, AuditorId, AuditorRole, AggregateFingerprint, ParentCandidateFingerprint,
+                       Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc
+                FROM TaskParentAuditRounds
+                WHERE TaskId = $taskId
+                ORDER BY RoundNumber DESC, Id DESC
+                LIMIT 1;
+                """);
+            cmd.Parameters.AddWithValue("$taskId", taskId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadParentAuditRound(reader) : null;
+        });
+    }
+
     private static void BindRoundParameters(SqliteCommand cmd, TaskRoundRecord round)
     {
         cmd.Parameters.AddWithValue("$triggerEvent", round.TriggerEvent);
@@ -516,6 +588,23 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         Unresolved = ReadStringList(reader, 14),
         OpenedAtUtc = DateTimeOffset.Parse(reader.GetString(15)),
         ClosedAtUtc = reader.IsDBNull(16) ? null : DateTimeOffset.Parse(reader.GetString(16))
+    };
+
+    private static TaskParentAuditRound ReadParentAuditRound(SqliteDataReader reader) => new()
+    {
+        Id = reader.GetInt64(0),
+        TaskId = reader.GetInt64(1),
+        RoundNumber = reader.GetInt32(2),
+        AuditorId = reader.GetString(3),
+        AuditorRole = reader.GetString(4),
+        AggregateFingerprint = reader.GetString(5),
+        ParentCandidateFingerprint = reader.IsDBNull(6) ? null : reader.GetString(6),
+        Verdict = (Enum_ReviewVerdict)reader.GetInt32(7),
+        Summary = reader.IsDBNull(8) ? null : reader.GetString(8),
+        Findings = ReadStringList(reader, 9),
+        ReportPath = reader.IsDBNull(10) ? null : reader.GetString(10),
+        ReportSha256 = reader.IsDBNull(11) ? null : reader.GetString(11),
+        AuditedAtUtc = DateTimeOffset.Parse(reader.GetString(12))
     };
 
     private static List<string> ReadStringList(SqliteDataReader reader, int ordinal)

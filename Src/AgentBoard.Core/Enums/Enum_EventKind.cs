@@ -27,5 +27,6 @@ public enum Enum_EventKind
     ScopeViolation = 22,
     ReviewRecorded = 23,
     DeliveryVerified = 24,
-    DeliveryMismatch = 25
+    DeliveryMismatch = 25,
+    ParentAuditRecorded = 26
 }

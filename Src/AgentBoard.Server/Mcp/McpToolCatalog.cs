@@ -552,7 +552,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_complete_task",
-                description = "完成绑定/进行中工单并解锁下游（开启 requireWalkthrough 时需先提供 Walkthrough）。",
+                description = "完成工单并解锁下游(需WT时附Walkthrough)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -562,15 +562,15 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         commitHash = new { type = "string" },
                         summary = new { type = "string" },
-                        walkthroughDocPath = new { type = "string", description = "如 walkthrough.md" },
-                        walkthroughContent = new { type = "string", description = "直接写入并登记 Walkthrough 正文" }
+                        walkthroughDocPath = new { type = "string" },
+                        walkthroughContent = new { type = "string" }
                     }
                 }
             },
             new
             {
                 name = "board_bind_wait_session",
-                description = "登记设计师会话至父单（默认 wakeExistingSession=false，前置完成后自动新开收尾会话并一并归档）。",
+                description = "登记设计会话至父单(前置完成后自动拉起收尾会话)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -580,7 +580,7 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         sessionId = new { type = "string" },
                         sessionTitle = new { type = "string" },
-                        wakeExistingSession = new { type = "boolean", description = "默认 false；true=沿用原会话长挂唤醒" }
+                        wakeExistingSession = new { type = "boolean" }
                     }
                 }
             },
@@ -609,7 +609,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_cancel_task",
-                description = "撤销未完成工单（父单将按相同规则连带撤销其下全部未终结子单）并处理下游依赖。",
+                description = "撤销未完成工单(父单连带撤销子单)并处理下游。",
                 inputSchema = new
                 {
                     type = "object",
@@ -626,7 +626,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_plan",
-                description = "Plan-only 交方案切 PlanReady（建议传 planContent 与 proposedScopes）。",
+                description = "Plan-only 交方案切 PlanReady。",
                 inputSchema = new
                 {
                     type = "object",
@@ -635,7 +635,7 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         summary = new { type = "string" },
-                        planDocPath = new { type = "string", description = "默认 plan.md" },
+                        planDocPath = new { type = "string" },
                         planContent = new { type = "string" },
                         proposedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" }
                     }
@@ -661,7 +661,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_for_merge",
-                description = "测试后交卷送审（AutoMerge=true 进交付队列；开启 requireWalkthrough 需附 Walkthrough）。",
+                description = "测试后交卷送审(AutoMerge进队列，需WT时附Walkthrough)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -681,17 +681,17 @@ public static class McpToolCatalog
             new
             {
                 name = "board_archive_task",
-                description = "归档/取消归档工单及关联外部会话（归档父单时递归包含子单）。",
+                description = "归档/取消归档工单及会话(父单含子单)。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        taskIds = new { type = "array", items = new { type = "integer" }, description = "批量工单 ID" },
-                        archived = new { type = "boolean", description = "默认 true" },
-                        includeSubtasks = new { type = "boolean", description = "取消归档时是否含子单" },
-                        syncInBackground = new { type = "boolean", description = "后台异步同步外部会话" },
+                        taskIds = new { type = "array", items = new { type = "integer" } },
+                        archived = new { type = "boolean" },
+                        includeSubtasks = new { type = "boolean" },
+                        syncInBackground = new { type = "boolean" },
                         waitForSessionSync = new { type = "boolean" }
                     }
                 }
@@ -760,7 +760,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_wait_tasks",
-                description = "限时等待子单/协作工单完成或信箱消息（释放并发槽，返回后台 waitCommand）。",
+                description = "限时等待子单或消息(释放并发槽，返回waitCommand)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -768,9 +768,9 @@ public static class McpToolCatalog
                     properties = new
                     {
                         callerTaskId = new { type = "integer" },
-                        targetTaskIds = new { type = "array", items = new { type = "integer" }, description = "为空则仅等消息" },
+                        targetTaskIds = new { type = "array", items = new { type = "integer" } },
                         mode = new { type = "string", @enum = new[] { "All", "Any" } },
-                        timeoutSeconds = new { type = "integer", description = "10-3600，默认 300" },
+                        timeoutSeconds = new { type = "integer" },
                         reason = new { type = "string" }
                     }
                 }
@@ -778,7 +778,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_inspect_task_commits",
-                description = "只读查看工单分支提交、领先/落后主干数、未提交文件与变更统计。",
+                description = "只读查看提交、领先/落后与改动统计。",
                 inputSchema = new
                 {
                     type = "object",
@@ -786,15 +786,15 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        maxCommits = new { type = "integer", description = "1-100，默认 20" },
-                        includeDiffStat = new { type = "boolean", description = "默认 true" }
+                        maxCommits = new { type = "integer" },
+                        includeDiffStat = new { type = "boolean" }
                     }
                 }
             },
             new
             {
                 name = "board_send_message",
-                description = "向目标工单信箱发协调消息、图片或文件附件（等待中工单会实时唤醒）。",
+                description = "向工单信箱发消息或附件(等待中实时唤醒)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -802,9 +802,9 @@ public static class McpToolCatalog
                     properties = new
                     {
                         targetTaskId = new { type = "integer" },
-                        content = new { type = "string", description = "正文（带附件可省略）" },
+                        content = new { type = "string" },
                         attachmentIds = new { type = "array", items = new { type = "string" } },
-                        attachmentPaths = new { type = "array", items = new { type = "string" }, description = "本地图片或文件路径" },
+                        attachmentPaths = new { type = "array", items = new { type = "string" } },
                         fromTaskId = new { type = "integer" },
                         fromSessionId = new { type = "string" },
                         senderRole = new { type = "string", @enum = new[] { "User", "Agent", "System" } },
@@ -954,7 +954,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_test_queue",
-                description = "查询托管测试队列状态、runId 详情、测试性能瓶颈雷达或零配置智能分片预览/生成。",
+                description = "查询测试队列、profiler或智能分片预览/生成。",
                 inputSchema = new
                 {
                     type = "object",
@@ -996,7 +996,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_governance",
-                description = "治理门禁(get/check_scope/request_expand/approve_expand/reject_expand/record_review/export_report)。",
+                description = "治理门禁(get/scope/review/record_parent_audit/report)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1004,7 +1004,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "export_report" } },
+                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "record_parent_audit", "export_report" } },
                         paths = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
                         reason = new { type = "string" },
                         pendingRevisionId = new { type = "integer" },
@@ -1012,6 +1012,8 @@ public static class McpToolCatalog
                         fromTaskId = new { type = "integer" },
                         planVersion = new { type = "integer" },
                         verdict = new { type = "string", @enum = new[] { "Passed", "NeedsChanges", "Blocked" } },
+                        auditorId = new { type = "string", description = "每轮唯一审查ID" },
+                        summary = new { type = "string" },
                         baseRef = new { type = "string" },
                         candidateFingerprint = new { type = "string" },
                         reportPath = new { type = "string" },
@@ -1057,6 +1059,7 @@ public static class McpToolCatalog
                         createInitialCommit = new { type = "boolean" },
                         activate = new { type = "boolean" },
                         requireWalkthrough = new { type = "boolean" },
+                        requireParentAuditRound = new { type = "boolean" },
                         vcsKind = new { type = "string", @enum = new[] { "Auto", "Git", "Svn", "Directory" } },
                         workspaceIsolationMode = new { type = "string", @enum = new[] { "Auto", "Isolated", "InPlaceBackup" } },
                         scopeEnforcement = new { type = "string", @enum = new[] { "Off", "WarnOnly", "EnforceWhenDeclared", "RequireScope" } },

@@ -56,6 +56,17 @@ export interface BoardTransport {
   approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown>;
   submitForMerge(taskId: number, summary: string, acknowledgeMessages?: boolean): Promise<Record<string, unknown>>;
   completeTask(taskId: number, summary: string): Promise<unknown>;
+  recordParentAudit(
+    taskId: number,
+    payload: {
+      verdict: 'Passed' | 'NeedsChanges' | 'Blocked';
+      auditorId?: string;
+      summary?: string;
+      findings?: string[];
+      reportPath?: string;
+      reportContent?: string;
+    }
+  ): Promise<unknown>;
   retryTask(taskId: number): Promise<unknown>;
   startTaskNow(taskId: number): Promise<unknown>;
   requeueTask(taskId: number, reason?: string): Promise<unknown>;
@@ -287,6 +298,23 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson(`/api/tasks/${taskId}/complete`, {
       method: 'POST',
       body: JSON.stringify({ completionSummary: summary })
+    });
+  }
+
+  recordParentAudit(
+    taskId: number,
+    payload: {
+      verdict: 'Passed' | 'NeedsChanges' | 'Blocked';
+      auditorId?: string;
+      summary?: string;
+      findings?: string[];
+      reportPath?: string;
+      reportContent?: string;
+    }
+  ): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/governance/parent-audit`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
     });
   }
 

@@ -82,6 +82,8 @@ public static class TaskPromptBuilder
         bool isWrapUpSession =
             (task.ExecutionMode == Enum_ExecutionMode.PlanOnly && detail.Subtasks.Count > 0) ||
             task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession;
+        bool hasEffectiveSubtasks = detail.Subtasks.Any(s => s.Status != Enum_TaskStatus.Cancelled);
+        bool requiresParentAudit = config.RequireParentAuditRound && hasEffectiveSubtasks;
         bool shouldPromptWalkthrough = task.RequireWalkthrough &&
             (isWrapUpSession || (detail.Subtasks.Count == 0 && (task.ExecutionMode == Enum_ExecutionMode.AutoImplement || task.Status == Enum_TaskStatus.Running)));
 
@@ -103,6 +105,10 @@ public static class TaskPromptBuilder
         if (shouldPromptWalkthrough)
         {
             sb.AppendLine("- Walkthrough 要求：【必须提供】未将 Walkthrough 写入工单存储空间前不允许关闭工单");
+        }
+        if (requiresParentAudit)
+        {
+            sb.AppendLine("- 父单独立审计轮次：【必须完成】验收收尾前须派遣独立子代理审查完整改动并循环修正直到双方达成共识");
         }
 
         if (!string.IsNullOrWhiteSpace(detail.StorageDirPath))
@@ -270,11 +276,16 @@ public static class TaskPromptBuilder
         sb.AppendLine();
         if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
         {
-            AppendPlanOnlyInstructions(sb, detail, config, vcs, hasPreloadedContext);
+            AppendPlanOnlyInstructions(sb, detail, config, profile, vcs, hasPreloadedContext);
         }
         else
         {
             AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName, profile, vcs, hasPreloadedContext);
+            if (requiresParentAudit)
+            {
+                sb.AppendLine();
+                AppendParentAuditInstructions(sb, detail, config, profile, vcs);
+            }
         }
 
         AppendCollaborationInstructions(sb, task, profile);
@@ -371,6 +382,7 @@ public static class TaskPromptBuilder
         StringBuilder sb,
         TaskDetailSnapshot detail,
         BoardProjectConfig config,
+        HarnessPromptProfile profile,
         VcsCapabilities vcs,
         bool hasPreloadedContext = false)
     {
@@ -391,12 +403,32 @@ public static class TaskPromptBuilder
                     : string.Empty;
                 string summaryText = string.IsNullOrWhiteSpace(sub.CompletionSummary) ? "已完成" : sub.CompletionSummary;
                 sb.AppendLine($"- 子工单 #{sub.Id}《{sub.Title}》[{sub.Status}]（{commitPart}{govSuffix}）：{summaryText}");
+                if (sub.ChangedFiles.Count > 0)
+                {
+                    const int maxSubFiles = 12;
+                    string filesList = string.Join("、", sub.ChangedFiles.Take(maxSubFiles).Select(f => $"`{f}`"));
+                    string filesSuffix = sub.ChangedFiles.Count > maxSubFiles ? $" 等共 {sub.ChangedFiles.Count} 个文件" : string.Empty;
+                    sb.AppendLine($"  - 改动文件（{sub.ChangedFiles.Count}）：{filesList}{filesSuffix}");
+                }
             }
             sb.AppendLine();
 
+            bool requiresParentAudit = config.RequireParentAuditRound && detail.Subtasks.Any(s => s.Status != Enum_TaskStatus.Cancelled);
+            if (requiresParentAudit)
+            {
+                AppendParentAuditInstructions(sb, detail, config, profile, vcs);
+            }
+
             sb.AppendLine("## 执行要求（统筹父单自动收尾）");
             sb.AppendLine("1. 你所依赖的全部子工单均已终结（上方已汇总各子单的提交哈希与交付摘要）。");
-            sb.AppendLine("2. 请根据本总单的任务目标与设计文档完成收尾工作（例如验收成果、产出汇总示意图/文档、或简明向用户汇报全部子单完成情况）。");
+            if (requiresParentAudit)
+            {
+                sb.AppendLine("2. **须先完成上方独立审计轮次并达成共识后再执行收尾关闭**：确认审计已登记 `Passed` 后，再根据本总单的任务目标与设计文档完成收尾工作（例如验收成果、按需产出 Walkthrough/汇总文档、向用户汇报）。");
+            }
+            else
+            {
+                sb.AppendLine("2. 请根据本总单的任务目标与设计文档完成收尾工作（例如验收成果、产出汇总示意图/文档、或简明向用户汇报全部子单完成情况）。");
+            }
             sb.AppendLine($"3. 若无需改代码合入主目录，收尾完成后直接调用 `board_complete_task(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 结束父单。");
             string workspaceStep = vcs.SupportsLocalCommit
                 ? $"若收尾需要修改仓库代码或文档并合入 `{config.BaseBranch}`，请先调用 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取专属 Worktree 与分支；**若仅修改文档等非代码文件，提交 commit 后直接调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 即可（无需调用 `board_run_tests` 排队）**；若修改了代码，则在测试通过并提交后调用 `board_submit_for_merge` 结束本轮（无需常驻等待合入）。"
@@ -610,6 +642,36 @@ public static class TaskPromptBuilder
         sb.AppendLine($"- 如需拆分独立子任务（例如美术资源生成、独立前置模块），派发前先调用 `board_list_tasks(activeOnly=true)` 排查是否有改动同一模块的未完成工单（必要时填入 `dependencyIds` 避免并行冲突），再调用 `board_create_task(parentTaskId={task.Id}, publishImmediately=true, ...)` 派发子单，并调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[...], timeoutSeconds=300)` 进入限时等待（会临时释放执行槽，避免死锁）。");
         sb.AppendLine("- 可调用 `board_inspect_task_commits(taskId=...)` 检查相关工单的提交列表与改动文件。");
         sb.AppendLine($"- 如发现未预期的需求歧义或耦合需紧急通知相关工单，可调用 `board_send_message(targetTaskId=..., fromTaskId={task.Id}, content=..., attachmentPaths=[...])` 写入对方工单信箱（支持附带参考图或文件）；也可用 `board_list_messages(taskId={task.Id})` 查阅发给本工单的消息，若消息附带 `attachments` 可直接用{FormatFileReadToolInline(profile)}读取 `storagePath`。");
+    }
+
+    private static void AppendParentAuditInstructions(
+        StringBuilder sb,
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        HarnessPromptProfile profile,
+        VcsCapabilities vcs)
+    {
+        TaskItem task = detail.Task;
+        string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId);
+        string auditGuidance = string.IsNullOrWhiteSpace(profile.AuditSubagentGuidance)
+            ? HarnessPromptProfile.Generic.AuditSubagentGuidance
+            : profile.AuditSubagentGuidance.Trim();
+
+        sb.AppendLine("## 父单验收前独立审计轮次（强制门禁，达成共识前禁止收尾）");
+        sb.AppendLine("1. **完整改动审查**：汇总本父单下所有已完成子单的改动文件与实现目标，确认当前主干或交付基线上的整体变更一致性。");
+        sb.AppendLine($"2. **派遣独立子代理审查**：{auditGuidance}");
+        sb.AppendLine("3. **重点审计内容（清理技术债与不干净的程序边界）**：独立子代理必须重点核查：");
+        sb.AppendLine("   - 功能正确性与回归风险（含跨子单集成边界与受影响旧测试）；");
+        sb.AppendLine("   - **清理技术债**：重复逻辑、死代码、临时绕过/补丁式写法、硬编码常量、缺失或弱化的断言、过时注释与配置；");
+        sb.AppendLine("   - **清理不干净的程序边界**：职责泄漏、跨层耦合、接口契约漂移、异常吞没与资源生命周期边界。");
+        sb.AppendLine("4. **发现问题 → 修正 → 派新独立子代理循环审查直到共识**：");
+        string fixHint = vcs.SupportsLocalCommit
+            ? $"在父单进行修正（可调用 `board_update_task(taskId={task.Id}{repoArgSuffix}, autoMerge=true)` + `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取隔离 Worktree 修正，或派发修复子单并等待其合入）"
+            : $"在父单进行修正（可调用 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取隔离目录修正，或派发修复子单并等待其合入）";
+        sb.AppendLine($"   - 若发现任何问题：先调用 `board_manage_governance(action=\"record_parent_audit\", taskId={task.Id}{repoArgSuffix}, verdict=\"NeedsChanges\", auditorId=\"<本轮唯一ID>\", findings=[\"问题1\", ...], summary=\"...\", reportContent=\"...\")` 记录本轮审计；随后{fixHint}。");
+        sb.AppendLine("   - **严禁复用历史轮次的子代理**：每次修正完成后，必须派遣**全新的独立子代理**（使用新的 `auditorId`）重新审查，循环上述步骤直到双方达成共识。");
+        sb.AppendLine($"5. **达成共识后登记放行**：当独立子代理确认全部问题已清零且双方达成共识后，调用 `board_manage_governance(action=\"record_parent_audit\", taskId={task.Id}{repoArgSuffix}, verdict=\"Passed\", auditorId=\"<最终轮唯一ID>\", summary=\"双方达成共识，无遗留技术债与边界问题\", reportContent=\"...\")`；登记通过后才允许执行收尾（编写 Walkthrough、汇报并调用 `board_complete_task` 或 `board_submit_for_merge`）。");
+        sb.AppendLine();
     }
 
     private static string BuildRepoIdArgSuffix(string? repositoryId)

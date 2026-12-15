@@ -327,11 +327,29 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS TaskParentAuditRounds (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    RoundNumber INTEGER NOT NULL,
+                    AuditorId TEXT NOT NULL,
+                    AuditorRole TEXT NOT NULL DEFAULT 'independent_subagent',
+                    AggregateFingerprint TEXT NOT NULL,
+                    ParentCandidateFingerprint TEXT NULL,
+                    Verdict INTEGER NOT NULL,
+                    Summary TEXT NULL,
+                    FindingsJson TEXT NULL,
+                    ReportPath TEXT NULL,
+                    ReportSha256 TEXT NULL,
+                    AuditedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskPlanVersions_TaskId ON TaskPlanVersions(TaskId, Version DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskScopeRevisions_TaskId ON TaskScopeRevisions(TaskId, Revision DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskReviews_TaskId ON TaskReviews(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskDeliveredChangeSets_TaskId ON TaskDeliveredChangeSets(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskRoundRecords_TaskId ON TaskRoundRecords(TaskId, RoundNumber DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskParentAuditRounds_TaskId ON TaskParentAuditRounds(TaskId, RoundNumber DESC, Id DESC);
                 """;
             command.ExecuteNonQuery();
 

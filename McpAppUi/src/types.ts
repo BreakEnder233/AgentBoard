@@ -609,6 +609,7 @@ export interface AddOrCreateRepositoryPayload {
   createInitialCommit?: boolean;
   activate?: boolean;
   requireWalkthrough?: boolean;
+  requireParentAuditRound?: boolean;
   vcsKind?: VcsKind;
   workspaceIsolationMode?: WorkspaceIsolationMode;
   scopeEnforcement?: ScopeEnforcementMode;
@@ -621,6 +622,7 @@ export interface AddOrCreateRepositoryPayload {
 
 export interface UpdateRepositorySettingsPayload {
   requireWalkthrough?: boolean;
+  requireParentAuditRound?: boolean;
   name?: string;
   baseBranch?: string;
   vcsKind?: VcsKind;
@@ -653,6 +655,7 @@ export interface BoardRepositorySummary {
   isLoaded: boolean;
   isActive: boolean;
   requireWalkthroughByDefault?: boolean;
+  requireParentAuditRound?: boolean;
   configuredDefaultAdapter?: string | null;
   configuredDefaultModel?: string | null;
   effectiveDefaultAdapter?: string;
@@ -777,6 +780,7 @@ export interface BoardPayload {
     autoMergeByDefault: boolean;
     autoPush: boolean;
     requireWalkthroughByDefault?: boolean;
+    requireParentAuditRound?: boolean;
     vcsKind?: VcsKind;
     workspaceIsolationMode?: WorkspaceIsolationMode;
     vcsCapabilities?: {
@@ -810,6 +814,24 @@ export interface ParentContextSnapshot {
   referenceFiles?: TaskStorageFileInfo[];
 }
 
+export interface TaskGovernanceSummary {
+  planVersion: number;
+  planSha256?: string | null;
+  scopeRevision: number;
+  allowedScopeCount: number;
+  excludedScopeCount: number;
+  pendingExpandCount: number;
+  latestReviewVerdict: string;
+  latestReviewStale: boolean;
+  deliveredByteVerified: boolean;
+  requireParentAuditRound: boolean;
+  parentAuditRoundCount: number;
+  latestParentAuditVerdict: string;
+  latestParentAuditorId?: string | null;
+  latestParentAuditReportPath?: string | null;
+  parentAuditStale: boolean;
+}
+
 export interface TaskDetailPayload {
   detail: {
     task: TaskItem;
@@ -835,6 +857,7 @@ export interface TaskDetailPayload {
     storageDirPath?: string;
     workspaceFiles?: TaskStorageFileInfo[];
     unreadMessageCount: number;
+    governance?: TaskGovernanceSummary | null;
   };
   sessionOpenHint: string;
   liveSessionState?: string | null;

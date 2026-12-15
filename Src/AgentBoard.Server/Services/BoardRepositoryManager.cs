@@ -302,6 +302,7 @@ public sealed class BoardRepositoryManager : IHostedService
                     IsLoaded = isLoaded,
                     IsActive = string.Equals(userConfig.ActiveRepositoryId, entry.Id, StringComparison.OrdinalIgnoreCase),
                     RequireWalkthroughByDefault = ctx?.Config.RequireWalkthroughByDefault ?? (entry.RequireWalkthrough ?? false),
+                    RequireParentAuditRound = ctx?.Config.RequireParentAuditRound ?? (entry.RequireParentAuditRound ?? true),
                     ConfiguredDefaultAdapter = entry.DefaultAdapter,
                     ConfiguredDefaultModel = entry.DefaultModel,
                     EffectiveDefaultAdapter = ctx is not null
@@ -342,7 +343,8 @@ public sealed class BoardRepositoryManager : IHostedService
         List<string>? defaultAllowedScopes = null,
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
-        string? defaultModel = null)
+        string? defaultModel = null,
+        bool? requireParentAuditRound = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -409,7 +411,8 @@ public sealed class BoardRepositoryManager : IHostedService
             defaultAllowedScopes: normalizedAllowedScopes,
             workspaceIsolationMode: workspaceIsolationMode,
             defaultAdapter: defaultAdapter,
-            defaultModel: defaultModel);
+            defaultModel: defaultModel,
+            requireParentAuditRound: requireParentAuditRound);
 
         UserBoardConfig userConfig = _userConfigStore.Load();
         BoardRepositoryContext? loadedContext = TryLoadRepositoryLockedSafe(entry, userConfig, explicitConfigPath: null);
@@ -440,7 +443,8 @@ public sealed class BoardRepositoryManager : IHostedService
         string repoId,
         bool? requireWalkthrough = null,
         string? name = null,
-        string? baseBranch = null)
+        string? baseBranch = null,
+        bool? requireParentAuditRound = null)
     {
         if (string.IsNullOrWhiteSpace(repoId))
         {
@@ -451,7 +455,8 @@ public sealed class BoardRepositoryManager : IHostedService
             repoId.Trim(),
             requireWalkthrough: requireWalkthrough,
             displayName: name,
-            baseBranch: baseBranch);
+            baseBranch: baseBranch,
+            requireParentAuditRound: requireParentAuditRound);
 
         lock (_syncRoot)
         {
@@ -462,6 +467,10 @@ public sealed class BoardRepositoryManager : IHostedService
                 {
                     ctx.Config.RequireWalkthroughByDefault = updated.RequireWalkthrough.Value;
                 }
+                if (updated.RequireParentAuditRound.HasValue)
+                {
+                    ctx.Config.RequireParentAuditRound = updated.RequireParentAuditRound.Value;
+                }
                 if (!string.IsNullOrWhiteSpace(baseBranch))
                 {
                     ctx.Config.BaseBranch = baseBranch.Trim();
@@ -471,10 +480,11 @@ public sealed class BoardRepositoryManager : IHostedService
 
         _notifier.NotifyChanged($"repository_settings_updated:{updated.Id}");
         _logger.LogInformation(
-            "已更新仓库配置 {RepoName}（{RepoId}）：RequireWalkthrough={RequireWalkthrough}",
+            "已更新仓库配置 {RepoName}（{RepoId}）：RequireWalkthrough={RequireWalkthrough}, RequireParentAuditRound={RequireParentAuditRound}",
             updated.Name,
             updated.Id,
-            updated.RequireWalkthrough);
+            updated.RequireWalkthrough,
+            updated.RequireParentAuditRound);
         return ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -491,7 +501,8 @@ public sealed class BoardRepositoryManager : IHostedService
         CancellationToken cancellationToken = default,
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
-        string? defaultModel = null)
+        string? defaultModel = null,
+        bool? requireParentAuditRound = null)
     {
         (BoardRepositorySummary summary, _) = await UpdateRepositorySettingsWithSyncAsync(
             repoId,
@@ -506,7 +517,8 @@ public sealed class BoardRepositoryManager : IHostedService
             cancellationToken,
             workspaceIsolationMode,
             defaultAdapter,
-            defaultModel).ConfigureAwait(false);
+            defaultModel,
+            requireParentAuditRound).ConfigureAwait(false);
         return summary;
     }
 
@@ -523,7 +535,8 @@ public sealed class BoardRepositoryManager : IHostedService
         CancellationToken cancellationToken = default,
         Enum_WorkspaceIsolationMode? workspaceIsolationMode = null,
         string? defaultAdapter = null,
-        string? defaultModel = null)
+        string? defaultModel = null,
+        bool? requireParentAuditRound = null)
     {
         if (string.IsNullOrWhiteSpace(repoId))
         {
@@ -591,7 +604,8 @@ public sealed class BoardRepositoryManager : IHostedService
             defaultAllowedScopes: normalizedAllowedScopes,
             workspaceIsolationMode: workspaceIsolationMode,
             defaultAdapter: defaultAdapter,
-            defaultModel: defaultModel);
+            defaultModel: defaultModel,
+            requireParentAuditRound: requireParentAuditRound);
 
         UserBoardConfig userConfigAfter = _userConfigStore.Load();
         bool needReloadContext = false;
@@ -605,6 +619,10 @@ public sealed class BoardRepositoryManager : IHostedService
                 if (updated.RequireWalkthrough.HasValue)
                 {
                     ctx.Config.RequireWalkthroughByDefault = updated.RequireWalkthrough.Value;
+                }
+                if (updated.RequireParentAuditRound.HasValue)
+                {
+                    ctx.Config.RequireParentAuditRound = updated.RequireParentAuditRound.Value;
                 }
                 if (!string.IsNullOrWhiteSpace(baseBranch))
                 {
@@ -1187,6 +1205,11 @@ public sealed class BoardRepositoryManager : IHostedService
             if (entry.RequireWalkthrough.HasValue)
             {
                 projectConfig.RequireWalkthroughByDefault = entry.RequireWalkthrough.Value;
+            }
+
+            if (entry.RequireParentAuditRound.HasValue)
+            {
+                projectConfig.RequireParentAuditRound = entry.RequireParentAuditRound.Value;
             }
 
             if (entry.VcsKind.HasValue)

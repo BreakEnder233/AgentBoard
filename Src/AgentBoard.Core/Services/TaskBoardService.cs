@@ -237,7 +237,7 @@ public sealed class TaskBoardService
             StorageDirPath = storageDirPath,
             WorkspaceFiles = workspaceFiles,
             UnreadMessageCount = unreadCount,
-            Governance = _governanceService?.BuildCompactSummary(target)
+            Governance = _governanceService?.BuildCompactSummary(target, subtasks: subtasks)
         };
     }
 
@@ -2559,8 +2559,18 @@ public sealed class TaskBoardService
         string? completionSummary,
         bool autoDetected = false,
         string? walkthroughDocPath = null,
-        string? walkthroughContent = null)
+        string? walkthroughContent = null,
+        bool skipParentAuditValidation = false,
+        string? parentCandidateFingerprint = null)
     {
+        if (!skipParentAuditValidation && _governanceService is not null)
+        {
+            IReadOnlyList<TaskItem> preTasks = _repository.GetAllTasks();
+            TaskItem preTask = RequireTask(preTasks.ToDictionary(item => item.Id), taskId);
+            List<TaskItem> preSubtasks = preTasks.Where(t => t.ParentTaskId == taskId).ToList();
+            _governanceService.ValidateParentAuditForClosure(preTask, preSubtasks, parentCandidateFingerprint);
+        }
+
         string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
 
         TaskItem updated;
@@ -2573,6 +2583,12 @@ public sealed class TaskBoardService
             if (!TaskStateMachine.CanMarkCompletedManually(task.Status))
             {
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能直接标记为已完成。");
+            }
+
+            if (!skipParentAuditValidation && _governanceService is not null)
+            {
+                List<TaskItem> subtasks = allTasks.Where(t => t.ParentTaskId == taskId).ToList();
+                _governanceService.ValidateParentAuditForClosure(task, subtasks, parentCandidateFingerprint);
             }
 
             DateTimeOffset now = DateTimeOffset.UtcNow;

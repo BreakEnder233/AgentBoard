@@ -212,6 +212,24 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_complete_task', { taskId, summary });
   }
 
+  recordParentAudit(
+    taskId: number,
+    payload: {
+      verdict: 'Passed' | 'NeedsChanges' | 'Blocked';
+      auditorId?: string;
+      summary?: string;
+      findings?: string[];
+      reportPath?: string;
+      reportContent?: string;
+    }
+  ): Promise<unknown> {
+    return this.callTool('board_manage_governance', {
+      taskId,
+      action: 'record_parent_audit',
+      ...payload
+    });
+  }
+
   retryTask(taskId: number): Promise<unknown> {
     return this.callTool('board_retry_task', { taskId });
   }

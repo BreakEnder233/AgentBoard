@@ -341,7 +341,8 @@ public sealed class MultiRepoMcpDispatcher
                     defaultAllowedScopes: defaultAllowedScopes,
                     workspaceIsolationMode: workspaceIsolationMode,
                     defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
-                    defaultModel: McpJsonArgReader.GetString(args, "defaultModel")).ConfigureAwait(false);
+                    defaultModel: McpJsonArgReader.GetString(args, "defaultModel"),
+                    requireParentAuditRound: McpJsonArgReader.GetBool(args, "requireParentAuditRound")).ConfigureAwait(false);
                 return new
                 {
                     repository = summary,
@@ -389,7 +390,8 @@ public sealed class MultiRepoMcpDispatcher
                     cancellationToken: cancellationToken,
                     workspaceIsolationMode: workspaceIsolationMode,
                     defaultAdapter: McpJsonArgReader.GetString(args, "defaultAdapter"),
-                    defaultModel: McpJsonArgReader.GetString(args, "defaultModel")).ConfigureAwait(false);
+                    defaultModel: McpJsonArgReader.GetString(args, "defaultModel"),
+                    requireParentAuditRound: McpJsonArgReader.GetBool(args, "requireParentAuditRound")).ConfigureAwait(false);
                 return new
                 {
                     repository = updated,

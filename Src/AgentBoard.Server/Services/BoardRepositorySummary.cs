@@ -26,6 +26,7 @@ public sealed class BoardRepositorySummary
     public bool IsLoaded { get; init; }
     public bool IsActive { get; init; }
     public bool RequireWalkthroughByDefault { get; init; }
+    public bool RequireParentAuditRound { get; init; } = true;
     public string? ConfiguredDefaultAdapter { get; init; }
     public string? ConfiguredDefaultModel { get; init; }
     public string EffectiveDefaultAdapter { get; init; } = string.Empty;

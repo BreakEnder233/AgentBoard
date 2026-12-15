@@ -41,6 +41,16 @@ public sealed class RecordReviewApiRequest
     public string? Reviewer { get; set; }
 }
 
+public sealed class RecordParentAuditApiRequest
+{
+    public Enum_ReviewVerdict Verdict { get; set; } = Enum_ReviewVerdict.Passed;
+    public string? AuditorId { get; set; }
+    public string? Summary { get; set; }
+    public List<string>? Findings { get; set; }
+    public string? ReportPath { get; set; }
+    public string? ReportContent { get; set; }
+}
+
 public sealed class ExportReportApiRequest
 {
     public string? OutputPath { get; set; }

@@ -85,6 +85,18 @@ public sealed class TaskReportExportService
         }
         sb.AppendLine();
 
+        if (gov.ParentAuditRounds.Count > 0)
+        {
+            sb.AppendLine("## 父单独立审计轮次记录");
+            foreach (TaskParentAuditRound audit in gov.ParentAuditRounds.OrderBy(r => r.RoundNumber))
+            {
+                string reportPart = string.IsNullOrWhiteSpace(audit.ReportPath) ? string.Empty : $" | 报告：`{audit.ReportPath}`";
+                string summaryPart = string.IsNullOrWhiteSpace(audit.Summary) ? string.Empty : $" — {audit.Summary}";
+                sb.AppendLine($"- 第 {audit.RoundNumber} 轮 `{audit.Verdict}` | 审查子代理：`{audit.AuditorId}` ({audit.AuditorRole}) | 发现 {audit.Findings.Count} 项{reportPart} | 时间：{audit.AuditedAtUtc:O}{summaryPart}");
+            }
+            sb.AppendLine();
+        }
+
         sb.AppendLine("## 交付变更集与字节校验");
         if (gov.LatestDelivery is null)
         {

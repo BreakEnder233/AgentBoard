@@ -38,7 +38,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         SupportsLiveProbe = false,
         SupportsConnectionConfig = false,
         SupportsDynamicModelSync = _profile.DynamicModelDiscoverer is not null,
-        PromptProfile = HarnessPromptProfile.Generic
+        PromptProfile = _profile.PromptProfile ?? HarnessPromptProfile.Generic
     };
 
     public IReadOnlyList<AdapterModelOption> GetBuiltInModels()

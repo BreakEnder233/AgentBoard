@@ -657,6 +657,7 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
             runningTaskCount: asNumber(item.runningTaskCount, 0),
             mergeQueuedCount: asNumber(item.mergeQueuedCount, 0),
             vcsKind: asString(item.vcsKind, "Git"),
+            requireParentAuditRound: asBoolean(item.requireParentAuditRound, true),
           }))
           .filter((item) => item.id.length > 0)
       : [];
@@ -719,6 +720,7 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
       defaultModel: asString(config.defaultModel, "pro"),
       autoMergeByDefault: asBoolean(config.autoMergeByDefault, true),
       requireWalkthroughByDefault: asBoolean(config.requireWalkthroughByDefault, false),
+      requireParentAuditRound: asBoolean(config.requireParentAuditRound, true),
       verifyPresets: asStringArray(config.verifyPresets),
       adapters: parseAdapters(data.adapters),
       modelsByAdapter: parseModelsByAdapter(data.modelsByAdapter),
@@ -1121,6 +1123,16 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         body = JSON.stringify(input.repoPayload ?? {});
         timeoutMs = 15000;
         defaultOkMessage = "已添加仓库。";
+        break;
+      }
+
+      case "update-repo": {
+        const repoId = input.repoId?.trim() ?? "";
+        if (!repoId) return { ok: false, message: "缺少目标仓库 ID。" };
+        url = `${serverUrl}/api/repos/${encodeURIComponent(repoId)}`;
+        method = "PUT";
+        body = JSON.stringify(input.repoPayload ?? {});
+        defaultOkMessage = "已更新仓库配置。";
         break;
       }
 
@@ -1727,6 +1739,7 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     defaultModel: "pro",
     autoMergeByDefault: true,
     requireWalkthroughByDefault: false,
+    requireParentAuditRound: true,
     verifyPresets: [],
     adapters: [],
     modelsByAdapter: {},
