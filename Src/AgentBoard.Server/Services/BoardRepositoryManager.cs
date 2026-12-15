@@ -349,11 +349,11 @@ public sealed class BoardRepositoryManager : IHostedService
             throw new ArgumentException("请提供本地仓库目录路径。");
         }
 
+        string fullPath = UserBoardConfigStore.NormalizeRepositoryPath(path);
         List<string>? normalizedAllowedScopes = defaultAllowedScopes is null
             ? null
-            : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes);
+            : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes, fullPath);
 
-        string fullPath = UserBoardConfigStore.NormalizeRepositoryPath(path);
         bool dirExists = Directory.Exists(fullPath);
 
         if (!dirExists)
@@ -530,16 +530,16 @@ public sealed class BoardRepositoryManager : IHostedService
             throw new ArgumentException("请提供目标仓库 ID。");
         }
 
-        List<string>? normalizedAllowedScopes = defaultAllowedScopes is null
-            ? null
-            : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes);
-
         string trimmedId = repoId.Trim();
         BoardRepositoryContext? oldCtx;
         lock (_syncRoot)
         {
             _contexts.TryGetValue(trimmedId, out oldCtx);
         }
+
+        List<string>? normalizedAllowedScopes = defaultAllowedScopes is null
+            ? null
+            : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes, oldCtx?.Config.RepositoryRoot);
 
         if (vcsKind.HasValue && oldCtx is not null)
         {
@@ -1217,7 +1217,7 @@ public sealed class BoardRepositoryManager : IHostedService
 
             if (entry.DefaultAllowedScopes is not null)
             {
-                projectConfig.DefaultAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(entry.DefaultAllowedScopes);
+                projectConfig.DefaultAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(entry.DefaultAllowedScopes, projectConfig.RepositoryRoot);
             }
 
             if (!string.IsNullOrWhiteSpace(entry.WorktreeRootOverride))

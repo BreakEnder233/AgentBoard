@@ -430,8 +430,8 @@ public static class McpToolCatalog
                         attachmentIds = new { type = "array", items = new { type = "string" } },
                         attachmentPaths = new { type = "array", items = new { type = "string" } },
                         contextRefs = new { type = "array", items = new { type = "string" }, description = "代码锚点(path:start-end/path#sym/path)" },
-                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "黑名单目录/文件" },
-                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "允许改动路径" },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "黑名单(file|dir/**)" },
+                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "允许路径(file|dir/**)" },
                         sharedContextContent = new { type = "string", description = "父单共享调研底稿" },
                         publishImmediately = new { type = "boolean" },
                         adapterName = new { type = "string" },
@@ -474,8 +474,8 @@ public static class McpToolCatalog
                                     attachmentIds = new { type = "array", items = new { type = "string" } },
                                     attachmentPaths = new { type = "array", items = new { type = "string" } },
                                     contextRefs = new { type = "array", items = new { type = "string" } },
-                                    excludedScopes = new { type = "array", items = new { type = "string" } },
-                                    allowedScopes = new { type = "array", items = new { type = "string" } },
+                                    excludedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                                    allowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
                                     sharedContextContent = new { type = "string" },
                                     publishImmediately = new { type = "boolean" },
                                     adapterName = new { type = "string" },
@@ -542,8 +542,8 @@ public static class McpToolCatalog
                         addAttachmentPaths = new { type = "array", items = new { type = "string" } },
                         removeAttachmentIds = new { type = "array", items = new { type = "string" } },
                         contextRefs = new { type = "array", items = new { type = "string" } },
-                        excludedScopes = new { type = "array", items = new { type = "string" } },
-                        allowedScopes = new { type = "array", items = new { type = "string" } },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
                         sharedContextContent = new { type = "string" },
                         publishDrafts = new { type = "boolean" }
                     }
@@ -637,7 +637,7 @@ public static class McpToolCatalog
                         summary = new { type = "string" },
                         planDocPath = new { type = "string", description = "默认 plan.md" },
                         planContent = new { type = "string" },
-                        proposedScopes = new { type = "array", items = new { type = "string" } }
+                        proposedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" }
                     }
                 }
             },
@@ -652,7 +652,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        approvedScopes = new { type = "array", items = new { type = "string" } },
+                        approvedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
                         approvalText = new { type = "string" },
                         expectedPlanSha256 = new { type = "string" }
                     }
@@ -929,7 +929,7 @@ public static class McpToolCatalog
                         publishImmediately = new { type = "boolean" },
                         precheckCommand = new { type = "string" },
                         clearPrecheckCommand = new { type = "boolean" },
-                        precheckTimeoutSeconds = new { type = "integer", description = "前置检查超时秒数（0 表示不限时，默认 0）" }
+                        precheckTimeoutSeconds = new { type = "integer", description = "超时秒(0不限)" }
                     }
                 }
             },
@@ -1005,7 +1005,7 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "export_report" } },
-                        paths = new { type = "array", items = new { type = "string" } },
+                        paths = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
                         reason = new { type = "string" },
                         pendingRevisionId = new { type = "integer" },
                         approvalText = new { type = "string" },
@@ -1062,14 +1062,14 @@ public static class McpToolCatalog
                         scopeEnforcement = new { type = "string", @enum = new[] { "Off", "WarnOnly", "EnforceWhenDeclared", "RequireScope" } },
                         reviewPolicy = new { type = "string", @enum = new[] { "None", "Agent", "RequiredHuman" } },
                         allowAgentSelfExpandScope = new { type = "boolean" },
-                        defaultAllowedScopes = new { type = "array", items = new { type = "string" } },
+                        defaultAllowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
                         force = new { type = "boolean" },
                         defaultAdapter = new { type = "string" },
                         defaultModel = new { type = "string" },
                         modelTiers = new
                         {
                             type = "object",
-                            description = "用户级 pro/flash/lite 模型档位映射（每项含 adapterName、model）",
+                            description = "pro/flash/lite 档位(adapterName/model)",
                             properties = new
                             {
                                 pro = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } },

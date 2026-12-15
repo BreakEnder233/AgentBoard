@@ -5,7 +5,7 @@ using AgentBoard.Core.Enums;
 namespace AgentBoard.Core.Services;
 
 /// <summary>
-/// 高性能仓库路径范围归一化与匹配器（支持精确文件、目录前缀 `/` 与 glob `*` / `**` / `?`）。
+/// 高性能仓库路径范围归一化与匹配器（支持精确文件、目录前缀 `/` 或裸目录段、以及 glob `*` / `**` / `?`）。
 /// </summary>
 public static class ScopePathMatcher
 {
@@ -79,6 +79,38 @@ public static class ScopePathMatcher
         return normalized;
     }
 
+    public static string NormalizeAndValidateScopePattern(string? rawPattern, string? repositoryRoot)
+    {
+        string normalized = NormalizeAndValidateScopePattern(rawPattern);
+        if (string.IsNullOrWhiteSpace(repositoryRoot) ||
+            ContainsWildcard(normalized) ||
+            normalized.EndsWith('/'))
+        {
+            return normalized;
+        }
+
+        try
+        {
+            string fullRoot = Path.GetFullPath(repositoryRoot);
+            string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            string candidate = Path.GetFullPath(Path.Combine(fullRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (candidate.StartsWith(rootPrefix, cmp) && Directory.Exists(candidate))
+            {
+                return normalized + "/**";
+            }
+        }
+        catch
+        {
+            // 仓库根路径不可访问或包含非法系统字符时，回退保留基础归一化结果。
+        }
+
+        return normalized;
+    }
+
     public static ScopeRuleSet Compile(IEnumerable<string>? patterns)
     {
         if (patterns is null)
@@ -112,6 +144,9 @@ public static class ScopePathMatcher
             else
             {
                 exact.Add(normalized);
+                // 兼容未写末尾 `/` 或 `/**` 的裸目录路径（例如新建目录或历史工单范围），
+                // 按严格路径段边界纳入前缀树：匹配自身及子路径，不误匹配同名兄弟前缀（如 `Src/Foo` 不匹配 `Src/FooBar`）。
+                InsertPrefix(prefixRoot, normalized.AsSpan());
             }
         }
 

@@ -408,7 +408,7 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 执行要求（仅制定方案模式）");
         sb.AppendLine("1. **本阶段只允许阅读代码、调研架构并制定详细实现方案，严禁修改任何代码文件或执行提交。**");
         string commitWord = vcs.SupportsLocalCommit ? "工作区与本地提交" : "隔离目录修改";
-        string scopeTip = "方案中请给出清晰的实现步骤、涉及文件（可同步传入 `proposedScopes`）、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。";
+        string scopeTip = "方案中请给出清晰的实现步骤、涉及文件（可同步传入 `proposedScopes`，统一使用仓库相对路径：单文件填精确路径如 `Src/Foo.cs`，目录须带 `/**` 或末尾 `/` 如 `Src/Foo/**`）、边界风险、**受本次修改影响的既有测试范围**（通过符号引用检索区分需保留防回归与需同步更新断言的旧测试）与验证计划。";
         if (hasPreloadedContext)
         {
             sb.AppendLine("2. **优先复用预加载上下文**：上方已提供父单调研底稿或实时代码切片，请直接基于已给锚点深入分析，避免重复全仓目录扫描。");
@@ -535,11 +535,11 @@ public static class TaskPromptBuilder
             }
             if (task.ParentTaskId.HasValue)
             {
-                sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 提交申请；若未自动批准，系统会自动唤醒父单 `#{task.ParentTaskId.Value}` 的设计师会话评估，请调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[]{repoArgSuffix})` 等待裁决（不要直接调用 `board_report_blocked` 标记失败）。");
+                sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 提交申请（`paths` 填仓库相对路径：单文件填精确路径如 `Src/Foo.cs`，目录请带 `/**` 或末尾 `/` 如 `Src/Foo/**`）；若未自动批准，系统会自动唤醒父单 `#{task.ParentTaskId.Value}` 的设计师会话评估，请调用 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[]{repoArgSuffix})` 等待裁决（不要直接调用 `board_report_blocked` 标记失败）。");
             }
             else
             {
-                sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 申请扩范围。");
+                sb.AppendLine($"- 如需修改范围外文件，**严禁直接强改**，请调用 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")` 申请扩范围（`paths` 填仓库相对路径：单文件填精确路径，目录请带 `/**` 或末尾 `/` 如 `Src/Foo/**`）。");
             }
         }
         else if (config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope)

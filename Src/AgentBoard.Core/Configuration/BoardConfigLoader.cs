@@ -155,7 +155,7 @@ public static class BoardConfigLoader
         }
 
         config.DefaultAllowedScopes = config.DefaultAllowedScopes is { Count: > 0 }
-            ? AgentBoard.Core.Services.TaskGovernanceService.ValidateAndNormalizeScopePatterns(config.DefaultAllowedScopes)
+            ? AgentBoard.Core.Services.TaskGovernanceService.ValidateAndNormalizeScopePatterns(config.DefaultAllowedScopes, fullRepoRoot)
             : [];
 
         return (config, loadedConfigFile, externalSmartTestPath, externalLoadError);

@@ -566,13 +566,21 @@ public sealed class TaskBoardService
 
             if (request.ExcludedScopes is not null)
             {
-                List<string> nextExcluded = NormalizeStringList(request.ExcludedScopes);
+                List<string> nextExcluded = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.ExcludedScopes, _config.RepositoryRoot);
                 bool preExecution = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
                 if (!preExecution)
                 {
                     HashSet<string> nextSet = new(nextExcluded, StringComparer.OrdinalIgnoreCase);
                     List<string> removedExcluded = task.ExcludedScopes
-                        .Where(oldItem => !nextSet.Contains(oldItem))
+                        .Where(oldItem =>
+                        {
+                            if (nextSet.Contains(oldItem))
+                            {
+                                return false;
+                            }
+                            string normalizedOld = TryNormalizeExistingScopeForCompare(oldItem);
+                            return !nextSet.Contains(normalizedOld);
+                        })
                         .ToList();
                     if (removedExcluded.Count > 0)
                     {
@@ -593,7 +601,7 @@ public sealed class TaskBoardService
                         $"工单 #{taskId} 已进入规划/执行阶段（{task.Status}），不能直接通过 board_update_task 放宽 AllowedScopes；请调用 board_manage_governance(action=\"request_expand\") 申请扩范围。");
                 }
 
-                normalizedUpdatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes);
+                normalizedUpdatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes, _config.RepositoryRoot);
                 task.AllowedScopes = normalizedUpdatedAllowedScopes;
             }
 
@@ -723,10 +731,10 @@ public sealed class TaskBoardService
         }
 
         List<string>? normalizedAllowedScopes = request.AllowedScopes is not null
-            ? TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes)
+            ? TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes, _config.RepositoryRoot)
             : null;
         List<string>? normalizedExcludedScopes = request.ExcludedScopes is not null
-            ? NormalizeStringList(request.ExcludedScopes)
+            ? TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.ExcludedScopes, _config.RepositoryRoot)
             : null;
 
         List<TaskItem> updatedTasks = [];
@@ -786,7 +794,15 @@ public sealed class TaskBoardService
                         {
                             HashSet<string> nextSet = new(normalizedExcludedScopes, StringComparer.OrdinalIgnoreCase);
                             List<string> removedExcluded = task.ExcludedScopes
-                                .Where(oldItem => !nextSet.Contains(oldItem))
+                                .Where(oldItem =>
+                                {
+                                    if (nextSet.Contains(oldItem))
+                                    {
+                                        return false;
+                                    }
+                                    string normalizedOld = TryNormalizeExistingScopeForCompare(oldItem);
+                                    return !nextSet.Contains(normalizedOld);
+                                })
                                 .ToList();
                             if (removedExcluded.Count > 0)
                             {
@@ -3086,7 +3102,8 @@ public sealed class TaskBoardService
         List<string> effectiveAllowedScopes = request.AllowedScopes is { Count: > 0 }
             ? request.AllowedScopes
             : _config.DefaultAllowedScopes;
-        List<string> validatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(effectiveAllowedScopes);
+        List<string> validatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(effectiveAllowedScopes, _config.RepositoryRoot);
+        List<string> validatedExcludedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.ExcludedScopes, _config.RepositoryRoot);
 
         TaskItem item = new()
         {
@@ -3107,7 +3124,7 @@ public sealed class TaskBoardService
             DependencyIds = distinctDeps,
             TagIds = distinctTags,
             ContextRefs = NormalizeStringList(request.ContextRefs),
-            ExcludedScopes = NormalizeStringList(request.ExcludedScopes),
+            ExcludedScopes = validatedExcludedScopes,
             AllowedScopes = validatedAllowedScopes,
             CreatedAtUtc = now,
             UpdatedAtUtc = now
@@ -3399,6 +3416,18 @@ public sealed class TaskBoardService
             normalized = normalized.Take(BoardCoreConsts.MAX_STORED_CHANGED_FILES).ToList();
         }
         return normalized;
+    }
+
+    private string TryNormalizeExistingScopeForCompare(string rawScope)
+    {
+        try
+        {
+            return ScopePathMatcher.NormalizeAndValidateScopePattern(rawScope, _config.RepositoryRoot);
+        }
+        catch
+        {
+            return ScopePathMatcher.NormalizePath(rawScope, allowTrailingSlash: true);
+        }
     }
 
     private static string ResolveCreatedModelSource(

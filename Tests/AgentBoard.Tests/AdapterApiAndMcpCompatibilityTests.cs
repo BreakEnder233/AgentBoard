@@ -221,6 +221,21 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.True(
             totalParameterSchemaBytes <= 28000,
             $"全部 MCP 工具 schema 总体积为 {totalParameterSchemaBytes} bytes，超过 28000 bytes 安全阈值。");
+
+        // 同时确认所有涉及 scope 参数的工具均在 schema description 中明确提示目录通配符写法（/**）
+        Dictionary<string, JsonElement> toolsByName = doc.RootElement.EnumerateArray()
+            .ToDictionary(t => t.GetProperty("name").GetString()!, t => t.GetProperty("inputSchema").GetProperty("properties"), StringComparer.Ordinal);
+        Assert.Contains("/**", toolsByName["board_create_task"].GetProperty("allowedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", toolsByName["board_create_task"].GetProperty("excludedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        JsonElement batchTaskProps = toolsByName["board_create_task_batch"].GetProperty("tasks").GetProperty("items").GetProperty("properties");
+        Assert.Contains("/**", batchTaskProps.GetProperty("allowedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", batchTaskProps.GetProperty("excludedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", toolsByName["board_update_task"].GetProperty("allowedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", toolsByName["board_update_task"].GetProperty("excludedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", toolsByName["board_submit_plan"].GetProperty("proposedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", toolsByName["board_start_implementation"].GetProperty("approvedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", toolsByName["board_manage_governance"].GetProperty("paths").GetProperty("description").GetString()!, StringComparison.Ordinal);
+        Assert.Contains("/**", toolsByName["board_manage_repositories"].GetProperty("defaultAllowedScopes").GetProperty("description").GetString()!, StringComparison.Ordinal);
     }
 
     private static string ResolveRepoRoot()

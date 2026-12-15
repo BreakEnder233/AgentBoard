@@ -489,8 +489,8 @@ export function createRepoManagerModal(
               </label>
               <div style="display:flex;gap:6px;align-items:end;margin-top:6px;">
                 <label class="field" style="flex:1;font-size:11.5px;">
-                  <span>默认允许修改范围（defaultAllowedScopes，留空即不限制）</span>
-                  <input type="text" class="mono" data-mgr-scopes-input="${esc(repo.id)}" value="${esc((repo.defaultAllowedScopes || []).join(', '))}" placeholder="留空不设限制；例如 Src/, docs/*.md（逗号分隔）" />
+                  <span>默认允许修改范围（defaultAllowedScopes，留空即不限制；目录请带 /** 或末尾 /）</span>
+                  <input type="text" class="mono" data-mgr-scopes-input="${esc(repo.id)}" value="${esc((repo.defaultAllowedScopes || []).join(', '))}" placeholder="留空不设限制；例如 Src/**, Docs/, docs/*.md（逗号分隔）" />
                 </label>
                 <button type="button" class="btn btn-sm" data-mgr-save-scopes="${esc(repo.id)}">保存范围</button>
               </div>

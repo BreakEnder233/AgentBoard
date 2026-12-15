@@ -76,6 +76,71 @@ public sealed class GovernanceGatesAndLedgerTests : IDisposable
         Assert.True(sw.ElapsedMilliseconds < 1000, $"5000 路径范围校验耗时过长：{sw.ElapsedMilliseconds}ms");
     }
 
+    // 行为: 未写通配符或末尾斜杠的目录范围应按严格路径段边界匹配子树，且建单/更新时对已存在目录自动补全 /**
+    [Fact]
+    public async Task ScopePathMatcher_BareDirectoryPattern_MatchesSubtreeAtSegmentBoundary_AndAutoNormalizesExistingDirs()
+    {
+        string[] allowed = ["Src/AgentBoard.Core", "Src/NewFeature", "Src/Single.cs"];
+        string[] excluded = ["Godot/galaxy-box"];
+
+        ScopeEvaluationResult eval = ScopePathMatcher.Evaluate(
+            [
+                "Src/AgentBoard.Core/Services/Foo.cs",
+                "Src/NewFeature/Sub/Bar.cs",
+                "Src/Single.cs",
+                "Src/AgentBoard.Core2/Other.cs",
+                "Src/AgentBoard.Core.csproj",
+                "Src/NewFeatureExtra/Baz.cs",
+                "Godot/galaxy-box/scripts/App.cs",
+                "Godot/galaxy-box2/scripts/App.cs"
+            ],
+            allowed,
+            excluded,
+            exemptPatterns: null,
+            mode: Enum_ScopeEnforcementMode.EnforceWhenDeclared);
+
+        Assert.True(eval.IsViolation);
+        Assert.Equal(["Godot/galaxy-box/scripts/App.cs"], eval.ExcludedViolations);
+        Assert.Equal(
+            ["Src/AgentBoard.Core2/Other.cs", "Src/AgentBoard.Core.csproj", "Src/NewFeatureExtra/Baz.cs", "Godot/galaxy-box2/scripts/App.cs"],
+            eval.OutOfScopeFiles);
+
+        ScopePathMatcher.ScopeRuleSet compiled = ScopePathMatcher.Compile(allowed);
+        Assert.True(compiled.CouldMatchUnderDirectory("Src/"));
+        Assert.True(compiled.CouldMatchUnderDirectory("Src/AgentBoard.Core/"));
+        Assert.True(compiled.CouldMatchUnderDirectory("Src/NewFeature/"));
+        Assert.False(compiled.CouldMatchUnderDirectory("Src/Other/"));
+
+        (BoardProjectConfig config, TaskBoardService board, TaskGovernanceService gov, _, _) =
+            await CreateRealGitHarnessAsync();
+        string repoRoot = config.RepositoryRoot;
+        Directory.CreateDirectory(Path.Combine(repoRoot, "Src", "AgentBoard.Core"));
+        Directory.CreateDirectory(Path.Combine(repoRoot, "Docs"));
+        await File.WriteAllTextAsync(Path.Combine(repoRoot, "Src", "Single.cs"), "class Single {}\n");
+
+        TaskItem task = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "裸目录范围自动补全与兜底测试",
+            AllowedScopes = ["Src/AgentBoard.Core", "Src/Single.cs", "Tests/", "Src/NewFeature"],
+            ExcludedScopes = ["Docs"],
+            PublishImmediately = false
+        });
+
+        Assert.Equal(
+            ["Src/AgentBoard.Core/**", "Src/Single.cs", "Tests/", "Src/NewFeature"],
+            task.AllowedScopes);
+        Assert.Equal(["Docs/**"], task.ExcludedScopes);
+
+        ScopeEvaluationResult preview = gov.CheckPathsPreview(
+            task.Id,
+            ["Src/AgentBoard.Core/Services/NewSvc.cs", "Src/NewFeature/Init.cs", "Src/Single.cs", "Tests/Unit/A.cs"]);
+        Assert.False(preview.IsViolation);
+
+        ScopeEvaluationResult excludedPreview = gov.CheckPathsPreview(task.Id, ["Docs/guide.md"]);
+        Assert.True(excludedPreview.IsViolation);
+        Assert.Equal(["Docs/guide.md"], excludedPreview.ExcludedViolations);
+    }
+
     [Fact]
     public async Task Gate1_PlanSha256Tamper_RejectsStartBeforeIsolation()
     {
