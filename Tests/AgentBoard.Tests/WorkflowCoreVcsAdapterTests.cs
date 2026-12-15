@@ -755,10 +755,23 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
 
         // 4) CliHarnessAdapter: ModelOverride 生效，且 !UseGuidSessionId (Codex) 使 SendPromptToSessionAsync 返回 false
         string cliOut = Path.Combine(_tempRoot, "cli-model.txt");
-        string exe = OperatingSystem.IsWindows() ? "powershell" : "sh";
-        IReadOnlyList<string> launchTemplates = OperatingSystem.IsWindows()
-            ? ["-NoProfile", "-NonInteractive", "-Command", $"[System.IO.File]::WriteAllText('{cliOut.Replace("'", "''")}', '{{model}}')"]
-            : ["-c", $"printf '%s' '{{model}}' > \"{cliOut}\""];
+        string exe;
+        IReadOnlyList<string> launchTemplates;
+        if (OperatingSystem.IsWindows())
+        {
+            string scriptPath = Path.Combine(_tempRoot, "capture-model.cmd");
+            await File.WriteAllTextAsync(
+                scriptPath,
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n> \"%~1\" echo %~2\r\nexit /b 0\r\n",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            exe = scriptPath;
+            launchTemplates = [cliOut, "{model}"];
+        }
+        else
+        {
+            exe = "sh";
+            launchTemplates = ["-c", $"printf '%s' '{{model}}' > \"{cliOut}\""];
+        }
 
         CliHarnessProfile codexLikeProfile = new()
         {
@@ -781,11 +794,17 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
             RepositoryRoot = _tempRoot
         }, CancellationToken.None);
 
-        for (int i = 0; i < 200 && !File.Exists(cliOut); i++)
+        for (int i = 0; i < 400; i++)
         {
+            AdapterSessionStatus status = await codexAdapter.GetSessionStatusAsync(cliLaunched.SessionId, CancellationToken.None);
+            if (status.RunState == Enum_SessionRunState.Exited && File.Exists(cliOut))
+            {
+                break;
+            }
+
             await Task.Delay(50);
         }
-        Assert.True(File.Exists(cliOut));
+        Assert.True(File.Exists(cliOut), $"等待子进程写入模型覆盖输出文件超时：{cliOut}");
         Assert.Equal("o3-mini", (await File.ReadAllTextAsync(cliOut)).Trim());
 
         // Codex 非 GUID 会话必须诚实返回 false
