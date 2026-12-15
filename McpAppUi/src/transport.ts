@@ -38,7 +38,13 @@ import type {
   UpdateRepositorySettingsPayload,
   UpdateStatusPayload,
   UpdateUserConfigPayload,
-  UserBoardConfigPayload
+  UserBoardConfigPayload,
+  WorkflowItemPayload,
+  WorkflowListPayload,
+  WorkflowPendingApprovalPayload,
+  WorkflowRetryMode,
+  WorkflowRunDetailPayload,
+  WorkflowValidatePayload
 } from './types';
 
 export interface BoardTransport {
@@ -67,12 +73,21 @@ export interface BoardTransport {
       reportContent?: string;
     }
   ): Promise<unknown>;
-  retryTask(taskId: number): Promise<unknown>;
+  retryTask(taskId: number, retryMode?: WorkflowRetryMode): Promise<unknown>;
   startTaskNow(taskId: number): Promise<unknown>;
   requeueTask(taskId: number, reason?: string): Promise<unknown>;
   archiveTask(taskId: number, archived: boolean, includeSubtasks?: boolean): Promise<TaskArchiveResult>;
   archiveTasksBatch(taskIds: number[], archived: boolean): Promise<TaskArchiveResult>;
-  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown>;
+  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean, reason?: string): Promise<unknown>;
+  listWorkflows(params?: { layer?: string; kind?: string; includeShadowed?: boolean }): Promise<WorkflowListPayload>;
+  getWorkflow(workflowId: string): Promise<WorkflowItemPayload>;
+  validateWorkflow(workflowId: string): Promise<WorkflowValidatePayload>;
+  getWorkflowRun(runId: string): Promise<WorkflowRunDetailPayload>;
+  getWorkflowApproval(runId: string): Promise<WorkflowPendingApprovalPayload>;
+  resolveWorkflowApproval(
+    runId: string,
+    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[] }
+  ): Promise<unknown>;
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
   inspectCommits(taskId: number): Promise<TaskCommitInspection>;
@@ -318,8 +333,11 @@ export class WebBoardTransport implements BoardTransport {
     });
   }
 
-  retryTask(taskId: number): Promise<unknown> {
-    return apiJson(`/api/tasks/${taskId}/retry`, { method: 'POST' });
+  retryTask(taskId: number, retryMode?: WorkflowRetryMode): Promise<unknown> {
+    return apiJson(`/api/tasks/${taskId}/retry`, {
+      method: 'POST',
+      body: JSON.stringify(retryMode ? { retryMode } : {})
+    });
   }
 
   startTaskNow(taskId: number): Promise<unknown> {
@@ -347,10 +365,43 @@ export class WebBoardTransport implements BoardTransport {
     });
   }
 
-  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {
+  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean, reason?: string): Promise<unknown> {
     return apiJson(`/api/tasks/${taskId}/cancel`, {
       method: 'POST',
-      body: JSON.stringify({ cascadePolicy, cleanupWorktree })
+      body: JSON.stringify({ cascadePolicy, cleanupWorktree, ...(reason ? { reason } : {}) })
+    });
+  }
+
+  listWorkflows(params: { layer?: string; kind?: string; includeShadowed?: boolean } = {}): Promise<WorkflowListPayload> {
+    return apiJson<WorkflowListPayload>(`/api/workflows${toQueryString(params)}`);
+  }
+
+  getWorkflow(workflowId: string): Promise<WorkflowItemPayload> {
+    return apiJson<WorkflowItemPayload>(`/api/workflows/item${toQueryString({ ref: workflowId })}`);
+  }
+
+  validateWorkflow(workflowId: string): Promise<WorkflowValidatePayload> {
+    return apiJson<WorkflowValidatePayload>('/api/workflows/validate', {
+      method: 'POST',
+      body: JSON.stringify({ workflowId })
+    });
+  }
+
+  getWorkflowRun(runId: string): Promise<WorkflowRunDetailPayload> {
+    return apiJson<WorkflowRunDetailPayload>(`/api/workflows/runs/${encodeURIComponent(runId)}`);
+  }
+
+  getWorkflowApproval(runId: string): Promise<WorkflowPendingApprovalPayload> {
+    return apiJson<WorkflowPendingApprovalPayload>(`/api/workflows/runs/${encodeURIComponent(runId)}/approval`);
+  }
+
+  resolveWorkflowApproval(
+    runId: string,
+    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[] }
+  ): Promise<unknown> {
+    return apiJson(`/api/workflows/runs/${encodeURIComponent(runId)}/approval`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
     });
   }
 

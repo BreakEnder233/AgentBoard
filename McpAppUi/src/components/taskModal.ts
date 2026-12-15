@@ -1,6 +1,13 @@
 import type { BoardTransport } from '../transport';
-import type { BoardPayload, ModelTierKey, TagItem, TaskAttachment, TaskItem } from '../types';
+import type { BoardPayload, ModelTierKey, TagItem, TaskAttachment, TaskItem, WorkflowInputSpec, WorkflowLibrarySummary } from '../types';
 import { STATUS_LABELS, buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
+import {
+  collectWorkflowInputValues,
+  loadWorkflowCatalog,
+  loadWorkflowInputs,
+  renderDynamicWorkflowInputsHtml,
+  renderWorkflowOptionsHtml
+} from '../utils/workflowUi';
 import {
   bindAttachmentInteractions,
   extractFilesFromClipboard,
@@ -40,6 +47,11 @@ export function createTaskModal(
   const inDesc = document.getElementById('inDesc') as HTMLTextAreaElement;
   const inPriority = document.getElementById('inPriority') as HTMLInputElement;
   const inMode = document.getElementById('inMode') as HTMLSelectElement;
+  const taskWorkflowLockNotice = document.getElementById('taskWorkflowLockNotice')!;
+  const taskWorkflowWrap = document.getElementById('taskWorkflowWrap')!;
+  const inWorkflowId = document.getElementById('inWorkflowId') as HTMLSelectElement;
+  const inWorkflowMeta = document.getElementById('inWorkflowMeta')!;
+  const inWorkflowInputsHost = document.getElementById('inWorkflowInputsHost')!;
   const inAutoMerge = document.getElementById('inAutoMerge') as HTMLSelectElement;
   const inParent = document.getElementById('inParentTask') as HTMLSelectElement;
   const tierShortcutHost = document.getElementById('taskTierShortcutHost')!;
@@ -73,11 +85,81 @@ export function createTaskModal(
   let userTouchedModel = false;
   let userTouchedPreset = false;
   let userTouchedWalkthrough = false;
+  let userTouchedMode = false;
+  let userTouchedWorkflow = false;
   let selectedTierKey: ModelTierKey | null = null;
   let followDefaultModel = true;
   let initialFormSnapshot = '';
   let modelSelector: ModelSelectorController | null = null;
+  let workflowCatalog: WorkflowLibrarySummary[] = [];
+  let workflowInputSpecs: WorkflowInputSpec[] = [];
+  let workflowInputValues: Record<string, string> = {};
+  let workflowLoadSeq = 0;
   inRequireWalkthrough.onchange = () => { userTouchedWalkthrough = true; };
+
+  const isWorkflowLocked = (): boolean => Boolean(editingTask?.workflowRunId);
+
+  const syncWorkflowSection = async (preserveInputs = true, explicitWorkflowId?: string | null) => {
+    const isWorkflowMode = inMode.value === 'Workflow';
+    const locked = isWorkflowLocked();
+    taskWorkflowLockNotice.classList.toggle('hidden', !locked);
+    inMode.disabled = locked;
+    inWorkflowId.disabled = locked;
+    taskWorkflowWrap.classList.toggle('hidden', !isWorkflowMode);
+    if (!isWorkflowMode) {
+      inWorkflowMeta.textContent = '';
+      inWorkflowInputsHost.classList.add('hidden');
+      inWorkflowInputsHost.innerHTML = '';
+      return;
+    }
+
+    const seq = ++workflowLoadSeq;
+    const prevValues = preserveInputs
+      ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
+      : {};
+    workflowInputValues = prevValues;
+
+    const currentValue = explicitWorkflowId !== undefined
+      ? (explicitWorkflowId || '')
+      : (inWorkflowId.value || editingTask?.workflowId || '');
+
+    if (currentValue && !Array.from(inWorkflowId.options).some(o => o.value === currentValue)) {
+      inWorkflowId.innerHTML = `<option value="">— 请选择工作流模板 —</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+      inWorkflowId.value = currentValue;
+    }
+
+    try {
+      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.repository?.repoId);
+    } catch {
+      workflowCatalog = [];
+    }
+    if (seq !== workflowLoadSeq) return;
+
+    inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue);
+    inWorkflowId.value = currentValue;
+
+    const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
+    inWorkflowMeta.textContent = selectedWf
+      ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
+      : (currentValue ? '' : '请选择要执行的工作流模板');
+
+    if (!currentValue) {
+      workflowInputSpecs = [];
+      inWorkflowInputsHost.classList.add('hidden');
+      inWorkflowInputsHost.innerHTML = '';
+      return;
+    }
+
+    inWorkflowInputsHost.classList.remove('hidden');
+    inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
+    try {
+      workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
+    } catch {
+      workflowInputSpecs = [];
+    }
+    if (seq !== workflowLoadSeq) return;
+    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, locked, 'task');
+  };
 
   const renderTierBar = () => {
     renderTierShortcutBar(
@@ -137,6 +219,7 @@ export function createTaskModal(
     desc: inDesc.value,
     priority: inPriority.value,
     mode: inMode.value,
+    workflowId: inWorkflowId.value,
     autoMerge: inAutoMerge.value,
     parent: inParent.value,
     adapter: inAdapter.value,
@@ -261,6 +344,7 @@ export function createTaskModal(
       const hint = [
         tag.defaultModel ? `模型:${tag.defaultModel}` : '',
         tag.defaultVerifyPreset ? `验证:${tag.defaultVerifyPreset}` : '',
+        tag.defaultWorkflowId ? `工作流:${tag.defaultWorkflowId}` : '',
         tag.defaultRequireWalkthrough === true ? '需WT' : tag.defaultRequireWalkthrough === false ? '免WT' : ''
       ]
         .filter(Boolean).join(' · ');
@@ -292,6 +376,7 @@ export function createTaskModal(
     let defaultModel: string | null = null;
     let defaultPreset: string | null = null;
     let defaultRequireWt: boolean | null = null;
+    let defaultWorkflowId: string | null = null;
     for (const tid of selectedTagIds) {
       let cursor: number | null | undefined = tid;
       const seen = new Set<number>();
@@ -301,6 +386,7 @@ export function createTaskModal(
         if (!tag) break;
         if (!defaultModel && tag.defaultModel) defaultModel = tag.defaultModel;
         if (!defaultPreset && tag.defaultVerifyPreset) defaultPreset = tag.defaultVerifyPreset;
+        if (!defaultWorkflowId && tag.defaultWorkflowId) defaultWorkflowId = tag.defaultWorkflowId;
         if (defaultRequireWt === null && typeof tag.defaultRequireWalkthrough === 'boolean') {
           defaultRequireWt = tag.defaultRequireWalkthrough;
         }
@@ -344,6 +430,16 @@ export function createTaskModal(
         : (defaultRequireWt !== null
             ? defaultRequireWt
             : Boolean(currentBoard?.config?.requireWalkthroughByDefault));
+    }
+    if (!userTouchedMode && !userTouchedWorkflow) {
+      if (defaultWorkflowId) {
+        inMode.value = 'Workflow';
+        void syncWorkflowSection(false, defaultWorkflowId);
+      } else if (inMode.value === 'Workflow') {
+        inMode.value = 'AutoImplement';
+        inWorkflowId.value = '';
+        void syncWorkflowSection(false, '');
+      }
     }
   };
 
@@ -431,6 +527,17 @@ export function createTaskModal(
     userTouchedPreset = true;
   };
 
+  inMode.onchange = () => {
+    userTouchedMode = true;
+    void syncWorkflowSection(true);
+  };
+
+  inWorkflowId.onchange = () => {
+    userTouchedWorkflow = true;
+    workflowInputValues = {};
+    void syncWorkflowSection(false, inWorkflowId.value);
+  };
+
   inParent.onchange = () => {
     if (!editingTask && currentBoard) {
       applyInheritedTagDefaults(currentBoard.snapshot.tags);
@@ -476,6 +583,8 @@ export function createTaskModal(
     userTouchedModel = false;
     userTouchedPreset = false;
     userTouchedWalkthrough = false;
+    userTouchedMode = false;
+    userTouchedWorkflow = false;
     followDefaultModel = true;
     selectedTierKey = null;
     selectedDepIds = new Set();
@@ -483,6 +592,8 @@ export function createTaskModal(
     draftAttachments = [];
     newlyUploadedIds = new Set();
     uploadingCount = 0;
+    workflowInputSpecs = [];
+    workflowInputValues = {};
 
     titleEl.textContent = presetParentId ? `派发子工单（父工单 #${presetParentId}）` : '新建工单';
     submitBtn.textContent = '创建工单';
@@ -491,6 +602,10 @@ export function createTaskModal(
     form.reset();
     inPriority.value = '50';
     inMode.value = 'AutoImplement';
+    inMode.disabled = false;
+    inWorkflowId.disabled = false;
+    inWorkflowId.innerHTML = '<option value="">— 请选择工作流模板 —</option>';
+    inWorkflowId.value = '';
     inAutoMerge.value = boardState.config.autoMergeByDefault ? 'true' : 'false';
     inRequireWalkthrough.checked = presetParentId ? false : Boolean(boardState.config.requireWalkthroughByDefault);
     inPublish.checked = true;
@@ -503,6 +618,7 @@ export function createTaskModal(
       boardState.config.defaultModel || 'pro',
       'default'
     );
+    void syncWorkflowSection(false, '');
     renderTaskAttachments();
     if (prefill?.title) {
       inTitle.value = prefill.title;
@@ -519,6 +635,10 @@ export function createTaskModal(
     userTouchedModel = false;
     userTouchedPreset = true;
     userTouchedWalkthrough = true;
+    userTouchedMode = true;
+    userTouchedWorkflow = Boolean(task.workflowId);
+    workflowInputSpecs = [];
+    workflowInputValues = {};
     followDefaultModel = task.modelSource === 'default';
     selectedTierKey = task.modelSource?.startsWith('tier:')
       ? normalizeTierKey(task.modelSource.slice('tier:'.length))
@@ -536,7 +656,20 @@ export function createTaskModal(
     inTitle.value = task.title;
     inDesc.value = task.description;
     inPriority.value = String(task.priority);
-    inMode.value = task.executionMode === 'PlanOnly' ? 'PlanOnly' : 'AutoImplement';
+    const hasModeOption = Array.from(inMode.options).some(opt => opt.value === task.executionMode);
+    if (!hasModeOption && task.executionMode) {
+      const opt = document.createElement('option');
+      opt.value = task.executionMode;
+      opt.textContent = task.executionMode;
+      opt.hidden = true;
+      inMode.appendChild(opt);
+    }
+    inMode.value = task.executionMode || 'AutoImplement';
+    const initialWfId = task.workflowId || '';
+    inWorkflowId.innerHTML = initialWfId
+      ? `<option value="">— 请选择工作流模板 —</option><option value="${esc(initialWfId)}">${esc(initialWfId)}</option>`
+      : '<option value="">— 请选择工作流模板 —</option>';
+    inWorkflowId.value = initialWfId;
     inAutoMerge.value = task.autoMerge ? 'true' : 'false';
     inRequireWalkthrough.checked = Boolean(task.requireWalkthrough);
 
@@ -548,6 +681,7 @@ export function createTaskModal(
       task.model,
       task.verifyPreset
     );
+    void syncWorkflowSection(false, initialWfId);
     renderTaskAttachments();
     if (prefill?.title) {
       inTitle.value = prefill.title;
@@ -623,6 +757,11 @@ export function createTaskModal(
         const parentRaw = inParent.value;
         const parentTaskId = parentRaw ? Number(parentRaw) : undefined;
         const attachmentIds = draftAttachments.map(a => a.id);
+        const lockedWorkflow = isWorkflowLocked();
+        if (inMode.value === 'Workflow' && !inWorkflowId.value && !lockedWorkflow) {
+          showToast('选择工作流编排模式时必须指定工作流模板');
+          return;
+        }
         const payload: Record<string, unknown> = {
           title: inTitle.value.trim(),
           description: inDesc.value.trim(),
@@ -637,6 +776,13 @@ export function createTaskModal(
         };
 
         if (editingTask) {
+          if (lockedWorkflow) {
+            delete payload.executionMode;
+          } else if (inMode.value === 'Workflow' && inWorkflowId.value) {
+            payload.workflowId = inWorkflowId.value;
+          } else if (editingTask.workflowId) {
+            payload.clearWorkflowId = true;
+          }
           if (userTouchedModel) {
             if (followDefaultModel) {
               payload.useDefaultModel = true;
@@ -671,6 +817,9 @@ export function createTaskModal(
             payload.model = resolvedModel;
           }
           if (parentTaskId) payload.parentTaskId = parentTaskId;
+          if (inMode.value === 'Workflow' && inWorkflowId.value) {
+            payload.workflowId = inWorkflowId.value;
+          }
           payload.publishImmediately = inPublish.checked;
           const created = await transport.createTask(payload);
           newlyUploadedIds.clear();

@@ -7,6 +7,7 @@ export interface TagItem {
   defaultModel?: string | null;
   defaultVerifyPreset?: string | null;
   defaultRequireWalkthrough?: boolean | null;
+  defaultWorkflowId?: string | null;
   promptHint?: string | null;
   sortOrder: number;
 }
@@ -171,6 +172,7 @@ export interface ScheduledTaskItem {
   taskDescription: string;
   priority: number;
   executionMode: string;
+  workflowId?: string | null;
   autoMerge: boolean;
   adapterName: string;
   model: string;
@@ -220,6 +222,8 @@ export interface TaskItem {
   description: string;
   priority: number;
   executionMode: string;
+  workflowId?: string | null;
+  workflowRunId?: string | null;
   dispatchMode?: string;
   status: string;
   autoMerge: boolean;
@@ -254,6 +258,7 @@ export interface TaskItem {
   waitTimeoutAtUtc?: string | null;
   waitingForTaskIds?: number[];
   waitMode?: string;
+  waitKind?: 'None' | 'Collaboration' | 'WorkflowApproval' | string;
   waitReason?: string | null;
   createdAtUtc: string;
   updatedAtUtc: string;
@@ -279,6 +284,8 @@ export interface BatchUpdateTasksPayload {
   taskIds: number[];
   priority?: number;
   executionMode?: string;
+  workflowId?: string;
+  clearWorkflowId?: boolean;
   autoMerge?: boolean;
   requireWalkthrough?: boolean;
   adapterName?: string;
@@ -1143,4 +1150,210 @@ export interface SystemControlResult {
   bootId: string;
   pid: number;
   message: string;
+}
+
+export type WorkflowSourceLayer = 'Builtin' | 'Global' | 'Repo' | string;
+export type WorkflowKind = 'Workflow' | 'Subflow' | string;
+export type WorkflowRetryMode = 'ResumeFailedStep' | 'RestartWorkflow';
+
+export interface WorkflowInputSpec {
+  name: string;
+  type: string;
+  required: boolean;
+  defaultValue?: string;
+  description?: string;
+}
+
+export interface WorkflowDiagnosticItem {
+  code: string;
+  message: string;
+  isWarning?: boolean;
+  stepId?: string | null;
+}
+
+export interface WorkflowLibrarySummary {
+  canonicalRef: string;
+  bareId: string;
+  layer: WorkflowSourceLayer;
+  kind: WorkflowKind;
+  name: string;
+  description: string;
+  isReadOnly: boolean;
+  sourceSha256: string;
+  hasCommandVerify: boolean;
+  shadowedBy?: string | null;
+  filePath?: string | null;
+}
+
+export interface WorkflowListPayload {
+  repoId?: string | null;
+  hasRepoLibrary: boolean;
+  globalWorkflowsRoot?: string;
+  repoWorkflowsRoot?: string | null;
+  workflows: WorkflowLibrarySummary[];
+}
+
+export interface WorkflowItemPayload {
+  canonicalRef: string;
+  bareId: string;
+  layer: WorkflowSourceLayer;
+  isReadOnly: boolean;
+  sourceSha256: string;
+  filePath?: string | null;
+  yamlContent: string;
+  valid: boolean;
+  hasCommandVerify: boolean;
+  diagnostics: WorkflowDiagnosticItem[];
+}
+
+export interface WorkflowGraphPreviewNode {
+  id: string;
+  label: string;
+  kind: string;
+  subflowInstanceId?: string | null;
+  subflowDomainId?: string | null;
+  workspace?: string;
+  session?: string;
+  verifyMode?: string | null;
+  deliverMode?: string | null;
+  maxIterations?: number | null;
+  onMaxIterations?: string | null;
+}
+
+export interface WorkflowGraphPreviewEdge {
+  fromStepId: string;
+  toStepId: string;
+  kind: string;
+  branchName?: string | null;
+  decisionRole?: string | null;
+  isLoopEdge?: boolean;
+  isBoundedLoopEdge?: boolean;
+  crossesSubflowExit?: boolean;
+}
+
+export interface WorkflowGraphLoopBoundary {
+  stepId: string;
+  subflowDomainId?: string | null;
+  maxIterations: number;
+  onMaxIterations?: string | null;
+}
+
+export interface WorkflowGraphPreview {
+  workflowId: string;
+  name: string;
+  kind: WorkflowKind;
+  entryStepId: string;
+  maxTotalSteps: number;
+  hasCommandVerify: boolean;
+  nodes: WorkflowGraphPreviewNode[];
+  edges: WorkflowGraphPreviewEdge[];
+  loopBoundaries: WorkflowGraphLoopBoundary[];
+  mermaid?: string;
+}
+
+export interface WorkflowValidatePayload {
+  valid: boolean;
+  hasCommandVerify: boolean;
+  sessionLocalCompatible: boolean;
+  diagnostics: WorkflowDiagnosticItem[];
+  sessionLocalDiagnostics: WorkflowDiagnosticItem[];
+  preview?: WorkflowGraphPreview | null;
+}
+
+export interface WorkflowRunSummary {
+  runId: string;
+  carrierKind: string;
+  taskId?: number | null;
+  repoId?: string | null;
+  workflowId: string;
+  workflowName: string;
+  workflowSourceSha256: string;
+  status: string;
+  isTerminal: boolean;
+  waitingApproval: boolean;
+  currentStepId?: string | null;
+  currentExecutionId?: string | null;
+  activeSubflowDomainId?: string | null;
+  currentStepToken?: string | null;
+  totalStepsExecuted: number;
+  stepGlobalAttempts: Record<string, number>;
+  loopDomainIterations: Record<string, number>;
+  storageDirPath?: string | null;
+  outcomeSummary?: string | null;
+  lastError?: string | null;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+  completedAtUtc?: string | null;
+}
+
+export interface WorkflowStepExecutionSummary {
+  executionId: string;
+  sequence: number;
+  stepId: string;
+  stepKind: string;
+  subflowInstanceId?: string | null;
+  subflowDomainId?: string | null;
+  globalAttempt: number;
+  loopIteration: number;
+  status: string;
+  verdict?: string | null;
+  nextStepId?: string | null;
+  transitionEdgeKind?: string | null;
+  summary?: string | null;
+  artifactPath?: string | null;
+  error?: string | null;
+  startedAtUtc: string;
+  endedAtUtc?: string | null;
+}
+
+export interface WorkflowCurrentPromptPayload {
+  runId: string;
+  taskId?: number | null;
+  repoId?: string | null;
+  workflowId: string;
+  workflowName: string;
+  status: string;
+  isTerminal: boolean;
+  waitingApproval: boolean;
+  storageDirPath?: string | null;
+  stepId?: string | null;
+  stepTitle?: string | null;
+  stepKind?: string | null;
+  globalAttempt?: number | null;
+  loopIteration?: number | null;
+  effectiveSessionMode?: string | null;
+  prompt?: string | null;
+  fullPrompt?: string | null;
+  artifactPaths?: string[];
+  outcomeSummary?: string | null;
+  lastError?: string | null;
+}
+
+export interface WorkflowPendingApprovalPayload {
+  runId: string;
+  carrierKind?: string;
+  taskId?: number | null;
+  repoId?: string | null;
+  waitingApproval: boolean;
+  workflowId?: string;
+  workflowName?: string;
+  stepId?: string;
+  stepTitle?: string;
+  prompt?: string;
+  artifactPaths?: string[];
+  storageDirPath?: string | null;
+  requireNoteOnReject?: boolean;
+  approvalNonce?: string;
+  auditSource?: string;
+  createdAtUtc?: string;
+  updatedAtUtc?: string;
+}
+
+export interface WorkflowRunDetailPayload {
+  repoId?: string | null;
+  run: WorkflowRunSummary;
+  maxTotalSteps: number;
+  currentPrompt?: WorkflowCurrentPromptPayload | null;
+  pendingApproval?: WorkflowPendingApprovalPayload | null;
+  executions: WorkflowStepExecutionSummary[];
 }

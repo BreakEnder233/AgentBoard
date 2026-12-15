@@ -33,6 +33,10 @@ import type {
   UpdateInstallMode,
   UpdateOperationState,
   UpdateStatus,
+  WorkflowItem,
+  WorkflowRunDetail,
+  WorkflowSummary,
+  WorkflowValidateOutput,
   queryBoardDataRpc,
   runBoardActionRpc,
 } from "../shared/board";
@@ -233,6 +237,7 @@ function parseTag(raw: unknown): BoardTag | null {
     defaultModel: asNullableString(obj.defaultModel),
     defaultVerifyPreset: asNullableString(obj.defaultVerifyPreset),
     defaultRequireWalkthrough: asNullableBoolean(obj.defaultRequireWalkthrough),
+    defaultWorkflowId: asNullableString(obj.defaultWorkflowId),
     promptHint: asNullableString(obj.promptHint),
     sortOrder: asNumber(obj.sortOrder, 0),
   };
@@ -265,6 +270,10 @@ function parseTask(raw: unknown): BoardTask | null {
     description: asString(obj.description),
     status: asString(obj.status, "Unknown"),
     executionMode: asString(obj.executionMode, "AutoImplement"),
+    workflowId: asNullableString(obj.workflowId),
+    workflowRunId: asNullableString(obj.workflowRunId),
+    waitKind: asNullableString(obj.waitKind),
+    waitReason: asNullableString(obj.waitReason),
     dispatchMode: asString(obj.dispatchMode, "NewSession"),
     priority: asNumber(obj.priority, 50),
     autoMerge: asBoolean(obj.autoMerge, true),
@@ -273,6 +282,7 @@ function parseTask(raw: unknown): BoardTask | null {
     model: asString(obj.model, "pro"),
     verifyPreset: asString(obj.verifyPreset),
     sessionId: asNullableString(obj.sessionId),
+    managedSessionId: asNullableString(obj.managedSessionId),
     sessionTitle: asNullableString(obj.sessionTitle),
     branchName: asNullableString(obj.branchName),
     worktreePath: asNullableString(obj.worktreePath),
@@ -385,6 +395,7 @@ function parseScheduledTask(raw: unknown): ScheduledTask | null {
     taskDescription: asString(obj.taskDescription),
     priority: asNumber(obj.priority, 50),
     executionMode: asString(obj.executionMode, "AutoImplement"),
+    workflowId: asNullableString(obj.workflowId),
     autoMerge: asBoolean(obj.autoMerge, true),
     adapterName: asString(obj.adapterName, "paseo"),
     model: asString(obj.model, "pro"),
@@ -1092,6 +1103,106 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         if (!systemStatus) return { ok: false, error: "系统状态返回格式异常" };
         return { ok: true, error: null, systemStatus };
       }
+
+      case "workflows": {
+        const qs = toQueryString({ kind: input.workflowKind });
+        const res = await fetchWithTimeout(`${serverUrl}/api/workflows${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `获取工作流列表失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json());
+        const list = Array.isArray(raw?.workflows) ? raw.workflows : [];
+        const workflows: WorkflowSummary[] = list
+          .map(asRecord)
+          .filter((x): x is Record<string, unknown> => x !== null)
+          .map((w) => ({
+            canonicalRef: asString(w.canonicalRef),
+            bareId: asString(w.bareId),
+            layer: asString(w.layer),
+            kind: asString(w.kind, "Workflow"),
+            name: asString(w.name),
+            description: asString(w.description),
+            isReadOnly: asBoolean(w.isReadOnly, false),
+            sourceSha256: asString(w.sourceSha256),
+            hasCommandVerify: asBoolean(w.hasCommandVerify, false),
+            shadowedBy: asNullableString(w.shadowedBy),
+            filePath: asNullableString(w.filePath),
+          }));
+        return { ok: true, error: null, workflows };
+      }
+
+      case "workflow-item": {
+        if (!input.workflowId) return { ok: false, error: "缺少 workflowId" };
+        const qs = toQueryString({ ref: input.workflowId });
+        const res = await fetchWithTimeout(`${serverUrl}/api/workflows/item${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `读取工作流模板失败（HTTP ${res.status}）` };
+        const w = asRecord(await res.json());
+        if (!w) return { ok: false, error: "工作流返回格式异常" };
+        const workflowItem: WorkflowItem = {
+          canonicalRef: asString(w.canonicalRef),
+          bareId: asString(w.bareId),
+          layer: asString(w.layer),
+          kind: asString(w.kind, "Workflow"),
+          name: asString(w.name),
+          description: asString(w.description),
+          isReadOnly: asBoolean(w.isReadOnly, false),
+          sourceSha256: asString(w.sourceSha256),
+          hasCommandVerify: asBoolean(w.hasCommandVerify, false),
+          shadowedBy: asNullableString(w.shadowedBy),
+          filePath: asNullableString(w.filePath),
+          yamlContent: asNullableString(w.yamlContent),
+        };
+        return { ok: true, error: null, workflowItem };
+      }
+
+      case "workflow-validate": {
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/workflows/validate`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              workflowId: input.workflowId,
+              yamlContent: input.yamlContent,
+            }),
+          },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `校验工作流失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as WorkflowValidateOutput;
+        return { ok: true, error: null, workflowValidation: raw };
+      }
+
+      case "workflow-run": {
+        if (!input.runId) return { ok: false, error: "缺少 runId" };
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/workflows/runs/${encodeURIComponent(input.runId)}`,
+          { method: "GET" },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `读取工作流运行状态失败（HTTP ${res.status}）` };
+        const raw = (await res.json()) as WorkflowRunDetail;
+        return { ok: true, error: null, workflowRun: raw };
+      }
+
+      case "workflow-approval": {
+        if (!input.runId) return { ok: false, error: "缺少 runId" };
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/workflows/runs/${encodeURIComponent(input.runId)}/approval`,
+          { method: "GET" },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `读取工作流审批详情失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json());
+        const workflowApproval = raw
+          ? {
+              runId: asString(raw.runId, input.runId),
+              stepId: asString(raw.stepId),
+              prompt: asString(raw.prompt),
+              approvalNonce: asNullableString(raw.approvalNonce),
+              requestedAtUtc: asString(raw.requestedAtUtc),
+            }
+          : null;
+        return { ok: true, error: null, workflowApproval };
+      }
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "查询失败" };
@@ -1230,6 +1341,9 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (typeof req.parentTaskId === "number" && req.parentTaskId > 0) {
           payload.parentTaskId = Math.round(req.parentTaskId);
         }
+        if (req.workflowId && req.workflowId.trim().length > 0) {
+          payload.workflowId = req.workflowId.trim();
+        }
         body = JSON.stringify(payload);
         defaultOkMessage = "已创建工单。";
         break;
@@ -1245,6 +1359,8 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (req.title !== undefined) payload.title = req.title.trim();
         if (req.description !== undefined) payload.description = req.description.trim();
         if (req.executionMode !== undefined) payload.executionMode = req.executionMode;
+        if (req.workflowId !== undefined) payload.workflowId = req.workflowId ? req.workflowId.trim() : null;
+        if (req.clearWorkflowId) payload.clearWorkflowId = true;
         if (req.priority !== undefined) payload.priority = Math.round(req.priority);
         if (req.autoMerge !== undefined) payload.autoMerge = req.autoMerge;
         if (req.adapterName !== undefined) payload.adapterName = req.adapterName.trim();
@@ -1338,8 +1454,34 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         body = JSON.stringify({
           cascadePolicy: input.cascadePolicy || "KeepDependentsBlocked",
           cleanupWorktree: Boolean(input.cleanupWorktree),
+          reason: input.reason?.trim() || undefined,
         });
         defaultOkMessage = `已撤销工单 #${input.taskId}。`;
+        break;
+      }
+
+      case "retry": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/retry`;
+        method = "POST";
+        body = JSON.stringify(input.retryMode ? { retryMode: input.retryMode } : {});
+        defaultOkMessage = `工单 #${input.taskId} 已重新激活。`;
+        break;
+      }
+
+      case "workflow-approval": {
+        const runId = input.runId?.trim() ?? "";
+        if (!runId) return { ok: false, message: "缺少工作流运行编号 runId。" };
+        const approvalNonce = input.approvalNonce?.trim() ?? "";
+        if (!approvalNonce) return { ok: false, message: "缺少审批凭证 approvalNonce。" };
+        url = `${serverUrl}/api/workflows/runs/${encodeURIComponent(runId)}/approval`;
+        method = "POST";
+        body = JSON.stringify({
+          approved: Boolean(input.approved),
+          approvalNonce,
+          note: input.note?.trim() || undefined,
+        });
+        defaultOkMessage = input.approved ? "已批准工作流人工审批。" : "已驳回当前工作流步骤。";
         break;
       }
 

@@ -234,6 +234,54 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Throws<ArgumentException>(() => FileSystemBrowseService.CreateDirectory(sandbox, "a/b"));
     }
 
+    // 行为: AgentBoard/前端产物与看板快照完整暴露 Workflow 字段、待审批态且不泄漏审批凭证
+    [Fact]
+    public void WorkflowUiBundleAndSnapshot_ExposeWorkflowFieldsWithoutApprovalNonceLeak()
+    {
+        TagItem wfTag = _tagService.CreateTag(new CreateTagRequest
+        {
+            Name = "工作流默认标签",
+            Color = "#6366f1",
+            DefaultWorkflowId = "builtin:plan-review-implement"
+        });
+
+        TaskItem wfTask = _boardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "Workflow UI 快照验证单",
+            ExecutionMode = Enum_ExecutionMode.Workflow,
+            WorkflowId = "builtin:plan-review-implement",
+            TagIds = [wfTag.Id],
+            PublishImmediately = true
+        });
+
+        BoardSnapshotPayloadBuilder builder = new(
+            _boardService,
+            new HarnessAdapterRegistry([]),
+            new SessionWakeHub(_notifier));
+
+        object payload = builder.Build(null, null, null, null);
+        System.Text.Json.JsonSerializerOptions jsonOpts = new(System.Text.Json.JsonSerializerDefaults.Web);
+        jsonOpts.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
+        string json = System.Text.Json.JsonSerializer.Serialize(payload, jsonOpts);
+        Assert.Contains("\"Workflow\"", json);
+        Assert.Contains("builtin:plan-review-implement", json);
+        Assert.DoesNotContain("approvalNonce", json, StringComparison.OrdinalIgnoreCase);
+
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string wwwrootDir = Path.Combine(repoRoot, "Src", "AgentBoard.Server", "wwwroot");
+        string indexHtml = File.ReadAllText(Path.Combine(wwwrootDir, "index.html"));
+        string appJs = File.ReadAllText(Path.Combine(wwwrootDir, "app.js"));
+        string mcpAppHtml = File.ReadAllText(Path.Combine(wwwrootDir, "mcp-app.html"));
+
+        Assert.Contains("inWorkflowId", indexHtml);
+        Assert.Contains("wfApprovalNote", appJs);
+        Assert.Contains("wfRetryMode", appJs);
+        Assert.Contains("actWorkflowAbort", appJs);
+        Assert.Contains("board_workflow_approval", mcpAppHtml);
+        Assert.Contains("wfApprovalNote", mcpAppHtml);
+        Assert.Equal("builtin:plan-review-implement", wfTask.WorkflowId);
+    }
+
     private TaskItem CreateAndRunTask(string title, int priority = 50)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

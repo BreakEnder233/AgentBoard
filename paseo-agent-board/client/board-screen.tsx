@@ -26,6 +26,7 @@ import {
 import { PerformancePlanPanel } from "./performance-panel";
 import { TaskDetailPanel } from "./task-detail-panel";
 import { TimelineView } from "./timeline-view";
+import { formatShortWorkflowRef } from "./workflow-helpers";
 import {
   BoardButton,
   ChipButton,
@@ -1085,6 +1086,12 @@ function TaskCard({
 }) {
   const colors = theme.colors;
   const accent = STATUS_ACCENT[task.status] ?? colors.border;
+  const isWorkflowTask = task.executionMode === "Workflow" || Boolean(task.workflowId || task.workflowRunId);
+  const isWorkflowApproval = task.status === "Waiting" && task.waitKind === "WorkflowApproval";
+  const isWorkflowServerPhase =
+    isWorkflowTask &&
+    (isWorkflowApproval || task.status === "WaitingVerify" || (task.status === "Running" && !task.managedSessionId));
+  const effectiveStale = isWorkflowServerPhase ? false : isStale;
 
   return (
     <Pressable
@@ -1136,17 +1143,37 @@ function TaskCard({
       </View>
 
       {/* 标签 & 告警徽标 */}
-      {tags.length > 0 || unreadCount > 0 || isStale ? (
+      {tags.length > 0 || unreadCount > 0 || effectiveStale || isWorkflowTask ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
           {tags.map((tag) => (
             <TagChip key={tag.id} tag={tag} />
           ))}
+          {isWorkflowTask ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#6366f122" }}>
+              <Text style={{ color: "#6366f1", fontSize: 10, fontWeight: "600" }}>
+                WF:{formatShortWorkflowRef(task.workflowId) || "Workflow"}
+              </Text>
+            </View>
+          ) : null}
+          {isWorkflowApproval ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#f59e0b22" }}>
+              <Text style={{ color: "#d97706", fontSize: 10, fontWeight: "600" }}>⏳ 待审批</Text>
+            </View>
+          ) : task.status === "WaitingVerify" && isWorkflowTask ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#3b82f622" }}>
+              <Text style={{ color: "#3b82f6", fontSize: 10, fontWeight: "600" }}>Verify步骤</Text>
+            </View>
+          ) : isWorkflowTask && task.workflowRunId && task.status === "Running" && !task.managedSessionId ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#64748b22" }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>流程调度中</Text>
+            </View>
+          ) : null}
           {unreadCount > 0 ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#3b82f622" }}>
               <Text style={{ color: "#3b82f6", fontSize: 10, fontWeight: "600" }}>💬 未读 {unreadCount}</Text>
             </View>
           ) : null}
-          {isStale ? (
+          {effectiveStale ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#ef444422" }}>
               <Text style={{ color: "#ef4444", fontSize: 10, fontWeight: "600" }}>⚠ 会话疑似失联</Text>
             </View>
@@ -1201,7 +1228,7 @@ function TaskCard({
         {task.status === "PlanReady" ? (
           <BoardButton label="✓ 批准开工" variant="success" size="xs" disabled={busy} theme={theme} onPress={() => onAction("approve-plan")} />
         ) : null}
-        {task.status === "Waiting" ? (
+        {task.status === "Waiting" && task.waitKind !== "WorkflowApproval" ? (
           <BoardButton label="⚡ 强制唤醒" variant="warn" size="xs" disabled={busy} theme={theme} onPress={() => onAction("force-wake")} />
         ) : null}
         {task.status === "Failed" || task.status === "Cancelled" ? (

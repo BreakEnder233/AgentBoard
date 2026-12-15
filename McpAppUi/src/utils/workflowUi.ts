@@ -1,0 +1,186 @@
+import type { BoardTransport } from '../transport';
+import type { WorkflowInputSpec, WorkflowLibrarySummary } from '../types';
+import { esc } from '../utils';
+
+function stripYamlQuotes(raw: string): string {
+  const s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function stripInlineYamlComment(raw: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
+/**
+ * 从工作流 YAML 文本中解析顶层 `inputs:` 定义，供建单/编辑弹窗动态渲染输入表单。
+ */
+export function parseWorkflowInputsFromYaml(yamlContent?: string | null): WorkflowInputSpec[] {
+  if (!yamlContent) return [];
+  const lines = yamlContent.replace(/\r\n/g, '\n').split('\n');
+  const result: WorkflowInputSpec[] = [];
+
+  let inInputsBlock = false;
+  let inputsIndent = -1;
+  let currentIndent = -1;
+  let current: WorkflowInputSpec | null = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (!inInputsBlock) {
+      if (indent === 0 && /^inputs\s*:\s*(#.*)?$/.test(trimmed)) {
+        inInputsBlock = true;
+        inputsIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= inputsIndent) {
+      break;
+    }
+
+    const cleanLine = stripInlineYamlComment(trimmed);
+    const kvIdx = cleanLine.indexOf(':');
+    if (kvIdx <= 0) continue;
+    const key = cleanLine.slice(0, kvIdx).trim();
+    const val = cleanLine.slice(kvIdx + 1).trim();
+
+    if (current === null || indent <= currentIndent) {
+      if (current) result.push(current);
+      currentIndent = indent;
+      current = {
+        name: stripYamlQuotes(key),
+        type: 'string',
+        required: false,
+        defaultValue: val ? stripYamlQuotes(val) : undefined
+      };
+    } else if (current) {
+      if (key === 'type' && val) current.type = stripYamlQuotes(val);
+      else if (key === 'required') current.required = val.toLowerCase() === 'true';
+      else if (key === 'default' && val !== 'null' && val !== '~') current.defaultValue = stripYamlQuotes(val);
+      else if (key === 'description' && val) current.description = stripYamlQuotes(val);
+    }
+  }
+
+  if (current) result.push(current);
+  return result;
+}
+
+export function formatWorkflowOptionLabel(w: WorkflowLibrarySummary): string {
+  const layerTag = w.layer === 'Builtin' ? '内置' : w.layer === 'Repo' ? '仓库' : '全局';
+  const title = w.name && w.name !== w.bareId ? `${w.name} (${w.canonicalRef})` : w.canonicalRef;
+  return `[${layerTag}] ${title}`;
+}
+
+export function formatShortWorkflowRef(workflowId?: string | null): string {
+  if (!workflowId) return '';
+  return workflowId.replace(/^(builtin|global|repo):/i, '');
+}
+
+export function renderWorkflowOptionsHtml(
+  workflows: WorkflowLibrarySummary[],
+  selectedWorkflowId?: string | null,
+  emptyLabel = '— 请选择工作流模板 —'
+): string {
+  const filtered = workflows.filter(w => !w.kind || w.kind === 'Workflow');
+  const list = filtered.length > 0 ? filtered : workflows;
+  const options: string[] = [`<option value="">${esc(emptyLabel)}</option>`];
+  const hasSelected = Boolean(selectedWorkflowId && list.some(w => w.canonicalRef === selectedWorkflowId));
+  if (selectedWorkflowId && !hasSelected) {
+    options.push(`<option value="${esc(selectedWorkflowId)}">${esc(selectedWorkflowId)} (已配置)</option>`);
+  }
+  for (const w of list) {
+    options.push(`<option value="${esc(w.canonicalRef)}">${esc(formatWorkflowOptionLabel(w))}</option>`);
+  }
+  return options.join('');
+}
+
+export function renderDynamicWorkflowInputsHtml(
+  specs: WorkflowInputSpec[],
+  values: Record<string, string>,
+  disabled: boolean,
+  prefix: string
+): string {
+  if (specs.length === 0) {
+    return '<div class="text-faint" style="font-size:11px;">该工作流未声明额外 inputs 参数，将直接使用工单标题、描述与仓库上下文运行。</div>';
+  }
+
+  const rows = specs.map((spec) => {
+    const val = values[spec.name] ?? spec.defaultValue ?? '';
+    const reqMark = spec.required ? ' <span style="color:var(--err);">*</span>' : '';
+    const desc = spec.description ? `<span class="text-faint" style="font-size:11px;">${esc(spec.description)}</span>` : '';
+    const inputId = `${prefix}_wfInput_${spec.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    return `
+      <label class="field">
+        <span>${esc(spec.name)}${reqMark} <code class="text-faint">(${esc(spec.type || 'string')})</code></span>
+        <input id="${esc(inputId)}" type="text" data-wf-input="${esc(spec.name)}" value="${esc(val)}" placeholder="${esc(spec.defaultValue ?? `输入 ${spec.name}`)}" ${disabled ? 'disabled' : ''} />
+        ${desc}
+      </label>
+    `;
+  }).join('');
+
+  return `
+    <div class="wf-inputs-grid">${rows}</div>
+    <div class="text-faint" style="font-size:11px;">提示：当前工单运行时暂未持久化自定义 inputs 列，参数将使用工作流默认值（如有特殊要求请一并写入需求描述）。</div>
+  `;
+}
+
+export function collectWorkflowInputValues(container: HTMLElement): Record<string, string> {
+  const result: Record<string, string> = {};
+  container.querySelectorAll<HTMLInputElement>('[data-wf-input]').forEach(input => {
+    const key = input.dataset.wfInput;
+    if (key) {
+      result[key] = input.value;
+    }
+  });
+  return result;
+}
+
+const workflowListCache: { repoId: string | null; items: WorkflowLibrarySummary[] } = {
+  repoId: null,
+  items: []
+};
+const workflowInputsCache = new Map<string, WorkflowInputSpec[]>();
+
+export async function loadWorkflowCatalog(
+  transport: BoardTransport,
+  repoId: string | null | undefined,
+  forceRefresh = false
+): Promise<WorkflowLibrarySummary[]> {
+  const normalizedRepo = repoId ?? null;
+  if (!forceRefresh && workflowListCache.items.length > 0 && workflowListCache.repoId === normalizedRepo) {
+    return workflowListCache.items;
+  }
+  const res = await transport.listWorkflows({ kind: 'workflow' });
+  workflowListCache.repoId = normalizedRepo;
+  workflowListCache.items = res.workflows || [];
+  return workflowListCache.items;
+}
+
+export async function loadWorkflowInputs(
+  transport: BoardTransport,
+  workflowId: string
+): Promise<WorkflowInputSpec[]> {
+  if (!workflowId) return [];
+  const cached = workflowInputsCache.get(workflowId);
+  if (cached) return cached;
+  const item = await transport.getWorkflow(workflowId);
+  const parsed = parseWorkflowInputsFromYaml(item.yamlContent);
+  workflowInputsCache.set(workflowId, parsed);
+  return parsed;
+}

@@ -18,6 +18,7 @@ import type {
   TestRunRecord
 } from '../types';
 import { STATUS_LABELS, confirmAction, esc, formatCountdown, formatDuration, shortHash } from '../utils';
+import { formatShortWorkflowRef } from '../utils/workflowUi';
 import { svgIcon } from '../utils/icons';
 
 export interface BoardViewCallbacks {
@@ -1027,7 +1028,10 @@ function renderHorizontalCard(
   }
 ): string {
   const blockingSchedules = ctx.blockingSchedulesByTaskId.get(t.id) || [];
-  const isStale = ctx.staleSet.has(t.id);
+  const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
+  const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
+  const isWorkflowServerPhase = isWorkflowTask && (isWorkflowApproval || t.status === 'WaitingVerify' || (t.status === 'Running' && !t.managedSessionId));
+  const isStale = isWorkflowServerPhase ? false : ctx.staleSet.has(t.id);
   const sessionActivity = ctx.sessionActivities[String(t.id)];
   const unread = ctx.unreadCounts[String(t.id)] || 0;
   const attachmentCount = ctx.boardState.snapshot.attachmentCounts?.[String(t.id)] || 0;
@@ -1077,13 +1081,22 @@ function renderHorizontalCard(
   }
 
   if (t.status === 'Waiting') {
-    const targets = t.waitingForTaskIds?.length ? t.waitingForTaskIds.map(id => `#${id}`).join(',') : '信箱';
-    centerBlocks.push(`
-      <span class="telemetry-pill is-wait" title="${esc(t.waitReason || '协作挂起等待')}">
-        ${svgIcon('clock', 12)}
-        <span>等 ${esc(targets)} · ${esc(formatCountdown(t.waitTimeoutAtUtc))}</span>
-      </span>
-    `);
+    if (isWorkflowApproval) {
+      centerBlocks.push(`
+        <span class="telemetry-pill is-warn" title="${esc(t.waitReason || '工作流挂起等待人工审批')}">
+          ${svgIcon('check', 12)}
+          <span>待人工审批</span>
+        </span>
+      `);
+    } else {
+      const targets = t.waitingForTaskIds?.length ? t.waitingForTaskIds.map(id => `#${id}`).join(',') : '信箱';
+      centerBlocks.push(`
+        <span class="telemetry-pill is-wait" title="${esc(t.waitReason || '协作挂起等待')}">
+          ${svgIcon('clock', 12)}
+          <span>等 ${esc(targets)} · ${esc(formatCountdown(t.waitTimeoutAtUtc))}</span>
+        </span>
+      `);
+    }
   }
 
   const subtaskHtml = renderSubtaskProgressBar(ctx.subtaskProgressMap.get(t.id), 'row');
@@ -1133,6 +1146,17 @@ function renderHorizontalCard(
   if (t.executionMode === 'PlanOnly' && t.status !== 'PlanReady') {
     badges.push('<span class="tag tag-plan">仅Plan</span>');
   }
+  if (isWorkflowTask) {
+    const shortRef = formatShortWorkflowRef(t.workflowId) || 'Workflow';
+    badges.push(`<span class="tag tag-wf" title="工作流：${esc(t.workflowId || 'Workflow')}${t.workflowRunId ? ` (${esc(t.workflowRunId)})` : ''}">WF:${esc(shortRef)}</span>`);
+    if (isWorkflowApproval) {
+      badges.push('<span class="tag tag-warn">待审批</span>');
+    } else if (t.status === 'WaitingVerify') {
+      badges.push('<span class="tag tag-plan">Verify步骤</span>');
+    } else if (t.workflowRunId && t.status === 'Running' && !t.managedSessionId) {
+      badges.push('<span class="tag">流程调度中</span>');
+    }
+  }
   if (t.dependencyIds?.length && ['Draft', 'Blocked', 'Queued'].includes(t.status)) {
     badges.push(`<span class="tag">前置 ${t.dependencyIds.slice(0, 2).map(id => `#${id}`).join(',')}${t.dependencyIds.length > 2 ? '…' : ''}</span>`);
   }
@@ -1161,7 +1185,7 @@ function renderHorizontalCard(
   if (!t.isArchived && t.status === 'PlanReady') {
     actions.push(`<button type="button" class="btn btn-success btn-xs card-approve-btn" data-task-id="${t.id}">${svgIcon('check', 11)}<span>批准开工</span></button>`);
   }
-  if (!t.isArchived && t.status === 'Waiting') {
+  if (!t.isArchived && t.status === 'Waiting' && t.waitKind !== 'WorkflowApproval') {
     actions.push(`<button type="button" class="btn btn-warn btn-xs card-force-wake" data-task-id="${t.id}">${svgIcon('zap', 11)}<span>唤醒</span></button>`);
   }
   if (!t.isArchived && (t.status === 'Done' || t.status === 'Cancelled')) {

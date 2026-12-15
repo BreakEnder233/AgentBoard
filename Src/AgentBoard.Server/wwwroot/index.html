@@ -3502,6 +3502,183 @@ body {
   }
 }
 
+/* ---------- Workflow UI (Phase 2D) ---------- */
+.tag-wf {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--accent);
+  font-weight: 500;
+}
+.workflow-form-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.workflow-inputs-host {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wf-inputs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.wf-retry-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wf-approval-card {
+  border: 1.5px solid var(--warn, #f59e0b);
+  border-left: 4px solid var(--warn, #f59e0b);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--warn, #f59e0b) 10%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wf-approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wf-approval-title {
+  font-weight: 600;
+  color: var(--warn-fg, #b45309);
+  font-size: 13px;
+}
+.wf-approval-prompt {
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  color: var(--text);
+}
+.wf-approval-card textarea {
+  width: 100%;
+  min-height: 54px;
+  resize: vertical;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+.wf-progress-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wf-step-arrow {
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.wf-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11.5px;
+}
+.wf-step-pill.is-current {
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+.wf-step-pill.is-done {
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 45%, var(--border));
+  background: color-mix(in srgb, var(--ok, #16a34a) 10%, var(--surface));
+}
+.wf-step-pill.is-running {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+.wf-step-pill.is-approval {
+  border-color: var(--warn, #f59e0b);
+  background: color-mix(in srgb, var(--warn, #f59e0b) 14%, var(--surface));
+}
+.wf-step-pill.is-failed {
+  border-color: var(--err, #ef4444);
+  background: color-mix(in srgb, var(--err, #ef4444) 10%, var(--surface));
+}
+.wf-step-name {
+  font-weight: 500;
+}
+.wf-step-kind,
+.wf-step-iter {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.wf-loop-box {
+  margin-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wf-loop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.wf-loop-domains {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wf-exec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow: auto;
+}
+.wf-exec-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg);
+  font-size: 11.5px;
+}
+.wf-exec-badge {
+  font-weight: 500;
+}
+.wf-exec-badge.is-done { color: var(--ok, #16a34a); }
+.wf-exec-badge.is-running { color: var(--accent); }
+.wf-exec-badge.is-approval { color: var(--warn, #f59e0b); }
+.wf-exec-badge.is-failed { color: var(--err, #ef4444); }
+.wf-exec-dur {
+  margin-left: auto;
+  font-size: 11px;
+}
+.wf-exec-note {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
 
 /* 时间线与并行度视图：共享对齐坐标系 + 顶部固定曲线与时间刻度 + 独立滚动泳道 + 贯穿准星 */
 .timeline-page {
@@ -4044,6 +4221,8 @@ body {
             <select id="inMode">
               <option value="AutoImplement">自动开发</option>
               <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+              <option value="Workflow">工作流编排 (Workflow)</option>
+              <option value="ExternalSession" hidden>外部绑定会话 (ExternalSession)</option>
             </select>
           </label>
           <label class="field">
@@ -4053,6 +4232,21 @@ body {
               <option value="false">仅保留分支待母单验收</option>
             </select>
           </label>
+        </div>
+
+        <div id="taskWorkflowLockNotice" class="badge-notice hidden" style="margin-bottom:8px;">
+          该工单已绑定并启动工作流实例，执行模式、工作流引用与流程参数已锁定。
+        </div>
+
+        <div id="taskWorkflowWrap" class="workflow-form-section hidden">
+          <label class="field">
+            <span>工作流模板 (Workflow Ref)</span>
+            <select id="inWorkflowId">
+              <option value="">请选择工作流模板…</option>
+            </select>
+            <span id="inWorkflowMeta" class="text-faint" style="font-size:11px;"></span>
+          </label>
+          <div id="inWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
         </div>
         <div id="taskTierShortcutHost" class="field"></div>
         <div class="field-row">
@@ -4126,6 +4320,7 @@ body {
               <option value="">— 保持各工单原样 —</option>
               <option value="AutoImplement">自动开发</option>
               <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+              <option value="Workflow">工作流编排 (Workflow)</option>
             </select>
           </label>
           <label class="field">
@@ -4136,6 +4331,21 @@ body {
               <option value="false">仅保留分支待母单验收</option>
             </select>
           </label>
+        </div>
+
+        <div id="beWorkflowWrap" class="workflow-form-section hidden">
+          <label class="field">
+            <span>工作流模板 (留空 = 保持原样)</span>
+            <select id="beWorkflowId">
+              <option value="">— 保持各工单原样 —</option>
+            </select>
+            <span id="beWorkflowMeta" class="text-faint" style="font-size:11px;"></span>
+          </label>
+          <label class="field checkbox-field" style="margin-top:4px;">
+            <input id="beClearWorkflow" type="checkbox" />
+            <span>清空工单绑定工作流 (clearWorkflowId)</span>
+          </label>
+          <div id="beWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
         </div>
 
         <div class="field">
@@ -4321,6 +4531,7 @@ body {
               <select id="schMode">
                 <option value="AutoImplement">自动开发</option>
                 <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+                <option value="Workflow">工作流编排 (Workflow)</option>
               </select>
             </label>
             <label class="field">
@@ -4330,6 +4541,17 @@ body {
                 <option value="false">仅保留分支</option>
               </select>
             </label>
+          </div>
+
+          <div id="schWorkflowWrap" class="workflow-form-section hidden">
+            <label class="field">
+              <span>工作流模板 (Workflow Ref)</span>
+              <select id="schWorkflowId">
+                <option value="">请选择工作流模板…</option>
+              </select>
+              <span id="schWorkflowMeta" class="text-faint" style="font-size:11px;"></span>
+            </label>
+            <div id="schWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
           </div>
           <div id="schTierShortcutHost" class="field"></div>
           <div class="field-row">

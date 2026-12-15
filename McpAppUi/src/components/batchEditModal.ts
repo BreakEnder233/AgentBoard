@@ -1,7 +1,13 @@
 import type { BoardTransport } from '../transport';
-import type { BatchUpdateTasksPayload, BoardPayload, ModelTierKey, TaskItem } from '../types';
+import type { BatchUpdateTasksPayload, BoardPayload, ModelTierKey, TaskItem, WorkflowInputSpec, WorkflowLibrarySummary } from '../types';
 import { STATUS_LABELS, buildFlatTagTree, esc, resolveDefaultAdapterName, showToast } from '../utils';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
+import {
+  loadWorkflowCatalog,
+  loadWorkflowInputs,
+  renderDynamicWorkflowInputsHtml,
+  renderWorkflowOptionsHtml
+} from '../utils/workflowUi';
 import {
   mountModelSelector,
   renderTierShortcutBar,
@@ -31,6 +37,11 @@ export function createBatchEditModal(
   const inPriority = document.getElementById('bePriority') as HTMLInputElement;
   const inPriorityHint = document.getElementById('bePriorityHint')!;
   const inMode = document.getElementById('beMode') as HTMLSelectElement;
+  const beWorkflowWrap = document.getElementById('beWorkflowWrap')!;
+  const inWorkflowId = document.getElementById('beWorkflowId') as HTMLSelectElement;
+  const inWorkflowMeta = document.getElementById('beWorkflowMeta')!;
+  const inClearWorkflow = document.getElementById('beClearWorkflow') as HTMLInputElement;
+  const inWorkflowInputsHost = document.getElementById('beWorkflowInputsHost')!;
   const inAutoMerge = document.getElementById('beAutoMerge') as HTMLSelectElement;
   const inRequireWalkthrough = document.getElementById('beRequireWalkthrough') as HTMLSelectElement;
   const inPreset = document.getElementById('bePreset') as HTMLSelectElement;
@@ -60,6 +71,70 @@ export function createBatchEditModal(
   let selectedTierKey: ModelTierKey | null = null;
   let selectedTagIds = new Set<number>();
   let modelSelector: ModelSelectorController | null = null;
+  let workflowCatalog: WorkflowLibrarySummary[] = [];
+  let workflowInputSpecs: WorkflowInputSpec[] = [];
+  let workflowLoadSeq = 0;
+
+  const isAllWorkflowLocked = (): boolean => {
+    const editable = getEditableTasks();
+    return editable.length > 0 && editable.every(t => Boolean(t.workflowRunId));
+  };
+
+  const syncWorkflowSection = async (explicitWorkflowId?: string | null) => {
+    const editable = getEditableTasks();
+    const hasExistingWorkflow = editable.some(t => t.executionMode === 'Workflow' || Boolean(t.workflowId));
+    const showSection = inMode.value === 'Workflow' || (inMode.value === '' && hasExistingWorkflow);
+    beWorkflowWrap.classList.toggle('hidden', !showSection);
+
+    const allLocked = isAllWorkflowLocked();
+    inMode.disabled = allLocked;
+    inWorkflowId.disabled = allLocked || inClearWorkflow.checked;
+    inClearWorkflow.disabled = allLocked || inMode.value === 'Workflow';
+    if (inMode.value === 'Workflow') {
+      inClearWorkflow.checked = false;
+    }
+
+    if (!showSection) {
+      inWorkflowMeta.textContent = '';
+      inWorkflowInputsHost.classList.add('hidden');
+      inWorkflowInputsHost.innerHTML = '';
+      return;
+    }
+
+    const seq = ++workflowLoadSeq;
+    const currentVal = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inWorkflowId.value;
+    try {
+      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.repository?.repoId);
+    } catch {
+      workflowCatalog = [];
+    }
+    if (seq !== workflowLoadSeq) return;
+
+    inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentVal, '— 保持各工单原样 —');
+    inWorkflowId.value = currentVal;
+
+    const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentVal);
+    inWorkflowMeta.textContent = selectedWf
+      ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
+      : '';
+
+    if (!currentVal || inClearWorkflow.checked) {
+      workflowInputSpecs = [];
+      inWorkflowInputsHost.classList.add('hidden');
+      inWorkflowInputsHost.innerHTML = '';
+      return;
+    }
+
+    inWorkflowInputsHost.classList.remove('hidden');
+    inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
+    try {
+      workflowInputSpecs = await loadWorkflowInputs(transport, currentVal);
+    } catch {
+      workflowInputSpecs = [];
+    }
+    if (seq !== workflowLoadSeq) return;
+    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, {}, allLocked, 'be');
+  };
 
   const getEditableTasks = (): TaskItem[] =>
     targetTasks.filter(t => t.status !== 'Done' && t.status !== 'Cancelled');
@@ -211,9 +286,23 @@ export function createBatchEditModal(
 
     if (inMode.value) {
       payload.executionMode = inMode.value;
-      labels.push(`执行模式 → ${inMode.value === 'PlanOnly' ? '仅制定方案' : '自动开发'}`);
+      const modeText = inMode.value === 'PlanOnly'
+        ? '仅制定方案'
+        : inMode.value === 'Workflow'
+          ? '工作流编排'
+          : '自动开发';
+      labels.push(`执行模式 → ${modeText}`);
     }
     markFieldModified(inMode, Boolean(inMode.value));
+
+    if (inClearWorkflow.checked && !inClearWorkflow.disabled) {
+      payload.clearWorkflowId = true;
+      labels.push('清空工作流绑定');
+    } else if (inWorkflowId.value && !beWorkflowWrap.classList.contains('hidden')) {
+      payload.workflowId = inWorkflowId.value;
+      labels.push(`工作流 → ${inWorkflowId.value}`);
+    }
+    markFieldModified(inWorkflowId, Boolean(inWorkflowId.value || inClearWorkflow.checked));
 
     if (inAutoMerge.value) {
       payload.autoMerge = inAutoMerge.value === 'true';
@@ -298,7 +387,18 @@ export function createBatchEditModal(
   };
 
   inPriority.oninput = updateChangeSummary;
-  inMode.onchange = updateChangeSummary;
+  inMode.onchange = () => {
+    void syncWorkflowSection();
+    updateChangeSummary();
+  };
+  inWorkflowId.onchange = () => {
+    void syncWorkflowSection(inWorkflowId.value);
+    updateChangeSummary();
+  };
+  inClearWorkflow.onchange = () => {
+    void syncWorkflowSection();
+    updateChangeSummary();
+  };
   inAutoMerge.onchange = updateChangeSummary;
   inRequireWalkthrough.onchange = updateChangeSummary;
   inPreset.onchange = updateChangeSummary;
@@ -346,13 +446,21 @@ export function createBatchEditModal(
     const editable = getEditableTasks();
     const terminalCount = targetTasks.length - editable.length;
     const draftCount = editable.filter(t => t.status === 'Draft').length;
+    const boundRunCount = editable.filter(t => Boolean(t.workflowRunId)).length;
 
     titleEl.textContent = `批量编辑工单（已选 ${targetTasks.length} 条）`;
     const previewIds = targetTasks.slice(0, 12).map(t => `#${t.id}`).join('、');
     subtitleEl.textContent = `${previewIds}${targetTasks.length > 12 ? ` 等共 ${targetTasks.length} 条` : ''} · 未改动的字段将在各工单内维持原样`;
 
+    const notices: string[] = [];
     if (terminalCount > 0) {
-      noticeEl.textContent = `提示：所选工单中包含 ${terminalCount} 条已终结工单（已完成/已撤销），提交时将自动跳过，仅更新其余 ${editable.length} 条未终结工单。`;
+      notices.push(`包含 ${terminalCount} 条已终结工单，提交时将自动跳过，仅更新其余 ${editable.length} 条未终结工单。`);
+    }
+    if (boundRunCount > 0) {
+      notices.push(`其中 ${boundRunCount} 条工单已启动工作流实例，执行模式与工作流引用不可更改。`);
+    }
+    if (notices.length > 0) {
+      noticeEl.textContent = `提示：${notices.join(' ')}`;
       noticeEl.classList.remove('hidden');
     } else {
       noticeEl.classList.add('hidden');
@@ -370,6 +478,10 @@ export function createBatchEditModal(
     }
 
     inMode.value = '';
+    inWorkflowId.innerHTML = '<option value="">— 保持各工单原样 —</option>';
+    inWorkflowId.value = '';
+    inClearWorkflow.checked = false;
+    workflowInputSpecs = [];
     inAutoMerge.value = '';
     inRequireWalkthrough.value = '';
 
@@ -409,6 +521,7 @@ export function createBatchEditModal(
     }
 
     renderModelSection();
+    void syncWorkflowSection('');
     updateChangeSummary();
     openModal('batchEditModal');
   };

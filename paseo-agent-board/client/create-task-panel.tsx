@@ -1,7 +1,9 @@
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import type { BoardSnapshotOutput, BoardTask, CreateTaskInput } from "../shared/board";
+import { type BoardSnapshotOutput, type BoardTask, type CreateTaskInput, queryBoardDataRpc } from "../shared/board";
+import { parseWorkflowInputsFromYaml } from "./workflow-helpers";
 import {
   BoardButton,
   ChipButton,
@@ -44,6 +46,8 @@ export function CreateTaskPanel({
 }) {
   const colors = theme.colors;
   const isEditing = Boolean(editingTask);
+  const isWorkflowLocked = Boolean(editingTask?.workflowRunId);
+  const runQuery = useRpc(queryBoardDataRpc);
   const adapterList = useMemo(() => {
     if (snapshot.adapters.length > 0) return snapshot.adapters;
     return [{
@@ -60,9 +64,16 @@ export function CreateTaskPanel({
 
   const [title, setTitle] = useState(editingTask?.title ?? "");
   const [description, setDescription] = useState(editingTask?.description ?? "");
-  const [executionMode, setExecutionMode] = useState<"AutoImplement" | "PlanOnly">(
-    editingTask?.executionMode === "PlanOnly" ? "PlanOnly" : "AutoImplement",
+  const [executionMode, setExecutionMode] = useState<"AutoImplement" | "PlanOnly" | "Workflow">(
+    editingTask?.executionMode === "PlanOnly"
+      ? "PlanOnly"
+      : editingTask?.executionMode === "Workflow"
+        ? "Workflow"
+        : "AutoImplement",
   );
+  const [workflowId, setWorkflowId] = useState(editingTask?.workflowId ?? "");
+  const [workflowInputValues, setWorkflowInputValues] = useState<Record<string, string>>({});
+  const [userTouchedWorkflow, setUserTouchedWorkflow] = useState(Boolean(editingTask?.workflowId));
   const [priorityText, setPriorityText] = useState(String(editingTask?.priority ?? 50));
   const [adapterName, setAdapterName] = useState(
     editingTask?.adapterName || snapshot.defaultAdapter || adapterList[0]?.name || "paseo",
@@ -116,6 +127,23 @@ export function CreateTaskPanel({
     }
   };
 
+  const workflowsQuery = useQuery({
+    queryKey: ["agentboard", "workflows"],
+    queryFn: () => runQuery({ kind: "workflows", workflowKind: "workflow" }),
+    enabled: executionMode === "Workflow",
+  });
+  const workflowList = useMemo(() => workflowsQuery.data?.workflows ?? [], [workflowsQuery.data?.workflows]);
+
+  const workflowItemQuery = useQuery({
+    queryKey: ["agentboard", "workflowItem", workflowId],
+    queryFn: () => runQuery({ kind: "workflow-item", workflowId }),
+    enabled: executionMode === "Workflow" && workflowId.trim().length > 0,
+  });
+  const workflowInputSpecs = useMemo(
+    () => parseWorkflowInputsFromYaml(workflowItemQuery.data?.workflowItem?.yamlContent),
+    [workflowItemQuery.data?.workflowItem?.yamlContent],
+  );
+
   const toggleTag = (tagId: number) => {
     setSelectedTagIds((prev) => {
       const exists = prev.includes(tagId);
@@ -130,6 +158,10 @@ export function CreateTaskPanel({
         }
         if (tag?.defaultRequireWalkthrough !== null && tag?.defaultRequireWalkthrough !== undefined) {
           setRequireWalkthrough(tag.defaultRequireWalkthrough);
+        }
+        if (!isEditing && !isWorkflowLocked && !userTouchedWorkflow && tag?.defaultWorkflowId) {
+          setExecutionMode("Workflow");
+          setWorkflowId(tag.defaultWorkflowId);
         }
       }
       return next;
@@ -147,6 +179,10 @@ export function CreateTaskPanel({
       setLocalError("请选择或输入有效的模型 ID。");
       return;
     }
+    if (executionMode === "Workflow" && !workflowId.trim() && !isWorkflowLocked) {
+      setLocalError("工作流编排模式请选择工作流模板。");
+      return;
+    }
     const parsedPriority = Number(priorityText.trim());
     const priority = Number.isFinite(parsedPriority) ? Math.round(parsedPriority) : 50;
     const parentTaskId = parseOptionalId(parentTaskIdText);
@@ -158,6 +194,8 @@ export function CreateTaskPanel({
         title: trimmedTitle,
         description: description.trim(),
         executionMode,
+        workflowId: executionMode === "Workflow" ? workflowId.trim() || undefined : undefined,
+        clearWorkflowId: isEditing && !isWorkflowLocked && executionMode !== "Workflow" && Boolean(editingTask?.workflowId),
         priority,
         autoMerge,
         adapterName,
@@ -236,16 +274,23 @@ export function CreateTaskPanel({
             <ChipButton
               label="自动开发"
               active={executionMode === "AutoImplement"}
-              disabled={busy}
+              disabled={busy || isWorkflowLocked}
               theme={theme}
               onPress={() => setExecutionMode("AutoImplement")}
             />
             <ChipButton
               label="仅出方案 (PlanOnly)"
               active={executionMode === "PlanOnly"}
-              disabled={busy}
+              disabled={busy || isWorkflowLocked}
               theme={theme}
               onPress={() => setExecutionMode("PlanOnly")}
+            />
+            <ChipButton
+              label="工作流 (Workflow)"
+              active={executionMode === "Workflow"}
+              disabled={busy || isWorkflowLocked}
+              theme={theme}
+              onPress={() => setExecutionMode("Workflow")}
             />
           </View>
         </View>
@@ -263,6 +308,100 @@ export function CreateTaskPanel({
           />
         </View>
       </View>
+
+      {isWorkflowLocked ? (
+        <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#f59e0b18", borderWidth: 1, borderColor: "#f59e0b66" }}>
+          <Text style={{ color: "#d97706", fontSize: 11 }}>
+            🔒 该工单已启动工作流实例（{editingTask?.workflowRunId}），执行模式、工作流引用与参数已锁定。
+          </Text>
+        </View>
+      ) : null}
+
+      {executionMode === "Workflow" ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            backgroundColor: colors.surface0,
+            borderWidth: 1,
+            borderColor: colors.border,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>工作流模板选择</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {workflowList.map((wf) => (
+              <ChipButton
+                key={wf.canonicalRef}
+                label={`${wf.name || wf.bareId} (${wf.canonicalRef})`}
+                active={workflowId === wf.canonicalRef}
+                disabled={busy || isWorkflowLocked}
+                theme={theme}
+                onPress={() => {
+                  setUserTouchedWorkflow(true);
+                  setWorkflowId(wf.canonicalRef);
+                  setWorkflowInputValues({});
+                }}
+              />
+            ))}
+            {workflowId && !workflowList.some((w) => w.canonicalRef === workflowId) ? (
+              <ChipButton
+                label={`${workflowId} (已配置)`}
+                active
+                disabled={busy || isWorkflowLocked}
+                theme={theme}
+                onPress={() => {}}
+              />
+            ) : null}
+          </View>
+          {workflowList.length === 0 ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+              {workflowsQuery.isLoading ? "正在加载工作流模板列表…" : "暂无可选工作流模板，可在下方直接输入引用。"}
+            </Text>
+          ) : null}
+          <TextInput
+            value={workflowId}
+            onChangeText={(val) => {
+              setUserTouchedWorkflow(true);
+              setWorkflowId(val);
+            }}
+            editable={!busy && !isWorkflowLocked}
+            placeholder="例如：builtin:plan-review-implement"
+            placeholderTextColor={colors.foregroundMuted}
+            style={inputStyle}
+          />
+          {workflowId ? (
+            workflowInputSpecs.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>流程参数 (inputs)</Text>
+                {workflowInputSpecs.map((spec) => (
+                  <View key={spec.name} style={{ gap: 3 }}>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                      {spec.name} ({spec.type || "string"})
+                      {spec.required ? " *" : ""}
+                    </Text>
+                    <TextInput
+                      value={workflowInputValues[spec.name] ?? spec.defaultValue ?? ""}
+                      onChangeText={(val) => setWorkflowInputValues((prev) => ({ ...prev, [spec.name]: val }))}
+                      editable={!busy && !isWorkflowLocked}
+                      placeholder={spec.defaultValue ?? `输入 ${spec.name}`}
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={inputStyle}
+                    />
+                  </View>
+                ))}
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                  提示：当前工单运行时默认按工作流默认值执行，如有特殊要求请一并补充到需求描述。
+                </Text>
+              </View>
+            ) : (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                {workflowItemQuery.isLoading ? "正在解析工作流参数…" : "该工作流未声明额外 inputs 参数，将直接使用工单标题与描述运行。"}
+              </Text>
+            )
+          ) : null}
+        </View>
+      ) : null}
 
       <View style={{ gap: 4 }}>
         <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>运行环境</Text>

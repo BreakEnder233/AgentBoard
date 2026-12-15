@@ -176,6 +176,8 @@
             <select id="inMode">
               <option value="AutoImplement">自动开发</option>
               <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+              <option value="Workflow">工作流编排 (Workflow)</option>
+              <option value="ExternalSession" hidden>外部绑定会话 (ExternalSession)</option>
             </select>
           </label>
           <label class="field">
@@ -185,6 +187,21 @@
               <option value="false">仅保留分支待母单验收</option>
             </select>
           </label>
+        </div>
+
+        <div id="taskWorkflowLockNotice" class="badge-notice hidden" style="margin-bottom:8px;">
+          该工单已绑定并启动工作流实例，执行模式、工作流引用与流程参数已锁定。
+        </div>
+
+        <div id="taskWorkflowWrap" class="workflow-form-section hidden">
+          <label class="field">
+            <span>工作流模板 (Workflow Ref)</span>
+            <select id="inWorkflowId">
+              <option value="">请选择工作流模板…</option>
+            </select>
+            <span id="inWorkflowMeta" class="text-faint" style="font-size:11px;"></span>
+          </label>
+          <div id="inWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
         </div>
         <div id="taskTierShortcutHost" class="field"></div>
         <div class="field-row">
@@ -258,6 +275,7 @@
               <option value="">— 保持各工单原样 —</option>
               <option value="AutoImplement">自动开发</option>
               <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+              <option value="Workflow">工作流编排 (Workflow)</option>
             </select>
           </label>
           <label class="field">
@@ -268,6 +286,21 @@
               <option value="false">仅保留分支待母单验收</option>
             </select>
           </label>
+        </div>
+
+        <div id="beWorkflowWrap" class="workflow-form-section hidden">
+          <label class="field">
+            <span>工作流模板 (留空 = 保持原样)</span>
+            <select id="beWorkflowId">
+              <option value="">— 保持各工单原样 —</option>
+            </select>
+            <span id="beWorkflowMeta" class="text-faint" style="font-size:11px;"></span>
+          </label>
+          <label class="field checkbox-field" style="margin-top:4px;">
+            <input id="beClearWorkflow" type="checkbox" />
+            <span>清空工单绑定工作流 (clearWorkflowId)</span>
+          </label>
+          <div id="beWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
         </div>
 
         <div class="field">
@@ -453,6 +486,7 @@
               <select id="schMode">
                 <option value="AutoImplement">自动开发</option>
                 <option value="PlanOnly">仅制定方案 (PlanOnly)</option>
+                <option value="Workflow">工作流编排 (Workflow)</option>
               </select>
             </label>
             <label class="field">
@@ -462,6 +496,17 @@
                 <option value="false">仅保留分支</option>
               </select>
             </label>
+          </div>
+
+          <div id="schWorkflowWrap" class="workflow-form-section hidden">
+            <label class="field">
+              <span>工作流模板 (Workflow Ref)</span>
+              <select id="schWorkflowId">
+                <option value="">请选择工作流模板…</option>
+              </select>
+              <span id="schWorkflowMeta" class="text-faint" style="font-size:11px;"></span>
+            </label>
+            <div id="schWorkflowInputsHost" class="workflow-inputs-host hidden"></div>
           </div>
           <div id="schTierShortcutHost" class="field"></div>
           <div class="field-row">

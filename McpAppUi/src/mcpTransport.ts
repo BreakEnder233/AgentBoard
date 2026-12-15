@@ -40,7 +40,13 @@ import type {
   UpdateRepositorySettingsPayload,
   UpdateStatusPayload,
   UpdateUserConfigPayload,
-  UserBoardConfigPayload
+  UserBoardConfigPayload,
+  WorkflowItemPayload,
+  WorkflowListPayload,
+  WorkflowPendingApprovalPayload,
+  WorkflowRetryMode,
+  WorkflowRunDetailPayload,
+  WorkflowValidatePayload
 } from './types';
 import { setHostThemeHint } from './utils/theme';
 
@@ -230,8 +236,8 @@ export class McpBoardTransport implements BoardTransport {
     });
   }
 
-  retryTask(taskId: number): Promise<unknown> {
-    return this.callTool('board_retry_task', { taskId });
+  retryTask(taskId: number, retryMode?: WorkflowRetryMode): Promise<unknown> {
+    return this.callTool('board_retry_task', retryMode ? { taskId, retryMode } : { taskId });
   }
 
   startTaskNow(taskId: number): Promise<unknown> {
@@ -260,8 +266,35 @@ export class McpBoardTransport implements BoardTransport {
     });
   }
 
-  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean): Promise<unknown> {
-    return this.callTool('board_cancel_task', { taskId, cascadePolicy, cleanupWorktree });
+  cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean, reason?: string): Promise<unknown> {
+    return this.callTool('board_cancel_task', { taskId, cascadePolicy, cleanupWorktree, ...(reason ? { reason } : {}) });
+  }
+
+  listWorkflows(params: { layer?: string; kind?: string; includeShadowed?: boolean } = {}): Promise<WorkflowListPayload> {
+    return this.callTool<WorkflowListPayload>('board_manage_workflows', { action: 'list', ...params });
+  }
+
+  getWorkflow(workflowId: string): Promise<WorkflowItemPayload> {
+    return this.callTool<WorkflowItemPayload>('board_manage_workflows', { action: 'get', workflowId });
+  }
+
+  validateWorkflow(workflowId: string): Promise<WorkflowValidatePayload> {
+    return this.callTool<WorkflowValidatePayload>('board_manage_workflows', { action: 'validate', workflowId });
+  }
+
+  getWorkflowRun(runId: string): Promise<WorkflowRunDetailPayload> {
+    return this.callTool<WorkflowRunDetailPayload>('board_workflow_run', { action: 'status', runId });
+  }
+
+  getWorkflowApproval(runId: string): Promise<WorkflowPendingApprovalPayload> {
+    return this.callTool<WorkflowPendingApprovalPayload>('board_workflow_approval', { action: 'get', runId });
+  }
+
+  resolveWorkflowApproval(
+    runId: string,
+    payload: { approved: boolean; approvalNonce: string; note?: string; approvedScopes?: string[] }
+  ): Promise<unknown> {
+    return this.callTool('board_workflow_approval', { action: 'resolve', runId, ...payload });
   }
 
   forceWake(taskId: number, reason?: string): Promise<unknown> {

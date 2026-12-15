@@ -21,6 +21,7 @@ import {
   formatShortTime,
   getInputStyle,
 } from "./ui-primitives";
+import { formatShortWorkflowRef } from "./workflow-helpers";
 
 type ActionPayload = RpcInput<typeof runBoardActionRpc>;
 
@@ -276,6 +277,7 @@ export function ScheduleManagerPanel({
 }) {
   const colors = theme.colors;
   const inputStyle = getInputStyle(theme);
+  const runQuery = useRpc(queryBoardDataRpc);
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [name, setName] = useState("");
@@ -285,6 +287,15 @@ export function ScheduleManagerPanel({
   const [titleTemplate, setTitleTemplate] = useState("[定时巡检] {date}");
   const [description, setDescription] = useState("");
   const [precheckCommand, setPrecheckCommand] = useState("");
+  const [executionMode, setExecutionMode] = useState<string>("AutoImplement");
+  const [workflowId, setWorkflowId] = useState("");
+
+  const workflowsQuery = useQuery({
+    queryKey: ["agentboard", "workflows"],
+    queryFn: () => runQuery({ kind: "workflows", workflowKind: "workflow" }),
+    enabled: formOpen && executionMode === "Workflow",
+  });
+  const workflowList = workflowsQuery.data?.workflows ?? [];
 
   const openEdit = (sch: ScheduledTask) => {
     setEditingId(sch.id);
@@ -295,6 +306,8 @@ export function ScheduleManagerPanel({
     setTitleTemplate(sch.taskTitleTemplate);
     setDescription(sch.taskDescription);
     setPrecheckCommand(sch.precheckCommand ?? "");
+    setExecutionMode(sch.executionMode || "AutoImplement");
+    setWorkflowId(sch.workflowId ?? "");
     setFormOpen(true);
   };
 
@@ -307,11 +320,14 @@ export function ScheduleManagerPanel({
     setTitleTemplate("[定时巡检] {date}");
     setDescription("");
     setPrecheckCommand("");
+    setExecutionMode("AutoImplement");
+    setWorkflowId("");
     setFormOpen(true);
   };
 
   const submitForm = () => {
     if (!name.trim() || !titleTemplate.trim()) return;
+    if (executionMode === "Workflow" && !workflowId.trim()) return;
     const payload = {
       name: name.trim(),
       scheduleKind: kind,
@@ -323,7 +339,9 @@ export function ScheduleManagerPanel({
       adapterName: snapshot.defaultAdapter,
       model: snapshot.defaultModel,
       priority: 50,
-      executionMode: "AutoImplement",
+      executionMode,
+      workflowId: executionMode === "Workflow" ? workflowId.trim() : null,
+      clearWorkflowId: editingId !== null && executionMode !== "Workflow",
       autoMerge: snapshot.autoMergeByDefault,
       publishImmediately: true,
       enabled: true,
@@ -362,6 +380,33 @@ export function ScheduleManagerPanel({
           <TextInput value={titleTemplate} onChangeText={setTitleTemplate} placeholder="工单标题模板 *" placeholderTextColor={colors.foregroundMuted} style={inputStyle} />
           <TextInput value={description} onChangeText={setDescription} multiline numberOfLines={2} placeholder="工单需求说明（可选）" placeholderTextColor={colors.foregroundMuted} style={inputStyle} />
           <TextInput value={precheckCommand} onChangeText={setPrecheckCommand} placeholder="前置检查命令（可选，0 Token 本地脚本）" placeholderTextColor={colors.foregroundMuted} style={inputStyle} />
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <ChipButton label="自动开发" active={executionMode === "AutoImplement"} theme={theme} onPress={() => setExecutionMode("AutoImplement")} />
+            <ChipButton label="仅出方案" active={executionMode === "PlanOnly"} theme={theme} onPress={() => setExecutionMode("PlanOnly")} />
+            <ChipButton label="工作流 (Workflow)" active={executionMode === "Workflow"} theme={theme} onPress={() => setExecutionMode("Workflow")} />
+          </View>
+          {executionMode === "Workflow" ? (
+            <View style={{ gap: 6 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {workflowList.map((wf) => (
+                  <ChipButton
+                    key={wf.canonicalRef}
+                    label={`${wf.name || wf.bareId} (${wf.canonicalRef})`}
+                    active={workflowId === wf.canonicalRef}
+                    theme={theme}
+                    onPress={() => setWorkflowId(wf.canonicalRef)}
+                  />
+                ))}
+              </View>
+              <TextInput
+                value={workflowId}
+                onChangeText={setWorkflowId}
+                placeholder="工作流模板引用，如 builtin:plan-review-implement"
+                placeholderTextColor={colors.foregroundMuted}
+                style={inputStyle}
+              />
+            </View>
+          ) : null}
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
             <BoardButton label="取消" size="xs" theme={theme} onPress={() => setFormOpen(false)} />
             <BoardButton label="保存" variant="primary" size="xs" disabled={busy} theme={theme} onPress={submitForm} />
@@ -395,6 +440,7 @@ export function ScheduleManagerPanel({
             </View>
             <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
               模板：{sch.taskTitleTemplate} · 已触发 {sch.triggerCount} 次
+              {sch.executionMode === "Workflow" || sch.workflowId ? ` · WF:${formatShortWorkflowRef(sch.workflowId) || "Workflow"}` : ""}
               {sch.nextRunAtUtc ? ` · 下次 ${formatShortTime(sch.nextRunAtUtc)}` : ""}
             </Text>
             {sch.hasOverlapWarning && sch.overlapWarningMessage ? (

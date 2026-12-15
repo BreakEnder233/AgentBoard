@@ -10,6 +10,7 @@ export const boardTagSchema = z.object({
   defaultModel: z.string().nullable(),
   defaultVerifyPreset: z.string().nullable(),
   defaultRequireWalkthrough: z.boolean().nullable(),
+  defaultWorkflowId: z.string().nullable().optional(),
   promptHint: z.string().nullable(),
   sortOrder: z.number(),
 });
@@ -36,6 +37,10 @@ export const boardTaskSchema = z.object({
   description: z.string(),
   status: z.string(),
   executionMode: z.string(),
+  workflowId: z.string().nullable().optional(),
+  workflowRunId: z.string().nullable().optional(),
+  waitKind: z.string().nullable().optional(),
+  waitReason: z.string().nullable().optional(),
   dispatchMode: z.string(),
   priority: z.number(),
   autoMerge: z.boolean(),
@@ -44,6 +49,7 @@ export const boardTaskSchema = z.object({
   model: z.string(),
   verifyPreset: z.string(),
   sessionId: z.string().nullable(),
+  managedSessionId: z.string().nullable().optional(),
   sessionTitle: z.string().nullable(),
   branchName: z.string().nullable(),
   worktreePath: z.string().nullable(),
@@ -137,6 +143,7 @@ export const scheduledTaskSchema = z.object({
   taskDescription: z.string(),
   priority: z.number(),
   executionMode: z.string(),
+  workflowId: z.string().nullable().optional(),
   autoMerge: z.boolean(),
   adapterName: z.string(),
   model: z.string(),
@@ -242,7 +249,9 @@ export type BoardModelOption = z.infer<typeof boardModelOptionSchema>;
 export const createTaskInputSchema = z.object({
   title: z.string(),
   description: z.string(),
-  executionMode: z.enum(["AutoImplement", "PlanOnly"]),
+  executionMode: z.enum(["AutoImplement", "PlanOnly", "Workflow"]),
+  workflowId: z.string().nullable().optional(),
+  clearWorkflowId: z.boolean().optional(),
   priority: z.number(),
   autoMerge: z.boolean(),
   adapterName: z.string(),
@@ -547,6 +556,140 @@ export const taskCommitInspectionSchema = z.object({
 
 export type TaskCommitInspection = z.infer<typeof taskCommitInspectionSchema>;
 
+export const workflowSummarySchema = z.object({
+  canonicalRef: z.string(),
+  bareId: z.string(),
+  layer: z.string(),
+  kind: z.string(),
+  name: z.string(),
+  description: z.string(),
+  isReadOnly: z.boolean(),
+  sourceSha256: z.string(),
+  hasCommandVerify: z.boolean(),
+  shadowedBy: z.string().nullable().optional(),
+  filePath: z.string().nullable().optional(),
+});
+
+export type WorkflowSummary = z.infer<typeof workflowSummarySchema>;
+
+export const workflowItemSchema = workflowSummarySchema.extend({
+  yamlContent: z.string().nullable().optional(),
+});
+
+export type WorkflowItem = z.infer<typeof workflowItemSchema>;
+
+export const workflowGraphNodeSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.string(),
+  subflowInstanceId: z.string().nullable().optional(),
+  subflowDomainId: z.string().nullable().optional(),
+  workspace: z.string().nullable().optional(),
+  session: z.string().nullable().optional(),
+  verifyMode: z.string().nullable().optional(),
+  deliverMode: z.string().nullable().optional(),
+  maxIterations: z.number().nullable().optional(),
+  onMaxIterations: z.string().nullable().optional(),
+});
+
+export type WorkflowGraphNode = z.infer<typeof workflowGraphNodeSchema>;
+
+export const workflowLoopBoundarySchema = z.object({
+  stepId: z.string(),
+  subflowDomainId: z.string().nullable().optional(),
+  maxIterations: z.number(),
+  onMaxIterations: z.string(),
+});
+
+export const workflowGraphPreviewSchema = z.object({
+  workflowId: z.string(),
+  name: z.string(),
+  kind: z.string(),
+  entryStepId: z.string(),
+  maxTotalSteps: z.number(),
+  hasCommandVerify: z.boolean(),
+  nodes: z.array(workflowGraphNodeSchema),
+  loopBoundaries: z.array(workflowLoopBoundarySchema),
+  mermaid: z.string().optional(),
+});
+
+export type WorkflowGraphPreview = z.infer<typeof workflowGraphPreviewSchema>;
+
+export const workflowDiagnosticSchema = z.object({
+  severity: z.string(),
+  code: z.string(),
+  message: z.string(),
+  stepId: z.string().nullable().optional(),
+});
+
+export const workflowValidateOutputSchema = z.object({
+  valid: z.boolean(),
+  workflowId: z.string().nullable().optional(),
+  diagnostics: z.array(workflowDiagnosticSchema),
+  preview: workflowGraphPreviewSchema.nullable().optional(),
+});
+
+export type WorkflowValidateOutput = z.infer<typeof workflowValidateOutputSchema>;
+
+export const workflowRunSummarySchema = z.object({
+  runId: z.string(),
+  carrier: z.string(),
+  taskId: z.number().nullable().optional(),
+  repoId: z.string().nullable().optional(),
+  workflowId: z.string(),
+  workflowName: z.string(),
+  workflowSha256: z.string(),
+  status: z.string(),
+  currentStepId: z.string().nullable().optional(),
+  totalStepsExecuted: z.number(),
+  loopDomainIterations: z.record(z.string(), z.number()),
+  lastError: z.string().nullable().optional(),
+  createdAtUtc: z.string(),
+  updatedAtUtc: z.string(),
+  completedAtUtc: z.string().nullable().optional(),
+});
+
+export const workflowStepExecutionSchema = z.object({
+  id: z.number(),
+  runId: z.string(),
+  stepId: z.string(),
+  stepKind: z.string(),
+  subflowInstanceId: z.string().nullable().optional(),
+  subflowDomainId: z.string().nullable().optional(),
+  stepOrder: z.number(),
+  attempt: z.number(),
+  loopIteration: z.number(),
+  status: z.string(),
+  adapterName: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  sessionId: z.string().nullable().optional(),
+  testRunId: z.string().nullable().optional(),
+  exitCode: z.number().nullable().optional(),
+  selectedBranch: z.string().nullable().optional(),
+  verdict: z.string().nullable().optional(),
+  reason: z.string().nullable().optional(),
+  summary: z.string().nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
+  startedAtUtc: z.string(),
+  endedAtUtc: z.string().nullable().optional(),
+});
+
+export const workflowPendingApprovalSchema = z.object({
+  runId: z.string(),
+  stepId: z.string(),
+  prompt: z.string(),
+  approvalNonce: z.string().nullable().optional(),
+  requestedAtUtc: z.string(),
+});
+
+export const workflowRunDetailSchema = z.object({
+  run: workflowRunSummarySchema,
+  executions: z.array(workflowStepExecutionSchema),
+  pendingApproval: workflowPendingApprovalSchema.nullable().optional(),
+});
+
+export type WorkflowRunDetail = z.infer<typeof workflowRunDetailSchema>;
+
 export const boardLogEntrySchema = z.object({
   id: z.number(),
   timestampUtc: z.string(),
@@ -625,8 +768,17 @@ export const queryBoardDataRpc = defineRpc({
       "worktrees",
       "update_status",
       "system_status",
+      "workflows",
+      "workflow-item",
+      "workflow-validate",
+      "workflow-run",
+      "workflow-approval",
     ]),
     taskId: z.number().optional(),
+    workflowId: z.string().optional(),
+    workflowKind: z.string().optional(),
+    runId: z.string().optional(),
+    yamlContent: z.string().optional(),
     relativePath: z.string().optional(),
     fromUtc: z.string().optional(),
     toUtc: z.string().optional(),
@@ -650,6 +802,11 @@ export const queryBoardDataRpc = defineRpc({
     worktrees: z.array(orphanWorktreeSchema).optional(),
     updateStatus: updateStatusSchema.nullable().optional(),
     systemStatus: systemStatusSchema.nullable().optional(),
+    workflows: z.array(workflowSummarySchema).optional(),
+    workflowItem: workflowItemSchema.nullable().optional(),
+    workflowValidation: workflowValidateOutputSchema.nullable().optional(),
+    workflowRun: workflowRunDetailSchema.nullable().optional(),
+    workflowApproval: workflowPendingApprovalSchema.nullable().optional(),
   }),
 });
 
@@ -672,6 +829,7 @@ export const runBoardActionRpc = defineRpc({
       "complete",
       "cancel",
       "archive",
+      "workflow-approval",
       "send-message",
       "ack-messages",
       "write-task-file",
@@ -763,6 +921,11 @@ export const runBoardActionRpc = defineRpc({
     force: z.boolean().optional(),
     forceDuringMerge: z.boolean().optional(),
     userConfig: z.record(z.string(), z.unknown()).optional(),
+    runId: z.string().optional(),
+    approved: z.boolean().optional(),
+    approvalNonce: z.string().optional(),
+    note: z.string().optional(),
+    retryMode: z.enum(["ResumeFailedStep", "RestartWorkflow"]).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
