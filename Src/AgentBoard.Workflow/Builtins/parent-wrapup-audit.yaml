@@ -1,0 +1,84 @@
+schemaVersion: 1
+id: parent-wrapup-audit
+name: 父单汇总、独立审计与闭单
+description: 统筹父单标准收尾流程：汇总全部子单成果与变更边界 → 复用 builtin:independent-review-loop 执行独立审计共识循环 → 桥接登记父单审计结果 → 按需编写 Walkthrough → 闭单完结。
+kind: workflow
+entry: summarize_subtasks
+maxTotalSteps: 40
+inputs:
+  walkthroughPath:
+    type: string
+    required: false
+    default: walkthrough.md
+    description: 工单专属存储空间内的 Walkthrough 相对路径
+  criteria:
+    type: string
+    required: false
+    default: 独立核查全量子单交付成果、跨模块接口边界、技术债残留、测试覆盖与潜在回归风险
+    description: 父单独立审计重点准则
+steps:
+  - id: summarize_subtasks
+    title: 汇总子单交付与边界检查
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: artifact
+    prompt: |
+      你正在执行父工单收尾工作流（父工单：#{{task.id}} {{task.title}}）。
+      目标说明：
+      {{task.description}}
+
+      请调用 `board_get_task` / `board_list_tasks(parentTaskId={{task.id}})` / `board_inspect_task_commits` 核对全部子单提交、交付摘要与跨模块边界，整理一份结构化的汇总与自检报告写入运行存储目录的 `wrapup-summary.md`（供下一步独立审计审阅）。
+    outputs:
+      - path: wrapup-summary.md
+        required: true
+        role: summary
+        description: 全量子单交付汇总与跨模块边界核查底稿
+    next: independent_audit
+
+  - id: independent_audit
+    title: 独立子代理审计循环
+    kind: subflow
+    uses: builtin:independent-review-loop
+    with:
+      artifact: wrapup-summary.md
+      criteria: "{{inputs.criteria}}"
+      fixPrompt: 独立审计发现汇总或跨模块边界存在遗留问题。请核查并修正问题后更新 `wrapup-summary.md`，再重新进入独立审计复核。
+    exits:
+      consensus: record_audit_consensus
+      escalated: $escalate
+
+  - id: record_audit_consensus
+    title: 登记父单独立审计共识
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: review
+    governanceBridge: record_parent_audit
+    prompt: |
+      独立审计循环已达成共识（第 {{steps.independent_audit/review.globalAttempt}} 轮审查报告：`reviews/independent_audit-r{{steps.independent_audit/review.globalAttempt}}.md`，裁决摘要：{{steps.independent_audit/verdict_gate.summary}}）。
+      请推进本步骤（携带 `verdict="PASS"` 与 `artifactPath="reviews/independent_audit-r{{steps.independent_audit/review.globalAttempt}}.md"`），由工作流引擎自动将共识结果桥接登记至父单审计台账。
+    next: write_walkthrough
+
+  - id: write_walkthrough
+    title: 整理交付总结 Walkthrough
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: walkthrough
+    prompt: |
+      父单独立审计已通过共识。
+      若当前仓库或本父单开启了 Walkthrough 要求（`requireWalkthrough=true`），请按高可读规范将最终总结写入工单专属存储空间的 `{{inputs.walkthroughPath}}`（先给结论、表格式对照涉及模块、实测结果与相对路径资源）；若未开启 Walkthrough，可直接简述最终验收结论推进闭单。
+    outputs:
+      - path: "{{inputs.walkthroughPath}}"
+        required: false
+        role: walkthrough
+        description: 父工单最终交付总结（Walkthrough）
+    next: deliver
+
+  - id: deliver
+    title: 父单收尾闭单
+    kind: deliver
+    mode: complete
+    walkthroughPath: "{{inputs.walkthroughPath}}"
+    summaryTemplate: "父工单 #{{task.id}} 已完成全量子单汇总、独立审计共识与收尾闭单。"

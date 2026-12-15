@@ -1131,19 +1131,21 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_workflows",
-                description = "管理工作流库(list/get/validate/save/delete/preview_graph)。",
+                description = "管理工作流库与轨迹(list/get/validate/save/delete/preview_graph/export_trace)。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "list", "get", "validate", "save", "delete", "preview_graph" } },
+                        action = new { type = "string", @enum = new[] { "list", "get", "validate", "save", "delete", "preview_graph", "export_trace" } },
                         workflowId = new { type = "string" },
                         yamlContent = new { type = "string" },
                         layer = new { type = "string", @enum = new[] { "builtin", "global", "repo" } },
                         kind = new { type = "string", @enum = new[] { "workflow", "subflow" } },
                         scope = new { type = "string", @enum = new[] { "global", "repo", "task_worktree" } },
                         taskId = new { type = "integer" },
+                        runId = new { type = "string" },
+                        budgetBytes = new { type = "integer" },
                         includeShadowed = new { type = "boolean" }
                     }
                 }

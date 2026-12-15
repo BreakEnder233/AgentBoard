@@ -63,9 +63,10 @@ public sealed class BoardMcpWorkflowHandler
             "get" => HandleGetWorkflow(args, ctx),
             "validate" => HandleValidateWorkflow(args, ctx),
             "preview_graph" => HandlePreviewGraph(args, ctx),
+            "export_trace" => HandleExportTrace(args, repoSelector),
             "save" => HandleSaveWorkflow(args, repoSelector, ctx, rejectCommandVerify: true),
             "delete" => HandleDeleteWorkflow(args, repoSelector, ctx),
-            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / save / delete / preview_graph）。")
+            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / save / delete / preview_graph / export_trace）。")
         };
 
         return Task.FromResult(result);
@@ -589,13 +590,119 @@ public sealed class BoardMcpWorkflowHandler
     private object HandlePreviewGraph(JsonElement args, BoardRepositoryContext? ctx)
     {
         WorkflowCompileResult compileResult = CompileFromArgs(args, ctx);
+        WorkflowGraphPreview? preview = compileResult.Graph?.BuildPreview();
         return new
         {
             valid = compileResult.Succeeded,
             hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
             diagnostics = compileResult.Diagnostics,
-            graph = compileResult.Graph?.BuildPreview()
+            mermaid = preview?.Mermaid,
+            graph = preview
         };
+    }
+
+    private object HandleExportTrace(JsonElement args, string? repoSelector)
+    {
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
+        string? runId = McpJsonArgReader.GetString(args, "runId");
+        int? budgetBytes = McpJsonArgReader.GetInt(args, "budgetBytes");
+        return ExportTraceInternal(taskId, runId, budgetBytes, repoSelector);
+    }
+
+    internal WorkflowTraceResult ExportTraceInternal(
+        long? taskId,
+        string? runId,
+        int? budgetBytes,
+        string? repoSelector)
+    {
+        string? normalizedRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();
+        if (!taskId.HasValue && normalizedRunId is null)
+        {
+            throw new ArgumentException("export_trace 需要提供 taskId 或 runId。");
+        }
+
+        int resolvedBudget = budgetBytes ?? WorkflowTraceExporter.DefaultBudgetBytes;
+
+        if (normalizedRunId is not null)
+        {
+            if (normalizedRunId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
+            {
+                if (taskId.HasValue)
+                {
+                    throw new ArgumentException($"session_local 运行 '{normalizedRunId}' 不绑定工单，不能同时指定 taskId=#{taskId.Value}。");
+                }
+
+                SessionLocalWorkflowRunSnapshot snapshot = _sessionLocalService.GetRunSnapshotRequired(normalizedRunId);
+                return WorkflowTraceExporter.Export(new WorkflowTraceExportInput
+                {
+                    RepoId = snapshot.Run.RepoId,
+                    WorkflowRun = snapshot.Run,
+                    StepExecutions = snapshot.Executions,
+                    BudgetBytes = resolvedBudget
+                });
+            }
+
+            if (normalizedRunId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+            {
+                BoardRepositoryContext runCtx = ResolveTaskBoundContext(normalizedRunId, repoSelector);
+                WorkflowTaskRunSnapshot snapshot = runCtx.WorkflowCoordinator.GetRunSnapshot(normalizedRunId)
+                    ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{normalizedRunId}'。");
+
+                if (taskId.HasValue && snapshot.Run.TaskId != taskId.Value)
+                {
+                    throw new ArgumentException($"工作流运行 '{normalizedRunId}' 属于工单 #{snapshot.Run.TaskId}，与指定的 taskId=#{taskId.Value} 不一致。");
+                }
+
+                long? resolvedTaskId = taskId ?? snapshot.Run.TaskId;
+                TaskDetailSnapshot? detail = resolvedTaskId.HasValue ? runCtx.BoardService.GetTaskDetail(resolvedTaskId.Value) : null;
+                TaskGovernanceDetail? gov = resolvedTaskId.HasValue && detail is not null
+                    ? runCtx.GovernanceService.GetGovernanceDetail(resolvedTaskId.Value)
+                    : null;
+                IReadOnlyList<TestRunSpan> testSpans = resolvedTaskId.HasValue
+                    ? runCtx.TimelineRepository.GetAllTestRunSpans().Where(s => s.TaskId == resolvedTaskId.Value).ToList()
+                    : [];
+
+                return WorkflowTraceExporter.Export(new WorkflowTraceExportInput
+                {
+                    RepoId = runCtx.RepoId,
+                    TaskDetail = detail,
+                    Governance = gov,
+                    TestRunSpans = testSpans,
+                    WorkflowRun = snapshot.Run,
+                    StepExecutions = snapshot.Executions,
+                    BudgetBytes = resolvedBudget
+                });
+            }
+
+            throw new ArgumentException($"无效的工作流运行 ID '{normalizedRunId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+        }
+
+        BoardRepositoryContext taskCtx = _repoManager.ResolveRequiredContext(repoSelector);
+        TaskDetailSnapshot taskDetail = taskCtx.BoardService.GetTaskDetail(taskId!.Value)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId.Value}。");
+        TaskGovernanceDetail taskGov = taskCtx.GovernanceService.GetGovernanceDetail(taskId.Value);
+        IReadOnlyList<TestRunSpan> taskTestSpans = taskCtx.TimelineRepository
+            .GetAllTestRunSpans()
+            .Where(s => s.TaskId == taskId.Value)
+            .ToList();
+
+        WorkflowRunRecord? linkedRun = !string.IsNullOrWhiteSpace(taskDetail.Task.WorkflowRunId)
+            ? taskCtx.WorkflowRunRepository.GetRun(taskDetail.Task.WorkflowRunId)
+            : taskCtx.WorkflowRunRepository.GetLatestRunByTaskId(taskId.Value);
+        IReadOnlyList<WorkflowStepExecutionRecord> stepExecutions = linkedRun is not null
+            ? taskCtx.WorkflowRunRepository.GetStepExecutions(linkedRun.RunId)
+            : [];
+
+        return WorkflowTraceExporter.Export(new WorkflowTraceExportInput
+        {
+            RepoId = taskCtx.RepoId,
+            TaskDetail = taskDetail,
+            Governance = taskGov,
+            TestRunSpans = taskTestSpans,
+            WorkflowRun = linkedRun,
+            StepExecutions = stepExecutions,
+            BudgetBytes = resolvedBudget
+        });
     }
 
     private object HandleSaveWorkflow(JsonElement args, string? repoSelector, BoardRepositoryContext? ctx, bool rejectCommandVerify)

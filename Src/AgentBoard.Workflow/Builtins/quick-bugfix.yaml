@@ -1,0 +1,99 @@
+schemaVersion: 1
+id: quick-bugfix
+name: 轻量缺陷复现与快速修复
+description: 高频轻量缺陷修复流：在隔离工作区复现问题并定位根因 → 编码修复并补充回归测试 → 复用 builtin:test-verify-loop 托管测试验证 → 候选自审记录 → 自动合并交付（合并失败自动回流修复并重验）。
+kind: workflow
+entry: reproduce
+maxTotalSteps: 40
+inputs:
+  verifyPreset:
+    type: string
+    required: false
+    default: affected
+    description: 托管测试预设（affected / default / fast）
+  testTarget:
+    type: string
+    required: false
+    default: ""
+    description: 可选测试目标项目或程序集
+  filter:
+    type: string
+    required: false
+    default: ""
+    description: 可选测试过滤表达式
+steps:
+  - id: reproduce
+    title: 轻量复现与根因定位
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: artifact
+    prompt: |
+      你正在执行轻量缺陷修复流程（工单：#{{task.id}} {{task.title}}）。
+      需求/缺陷描述：
+      {{task.description}}
+
+      请在隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）内快速复现该缺陷、定位最小根因边界与受影响测试，并将简明复现与定位结论写入运行存储目录的 `repro-notes.md`（若无需额外文档也可在 summary 中说明）。
+    outputs:
+      - path: repro-notes.md
+        required: false
+        role: repro
+        description: 缺陷复现步骤与根因定位记录
+    next: fix
+
+  - id: fix
+    title: 修复缺陷并补充测试
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: code
+    prompt: |
+      基于复现与根因结论（{{steps.reproduce.summary}}），请在隔离工作区内完成最小必要修改并补充或更新对应回归测试。
+      要求：
+      1. 严格遵守工单允许修改范围（AllowedScopes）与黑名单约束；
+      2. 完成后执行 git add / git commit 确保工作区干净，再推进至托管测试循环。
+    next: verify_tests
+
+  - id: verify_tests
+    title: 托管测试验证循环
+    kind: subflow
+    uses: builtin:test-verify-loop
+    with:
+      verifyPreset: "{{inputs.verifyPreset}}"
+      testTarget: "{{inputs.testTarget}}"
+      filter: "{{inputs.filter}}"
+    exits:
+      passed: self_review
+      escalated: $escalate
+
+  - id: self_review
+    title: 候选版本快速自审
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: review
+    governanceBridge: record_review
+    prompt: |
+      托管测试已通过（{{steps.verify_tests/run_tests.summary}}，Candidate 指纹：`{{steps.verify_tests/run_tests.candidateFingerprint}}`）。
+      请快速核查当前干净提交的 diff、边界条件、旧测试完整性与范围合规性，保持工作区干净且不修改代码文件，推进并携带 verdict="PASS" 以桥接评审记录进入交付队列。
+    next: deliver
+
+  - id: deliver
+    title: 串行合并队列交付
+    kind: deliver
+    mode: auto
+    summaryTemplate: "工作流 {{run.workflowId}} 已完成缺陷复现、修复、托管测试验证与自审并交付。"
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onMergeFail: fix_merge_conflict
+
+  - id: fix_merge_conflict
+    title: 修复合并冲突并重验
+    kind: agent
+    workspace: isolated
+    session: reuse
+    evidenceKind: code
+    prompt: |
+      合并交付失败（原因：{{steps.deliver.error}} / {{steps.deliver.summary}}）。
+      请在隔离工作区内解决冲突或回归问题并 git commit 保持工作区干净，完成后将强制重新进入托管测试验证循环。
+    next: verify_tests

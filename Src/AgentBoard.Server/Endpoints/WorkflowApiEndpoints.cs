@@ -179,13 +179,30 @@ public static class WorkflowApiEndpoints
             {
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(httpContext, repoManager);
                 WorkflowCompileResult compileResult = CompileFromRequest(request, ctx, workflowService);
+                WorkflowGraphPreview? preview = compileResult.Graph?.BuildPreview();
                 return Results.Ok(new
                 {
                     valid = compileResult.Succeeded,
                     hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
                     diagnostics = compileResult.Diagnostics,
-                    graph = compileResult.Graph?.BuildPreview()
+                    mermaid = preview?.Mermaid,
+                    graph = preview
                 });
+            }));
+
+        app.MapGet("/api/workflows/trace", (
+            long? taskId,
+            string? runId,
+            int? budgetBytes,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            SessionLocalWorkflowService workflowService) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                BoardMcpWorkflowHandler handler = new(repoManager, workflowService);
+                WorkflowTraceResult trace = handler.ExportTraceInternal(taskId, runId, budgetBytes, repoSelector);
+                return Results.Ok(trace);
             }));
 
         app.MapPost("/api/workflows/save", (
@@ -353,6 +370,20 @@ public static class WorkflowApiEndpoints
                 }
 
                 throw new ArgumentException($"无效的工作流运行 ID '{normalizedRunId}'。");
+            }));
+
+        app.MapGet("/api/workflows/runs/{runId}/trace", (
+            string runId,
+            int? budgetBytes,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager,
+            SessionLocalWorkflowService workflowService) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                BoardMcpWorkflowHandler handler = new(repoManager, workflowService);
+                WorkflowTraceResult trace = handler.ExportTraceInternal(taskId: null, runId, budgetBytes, repoSelector);
+                return Results.Ok(trace);
             }));
 
         app.MapGet("/api/workflows/runs/{runId}/prompt", (

@@ -35,6 +35,23 @@ public sealed class CompiledWorkflowGraph
 
     public WorkflowGraphPreview BuildPreview()
     {
+        Dictionary<string, int> inDegrees = new(StringComparer.Ordinal);
+        foreach (CompiledWorkflowStep step in Steps)
+        {
+            inDegrees[step.Id] = 0;
+        }
+
+        foreach (CompiledWorkflowStep step in Steps)
+        {
+            foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+            {
+                if (inDegrees.ContainsKey(edge.ToStepId))
+                {
+                    inDegrees[edge.ToStepId]++;
+                }
+            }
+        }
+
         List<WorkflowGraphPreviewNode> nodes = Steps.Select(step => new WorkflowGraphPreviewNode(
             step.Id,
             step.Title ?? step.LocalStepId,
@@ -46,7 +63,16 @@ public sealed class CompiledWorkflowGraph
             step.VerifyMode,
             step.DeliverMode,
             step.MaxIterations,
-            step.OnMaxIterations)).ToList();
+            step.OnMaxIterations,
+            LocalStepId: step.LocalStepId,
+            Title: step.Title,
+            SubflowStack: [.. step.SubflowStack],
+            IsEntry: string.Equals(step.Id, EntryStepId, StringComparison.Ordinal),
+            IsTerminal: step.Kind == WorkflowStepKind.Deliver,
+            EvidenceKind: step.EvidenceKind,
+            GovernanceBridge: step.GovernanceBridge,
+            InDegree: inDegrees.GetValueOrDefault(step.Id),
+            OutDegree: step.OutgoingEdges.Count)).ToList();
 
         List<WorkflowGraphPreviewEdge> edges = [];
         foreach (CompiledWorkflowStep step in Steps)
@@ -61,17 +87,55 @@ public sealed class CompiledWorkflowGraph
                     edge.DecisionRole,
                     edge.IsLoopEdge,
                     edge.IsBoundedLoopEdge,
-                    edge.CrossesSubflowExit));
+                    edge.CrossesSubflowExit,
+                    SourceSubflowExit: edge.SourceSubflowExit,
+                    IsTerminalTarget: WorkflowTargets.IsBuiltinTerminal(edge.ToStepId)
+                        || (FindStep(edge.ToStepId)?.Kind == WorkflowStepKind.Deliver),
+                    MaxIterations: edge.IsBoundedLoopEdge ? step.MaxIterations : null));
             }
         }
 
+        Dictionary<string, CompiledWorkflowStep> stepMap = Steps.ToDictionary(s => s.Id, StringComparer.Ordinal);
         List<WorkflowGraphLoopBoundary> loops = Steps
             .Where(s => s.MaxIterations.HasValue)
-            .Select(s => new WorkflowGraphLoopBoundary(
-                s.Id,
-                s.SubflowDomainId,
-                s.MaxIterations!.Value,
-                s.OnMaxIterations))
+            .Select(s =>
+            {
+                List<string> boundedTargets = s.OutgoingEdges
+                    .Where(e => e.IsBoundedLoopEdge)
+                    .Select(e => e.ToStepId)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                IReadOnlyList<string> cycleStepIds = ComputeLoopCycleSteps(s, boundedTargets, stepMap);
+                string loopKey = string.IsNullOrEmpty(s.SubflowDomainId)
+                    ? $"__root__::{s.Id}"
+                    : $"{s.SubflowDomainId}::{s.Id}";
+                return new WorkflowGraphLoopBoundary(
+                    s.Id,
+                    s.SubflowDomainId,
+                    s.MaxIterations!.Value,
+                    s.OnMaxIterations,
+                    LoopKey: loopKey,
+                    BoundedEdgeTargets: boundedTargets,
+                    CycleStepIds: cycleStepIds);
+            })
+            .ToList();
+
+        List<WorkflowGraphSubflowDomainPreview> subflowDomains = SubflowDomains.Values
+            .OrderBy(d => d.DomainId, StringComparer.Ordinal)
+            .Select(d => new WorkflowGraphSubflowDomainPreview(
+                d.DomainId,
+                d.ParentDomainId,
+                d.SubflowRef,
+                d.EntryStepId,
+                [.. d.StepIds],
+                new Dictionary<string, string>(d.ExitMappings, StringComparer.Ordinal)))
+            .ToList();
+
+        List<string> terminalTargets = Steps
+            .Where(s => s.Kind == WorkflowStepKind.Deliver)
+            .Select(s => s.Id)
+            .Concat(edges.Where(e => WorkflowTargets.IsBuiltinTerminal(e.ToStepId)).Select(e => e.ToStepId))
+            .Distinct(StringComparer.Ordinal)
             .ToList();
 
         return new WorkflowGraphPreview(
@@ -84,7 +148,13 @@ public sealed class CompiledWorkflowGraph
             nodes,
             edges,
             loops,
-            ToMermaidFlowchart());
+            ToMermaidFlowchart(),
+            SubflowDomains: subflowDomains,
+            TerminalTargets: terminalTargets,
+            NodeCount: nodes.Count,
+            EdgeCount: edges.Count,
+            SubflowDomainCount: subflowDomains.Count,
+            LoopBoundaryCount: loops.Count);
     }
 
     public string ToMermaidFlowchart()
@@ -99,31 +169,91 @@ public sealed class CompiledWorkflowGraph
             nodeAliases[step.Id] = $"n{index++}";
         }
 
+        if (!string.IsNullOrWhiteSpace(EntryStepId) && nodeAliases.TryGetValue(EntryStepId, out string? entryAlias))
+        {
+            sb.AppendLine("    start_entry((\"开始\"))");
+        }
+
         bool hasEscalate = Steps.Any(s => s.OutgoingEdges.Any(e => string.Equals(e.ToStepId, WorkflowTargets.Escalate, StringComparison.Ordinal)));
         bool hasFail = Steps.Any(s => s.OutgoingEdges.Any(e => string.Equals(e.ToStepId, WorkflowTargets.Fail, StringComparison.Ordinal)));
         if (hasEscalate)
         {
             nodeAliases[WorkflowTargets.Escalate] = "term_escalate";
-            sb.AppendLine("    term_escalate[\"$escalate (人工介入)\"]");
+            sb.AppendLine("    term_escalate([\"$escalate (人工介入)\"])");
         }
         if (hasFail)
         {
             nodeAliases[WorkflowTargets.Fail] = "term_fail";
-            sb.AppendLine("    term_fail[\"$fail (终止失败)\"]");
+            sb.AppendLine("    term_fail([\"$fail (终止失败)\"])");
         }
 
-        foreach (CompiledWorkflowStep step in Steps)
+        // Group nodes by subflow domain hierarchy
+        HashSet<string> emittedStepIds = new(StringComparer.Ordinal);
+        int subgraphIndex = 0;
+
+        void AppendStepNode(CompiledWorkflowStep step, string indent)
         {
+            if (!emittedStepIds.Add(step.Id))
+            {
+                return;
+            }
+
             string alias = nodeAliases[step.Id];
-            string label = EscapeMermaidLabel($"{step.Id} [{step.Kind}]");
+            string label = EscapeMermaidLabel(BuildMermaidNodeLabel(step));
             string shape = step.Kind switch
             {
                 WorkflowStepKind.Decision => $"{alias}{{\"{label}\"}}",
                 WorkflowStepKind.Approval => $"{alias}([\"{label}\"])",
                 WorkflowStepKind.Deliver => $"{alias}[[\"{label}\"]]",
+                WorkflowStepKind.Verify => $"{alias}{{{{\"{label}\"}}}}",
                 _ => $"{alias}[\"{label}\"]"
             };
-            sb.Append("    ").AppendLine(shape);
+            sb.Append(indent).AppendLine(shape);
+        }
+
+        void AppendDomainSubgraph(CompiledSubflowDomain domain, string indent)
+        {
+            string sgAlias = $"sg_{subgraphIndex++}";
+            string sgTitle = EscapeMermaidLabel($"subflow: {domain.DomainId} ({domain.SubflowRef})");
+            sb.Append(indent).Append("subgraph ").Append(sgAlias).Append("[\"").Append(sgTitle).AppendLine("\"]");
+            string innerIndent = indent + "    ";
+
+            foreach (CompiledWorkflowStep step in Steps.Where(s => string.Equals(s.SubflowDomainId, domain.DomainId, StringComparison.Ordinal)))
+            {
+                AppendStepNode(step, innerIndent);
+            }
+
+            foreach (CompiledSubflowDomain childDomain in SubflowDomains.Values
+                .Where(d => string.Equals(d.ParentDomainId, domain.DomainId, StringComparison.Ordinal))
+                .OrderBy(d => d.DomainId, StringComparer.Ordinal))
+            {
+                AppendDomainSubgraph(childDomain, innerIndent);
+            }
+
+            sb.Append(indent).AppendLine("end");
+        }
+
+        foreach (CompiledWorkflowStep rootStep in Steps.Where(s => string.IsNullOrEmpty(s.SubflowDomainId)))
+        {
+            AppendStepNode(rootStep, "    ");
+        }
+
+        foreach (CompiledSubflowDomain topDomain in SubflowDomains.Values
+            .Where(d => string.IsNullOrEmpty(d.ParentDomainId))
+            .OrderBy(d => d.DomainId, StringComparer.Ordinal))
+        {
+            AppendDomainSubgraph(topDomain, "    ");
+        }
+
+        // Fallback for any step whose domain wasn't registered in SubflowDomains
+        foreach (CompiledWorkflowStep step in Steps)
+        {
+            AppendStepNode(step, "    ");
+        }
+
+        if (!string.IsNullOrWhiteSpace(EntryStepId) && nodeAliases.TryGetValue(EntryStepId, out string? resolvedEntryAlias))
+        {
+            sb.Append("    start_entry --> ").AppendLine(resolvedEntryAlias);
         }
 
         foreach (CompiledWorkflowStep step in Steps)
@@ -141,15 +271,23 @@ public sealed class CompiledWorkflowGraph
                 string edgeLabel = edge.Kind switch
                 {
                     WorkflowEdgeKind.DecisionBranch => edge.BranchName ?? edge.DecisionRole?.ToString() ?? "branch",
-                    WorkflowEdgeKind.OnMaxIterations => $"max({step.MaxIterations})",
+                    WorkflowEdgeKind.OnMaxIterations => $"max({step.MaxIterations}) exceeded",
                     _ => edge.Kind.ToString()
                 };
-                if (edge.IsBoundedLoopEdge)
+                if (edge.IsBoundedLoopEdge && step.MaxIterations.HasValue)
                 {
-                    edgeLabel += $" [loop<={step.MaxIterations}]";
+                    edgeLabel += $" [loop<={step.MaxIterations.Value}]";
+                }
+                if (edge.CrossesSubflowExit && !string.IsNullOrWhiteSpace(edge.SourceSubflowExit))
+                {
+                    edgeLabel += $" [exit:{edge.SourceSubflowExit}]";
                 }
 
-                string arrow = edge.IsLoopEdge ? "-.->" : "-->";
+                string arrow = edge.IsLoopEdge || edge.Kind == WorkflowEdgeKind.OnMaxIterations
+                    ? "-.->"
+                    : edge.CrossesSubflowExit
+                        ? "==>"
+                        : "-->";
                 sb.Append("    ")
                     .Append(fromAlias)
                     .Append(' ')
@@ -161,7 +299,149 @@ public sealed class CompiledWorkflowGraph
             }
         }
 
+        List<string> deliverAliases = Steps
+            .Where(s => s.Kind == WorkflowStepKind.Deliver)
+            .Select(s => nodeAliases[s.Id])
+            .ToList();
+        List<string> approvalAliases = Steps
+            .Where(s => s.Kind == WorkflowStepKind.Approval)
+            .Select(s => nodeAliases[s.Id])
+            .ToList();
+        List<string> termAliases = [];
+        if (hasEscalate) termAliases.Add("term_escalate");
+        if (hasFail) termAliases.Add("term_fail");
+
+        if (deliverAliases.Count > 0 || approvalAliases.Count > 0 || termAliases.Count > 0)
+        {
+            sb.AppendLine("    classDef wfDeliver fill:#dcfce7,stroke:#16a34a,color:#14532d");
+            sb.AppendLine("    classDef wfApproval fill:#fef3c7,stroke:#d97706,color:#78350f");
+            sb.AppendLine("    classDef wfTerminal fill:#fee2e2,stroke:#dc2626,color:#7f1d1d");
+            if (deliverAliases.Count > 0)
+            {
+                sb.Append("    class ").Append(string.Join(",", deliverAliases)).AppendLine(" wfDeliver");
+            }
+            if (approvalAliases.Count > 0)
+            {
+                sb.Append("    class ").Append(string.Join(",", approvalAliases)).AppendLine(" wfApproval");
+            }
+            if (termAliases.Count > 0)
+            {
+                sb.Append("    class ").Append(string.Join(",", termAliases)).AppendLine(" wfTerminal");
+            }
+        }
+
         return sb.ToString();
+    }
+
+    private static string BuildMermaidNodeLabel(CompiledWorkflowStep step)
+    {
+        string displayTitle = !string.IsNullOrWhiteSpace(step.Title) && !string.Equals(step.Title, step.LocalStepId, StringComparison.Ordinal)
+            ? $"{step.LocalStepId}: {step.Title}"
+            : step.LocalStepId;
+
+        string kindTag = step.Kind switch
+        {
+            WorkflowStepKind.Agent => $"agent/{step.Workspace}/{step.Session}",
+            WorkflowStepKind.Verify => $"verify/{step.VerifyMode}",
+            WorkflowStepKind.Deliver => $"deliver/{step.DeliverMode}",
+            _ => step.Kind.ToString().ToLowerInvariant()
+        };
+
+        string maxIterTag = step.MaxIterations.HasValue ? $", max={step.MaxIterations.Value}" : string.Empty;
+        return $"{displayTitle} [{kindTag}{maxIterTag}]";
+    }
+
+    private static IReadOnlyList<string> ComputeLoopCycleSteps(
+        CompiledWorkflowStep boundaryStep,
+        IReadOnlyList<string> boundedTargets,
+        Dictionary<string, CompiledWorkflowStep> stepMap)
+    {
+        if (boundedTargets.Count == 0)
+        {
+            return [];
+        }
+
+        HashSet<string> inDomainSteps = stepMap.Values
+            .Where(s => string.Equals(s.SubflowDomainId, boundaryStep.SubflowDomainId, StringComparison.Ordinal))
+            .Select(s => s.Id)
+            .ToHashSet(StringComparer.Ordinal);
+
+        HashSet<string> reachableFromTargets = new(StringComparer.Ordinal);
+        Queue<string> queue = new();
+        foreach (string target in boundedTargets)
+        {
+            if (inDomainSteps.Contains(target) && reachableFromTargets.Add(target))
+            {
+                queue.Enqueue(target);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            string currentId = queue.Dequeue();
+            if (string.Equals(currentId, boundaryStep.Id, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (!stepMap.TryGetValue(currentId, out CompiledWorkflowStep? current))
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in current.OutgoingEdges)
+            {
+                if (inDomainSteps.Contains(edge.ToStepId) && reachableFromTargets.Add(edge.ToStepId))
+                {
+                    queue.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        if (!reachableFromTargets.Contains(boundaryStep.Id))
+        {
+            return boundedTargets;
+        }
+
+        // Reverse reachability from boundaryStep within reachableFromTargets
+        Dictionary<string, List<string>> reverseAdj = new(StringComparer.Ordinal);
+        foreach (string id in reachableFromTargets)
+        {
+            reverseAdj[id] = [];
+        }
+
+        foreach (string id in reachableFromTargets)
+        {
+            if (!stepMap.TryGetValue(id, out CompiledWorkflowStep? s))
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowEdge edge in s.OutgoingEdges)
+            {
+                if (reachableFromTargets.Contains(edge.ToStepId))
+                {
+                    reverseAdj[edge.ToStepId].Add(id);
+                }
+            }
+        }
+
+        HashSet<string> cycleSet = new(StringComparer.Ordinal) { boundaryStep.Id };
+        Queue<string> revQueue = new();
+        revQueue.Enqueue(boundaryStep.Id);
+        while (revQueue.Count > 0)
+        {
+            string cur = revQueue.Dequeue();
+            foreach (string prev in reverseAdj[cur])
+            {
+                if (cycleSet.Add(prev))
+                {
+                    revQueue.Enqueue(prev);
+                }
+            }
+        }
+
+        return cycleSet.OrderBy(id => id, StringComparer.Ordinal).ToList();
     }
 
     private static string EscapeMermaidLabel(string value)
@@ -267,7 +547,13 @@ public sealed record WorkflowGraphPreview(
     IReadOnlyList<WorkflowGraphPreviewNode> Nodes,
     IReadOnlyList<WorkflowGraphPreviewEdge> Edges,
     IReadOnlyList<WorkflowGraphLoopBoundary> LoopBoundaries,
-    string Mermaid);
+    string Mermaid,
+    IReadOnlyList<WorkflowGraphSubflowDomainPreview>? SubflowDomains = null,
+    IReadOnlyList<string>? TerminalTargets = null,
+    int NodeCount = 0,
+    int EdgeCount = 0,
+    int SubflowDomainCount = 0,
+    int LoopBoundaryCount = 0);
 
 public sealed record WorkflowGraphPreviewNode(
     string Id,
@@ -280,7 +566,16 @@ public sealed record WorkflowGraphPreviewNode(
     WorkflowVerifyMode? VerifyMode,
     WorkflowDeliverMode? DeliverMode,
     int? MaxIterations,
-    string? OnMaxIterations);
+    string? OnMaxIterations,
+    string? LocalStepId = null,
+    string? Title = null,
+    IReadOnlyList<string>? SubflowStack = null,
+    bool IsEntry = false,
+    bool IsTerminal = false,
+    WorkflowEvidenceKind EvidenceKind = WorkflowEvidenceKind.None,
+    WorkflowGovernanceBridge GovernanceBridge = WorkflowGovernanceBridge.None,
+    int InDegree = 0,
+    int OutDegree = 0);
 
 public sealed record WorkflowGraphPreviewEdge(
     string FromStepId,
@@ -290,13 +585,27 @@ public sealed record WorkflowGraphPreviewEdge(
     WorkflowDecisionRole? DecisionRole,
     bool IsLoopEdge,
     bool IsBoundedLoopEdge,
-    bool CrossesSubflowExit);
+    bool CrossesSubflowExit,
+    string? SourceSubflowExit = null,
+    bool IsTerminalTarget = false,
+    int? MaxIterations = null);
 
 public sealed record WorkflowGraphLoopBoundary(
     string StepId,
     string? SubflowDomainId,
     int MaxIterations,
-    string? OnMaxIterations);
+    string? OnMaxIterations,
+    string? LoopKey = null,
+    IReadOnlyList<string>? BoundedEdgeTargets = null,
+    IReadOnlyList<string>? CycleStepIds = null);
+
+public sealed record WorkflowGraphSubflowDomainPreview(
+    string DomainId,
+    string? ParentDomainId,
+    string SubflowRef,
+    string EntryStepId,
+    IReadOnlyList<string> StepIds,
+    IReadOnlyDictionary<string, string> ExitMappings);
 
 public sealed record WorkflowCompileResult(
     bool Succeeded,
