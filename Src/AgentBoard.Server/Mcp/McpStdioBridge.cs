@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Constants;
@@ -10,6 +11,43 @@ using AgentBoard.Server.Constants;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Mcp;
+
+/// <summary>
+/// McpStdioBridge 会话状态：缓存首包 initialize 原文与当前 Mcp-Session-Id，
+/// 配合 startupLock 双检实现热更新断连与 404/SESSION_EXPIRED 无感防惊群自愈。
+/// </summary>
+public sealed class McpBridgeSessionState
+{
+    private string? _cachedInitializeRequestJson;
+    private string? _currentSessionId;
+    private int _replayCount;
+
+    public string? CachedInitializeRequestJson => Volatile.Read(ref _cachedInitializeRequestJson);
+    public string? CurrentSessionId => Volatile.Read(ref _currentSessionId);
+    public int ReplayCount => Volatile.Read(ref _replayCount);
+    public bool HasCachedInitialize => !string.IsNullOrWhiteSpace(CachedInitializeRequestJson);
+
+    public void CacheInitializeRequest(string requestJson)
+    {
+        if (!string.IsNullOrWhiteSpace(requestJson))
+        {
+            Volatile.Write(ref _cachedInitializeRequestJson, requestJson);
+        }
+    }
+
+    public void SetSessionId(string? sessionId)
+    {
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            Volatile.Write(ref _currentSessionId, sessionId.Trim());
+        }
+    }
+
+    public void IncrementReplayCount()
+    {
+        Interlocked.Increment(ref _replayCount);
+    }
+}
 
 public static class McpStdioBridge
 {
@@ -30,6 +68,7 @@ public static class McpStdioBridge
 
         SemaphoreSlim stdoutLock = new(1, 1);
         SemaphoreSlim startupLock = new(1, 1);
+        McpBridgeSessionState sessionState = new();
         ConcurrentDictionary<int, Task> inFlightTasks = new();
         int taskSeq = 0;
         int handshakeState = 0; // 0=未握手, 1=已完成
@@ -70,6 +109,7 @@ public static class McpStdioBridge
                 stdout,
                 stdoutLock,
                 startupLock,
+                sessionState,
                 normalizedBaseUrl,
                 autoStartServer,
                 autoStartRepoPath,
@@ -106,6 +146,7 @@ public static class McpStdioBridge
         StreamWriter stdout,
         SemaphoreSlim stdoutLock,
         SemaphoreSlim startupLock,
+        McpBridgeSessionState sessionState,
         string serverBaseUrl,
         bool autoStartServer,
         string? autoStartRepoPath,
@@ -126,6 +167,7 @@ public static class McpStdioBridge
         string? responseLine = await ForwardWithAutoRecoverAsync(
             httpClient,
             startupLock,
+            sessionState,
             serverBaseUrl,
             requestJson,
             autoStartServer,
@@ -151,9 +193,15 @@ public static class McpStdioBridge
         }
     }
 
-    private static async Task<string?> ForwardWithAutoRecoverAsync(
+    /// <summary>
+    /// 将单条 JSON-RPC 请求通过 HTTP /mcp 转发，并支持：
+    /// 1) 缓存首包 initialize 原文并持久化服务端签发的 Mcp-Session-Id；
+    /// 2) 收到 404/SESSION_EXPIRED 或断连恢复后，于 startupLock 内按 currentSessionId == failedSessionId 双检防惊群静默重放 initialize 并重试当前请求。
+    /// </summary>
+    public static async Task<string?> ForwardWithAutoRecoverAsync(
         HttpClient httpClient,
         SemaphoreSlim startupLock,
+        McpBridgeSessionState sessionState,
         string serverBaseUrl,
         string requestJson,
         bool autoStartServer,
@@ -163,30 +211,80 @@ public static class McpStdioBridge
         Action resetHandshake,
         CancellationToken cancellationToken)
     {
-        for (int attempt = 0; attempt < 2; attempt++)
+        bool isInitialize = IsInitializeRequest(requestJson);
+        if (isInitialize)
         {
+            sessionState.CacheInitializeRequest(requestJson);
+        }
+
+        bool recoveredConnection = false;
+        bool recoveredSession = false;
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            string? usedSessionId = isInitialize ? null : sessionState.CurrentSessionId;
             try
             {
-                using StringContent content = new(requestJson, Encoding.UTF8, "application/json");
-                using HttpResponseMessage response = await httpClient.PostAsync(
-                    $"{serverBaseUrl}{ServerConsts.ROUTE_MCP}",
-                    content,
-                    cancellationToken).ConfigureAwait(false);
+                using HttpRequestMessage req = BuildMcpPostRequest(serverBaseUrl, requestJson, usedSessionId);
+                using HttpResponseMessage response = await httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
 
-                if (response.StatusCode == System.Net.HttpStatusCode.Accepted)
+                string? returnedSessionId = TryReadSessionIdHeader(response);
+                if (!string.IsNullOrWhiteSpace(returnedSessionId))
+                {
+                    sessionState.SetSessionId(returnedSessionId);
+                }
+
+                if (response.StatusCode == HttpStatusCode.Accepted)
                 {
                     return null;
                 }
 
-                return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                if (response.StatusCode == HttpStatusCode.NotFound &&
+                    !isInitialize &&
+                    !recoveredSession &&
+                    sessionState.HasCachedInitialize &&
+                    IsSessionExpiredResponse(responseBody, usedSessionId))
+                {
+                    bool replayed = await TryReplayInitializeUnderLockAsync(
+                        httpClient,
+                        startupLock,
+                        serverBaseUrl,
+                        sessionState,
+                        failedSessionId: usedSessionId,
+                        cancellationToken).ConfigureAwait(false);
+                    if (replayed)
+                    {
+                        recoveredSession = true;
+                        continue;
+                    }
+                }
+
+                return responseBody;
             }
-            catch (HttpRequestException) when (attempt == 0 && autoStartServer)
+            catch (HttpRequestException) when (!recoveredConnection && (autoStartServer || (!isInitialize && sessionState.HasCachedInitialize)))
             {
+                recoveredConnection = true;
                 resetHandshake();
-                await EnsureServerRunningAsync(httpClient, startupLock, serverBaseUrl, autoStartRepoPath, userHomePath, cancellationToken).ConfigureAwait(false);
+                if (autoStartServer)
+                {
+                    await EnsureServerRunningAsync(httpClient, startupLock, serverBaseUrl, autoStartRepoPath, userHomePath, cancellationToken).ConfigureAwait(false);
+                }
+
                 if (await TrySyncAntigravityHandshakeAsync(httpClient, serverBaseUrl, cancellationToken).ConfigureAwait(false))
                 {
                     markHandshakeDone();
+                }
+
+                if (!isInitialize && sessionState.HasCachedInitialize)
+                {
+                    await TryReplayInitializeUnderLockAsync(
+                        httpClient,
+                        startupLock,
+                        serverBaseUrl,
+                        sessionState,
+                        failedSessionId: usedSessionId,
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
@@ -211,6 +309,106 @@ public static class McpStdioBridge
         }
 
         return null;
+    }
+
+    private static async Task<bool> TryReplayInitializeUnderLockAsync(
+        HttpClient httpClient,
+        SemaphoreSlim startupLock,
+        string serverBaseUrl,
+        McpBridgeSessionState sessionState,
+        string? failedSessionId,
+        CancellationToken cancellationToken)
+    {
+        string? cachedInit = sessionState.CachedInitializeRequestJson;
+        if (string.IsNullOrWhiteSpace(cachedInit))
+        {
+            return false;
+        }
+
+        await startupLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // 防惊群双检：若其他并发协程已在锁内重放并更新了 sessionId，直接复用新会话即可。
+            if (!string.Equals(sessionState.CurrentSessionId, failedSessionId, StringComparison.Ordinal))
+            {
+                return !string.IsNullOrWhiteSpace(sessionState.CurrentSessionId);
+            }
+
+            using HttpRequestMessage replayReq = BuildMcpPostRequest(serverBaseUrl, cachedInit, sessionId: null);
+            using HttpResponseMessage replayResp = await httpClient.SendAsync(replayReq, cancellationToken).ConfigureAwait(false);
+            if (!replayResp.IsSuccessStatusCode)
+            {
+                return false;
+            }
+
+            string? newSessionId = TryReadSessionIdHeader(replayResp);
+            if (!string.IsNullOrWhiteSpace(newSessionId))
+            {
+                sessionState.SetSessionId(newSessionId);
+            }
+
+            sessionState.IncrementReplayCount();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            startupLock.Release();
+        }
+    }
+
+    private static HttpRequestMessage BuildMcpPostRequest(string serverBaseUrl, string requestJson, string? sessionId)
+    {
+        HttpRequestMessage req = new(HttpMethod.Post, $"{serverBaseUrl.TrimEnd('/')}{ServerConsts.ROUTE_MCP}")
+        {
+            Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
+        };
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            req.Headers.TryAddWithoutValidation(McpSessionStore.SESSION_HEADER_NAME, sessionId.Trim());
+        }
+
+        return req;
+    }
+
+    private static string? TryReadSessionIdHeader(HttpResponseMessage response)
+    {
+        if (response.Headers.TryGetValues(McpSessionStore.SESSION_HEADER_NAME, out IEnumerable<string>? values))
+        {
+            return values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
+        }
+
+        return null;
+    }
+
+    private static bool IsInitializeRequest(string requestJson)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(requestJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("method", out JsonElement methodEl) &&
+                   methodEl.ValueKind == JsonValueKind.String &&
+                   string.Equals(methodEl.GetString(), "initialize", StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSessionExpiredResponse(string responseBody, string? usedSessionId)
+    {
+        if (!string.IsNullOrWhiteSpace(responseBody) &&
+            responseBody.Contains(McpSessionStore.SESSION_EXPIRED_CODE, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return !string.IsNullOrWhiteSpace(usedSessionId);
     }
 
     private static async Task EnsureServerRunningAsync(

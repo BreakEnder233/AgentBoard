@@ -123,10 +123,38 @@ internal static class McpJsonArgReader
 
     public static TEnum ParseEnum<TEnum>(string? raw, TEnum fallback) where TEnum : struct, Enum
     {
-        if (!string.IsNullOrWhiteSpace(raw) && Enum.TryParse(raw, ignoreCase: true, out TEnum parsed))
+        if (!string.IsNullOrWhiteSpace(raw) && TryParseNormalizedEnum(raw, out TEnum parsed))
         {
             return parsed;
         }
         return fallback;
+    }
+
+    public static TEnum? ParseOptionalEnum<TEnum>(string? raw, string fieldName) where TEnum : struct, Enum
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        if (TryParseNormalizedEnum(raw, out TEnum parsed))
+        {
+            return parsed;
+        }
+
+        throw new ArgumentException($"无效的 {fieldName} 值：{raw}");
+    }
+
+    private static bool TryParseNormalizedEnum<TEnum>(string raw, out TEnum parsed) where TEnum : struct, Enum
+    {
+        string trimmed = raw.Trim();
+        if (Enum.TryParse(trimmed, ignoreCase: true, out parsed))
+        {
+            return true;
+        }
+
+        string compact = trimmed.Replace("_", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal);
+        return Enum.TryParse(compact, ignoreCase: true, out parsed);
     }
 }

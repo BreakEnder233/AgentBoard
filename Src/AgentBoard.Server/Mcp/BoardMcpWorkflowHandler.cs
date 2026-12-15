@@ -6,6 +6,8 @@ using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Server.Mcp;
 
@@ -32,15 +34,18 @@ public sealed class BoardMcpWorkflowHandler
     private readonly BoardRepositoryManager _repoManager;
     private readonly SessionLocalWorkflowService _sessionLocalService;
     private readonly ITaskBoundWorkflowRunRouter? _taskBoundRouter;
+    private readonly ILogger _logger;
 
     public BoardMcpWorkflowHandler(
         BoardRepositoryManager repoManager,
         SessionLocalWorkflowService sessionLocalService,
-        ITaskBoundWorkflowRunRouter? taskBoundRouter = null)
+        ITaskBoundWorkflowRunRouter? taskBoundRouter = null,
+        ILogger? logger = null)
     {
         _repoManager = repoManager ?? throw new ArgumentNullException(nameof(repoManager));
         _sessionLocalService = sessionLocalService ?? throw new ArgumentNullException(nameof(sessionLocalService));
         _taskBoundRouter = taskBoundRouter;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     public Task<object> HandleManageWorkflowsAsync(
@@ -86,6 +91,22 @@ public sealed class BoardMcpWorkflowHandler
                 {
                     bool activeOnly = McpJsonArgReader.GetBool(args, "activeOnly") ?? false;
                     int limit = McpJsonArgReader.GetInt(args, "limit") ?? 50;
+                    string? carrier = McpJsonArgReader.GetString(args, "carrier")?.Trim().ToLowerInvariant();
+                    if (carrier is "task_bound" or "taskbound")
+                    {
+                        BoardRepositoryContext targetCtx = _repoManager.ResolveRequiredContext(repoSelector);
+                        IReadOnlyList<WorkflowRunRecord> taskRuns = targetCtx.WorkflowCoordinator.ListRuns(
+                            status: null,
+                            activeOnly: activeOnly,
+                            limit: limit);
+                        return new
+                        {
+                            carrierKind = WorkflowCarrierKind.TaskBound,
+                            repoId = targetCtx.RepoId,
+                            runs = taskRuns.Select(BuildSanitizedRunSummary).ToList()
+                        };
+                    }
+
                     IReadOnlyList<WorkflowRunRecord> runs = _sessionLocalService.ListRuns(
                         status: null,
                         activeOnly: activeOnly,
@@ -171,6 +192,148 @@ public sealed class BoardMcpWorkflowHandler
             default:
                 throw new ArgumentException($"不支持的工作流运行操作：{action}（支持 start / status / current_prompt / advance / cancel）。");
         }
+    }
+
+    /// <summary>
+    /// 处理合并后的 app-only 审批工具 board_workflow_approval(action: "get" | "resolve")。
+    /// 调用前须经双层 SupportsMcpAppUi 强验，此方法内部再次做防御性断言并写入审计日志。
+    /// </summary>
+    public async Task<object> HandleWorkflowApprovalAsync(
+        JsonElement args,
+        string? repoSelector,
+        McpSessionState? session,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (session is null || !session.SupportsMcpAppUi)
+        {
+            _logger.LogWarning(
+                "WorkflowApprovalAuditDenied channel=mcp_app sessionId={SessionId} client={ClientName} reason=SupportsMcpAppUi_false",
+                session?.SessionId ?? "<none>",
+                session?.ClientName ?? "<unknown>");
+            throw new InvalidOperationException(
+                "[APPROVAL_UI_CAPABILITY_REQUIRED] board_workflow_approval 仅限具备 MCP App UI 能力的宿主会话调用，禁止 AI 直接调用审批工具。");
+        }
+
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "get").Trim().ToLowerInvariant();
+        string runId = McpJsonArgReader.RequireString(args, "runId").Trim();
+        const string auditSource = "user:mcp_app";
+
+        if (action == "get")
+        {
+            if (runId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
+            {
+                SessionLocalPendingApproval? pending = _sessionLocalService.GetPendingApproval(runId);
+                _logger.LogInformation(
+                    "WorkflowApprovalAudit action=issue_nonce source={Source} sessionId={SessionId} client={ClientName} runId={RunId} waitingApproval={WaitingApproval} stepId={StepId}",
+                    auditSource,
+                    session.SessionId,
+                    session.ClientName ?? "<unknown>",
+                    runId,
+                    pending is not null,
+                    pending?.StepId ?? string.Empty);
+
+                return pending is null
+                    ? new { runId, waitingApproval = false, auditSource }
+                    : BuildPendingApprovalPayload(pending, auditSource);
+            }
+
+            if (runId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+            {
+                BoardRepositoryContext ctx = ResolveTaskBoundContext(runId, repoSelector);
+                WorkflowPendingApprovalSnapshot? pending = ctx.WorkflowCoordinator.GetPendingApproval(runId);
+                _logger.LogInformation(
+                    "WorkflowApprovalAudit action=issue_nonce source={Source} sessionId={SessionId} client={ClientName} repoId={RepoId} runId={RunId} taskId={TaskId} waitingApproval={WaitingApproval} stepId={StepId}",
+                    auditSource,
+                    session.SessionId,
+                    session.ClientName ?? "<unknown>",
+                    ctx.RepoId,
+                    runId,
+                    pending?.TaskId,
+                    pending is not null,
+                    pending?.StepId ?? string.Empty);
+
+                return pending is null
+                    ? new { runId, repoId = ctx.RepoId, waitingApproval = false, auditSource }
+                    : BuildPendingApprovalPayload(pending, ctx.RepoId, auditSource);
+            }
+
+            throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+        }
+
+        if (action == "resolve")
+        {
+            bool approved = McpJsonArgReader.GetBool(args, "approved")
+                ?? throw new ArgumentException("缺少必填布尔参数：approved");
+            string approvalNonce = McpJsonArgReader.RequireString(args, "approvalNonce").Trim();
+            string? note = McpJsonArgReader.GetString(args, "note");
+            IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
+                ? McpJsonArgReader.GetStringList(args, "approvedScopes")
+                : null;
+
+            if (runId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
+            {
+                SessionLocalWorkflowOperationResult resolved = _sessionLocalService.ResolveApproval(
+                    runId,
+                    approved,
+                    approvalNonce,
+                    note);
+
+                _logger.LogInformation(
+                    "WorkflowApprovalAudit action=resolve_approval source={Source} sessionId={SessionId} client={ClientName} runId={RunId} approved={Approved} succeeded={Succeeded}",
+                    auditSource,
+                    session.SessionId,
+                    session.ClientName ?? "<unknown>",
+                    runId,
+                    approved,
+                    resolved.Succeeded);
+
+                if (!resolved.Succeeded)
+                {
+                    throw new InvalidOperationException(FormatDiagnostics(resolved.Diagnostics));
+                }
+
+                return BuildSanitizedOperationPayload(resolved);
+            }
+
+            if (runId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
+            {
+                BoardRepositoryContext ctx = ResolveTaskBoundContext(runId, repoSelector);
+                WorkflowTaskOperationResult resolved = await ctx.WorkflowCoordinator
+                    .ResolveApprovalAsync(
+                        runId,
+                        approved,
+                        approvalNonce,
+                        note,
+                        approvedScopes,
+                        approvedBy: "user",
+                        approvalSource: auditSource,
+                        cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+
+                _logger.LogInformation(
+                    "WorkflowApprovalAudit action=resolve_approval source={Source} sessionId={SessionId} client={ClientName} repoId={RepoId} runId={RunId} taskId={TaskId} approved={Approved} succeeded={Succeeded}",
+                    auditSource,
+                    session.SessionId,
+                    session.ClientName ?? "<unknown>",
+                    ctx.RepoId,
+                    runId,
+                    resolved.Run?.TaskId,
+                    approved,
+                    resolved.Succeeded);
+
+                if (!resolved.Succeeded)
+                {
+                    throw new InvalidOperationException(FormatDiagnostics(resolved.Diagnostics));
+                }
+
+                return BuildSanitizedTaskBoundOperationPayload(resolved, ctx.RepoId);
+            }
+
+            throw new ArgumentException($"无效的工作流运行 ID '{runId}'：须以 '{SessionLocalWorkflowService.SessionLocalRunIdPrefix}' 或 '{TaskBoundRunIdPrefix}' 开头。");
+        }
+
+        throw new ArgumentException($"不支持的审批操作：{action}（支持 get / resolve）。");
     }
 
     internal object SaveWorkflowInternal(
@@ -531,15 +694,91 @@ public sealed class BoardMcpWorkflowHandler
         string? repoSelector,
         CancellationToken cancellationToken)
     {
-        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
-        if (_taskBoundRouter is null)
+        if (_taskBoundRouter is not null)
         {
-            throw new NotSupportedException($"task_bound 工作流运行 '{runId}' 的协调路由尚未注册（Phase 2 接入）。");
+            BoardRepositoryContext? explicitOrActive = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+            return await _taskBoundRouter
+                .HandleTaskBoundWorkflowRunAsync(action, runId, args, explicitOrActive, cancellationToken)
+                .ConfigureAwait(false);
         }
 
-        return await _taskBoundRouter
-            .HandleTaskBoundWorkflowRunAsync(action, runId, args, ctx, cancellationToken)
-            .ConfigureAwait(false);
+        BoardRepositoryContext ctx = ResolveTaskBoundContext(runId, repoSelector);
+        switch (action)
+        {
+            case "status":
+            {
+                WorkflowTaskRunSnapshot snapshot = ctx.WorkflowCoordinator.GetRunSnapshot(runId)
+                    ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
+                return BuildSanitizedTaskBoundRunSnapshotPayload(snapshot, ctx.RepoId);
+            }
+
+            case "current_prompt":
+            {
+                WorkflowTaskRunSnapshot snapshot = ctx.WorkflowCoordinator.GetRunSnapshot(runId)
+                    ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
+                return BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, ctx.RepoId);
+            }
+
+            case "advance":
+            {
+                string stepToken = McpJsonArgReader.GetString(args, "stepToken") ?? string.Empty;
+                WorkflowTaskOperationResult advanced = await ctx.WorkflowCoordinator
+                    .AdvanceFromAgentAsync(
+                        runId,
+                        new WorkflowAdvanceRequest
+                        {
+                            StepToken = stepToken,
+                            ExpectedStepId = McpJsonArgReader.GetString(args, "stepId"),
+                            Succeeded = McpJsonArgReader.GetBool(args, "succeeded") ?? true,
+                            BranchName = McpJsonArgReader.GetString(args, "branchName"),
+                            Verdict = McpJsonArgReader.GetString(args, "verdict"),
+                            Summary = McpJsonArgReader.GetString(args, "summary"),
+                            Output = McpJsonArgReader.GetString(args, "output"),
+                            ArtifactPath = McpJsonArgReader.GetString(args, "artifactPath"),
+                            Artifacts = ReadStringDictionary(args, "artifacts"),
+                            Fields = ReadStringDictionary(args, "fields"),
+                            SessionId = McpJsonArgReader.GetString(args, "sessionId"),
+                            AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
+                            Model = McpJsonArgReader.GetString(args, "model"),
+                            Error = McpJsonArgReader.GetString(args, "error")
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!advanced.Succeeded)
+                {
+                    throw new InvalidOperationException(FormatDiagnostics(advanced.Diagnostics));
+                }
+
+                return BuildSanitizedTaskBoundOperationPayload(advanced, ctx.RepoId);
+            }
+
+            default:
+                throw new ArgumentException($"不支持的 task_bound 工作流运行操作：{action}");
+        }
+    }
+
+    internal BoardRepositoryContext ResolveTaskBoundContext(string runId, string? repoSelector)
+    {
+        if (!string.IsNullOrWhiteSpace(repoSelector))
+        {
+            BoardRepositoryContext explicitCtx = _repoManager.TryGetContext(repoSelector)
+                ?? throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
+            if (explicitCtx.WorkflowRunRepository.GetRun(runId) is null)
+            {
+                throw new KeyNotFoundException($"在指定仓库 '{explicitCtx.RepoId}' 中找不到 task_bound 工作流运行 '{runId}'。");
+            }
+
+            return explicitCtx;
+        }
+
+        BoardRepositoryContext? ownerCtx = _repoManager.FindContextOwningWorkflowRun(runId);
+        if (ownerCtx is null)
+        {
+            throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'（已跨全部仓库反查）。");
+        }
+
+        return ownerCtx;
     }
 
     private WorkflowCompileResult CompileFromArgs(JsonElement args, BoardRepositoryContext? ctx)
@@ -598,6 +837,7 @@ public sealed class BoardMcpWorkflowHandler
         {
             runId = run.RunId,
             carrierKind = run.CarrierKind,
+            taskId = run.TaskId,
             repoId = run.RepoId,
             workflowId = run.WorkflowId,
             workflowName = run.WorkflowName,
@@ -700,6 +940,175 @@ public sealed class BoardMcpWorkflowHandler
             maxTotalSteps = snapshot.Graph.MaxTotalSteps,
             currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedCurrentPromptPayload(snapshot),
             executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    internal static object BuildHttpRunDetailPayload(
+        SessionLocalWorkflowRunSnapshot snapshot,
+        SessionLocalPendingApproval? pendingApproval,
+        string auditSource = "user:http_api")
+    {
+        return new
+        {
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedCurrentPromptPayload(snapshot),
+            pendingApproval = pendingApproval is null ? null : BuildPendingApprovalPayload(pendingApproval, auditSource),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    internal static object BuildSanitizedTaskBoundCurrentPromptPayload(WorkflowTaskRunSnapshot snapshot, string? repoId = null)
+    {
+        WorkflowRunRecord run = snapshot.Run;
+        bool waitingApproval = run.Status == WorkflowRunStatus.WaitingApproval;
+        CompiledWorkflowStep? currentStep = !run.IsTerminal && !string.IsNullOrWhiteSpace(run.CurrentStepId)
+            ? snapshot.Graph.FindStep(run.CurrentStepId)
+            : null;
+        ComposedWorkflowStepPrompt? prompt = snapshot.CurrentPrompt;
+
+        return new
+        {
+            runId = run.RunId,
+            taskId = run.TaskId,
+            repoId = repoId ?? run.RepoId,
+            workflowId = run.WorkflowId,
+            workflowName = run.WorkflowName,
+            status = run.Status,
+            isTerminal = run.IsTerminal,
+            waitingApproval,
+            storageDirPath = run.StorageDirPath,
+            stepId = currentStep?.Id,
+            stepTitle = prompt?.StepTitle,
+            stepKind = currentStep?.Kind,
+            globalAttempt = prompt?.GlobalAttempt,
+            loopIteration = prompt?.LoopIteration,
+            stepToken = waitingApproval ? null : run.CurrentStepToken,
+            effectiveSessionMode = prompt?.EffectiveSessionMode,
+            prompt = prompt?.RenderedPrompt,
+            fullPrompt = waitingApproval
+                ? "当前步骤正在等待人工审批（Approval），AI 不可直接推进；请等待用户在看板或 HTTP 审批接口完成审批。"
+                : prompt?.FullPrompt,
+            outputs = prompt?.RenderedOutputs,
+            artifactPaths = prompt?.RenderedArtifactPaths,
+            branches = currentStep?.Kind == WorkflowStepKind.Decision
+                ? currentStep.Branches.Select(b => new
+                {
+                    name = b.Name,
+                    target = b.Target,
+                    role = b.Role,
+                    countsTowardLoop = b.EffectiveCountsTowardLoop,
+                    description = b.Description
+                }).ToList()
+                : null,
+            outcomeSummary = run.OutcomeSummary,
+            lastError = run.LastError
+        };
+    }
+
+    internal static object BuildSanitizedTaskBoundRunSnapshotPayload(WorkflowTaskRunSnapshot snapshot, string? repoId = null)
+    {
+        return new
+        {
+            repoId = repoId ?? snapshot.Run.RepoId,
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    internal static object BuildHttpTaskBoundRunDetailPayload(
+        WorkflowTaskRunSnapshot snapshot,
+        WorkflowPendingApprovalSnapshot? pendingApproval,
+        string? repoId = null,
+        string auditSource = "user:http_api")
+    {
+        return new
+        {
+            repoId = repoId ?? snapshot.Run.RepoId,
+            run = BuildSanitizedRunSummary(snapshot.Run),
+            maxTotalSteps = snapshot.Graph.MaxTotalSteps,
+            currentPrompt = snapshot.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
+            pendingApproval = pendingApproval is null ? null : BuildPendingApprovalPayload(pendingApproval, repoId ?? snapshot.Run.RepoId, auditSource),
+            executions = snapshot.Executions.Select(BuildSanitizedExecutionSummary).ToList()
+        };
+    }
+
+    internal static object BuildSanitizedTaskBoundOperationPayload(WorkflowTaskOperationResult result, string? repoId = null)
+    {
+        if (result.Run is null || result.Graph is null)
+        {
+            return new
+            {
+                succeeded = result.Succeeded,
+                bouncedToQueuedForInPlace = result.BouncedToQueuedForInPlace,
+                diagnostics = result.Diagnostics
+            };
+        }
+
+        WorkflowTaskRunSnapshot snapshot = new(
+            result.Run,
+            result.Graph,
+            result.Executions,
+            result.CurrentPrompt);
+
+        return new
+        {
+            succeeded = result.Succeeded,
+            repoId = repoId ?? result.Run.RepoId,
+            bouncedToQueuedForInPlace = result.BouncedToQueuedForInPlace,
+            run = BuildSanitizedRunSummary(result.Run),
+            maxTotalSteps = result.Graph.MaxTotalSteps,
+            currentPrompt = result.Run.IsTerminal ? null : BuildSanitizedTaskBoundCurrentPromptPayload(snapshot, repoId),
+            executions = result.Executions.Select(BuildSanitizedExecutionSummary).ToList(),
+            diagnostics = result.Diagnostics
+        };
+    }
+
+    internal static object BuildPendingApprovalPayload(SessionLocalPendingApproval pending, string auditSource)
+    {
+        return new
+        {
+            runId = pending.RunId,
+            carrierKind = WorkflowCarrierKind.SessionLocal,
+            waitingApproval = true,
+            workflowId = pending.WorkflowId,
+            workflowName = pending.WorkflowName,
+            stepId = pending.StepId,
+            stepTitle = pending.StepTitle,
+            prompt = pending.Prompt,
+            artifactPaths = pending.ArtifactPaths,
+            storageDirPath = pending.StorageDirPath,
+            requireNoteOnReject = pending.RequireNoteOnReject,
+            approvalNonce = pending.ApprovalNonce,
+            auditSource,
+            createdAtUtc = pending.CreatedAtUtc,
+            updatedAtUtc = pending.UpdatedAtUtc
+        };
+    }
+
+    internal static object BuildPendingApprovalPayload(WorkflowPendingApprovalSnapshot pending, string? repoId, string auditSource)
+    {
+        return new
+        {
+            runId = pending.RunId,
+            carrierKind = WorkflowCarrierKind.TaskBound,
+            taskId = pending.TaskId,
+            repoId,
+            waitingApproval = true,
+            workflowId = pending.WorkflowId,
+            workflowName = pending.WorkflowName,
+            stepId = pending.StepId,
+            stepTitle = pending.StepTitle,
+            prompt = pending.Prompt,
+            artifactPaths = pending.ArtifactPaths,
+            storageDirPath = pending.StorageDirPath,
+            requireNoteOnReject = pending.RequireNoteOnReject,
+            approvalNonce = pending.ApprovalNonce,
+            auditSource,
+            createdAtUtc = pending.CreatedAtUtc,
+            updatedAtUtc = pending.UpdatedAtUtc
         };
     }
 

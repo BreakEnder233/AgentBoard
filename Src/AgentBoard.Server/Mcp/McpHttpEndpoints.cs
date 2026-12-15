@@ -19,13 +19,50 @@ public static class McpHttpEndpoints
                 return Results.BadRequest(new { error = "MCP 请求体不能为空。" });
             }
 
-            string? responseJson = await dispatcher.HandleJsonRpcAsync(body, cancellationToken).ConfigureAwait(false);
-            if (responseJson is null)
+            string? sessionIdHeader = httpContext.Request.Headers[McpSessionStore.SESSION_HEADER_NAME].FirstOrDefault();
+            McpJsonRpcHttpResult result = await dispatcher
+                .HandleHttpJsonRpcAsync(body, sessionIdHeader, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(result.SessionId))
+            {
+                httpContext.Response.Headers[McpSessionStore.SESSION_HEADER_NAME] = result.SessionId;
+            }
+
+            if (result.StatusCode == StatusCodes.Status202Accepted && result.ResponseJson is null)
             {
                 return Results.StatusCode(StatusCodes.Status202Accepted);
             }
 
-            return Results.Text(responseJson, "application/json", Encoding.UTF8);
+            return Results.Text(
+                result.ResponseJson ?? "{}",
+                "application/json",
+                Encoding.UTF8,
+                statusCode: result.StatusCode);
+        });
+
+        app.MapDelete(ServerConsts.ROUTE_MCP, (
+            HttpContext httpContext,
+            MultiRepoMcpDispatcher dispatcher) =>
+        {
+            string? sessionIdHeader = httpContext.Request.Headers[McpSessionStore.SESSION_HEADER_NAME].FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(sessionIdHeader))
+            {
+                return Results.BadRequest(new { error = $"缺少 {McpSessionStore.SESSION_HEADER_NAME} 请求头。" });
+            }
+
+            if (!dispatcher.CloseSession(sessionIdHeader))
+            {
+                return Results.Json(
+                    new
+                    {
+                        code = McpSessionStore.SESSION_EXPIRED_CODE,
+                        error = "[SESSION_EXPIRED] MCP 会话不存在或已过期。"
+                    },
+                    statusCode: StatusCodes.Status404NotFound);
+            }
+
+            return Results.NoContent();
         });
     }
 }

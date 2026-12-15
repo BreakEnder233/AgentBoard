@@ -673,7 +673,8 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
             string realNonce = approvalDoc.RootElement.GetProperty("approvalNonce").GetString()!;
             Assert.False(string.IsNullOrWhiteSpace(realNonce));
 
-            // 5. 严禁泄露：MCP status / current_prompt 与 HTTP runs / run detail / prompt 绝不可包含 approvalNonce 或审批 stepToken
+            // 5. 严禁泄露：MCP status / current_prompt 与 HTTP runs 列表 / prompt 绝不可包含 approvalNonce 或审批 stepToken；
+            //    而 HTTP 单条运行详情 GET /api/workflows/runs/{runId} 作为人类 Web 界面详情接口，在 WaitingApproval 时经 pendingApproval.approvalNonce 下发并与 /approval 一致。
             string mcpStatusRaw = (await CallToolExpectSuccessAsync(mcp, "board_workflow_run", new { action = "status", runId })).GetRawText();
             string mcpPromptRaw = (await CallToolExpectSuccessAsync(mcp, "board_workflow_run", new { action = "current_prompt", runId })).GetRawText();
             string httpRunsRaw = await http.GetStringAsync("/api/workflows/runs");
@@ -683,10 +684,16 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
             Assert.DoesNotContain(realNonce, mcpStatusRaw, StringComparison.Ordinal);
             Assert.DoesNotContain(realNonce, mcpPromptRaw, StringComparison.Ordinal);
             Assert.DoesNotContain(realNonce, httpRunsRaw, StringComparison.Ordinal);
-            Assert.DoesNotContain(realNonce, httpRunDetailRaw, StringComparison.Ordinal);
             Assert.DoesNotContain(realNonce, httpPromptRaw, StringComparison.Ordinal);
             Assert.DoesNotContain("approvalNonce", mcpStatusRaw, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("approvalNonce", mcpPromptRaw, StringComparison.OrdinalIgnoreCase);
+
+            using (JsonDocument detailDoc = JsonDocument.Parse(httpRunDetailRaw))
+            {
+                Assert.Equal(
+                    realNonce,
+                    detailDoc.RootElement.GetProperty("pendingApproval").GetProperty("approvalNonce").GetString());
+            }
 
             // 6. AI 不可通过 board_workflow_run(advance) 绕过 Approval
             string aiBypassErr = await CallToolExpectErrorAsync(mcp, "board_workflow_run", new

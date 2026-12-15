@@ -1,6 +1,6 @@
 ---
 name: agent-board
-description: 使用 AgentBoard 看板 MCP 工具管理开发工单：和用户讨论后创建单个或带依赖/父子关系的批量工单、管理树形类型标签、查询看板与时间并行度、执行 PlanOnly/AutoImplement/分支交付工单、限时等待子单、检查提交情况以及通过工单信箱紧急协调。
+description: 使用 AgentBoard 看板 MCP 工具管理开发工单与可编排工作流：和用户讨论后创建单个或带依赖/父子关系的批量工单、管理树形类型标签与三层工作流模板库、查询看板与时间并行度、执行 PlanOnly/AutoImplement/Workflow/分支交付工单、驱动 session_local/task_bound 工作流、限时等待子单、检查提交情况以及通过工单信箱紧急协调。
 ---
 
 # AgentBoard 协作规范
@@ -53,7 +53,7 @@ pwsh -File Tools/AgentBoard/Install.ps1
    - `tagIds` 仅表示工单类型（如总单、架构、策划、编码、资产等树形分类）；若标签配置了默认模型、验证预设或默认 Walkthrough 要求（`defaultRequireWalkthrough`），建单未显式覆盖时会自动继承。
    - `parentTaskId` 表示“母单 -> 子单”拆解归属，与标签独立，看板父单会自动展示其下子单的完成进度条。
    - **仓库级 Walkthrough 开关（默认关闭）**：Walkthrough 要求属于**仓库级开关**（默认关闭），由用户在看板「仓库与逐用户配置」或 `board_manage_repositories(action="update", repoId=..., requireWalkthrough=true|false)` 按仓库自行开关。**未开启仓库 Walkthrough 且工单未要求 `requireWalkthrough=true` 时，默认不写 Walkthrough**；当开启仓库 Walkthrough 或显式要求编写 Walkthrough 时，**大部分工作只需在父单开启**（多子单统筹模式下仅由 `[收尾]` 会话统一编写 Walkthrough，无子单的独立工单在最终交付前编写），普通子单（`parentTaskId` 非空）默认不继承、不单独编写；**仅极少数高复杂度子单**需要单独沉淀交付说明时，才在建单时显式传入 `requireWalkthrough: true`。其余情况 AI 建单默认不传 `requireWalkthrough`，以尊重仓库级开关设置。
-5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`。
+5. 需求尚未定型或涉及重大架构变更的任务，优先设置 `executionMode: "PlanOnly"`；若已有标准多阶段研发流水线（如“调研 → 出方案 → 独立审查循环 → 人工审批 → 隔离开发 → 测试与代码审查循环 → 自动交付”），可在 `board_create_task` / `board_create_task_batch` / `board_update_task` / `board_manage_schedules` 中指定 `workflowId`（或通过 `board_manage_tags` 配置标签 `defaultWorkflowId` 自动继承，优先级为：`显式 workflowId -> Workflow` > `未传 executionMode 且标签有 defaultWorkflowId -> Workflow` > `executionMode ?? AutoImplement`）。
 6. 若希望新工单等待某个**已在运行中的外部会话**，调用 `board_attach_session(sessionId, autoCompleteOnIdlePush=true)` 创建追踪工单。
 7. 若确需**工单解锁时直接唤醒当前原会话**（仅限短时等待场景）：调用 `board_bind_wait_session(taskId, sessionId, wakeExistingSession=true)`，并在后台运行返回的 `waitCommand`；默认不传 `wakeExistingSession` 时采用“登记原会话 + 自动新开干净收尾会话”模式以彻底省去 30 分钟空闲提醒开销。
 8. **定时自动建单**：调用 `board_manage_schedules`（支持 `list`/`create`/`update`/`delete`/`toggle`/`trigger_now`/`clear_warning`）配置按固定间隔或 5 段 Cron 表达式定时创建工单；如果同个定时任务的上个工单尚未终结（非 `Done`/`Cancelled`），系统会自动拦截创建新工单并在看板顶部与对应阻塞工单卡片上保留警告标识。
@@ -149,3 +149,29 @@ Walkthrough 是给开发者和审阅者快速看懂本次交付的最终说明�
 ## 遗留项与后续建议（如有，无则省略此节）
 - 若存在依赖外部未完成模块的待办或后续可优化点，简明列出。
 ```
+
+## 五、可编排工作流引擎（Workflow / Playbook Layer）
+
+### 1. 三层工作流库与内置模板（`board_manage_workflows`）
+- 支持 `list` / `get` / `validate` / `save` / `delete` / `preview_graph`，查找顺序：`repo`（`<repoRoot>/.agentboard/workflows/<id>.yaml`）> `global`（`~/.agentboard/workflows/<id>.yaml`）> `builtin`（只读内置资源，支持 `builtin:`/`global:`/`repo:` 显式前缀）。
+- 四套内置只读模板：
+  - `builtin:plan-review-implement`（`workflow`）：只读调研 → 出方案 → 方案独立审查循环 → 人工审批 → 隔离实现 → 代码验证与审阅循环 → 自动交付（合并冲突自动回流修复并重验）。
+  - `builtin:independent-review-loop`（`subflow`）：独立审查与修订有界循环。
+  - `builtin:test-verify-loop`（`subflow`）：托管测试队列验证与修复有界循环。
+  - `builtin:code-verify-review-loop`（`subflow`）：托管测试 + 候选代码审阅（桥接 `record_review`）有界循环。
+- **保存安全边界**：严禁修改或删除 `builtin:*`；调用 `board_manage_workflows(action="save")` 传入 `taskId` 时一律禁止 `scope="repo"`（须使用 `scope="task_worktree"` 并满足 `allowedScopes`）；经 MCP 保存的工作流禁止包含 `verify(mode: command)`。
+
+### 2. 双载体运行与推进（`board_workflow_run`）
+- **轻量会话级（`session_local`，前缀 `wfl_`）**：无需创建工单，适合单会话内按固定步骤编排。
+  - `board_workflow_run(action="start", workflowId=..., inputs=...)` 启动运行；
+  - `status` / `current_prompt` 查询当前步骤提示词与 `stepToken`；
+  - `advance` 携带 `runId` + `stepToken` + 产出（`summary` / `artifactPath` / `verdict` / `branchName` 等）推进下一步；
+  - `cancel` 仅限 `wfl_*` 运行。
+- **工单绑定级（`task_bound`，前缀 `wft_`）**：由工单（`executionMode="Workflow"` + `workflowId`）自动创建与调度，支持跨步骤懒隔离、`InPlaceBackup` 零死锁与跨仓库 `wft_*` 反查。
+  - AI 在被派发的工作流步骤中，可通过 `board_workflow_run(action="status"|"current_prompt"|"advance", runId="wft_...", stepToken=...)` 查询与推进当前 AI 步骤；
+  - `verify`（托管测试队列/确定性检查）与 `deliver` 步骤由服务端自动托管推进；
+  - 取消工单工作流请调用 `board_cancel_task`（禁止用 `board_workflow_run(cancel)`）；失败后看板支持按 `ResumeFailedStep`（断点续跑）或 `RestartWorkflow`（整单重跑）重试。
+
+### 3. 人工审批门禁与安全隔离
+- 当工作流进入 `approval` 节点时，运行进入 `WaitingApproval` 状态，**AI 不可调用 `advance` 绕过，也无法获取 `approvalNonce` 或调用 app-only 审批工具 `board_workflow_approval`**。
+- 人工审批仅限人类用户在看板 Web 界面（HTTP `GET /api/workflows/runs/{runId}` + `POST /api/workflows/runs/{runId}/approval`）或具备 MCP App UI 能力的宿主侧边栏（双层校验 `SupportsMcpAppUi` 的 `board_workflow_approval`）完成，所有审批与 nonce 下发均记录来源审计日志。

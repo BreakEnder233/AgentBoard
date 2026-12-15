@@ -30,6 +30,7 @@ public sealed class MultiRepoMcpDispatcher
     private readonly BoardMcpAdapterHandler _globalAdapterHandler;
     private readonly BoardMcpPerformanceHandler _globalPerformanceHandler;
     private readonly BoardMcpWorkflowHandler _workflowHandler;
+    private readonly McpSessionStore _sessionStore;
     private readonly UpdateService? _updateService;
     private readonly ServerLifecycleService? _lifecycleService;
     private readonly ILogger<MultiRepoMcpDispatcher> _logger;
@@ -44,12 +45,14 @@ public sealed class MultiRepoMcpDispatcher
         UpdateService? updateService = null,
         ServerLifecycleService? lifecycleService = null,
         SessionLocalWorkflowService? sessionLocalWorkflowService = null,
-        ITaskBoundWorkflowRunRouter? taskBoundWorkflowRunRouter = null)
+        ITaskBoundWorkflowRunRouter? taskBoundWorkflowRunRouter = null,
+        McpSessionStore? sessionStore = null)
     {
         _repoManager = repoManager;
         _logger = logger;
         _updateService = updateService;
         _lifecycleService = lifecycleService;
+        _sessionStore = sessionStore ?? new McpSessionStore();
         _globalAdapterHandler = new BoardMcpAdapterHandler(
             repoManager.AdapterRegistry,
             modelCatalog: null,
@@ -60,10 +63,30 @@ public sealed class MultiRepoMcpDispatcher
         _workflowHandler = new BoardMcpWorkflowHandler(
             repoManager,
             sessionLocalWorkflowService ?? repoManager.SessionLocalWorkflowService,
-            taskBoundWorkflowRunRouter);
+            taskBoundWorkflowRunRouter,
+            logger);
     }
 
+    public McpSessionStore SessionStore => _sessionStore;
+
+    public bool CloseSession(string? sessionId) => _sessionStore.RemoveSession(sessionId);
+
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
+    {
+        return await HandleJsonRpcAsync(requestBody, sessionIdHeader: null, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<string?> HandleJsonRpcAsync(string requestBody, string? sessionIdHeader, CancellationToken cancellationToken)
+    {
+        McpJsonRpcHttpResult httpResult = await HandleHttpJsonRpcAsync(requestBody, sessionIdHeader, cancellationToken)
+            .ConfigureAwait(false);
+        return httpResult.ResponseJson;
+    }
+
+    public async Task<McpJsonRpcHttpResult> HandleHttpJsonRpcAsync(
+        string requestBody,
+        string? sessionIdHeader,
+        CancellationToken cancellationToken)
     {
         using JsonDocument doc = JsonDocument.Parse(requestBody);
         JsonElement root = doc.RootElement;
@@ -72,35 +95,87 @@ public sealed class MultiRepoMcpDispatcher
         object? id = hasId ? ExtractJsonValue(idElement) : null;
         string method = root.TryGetProperty("method", out JsonElement mEl) ? (mEl.GetString() ?? string.Empty) : string.Empty;
 
+        McpSessionState? activeSession = null;
+        if (string.Equals(method, "initialize", StringComparison.Ordinal))
+        {
+            (object initResult, McpSessionState createdSession) = HandleInitialize(root);
+            string initJson = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id,
+                result = initResult
+            }, JsonOptions);
+            return new McpJsonRpcHttpResult(
+                StatusCodes.Status200OK,
+                initJson,
+                SessionId: createdSession.SessionId,
+                IsSessionExpired: false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(sessionIdHeader))
+        {
+            if (!_sessionStore.TryGetAndTouch(sessionIdHeader, out activeSession))
+            {
+                string expiredJson = JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id,
+                    error = new
+                    {
+                        code = -32001,
+                        message = "[SESSION_EXPIRED] MCP 会话不存在或已过期，请重新执行 initialize。",
+                        data = new
+                        {
+                            code = McpSessionStore.SESSION_EXPIRED_CODE
+                        }
+                    }
+                }, JsonOptions);
+                return new McpJsonRpcHttpResult(
+                    StatusCodes.Status404NotFound,
+                    expiredJson,
+                    SessionId: null,
+                    IsSessionExpired: true);
+            }
+        }
+
         if (!hasId && method.StartsWith("notifications/", StringComparison.Ordinal))
         {
-            return null;
+            return new McpJsonRpcHttpResult(
+                StatusCodes.Status202Accepted,
+                ResponseJson: null,
+                SessionId: activeSession?.SessionId,
+                IsSessionExpired: false);
         }
 
         try
         {
+            bool supportsMcpAppUi = activeSession?.SupportsMcpAppUi == true;
             object result = method switch
             {
-                "initialize" => HandleInitialize(root),
                 "ping" => new { },
-                "tools/list" => new { tools = McpToolCatalog.BuildToolDefinitions() },
+                "tools/list" => new { tools = McpToolCatalog.BuildToolDefinitions(includeMcpAppOnlyApproval: supportsMcpAppUi) },
                 "resources/list" => HandleResourcesList(),
                 "resources/read" => HandleResourcesRead(root),
-                "tools/call" => await HandleToolCallAsync(root, cancellationToken).ConfigureAwait(false),
+                "tools/call" => await HandleToolCallAsync(root, activeSession, cancellationToken).ConfigureAwait(false),
                 _ => throw new NotSupportedException($"不支持的 MCP 方法：{method}")
             };
 
-            return JsonSerializer.Serialize(new
+            string okJson = JsonSerializer.Serialize(new
             {
                 jsonrpc = "2.0",
                 id,
                 result
             }, JsonOptions);
+            return new McpJsonRpcHttpResult(
+                StatusCodes.Status200OK,
+                okJson,
+                SessionId: activeSession?.SessionId,
+                IsSessionExpired: false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "处理 MCP 方法 {Method} 时返回错误", method);
-            return JsonSerializer.Serialize(new
+            string errJson = JsonSerializer.Serialize(new
             {
                 jsonrpc = "2.0",
                 id,
@@ -110,10 +185,18 @@ public sealed class MultiRepoMcpDispatcher
                     message = ex.Message
                 }
             }, JsonOptions);
+            return new McpJsonRpcHttpResult(
+                StatusCodes.Status200OK,
+                errJson,
+                SessionId: activeSession?.SessionId,
+                IsSessionExpired: false);
         }
     }
 
-    private async Task<object> HandleToolCallAsync(JsonElement root, CancellationToken cancellationToken)
+    private async Task<object> HandleToolCallAsync(
+        JsonElement root,
+        McpSessionState? session,
+        CancellationToken cancellationToken)
     {
         if (!root.TryGetProperty("params", out JsonElement paramsEl) ||
             !paramsEl.TryGetProperty("name", out JsonElement nameEl))
@@ -138,17 +221,26 @@ public sealed class MultiRepoMcpDispatcher
             }
 
             // 2. 看板入口与快照（无仓库模式也必须正常返回；若显式指定了不存在的 repoId 则明确报错）。
-            if (string.Equals(toolName, "open_agent_board", StringComparison.Ordinal) ||
-                string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal))
+            if (string.Equals(toolName, "open_agent_board", StringComparison.Ordinal))
             {
                 if (!string.IsNullOrWhiteSpace(repoSelector) && _repoManager.TryGetContext(repoSelector) is null)
                 {
                     throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
                 }
 
-                TaskFilterQuery? filter = string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal)
-                    ? ParseMcpFilter(args)
-                    : null;
+                object payload = _repoManager.BuildBoardPayload(filter: null, repoSelector);
+                string summaryText = BuildOpenBoardSummaryText(repoSelector);
+                return WrapToolSuccessWithText(payload, summaryText);
+            }
+
+            if (string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrWhiteSpace(repoSelector) && _repoManager.TryGetContext(repoSelector) is null)
+                {
+                    throw new NoActiveRepositoryException($"找不到指定仓库 '{repoSelector}'（或该仓库目录不可用）。");
+                }
+
+                TaskFilterQuery? filter = ParseMcpFilter(args);
                 object payload = _repoManager.BuildBoardPayload(filter, repoSelector);
                 return WrapToolSuccess(payload);
             }
@@ -234,6 +326,25 @@ public sealed class MultiRepoMcpDispatcher
             {
                 object payload = await _workflowHandler
                     .HandleWorkflowRunAsync(args, repoSelector, cancellationToken)
+                    .ConfigureAwait(false);
+                return WrapToolSuccess(payload);
+            }
+
+            if (string.Equals(toolName, "board_workflow_approval", StringComparison.Ordinal))
+            {
+                // 第二层强验：即便调用方绕过 tools/list 直接伪造 tools/call，也必须在会话级强验 SupportsMcpAppUi == true。
+                if (session?.SupportsMcpAppUi != true)
+                {
+                    _logger.LogWarning(
+                        "WorkflowApprovalAuditDenied channel=mcp_app tool=board_workflow_approval sessionId={SessionId} client={ClientName} reason=SupportsMcpAppUi_false",
+                        session?.SessionId ?? "<none>",
+                        session?.ClientName ?? "<unknown>");
+                    return WrapToolError(
+                        "[APPROVAL_UI_CAPABILITY_REQUIRED] board_workflow_approval 仅限具备 MCP App UI 能力的宿主会话调用，禁止 AI 直接调用审批工具。");
+                }
+
+                object payload = await _workflowHandler
+                    .HandleWorkflowApprovalAsync(args, repoSelector, session, cancellationToken)
                     .ConfigureAwait(false);
                 return WrapToolSuccess(payload);
             }
@@ -581,7 +692,7 @@ public sealed class MultiRepoMcpDispatcher
         return filter;
     }
 
-    private static object HandleInitialize(JsonElement root)
+    private (object Result, McpSessionState Session) HandleInitialize(JsonElement root)
     {
         string protocolVersion = "2025-03-26";
         if (root.TryGetProperty("params", out JsonElement paramsEl) &&
@@ -592,7 +703,15 @@ public sealed class MultiRepoMcpDispatcher
             protocolVersion = pvEl.GetString()!;
         }
 
-        return new
+        bool supportsMcpAppUi = McpSessionStore.DetectSupportsMcpAppUi(root);
+        (string? clientName, string? clientVersion) = McpSessionStore.ExtractClientInfo(root);
+        McpSessionState session = _sessionStore.CreateSession(
+            supportsMcpAppUi,
+            protocolVersion,
+            clientName,
+            clientVersion);
+
+        object result = new
         {
             protocolVersion,
             capabilities = new
@@ -606,6 +725,27 @@ public sealed class MultiRepoMcpDispatcher
                 version = ServerConsts.MCP_SERVER_VERSION
             }
         };
+
+        return (result, session);
+    }
+
+    private string BuildOpenBoardSummaryText(string? repoSelector)
+    {
+        BoardRepositoryContext? target = _repoManager.TryGetContext(repoSelector);
+        IReadOnlyList<BoardRepositorySummary> repositories = _repoManager.ListRepositories();
+        if (target is null)
+        {
+            return $"已打开 AgentBoard 看板：当前未选择仓库（已配置 {repositories.Count} 个仓库）。";
+        }
+
+        BoardSnapshot snapshot = target.BoardService.GetBoardSnapshot();
+        int total = snapshot.TotalTaskCount;
+        int planReady = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.PlanReady);
+        int waiting = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.Waiting);
+        int done = snapshot.Tasks.Count(t => t.Status == Enum_TaskStatus.Done);
+        int scheduleWarnings = snapshot.ScheduledTasks.Count(s => s.HasOverlapWarning);
+        string warningNote = scheduleWarnings > 0 ? $"，⚠ 定时任务阻塞警告 {scheduleWarnings} 条" : string.Empty;
+        return $"已打开 {snapshot.RepositoryName}（{snapshot.BaseBranch}）任务看板：共 {total} 条工单，运行槽 {snapshot.ActiveSlotCount}/{snapshot.MaxConcurrency}，等待协作 {waiting} 条，待批方案 {planReady} 条，已完成 {done} 条{warningNote}。";
     }
 
     private BoardRepositoryContext? ResolveOptionalOrThrowIfExplicitMissing(string? repoSelector)
@@ -750,11 +890,16 @@ public sealed class MultiRepoMcpDispatcher
     private static object WrapToolSuccess(object payload)
     {
         string json = JsonSerializer.Serialize(payload, JsonOptions);
+        return WrapToolSuccessWithText(payload, json);
+    }
+
+    private static object WrapToolSuccessWithText(object payload, string textContent)
+    {
         return new
         {
             content = new object[]
             {
-                new { type = "text", text = json }
+                new { type = "text", text = textContent }
             },
             structuredContent = payload,
             isError = false

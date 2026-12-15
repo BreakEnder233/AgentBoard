@@ -162,7 +162,7 @@ public sealed class BoardMcpToolDispatcher
                     }
                 },
                 "ping" => new { },
-                "tools/list" => new { tools = McpToolCatalog.BuildToolDefinitions() },
+                "tools/list" => new { tools = McpToolCatalog.BuildToolDefinitions(includeMcpAppOnlyApproval: false) },
                 "resources/list" => new { resources = McpToolCatalog.BuildResourceDefinitions() },
                 "resources/read" => HandleResourceRead(paramsEl),
                 "tools/call" => await DispatchToolCallAsync(paramsEl, cancellationToken).ConfigureAwait(false),
@@ -268,9 +268,9 @@ public sealed class BoardMcpToolDispatcher
                 "open_agent_board" => BuildBoardSnapshotPayload(default),
                 "board_get_snapshot" => BuildBoardSnapshotPayload(args),
                 "board_approve_plan" => await HandleApprovePlanAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_retry_task" => HandleRetryTask(args),
+                "board_retry_task" => await HandleRetryTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_start_task_now" => _performanceHandler.HandleStartTaskNow(args),
-                "board_requeue_task" => HandleRequeueTask(args),
+                "board_requeue_task" => await HandleRequeueTaskAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_runtime" => _collabHandler.HandleUpdateRuntime(args),
                 "board_manage_worktrees" => await _collabHandler.HandleManageWorktreesAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_fast_forward_main" => await _performanceHandler.HandleFastForwardMainAsync(args, cancellationToken).ConfigureAwait(false),
@@ -452,24 +452,36 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private object HandleRetryTask(JsonElement args)
+    private async Task<object> HandleRetryTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
-        TaskItem updated = _boardService.RetryTask(taskId);
-        return new { updated.Id, status = updated.Status.ToString() };
+        Enum_WorkflowRetryMode retryMode = McpJsonArgReader.ParseOptionalEnum<Enum_WorkflowRetryMode>(
+            McpJsonArgReader.GetString(args, "retryMode"),
+            "retryMode") ?? Enum_WorkflowRetryMode.ResumeFailedStep;
+        TaskItem updated = await _coordinator.RetryTaskAsync(taskId, retryMode, cancellationToken).ConfigureAwait(false);
+        return new
+        {
+            updated.Id,
+            status = updated.Status.ToString(),
+            retryMode = retryMode.ToString(),
+            updated.WorkflowId,
+            updated.WorkflowRunId
+        };
     }
 
-    private object HandleRequeueTask(JsonElement args)
+    private async Task<object> HandleRequeueTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
         string? reason = McpJsonArgReader.GetString(args, "reason");
-        TaskItem updated = _boardService.RequeueActiveOrStaleTask(taskId, reason);
+        TaskItem updated = await _coordinator.RequeueTaskAsync(taskId, reason, cancellationToken).ConfigureAwait(false);
         return new
         {
             updated.Id,
             status = updated.Status.ToString(),
             updated.SessionId,
-            updated.SessionIds
+            updated.SessionIds,
+            updated.WorkflowId,
+            updated.WorkflowRunId
         };
     }
 
@@ -493,6 +505,8 @@ public sealed class BoardMcpToolDispatcher
                 item.Title,
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
+                item.WorkflowId,
+                item.WorkflowRunId,
                 item.AutoMerge,
                 item.RequireWalkthrough,
                 storageDirPath = _boardService.Storage.GetTaskStorageDir(item.Id, createIfMissing: false),
@@ -646,10 +660,9 @@ public sealed class BoardMcpToolDispatcher
         }
 
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
-        string? rawMode = McpJsonArgReader.GetString(args, "executionMode");
-        Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
-            ? m
-            : null;
+        Enum_ExecutionMode? parsedMode = McpJsonArgReader.ParseOptionalEnum<Enum_ExecutionMode>(
+            McpJsonArgReader.GetString(args, "executionMode"),
+            "executionMode");
 
         UpdateTaskRequest request = new()
         {
@@ -659,6 +672,8 @@ public sealed class BoardMcpToolDispatcher
             ClearParentTaskId = McpJsonArgReader.GetBool(args, "clearParentTaskId") ?? false,
             Priority = McpJsonArgReader.GetInt(args, "priority"),
             ExecutionMode = parsedMode,
+            WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
+            ClearWorkflowId = McpJsonArgReader.GetBool(args, "clearWorkflowId") ?? false,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             WalkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath"),
@@ -686,6 +701,9 @@ public sealed class BoardMcpToolDispatcher
             updated.ParentTaskId,
             updated.Title,
             status = updated.Status.ToString(),
+            executionMode = updated.ExecutionMode.ToString(),
+            updated.WorkflowId,
+            updated.WorkflowRunId,
             updated.Priority,
             updated.AdapterName,
             updated.Model,
@@ -706,16 +724,17 @@ public sealed class BoardMcpToolDispatcher
     private object HandleUpdateTaskBatch(JsonElement args)
     {
         List<long> taskIds = McpJsonArgReader.GetLongList(args, "taskIds");
-        string? rawMode = McpJsonArgReader.GetString(args, "executionMode");
-        Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
-            ? m
-            : null;
+        Enum_ExecutionMode? parsedMode = McpJsonArgReader.ParseOptionalEnum<Enum_ExecutionMode>(
+            McpJsonArgReader.GetString(args, "executionMode"),
+            "executionMode");
 
         BatchUpdateTasksRequest request = new()
         {
             TaskIds = taskIds,
             Priority = McpJsonArgReader.GetInt(args, "priority"),
             ExecutionMode = parsedMode,
+            WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
+            ClearWorkflowId = McpJsonArgReader.GetBool(args, "clearWorkflowId") ?? false,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
@@ -773,7 +792,10 @@ public sealed class BoardMcpToolDispatcher
             Description = McpJsonArgReader.GetString(args, "description") ?? string.Empty,
             ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
             Priority = McpJsonArgReader.GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
-            ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "executionMode"), Enum_ExecutionMode.AutoImplement),
+            ExecutionMode = McpJsonArgReader.ParseOptionalEnum<Enum_ExecutionMode>(
+                McpJsonArgReader.GetString(args, "executionMode"),
+                "executionMode"),
+            WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             DependencyIds = McpJsonArgReader.GetLongList(args, "dependencyIds"),
@@ -798,6 +820,8 @@ public sealed class BoardMcpToolDispatcher
             created.Title,
             status = created.Status.ToString(),
             executionMode = created.ExecutionMode.ToString(),
+            created.WorkflowId,
+            created.WorkflowRunId,
             created.AutoMerge,
             created.RequireWalkthrough,
             storageDirPath = _boardService.Storage.GetTaskStorageDir(created.Id, createIfMissing: false),
@@ -831,7 +855,10 @@ public sealed class BoardMcpToolDispatcher
                 ParentTaskId = McpJsonArgReader.GetLong(itemEl, "parentTaskId"),
                 ParentTempKey = McpJsonArgReader.GetString(itemEl, "parentTempKey"),
                 Priority = McpJsonArgReader.GetInt(itemEl, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
-                ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(itemEl, "executionMode"), Enum_ExecutionMode.AutoImplement),
+                ExecutionMode = McpJsonArgReader.ParseOptionalEnum<Enum_ExecutionMode>(
+                    McpJsonArgReader.GetString(itemEl, "executionMode"),
+                    "executionMode"),
+                WorkflowId = McpJsonArgReader.GetString(itemEl, "workflowId"),
                 AutoMerge = McpJsonArgReader.GetBool(itemEl, "autoMerge"),
                 RequireWalkthrough = McpJsonArgReader.GetBool(itemEl, "requireWalkthrough"),
                 ExistingDependencyIds = McpJsonArgReader.GetLongList(itemEl, "existingDependencyIds"),
@@ -863,6 +890,8 @@ public sealed class BoardMcpToolDispatcher
                 item.Title,
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
+                item.WorkflowId,
+                item.WorkflowRunId,
                 item.AutoMerge,
                 item.RequireWalkthrough,
                 storageDirPath = _boardService.Storage.GetTaskStorageDir(item.Id, createIfMissing: false),

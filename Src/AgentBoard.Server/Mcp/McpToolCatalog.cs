@@ -6,6 +6,8 @@ namespace AgentBoard.Server.Mcp;
 
 public static class McpToolCatalog
 {
+    public const string WORKFLOW_APPROVAL_TOOL_NAME = "board_workflow_approval";
+
     private static readonly HashSet<string> GlobalOnlyTools = new(StringComparer.Ordinal)
     {
         "board_manage_repositories",
@@ -16,9 +18,33 @@ public static class McpToolCatalog
         "board_manage_system"
     };
 
-    public static IReadOnlyList<object> BuildToolDefinitions()
+    public static IReadOnlyList<object> BuildToolDefinitions(bool includeMcpAppOnlyApproval = true)
     {
-        return AttachRepoIdSchemaProperty(BuildRawToolDefinitions());
+        IReadOnlyList<object> raw = BuildRawToolDefinitions();
+        if (!includeMcpAppOnlyApproval)
+        {
+            raw = FilterOutWorkflowApproval(raw);
+        }
+
+        return AttachRepoIdSchemaProperty(raw);
+    }
+
+    private static IReadOnlyList<object> FilterOutWorkflowApproval(IReadOnlyList<object> rawTools)
+    {
+        List<object> filtered = new(rawTools.Count);
+        foreach (object tool in rawTools)
+        {
+            JsonNode? node = JsonSerializer.SerializeToNode(tool);
+            string? name = (node as JsonObject)?["name"]?.GetValue<string>();
+            if (string.Equals(name, WORKFLOW_APPROVAL_TOOL_NAME, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            filtered.Add(tool);
+        }
+
+        return filtered;
     }
 
     /// <summary>
@@ -181,7 +207,11 @@ public static class McpToolCatalog
                 {
                     type = "object",
                     required = new[] { "taskId" },
-                    properties = new { taskId = new { type = "integer" } }
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        retryMode = new { type = "string", @enum = new[] { "ResumeFailedStep", "RestartWorkflow" } }
+                    }
                 },
                 _meta = appOnlyMeta
             },
@@ -422,7 +452,8 @@ public static class McpToolCatalog
                         description = new { type = "string" },
                         parentTaskId = new { type = "integer" },
                         priority = new { type = "integer", description = "0-1000" },
-                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                        workflowId = new { type = "string" },
                         autoMerge = new { type = "boolean" },
                         requireWalkthrough = new { type = "boolean" },
                         dependencyIds = new { type = "array", items = new { type = "integer" } },
@@ -465,7 +496,8 @@ public static class McpToolCatalog
                                     parentTaskId = new { type = "integer" },
                                     parentTempKey = new { type = "string" },
                                     priority = new { type = "integer" },
-                                    executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
+                                    executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                                    workflowId = new { type = "string" },
                                     autoMerge = new { type = "boolean" },
                                     requireWalkthrough = new { type = "boolean" },
                                     existingDependencyIds = new { type = "array", items = new { type = "integer" } },
@@ -522,7 +554,9 @@ public static class McpToolCatalog
                         parentTaskId = new { type = "integer" },
                         clearParentTaskId = new { type = "boolean" },
                         priority = new { type = "integer" },
-                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                        workflowId = new { type = "string" },
+                        clearWorkflowId = new { type = "boolean" },
                         autoMerge = new { type = "boolean" },
                         requireWalkthrough = new { type = "boolean" },
                         walkthroughDocPath = new { type = "string" },
@@ -733,6 +767,8 @@ public static class McpToolCatalog
                         clearDefaultVerifyPreset = new { type = "boolean" },
                         defaultRequireWalkthrough = new { type = "boolean" },
                         clearDefaultRequireWalkthrough = new { type = "boolean" },
+                        defaultWorkflowId = new { type = "string" },
+                        clearDefaultWorkflowId = new { type = "boolean" },
                         promptHint = new { type = "string" },
                         clearPromptHint = new { type = "boolean" },
                         sortOrder = new { type = "integer" },
@@ -916,7 +952,9 @@ public static class McpToolCatalog
                         taskTitleTemplate = new { type = "string" },
                         taskDescription = new { type = "string" },
                         priority = new { type = "integer" },
-                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
+                        executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
+                        workflowId = new { type = "string" },
+                        clearWorkflowId = new { type = "boolean" },
                         autoMerge = new { type = "boolean" },
                         requireWalkthrough = new { type = "boolean" },
                         walkthroughDocPath = new { type = "string" },
@@ -1122,6 +1160,7 @@ public static class McpToolCatalog
                         action = new { type = "string", @enum = new[] { "start", "status", "current_prompt", "advance", "cancel" } },
                         runId = new { type = "string" },
                         workflowId = new { type = "string" },
+                        carrier = new { type = "string", @enum = new[] { "session_local", "task_bound" } },
                         inputs = new { type = "object" },
                         stepToken = new { type = "string" },
                         stepId = new { type = "string" },
@@ -1142,6 +1181,26 @@ public static class McpToolCatalog
                         limit = new { type = "integer" }
                     }
                 }
+            },
+            new
+            {
+                name = WORKFLOW_APPROVAL_TOOL_NAME,
+                description = "工作流审批(UI)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    required = new[] { "action", "runId" },
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "get", "resolve" } },
+                        runId = new { type = "string" },
+                        approved = new { type = "boolean" },
+                        approvalNonce = new { type = "string" },
+                        note = new { type = "string" },
+                        approvedScopes = new { type = "array", items = new { type = "string" } }
+                    }
+                },
+                _meta = appOnlyMeta
             }
         ];
     }

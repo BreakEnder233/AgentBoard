@@ -67,6 +67,7 @@ internal sealed class BoardMcpCollaborationHandler
                 DefaultModel = McpJsonArgReader.GetString(args, "defaultModel"),
                 DefaultVerifyPreset = McpJsonArgReader.GetString(args, "defaultVerifyPreset"),
                 DefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "defaultRequireWalkthrough"),
+                DefaultWorkflowId = McpJsonArgReader.GetString(args, "defaultWorkflowId"),
                 PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
                 SortOrder = McpJsonArgReader.GetInt(args, "sortOrder") ?? 0
             }),
@@ -83,6 +84,8 @@ internal sealed class BoardMcpCollaborationHandler
                 ClearDefaultVerifyPreset = McpJsonArgReader.GetBool(args, "clearDefaultVerifyPreset") ?? false,
                 DefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "defaultRequireWalkthrough"),
                 ClearDefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "clearDefaultRequireWalkthrough") ?? false,
+                DefaultWorkflowId = McpJsonArgReader.GetString(args, "defaultWorkflowId"),
+                ClearDefaultWorkflowId = McpJsonArgReader.GetBool(args, "clearDefaultWorkflowId") ?? false,
                 PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
                 ClearPromptHint = McpJsonArgReader.GetBool(args, "clearPromptHint") ?? false,
                 SortOrder = McpJsonArgReader.GetInt(args, "sortOrder")
@@ -368,7 +371,10 @@ internal sealed class BoardMcpCollaborationHandler
                 TaskTitleTemplate = McpJsonArgReader.RequireString(args, "taskTitleTemplate"),
                 TaskDescription = McpJsonArgReader.GetString(args, "taskDescription") ?? string.Empty,
                 Priority = McpJsonArgReader.GetInt(args, "priority") ?? BoardCoreConsts.DEFAULT_PRIORITY,
-                ExecutionMode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "executionMode"), Enum_ExecutionMode.AutoImplement),
+                ExecutionMode = McpJsonArgReader.ParseOptionalEnum<Enum_ExecutionMode>(
+                    McpJsonArgReader.GetString(args, "executionMode"),
+                    "executionMode"),
+                WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
                 AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
                 AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
                 Model = McpJsonArgReader.GetString(args, "model"),
@@ -398,15 +404,13 @@ internal sealed class BoardMcpCollaborationHandler
     private static ScheduledTaskItem UpdateSchedule(ScheduledTaskService service, JsonElement args)
     {
         long scheduleId = McpJsonArgReader.RequireLong(args, "scheduleId");
-        string? rawKind = McpJsonArgReader.GetString(args, "scheduleKind");
-        Enum_ScheduleKind? parsedKind = !string.IsNullOrWhiteSpace(rawKind) && Enum.TryParse(rawKind, ignoreCase: true, out Enum_ScheduleKind k)
-            ? k
-            : null;
+        Enum_ScheduleKind? parsedKind = McpJsonArgReader.ParseOptionalEnum<Enum_ScheduleKind>(
+            McpJsonArgReader.GetString(args, "scheduleKind"),
+            "scheduleKind");
 
-        string? rawMode = McpJsonArgReader.GetString(args, "executionMode");
-        Enum_ExecutionMode? parsedMode = !string.IsNullOrWhiteSpace(rawMode) && Enum.TryParse(rawMode, ignoreCase: true, out Enum_ExecutionMode m)
-            ? m
-            : null;
+        Enum_ExecutionMode? parsedMode = McpJsonArgReader.ParseOptionalEnum<Enum_ExecutionMode>(
+            McpJsonArgReader.GetString(args, "executionMode"),
+            "executionMode");
 
         return service.UpdateSchedule(scheduleId, new UpdateScheduledTaskRequest
         {
@@ -419,6 +423,8 @@ internal sealed class BoardMcpCollaborationHandler
             TaskDescription = McpJsonArgReader.GetString(args, "taskDescription"),
             Priority = McpJsonArgReader.GetInt(args, "priority"),
             ExecutionMode = parsedMode,
+            WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
+            ClearWorkflowId = McpJsonArgReader.GetBool(args, "clearWorkflowId") ?? false,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),

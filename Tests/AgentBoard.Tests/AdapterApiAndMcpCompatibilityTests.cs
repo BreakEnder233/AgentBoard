@@ -169,6 +169,7 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.Contains("board_workflow_run", modelVisibleTools);
         Assert.DoesNotContain("board_get_snapshot", modelVisibleTools);
         Assert.DoesNotContain("board_approve_plan", modelVisibleTools);
+        Assert.DoesNotContain(McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME, modelVisibleTools);
 
         string repoRoot = ResolveRepoRoot();
         string templatePath = Path.Combine(repoRoot, "plugin", "mcp_config.template.json");
