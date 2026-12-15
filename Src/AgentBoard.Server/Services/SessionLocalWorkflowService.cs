@@ -1,0 +1,846 @@
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Services;
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Engine;
+using AgentBoard.Workflow.Storage;
+
+namespace AgentBoard.Server.Services;
+
+public sealed class SessionLocalWorkflowStartRequest
+{
+    public required string WorkflowRef { get; init; }
+    public string? RepoId { get; init; }
+    public string? RepoRoot { get; init; }
+    public IReadOnlyDictionary<string, string>? Inputs { get; init; }
+    public string? SessionId { get; init; }
+    public string? AdapterName { get; init; }
+    public string? Model { get; init; }
+    public DateTimeOffset? NowUtc { get; init; }
+}
+
+public sealed class SessionLocalWorkflowAdvanceRequest
+{
+    public required string StepToken { get; init; }
+    public string? ExpectedStepId { get; init; }
+    public bool Succeeded { get; init; } = true;
+    public string? BranchName { get; init; }
+    public string? Verdict { get; init; }
+    public string? Summary { get; init; }
+    public string? Output { get; init; }
+    public string? ArtifactPath { get; init; }
+    public IReadOnlyDictionary<string, string>? Artifacts { get; init; }
+    public IReadOnlyDictionary<string, string>? Fields { get; init; }
+    public string? SessionId { get; init; }
+    public string? AdapterName { get; init; }
+    public string? Model { get; init; }
+    public string? Error { get; init; }
+    public DateTimeOffset? NowUtc { get; init; }
+}
+
+public sealed record SessionLocalWorkflowOperationResult(
+    bool Succeeded,
+    WorkflowRunRecord? Run,
+    CompiledWorkflowGraph? Graph,
+    IReadOnlyList<WorkflowStepExecutionRecord> Executions,
+    IReadOnlyList<WorkflowStepExecutionRecord> AutoAdvancedExecutions,
+    ComposedWorkflowStepPrompt? CurrentPrompt,
+    IReadOnlyList<WorkflowDiagnostic> Diagnostics);
+
+public sealed record SessionLocalWorkflowRunSnapshot(
+    WorkflowRunRecord Run,
+    CompiledWorkflowGraph Graph,
+    IReadOnlyList<WorkflowStepExecutionRecord> Executions,
+    ComposedWorkflowStepPrompt? CurrentPrompt);
+
+public sealed record SessionLocalPendingApproval(
+    string RunId,
+    string WorkflowId,
+    string WorkflowName,
+    string StepId,
+    string StepTitle,
+    string Prompt,
+    IReadOnlyList<string> ArtifactPaths,
+    string? StorageDirPath,
+    bool RequireNoteOnReject,
+    string ApprovalNonce,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset UpdatedAtUtc);
+
+/// <summary>
+/// 全局 session_local 工作流运行服务：
+/// - 持久化至 ~/.agentboard/workflow-runs.db（运行 ID 前缀 wfl_&lt;ulid&gt;）；
+/// - 隔离产物目录 ~/.agentboard/workflow-runs/&lt;runId&gt;/artifacts/；
+/// - 自动按 200 条 / 30 天 TTL 清理已终结运行记录及对应产物目录；
+/// - 启动期拦截 test_queue / merge_queue / branch_only / isolated / command，并按 sessionLocalFallback 降级 fresh 会话。
+/// </summary>
+public sealed class SessionLocalWorkflowService
+{
+    public const int DefaultMaxRetainedTerminalRuns = 200;
+    public static readonly TimeSpan DefaultTerminalRunRetention = TimeSpan.FromDays(30);
+    public const string SessionLocalRunIdPrefix = "wfl_";
+
+    private readonly SqliteWorkflowRunRepository _repository;
+    private readonly WorkflowRuntimeEngine _engine = new();
+    private readonly BoardChangeNotifier? _notifier;
+    private readonly ILogger<SessionLocalWorkflowService>? _logger;
+    private readonly Lock _syncRoot = new();
+
+    public SessionLocalWorkflowService(
+        UserBoardConfigStore userConfigStore,
+        BoardChangeNotifier? notifier = null,
+        ILogger<SessionLocalWorkflowService>? logger = null)
+        : this(
+            (userConfigStore ?? throw new ArgumentNullException(nameof(userConfigStore))).UserHomeDirectory,
+            notifier,
+            logger)
+    {
+    }
+
+    public SessionLocalWorkflowService(
+        string userHomeDirectory,
+        BoardChangeNotifier? notifier = null,
+        ILogger<SessionLocalWorkflowService>? logger = null,
+        int maxRetainedTerminalRuns = DefaultMaxRetainedTerminalRuns,
+        TimeSpan? terminalRunRetention = null)
+    {
+        if (string.IsNullOrWhiteSpace(userHomeDirectory))
+        {
+            throw new ArgumentException("用户配置目录不能为空。", nameof(userHomeDirectory));
+        }
+
+        UserHomeDirectory = Path.GetFullPath(userHomeDirectory);
+        GlobalWorkflowsRoot = Path.Combine(UserHomeDirectory, "workflows");
+        DatabasePath = Path.Combine(UserHomeDirectory, "workflow-runs.db");
+        RunsRootDirectory = Path.Combine(UserHomeDirectory, "workflow-runs");
+        MaxRetainedTerminalRuns = Math.Max(0, maxRetainedTerminalRuns);
+        TerminalRunRetention = terminalRunRetention ?? DefaultTerminalRunRetention;
+        _notifier = notifier;
+        _logger = logger;
+
+        Directory.CreateDirectory(UserHomeDirectory);
+        Directory.CreateDirectory(RunsRootDirectory);
+
+        _repository = new SqliteWorkflowRunRepository(DatabasePath);
+        _repository.Initialize();
+    }
+
+    public string UserHomeDirectory { get; }
+    public string GlobalWorkflowsRoot { get; }
+    public string DatabasePath { get; }
+    public string RunsRootDirectory { get; }
+    public int MaxRetainedTerminalRuns { get; }
+    public TimeSpan TerminalRunRetention { get; }
+
+    public WorkflowLibraryStore CreateLibraryStore(string? repoRoot = null)
+    {
+        return new WorkflowLibraryStore(GlobalWorkflowsRoot, repoRoot);
+    }
+
+    public string ResolveRunDirectory(string runId)
+    {
+        ValidateSessionLocalRunId(runId);
+        if (!WorkflowLibraryStore.TryResolveSandboxedPath(RunsRootDirectory, runId, out string? fullPath, out string? error)
+            || fullPath is null)
+        {
+            throw new ArgumentException(error ?? $"无效的工作流运行 ID：{runId}");
+        }
+
+        return fullPath;
+    }
+
+    public string ResolveRunArtifactsDirectory(string runId)
+    {
+        return Path.Combine(ResolveRunDirectory(runId), "artifacts");
+    }
+
+    public SessionLocalWorkflowOperationResult StartRun(SessionLocalWorkflowStartRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.WorkflowRef))
+        {
+            return FailureResult([new WorkflowDiagnostic("WORKFLOW_REF_REQUIRED", "启动工作流必须提供 workflowId。")]);
+        }
+
+        WorkflowLibraryStore library = CreateLibraryStore(request.RepoRoot);
+        WorkflowCompileResult compileResult = library.LoadAndCompile(request.WorkflowRef.Trim());
+        if (!compileResult.Succeeded || compileResult.Graph is null)
+        {
+            return FailureResult(compileResult.Diagnostics);
+        }
+
+        CompiledWorkflowGraph graph = compileResult.Graph;
+        if (graph.HasCommandVerify)
+        {
+            return FailureResult([new WorkflowDiagnostic(
+                "SESSION_LOCAL_COMMAND_VERIFY_UNSUPPORTED",
+                "session_local 模式没有隔离工单工作区，不支持 verify(mode: command) 步骤，请通过 task_bound 工单运行。")]);
+        }
+
+        DateTimeOffset now = request.NowUtc ?? DateTimeOffset.UtcNow;
+        WorkflowStartResult startResult = _engine.StartRun(graph, new WorkflowStartOptions
+        {
+            CarrierKind = WorkflowCarrierKind.SessionLocal,
+            RepoId = request.RepoId,
+            Inputs = request.Inputs,
+            SessionId = request.SessionId,
+            AdapterName = request.AdapterName,
+            Model = request.Model,
+            NowUtc = now
+        });
+
+        if (!startResult.Succeeded || startResult.Run is null || startResult.InitialExecution is null)
+        {
+            return FailureResult(startResult.Diagnostics);
+        }
+
+        WorkflowRunRecord run = startResult.Run;
+        WorkflowStepExecutionRecord initialExecution = startResult.InitialExecution;
+        run.StorageDirPath = ResolveRunArtifactsDirectory(run.RunId);
+        Directory.CreateDirectory(run.StorageDirPath);
+
+        List<WorkflowStepExecutionRecord> autoAdvanced;
+        IReadOnlyList<WorkflowStepExecutionRecord> allExecutions;
+        List<string> prunedRunIds;
+
+        lock (_syncRoot)
+        {
+            (autoAdvanced, allExecutions, prunedRunIds) = _repository.ExecuteInTransaction(() =>
+            {
+                _repository.InsertRun(run);
+                _repository.InsertStepExecution(initialExecution);
+
+                List<WorkflowStepExecutionRecord> driven = AutoDriveDeterministicStepsInTransaction(
+                    run,
+                    graph,
+                    initialExecution,
+                    now,
+                    explicitVerdictHint: null);
+
+                List<string> pruned = PruneTerminalRecordsInTransaction(now);
+                IReadOnlyList<WorkflowStepExecutionRecord> executions = _repository.GetStepExecutions(run.RunId);
+                return (driven, executions, pruned);
+            });
+        }
+
+        CleanupPrunedRunDirectories(prunedRunIds);
+        ComposedWorkflowStepPrompt? currentPrompt = TryComposeCurrentStep(run, graph);
+        _notifier?.NotifyChanged($"workflow_run_started:{run.RunId}");
+
+        return new SessionLocalWorkflowOperationResult(
+            Succeeded: true,
+            Run: run,
+            Graph: graph,
+            Executions: allExecutions,
+            AutoAdvancedExecutions: autoAdvanced,
+            CurrentPrompt: currentPrompt,
+            Diagnostics: startResult.Diagnostics);
+    }
+
+    public IReadOnlyList<WorkflowRunRecord> ListRuns(
+        WorkflowRunStatus? status = null,
+        bool activeOnly = false,
+        int limit = 100,
+        int offset = 0)
+    {
+        lock (_syncRoot)
+        {
+            return _repository.ListRuns(
+                carrierKind: WorkflowCarrierKind.SessionLocal,
+                status: status,
+                activeOnly: activeOnly,
+                limit: limit,
+                offset: offset);
+        }
+    }
+
+    public SessionLocalWorkflowRunSnapshot? GetRunSnapshot(string runId)
+    {
+        ValidateSessionLocalRunId(runId);
+        lock (_syncRoot)
+        {
+            WorkflowRunRecord? run = _repository.GetRun(runId);
+            if (run is null)
+            {
+                return null;
+            }
+
+            CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+            IReadOnlyList<WorkflowStepExecutionRecord> executions = _repository.GetStepExecutions(runId);
+            ComposedWorkflowStepPrompt? currentPrompt = TryComposeCurrentStep(run, graph);
+            return new SessionLocalWorkflowRunSnapshot(run, graph, executions, currentPrompt);
+        }
+    }
+
+    public SessionLocalWorkflowRunSnapshot GetRunSnapshotRequired(string runId)
+    {
+        return GetRunSnapshot(runId)
+            ?? throw new KeyNotFoundException($"找不到 session_local 工作流运行 '{runId}'。");
+    }
+
+    public SessionLocalWorkflowOperationResult AdvanceFromAgent(string runId, SessionLocalWorkflowAdvanceRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ValidateSessionLocalRunId(runId);
+
+        DateTimeOffset now = request.NowUtc ?? DateTimeOffset.UtcNow;
+        List<string> prunedRunIds = [];
+        SessionLocalWorkflowOperationResult result;
+
+        lock (_syncRoot)
+        {
+            result = _repository.ExecuteInTransaction(() =>
+            {
+                WorkflowRunRecord run = _repository.GetRun(runId)
+                    ?? throw new KeyNotFoundException($"找不到 session_local 工作流运行 '{runId}'。");
+                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                IReadOnlyList<WorkflowStepExecutionRecord> existingExecs = _repository.GetStepExecutions(runId);
+
+                if (run.IsTerminal)
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        null,
+                        [new WorkflowDiagnostic("RUN_ALREADY_TERMINAL", $"工作流运行 '{runId}' 已终结（状态：{run.Status}），无法继续推进。")]);
+                }
+
+                if (string.IsNullOrWhiteSpace(run.CurrentStepId) || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        null,
+                        [new WorkflowDiagnostic("NO_CURRENT_STEP", $"工作流运行 '{runId}' 没有活跃步骤。")]);
+                }
+
+                CompiledWorkflowStep currentStep = graph.GetStepRequired(run.CurrentStepId);
+                if (currentStep.Kind == WorkflowStepKind.Approval)
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        [new WorkflowDiagnostic(
+                            "APPROVAL_REQUIRES_HUMAN",
+                            $"步骤 '{currentStep.Id}' 为人工审批门禁（Approval），AI 不可直接通过 advance 推进，请等待人工在审批接口或看板完成审批。",
+                            currentStep.Id)]);
+                }
+
+                if (currentStep.Kind == WorkflowStepKind.Verify && currentStep.VerifyMode != WorkflowVerifyMode.Check)
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        null,
+                        [new WorkflowDiagnostic(
+                            "VERIFY_STEP_SERVER_MANAGED",
+                            $"步骤 '{currentStep.Id}' 为服务端托管验证步骤，不可由 AI 手动 advance。",
+                            currentStep.Id)]);
+                }
+
+                if (string.IsNullOrWhiteSpace(request.StepToken))
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        [new WorkflowDiagnostic("MISSING_STEP_TOKEN", "推进步骤必须提供当前 stepToken。", currentStep.Id)]);
+                }
+
+                WorkflowStepExecutionRecord currentExec = _repository.GetStepExecution(run.CurrentExecutionId)
+                    ?? throw new InvalidOperationException($"找不到当前步骤执行记录 '{run.CurrentExecutionId}'。");
+
+                WorkflowAdvanceResult adv = _engine.Advance(run, currentExec, graph, new WorkflowAdvanceRequest
+                {
+                    StepToken = request.StepToken,
+                    ExpectedStepId = request.ExpectedStepId,
+                    Succeeded = request.Succeeded,
+                    BranchName = request.BranchName,
+                    Verdict = request.Verdict,
+                    Summary = request.Summary,
+                    Output = request.Output,
+                    ArtifactPath = request.ArtifactPath,
+                    Artifacts = request.Artifacts,
+                    Fields = request.Fields,
+                    SessionId = request.SessionId,
+                    AdapterName = request.AdapterName,
+                    Model = request.Model,
+                    Error = request.Error,
+                    NowUtc = now
+                });
+
+                if (!adv.Succeeded)
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("ADVANCE_FAILED", "推进工作流失败。")]);
+                }
+
+                if (adv.CompletedExecution is not null)
+                {
+                    _repository.UpdateStepExecution(adv.CompletedExecution);
+                }
+
+                if (adv.NextExecution is not null)
+                {
+                    _repository.InsertStepExecution(adv.NextExecution);
+                }
+
+                _repository.UpdateRun(run);
+
+                List<WorkflowStepExecutionRecord> autoDriven = AutoDriveDeterministicStepsInTransaction(
+                    run,
+                    graph,
+                    adv.NextExecution,
+                    now,
+                    explicitVerdictHint: request.Verdict);
+
+                if (run.IsTerminal)
+                {
+                    prunedRunIds = PruneTerminalRecordsInTransaction(now);
+                }
+
+                IReadOnlyList<WorkflowStepExecutionRecord> updatedExecs = _repository.GetStepExecutions(runId);
+                return new SessionLocalWorkflowOperationResult(
+                    true,
+                    run,
+                    graph,
+                    updatedExecs,
+                    autoDriven,
+                    TryComposeCurrentStep(run, graph),
+                    []);
+            });
+        }
+
+        CleanupPrunedRunDirectories(prunedRunIds);
+        if (result.Succeeded)
+        {
+            _notifier?.NotifyChanged($"workflow_run_advanced:{runId}");
+        }
+
+        return result;
+    }
+
+    public SessionLocalPendingApproval? GetPendingApproval(string runId)
+    {
+        ValidateSessionLocalRunId(runId);
+        lock (_syncRoot)
+        {
+            WorkflowRunRecord run = _repository.GetRun(runId)
+                ?? throw new KeyNotFoundException($"找不到 session_local 工作流运行 '{runId}'。");
+
+            if (run.Status != WorkflowRunStatus.WaitingApproval
+                || string.IsNullOrWhiteSpace(run.CurrentStepId)
+                || string.IsNullOrWhiteSpace(run.ApprovalNonce))
+            {
+                return null;
+            }
+
+            CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+            CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+            ComposedWorkflowStepPrompt composed = WorkflowPromptComposer.Compose(run, graph, step);
+
+            return new SessionLocalPendingApproval(
+                RunId: run.RunId,
+                WorkflowId: run.WorkflowId,
+                WorkflowName: run.WorkflowName,
+                StepId: step.Id,
+                StepTitle: composed.StepTitle,
+                Prompt: composed.RenderedPrompt,
+                ArtifactPaths: composed.RenderedArtifactPaths,
+                StorageDirPath: run.StorageDirPath,
+                RequireNoteOnReject: step.RequireNoteOnReject,
+                ApprovalNonce: run.ApprovalNonce,
+                CreatedAtUtc: run.CreatedAtUtc,
+                UpdatedAtUtc: run.UpdatedAtUtc);
+        }
+    }
+
+    public SessionLocalWorkflowOperationResult ResolveApproval(
+        string runId,
+        bool approved,
+        string approvalNonce,
+        string? note = null,
+        DateTimeOffset? nowUtc = null)
+    {
+        ValidateSessionLocalRunId(runId);
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        List<string> prunedRunIds = [];
+        SessionLocalWorkflowOperationResult result;
+
+        lock (_syncRoot)
+        {
+            result = _repository.ExecuteInTransaction(() =>
+            {
+                WorkflowRunRecord run = _repository.GetRun(runId)
+                    ?? throw new KeyNotFoundException($"找不到 session_local 工作流运行 '{runId}'。");
+                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                IReadOnlyList<WorkflowStepExecutionRecord> existingExecs = _repository.GetStepExecutions(runId);
+
+                if (run.Status != WorkflowRunStatus.WaitingApproval
+                    || string.IsNullOrWhiteSpace(run.CurrentStepId)
+                    || string.IsNullOrWhiteSpace(run.CurrentExecutionId)
+                    || string.IsNullOrWhiteSpace(run.CurrentStepToken))
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        [new WorkflowDiagnostic("NOT_WAITING_APPROVAL", $"工作流运行 '{runId}' 当前未处于等待审批状态（状态：{run.Status}）。")]);
+                }
+
+                CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+                if (!approved && step.RequireNoteOnReject && string.IsNullOrWhiteSpace(note))
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        [new WorkflowDiagnostic("APPROVAL_REJECT_NOTE_REQUIRED", $"审批步骤 '{step.Id}' 驳回时必须填写审批意见（note）。", step.Id)]);
+                }
+
+                WorkflowStepExecutionRecord currentExec = _repository.GetStepExecution(run.CurrentExecutionId)
+                    ?? throw new InvalidOperationException($"找不到当前步骤执行记录 '{run.CurrentExecutionId}'。");
+
+                WorkflowAdvanceResult adv = _engine.Advance(run, currentExec, graph, new WorkflowAdvanceRequest
+                {
+                    StepToken = run.CurrentStepToken,
+                    Approved = approved,
+                    ApprovalNonce = approvalNonce,
+                    Summary = note,
+                    NowUtc = now
+                });
+
+                if (!adv.Succeeded)
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("APPROVAL_FAILED", "审批推进失败。")]);
+                }
+
+                if (adv.CompletedExecution is not null)
+                {
+                    _repository.UpdateStepExecution(adv.CompletedExecution);
+                }
+
+                if (adv.NextExecution is not null)
+                {
+                    _repository.InsertStepExecution(adv.NextExecution);
+                }
+
+                _repository.UpdateRun(run);
+
+                List<WorkflowStepExecutionRecord> autoDriven = AutoDriveDeterministicStepsInTransaction(
+                    run,
+                    graph,
+                    adv.NextExecution,
+                    now,
+                    explicitVerdictHint: null);
+
+                if (run.IsTerminal)
+                {
+                    prunedRunIds = PruneTerminalRecordsInTransaction(now);
+                }
+
+                IReadOnlyList<WorkflowStepExecutionRecord> updatedExecs = _repository.GetStepExecutions(runId);
+                return new SessionLocalWorkflowOperationResult(
+                    true,
+                    run,
+                    graph,
+                    updatedExecs,
+                    autoDriven,
+                    TryComposeCurrentStep(run, graph),
+                    []);
+            });
+        }
+
+        CleanupPrunedRunDirectories(prunedRunIds);
+        if (result.Succeeded)
+        {
+            _notifier?.NotifyChanged($"workflow_run_approval_resolved:{runId}");
+        }
+
+        return result;
+    }
+
+    public SessionLocalWorkflowOperationResult CancelRun(
+        string runId,
+        string? reason = null,
+        DateTimeOffset? nowUtc = null)
+    {
+        ValidateSessionLocalRunId(runId);
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        List<string> prunedRunIds = [];
+        SessionLocalWorkflowOperationResult result;
+
+        lock (_syncRoot)
+        {
+            result = _repository.ExecuteInTransaction(() =>
+            {
+                WorkflowRunRecord run = _repository.GetRun(runId)
+                    ?? throw new KeyNotFoundException($"找不到 session_local 工作流运行 '{runId}'。");
+                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                IReadOnlyList<WorkflowStepExecutionRecord> existingExecs = _repository.GetStepExecutions(runId);
+
+                if (run.IsTerminal)
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        null,
+                        [new WorkflowDiagnostic("RUN_ALREADY_TERMINAL", $"工作流运行 '{runId}' 已终结（状态：{run.Status}），无需取消。")]);
+                }
+
+                WorkflowStepExecutionRecord? currentExec = string.IsNullOrWhiteSpace(run.CurrentExecutionId)
+                    ? null
+                    : _repository.GetStepExecution(run.CurrentExecutionId);
+
+                string cancelReason = string.IsNullOrWhiteSpace(reason) ? "会话主动取消工作流运行。" : reason.Trim();
+                _engine.Cancel(run, currentExec, cancelReason, now);
+                if (currentExec is not null)
+                {
+                    _repository.UpdateStepExecution(currentExec);
+                }
+
+                _repository.UpdateRun(run);
+                prunedRunIds = PruneTerminalRecordsInTransaction(now);
+
+                IReadOnlyList<WorkflowStepExecutionRecord> updatedExecs = _repository.GetStepExecutions(runId);
+                return new SessionLocalWorkflowOperationResult(
+                    true,
+                    run,
+                    graph,
+                    updatedExecs,
+                    [],
+                    null,
+                    []);
+            });
+        }
+
+        CleanupPrunedRunDirectories(prunedRunIds);
+        if (result.Succeeded)
+        {
+            _notifier?.NotifyChanged($"workflow_run_cancelled:{runId}");
+        }
+
+        return result;
+    }
+
+    public IReadOnlyList<string> PruneExpiredRuns(DateTimeOffset? nowUtc = null)
+    {
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+        List<string> prunedRunIds;
+        lock (_syncRoot)
+        {
+            prunedRunIds = _repository.ExecuteInTransaction(() => PruneTerminalRecordsInTransaction(now));
+        }
+
+        CleanupPrunedRunDirectories(prunedRunIds);
+        return prunedRunIds;
+    }
+
+    private List<WorkflowStepExecutionRecord> AutoDriveDeterministicStepsInTransaction(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        WorkflowStepExecutionRecord? currentExec,
+        DateTimeOffset now,
+        string? explicitVerdictHint)
+    {
+        List<WorkflowStepExecutionRecord> driven = [];
+        int guard = 0;
+        int maxGuard = Math.Max(graph.MaxTotalSteps + 5, 16);
+
+        while (!run.IsTerminal && currentExec is not null && !string.IsNullOrWhiteSpace(run.CurrentStepId) && guard++ < maxGuard)
+        {
+            CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+
+            if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.Check)
+            {
+                WorkflowTemplateContext tplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, step);
+                WorkflowCheckEvaluationContext checkCtx = new()
+                {
+                    TemplateContext = tplCtx,
+                    StorageDirPath = run.StorageDirPath,
+                    ExplicitVerdict = explicitVerdictHint
+                };
+                explicitVerdictHint = null;
+
+                WorkflowCheckResult checkResult = WorkflowGuardEvaluator.EvaluateCheckStep(step, checkCtx);
+                WorkflowAdvanceResult adv = _engine.Advance(run, currentExec, graph, new WorkflowAdvanceRequest
+                {
+                    StepToken = run.CurrentStepToken!,
+                    Succeeded = checkResult.Passed,
+                    Verdict = checkResult.Verdict,
+                    Summary = checkResult.Summary,
+                    ArtifactPath = checkResult.ResolvedArtifactPath,
+                    Error = checkResult.Passed ? null : checkResult.Summary,
+                    NowUtc = now
+                });
+
+                if (!adv.Succeeded)
+                {
+                    _logger?.LogWarning("自动推进 verify(check) 步骤 {StepId} 失败：{Error}", step.Id, adv.Error?.Message);
+                    break;
+                }
+
+                if (adv.CompletedExecution is not null)
+                {
+                    _repository.UpdateStepExecution(adv.CompletedExecution);
+                    driven.Add(adv.CompletedExecution);
+                }
+
+                if (adv.NextExecution is not null)
+                {
+                    _repository.InsertStepExecution(adv.NextExecution);
+                }
+
+                _repository.UpdateRun(run);
+                currentExec = adv.NextExecution;
+                continue;
+            }
+
+            if (step.Kind == WorkflowStepKind.Deliver
+                && step.DeliverMode is WorkflowDeliverMode.Complete or WorkflowDeliverMode.Auto)
+            {
+                ComposedWorkflowStepPrompt composed = WorkflowPromptComposer.Compose(run, graph, step);
+                string summary = !string.IsNullOrWhiteSpace(composed.RenderedSummary)
+                    ? composed.RenderedSummary
+                    : $"工作流 '{graph.WorkflowId}' 已完成交付。";
+
+                WorkflowAdvanceResult adv = _engine.Advance(run, currentExec, graph, new WorkflowAdvanceRequest
+                {
+                    StepToken = run.CurrentStepToken!,
+                    Succeeded = true,
+                    Summary = summary,
+                    NowUtc = now
+                });
+
+                if (!adv.Succeeded)
+                {
+                    _logger?.LogWarning("自动推进 deliver 步骤 {StepId} 失败：{Error}", step.Id, adv.Error?.Message);
+                    break;
+                }
+
+                if (adv.CompletedExecution is not null)
+                {
+                    _repository.UpdateStepExecution(adv.CompletedExecution);
+                    driven.Add(adv.CompletedExecution);
+                }
+
+                if (adv.NextExecution is not null)
+                {
+                    _repository.InsertStepExecution(adv.NextExecution);
+                }
+
+                _repository.UpdateRun(run);
+                currentExec = adv.NextExecution;
+                continue;
+            }
+
+            break;
+        }
+
+        return driven;
+    }
+
+    private List<string> PruneTerminalRecordsInTransaction(DateTimeOffset nowUtc)
+    {
+        IReadOnlyList<string> pruned = _repository.PruneTerminalRuns(
+            WorkflowCarrierKind.SessionLocal,
+            MaxRetainedTerminalRuns,
+            TerminalRunRetention,
+            nowUtc);
+        return pruned.Count == 0 ? [] : [.. pruned];
+    }
+
+    private void CleanupPrunedRunDirectories(IReadOnlyList<string> prunedRunIds)
+    {
+        if (prunedRunIds.Count == 0)
+        {
+            return;
+        }
+
+        foreach (string runId in prunedRunIds)
+        {
+            try
+            {
+                if (!WorkflowLibraryStore.TryResolveSandboxedPath(RunsRootDirectory, runId, out string? runDir, out _)
+                    || runDir is null)
+                {
+                    continue;
+                }
+
+                if (Directory.Exists(runDir))
+                {
+                    Directory.Delete(runDir, recursive: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "清理已过期工作流运行产物目录失败：{RunId}", runId);
+            }
+        }
+    }
+
+    private static ComposedWorkflowStepPrompt? TryComposeCurrentStep(WorkflowRunRecord run, CompiledWorkflowGraph graph)
+    {
+        if (run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId))
+        {
+            return null;
+        }
+
+        CompiledWorkflowStep? step = graph.FindStep(run.CurrentStepId);
+        return step is null ? null : WorkflowPromptComposer.Compose(run, graph, step);
+    }
+
+    private static SessionLocalWorkflowOperationResult FailureResult(IReadOnlyList<WorkflowDiagnostic> diagnostics)
+    {
+        return new SessionLocalWorkflowOperationResult(false, null, null, [], [], null, diagnostics);
+    }
+
+    public static void ValidateSessionLocalRunId(string runId)
+    {
+        if (string.IsNullOrWhiteSpace(runId)
+            || !runId.StartsWith(SessionLocalRunIdPrefix, StringComparison.Ordinal)
+            || runId.Contains("..", StringComparison.Ordinal)
+            || runId.Contains('/', StringComparison.Ordinal)
+            || runId.Contains('\\', StringComparison.Ordinal))
+        {
+            throw new ArgumentException($"无效的 session_local 运行 ID '{runId}'（须以 '{SessionLocalRunIdPrefix}' 开头且不含路径字符）。", nameof(runId));
+        }
+    }
+}

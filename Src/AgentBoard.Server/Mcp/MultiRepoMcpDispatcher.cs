@@ -29,6 +29,7 @@ public sealed class MultiRepoMcpDispatcher
     private readonly BoardRepositoryManager _repoManager;
     private readonly BoardMcpAdapterHandler _globalAdapterHandler;
     private readonly BoardMcpPerformanceHandler _globalPerformanceHandler;
+    private readonly BoardMcpWorkflowHandler _workflowHandler;
     private readonly UpdateService? _updateService;
     private readonly ServerLifecycleService? _lifecycleService;
     private readonly ILogger<MultiRepoMcpDispatcher> _logger;
@@ -41,7 +42,9 @@ public sealed class MultiRepoMcpDispatcher
         BoardRepositoryManager repoManager,
         ILogger<MultiRepoMcpDispatcher> logger,
         UpdateService? updateService = null,
-        ServerLifecycleService? lifecycleService = null)
+        ServerLifecycleService? lifecycleService = null,
+        SessionLocalWorkflowService? sessionLocalWorkflowService = null,
+        ITaskBoundWorkflowRunRouter? taskBoundWorkflowRunRouter = null)
     {
         _repoManager = repoManager;
         _logger = logger;
@@ -54,6 +57,10 @@ public sealed class MultiRepoMcpDispatcher
         _globalPerformanceHandler = new BoardMcpPerformanceHandler(
             performancePlanService: repoManager.PerformancePlanService,
             coordinator: null);
+        _workflowHandler = new BoardMcpWorkflowHandler(
+            repoManager,
+            sessionLocalWorkflowService ?? repoManager.SessionLocalWorkflowService,
+            taskBoundWorkflowRunRouter);
     }
 
     public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
@@ -212,6 +219,23 @@ public sealed class MultiRepoMcpDispatcher
                 {
                     return WrapToolSuccess(HandleGlobalLogs(args));
                 }
+            }
+
+            // 3.5 工作流库与运行态工具（保留可选 repoId，零仓库可用；wfl_ 直达全局不随切仓漂移，wft_ 经预留接口路由）。
+            if (string.Equals(toolName, "board_manage_workflows", StringComparison.Ordinal))
+            {
+                object payload = await _workflowHandler
+                    .HandleManageWorkflowsAsync(args, repoSelector, cancellationToken)
+                    .ConfigureAwait(false);
+                return WrapToolSuccess(payload);
+            }
+
+            if (string.Equals(toolName, "board_workflow_run", StringComparison.Ordinal))
+            {
+                object payload = await _workflowHandler
+                    .HandleWorkflowRunAsync(args, repoSelector, cancellationToken)
+                    .ConfigureAwait(false);
+                return WrapToolSuccess(payload);
             }
 
             // 4. 其余工具全部路由到目标仓库隔离实例的 BoardMcpToolDispatcher。

@@ -315,6 +315,16 @@ builder.Services.AddSingleton(new ServerRuntimeMetadata(
     ExplicitRepoPath: explicitRepoArg,
     ExplicitConfigPath: explicitConfigPath,
     StartedAtUtc: DateTimeOffset.UtcNow));
+builder.Services.AddSingleton(sp =>
+{
+    BoardRepositoryManager repoManager = sp.GetRequiredService<BoardRepositoryManager>();
+    SessionLocalWorkflowService service = new(
+        sp.GetRequiredService<UserBoardConfigStore>(),
+        sp.GetRequiredService<BoardChangeNotifier>(),
+        sp.GetRequiredService<ILogger<SessionLocalWorkflowService>>());
+    repoManager.AttachSessionLocalWorkflowService(service);
+    return service;
+});
 builder.Services.AddSingleton<UpdateService>();
 builder.Services.AddSingleton<ServerLifecycleService>();
 builder.Services.AddSingleton<MultiRepoMcpDispatcher>();
@@ -323,8 +333,9 @@ builder.Services.AddHostedService<PerformancePlanBackgroundService>();
 
 WebApplication app = builder.Build();
 
-// 先激活性能计划服务关联到多仓库管理器，再初始化已登记或启动参数传入的仓库（无仓库时优雅进入无仓库模式）。
+// 先激活性能计划与 session_local 工作流服务关联到多仓库管理器，再初始化已登记或启动参数传入的仓库（无仓库时优雅进入无仓库模式）。
 _ = app.Services.GetRequiredService<PerformancePlanService>();
+_ = app.Services.GetRequiredService<SessionLocalWorkflowService>();
 BoardRepositoryManager repositoryManager = app.Services.GetRequiredService<BoardRepositoryManager>();
 repositoryManager.InitializeFromStartup(explicitRepoArg, explicitConfigPath);
 
@@ -343,6 +354,7 @@ app.MapTestQueueApi();
 app.MapLogApi();
 app.MapUpdateApi();
 app.MapSystemApi();
+app.MapWorkflowApi();
 app.MapMcpEndpoints();
 
 // 恢复已持久化的远程插件桥接适配器（初始 IsAvailable=false，由后台异步探活确认可用后再放行派发）。

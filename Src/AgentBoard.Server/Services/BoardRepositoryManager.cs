@@ -36,6 +36,7 @@ public sealed class BoardRepositoryManager : IHostedService
     private readonly Dictionary<string, BoardRepositoryContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _loadErrors = new(StringComparer.OrdinalIgnoreCase);
     private PerformancePlanService? _performancePlanService;
+    private SessionLocalWorkflowService? _sessionLocalWorkflowService;
     private bool _hostStarted;
     private string? _startupExplicitConfigPath;
     private string? _startupExplicitRepoId;
@@ -62,10 +63,27 @@ public sealed class BoardRepositoryManager : IHostedService
     public HarnessAdapterRegistry AdapterRegistry => _adapterRegistry;
     public BoardLogStore GlobalLogStore => _globalLogStore;
     public PerformancePlanService? PerformancePlanService => _performancePlanService;
+    public SessionLocalWorkflowService SessionLocalWorkflowService => _sessionLocalWorkflowService ?? EnsureSessionLocalWorkflowService();
 
     public void AttachPerformancePlanService(PerformancePlanService performancePlanService)
     {
         _performancePlanService = performancePlanService;
+    }
+
+    public void AttachSessionLocalWorkflowService(SessionLocalWorkflowService sessionLocalWorkflowService)
+    {
+        _sessionLocalWorkflowService = sessionLocalWorkflowService;
+    }
+
+    private SessionLocalWorkflowService EnsureSessionLocalWorkflowService()
+    {
+        lock (_syncRoot)
+        {
+            return _sessionLocalWorkflowService ??= new SessionLocalWorkflowService(
+                _userConfigStore.UserHomeDirectory,
+                _notifier,
+                _loggerFactory.CreateLogger<SessionLocalWorkflowService>());
+        }
     }
 
     /// <summary>

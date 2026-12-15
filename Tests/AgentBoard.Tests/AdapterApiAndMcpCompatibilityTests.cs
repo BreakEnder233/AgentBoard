@@ -165,6 +165,8 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.Contains("board_run_tests", modelVisibleTools);
         Assert.Contains("board_manage_governance", modelVisibleTools);
         Assert.Contains("board_get_progress", modelVisibleTools);
+        Assert.Contains("board_manage_workflows", modelVisibleTools);
+        Assert.Contains("board_workflow_run", modelVisibleTools);
         Assert.DoesNotContain("board_get_snapshot", modelVisibleTools);
         Assert.DoesNotContain("board_approve_plan", modelVisibleTools);
 

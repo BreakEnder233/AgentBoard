@@ -111,6 +111,12 @@
         },
         "board_manage_repositories": {
           "eager": true
+        },
+        "board_manage_workflows": {
+          "eager": true
+        },
+        "board_workflow_run": {
+          "eager": true
         }
       }
     }

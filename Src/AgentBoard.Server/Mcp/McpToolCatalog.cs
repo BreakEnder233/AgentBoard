@@ -130,7 +130,7 @@ public static class McpToolCatalog
             {
                 name = "open_agent_board",
                 title = "AgentBoard",
-                description = "打开 AgentBoard 任务编排看板界面。",
+                description = "打开 AgentBoard 看板。",
                 inputSchema = new { type = "object", properties = new { } },
                 _meta = paneEntrypointMeta
             },
@@ -309,7 +309,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_adapter",
-                description = "管理运行环境适配器（list/probe/connect/refresh_models）。",
+                description = "管理运行环境适配器。",
                 inputSchema = new
                 {
                     type = "object",
@@ -347,7 +347,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_update",
-                description = "检查与执行 AgentBoard 自动更新(UI)。",
+                description = "自动更新管理(UI)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -363,7 +363,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_system",
-                description = "查询系统运行状态、重启或关闭 AgentBoard 服务(UI)。",
+                description = "服务状态与启停(UI)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -378,7 +378,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_tasks",
-                description = "筛选列出工单（建单前建议传 activeOnly=true 排查冲突）。",
+                description = "筛选列出工单(建单前传activeOnly查冲突)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -400,7 +400,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_task",
-                description = "获取工单详情、依赖、Worktree 与未读消息。",
+                description = "获取工单详情与未读消息。",
                 inputSchema = new
                 {
                     type = "object",
@@ -411,7 +411,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task",
-                description = "新建工单（先查活跃工单填 dependencyIds 防冲突）。",
+                description = "新建工单(先查活跃单填dependencyIds)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -429,10 +429,10 @@ public static class McpToolCatalog
                         tagIds = new { type = "array", items = new { type = "integer" } },
                         attachmentIds = new { type = "array", items = new { type = "string" } },
                         attachmentPaths = new { type = "array", items = new { type = "string" } },
-                        contextRefs = new { type = "array", items = new { type = "string" }, description = "代码锚点(path:start-end/path#sym/path)" },
-                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "黑名单(file|dir/**)" },
-                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "允许路径(file|dir/**)" },
-                        sharedContextContent = new { type = "string", description = "父单共享调研底稿" },
+                        contextRefs = new { type = "array", items = new { type = "string" }, description = "代码锚点" },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                        sharedContextContent = new { type = "string", description = "共享底稿" },
                         publishImmediately = new { type = "boolean" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
@@ -443,7 +443,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task_batch",
-                description = "原子批量建单（支持父子/依赖/范围）。",
+                description = "批量建单(父子/依赖/范围)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -490,7 +490,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_attach_session",
-                description = "基于现有会话 ID 创建 Running 追踪工单（不另开 Worktree/会话）。",
+                description = "绑定现有会话为Running追踪工单。",
                 inputSchema = new
                 {
                     type = "object",
@@ -509,7 +509,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_update_task",
-                description = "更新单个或批量(taskIds)未终结工单；未传入的字段维持原样。",
+                description = "更新单个或批量(taskIds)未终结工单。",
                 inputSchema = new
                 {
                     type = "object",
@@ -525,9 +525,9 @@ public static class McpToolCatalog
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
                         autoMerge = new { type = "boolean" },
                         requireWalkthrough = new { type = "boolean" },
-                        walkthroughDocPath = new { type = "string", description = "如 walkthrough.md" },
+                        walkthroughDocPath = new { type = "string" },
                         clearWalkthroughDocPath = new { type = "boolean" },
-                        planDocPath = new { type = "string", description = "如 plan.md" },
+                        planDocPath = new { type = "string" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
                         useDefaultModel = new { type = "boolean" },
@@ -552,7 +552,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_complete_task",
-                description = "完成工单并解锁下游(需WT时附Walkthrough)。",
+                description = "完成工单并解锁下游。",
                 inputSchema = new
                 {
                     type = "object",
@@ -570,7 +570,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_bind_wait_session",
-                description = "登记设计会话至父单(前置完成后自动拉起收尾会话)。",
+                description = "登记会话至父单待前置完成收尾。",
                 inputSchema = new
                 {
                     type = "object",
@@ -587,7 +587,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_switch_to_new_session",
-                description = "将绑定等待唤醒的工单改回新开会话启动。",
+                description = "工单改回新开会话启动。",
                 inputSchema = new
                 {
                     type = "object",
@@ -598,7 +598,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_publish_task",
-                description = "发布草稿工单进入调度。",
+                description = "发布草稿工单。",
                 inputSchema = new
                 {
                     type = "object",
@@ -609,7 +609,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_cancel_task",
-                description = "撤销未完成工单(父单连带撤销子单)并处理下游。",
+                description = "撤销未完成工单并处理下游。",
                 inputSchema = new
                 {
                     type = "object",
@@ -626,7 +626,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_plan",
-                description = "Plan-only 交方案切 PlanReady。",
+                description = "提交方案切PlanReady。",
                 inputSchema = new
                 {
                     type = "object",
@@ -644,7 +644,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_start_implementation",
-                description = "Plan-only 获批后创建隔离工作区并开工。",
+                description = "方案获批后隔离工作区开工。",
                 inputSchema = new
                 {
                     type = "object",
@@ -661,7 +661,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_for_merge",
-                description = "测试后交卷送审(AutoMerge进队列，需WT时附Walkthrough)。",
+                description = "测试后交卷送审/入合并队列。",
                 inputSchema = new
                 {
                     type = "object",
@@ -681,7 +681,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_archive_task",
-                description = "归档/取消归档工单及会话(父单含子单)。",
+                description = "归档/取消归档工单及会话。",
                 inputSchema = new
                 {
                     type = "object",
@@ -699,7 +699,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_report_blocked",
-                description = "遇到阻塞/异常时暂停工单并通知人工介入。",
+                description = "暂停阻塞工单并通知人工。",
                 inputSchema = new
                 {
                     type = "object",
@@ -714,7 +714,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_tags",
-                description = "管理树形工单标签（含默认模型/验证预设/Walkthrough）。",
+                description = "管理树形工单标签。",
                 inputSchema = new
                 {
                     type = "object",
@@ -743,7 +743,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_models",
-                description = "查询各运行环境可用模型，或保存/删除自定义模型。",
+                description = "查询/维护运行环境模型。",
                 inputSchema = new
                 {
                     type = "object",
@@ -760,7 +760,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_wait_tasks",
-                description = "限时等待子单或消息(释放并发槽，返回waitCommand)。",
+                description = "等待子单或消息(释放槽)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -778,7 +778,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_inspect_task_commits",
-                description = "只读查看提交、领先/落后与改动统计。",
+                description = "只读查看提交与改动统计。",
                 inputSchema = new
                 {
                     type = "object",
@@ -794,7 +794,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_send_message",
-                description = "向工单信箱发消息或附件(等待中实时唤醒)。",
+                description = "向工单发消息或附件。",
                 inputSchema = new
                 {
                     type = "object",
@@ -815,7 +815,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_attachments",
-                description = "管理工单专属存储空间文件与附件。",
+                description = "管理工单存储文件与附件。",
                 inputSchema = new
                 {
                     type = "object",
@@ -829,7 +829,7 @@ public static class McpToolCatalog
                         taskId = new { type = "integer" },
                         messageId = new { type = "integer" },
                         includeMessages = new { type = "boolean" },
-                        relativePath = new { type = "string", description = "如 plan.md" },
+                        relativePath = new { type = "string" },
                         overwrite = new { type = "boolean" },
                         content = new { type = "string" },
                         oldText = new { type = "string" },
@@ -852,7 +852,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_messages",
-                description = "查看工单信箱消息，可选仅看未读并标已读/已确认。",
+                description = "查看工单信箱消息。",
                 inputSchema = new
                 {
                     type = "object",
@@ -861,15 +861,15 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         unreadOnly = new { type = "boolean" },
-                        markRead = new { type = "boolean", description = "默认 true" },
-                        ackAll = new { type = "boolean", description = "默认 false" }
+                        markRead = new { type = "boolean" },
+                        ackAll = new { type = "boolean" }
                     }
                 }
             },
             new
             {
                 name = "board_force_wake",
-                description = "强制唤醒等待中工单并吐出未读消息。",
+                description = "唤醒等待中工单并拉取未读消息。",
                 inputSchema = new
                 {
                     type = "object",
@@ -884,7 +884,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_timeline",
-                description = "获取工单阶段耗时与时间并行度曲线。",
+                description = "获取耗时与并行度曲线。",
                 inputSchema = new
                 {
                     type = "object",
@@ -900,7 +900,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_schedules",
-                description = "管理定时工单（Interval/Cron，支持 PrecheckCommand 前置检查）。",
+                description = "管理定时工单(Interval/Cron)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -912,8 +912,8 @@ public static class McpToolCatalog
                         enabled = new { type = "boolean" },
                         scheduleKind = new { type = "string", @enum = new[] { "Interval", "Cron" } },
                         intervalMinutes = new { type = "integer" },
-                        cronExpression = new { type = "string", description = "5段 Cron" },
-                        taskTitleTemplate = new { type = "string", description = "支持 {date}/{time}/{datetime}/{run}" },
+                        cronExpression = new { type = "string" },
+                        taskTitleTemplate = new { type = "string" },
                         taskDescription = new { type = "string" },
                         priority = new { type = "integer" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly" } },
@@ -929,14 +929,14 @@ public static class McpToolCatalog
                         publishImmediately = new { type = "boolean" },
                         precheckCommand = new { type = "string" },
                         clearPrecheckCommand = new { type = "boolean" },
-                        precheckTimeoutSeconds = new { type = "integer", description = "超时秒(0不限)" }
+                        precheckTimeoutSeconds = new { type = "integer" }
                     }
                 }
             },
             new
             {
                 name = "board_run_tests",
-                description = "托管构建/测试到全局队列，返回 waitTestCommand（非守护后台运行等待唤醒）。",
+                description = "提交托管构建/测试至队列(返回waitTestCommand)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -945,7 +945,7 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         verifyPreset = new { type = "string", description = "default/affected/fast/docs-only" },
-                        filter = new { type = "string", description = "dotnet test --filter" },
+                        filter = new { type = "string" },
                         testTarget = new { type = "string" },
                         skipConflictPrecheck = new { type = "boolean" }
                     }
@@ -954,7 +954,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_test_queue",
-                description = "查询测试队列、profiler或智能分片预览/生成。",
+                description = "查询测试队列/profiler/智能分片。",
                 inputSchema = new
                 {
                     type = "object",
@@ -974,7 +974,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_logs",
-                description = "查询服务端日志或读取日志文件。",
+                description = "查询服务端或测试日志。",
                 inputSchema = new
                 {
                     type = "object",
@@ -996,7 +996,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_governance",
-                description = "治理门禁(get/scope/review/record_parent_audit/report)。",
+                description = "治理门禁与审阅记录。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1012,7 +1012,7 @@ public static class McpToolCatalog
                         fromTaskId = new { type = "integer" },
                         planVersion = new { type = "integer" },
                         verdict = new { type = "string", @enum = new[] { "Passed", "NeedsChanges", "Blocked" } },
-                        auditorId = new { type = "string", description = "每轮唯一审查ID" },
+                        auditorId = new { type = "string" },
                         summary = new { type = "string" },
                         baseRef = new { type = "string" },
                         candidateFingerprint = new { type = "string" },
@@ -1028,7 +1028,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_progress",
-                description = "获取工单定长低耗进度摘要(<=budgetBytes)。",
+                description = "获取工单定长进度摘要。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1036,14 +1036,14 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        budgetBytes = new { type = "integer", description = "默认 2048" }
+                        budgetBytes = new { type = "integer" }
                     }
                 }
             },
             new
             {
                 name = "board_manage_repositories",
-                description = "管理多本地仓库(Git/Svn/Directory)及治理/用户配置。",
+                description = "管理本地仓库与用户配置。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1072,7 +1072,6 @@ public static class McpToolCatalog
                         modelTiers = new
                         {
                             type = "object",
-                            description = "pro/flash/lite 档位(adapterName/model)",
                             properties = new
                             {
                                 pro = new { type = "object", properties = new { adapterName = new { type = "string" }, model = new { type = "string" } } },
@@ -1088,6 +1087,59 @@ public static class McpToolCatalog
                         includeHidden = new { type = "boolean" },
                         parentPath = new { type = "string" },
                         folderName = new { type = "string" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_manage_workflows",
+                description = "管理工作流库(list/get/validate/save/delete/preview_graph)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "list", "get", "validate", "save", "delete", "preview_graph" } },
+                        workflowId = new { type = "string" },
+                        yamlContent = new { type = "string" },
+                        layer = new { type = "string", @enum = new[] { "builtin", "global", "repo" } },
+                        kind = new { type = "string", @enum = new[] { "workflow", "subflow" } },
+                        scope = new { type = "string", @enum = new[] { "global", "repo", "task_worktree" } },
+                        taskId = new { type = "integer" },
+                        includeShadowed = new { type = "boolean" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_workflow_run",
+                description = "运行/推进工作流(start/cancel限session_local)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "start", "status", "current_prompt", "advance", "cancel" } },
+                        runId = new { type = "string" },
+                        workflowId = new { type = "string" },
+                        inputs = new { type = "object" },
+                        stepToken = new { type = "string" },
+                        stepId = new { type = "string" },
+                        branchName = new { type = "string" },
+                        verdict = new { type = "string" },
+                        summary = new { type = "string" },
+                        output = new { type = "string" },
+                        artifactPath = new { type = "string" },
+                        artifacts = new { type = "object" },
+                        fields = new { type = "object" },
+                        succeeded = new { type = "boolean" },
+                        error = new { type = "string" },
+                        reason = new { type = "string" },
+                        sessionId = new { type = "string" },
+                        adapterName = new { type = "string" },
+                        model = new { type = "string" },
+                        activeOnly = new { type = "boolean" },
+                        limit = new { type = "integer" }
                     }
                 }
             }
