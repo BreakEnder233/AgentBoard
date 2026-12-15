@@ -66,8 +66,8 @@ public static class McpStdioBridge
         };
         using HttpClient httpClient = new(handler) { Timeout = TimeSpan.FromSeconds(120) };
 
-        SemaphoreSlim stdoutLock = new(1, 1);
-        SemaphoreSlim startupLock = new(1, 1);
+        using SemaphoreSlim stdoutLock = new(1, 1);
+        using SemaphoreSlim startupLock = new(1, 1);
         McpBridgeSessionState sessionState = new();
         ConcurrentDictionary<int, Task> inFlightTasks = new();
         int taskSeq = 0;
@@ -89,54 +89,57 @@ public static class McpStdioBridge
             AutoFlush = true
         };
 
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            string? line = await stdin.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (line is null)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                break;
-            }
+                string? line = await stdin.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                if (line is null)
+                {
+                    break;
+                }
 
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                continue;
-            }
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
 
-            int id = Interlocked.Increment(ref taskSeq);
-            Task worker = ProcessLineAsync(
-                line,
-                httpClient,
-                stdout,
-                stdoutLock,
-                startupLock,
-                sessionState,
-                normalizedBaseUrl,
-                autoStartServer,
-                autoStartRepoPath,
-                userHomePath,
-                () => Volatile.Read(ref handshakeState) == 1,
-                () => Volatile.Write(ref handshakeState, 1),
-                () => Volatile.Write(ref handshakeState, 0),
-                cancellationToken);
+                int id = Interlocked.Increment(ref taskSeq);
+                Task worker = ProcessLineAsync(
+                    line,
+                    httpClient,
+                    stdout,
+                    stdoutLock,
+                    startupLock,
+                    sessionState,
+                    normalizedBaseUrl,
+                    autoStartServer,
+                    autoStartRepoPath,
+                    userHomePath,
+                    () => Volatile.Read(ref handshakeState) == 1,
+                    () => Volatile.Write(ref handshakeState, 1),
+                    () => Volatile.Write(ref handshakeState, 0),
+                    cancellationToken);
 
-            inFlightTasks[id] = worker;
-            _ = worker.ContinueWith(_ => inFlightTasks.TryRemove(id, out Task? _), TaskScheduler.Default);
-        }
-
-        if (!inFlightTasks.IsEmpty)
-        {
-            try
-            {
-                await Task.WhenAll(inFlightTasks.Values).ConfigureAwait(false);
-            }
-            catch
-            {
-                // 退出收尾时忽略已取消任务。
+                inFlightTasks[id] = worker;
+                _ = worker.ContinueWith(_ => inFlightTasks.TryRemove(id, out Task? _), TaskScheduler.Default);
             }
         }
+        finally
+        {
+            if (!inFlightTasks.IsEmpty)
+            {
+                try
+                {
+                    await Task.WhenAll(inFlightTasks.Values).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 退出收尾时忽略已取消任务。
+                }
+            }
+        }
 
-        stdoutLock.Dispose();
-        startupLock.Dispose();
         return 0;
     }
 

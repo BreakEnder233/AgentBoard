@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using Microsoft.Data.Sqlite;
@@ -24,7 +25,7 @@ public sealed class SqliteTagRepository : ITagRepository
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
                 SELECT Id, Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
-                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId
+                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId, DefaultWorkflowInputsJson
                 FROM Tags
                 ORDER BY SortOrder ASC, Id ASC;
                 """;
@@ -45,7 +46,7 @@ public sealed class SqliteTagRepository : ITagRepository
             using SqliteCommand command = connection.CreateCommand();
             command.CommandText = """
                 SELECT Id, Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
-                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId
+                       DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId, DefaultWorkflowInputsJson
                 FROM Tags
                 WHERE Id = $id;
                 """;
@@ -64,10 +65,10 @@ public sealed class SqliteTagRepository : ITagRepository
             command.CommandText = """
                 INSERT INTO Tags (
                     Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
-                    DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId
+                    DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId, DefaultWorkflowInputsJson
                 ) VALUES (
                     $name, $parentId, $color, $description, $defaultModel, $defaultVerifyPreset,
-                    $defaultRequireWalkthrough, $promptHint, $sortOrder, $createdAtUtc, $updatedAtUtc, $defaultWorkflowId
+                    $defaultRequireWalkthrough, $promptHint, $sortOrder, $createdAtUtc, $updatedAtUtc, $defaultWorkflowId, $defaultWorkflowInputsJson
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -96,7 +97,8 @@ public sealed class SqliteTagRepository : ITagRepository
                     PromptHint = $promptHint,
                     SortOrder = $sortOrder,
                     UpdatedAtUtc = $updatedAtUtc,
-                    DefaultWorkflowId = $defaultWorkflowId
+                    DefaultWorkflowId = $defaultWorkflowId,
+                    DefaultWorkflowInputsJson = $defaultWorkflowInputsJson
                 WHERE Id = $id;
                 """;
             command.Parameters.AddWithValue("$id", tag.Id);
@@ -243,6 +245,8 @@ public sealed class SqliteTagRepository : ITagRepository
         command.Parameters.AddWithValue("$createdAtUtc", tag.CreatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$updatedAtUtc", tag.UpdatedAtUtc.ToString("O"));
         command.Parameters.AddWithValue("$defaultWorkflowId", (object?)tag.DefaultWorkflowId ?? DBNull.Value);
+        string? defaultWorkflowInputsJson = tag.DefaultWorkflowInputs is { Count: > 0 } ? JsonSerializer.Serialize(tag.DefaultWorkflowInputs) : null;
+        command.Parameters.AddWithValue("$defaultWorkflowInputsJson", (object?)defaultWorkflowInputsJson ?? DBNull.Value);
     }
 
     private static TagItem ReadTag(SqliteDataReader reader)
@@ -261,7 +265,8 @@ public sealed class SqliteTagRepository : ITagRepository
             SortOrder = reader.GetInt32(9),
             CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(10)),
             UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(11)),
-            DefaultWorkflowId = reader.IsDBNull(12) ? null : reader.GetString(12)
+            DefaultWorkflowId = reader.IsDBNull(12) ? null : reader.GetString(12),
+            DefaultWorkflowInputs = SqliteTaskRepository.ReadStringDictionaryJson(reader, 13)
         };
     }
 }

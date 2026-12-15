@@ -121,6 +121,43 @@ internal static class McpJsonArgReader
         return list;
     }
 
+    public static Dictionary<string, string>? GetStringDictionary(JsonElement element, string propertyName)
+    {
+        if (element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty(propertyName, out JsonElement prop)
+            || prop.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (prop.ValueKind != JsonValueKind.Object)
+        {
+            throw new ArgumentException($"参数 {propertyName} 必须是键值对象（object）。");
+        }
+
+        Dictionary<string, string> dict = new(StringComparer.Ordinal);
+        foreach (JsonProperty entry in prop.EnumerateObject())
+        {
+            string key = entry.Name.Trim();
+            if (string.IsNullOrEmpty(key))
+            {
+                continue;
+            }
+
+            dict[key] = entry.Value.ValueKind switch
+            {
+                JsonValueKind.String => entry.Value.GetString() ?? string.Empty,
+                JsonValueKind.Null => string.Empty,
+                JsonValueKind.True => "true",
+                JsonValueKind.False => "false",
+                JsonValueKind.Number => entry.Value.GetRawText(),
+                _ => entry.Value.GetRawText()
+            };
+        }
+
+        return dict;
+    }
+
     public static TEnum ParseEnum<TEnum>(string? raw, TEnum fallback) where TEnum : struct, Enum
     {
         if (!string.IsNullOrWhiteSpace(raw) && TryParseNormalizedEnum(raw, out TEnum parsed))

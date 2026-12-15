@@ -274,6 +274,9 @@ internal sealed class ScheduledPrecheckApplier
             Enum_ExecutionMode? resolvedExecutionMode = !string.IsNullOrWhiteSpace(resolvedWorkflowId)
                 ? Enum_ExecutionMode.Workflow
                 : (draft.ExecutionMode ?? schedule.ExecutionMode);
+            Dictionary<string, string>? resolvedWorkflowInputs = resolvedExecutionMode == Enum_ExecutionMode.Workflow
+                ? TaskBoardService.MergeWorkflowInputs(schedule.WorkflowInputs, draft.WorkflowInputs)
+                : null;
 
             TaskItem created = _boardService.CreateTask(new CreateTaskRequest
             {
@@ -288,6 +291,7 @@ internal sealed class ScheduledPrecheckApplier
                     : schedule.Priority,
                 ExecutionMode = resolvedExecutionMode,
                 WorkflowId = resolvedWorkflowId,
+                WorkflowInputs = resolvedWorkflowInputs,
                 AutoMerge = draft.AutoMerge ?? schedule.AutoMerge,
                 AdapterName = !string.IsNullOrWhiteSpace(draft.AdapterName) ? draft.AdapterName.Trim() : schedule.AdapterName,
                 Model = !string.IsNullOrWhiteSpace(draft.Model) ? draft.Model.Trim() : schedule.Model,

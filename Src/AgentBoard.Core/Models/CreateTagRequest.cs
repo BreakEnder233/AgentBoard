@@ -12,6 +12,7 @@ public sealed class CreateTagRequest
     public string? DefaultVerifyPreset { get; set; }
     public bool? DefaultRequireWalkthrough { get; set; }
     public string? DefaultWorkflowId { get; set; }
+    public Dictionary<string, string>? DefaultWorkflowInputs { get; set; }
     public string? PromptHint { get; set; }
     public int SortOrder { get; set; }
 }

@@ -181,7 +181,7 @@ public sealed class TaskDeliveryGateService
         WorkflowAdvanceRequest request,
         CancellationToken cancellationToken)
     {
-        if (step.GovernanceBridge == WorkflowGovernanceBridge.None)
+        if (!WorkflowGuardEvaluator.IsGovernanceBridgeEnabled(step, composedPrompt.TemplateContext))
         {
             return new WorkflowGovernanceBridgeOutcome();
         }

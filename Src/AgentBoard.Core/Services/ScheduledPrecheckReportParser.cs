@@ -164,7 +164,8 @@ public static class ScheduledPrecheckReportParser
             !TryReadOptionalInt(item, "priority", index, out int? priority, out errorMessage) ||
             !TryReadOptionalBool(item, "autoMerge", index, out bool? autoMerge, out errorMessage) ||
             !TryReadOptionalBool(item, "publishImmediately", index, out bool? publishImmediately, out errorMessage) ||
-            !TryReadOptionalTagIds(item, index, out List<long>? tagIds, out errorMessage))
+            !TryReadOptionalTagIds(item, index, out List<long>? tagIds, out errorMessage) ||
+            !TryReadOptionalStringDictionary(item, "workflowInputs", index, out Dictionary<string, string>? workflowInputs, out errorMessage))
         {
             return false;
         }
@@ -182,6 +183,7 @@ public static class ScheduledPrecheckReportParser
             Model = model,
             ExecutionMode = executionMode,
             WorkflowId = workflowId,
+            WorkflowInputs = workflowInputs,
             Priority = priority,
             VerifyPreset = verifyPreset,
             AutoMerge = autoMerge,
@@ -189,6 +191,50 @@ public static class ScheduledPrecheckReportParser
             PublishImmediately = publishImmediately,
             TagIds = tagIds
         };
+        return true;
+    }
+
+    private static bool TryReadOptionalStringDictionary(
+        JsonElement obj,
+        string propertyName,
+        int index,
+        out Dictionary<string, string>? value,
+        out string? errorMessage)
+    {
+        value = null;
+        errorMessage = null;
+        if (!obj.TryGetProperty(propertyName, out JsonElement prop) || prop.ValueKind == JsonValueKind.Null)
+        {
+            return true;
+        }
+
+        if (prop.ValueKind != JsonValueKind.Object)
+        {
+            errorMessage = $"协议字段 tasks[{index}].{propertyName} 必须是 JSON 对象。";
+            return false;
+        }
+
+        Dictionary<string, string> dict = new(StringComparer.Ordinal);
+        foreach (JsonProperty entry in prop.EnumerateObject())
+        {
+            string key = entry.Name.Trim();
+            if (string.IsNullOrEmpty(key))
+            {
+                continue;
+            }
+
+            dict[key] = entry.Value.ValueKind switch
+            {
+                JsonValueKind.String => entry.Value.GetString() ?? string.Empty,
+                JsonValueKind.Null => string.Empty,
+                JsonValueKind.True => "true",
+                JsonValueKind.False => "false",
+                JsonValueKind.Number => entry.Value.GetRawText(),
+                _ => entry.Value.GetRawText()
+            };
+        }
+
+        value = dict.Count > 0 ? dict : null;
         return true;
     }
 

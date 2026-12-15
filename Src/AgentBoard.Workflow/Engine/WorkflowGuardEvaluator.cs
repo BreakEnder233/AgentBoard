@@ -40,8 +40,29 @@ public static partial class WorkflowGuardEvaluator
     private static readonly string[] DefaultPassValues = ["pass", "passed", "consensus", "approved", "ok", "true"];
     private static readonly string[] DefaultFailValues = ["fail", "failed", "needs_changes", "rejected", "error", "false"];
 
-    [GeneratedRegex(@"^\s*(?:<!--\s*)?(?:\*\*)?(?<key>[A-Za-z0-9_-]+)(?:\*\*)?\s*[:=]\s*(?<val>[A-Za-z0-9_-]+)(?:\s*-->)?\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^\s*(?:<!--\s*)?(?:[-*+]\s+|>\s+|#{1,6}\s+)?(?:\*{1,2}|_{1,2}|`)?(?<key>[A-Za-z0-9_-]+)(?:\*{1,2}|_{1,2}|`)?\s*[:=]\s*(?:\*{1,2}|_{1,2})?\s*(?:\*{1,2}|_{1,2}|`|""|')?(?<val>[A-Za-z0-9_-]+)(?:\*{1,2}|_{1,2}|`|""|')?(?:\s*-->)?\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
     private static partial Regex VerdictLineRegex();
+
+    public static bool IsGovernanceBridgeEnabled(CompiledWorkflowStep step, WorkflowTemplateContext context)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (step.GovernanceBridge == WorkflowGovernanceBridge.None)
+        {
+            return false;
+        }
+
+        if (step.GovernanceBridgeEnabled is null)
+        {
+            return true;
+        }
+
+        string rendered = WorkflowTemplateRenderer.Render(step.GovernanceBridgeEnabled, context).Trim();
+        return !string.IsNullOrEmpty(rendered)
+            && !string.Equals(rendered, "false", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(rendered, "0", StringComparison.Ordinal);
+    }
 
     public static IReadOnlyList<WorkflowDiagnostic> ValidateCarrierCompatibility(
         CompiledWorkflowGraph graph,
@@ -255,6 +276,15 @@ public static partial class WorkflowGuardEvaluator
                     FailureCode: "ARTIFACT_SANDBOX_VIOLATION");
             }
 
+            if (!WorkflowLibraryStore.EnsureNoSymlinkEscape(context.StorageDirPath, resolvedArtifactPath, out string? symlinkError))
+            {
+                return new WorkflowCheckResult(
+                    false,
+                    "fail",
+                    symlinkError ?? $"产物路径 '{renderedRelPath}' 包含越出运行存储目录的符号链接或目录联接。",
+                    FailureCode: "ARTIFACT_SANDBOX_VIOLATION");
+            }
+
             if (!File.Exists(resolvedArtifactPath))
             {
                 return new WorkflowCheckResult(
@@ -263,6 +293,17 @@ public static partial class WorkflowGuardEvaluator
                     $"必需产物文件不存在：'{renderedRelPath}'。",
                     resolvedArtifactPath,
                     FailureCode: "ARTIFACT_NOT_FOUND");
+            }
+
+            FileInfo artifactInfo = new(resolvedArtifactPath);
+            if (artifactInfo.Length > WorkflowLimits.MaxCheckArtifactBytes)
+            {
+                return new WorkflowCheckResult(
+                    false,
+                    "fail",
+                    $"产物文件 '{renderedRelPath}' 体积（{artifactInfo.Length} 字节）超过 {WorkflowLimits.MaxCheckArtifactBytes} 字节上限。",
+                    resolvedArtifactPath,
+                    FailureCode: "ARTIFACT_TOO_LARGE");
             }
 
             artifactContent = File.ReadAllText(resolvedArtifactPath, Encoding.UTF8);
@@ -367,19 +408,70 @@ public static partial class WorkflowGuardEvaluator
             }
         }
 
-        // 2. Line-by-line scan (supports YAML frontmatter, "Verdict: PASS", "**Verdict**: NEEDS_CHANGES", "<!-- verdict: pass -->")
-        using StringReader reader = new(content);
-        string? line;
-        while ((line = reader.ReadLine()) is not null)
+        // 2. Prioritize YAML frontmatter if present at top of document
+        List<string> lines = [];
+        using (StringReader reader = new(content))
         {
-            Match match = VerdictLineRegex().Match(line);
-            if (match.Success && string.Equals(match.Groups["key"].Value, fieldName, StringComparison.OrdinalIgnoreCase))
+            string? rawLine;
+            while ((rawLine = reader.ReadLine()) is not null)
             {
-                return match.Groups["val"].Value;
+                lines.Add(rawLine);
             }
         }
 
-        return null;
+        int firstNonEmpty = 0;
+        while (firstNonEmpty < lines.Count && string.IsNullOrWhiteSpace(lines[firstNonEmpty]))
+        {
+            firstNonEmpty++;
+        }
+
+        int bodyStart = 0;
+        if (firstNonEmpty < lines.Count && string.Equals(lines[firstNonEmpty].Trim(), "---", StringComparison.Ordinal))
+        {
+            for (int i = firstNonEmpty + 1; i < lines.Count; i++)
+            {
+                string fmTrim = lines[i].Trim();
+                if (string.Equals(fmTrim, "---", StringComparison.Ordinal) || string.Equals(fmTrim, "...", StringComparison.Ordinal))
+                {
+                    bodyStart = i + 1;
+                    break;
+                }
+
+                Match fmMatch = VerdictLineRegex().Match(lines[i]);
+                if (fmMatch.Success && string.Equals(fmMatch.Groups["key"].Value, fieldName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return fmMatch.Groups["val"].Value;
+                }
+            }
+        }
+
+        // 3. Scan body lines and return the LAST explicit verdict line (preferring lines outside fenced code blocks)
+        string? lastOutsideFence = null;
+        string? lastAny = null;
+        bool inCodeFence = false;
+        for (int i = bodyStart; i < lines.Count; i++)
+        {
+            string line = lines[i];
+            string trimmedLine = line.TrimStart();
+            if (trimmedLine.StartsWith("```", StringComparison.Ordinal) || trimmedLine.StartsWith("~~~", StringComparison.Ordinal))
+            {
+                inCodeFence = !inCodeFence;
+                continue;
+            }
+
+            Match match = VerdictLineRegex().Match(line);
+            if (match.Success && string.Equals(match.Groups["key"].Value, fieldName, StringComparison.OrdinalIgnoreCase))
+            {
+                string val = match.Groups["val"].Value;
+                lastAny = val;
+                if (!inCodeFence)
+                {
+                    lastOutsideFence = val;
+                }
+            }
+        }
+
+        return lastOutsideFence ?? lastAny;
     }
 
     internal static bool EvaluateSafeBooleanExpression(string expression)

@@ -218,7 +218,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             TestQueueService,
             MergeProgressTracker,
             performancePlanService,
-            VcsProvider);
+            VcsProvider,
+            WorkflowCoordinator.StateProbe);
 
         Coordinator = new TaskExecutionCoordinator(
             BoardService,
@@ -428,6 +429,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         {
             worker.Dispose();
         }
+
+        Coordinator.Dispose();
+        WorkflowCoordinator.Dispose();
 
         try
         {

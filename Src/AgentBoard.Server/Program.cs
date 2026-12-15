@@ -359,6 +359,10 @@ builder.Services.AddSingleton(sp =>
     repoManager.AttachSessionLocalWorkflowService(service);
     return service;
 });
+builder.Services.AddSingleton<BoardMcpWorkflowHandler>(sp => new BoardMcpWorkflowHandler(
+    sp.GetRequiredService<BoardRepositoryManager>(),
+    sp.GetRequiredService<SessionLocalWorkflowService>(),
+    logger: sp.GetRequiredService<ILogger<BoardMcpWorkflowHandler>>()));
 builder.Services.AddSingleton<UpdateService>();
 builder.Services.AddSingleton<ServerLifecycleService>();
 builder.Services.AddSingleton<MultiRepoMcpDispatcher>();

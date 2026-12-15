@@ -108,7 +108,8 @@ public sealed class BoardMcpToolDispatcher
             testQueueService,
             mergeProgressTracker,
             performancePlanService,
-            vcsProvider);
+            vcsProvider,
+            coordinator.WorkflowStateProbe);
         _collabHandler = new BoardMcpCollaborationHandler(
             boardService,
             coordinator,
@@ -506,6 +507,7 @@ public sealed class BoardMcpToolDispatcher
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
                 item.WorkflowId,
+                item.WorkflowInputs,
                 item.WorkflowRunId,
                 item.AutoMerge,
                 item.RequireWalkthrough,
@@ -536,7 +538,9 @@ public sealed class BoardMcpToolDispatcher
         {
             try
             {
-                openHint = _adapterRegistry.Resolve(detail.Task.AdapterName).BuildSessionOpenHint(detail.Task.SessionId);
+                openHint = _adapterRegistry
+                    .Resolve(TaskBoardService.ResolveCurrentSessionAdapter(detail.Task))
+                    .BuildSessionOpenHint(detail.Task.SessionId);
             }
             catch
             {
@@ -674,6 +678,8 @@ public sealed class BoardMcpToolDispatcher
             ExecutionMode = parsedMode,
             WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
             ClearWorkflowId = McpJsonArgReader.GetBool(args, "clearWorkflowId") ?? false,
+            WorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "workflowInputs"),
+            ClearWorkflowInputs = McpJsonArgReader.GetBool(args, "clearWorkflowInputs") ?? false,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             WalkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath"),
@@ -703,6 +709,7 @@ public sealed class BoardMcpToolDispatcher
             status = updated.Status.ToString(),
             executionMode = updated.ExecutionMode.ToString(),
             updated.WorkflowId,
+            updated.WorkflowInputs,
             updated.WorkflowRunId,
             updated.Priority,
             updated.AdapterName,
@@ -735,6 +742,8 @@ public sealed class BoardMcpToolDispatcher
             ExecutionMode = parsedMode,
             WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
             ClearWorkflowId = McpJsonArgReader.GetBool(args, "clearWorkflowId") ?? false,
+            WorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "workflowInputs"),
+            ClearWorkflowInputs = McpJsonArgReader.GetBool(args, "clearWorkflowInputs") ?? false,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
@@ -760,6 +769,7 @@ public sealed class BoardMcpToolDispatcher
     private async Task<object> HandleCompleteTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        EnsureNotWorkflowManagedForMcp(taskId, "board_complete_task");
         string? commitHash = McpJsonArgReader.GetString(args, "commitHash");
         string? summary = McpJsonArgReader.GetString(args, "summary");
         string? walkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath");
@@ -796,6 +806,7 @@ public sealed class BoardMcpToolDispatcher
                 McpJsonArgReader.GetString(args, "executionMode"),
                 "executionMode"),
             WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
+            WorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "workflowInputs"),
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             RequireWalkthrough = McpJsonArgReader.GetBool(args, "requireWalkthrough"),
             DependencyIds = McpJsonArgReader.GetLongList(args, "dependencyIds"),
@@ -821,6 +832,7 @@ public sealed class BoardMcpToolDispatcher
             status = created.Status.ToString(),
             executionMode = created.ExecutionMode.ToString(),
             created.WorkflowId,
+            created.WorkflowInputs,
             created.WorkflowRunId,
             created.AutoMerge,
             created.RequireWalkthrough,
@@ -859,6 +871,7 @@ public sealed class BoardMcpToolDispatcher
                     McpJsonArgReader.GetString(itemEl, "executionMode"),
                     "executionMode"),
                 WorkflowId = McpJsonArgReader.GetString(itemEl, "workflowId"),
+                WorkflowInputs = McpJsonArgReader.GetStringDictionary(itemEl, "workflowInputs"),
                 AutoMerge = McpJsonArgReader.GetBool(itemEl, "autoMerge"),
                 RequireWalkthrough = McpJsonArgReader.GetBool(itemEl, "requireWalkthrough"),
                 ExistingDependencyIds = McpJsonArgReader.GetLongList(itemEl, "existingDependencyIds"),
@@ -891,6 +904,7 @@ public sealed class BoardMcpToolDispatcher
                 status = item.Status.ToString(),
                 executionMode = item.ExecutionMode.ToString(),
                 item.WorkflowId,
+                item.WorkflowInputs,
                 item.WorkflowRunId,
                 item.AutoMerge,
                 item.RequireWalkthrough,
@@ -927,6 +941,7 @@ public sealed class BoardMcpToolDispatcher
     private object HandleSubmitPlan(JsonElement args)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        EnsureNotWorkflowManagedForMcp(taskId, "board_submit_plan");
         string summary = McpJsonArgReader.RequireString(args, "summary");
         string? planDocPath = McpJsonArgReader.GetString(args, "planDocPath");
         string? planContent = McpJsonArgReader.GetString(args, "planContent");
@@ -998,6 +1013,7 @@ public sealed class BoardMcpToolDispatcher
     private async Task<object> HandleSubmitForMergeAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        EnsureNotWorkflowManagedForMcp(taskId, "board_submit_for_merge");
         string summary = McpJsonArgReader.GetString(args, "summary") ?? string.Empty;
         bool ackMessages = McpJsonArgReader.GetBool(args, "acknowledgeMessages") ?? false;
         bool skipTestCheck = McpJsonArgReader.GetBool(args, "skipTestCheck") ?? false;
@@ -1386,9 +1402,35 @@ public sealed class BoardMcpToolDispatcher
     private object HandleReportBlocked(JsonElement args)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        EnsureNotWorkflowManagedForMcp(taskId, "board_report_blocked");
         string reason = McpJsonArgReader.RequireString(args, "reason");
         TaskItem updated = _boardService.MarkBlockedOrFailed(taskId, reason, isBlockedReport: true);
         return new { updated.Id, status = updated.Status.ToString(), updated.LastError };
+    }
+
+    private void EnsureNotWorkflowManagedForMcp(long taskId, string toolName)
+    {
+        TaskItem? task = _boardService.GetTaskDetail(taskId)?.Task;
+        if (task is null)
+        {
+            return;
+        }
+
+        if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            throw new InvalidOperationException(
+                $"[WORKFLOW_APPROVAL_GATE] 工单 #{taskId} 当前处于工作流人工审批门禁（Waiting/WorkflowApproval），禁止通过 {toolName} 绕过审批。");
+        }
+
+        if (task.ExecutionMode == Enum_ExecutionMode.Workflow
+            && !string.IsNullOrWhiteSpace(task.WorkflowRunId)
+            && (_coordinator.HasWorkflowCoordinator
+                ? _coordinator.HasActiveWorkflowRun(taskId)
+                : !TaskStateMachine.IsTerminal(task.Status)))
+        {
+            throw new InvalidOperationException(
+                $"[WORKFLOW_MANAGED_TASK] 工单 #{taskId} 正由活跃工作流运行 {task.WorkflowRunId} 编排，禁止 AI 直接调用旧生命周期工具 {toolName}；请通过 board_workflow_run(action=\"advance\") 推进。");
+        }
     }
 
     private static TaskFilterQuery? ParseFilterFromArgs(JsonElement args)

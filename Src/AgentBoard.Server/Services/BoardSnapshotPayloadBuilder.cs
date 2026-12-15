@@ -25,6 +25,7 @@ public sealed class BoardSnapshotPayloadBuilder
     private readonly MergeProgressTracker? _mergeProgressTracker;
     private readonly PerformancePlanService? _performancePlanService;
     private readonly IVcsWorkspaceProvider? _vcsProvider;
+    private readonly WorkflowRuntimeStateProbe? _workflowStateProbe;
 
     public BoardSnapshotPayloadBuilder(
         TaskBoardService boardService,
@@ -36,7 +37,8 @@ public sealed class BoardSnapshotPayloadBuilder
         TestExecutionQueueService? testQueueService = null,
         MergeProgressTracker? mergeProgressTracker = null,
         PerformancePlanService? performancePlanService = null,
-        IVcsWorkspaceProvider? vcsProvider = null)
+        IVcsWorkspaceProvider? vcsProvider = null,
+        WorkflowRuntimeStateProbe? workflowStateProbe = null)
     {
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
@@ -48,6 +50,7 @@ public sealed class BoardSnapshotPayloadBuilder
         _mergeProgressTracker = mergeProgressTracker;
         _performancePlanService = performancePlanService;
         _vcsProvider = vcsProvider;
+        _workflowStateProbe = workflowStateProbe;
     }
 
     public object Build(
@@ -75,6 +78,7 @@ public sealed class BoardSnapshotPayloadBuilder
             connectedCollabWaiterTaskIds = _collabWaitHub?.GetConnectedCallerTaskIds().ToList() ?? [],
             connectedMergeWaiterTaskIds = _mergeWaitHub?.GetConnectedTaskIds().ToList() ?? [],
             pendingMergeRetryTaskIds = _mergeWaitHub?.GetPendingRetryTaskIds().ToList() ?? [],
+            workflowRunStatusByTaskId = _workflowStateProbe?.BuildRunStatusMap(snapshot.Tasks) ?? new Dictionary<long, string>(),
             testQueue,
             mergeQueue,
             performancePlan,
@@ -126,6 +130,7 @@ public sealed class BoardSnapshotPayloadBuilder
             connectedCollabWaiterTaskIds = Array.Empty<long>(),
             connectedMergeWaiterTaskIds = Array.Empty<long>(),
             pendingMergeRetryTaskIds = Array.Empty<long>(),
+            workflowRunStatusByTaskId = new Dictionary<long, string>(),
             testQueue = (TestQueueSnapshot?)null,
             mergeQueue = (MergeQueueSnapshot?)null,
             performancePlan,

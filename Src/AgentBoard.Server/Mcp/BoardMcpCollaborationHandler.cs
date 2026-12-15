@@ -68,6 +68,7 @@ internal sealed class BoardMcpCollaborationHandler
                 DefaultVerifyPreset = McpJsonArgReader.GetString(args, "defaultVerifyPreset"),
                 DefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "defaultRequireWalkthrough"),
                 DefaultWorkflowId = McpJsonArgReader.GetString(args, "defaultWorkflowId"),
+                DefaultWorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "defaultWorkflowInputs"),
                 PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
                 SortOrder = McpJsonArgReader.GetInt(args, "sortOrder") ?? 0
             }),
@@ -86,6 +87,8 @@ internal sealed class BoardMcpCollaborationHandler
                 ClearDefaultRequireWalkthrough = McpJsonArgReader.GetBool(args, "clearDefaultRequireWalkthrough") ?? false,
                 DefaultWorkflowId = McpJsonArgReader.GetString(args, "defaultWorkflowId"),
                 ClearDefaultWorkflowId = McpJsonArgReader.GetBool(args, "clearDefaultWorkflowId") ?? false,
+                DefaultWorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "defaultWorkflowInputs"),
+                ClearDefaultWorkflowInputs = McpJsonArgReader.GetBool(args, "clearDefaultWorkflowInputs") ?? false,
                 PromptHint = McpJsonArgReader.GetString(args, "promptHint"),
                 ClearPromptHint = McpJsonArgReader.GetBool(args, "clearPromptHint") ?? false,
                 SortOrder = McpJsonArgReader.GetInt(args, "sortOrder")
@@ -375,6 +378,7 @@ internal sealed class BoardMcpCollaborationHandler
                     McpJsonArgReader.GetString(args, "executionMode"),
                     "executionMode"),
                 WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
+                WorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "workflowInputs"),
                 AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
                 AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
                 Model = McpJsonArgReader.GetString(args, "model"),
@@ -425,6 +429,8 @@ internal sealed class BoardMcpCollaborationHandler
             ExecutionMode = parsedMode,
             WorkflowId = McpJsonArgReader.GetString(args, "workflowId"),
             ClearWorkflowId = McpJsonArgReader.GetBool(args, "clearWorkflowId") ?? false,
+            WorkflowInputs = McpJsonArgReader.GetStringDictionary(args, "workflowInputs"),
+            ClearWorkflowInputs = McpJsonArgReader.GetBool(args, "clearWorkflowInputs") ?? false,
             AutoMerge = McpJsonArgReader.GetBool(args, "autoMerge"),
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),

@@ -382,6 +382,7 @@ public sealed class TaskBoardService
                         Priority = spec.Priority,
                         ExecutionMode = spec.ExecutionMode,
                         WorkflowId = spec.WorkflowId,
+                        WorkflowInputs = spec.WorkflowInputs,
                         AutoMerge = spec.AutoMerge,
                         RequireWalkthrough = spec.RequireWalkthrough,
                         AdapterName = spec.AdapterName,
@@ -499,6 +500,11 @@ public sealed class TaskBoardService
                     ResolveUpdatedExecutionModeAndWorkflowId(task, request.ExecutionMode, request.WorkflowId, request.ClearWorkflowId);
                 task.ExecutionMode = nextExecutionMode;
                 task.WorkflowId = nextWorkflowId;
+            }
+
+            if (request.ClearWorkflowInputs || request.WorkflowInputs is not null || task.ExecutionMode != Enum_ExecutionMode.Workflow)
+            {
+                task.WorkflowInputs = ResolveUpdatedWorkflowInputs(task, task.ExecutionMode, request.WorkflowInputs, request.ClearWorkflowInputs);
             }
 
             if (request.AutoMerge.HasValue)
@@ -749,6 +755,8 @@ public sealed class TaskBoardService
             || request.ExecutionMode.HasValue
             || request.ClearWorkflowId
             || request.WorkflowId is not null
+            || request.ClearWorkflowInputs
+            || request.WorkflowInputs is not null
             || request.AutoMerge.HasValue
             || request.RequireWalkthrough.HasValue
             || request.UseDefaultModel
@@ -840,6 +848,13 @@ public sealed class TaskBoardService
                             request.WorkflowId,
                             request.ClearWorkflowId);
                     }
+
+                    bool workflowInputsTouched = request.ClearWorkflowInputs
+                        || request.WorkflowInputs is not null
+                        || nextExecutionMode != Enum_ExecutionMode.Workflow;
+                    Dictionary<string, string>? nextWorkflowInputs = workflowInputsTouched
+                        ? ResolveUpdatedWorkflowInputs(task, nextExecutionMode, request.WorkflowInputs, request.ClearWorkflowInputs)
+                        : task.WorkflowInputs;
 
                     // 先校验所有可能失败的约束，确保单个工单要么全部成功要么完全回滚
                     long? nextParentId = task.ParentTaskId;
@@ -937,6 +952,10 @@ public sealed class TaskBoardService
                     {
                         task.ExecutionMode = nextExecutionMode;
                         task.WorkflowId = nextWorkflowId;
+                    }
+                    if (workflowInputsTouched)
+                    {
+                        task.WorkflowInputs = nextWorkflowInputs;
                     }
                     if (request.AutoMerge.HasValue)
                     {
@@ -1963,6 +1982,13 @@ public sealed class TaskBoardService
         IReadOnlyList<string>? proposedScopes = null,
         string? submittedBySessionId = null)
     {
+        lock (_mutationLock)
+        {
+            TaskItem preCheck = RequireTask(taskId);
+            EnsureNotWorkflowApprovalWaiting(preCheck, "提交方案");
+            EnsureNotActiveWorkflowLegacyLifecycle(preCheck, "提交方案");
+        }
+
         string? resolvedPlanPath = string.IsNullOrWhiteSpace(planDocPath) ? null : planDocPath.Trim();
         if (!string.IsNullOrWhiteSpace(planContent))
         {
@@ -1985,6 +2011,8 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            EnsureNotWorkflowApprovalWaiting(task, "提交方案");
+            EnsureNotActiveWorkflowLegacyLifecycle(task, "提交方案");
             if (!TaskStateMachine.CanSubmitPlan(task.Status))
             {
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能提交方案。");
@@ -2134,7 +2162,8 @@ public sealed class TaskBoardService
         long taskId,
         string? completionSummary,
         string? walkthroughDocPath = null,
-        string? walkthroughContent = null)
+        string? walkthroughContent = null,
+        bool allowWorkflowEngineCaller = false)
     {
         string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
 
@@ -2142,6 +2171,11 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            EnsureNotWorkflowApprovalWaiting(task, "提交合并");
+            if (!allowWorkflowEngineCaller)
+            {
+                EnsureNotActiveWorkflowLegacyLifecycle(task, "提交合并");
+            }
             if (!TaskStateMachine.CanSubmitForMerge(task.Status))
             {
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能提交合并。");
@@ -2181,7 +2215,8 @@ public sealed class TaskBoardService
         string? completionSummary,
         string? walkthroughDocPath = null,
         string? walkthroughContent = null,
-        IEnumerable<string>? changedFiles = null)
+        IEnumerable<string>? changedFiles = null,
+        bool allowWorkflowEngineCaller = false)
     {
         string? validatedWalkthroughPath = PrepareAndValidateWalkthroughForClosure(taskId, walkthroughDocPath, walkthroughContent);
         List<string>? normalizedChangedFiles = NormalizeChangedFiles(changedFiles);
@@ -2192,6 +2227,11 @@ public sealed class TaskBoardService
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             TaskItem task = RequireTask(taskById, taskId);
+            EnsureNotWorkflowApprovalWaiting(task, "分支交付");
+            if (!allowWorkflowEngineCaller)
+            {
+                EnsureNotActiveWorkflowLegacyLifecycle(task, "分支交付");
+            }
             if (!TaskStateMachine.CanSubmitForMerge(task.Status))
             {
                 throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，不能标记分支交付完成。");
@@ -2586,6 +2626,7 @@ public sealed class TaskBoardService
         lock (_mutationLock)
         {
             TaskItem task = RequireTask(taskId);
+            EnsureNotWorkflowApprovalWaiting(task, isBlockedReport ? "上报阻塞" : "标记失败");
             DateTimeOffset now = DateTimeOffset.UtcNow;
             task.Status = Enum_TaskStatus.Failed;
             task.LastError = reason.Trim();
@@ -2745,6 +2786,7 @@ public sealed class TaskBoardService
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             TaskItem task = RequireTask(taskById, taskId);
+            EnsureNotWorkflowApprovalWaiting(task, "手动标记完成");
 
             if (!TaskStateMachine.CanMarkCompletedManually(task.Status))
             {
@@ -3149,6 +3191,7 @@ public sealed class TaskBoardService
             IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
             Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
             TaskItem task = RequireTask(taskById, taskId);
+            EnsureNotWorkflowApprovalWaiting(task, "回退排队");
             if (TaskStateMachine.IsTerminal(task.Status))
             {
                 return task;
@@ -3336,12 +3379,15 @@ public sealed class TaskBoardService
 
         List<long> distinctTags = request.TagIds.Distinct().ToList();
         _tagService?.EnsureTagsExist(distinctTags);
-        (string? inheritedModel, string? inheritedPreset, string? inheritedWorkflowId) = _tagService is not null
+        (string? inheritedModel, string? inheritedPreset, string? inheritedWorkflowId, Dictionary<string, string>? inheritedWorkflowInputs) = _tagService is not null
             ? _tagService.ResolveInheritedDefaults(distinctTags)
-            : (null, null, null);
+            : (null, null, null, null);
 
         (Enum_ExecutionMode resolvedExecutionMode, string? resolvedWorkflowId) =
             ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, inheritedWorkflowId);
+        Dictionary<string, string>? resolvedWorkflowInputs = resolvedExecutionMode == Enum_ExecutionMode.Workflow
+            ? MergeWorkflowInputs(inheritedWorkflowInputs, request.WorkflowInputs)
+            : null;
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         Enum_TaskStatus initialStatus = request.PublishImmediately
@@ -3391,6 +3437,7 @@ public sealed class TaskBoardService
             Priority = request.Priority,
             ExecutionMode = resolvedExecutionMode,
             WorkflowId = resolvedWorkflowId,
+            WorkflowInputs = resolvedWorkflowInputs,
             Status = initialStatus,
             AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
             RequireWalkthrough = resolvedRequireWalkthrough,
@@ -3421,6 +3468,13 @@ public sealed class TaskBoardService
         });
 
         return item;
+    }
+
+    public void UnlockEligibleDependentsInTransaction(DateTimeOffset now)
+    {
+        IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+        Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+        UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
     }
 
     private void UnlockEligibleDependentsUnderLock(
@@ -3519,6 +3573,142 @@ public sealed class TaskBoardService
     public static string? NormalizeOptionalWorkflowId(string? workflowId)
     {
         return string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
+    }
+
+    public static Dictionary<string, string>? NormalizeWorkflowInputs(IReadOnlyDictionary<string, string>? inputs)
+    {
+        if (inputs is null || inputs.Count == 0)
+        {
+            return null;
+        }
+
+        Dictionary<string, string> normalized = new(StringComparer.Ordinal);
+        foreach ((string key, string value) in inputs)
+        {
+            string trimmedKey = key?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(trimmedKey))
+            {
+                normalized[trimmedKey] = value ?? string.Empty;
+            }
+        }
+
+        return normalized.Count > 0 ? normalized : null;
+    }
+
+    public static Dictionary<string, string>? MergeWorkflowInputs(
+        IReadOnlyDictionary<string, string>? inherited,
+        IReadOnlyDictionary<string, string>? explicitInputs)
+    {
+        Dictionary<string, string> merged = new(StringComparer.Ordinal);
+        if (inherited is { Count: > 0 })
+        {
+            foreach ((string key, string value) in inherited)
+            {
+                string trimmedKey = key?.Trim() ?? string.Empty;
+                if (!string.IsNullOrEmpty(trimmedKey))
+                {
+                    merged[trimmedKey] = value ?? string.Empty;
+                }
+            }
+        }
+
+        if (explicitInputs is { Count: > 0 })
+        {
+            foreach ((string key, string value) in explicitInputs)
+            {
+                string trimmedKey = key?.Trim() ?? string.Empty;
+                if (!string.IsNullOrEmpty(trimmedKey))
+                {
+                    merged[trimmedKey] = value ?? string.Empty;
+                }
+            }
+        }
+
+        return merged.Count > 0 ? merged : null;
+    }
+
+    public static bool AreWorkflowInputsEqual(
+        IReadOnlyDictionary<string, string>? left,
+        IReadOnlyDictionary<string, string>? right)
+    {
+        int leftCount = left?.Count ?? 0;
+        int rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+        {
+            return false;
+        }
+
+        if (leftCount == 0)
+        {
+            return true;
+        }
+
+        foreach ((string key, string value) in left!)
+        {
+            if (!right!.TryGetValue(key, out string? otherVal) || !string.Equals(value, otherVal, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void EnsureNotWorkflowApprovalWaiting(TaskItem task, string actionDescription)
+    {
+        if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.WorkflowApproval)
+        {
+            throw new InvalidOperationException(
+                $"工单 #{task.Id} 当前处于工作流人工审批门禁（Waiting/WorkflowApproval），禁止通过「{actionDescription}」绕过审批。");
+        }
+    }
+
+    private static void EnsureNotActiveWorkflowLegacyLifecycle(TaskItem task, string actionDescription)
+    {
+        if (task.ExecutionMode == Enum_ExecutionMode.Workflow && !string.IsNullOrWhiteSpace(task.WorkflowRunId))
+        {
+            throw new InvalidOperationException(
+                $"工单 #{task.Id} 正由活跃工作流运行 {task.WorkflowRunId} 编排，禁止直接调用旧生命周期操作「{actionDescription}」。");
+        }
+    }
+
+    private static Dictionary<string, string>? ResolveUpdatedWorkflowInputs(
+        TaskItem task,
+        Enum_ExecutionMode nextMode,
+        IReadOnlyDictionary<string, string>? requestedInputs,
+        bool clearWorkflowInputs)
+    {
+        bool inputsSpecified = clearWorkflowInputs || requestedInputs is not null;
+        Dictionary<string, string>? nextInputs = clearWorkflowInputs
+            ? null
+            : requestedInputs is not null
+                ? NormalizeWorkflowInputs(requestedInputs)
+                : task.WorkflowInputs;
+
+        if (nextMode != Enum_ExecutionMode.Workflow)
+        {
+            if (!inputsSpecified)
+            {
+                nextInputs = null;
+            }
+            else if (nextInputs is { Count: > 0 })
+            {
+                throw new ArgumentException($"非 Workflow 执行模式（{nextMode}）不能设置 WorkflowInputs。");
+            }
+        }
+
+        bool inputsActuallyChanged = !AreWorkflowInputsEqual(nextInputs, task.WorkflowInputs);
+        bool isPreExecution = task.Status is Enum_TaskStatus.Draft or Enum_TaskStatus.Blocked or Enum_TaskStatus.Queued;
+        bool isWorkflowRunLocked = !string.IsNullOrWhiteSpace(task.WorkflowRunId);
+        if ((!isPreExecution || isWorkflowRunLocked) && inputsActuallyChanged)
+        {
+            string lockReason = isWorkflowRunLocked
+                ? $"已绑定活跃工作流运行 {task.WorkflowRunId}"
+                : $"已进入执行阶段（{task.Status}）";
+            throw new InvalidOperationException($"工单 #{task.Id} {lockReason}，禁止修改 WorkflowInputs。");
+        }
+
+        return nextInputs;
     }
 
     public static (Enum_ExecutionMode ExecutionMode, string? WorkflowId) ResolveExecutionModeAndWorkflowId(
@@ -3685,7 +3875,7 @@ public sealed class TaskBoardService
             : Enum_TaskStatus.Blocked;
     }
 
-    private static bool AreTaskPrerequisitesSatisfied(
+    public static bool AreTaskPrerequisitesSatisfied(
         TaskItem task,
         IReadOnlyList<TaskItem> allTasks,
         Dictionary<long, TaskItem> taskById)

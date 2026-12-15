@@ -493,6 +493,7 @@ public static class TaskPromptBuilder
         sb.AppendLine();
         sb.AppendLine("## 工作流执行与工作区边界");
         bool isReadOnlyStep = string.Equals(workspaceMode, "read_only", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(workspaceMode, "readonly", StringComparison.OrdinalIgnoreCase) ||
                               string.IsNullOrWhiteSpace(worktreePath);
         if (isReadOnlyStep)
         {

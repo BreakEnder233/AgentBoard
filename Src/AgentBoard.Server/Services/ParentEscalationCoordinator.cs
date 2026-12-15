@@ -58,6 +58,7 @@ public sealed class ParentEscalationCoordinator
         }
 
         _recentDispatches[dedupeKey] = now;
+        PruneExpiredRecentDispatches(now);
         _ = Task.Run(async () =>
         {
             try
@@ -137,6 +138,7 @@ public sealed class ParentEscalationCoordinator
         }
 
         _recentDispatches[dedupeKey] = now;
+        PruneExpiredRecentDispatches(now);
         _ = Task.Run(async () =>
         {
             try
@@ -152,6 +154,27 @@ public sealed class ParentEscalationCoordinator
                     message.Id);
             }
         });
+    }
+
+    private void PruneExpiredRecentDispatches(DateTimeOffset now)
+    {
+        if (_recentDispatches.Count < 128)
+        {
+            return;
+        }
+
+        foreach ((string key, DateTimeOffset ts) in _recentDispatches)
+        {
+            if (now - ts >= DedupeWindow)
+            {
+                _recentDispatches.TryRemove(key, out _);
+            }
+        }
+
+        if (_recentDispatches.Count >= 512)
+        {
+            _recentDispatches.Clear();
+        }
     }
 
     public async Task<bool> TryHandleOfflineMessageWakeAsync(

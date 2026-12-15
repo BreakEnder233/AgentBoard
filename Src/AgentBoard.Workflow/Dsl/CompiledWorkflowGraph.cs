@@ -487,6 +487,7 @@ public sealed class CompiledWorkflowStep
     public string? Prompt { get; set; }
     public WorkflowEvidenceKind EvidenceKind { get; set; } = WorkflowEvidenceKind.None;
     public WorkflowGovernanceBridge GovernanceBridge { get; set; } = WorkflowGovernanceBridge.None;
+    public string? GovernanceBridgeEnabled { get; set; }
     public bool PreserveProposedScopes { get; set; }
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
     public string? Next { get; set; }

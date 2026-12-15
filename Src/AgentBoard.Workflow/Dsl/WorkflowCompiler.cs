@@ -55,6 +55,13 @@ public sealed class WorkflowCompiler
         }
 
         WorkflowDefinition rootDef = parseResult.Definition;
+        if (rootDef.SchemaVersion != 1)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "UNSUPPORTED_SCHEMA_VERSION",
+                $"不支持的 schemaVersion '{rootDef.SchemaVersion}'，当前仅支持 schemaVersion: 1。"));
+        }
+
         if (string.IsNullOrWhiteSpace(rootDef.Id))
         {
             rootDef.Id = rootDocument.BareId;
@@ -332,6 +339,10 @@ public sealed class WorkflowCompiler
             return (null, false, null);
         }
 
+        string? rewrittenDefaultVerifyPreset = def.Defaults?.VerifyPreset is not null
+            ? ValidateAndRewriteTemplate(def.Defaults.VerifyPreset, def, instancePrefix, localStepIds, scopeLabel, diagnostics)
+            : null;
+
         // Now flatten all local concrete steps and child subflows in declaration order
         List<string> domainStepIds = [];
         foreach (WorkflowStepDefinition step in def.Steps)
@@ -397,6 +408,7 @@ public sealed class WorkflowCompiler
                     instancePrefix,
                     subflowStack,
                     localStepIds,
+                    rewrittenDefaultVerifyPreset,
                     ResolveTarget,
                     hashParts,
                     diagnostics);
@@ -492,6 +504,15 @@ public sealed class WorkflowCompiler
         }
 
         WorkflowDefinition subDef = parsedSubflow.Definition;
+        if (subDef.SchemaVersion != 1)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "UNSUPPORTED_SCHEMA_VERSION",
+                $"子流程 '{subflowDoc.CanonicalRef}' 使用了不支持的 schemaVersion '{subDef.SchemaVersion}'，当前仅支持 schemaVersion: 1。",
+                childInstanceId));
+            return null;
+        }
+
         if (subDef.Kind != WorkflowKind.Subflow)
         {
             diagnostics.Add(new WorkflowDiagnostic(
@@ -640,6 +661,7 @@ public sealed class WorkflowCompiler
         string? instancePrefix,
         IReadOnlyList<string> subflowStack,
         HashSet<string> localStepIds,
+        string? rewrittenDefaultVerifyPreset,
         Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
         SortedDictionary<string, string> hashParts,
         List<WorkflowDiagnostic> diagnostics)
@@ -779,7 +801,10 @@ public sealed class WorkflowCompiler
 
         string? rewrittenVerifyPreset = step.VerifyPreset is not null
             ? ValidateAndRewriteTemplate(step.VerifyPreset, def, instancePrefix, localStepIds, compiledId, diagnostics)
-            : def.Defaults?.VerifyPreset;
+            : rewrittenDefaultVerifyPreset;
+        string? rewrittenGovernanceBridgeEnabled = step.GovernanceBridgeEnabled is not null
+            ? ValidateAndRewriteTemplate(step.GovernanceBridgeEnabled, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : null;
         string? rewrittenTestTarget = step.TestTarget is not null
             ? ValidateAndRewriteTemplate(step.TestTarget, def, instancePrefix, localStepIds, compiledId, diagnostics)
             : null;
@@ -833,6 +858,7 @@ public sealed class WorkflowCompiler
             Prompt = rewrittenPrompt,
             EvidenceKind = step.EvidenceKind ?? WorkflowEvidenceKind.None,
             GovernanceBridge = step.GovernanceBridge ?? WorkflowGovernanceBridge.None,
+            GovernanceBridgeEnabled = rewrittenGovernanceBridgeEnabled,
             PreserveProposedScopes = step.PreserveProposedScopes,
             Outputs = rewrittenOutputs,
             ArtifactPaths = rewrittenArtifactPaths,

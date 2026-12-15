@@ -23,12 +23,14 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
         WorkflowWorkspaceMode CurrentWorkspaceMode,
         WorkflowVerifyMode? CurrentVerifyMode,
         WorkflowDeliverMode? CurrentDeliverMode,
-        string? CurrentStepAdapter);
+        string? CurrentStepAdapter,
+        string? CurrentStepModel = null);
 
     private readonly IWorkflowRunRepository _workflowRepository;
     private readonly Func<WorkflowLibraryStore> _libraryStoreFactory;
     private readonly ConcurrentDictionary<long, TaskWorkflowProbeSnapshot> _snapshots = new();
     private readonly ConcurrentDictionary<long, int> _serverTransitionDepth = new();
+    private readonly ConcurrentDictionary<string, (DateTime? MtimeUtc, bool RequiresInPlace)> _entryInPlaceCache = new(StringComparer.Ordinal);
 
     public WorkflowRuntimeStateProbe(
         IWorkflowRunRepository workflowRepository,
@@ -61,7 +63,8 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
             CurrentWorkspaceMode: step?.Workspace ?? WorkflowWorkspaceMode.Inherit,
             CurrentVerifyMode: step?.VerifyMode,
             CurrentDeliverMode: step?.DeliverMode,
-            CurrentStepAdapter: step?.Adapter);
+            CurrentStepAdapter: step?.Adapter,
+            CurrentStepModel: step?.Model);
 
         _snapshots[taskId] = snapshot;
     }
@@ -151,29 +154,65 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
 
         try
         {
+            string workflowRef = task.WorkflowId.Trim();
             WorkflowLibraryStore library = _libraryStoreFactory();
-            WorkflowCompileResult compiled = library.LoadAndCompile(task.WorkflowId.Trim());
-            if (!compiled.Succeeded || compiled.Graph is null)
+            if (library.TryGetWorkflowCacheKeyAndTimestamp(workflowRef, out string cacheKey, out DateTime? lastWriteUtc)
+                && _entryInPlaceCache.TryGetValue(cacheKey, out (DateTime? MtimeUtc, bool RequiresInPlace) cached)
+                && cached.MtimeUtc == lastWriteUtc)
             {
-                return false;
+                return cached.RequiresInPlace;
             }
 
-            CompiledWorkflowStep? entryStep = compiled.Graph.FindStep(compiled.Graph.EntryStepId);
-            if (entryStep is null)
+            WorkflowCompileResult compiled = library.LoadAndCompile(workflowRef);
+            bool requiresInPlace = false;
+            if (compiled.Succeeded && compiled.Graph is not null)
             {
-                return false;
+                CompiledWorkflowStep? entryStep = compiled.Graph.FindStep(compiled.Graph.EntryStepId);
+                if (entryStep is not null)
+                {
+                    requiresInPlace = StepRequiresIsolatedWorkspace(
+                        entryStep.Kind,
+                        entryStep.Workspace,
+                        entryStep.VerifyMode,
+                        entryStep.DeliverMode);
+                }
             }
 
-            return StepRequiresIsolatedWorkspace(
-                entryStep.Kind,
-                entryStep.Workspace,
-                entryStep.VerifyMode,
-                entryStep.DeliverMode);
+            if (!string.IsNullOrEmpty(cacheKey))
+            {
+                if (_entryInPlaceCache.Count > 256)
+                {
+                    _entryInPlaceCache.Clear();
+                }
+                _entryInPlaceCache[cacheKey] = (lastWriteUtc, requiresInPlace);
+            }
+
+            return requiresInPlace;
         }
         catch
         {
             return false;
         }
+    }
+
+    public Dictionary<long, string> BuildRunStatusMap(IEnumerable<TaskItem> tasks)
+    {
+        Dictionary<long, string> result = [];
+        foreach (TaskItem task in tasks)
+        {
+            if (task.ExecutionMode != Enum_ExecutionMode.Workflow || string.IsNullOrWhiteSpace(task.WorkflowRunId))
+            {
+                continue;
+            }
+
+            TaskWorkflowProbeSnapshot? snapshot = GetSnapshot(task.Id);
+            if (snapshot is not null)
+            {
+                result[task.Id] = snapshot.RunStatus.ToString();
+            }
+        }
+
+        return result;
     }
 
     public bool IsWaitingVerify(long taskId)

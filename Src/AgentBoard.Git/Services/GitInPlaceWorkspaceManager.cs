@@ -696,12 +696,8 @@ internal sealed class GitInPlaceWorkspaceManager
         {
             if (_activeTaskId.HasValue && _activeTaskId.Value != taskId)
             {
-                GitInPlaceManifest? holder = TryLoadManifest(_activeTaskId.Value);
-                if (holder is { IsDelivered: false, IsRolledBack: false })
-                {
-                    throw new InvalidOperationException(
-                        $"当前 Git 仓库处于原地局部备份模式（串行执行），工单 #{_activeTaskId.Value} 正在占用主工作区。");
-                }
+                throw new InvalidOperationException(
+                    $"当前 Git 仓库处于原地局部备份模式（串行执行），工单 #{_activeTaskId.Value} 正在占用主工作区。");
             }
 
             if (TryReadActiveMarker(out long diskHolderId) && diskHolderId != taskId)

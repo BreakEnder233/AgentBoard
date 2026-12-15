@@ -18,7 +18,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         RequireWalkthrough, WalkthroughDocPath,
         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson
+        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson
         """;
 
     private readonly string _connectionString;
@@ -401,9 +401,11 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WorkflowRunId", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitKind", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "SessionRecordsJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WorkflowInputsJson", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultWorkflowId", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultWorkflowInputsJson", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskAttachments", "RelativePath", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskAttachments", "UpdatedAtUtc", "TEXT NULL");
@@ -415,6 +417,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "LastPrecheckSummary", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "HealthySkipCount", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "WorkflowId", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "ScheduledTasks", "WorkflowInputsJson", "TEXT NULL");
 
             using (SqliteCommand indexCmd = connection.CreateCommand())
             {
@@ -572,7 +575,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         RequireWalkthrough, WalkthroughDocPath,
                         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
                         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson
+                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -584,7 +587,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         $requireWalkthrough, $walkthroughDocPath,
                         $contextRefsJson, $excludedScopesJson, $changedFilesJson,
                         $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash, $modelSource,
-                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson
+                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -662,7 +665,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         WorkflowId = $workflowId,
                         WorkflowRunId = $workflowRunId,
                         WaitKind = $waitKind,
-                        SessionRecordsJson = $sessionRecordsJson
+                        SessionRecordsJson = $sessionRecordsJson,
+                        WorkflowInputsJson = $workflowInputsJson
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -1064,6 +1068,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$waitKind", (int)item.WaitKind);
         string? sessionRecordsJson = item.SessionRecords.Count > 0 ? JsonSerializer.Serialize(item.SessionRecords) : null;
         command.Parameters.AddWithValue("$sessionRecordsJson", (object?)sessionRecordsJson ?? DBNull.Value);
+        string? workflowInputsJson = item.WorkflowInputs is { Count: > 0 } ? JsonSerializer.Serialize(item.WorkflowInputs) : null;
+        command.Parameters.AddWithValue("$workflowInputsJson", (object?)workflowInputsJson ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -1171,8 +1177,27 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             WorkflowId = reader.IsDBNull(53) ? null : reader.GetString(53),
             WorkflowRunId = reader.IsDBNull(54) ? null : reader.GetString(54),
             WaitKind = reader.IsDBNull(55) ? Enum_WaitKind.None : (Enum_WaitKind)reader.GetInt32(55),
-            SessionRecords = ReadSessionRecordsJson(reader, 56)
+            SessionRecords = ReadSessionRecordsJson(reader, 56),
+            WorkflowInputs = ReadStringDictionaryJson(reader, 57)
         };
+    }
+
+    internal static Dictionary<string, string>? ReadStringDictionaryJson(SqliteDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            Dictionary<string, string>? parsed = JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(ordinal));
+            return parsed is { Count: > 0 } ? new Dictionary<string, string>(parsed, StringComparer.Ordinal) : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static List<TaskSessionRecord> ReadSessionRecordsJson(SqliteDataReader reader, int ordinal)

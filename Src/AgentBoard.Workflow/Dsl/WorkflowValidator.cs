@@ -16,6 +16,13 @@ public static class WorkflowValidator
         ArgumentNullException.ThrowIfNull(graph);
         List<WorkflowDiagnostic> diagnostics = [];
 
+        if (graph.SchemaVersion != 1)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "UNSUPPORTED_SCHEMA_VERSION",
+                $"不支持的 schemaVersion '{graph.SchemaVersion}'，当前仅支持 schemaVersion: 1。"));
+        }
+
         if (graph.Steps.Count == 0)
         {
             diagnostics.Add(new WorkflowDiagnostic("EMPTY_GRAPH", "编译后的工作流不包含任何步骤。"));
@@ -45,6 +52,7 @@ public static class WorkflowValidator
         }
 
         ValidateStepSemantics(graph, stepMap, diagnostics);
+        ValidateCompiledStepTemplateReferences(graph, stepMap, diagnostics);
         ValidateReachabilityAndTermination(graph, stepMap, diagnostics);
         ValidateDecisionIncomingEdges(graph, stepMap, diagnostics);
         ValidateSubflowDomainLoopClosure(graph, stepMap, diagnostics);
@@ -505,12 +513,14 @@ public static class WorkflowValidator
         {
             bool stepHasFailureLoop = sourceStep.OutgoingEdges.Any(e =>
                 e.Kind == WorkflowEdgeKind.OnFail
+                || e.Kind == WorkflowEdgeKind.OnReject
                 || e.Kind == WorkflowEdgeKind.OnMergeFail
                 || (e.Kind == WorkflowEdgeKind.DecisionBranch && e.DecisionRole == WorkflowDecisionRole.Fail));
 
             foreach (CompiledWorkflowEdge edge in sourceStep.OutgoingEdges)
             {
                 bool isFailureEdge = edge.Kind == WorkflowEdgeKind.OnFail
+                    || edge.Kind == WorkflowEdgeKind.OnReject
                     || edge.Kind == WorkflowEdgeKind.OnMergeFail
                     || (edge.Kind == WorkflowEdgeKind.DecisionBranch && edge.DecisionRole == WorkflowDecisionRole.Fail)
                     || (stepHasFailureLoop && edge.Kind == WorkflowEdgeKind.OnMaxIterations);
@@ -590,5 +600,75 @@ public static class WorkflowValidator
         }
 
         return false;
+    }
+
+    private static void ValidateCompiledStepTemplateReferences(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        void InspectTemplate(string? template, string ownerStepId)
+        {
+            if (string.IsNullOrEmpty(template))
+            {
+                return;
+            }
+
+            foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(template))
+            {
+                if (!token.IsClosed || !token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string remainder = token.Expression["steps.".Length..];
+                int dotIndex = remainder.IndexOf('.');
+                if (dotIndex <= 0 || dotIndex >= remainder.Length - 1)
+                {
+                    continue;
+                }
+
+                string refStepId = remainder[..dotIndex];
+                if (!stepMap.ContainsKey(refStepId))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNKNOWN_COMPILED_STEP",
+                        $"步骤 '{ownerStepId}' 引用的模板变量 '{{{{{token.Expression}}}}}' 指向不存在的展平步骤 '{refStepId}'。",
+                        ownerStepId));
+                }
+            }
+        }
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            InspectTemplate(step.Prompt, step.Id);
+            InspectTemplate(step.VerifyPreset, step.Id);
+            InspectTemplate(step.TestTarget, step.Id);
+            InspectTemplate(step.Filter, step.Id);
+            InspectTemplate(step.SummaryTemplate, step.Id);
+            InspectTemplate(step.WalkthroughPath, step.Id);
+            InspectTemplate(step.GovernanceBridgeEnabled, step.Id);
+            foreach (WorkflowArtifactSpec output in step.Outputs)
+            {
+                InspectTemplate(output.Path, step.Id);
+            }
+            foreach (string artifactPath in step.ArtifactPaths)
+            {
+                InspectTemplate(artifactPath, step.Id);
+            }
+            if (step.Check is not null)
+            {
+                InspectTemplate(step.Check.ArtifactPath, step.Id);
+                InspectTemplate(step.Check.Expression, step.Id);
+            }
+        }
+
+        foreach (CompiledSubflowDomain domain in graph.SubflowDomains.Values)
+        {
+            foreach (string bindingExpr in domain.InputBindings.Values)
+            {
+                InspectTemplate(bindingExpr, domain.DomainId);
+            }
+        }
     }
 }

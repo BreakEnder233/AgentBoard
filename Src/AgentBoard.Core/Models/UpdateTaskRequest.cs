@@ -12,6 +12,8 @@ public sealed class UpdateTaskRequest
     public Enum_ExecutionMode? ExecutionMode { get; set; }
     public string? WorkflowId { get; set; }
     public bool ClearWorkflowId { get; set; }
+    public Dictionary<string, string>? WorkflowInputs { get; set; }
+    public bool ClearWorkflowInputs { get; set; }
     public bool? AutoMerge { get; set; }
     public bool? RequireWalkthrough { get; set; }
     public string? WalkthroughDocPath { get; set; }

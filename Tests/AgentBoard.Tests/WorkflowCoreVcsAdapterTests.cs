@@ -64,12 +64,13 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
             ParentId = parentTag.Id
         });
 
-        // 1) 标签继承解析返回三元组（含父标签继承的 DefaultWorkflowId）
-        (string? inheritedModel, string? inheritedPreset, string? inheritedWf) =
+        // 1) 标签继承解析返回四元组（含父标签继承的 DefaultWorkflowId 与 DefaultWorkflowInputs）
+        (string? inheritedModel, string? inheritedPreset, string? inheritedWf, Dictionary<string, string>? inheritedInputs) =
             h.TagService.ResolveInheritedDefaults([childTag.Id]);
         Assert.Equal("pro", inheritedModel);
         Assert.Equal("fast", inheritedPreset);
         Assert.Equal("builtin:plan-review-implement", inheritedWf);
+        Assert.Null(inheritedInputs);
 
         // 2) ExecutionMode == null 且带继承标签 -> 自动落为 Workflow
         TaskItem inheritedTask = h.Board.CreateTask(new CreateTaskRequest

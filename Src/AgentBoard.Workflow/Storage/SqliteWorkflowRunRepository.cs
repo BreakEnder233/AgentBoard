@@ -16,6 +16,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 {
     private readonly ISqliteTransactionScope _scope;
     private readonly StandaloneSqliteTransactionScope? _standaloneScope;
+    private readonly AsyncLocal<(SqliteConnection Connection, SqliteTransaction Transaction)?> _localSharedTransaction = new();
 
     public SqliteWorkflowRunRepository(ISqliteTransactionScope transactionScope)
     {
@@ -42,7 +43,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
     public void Initialize()
     {
-        _scope.ExecuteWithConnection((conn, tx) =>
+        ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 CREATE TABLE IF NOT EXISTS WorkflowRuns (
@@ -124,15 +125,53 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             return _standaloneScope.ExecuteInTransaction(action);
         }
 
-        // In shared scope mode, caller controls transaction boundary via TaskBoardService.ExecuteWorkflowTaskTransaction;
-        // execute directly within current connection/transaction scope.
-        return _scope.ExecuteWithConnection((_, _) => action());
+        if (_localSharedTransaction.Value.HasValue)
+        {
+            return action();
+        }
+
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            if (tx is not null)
+            {
+                return action();
+            }
+
+            using SqliteTransaction localTx = conn.BeginTransaction();
+            _localSharedTransaction.Value = (conn, localTx);
+            try
+            {
+                T result = action();
+                localTx.Commit();
+                return result;
+            }
+            catch
+            {
+                localTx.Rollback();
+                throw;
+            }
+            finally
+            {
+                _localSharedTransaction.Value = null;
+            }
+        });
+    }
+
+    private T ExecuteWithScopedConnection<T>(Func<SqliteConnection, SqliteTransaction?, T> callback)
+    {
+        (SqliteConnection Connection, SqliteTransaction Transaction)? local = _localSharedTransaction.Value;
+        if (local.HasValue)
+        {
+            return callback(local.Value.Connection, local.Value.Transaction);
+        }
+
+        return _scope.ExecuteWithConnection(callback);
     }
 
     public void InsertRun(WorkflowRunRecord run)
     {
         ArgumentNullException.ThrowIfNull(run);
-        _scope.ExecuteWithConnection((conn, tx) =>
+        ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 INSERT INTO WorkflowRuns (
@@ -158,7 +197,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
     public void UpdateRun(WorkflowRunRecord run)
     {
         ArgumentNullException.ThrowIfNull(run);
-        _scope.ExecuteWithConnection((conn, tx) =>
+        ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 UPDATE WorkflowRuns SET
@@ -204,7 +243,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
     public WorkflowRunRecord? GetRun(string runId)
     {
-        return _scope.ExecuteWithConnection((conn, tx) =>
+        return ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, $"""
                 SELECT {RunSelectColumns}
@@ -219,7 +258,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
     public WorkflowRunRecord? GetLatestRunByTaskId(long taskId)
     {
-        return _scope.ExecuteWithConnection((conn, tx) =>
+        return ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, $"""
                 SELECT {RunSelectColumns}
@@ -236,7 +275,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
     public WorkflowRunRecord? GetActiveRunByTaskId(long taskId)
     {
-        return _scope.ExecuteWithConnection((conn, tx) =>
+        return ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, $"""
                 SELECT {RunSelectColumns}
@@ -259,7 +298,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         int limit = 100,
         int offset = 0)
     {
-        return _scope.ExecuteWithConnection((conn, tx) =>
+        return ExecuteWithScopedConnection((conn, tx) =>
         {
             List<string> conditions = [];
             if (carrierKind.HasValue)
@@ -311,7 +350,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
     public void InsertStepExecution(WorkflowStepExecutionRecord execution)
     {
         ArgumentNullException.ThrowIfNull(execution);
-        _scope.ExecuteWithConnection((conn, tx) =>
+        ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 INSERT INTO WorkflowStepExecutions (
@@ -335,7 +374,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
     public void UpdateStepExecution(WorkflowStepExecutionRecord execution)
     {
         ArgumentNullException.ThrowIfNull(execution);
-        _scope.ExecuteWithConnection((conn, tx) =>
+        ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 UPDATE WorkflowStepExecutions SET
@@ -375,7 +414,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
     public WorkflowStepExecutionRecord? GetStepExecution(string executionId)
     {
-        return _scope.ExecuteWithConnection((conn, tx) =>
+        return ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, $"""
                 SELECT {ExecutionSelectColumns}
@@ -390,7 +429,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
 
     public IReadOnlyList<WorkflowStepExecutionRecord> GetStepExecutions(string runId)
     {
-        return _scope.ExecuteWithConnection((conn, tx) =>
+        return ExecuteWithScopedConnection((conn, tx) =>
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, $"""
                 SELECT {ExecutionSelectColumns}
@@ -416,7 +455,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         TimeSpan maxAge,
         DateTimeOffset nowUtc)
     {
-        return ExecuteInTransaction(() => _scope.ExecuteWithConnection((conn, tx) =>
+        return ExecuteInTransaction(() => ExecuteWithScopedConnection((conn, tx) =>
         {
             List<(string RunId, DateTimeOffset CompletedOrUpdated)> terminalRuns = [];
             using (SqliteCommand selectCmd = CreateCommand(conn, tx, """

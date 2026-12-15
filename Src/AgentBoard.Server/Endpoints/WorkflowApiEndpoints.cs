@@ -71,6 +71,12 @@ public static class WorkflowApiEndpoints
 {
     public static void MapWorkflowApi(this WebApplication app)
     {
+        BoardMcpWorkflowHandler sharedWorkflowHandler = app.Services.GetService<BoardMcpWorkflowHandler>()
+            ?? new BoardMcpWorkflowHandler(
+                app.Services.GetRequiredService<BoardRepositoryManager>(),
+                app.Services.GetRequiredService<SessionLocalWorkflowService>(),
+                logger: app.Services.GetService<ILogger<BoardMcpWorkflowHandler>>());
+
         app.MapGet("/api/workflows", (
             string? layer,
             string? kind,
@@ -195,24 +201,20 @@ public static class WorkflowApiEndpoints
             long? taskId,
             string? runId,
             int? budgetBytes,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                BoardMcpWorkflowHandler handler = new(repoManager, workflowService);
-                WorkflowTraceResult trace = handler.ExportTraceInternal(taskId, runId, budgetBytes, repoSelector);
+                WorkflowTraceResult trace = sharedWorkflowHandler.ExportTraceInternal(taskId, runId, budgetBytes, repoSelector);
                 return Results.Ok(trace);
             }));
 
-        app.MapPost("/api/workflows/save", (
+        app.MapPost("/api/workflows/save", async (
             SaveWorkflowApiRequest request,
             HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService,
-            ILoggerFactory loggerFactory) =>
-            BoardApiEndpoints.ExecuteSafe(() =>
+            ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+            await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
                 string? rawScope = request.Scope ?? request.Layer;
@@ -222,14 +224,14 @@ public static class WorkflowApiEndpoints
                     && !request.TaskId.HasValue
                     && !isTaskWorktreeScope;
 
-                BoardMcpWorkflowHandler handler = new(repoManager, workflowService);
-                object result = handler.SaveWorkflowInternal(
+                object result = await sharedWorkflowHandler.SaveWorkflowInternalAsync(
                     request.WorkflowId,
                     request.YamlContent,
                     rawScope,
                     request.TaskId,
                     repoSelector,
-                    rejectCommandVerify: !allowCommandVerify);
+                    rejectCommandVerify: !allowCommandVerify,
+                    cancellationToken).ConfigureAwait(false);
 
                 if (allowCommandVerify)
                 {
@@ -245,15 +247,13 @@ public static class WorkflowApiEndpoints
                 }
 
                 return Results.Ok(result);
-            }));
+            }).ConfigureAwait(false));
 
         app.MapDelete("/api/workflows/item", (
             string? layer,
             string? scope,
             long? taskId,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string workflowRef = (httpContext.Request.Query["ref"].ToString() is { Length: > 0 } r
@@ -265,8 +265,7 @@ public static class WorkflowApiEndpoints
                 }
 
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                BoardMcpWorkflowHandler handler = new(repoManager, workflowService);
-                object result = handler.DeleteWorkflowInternal(
+                object result = sharedWorkflowHandler.DeleteWorkflowInternal(
                     workflowRef,
                     layer ?? scope,
                     taskId,
@@ -398,14 +397,11 @@ public static class WorkflowApiEndpoints
         app.MapGet("/api/workflows/runs/{runId}/trace", (
             string runId,
             int? budgetBytes,
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                BoardMcpWorkflowHandler handler = new(repoManager, workflowService);
-                WorkflowTraceResult trace = handler.ExportTraceInternal(taskId: null, runId, budgetBytes, repoSelector);
+                WorkflowTraceResult trace = sharedWorkflowHandler.ExportTraceInternal(taskId: null, runId, budgetBytes, repoSelector);
                 return Results.Ok(trace);
             }));
 
@@ -664,41 +660,6 @@ public static class WorkflowApiEndpoints
                         return Results.NotFound(new { error = $"找不到步骤执行记录 '{normalizedExecId}'。" });
                     }
 
-                    WorkflowStepWaitSignal BuildSessionLocalSignal(SessionLocalWorkflowRunSnapshot snap, WorkflowStepExecutionRecord exec)
-                    {
-                        string outcome = snap.Run.Status switch
-                        {
-                            WorkflowRunStatus.Completed => "RUN_COMPLETED",
-                            WorkflowRunStatus.Escalated => "RUN_ESCALATED",
-                            WorkflowRunStatus.Failed => "RUN_FAILED",
-                            WorkflowRunStatus.Cancelled => "RUN_CANCELLED",
-                            WorkflowRunStatus.WaitingApproval => "APPROVAL_WAITING",
-                            _ => exec.Status == WorkflowStepExecutionStatus.Failed ? "STEP_FAILED" : "STEP_COMPLETED"
-                        };
-
-                        return new WorkflowStepWaitSignal
-                        {
-                            Outcome = outcome,
-                            RunId = snap.Run.RunId,
-                            ExecutionId = exec.ExecutionId,
-                            TaskId = snap.Run.TaskId,
-                            RunStatus = snap.Run.Status,
-                            ExecutionStatus = exec.Status,
-                            StepId = exec.StepId,
-                            StepKind = exec.StepKind,
-                            NextStepId = snap.Run.CurrentStepId,
-                            NextExecutionId = snap.Run.CurrentExecutionId,
-                            NextStepKind = !string.IsNullOrWhiteSpace(snap.Run.CurrentStepId)
-                                ? snap.Graph.FindStep(snap.Run.CurrentStepId)?.Kind
-                                : null,
-                            Verdict = exec.Verdict,
-                            Summary = exec.Output?.Summary ?? snap.Run.OutcomeSummary,
-                            Error = exec.Error ?? snap.Run.LastError,
-                            IsTerminal = snap.Run.IsTerminal,
-                            SignaledAtUtc = DateTimeOffset.UtcNow
-                        };
-                    }
-
                     bool IsStillActive(SessionLocalWorkflowRunSnapshot snap, WorkflowStepExecutionRecord exec) =>
                         !snap.Run.IsTerminal
                         && string.Equals(snap.Run.CurrentExecutionId, normalizedExecId, StringComparison.Ordinal)
@@ -706,7 +667,7 @@ public static class WorkflowApiEndpoints
 
                     if (!IsStillActive(snapshot, targetExec))
                     {
-                        return Results.Ok(BuildSessionLocalSignal(snapshot, targetExec));
+                        return Results.Ok(WorkflowCoordinator.BuildStepWaitSignal(snapshot.Run, targetExec, snapshot.Graph));
                     }
 
                     (Guid subId, var reader) = repoManager.Notifier.Subscribe();
@@ -725,7 +686,7 @@ public static class WorkflowApiEndpoints
                                 ?? targetExec;
                             if (!IsStillActive(latest, latestExec))
                             {
-                                return Results.Ok(BuildSessionLocalSignal(latest, latestExec));
+                                return Results.Ok(WorkflowCoordinator.BuildStepWaitSignal(latest.Run, latestExec, latest.Graph));
                             }
 
                             using CancellationTokenSource delayCts = CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted);

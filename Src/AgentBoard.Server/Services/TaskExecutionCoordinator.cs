@@ -19,7 +19,7 @@ public sealed record StepWorkspaceEnsureResult(
     bool BlockedByInPlaceHolder = false,
     long InPlaceHolderTaskId = 0);
 
-public sealed class TaskExecutionCoordinator
+public sealed class TaskExecutionCoordinator : IDisposable
 {
     private readonly TaskBoardService _boardService;
     private readonly IGitWorkspaceManager? _gitManager;
@@ -39,6 +39,7 @@ public sealed class TaskExecutionCoordinator
     private readonly ILogger<TaskExecutionCoordinator> _logger;
     private readonly ConcurrentDictionary<long, DateTimeOffset> _inFlightDispatches = new();
     private readonly Lock _inFlightDrainLock = new();
+    private readonly SemaphoreSlim _inPlaceAcquireGate = new(1, 1);
     private TaskCompletionSource<bool>? _inFlightDrainTcs;
     private WorkflowCoordinator? _workflowCoordinator;
     private IWorkflowMergeObserver? _workflowMergeObserver;
@@ -48,6 +49,7 @@ public sealed class TaskExecutionCoordinator
     private readonly ConcurrentDictionary<string, Task<AdapterSessionStatus?>> _inFlightLiveStatusChecks = new(StringComparer.Ordinal);
     private static readonly TimeSpan LiveStatusCacheTtl = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan FastLiveStatusTimeout = TimeSpan.FromMilliseconds(350);
+    private const int MaxLiveStatusCacheEntries = 256;
 
     public TaskExecutionCoordinator(
         TaskBoardService boardService,
@@ -95,6 +97,14 @@ public sealed class TaskExecutionCoordinator
     public void AttachWorkflowMergeObserver(IWorkflowMergeObserver? observer)
     {
         _workflowMergeObserver = observer;
+    }
+
+    internal WorkflowRuntimeStateProbe? WorkflowStateProbe => _workflowCoordinator?.StateProbe;
+    internal bool HasWorkflowCoordinator => _workflowCoordinator is not null;
+
+    public bool HasActiveWorkflowRun(long taskId)
+    {
+        return _workflowCoordinator?.HasActiveWorkflowRun(taskId) ?? false;
     }
 
     public bool IsAdapterAvailable(string adapterName)
@@ -151,6 +161,27 @@ public sealed class TaskExecutionCoordinator
         ArgumentNullException.ThrowIfNull(task);
         SyncIsolationStateToRuntime();
 
+        if (!_vcsProvider.Capabilities.UsesInPlaceWorkspace)
+        {
+            return await EnsureTaskWorkspaceCoreAsync(task, cancellationToken).ConfigureAwait(false);
+        }
+
+        await _inPlaceAcquireGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            TaskItem latestTask = _boardService.GetTaskDetail(task.Id)?.Task ?? task;
+            return await EnsureTaskWorkspaceCoreAsync(latestTask, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _inPlaceAcquireGate.Release();
+        }
+    }
+
+    private async Task<StepWorkspaceEnsureResult> EnsureTaskWorkspaceCoreAsync(
+        TaskItem task,
+        CancellationToken cancellationToken)
+    {
         if (!string.IsNullOrWhiteSpace(task.WorktreePath)
             && await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
         {
@@ -174,10 +205,36 @@ public sealed class TaskExecutionCoordinator
                 InPlaceHolderTaskId: holderTaskId);
         }
 
-        VcsWorkspaceLease lease = await IsolateWithTimeoutAsync(task, cancellationToken).ConfigureAwait(false);
+        VcsWorkspaceLease lease;
+        try
+        {
+            lease = await IsolateWithTimeoutAsync(task, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (_vcsProvider.Capabilities.UsesInPlaceWorkspace && IsInPlaceContentionException(ex))
+        {
+            _boardService.HasActiveInPlaceWorkspaceHolder(task.Id, out long conflictHolderId);
+            _logger.LogInformation(
+                "工单 #{TaskId} 原地工作区抢占冲突，安全转为 BlockedByInPlaceHolder（holder=#{HolderTaskId}）：{Reason}",
+                task.Id,
+                conflictHolderId,
+                ex.Message);
+            return new StepWorkspaceEnsureResult(
+                Lease: null,
+                NewlyAcquired: false,
+                BlockedByInPlaceHolder: true,
+                InPlaceHolderTaskId: conflictHolderId);
+        }
+
         SyncIsolationStateToRuntime();
         _boardService.BindWorktreeLocation(task.Id, lease.BranchName, lease.WorkspacePath, lease.BaselineId);
         return new StepWorkspaceEnsureResult(lease, NewlyAcquired: true);
+    }
+
+    private static bool IsInPlaceContentionException(InvalidOperationException ex)
+    {
+        return ex.Message.Contains("占用主工作区", StringComparison.Ordinal)
+            || ex.Message.Contains("原地局部备份", StringComparison.Ordinal)
+            || ex.Message.Contains("原地备份", StringComparison.Ordinal);
     }
 
     public async Task ReleaseInPlaceOnStepFailureAsync(
@@ -582,6 +639,13 @@ public sealed class TaskExecutionCoordinator
             autoDetected,
             validatedWalkthrough,
             skipParentAuditValidation: true);
+
+        if (_workflowCoordinator is not null && _workflowCoordinator.HasActiveWorkflowRun(taskId))
+        {
+            _workflowCoordinator.CancelActiveRunForTask(
+                taskId,
+                "工单已由人工手动标记完成，关联活跃工作流运行已同步安全取消。");
+        }
         string hashText = string.IsNullOrWhiteSpace(resolvedHash) ? "-" : resolvedHash[..Math.Min(12, resolvedHash.Length)];
         _mergeWaitHub?.NotifyMerged(
             taskId,
@@ -643,7 +707,7 @@ public sealed class TaskExecutionCoordinator
             }
 
             AdapterSessionStatus? status = await adapter.GetSessionStatusAsync(task.SessionId, cancellationToken).ConfigureAwait(false);
-            _liveStatusCache[cacheKey] = new CachedLiveSessionStatus(status, DateTimeOffset.UtcNow);
+            CacheLiveSessionStatus(cacheKey, status, DateTimeOffset.UtcNow);
             return status;
         }
         catch
@@ -730,7 +794,7 @@ public sealed class TaskExecutionCoordinator
             }
 
             AdapterSessionStatus? status = await adapter.GetSessionStatusAsync(task.SessionId, cts.Token).ConfigureAwait(false);
-            _liveStatusCache[cacheKey] = new CachedLiveSessionStatus(status, DateTimeOffset.UtcNow);
+            CacheLiveSessionStatus(cacheKey, status, DateTimeOffset.UtcNow);
             return status;
         }
         catch
@@ -741,6 +805,32 @@ public sealed class TaskExecutionCoordinator
         {
             _inFlightLiveStatusChecks.TryRemove(cacheKey, out _);
         }
+    }
+
+    private void CacheLiveSessionStatus(string cacheKey, AdapterSessionStatus? status, DateTimeOffset nowUtc)
+    {
+        if (_liveStatusCache.Count >= MaxLiveStatusCacheEntries)
+        {
+            foreach ((string key, CachedLiveSessionStatus entry) in _liveStatusCache)
+            {
+                if (nowUtc - entry.FetchedAtUtc > LiveStatusCacheTtl)
+                {
+                    _liveStatusCache.TryRemove(key, out _);
+                }
+            }
+
+            if (_liveStatusCache.Count >= MaxLiveStatusCacheEntries)
+            {
+                _liveStatusCache.Clear();
+            }
+        }
+
+        _liveStatusCache[cacheKey] = new CachedLiveSessionStatus(status, nowUtc);
+    }
+
+    public void Dispose()
+    {
+        _inPlaceAcquireGate.Dispose();
     }
 
     public async Task<AdapterSubagentActivity?> TryGetSubagentActivityAsync(TaskItem task, CancellationToken cancellationToken)
@@ -1216,7 +1306,8 @@ public sealed class TaskExecutionCoordinator
         string? walkthroughContent = null,
         IReadOnlyList<string>? unresolved = null,
         bool? autoMergeOverride = null,
-        bool skipTestCheck = false)
+        bool skipTestCheck = false,
+        bool allowWorkflowEngineCaller = false)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -1343,7 +1434,8 @@ public sealed class TaskExecutionCoordinator
                 deliveredRef,
                 completionSummary,
                 validatedWalkthrough,
-                changedFiles: branchChangedPaths);
+                changedFiles: branchChangedPaths,
+                allowWorkflowEngineCaller: allowWorkflowEngineCaller);
 
             if (applyCodeGates && _governanceService is not null && candidate is not null)
             {
@@ -1371,7 +1463,11 @@ public sealed class TaskExecutionCoordinator
             return deliveredTask;
         }
 
-        return _boardService.MarkSubmittedForMerge(taskId, completionSummary, validatedWalkthrough);
+        return _boardService.MarkSubmittedForMerge(
+            taskId,
+            completionSummary,
+            validatedWalkthrough,
+            allowWorkflowEngineCaller: allowWorkflowEngineCaller);
     }
 
     public async Task<TaskCommitInspection> InspectTaskCommitsAsync(

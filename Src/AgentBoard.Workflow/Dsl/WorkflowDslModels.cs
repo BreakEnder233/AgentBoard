@@ -5,6 +5,7 @@ namespace AgentBoard.Workflow.Dsl;
 public static partial class WorkflowLimits
 {
     public const int MaxYamlBytes = 256 * 1024;
+    public const int MaxCheckArtifactBytes = 2 * 1024 * 1024;
     public const int MaxYamlEvents = 20_000;
     public const int MaxYamlNestingDepth = 32;
     public const int DefaultMaxTotalSteps = 50;
@@ -244,6 +245,7 @@ public sealed class WorkflowStepDefinition
     public string? PromptFile { get; set; }
     public WorkflowEvidenceKind? EvidenceKind { get; set; }
     public WorkflowGovernanceBridge? GovernanceBridge { get; set; }
+    public string? GovernanceBridgeEnabled { get; set; }
     public bool PreserveProposedScopes { get; set; }
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
     public string? Next { get; set; }

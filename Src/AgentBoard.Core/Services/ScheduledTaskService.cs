@@ -85,12 +85,15 @@ public sealed class ScheduledTaskService
 
         List<long> distinctTags = request.TagIds.Distinct().ToList();
         _tagService?.EnsureTagsExist(distinctTags);
-        (string? inheritedModel, string? inheritedPreset, string? inheritedWorkflowId) = _tagService is not null
+        (string? inheritedModel, string? inheritedPreset, string? inheritedWorkflowId, Dictionary<string, string>? inheritedWorkflowInputs) = _tagService is not null
             ? _tagService.ResolveInheritedDefaults(distinctTags)
-            : (null, null, null);
+            : (null, null, null, null);
 
         (Enum_ExecutionMode resolvedExecutionMode, string? resolvedWorkflowId) =
             TaskBoardService.ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, inheritedWorkflowId);
+        Dictionary<string, string>? resolvedWorkflowInputs = resolvedExecutionMode == Enum_ExecutionMode.Workflow
+            ? TaskBoardService.MergeWorkflowInputs(inheritedWorkflowInputs, request.WorkflowInputs)
+            : null;
 
         DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
         DateTimeOffset? nextRunAtUtc = request.Enabled
@@ -111,6 +114,7 @@ public sealed class ScheduledTaskService
             Priority = request.Priority,
             ExecutionMode = resolvedExecutionMode,
             WorkflowId = resolvedWorkflowId,
+            WorkflowInputs = resolvedWorkflowInputs,
             AutoMerge = request.AutoMerge ?? _config.AutoMergeByDefault,
             AdapterName = string.IsNullOrWhiteSpace(request.AdapterName)
                 ? (UserModelTiersConfig.TryNormalizeTierKey(
@@ -235,6 +239,23 @@ public sealed class ScheduledTaskService
 
                 schedule.ExecutionMode = nextExecutionMode;
                 schedule.WorkflowId = nextWorkflowId;
+            }
+            if (request.ClearWorkflowInputs)
+            {
+                schedule.WorkflowInputs = null;
+            }
+            else if (request.WorkflowInputs is not null)
+            {
+                Dictionary<string, string>? normalizedInputs = TaskBoardService.NormalizeWorkflowInputs(request.WorkflowInputs);
+                if (schedule.ExecutionMode != Enum_ExecutionMode.Workflow && normalizedInputs is { Count: > 0 })
+                {
+                    throw new ArgumentException($"非 Workflow 执行模式（{schedule.ExecutionMode}）不能设置 WorkflowInputs。");
+                }
+                schedule.WorkflowInputs = normalizedInputs;
+            }
+            else if (schedule.ExecutionMode != Enum_ExecutionMode.Workflow)
+            {
+                schedule.WorkflowInputs = null;
             }
             if (request.AutoMerge.HasValue)
             {
@@ -686,6 +707,9 @@ public sealed class ScheduledTaskService
             Priority = schedule.Priority,
             ExecutionMode = schedule.ExecutionMode,
             WorkflowId = schedule.WorkflowId,
+            WorkflowInputs = schedule.WorkflowInputs is { Count: > 0 }
+                ? new Dictionary<string, string>(schedule.WorkflowInputs, StringComparer.Ordinal)
+                : null,
             AutoMerge = schedule.AutoMerge,
             AdapterName = schedule.AdapterName,
             Model = schedule.Model,

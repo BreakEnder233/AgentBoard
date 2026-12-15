@@ -175,7 +175,8 @@ public sealed class WorkflowStartupRecoveryService
                     else if (currentStep.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
                     {
                         if (task.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning
-                            && string.IsNullOrWhiteSpace(task.SessionId))
+                            && (string.IsNullOrWhiteSpace(task.SessionId)
+                                || (currentExec is not null && string.IsNullOrWhiteSpace(currentExec.SessionId))))
                         {
                             RequeueInterruptedStep(taskId, run, currentExec, graph, rotateToken: true,
                                 $"启动恢复发现工作流步骤 '{currentStep.Id}' 未绑定会话（上次派发被重启中断），已轮换 StepToken 并退回排队。");
@@ -317,7 +318,7 @@ public sealed class WorkflowStartupRecoveryService
                 _workflowRepository.UpdateRun(latestRun);
             }
 
-            task.Status = WorkflowCoordinator.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+            task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
                 ? Enum_TaskStatus.Queued
                 : Enum_TaskStatus.Blocked;
             task.WaitKind = Enum_WaitKind.None;

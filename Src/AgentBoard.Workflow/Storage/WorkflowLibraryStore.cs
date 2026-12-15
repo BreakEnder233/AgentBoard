@@ -388,6 +388,11 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
             return new WorkflowSaveResult(false, null, null, [new WorkflowDiagnostic("PATH_SANDBOX_VIOLATION", pathError ?? "目标路径越出工作流根目录。")]);
         }
 
+        if (!EnsureNoSymlinkEscape(targetRoot, targetPath, out string? symlinkError))
+        {
+            return new WorkflowSaveResult(false, null, null, [new WorkflowDiagnostic("PATH_SANDBOX_VIOLATION", symlinkError ?? "目标路径包含越出工作流根目录的符号链接。")]);
+        }
+
         string? parentDir = Path.GetDirectoryName(targetPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
         {
@@ -460,6 +465,11 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
             return false;
         }
 
+        if (!EnsureNoSymlinkEscape(rootDir, fullPath, out error))
+        {
+            return false;
+        }
+
         if (!File.Exists(fullPath))
         {
             error = $"工作流文件不存在：{LayerToPrefix(layer)}:{bareId}";
@@ -523,6 +533,15 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
                 new WorkflowDiagnostic("PROMPT_FILE_SANDBOX_VIOLATION", sandboxError ?? $"promptFile '{promptFileRelativePath}' 越出所属库根目录。"));
         }
 
+        if (!EnsureNoSymlinkEscape(ownerDocument.RootDirectory, fullPath, out string? symlinkError))
+        {
+            return new WorkflowPromptFileResult(
+                false,
+                null,
+                null,
+                new WorkflowDiagnostic("PROMPT_FILE_SANDBOX_VIOLATION", symlinkError ?? $"promptFile '{promptFileRelativePath}' 包含越出所属库根目录的符号链接。"));
+        }
+
         if (!File.Exists(fullPath))
         {
             return new WorkflowPromptFileResult(
@@ -532,21 +551,7 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
                 new WorkflowDiagnostic("PROMPT_FILE_NOT_FOUND", $"promptFile 文件不存在：'{promptFileRelativePath}'。"));
         }
 
-        // Verify symlink target does not escape owning library root
         FileInfo fileInfo = new(fullPath);
-        if (fileInfo.LinkTarget is not null)
-        {
-            FileSystemInfo? resolvedLink = fileInfo.ResolveLinkTarget(returnFinalTarget: true);
-            if (resolvedLink is null || !IsPathStrictlyInsideRoot(ownerDocument.RootDirectory, resolvedLink.FullName))
-            {
-                return new WorkflowPromptFileResult(
-                    false,
-                    null,
-                    null,
-                    new WorkflowDiagnostic("PROMPT_FILE_SANDBOX_VIOLATION", $"promptFile '{promptFileRelativePath}' 的符号链接目标越出所属库根目录。"));
-            }
-        }
-
         if (fileInfo.Length > WorkflowLimits.MaxYamlBytes)
         {
             return new WorkflowPromptFileResult(
@@ -594,6 +599,12 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
             return false;
         }
 
+        if (!EnsureNoSymlinkEscape(rootDir, fullPath, out string? symlinkError))
+        {
+            error = symlinkError ?? $"工作流文件 '{bareId}.yaml' 包含越出所属库根目录的符号链接。";
+            return false;
+        }
+
         if (!File.Exists(fullPath))
         {
             error = $"NOT_FOUND:未找到工作流 '{LayerToPrefix(layer)}:{bareId}'。";
@@ -601,16 +612,6 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
         }
 
         FileInfo fileInfo = new(fullPath);
-        if (fileInfo.LinkTarget is not null)
-        {
-            FileSystemInfo? resolvedLink = fileInfo.ResolveLinkTarget(returnFinalTarget: true);
-            if (resolvedLink is null || !IsPathStrictlyInsideRoot(rootDir, resolvedLink.FullName))
-            {
-                error = $"工作流文件 '{bareId}.yaml' 的符号链接目标越出所属库根目录。";
-                return false;
-            }
-        }
-
         if (fileInfo.Length > WorkflowLimits.MaxYamlBytes)
         {
             error = $"工作流文件 '{bareId}.yaml' 体积（{fileInfo.Length} 字节）超过 256KB 上限。";
@@ -732,6 +733,82 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
         return true;
     }
 
+    public static bool EnsureNoSymlinkEscape(string rootDirectory, string targetPath, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(rootDirectory) || string.IsNullOrWhiteSpace(targetPath))
+        {
+            error = "根目录与目标路径均不能为空。";
+            return false;
+        }
+
+        string normalizedRoot = Path.GetFullPath(rootDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normalizedTarget = Path.GetFullPath(targetPath)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        if (!IsPathStrictlyInsideRoot(normalizedRoot, normalizedTarget))
+        {
+            error = $"路径 '{targetPath}' 越出允许根目录 '{normalizedRoot}'。";
+            return false;
+        }
+
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        string? current = normalizedTarget;
+        while (!string.IsNullOrEmpty(current) && !string.Equals(current, normalizedRoot, comparison))
+        {
+            bool isExistingDir = Directory.Exists(current);
+            FileSystemInfo fsi = isExistingDir ? new DirectoryInfo(current) : new FileInfo(current);
+            if (fsi.LinkTarget is not null)
+            {
+                FileSystemInfo? resolved = null;
+                try
+                {
+                    resolved = fsi.ResolveLinkTarget(returnFinalTarget: true);
+                }
+                catch
+                {
+                    // Unresolvable symlink is treated as sandbox escape
+                }
+
+                bool inside = resolved is not null && (isExistingDir
+                    ? IsPathInsideOrEqualRoot(normalizedRoot, resolved.FullName)
+                    : IsPathStrictlyInsideRoot(normalizedRoot, resolved.FullName));
+                if (!inside)
+                {
+                    error = $"路径 '{targetPath}' 包含越出根目录的符号链接或目录联接：'{current}'。";
+                    return false;
+                }
+            }
+
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, comparison))
+            {
+                break;
+            }
+
+            current = parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
+        return true;
+    }
+
+    public static bool IsPathInsideOrEqualRoot(string rootDirectory, string candidatePath)
+    {
+        string normalizedRoot = Path.GetFullPath(rootDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normalizedCandidate = Path.GetFullPath(candidatePath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        return string.Equals(normalizedCandidate, normalizedRoot, comparison)
+            || normalizedCandidate.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, comparison);
+    }
+
     public static bool IsPathStrictlyInsideRoot(string rootDirectory, string candidatePath)
     {
         string normalizedRoot = Path.GetFullPath(rootDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -752,4 +829,82 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
         WorkflowSourceLayer.Repo => "repo",
         _ => "global"
     };
+
+    public bool TryGetWorkflowCacheKeyAndTimestamp(string workflowRef, out string cacheKey, out DateTime? lastWriteUtc)
+    {
+        cacheKey = string.Empty;
+        lastWriteUtc = null;
+
+        if (!TryParseWorkflowRef(workflowRef, out WorkflowSourceLayer? explicitLayer, out string bareId, out _))
+        {
+            return false;
+        }
+
+        if (explicitLayer == WorkflowSourceLayer.Builtin)
+        {
+            if (_builtins.ContainsKey(bareId))
+            {
+                cacheKey = $"builtin:{bareId}";
+                return true;
+            }
+            return false;
+        }
+
+        if (explicitLayer == WorkflowSourceLayer.Global)
+        {
+            return TryGetDiskTimestamp(WorkflowSourceLayer.Global, _globalRoot, bareId, out cacheKey, out lastWriteUtc);
+        }
+
+        if (explicitLayer == WorkflowSourceLayer.Repo)
+        {
+            return TryGetDiskTimestamp(WorkflowSourceLayer.Repo, RepoWorkflowsRoot, bareId, out cacheKey, out lastWriteUtc);
+        }
+
+        if (TryGetDiskTimestamp(WorkflowSourceLayer.Repo, RepoWorkflowsRoot, bareId, out cacheKey, out lastWriteUtc))
+        {
+            return true;
+        }
+
+        if (TryGetDiskTimestamp(WorkflowSourceLayer.Global, _globalRoot, bareId, out cacheKey, out lastWriteUtc))
+        {
+            return true;
+        }
+
+        if (_builtins.ContainsKey(bareId))
+        {
+            cacheKey = $"builtin:{bareId}";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryGetDiskTimestamp(
+        WorkflowSourceLayer layer,
+        string? rootDir,
+        string bareId,
+        out string cacheKey,
+        out DateTime? lastWriteUtc)
+    {
+        cacheKey = string.Empty;
+        lastWriteUtc = null;
+        if (string.IsNullOrWhiteSpace(rootDir))
+        {
+            return false;
+        }
+
+        if (!TryResolveSandboxedPath(rootDir, bareId + ".yaml", out string? fullPath, out _) || fullPath is null)
+        {
+            return false;
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            return false;
+        }
+
+        cacheKey = $"{LayerToPrefix(layer)}:{bareId}:{fullPath}";
+        lastWriteUtc = File.GetLastWriteTimeUtc(fullPath);
+        return true;
+    }
 }

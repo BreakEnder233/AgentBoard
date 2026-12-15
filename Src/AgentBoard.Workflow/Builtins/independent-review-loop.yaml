@@ -20,6 +20,11 @@ inputs:
     required: false
     default: 请逐条回应独立审查报告中的每项发现，完成产物修订并同步更新方案文档与摘要（保留原有 ProposedScopes）。
     description: 审查未通过时的修订提示
+  updatePlanOnFix:
+    type: boolean
+    required: false
+    default: "false"
+    description: 审查修订完成后是否同步桥接更新工单方案元数据（PlanDocPath/PlanSummary）
 exits:
   - consensus
   - escalated
@@ -78,6 +83,7 @@ steps:
     session: reuse
     evidenceKind: plan
     governanceBridge: update_plan
+    governanceBridgeEnabled: "{{inputs.updatePlanOnFix}}"
     preserveProposedScopes: true
     prompt: |
       上一轮独立审查未达成共识，请阅读审查报告 `reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md`（摘要：{{steps.verdict_gate.summary}}）。

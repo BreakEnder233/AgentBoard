@@ -64,6 +64,7 @@ steps:
     with:
       artifact: "{{inputs.planPath}}"
       criteria: 审查实施方案的完整性、模块边界、并发与异常安全、建议修改范围及测试验证覆盖
+      updatePlanOnFix: "true"
     exits:
       consensus: approve_plan
       escalated: $escalate

@@ -48,7 +48,7 @@ public sealed class BoardMcpWorkflowHandler
         _logger = logger ?? NullLogger.Instance;
     }
 
-    public Task<object> HandleManageWorkflowsAsync(
+    public async Task<object> HandleManageWorkflowsAsync(
         JsonElement args,
         string? repoSelector,
         CancellationToken cancellationToken)
@@ -57,6 +57,12 @@ public sealed class BoardMcpWorkflowHandler
         string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
         BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
 
+        if (action == "save")
+        {
+            return await HandleSaveWorkflowAsync(args, repoSelector, ctx, rejectCommandVerify: true, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         object result = action switch
         {
             "list" => HandleListWorkflows(args, ctx),
@@ -64,12 +70,11 @@ public sealed class BoardMcpWorkflowHandler
             "validate" => HandleValidateWorkflow(args, ctx),
             "preview_graph" => HandlePreviewGraph(args, ctx),
             "export_trace" => HandleExportTrace(args, repoSelector),
-            "save" => HandleSaveWorkflow(args, repoSelector, ctx, rejectCommandVerify: true),
             "delete" => HandleDeleteWorkflow(args, repoSelector, ctx),
             _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / save / delete / preview_graph / export_trace）。")
         };
 
-        return Task.FromResult(result);
+        return result;
     }
 
     public async Task<object> HandleWorkflowRunAsync(
@@ -337,13 +342,14 @@ public sealed class BoardMcpWorkflowHandler
         throw new ArgumentException($"不支持的审批操作：{action}（支持 get / resolve）。");
     }
 
-    internal object SaveWorkflowInternal(
+    internal async Task<object> SaveWorkflowInternalAsync(
         string workflowId,
         string yamlContent,
         string? rawScope,
         long? taskId,
         string? repoSelector,
-        bool rejectCommandVerify)
+        bool rejectCommandVerify,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(workflowId))
         {
@@ -411,6 +417,15 @@ public sealed class BoardMcpWorkflowHandler
             {
                 throw new InvalidOperationException(
                     $"[WORKSPACE_NOT_ACTIVE] 当前原地工作区正被工单 #{holderTaskId} 持有，工单 #{taskId.Value} 没有活跃工作区写入权限。");
+            }
+
+            bool hasActiveWorkspace = await ctx.VcsProvider
+                .HasActiveWorkspaceAsync(detail.Task, cancellationToken)
+                .ConfigureAwait(false);
+            if (!hasActiveWorkspace)
+            {
+                throw new InvalidOperationException(
+                    $"[WORKSPACE_NOT_ACTIVE] 工单 #{taskId.Value} 当前未持有有效活跃隔离工作区，无法写入 scope=\"task_worktree\"。");
             }
 
             string targetRelativePath = $"{WorkflowLibraryStore.RepoRelativeWorkflowsDir}/{bareId}.yaml";
@@ -705,14 +720,26 @@ public sealed class BoardMcpWorkflowHandler
         });
     }
 
-    private object HandleSaveWorkflow(JsonElement args, string? repoSelector, BoardRepositoryContext? ctx, bool rejectCommandVerify)
+    private Task<object> HandleSaveWorkflowAsync(
+        JsonElement args,
+        string? repoSelector,
+        BoardRepositoryContext? ctx,
+        bool rejectCommandVerify,
+        CancellationToken cancellationToken)
     {
         string workflowId = McpJsonArgReader.RequireString(args, "workflowId").Trim();
         string yamlContent = McpJsonArgReader.RequireString(args, "yamlContent");
         string? rawScope = McpJsonArgReader.GetString(args, "scope") ?? McpJsonArgReader.GetString(args, "layer");
         long? taskId = McpJsonArgReader.GetLong(args, "taskId");
 
-        return SaveWorkflowInternal(workflowId, yamlContent, rawScope, taskId, repoSelector ?? ctx?.RepoId, rejectCommandVerify);
+        return SaveWorkflowInternalAsync(
+            workflowId,
+            yamlContent,
+            rawScope,
+            taskId,
+            repoSelector ?? ctx?.RepoId,
+            rejectCommandVerify,
+            cancellationToken);
     }
 
     private object HandleDeleteWorkflow(JsonElement args, string? repoSelector, BoardRepositoryContext? ctx)

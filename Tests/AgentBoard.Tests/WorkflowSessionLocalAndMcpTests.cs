@@ -447,10 +447,25 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         });
         Assert.Contains("WORKSPACE_NOT_ACTIVE", noWtErr, StringComparison.Ordinal);
 
-        // 绑定模拟活跃 Worktree 但 AllowedScopes 未覆盖 .agentboard/workflows/ -> SCOPE_VIOLATION
+        // 绑定非真实活跃 Worktree 目录（无 git 隔离元数据）-> HasActiveWorkspaceAsync 拦截返回 WORKSPACE_NOT_ACTIVE
         string fakeWorktree = Path.Combine(_tempRoot, "fake-wt-task-1");
         Directory.CreateDirectory(fakeWorktree);
         ctx.BoardService.BindWorktreeLocation(task.Id, "task/t-1", fakeWorktree, "HEAD");
+
+        string fakeWtErr = await CallToolExpectErrorAsync(mcp, "board_manage_workflows", new
+        {
+            action = "save",
+            repoId = repo.Id,
+            workflowId = "custom-flow",
+            yamlContent = validYaml,
+            scope = "task_worktree",
+            taskId = task.Id
+        });
+        Assert.Contains("WORKSPACE_NOT_ACTIVE", fakeWtErr, StringComparison.Ordinal);
+
+        // 通过 VcsProvider 创建真实活跃 Worktree，但 AllowedScopes 未覆盖 .agentboard/workflows/ -> SCOPE_VIOLATION
+        Core.Vcs.VcsWorkspaceLease lease = await ctx.VcsProvider.IsolateAsync(task, CancellationToken.None);
+        ctx.BoardService.BindWorktreeLocation(task.Id, lease.BranchName, lease.WorkspacePath, lease.BaselineId);
 
         string scopeErr = await CallToolExpectErrorAsync(mcp, "board_manage_workflows", new
         {
@@ -479,7 +494,7 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
             taskId = task.Id
         });
         Assert.True(wtSaved.GetProperty("saved").GetBoolean());
-        Assert.True(File.Exists(Path.Combine(fakeWorktree, ".agentboard", "workflows", "custom-flow.yaml")));
+        Assert.True(File.Exists(Path.Combine(lease.WorkspacePath, ".agentboard", "workflows", "custom-flow.yaml")));
         Assert.False(File.Exists(Path.Combine(repoPath, ".agentboard", "workflows", "custom-flow.yaml")));
 
         foreach (BoardRepositoryContext loaded in manager.GetAllLoadedContexts())

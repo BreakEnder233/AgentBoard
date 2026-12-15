@@ -15,6 +15,7 @@ public sealed class CreateScheduledTaskRequest
     public int Priority { get; set; } = BoardCoreConsts.DEFAULT_PRIORITY;
     public Enum_ExecutionMode? ExecutionMode { get; set; }
     public string? WorkflowId { get; set; }
+    public Dictionary<string, string>? WorkflowInputs { get; set; }
     public bool? AutoMerge { get; set; }
     public string? AdapterName { get; set; }
     public string? Model { get; set; }

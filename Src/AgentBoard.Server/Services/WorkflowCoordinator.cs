@@ -59,7 +59,7 @@ public sealed record WorkflowPendingApprovalSnapshot(
 /// - 实现 IWorkflowMergeObserver 接管活跃工作流的串行合并单控权；
 /// - 路由多 Adapter 步骤并同步维护无锁 WorkflowRuntimeStateProbe 与 WorkflowWaitHub。
 /// </summary>
-public sealed class WorkflowCoordinator : IWorkflowMergeObserver
+public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 {
     public const string TaskBoundRunIdPrefix = "wft_";
 
@@ -79,6 +79,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
     private readonly string _globalWorkflowsRoot;
     private readonly ILogger<WorkflowCoordinator> _logger;
     private readonly ConcurrentDictionary<string, byte> _attachedTestWatchers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _runAdvanceGates = new(StringComparer.Ordinal);
 
     private TaskExecutionCoordinator? _taskCoordinator;
 
@@ -148,9 +149,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             if (snapshot.CurrentStepKind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
             {
                 requiresAdapter = true;
-                return !string.IsNullOrWhiteSpace(snapshot.CurrentStepAdapter)
-                    ? snapshot.CurrentStepAdapter.Trim()
-                    : task.AdapterName;
+                return ResolveStepAdapterAndModel(task, snapshot.CurrentStepAdapter, snapshot.CurrentStepModel).AdapterName;
             }
 
             requiresAdapter = false;
@@ -177,9 +176,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             if (entry is not null && entry.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
             {
                 requiresAdapter = true;
-                return !string.IsNullOrWhiteSpace(entry.Adapter)
-                    ? entry.Adapter.Trim()
-                    : task.AdapterName;
+                return ResolveStepAdapterAndModel(task, entry.Adapter, entry.Model).AdapterName;
             }
 
             requiresAdapter = false;
@@ -307,12 +304,23 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                     ?? _boardService.Config.ResolveTaskStoragePath(detail.Task.Id);
                 Directory.CreateDirectory(storageDir);
 
+                Dictionary<string, string> startInputs = detail.Task.WorkflowInputs is { Count: > 0 }
+                    ? new Dictionary<string, string>(detail.Task.WorkflowInputs, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+                if (graph.Inputs.ContainsKey("verifyPreset")
+                    && !startInputs.ContainsKey("verifyPreset")
+                    && !string.IsNullOrWhiteSpace(detail.Task.VerifyPreset))
+                {
+                    startInputs["verifyPreset"] = detail.Task.VerifyPreset.Trim();
+                }
+
                 WorkflowStartResult startResult = _engine.StartRun(graph, new WorkflowStartOptions
                 {
                     CarrierKind = WorkflowCarrierKind.TaskBound,
                     TaskId = detail.Task.Id,
                     RepoId = _boardService.Config.RepositoryId,
                     StorageDirPath = storageDir,
+                    Inputs = startInputs,
                     AdapterName = detail.Task.AdapterName,
                     Model = detail.Task.Model,
                     NowUtc = DateTimeOffset.UtcNow
@@ -366,6 +374,28 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+        SemaphoreSlim advanceGate = _runAdvanceGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
+        await advanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await AdvanceFromAgentCoreAsync(runId, request, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            advanceGate.Release();
+            WorkflowRunRecord? afterRun = _workflowRepository.GetRun(runId);
+            if (afterRun is null || afterRun.IsTerminal)
+            {
+                _runAdvanceGates.TryRemove(new KeyValuePair<string, SemaphoreSlim>(runId, advanceGate));
+            }
+        }
+    }
+
+    private async Task<WorkflowTaskOperationResult> AdvanceFromAgentCoreAsync(
+        string runId,
+        WorkflowAdvanceRequest request,
+        CancellationToken cancellationToken)
+    {
         WorkflowRunRecord initialRun = _workflowRepository.GetRun(runId)
             ?? throw new KeyNotFoundException($"找不到 task_bound 工作流运行 '{runId}'。");
         if (!initialRun.TaskId.HasValue)
@@ -431,19 +461,22 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             WorkflowStepExecutionRecord currentExecSnapshot = _workflowRepository.GetStepExecution(initialRun.CurrentExecutionId)
                 ?? throw new InvalidOperationException($"找不到步骤执行记录 '{initialRun.CurrentExecutionId}'。");
 
-            // 若当前步骤配置了 governanceBridge，先同步方案/评审/父单审计治理记录，再进入单事务推进。
+            // 若当前步骤配置且启用了 governanceBridge，先同步方案/评审/父单审计治理记录，再进入单事务推进。
             WorkflowGovernanceBridgeOutcome bridgeOutcome = new();
             if (currentStep.GovernanceBridge != WorkflowGovernanceBridge.None)
             {
                 ComposedWorkflowStepPrompt composed = ComposeStepPrompt(initialRun, graph, currentStep, detail.Task);
-                bridgeOutcome = await _deliveryGateService.ApplyGovernanceBridgeAsync(
-                    detail,
-                    initialRun,
-                    currentExecSnapshot,
-                    currentStep,
-                    composed,
-                    request,
-                    cancellationToken).ConfigureAwait(false);
+                if (WorkflowGuardEvaluator.IsGovernanceBridgeEnabled(currentStep, composed.TemplateContext))
+                {
+                    bridgeOutcome = await _deliveryGateService.ApplyGovernanceBridgeAsync(
+                        detail,
+                        initialRun,
+                        currentExecSnapshot,
+                        currentStep,
+                        composed,
+                        request,
+                        cancellationToken).ConfigureAwait(false);
+                }
             }
 
             WorkflowAdvanceRequest enrichedRequest = new()
@@ -664,18 +697,42 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                         return (advanceResult, run, false);
                     }
 
-                    // 从 Waiting(WorkflowApproval) 恢复为 Running（若后续步骤遇 InPlace 占锁，DriveCurrentStepAsync 将立即单事务退回 Queued 释槽）。
+                    // 从 Waiting(WorkflowApproval) 恢复前严格检查 DispatchPaused 与 MaxConcurrentTasks，严禁超发并发槽。
                     ClearTaskWaitingFields(task);
-                    task.Status = Enum_TaskStatus.Running;
+                    bool dispatchPaused = _boardService.Runtime.DispatchPaused;
+                    int maxConcurrent = _boardService.Runtime.EffectiveMaxConcurrency;
+                    int activeSlots = repo.GetAllTasks().Count(t =>
+                        t.Id != taskId
+                        && t.ExecutionMode != Enum_ExecutionMode.ExternalSession
+                        && t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning);
+                    bool canResumeImmediately = !dispatchPaused && activeSlots < maxConcurrent;
+
+                    string resumeLabel = approved ? "工作流审批已批准" : "工作流审批已驳回";
+                    if (canResumeImmediately)
+                    {
+                        task.Status = Enum_TaskStatus.Running;
+                        task.UpdatedAtUtc = now;
+                        repo.UpdateTask(task);
+                        repo.RecordStageTransition(task.Id, Enum_TaskStatus.Running, now, resumeLabel);
+                        repo.AppendEvent(
+                            task.Id,
+                            Enum_EventKind.WaitingResumed,
+                            $"{resumeLabel}（步骤：{approvalStep.Id}，下一步：{run.CurrentStepId}）{(string.IsNullOrWhiteSpace(note) ? string.Empty : $"：{note.Trim()}")}");
+                        return (advanceResult, run, true);
+                    }
+
+                    string queueReason = dispatchPaused
+                        ? "当前调度已暂停，工单已退回排队等待恢复调度后由 Invariant B 优先认领。"
+                        : $"当前并发槽位已满（{activeSlots}/{maxConcurrent}），工单已退回排队等待空闲槽位后由 Invariant B 优先认领。";
+                    task.Status = Enum_TaskStatus.Queued;
                     task.UpdatedAtUtc = now;
                     repo.UpdateTask(task);
-                    string resumeLabel = approved ? "工作流审批已批准" : "工作流审批已驳回";
-                    repo.RecordStageTransition(task.Id, Enum_TaskStatus.Running, now, resumeLabel);
+                    repo.RecordStageTransition(task.Id, Enum_TaskStatus.Queued, now, $"{resumeLabel}（等待调度槽位）");
                     repo.AppendEvent(
                         task.Id,
                         Enum_EventKind.WaitingResumed,
-                        $"{resumeLabel}（步骤：{approvalStep.Id}，下一步：{run.CurrentStepId}）{(string.IsNullOrWhiteSpace(note) ? string.Empty : $"：{note.Trim()}")}");
-                    return (advanceResult, run, true);
+                        $"{resumeLabel}（步骤：{approvalStep.Id}，下一步：{run.CurrentStepId}）；{queueReason}{(string.IsNullOrWhiteSpace(note) ? string.Empty : $" 备注：{note.Trim()}")}");
+                    return (advanceResult, run, false);
                 }, $"workflow_approval_resolved:{taskId}");
 
             if (!adv.Succeeded)
@@ -843,7 +900,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                     task.SessionTitle = null;
                 }
 
-                task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
                     ? Enum_TaskStatus.Queued
                     : Enum_TaskStatus.Blocked;
                 task.LastError = null;
@@ -1075,7 +1132,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 $"工作流交付已合入主分支并推送，提交哈希：{applyResult.DeliveredRef}",
                 applyResult.OutputLog);
 
-            UnlockEligibleDependentsInTransaction(repo, allTasks, taskById, now);
+            _boardService.UnlockEligibleDependentsInTransaction(now);
             return (true, run.RunId, exec.ExecutionId);
         }, $"task_done:{task.Id}");
 
@@ -1096,9 +1153,6 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
         string failureReason,
         CancellationToken cancellationToken)
     {
-        // 先释放合并独占锁，避免后续修复/重测流程被旧锁卡死。
-        _boardService.Runtime.ClearMergeLockIfHeldBy(task.Id);
-
         DateTimeOffset now = DateTimeOffset.UtcNow;
         (bool handled, WorkflowRunRecord? updatedRun, CompiledWorkflowGraph? graph, string? prevExecId, bool shouldDriveNext) =
             _boardService.ExecuteWorkflowTaskTransaction(repo =>
@@ -1180,6 +1234,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             return false;
         }
 
+        // 确认由工作流成功接管后再释放合并独占锁，避免后续修复/重测流程被旧锁卡死。
+        _boardService.Runtime.ClearMergeLockIfHeldBy(task.Id);
         StateProbe.UpdateFromRun(task.Id, updatedRun, graph);
         WaitHub.NotifyExecutionChanged(updatedRun.RunId, prevExecId, task.Id);
 
@@ -1357,59 +1413,58 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             task = detail.Task;
         }
 
-        // 2) 组装提示词（保留 HadWorktreeBeforeStep 触发首次 null → isolated 非 InPlace 自动升级 fresh，同时渲染新 worktreePath）
-        string targetAdapterName = !string.IsNullOrWhiteSpace(step.Adapter) ? step.Adapter.Trim() : task.AdapterName;
-        string? targetModelOverride = !string.IsNullOrWhiteSpace(step.Model) ? step.Model.Trim() : null;
-        string effectiveModel = targetModelOverride ?? task.Model;
-
-        HarnessPromptProfile promptProfile = _promptProfileResolver.ResolveForAdapter(targetAdapterName);
-        ComposedWorkflowStepPrompt composed = ComposeStepPrompt(
-            run,
-            graph,
-            step,
-            task,
-            hadWorktreeBeforeOverride: hadWorktreeBefore,
-            worktreePathOverride: worktreePath,
-            branchNameOverride: branchName);
-
-        string effectiveWorkingDir = step.Workspace switch
-        {
-            WorkflowWorkspaceMode.ReadOnly => _boardService.Config.RepositoryRoot,
-            WorkflowWorkspaceMode.Isolated => !string.IsNullOrWhiteSpace(worktreePath) ? worktreePath : _boardService.Config.RepositoryRoot,
-            _ => !string.IsNullOrWhiteSpace(worktreePath) ? worktreePath : _boardService.Config.RepositoryRoot
-        };
-
-        string stepActionFooter = BuildStepAdvanceInstruction(run, step);
-        string stepBodyPrompt = $"{composed.FullPrompt}\n\n{stepActionFooter}";
-
-        IHarnessAdapter adapter;
         try
         {
-            adapter = _adapterRegistry.Resolve(targetAdapterName);
-        }
-        catch (Exception ex)
-        {
-            await taskCoordinator.ReleaseInPlaceOnStepFailureAsync(newlyAcquiredLease, acquiredLease, taskId).ConfigureAwait(false);
-            BounceTaskToQueuedForAdapterUnavailable(taskId, run, graph, step, $"无法解析适配器 {targetAdapterName}：{ex.Message}");
-            return BuildOperationSuccess(run, graph, taskId);
-        }
+            // 2) 组装提示词（保留 HadWorktreeBeforeStep 触发首次 null → isolated 非 InPlace 自动升级 fresh，同时渲染新 worktreePath）
+            (string targetAdapterName, string effectiveModel, string? targetModelOverride) =
+                ResolveStepAdapterAndModel(task, step.Adapter, step.Model);
 
-        if (!adapter.IsAvailable)
-        {
-            await taskCoordinator.ReleaseInPlaceOnStepFailureAsync(newlyAcquiredLease, acquiredLease, taskId).ConfigureAwait(false);
-            BounceTaskToQueuedForAdapterUnavailable(taskId, run, graph, step, $"步骤 '{step.Id}' 目标适配器 {adapter.Name} 当前不可用。");
-            return BuildOperationSuccess(run, graph, taskId);
-        }
+            HarnessPromptProfile promptProfile = _promptProfileResolver.ResolveForAdapter(targetAdapterName);
+            ComposedWorkflowStepPrompt composed = ComposeStepPrompt(
+                run,
+                graph,
+                step,
+                task,
+                hadWorktreeBeforeOverride: hadWorktreeBefore,
+                worktreePathOverride: worktreePath,
+                branchNameOverride: branchName);
 
-        // 3) 判断是否原地复用当前会话（需满足：非 fresh + 有活跃会话 + Adapter 一致 + Model 一致）
-        bool canReuseExistingSession = composed.EffectiveSessionMode == WorkflowSessionMode.Reuse
-            && !string.IsNullOrWhiteSpace(task.SessionId)
-            && string.Equals(TaskBoardService.ResolveCurrentSessionAdapter(task), targetAdapterName, StringComparison.OrdinalIgnoreCase)
-            && (string.IsNullOrWhiteSpace(targetModelOverride)
-                || string.Equals(ResolveCurrentSessionModel(task), targetModelOverride, StringComparison.OrdinalIgnoreCase));
+            string effectiveWorkingDir = step.Workspace switch
+            {
+                WorkflowWorkspaceMode.ReadOnly => _boardService.Config.RepositoryRoot,
+                WorkflowWorkspaceMode.Isolated => !string.IsNullOrWhiteSpace(worktreePath) ? worktreePath : _boardService.Config.RepositoryRoot,
+                _ => !string.IsNullOrWhiteSpace(worktreePath) ? worktreePath : _boardService.Config.RepositoryRoot
+            };
 
-        try
-        {
+            string stepActionFooter = BuildStepAdvanceInstruction(run, step);
+            string stepBodyPrompt = $"{composed.FullPrompt}\n\n{stepActionFooter}";
+
+            IHarnessAdapter adapter;
+            try
+            {
+                adapter = _adapterRegistry.Resolve(targetAdapterName);
+            }
+            catch (Exception ex)
+            {
+                await taskCoordinator.ReleaseInPlaceOnStepFailureAsync(newlyAcquiredLease, acquiredLease, taskId).ConfigureAwait(false);
+                BounceTaskToQueuedForAdapterUnavailable(taskId, run, graph, step, $"无法解析适配器 {targetAdapterName}：{ex.Message}");
+                return BuildOperationSuccess(run, graph, taskId);
+            }
+
+            if (!adapter.IsAvailable)
+            {
+                await taskCoordinator.ReleaseInPlaceOnStepFailureAsync(newlyAcquiredLease, acquiredLease, taskId).ConfigureAwait(false);
+                BounceTaskToQueuedForAdapterUnavailable(taskId, run, graph, step, $"步骤 '{step.Id}' 目标适配器 {adapter.Name} 当前不可用。");
+                return BuildOperationSuccess(run, graph, taskId);
+            }
+
+            // 3) 判断是否原地复用当前会话（需满足：非 fresh + 有活跃会话 + Adapter 一致 + Model 一致）
+            bool canReuseExistingSession = composed.EffectiveSessionMode == WorkflowSessionMode.Reuse
+                && !string.IsNullOrWhiteSpace(task.SessionId)
+                && string.Equals(TaskBoardService.ResolveCurrentSessionAdapter(task), targetAdapterName, StringComparison.OrdinalIgnoreCase)
+                && (string.IsNullOrWhiteSpace(targetModelOverride)
+                    || string.Equals(ResolveCurrentSessionModel(task), effectiveModel, StringComparison.OrdinalIgnoreCase));
+
             if (canReuseExistingSession)
             {
                 bool sent = await adapter
@@ -1465,7 +1520,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 hydratedContext: hydratedContext,
                 vcsCapabilities: _vcsProvider.Capabilities);
 
-            string sessionTitle = $"[#{task.Id}][WF:{step.LocalStepId}] {task.Title}";
+            string sessionTitle = TaskPromptBuilder.BuildWorkflowStepSessionTitle(task, step.LocalStepId);
             AdapterLaunchRequest launchRequest = new()
             {
                 Task = task,
@@ -1658,23 +1713,51 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
         }, $"workflow_waiting_verify:{taskId}");
         StateProbe.UpdateFromRun(taskId, run, graph);
 
-        TestRunRecord testRun = await _testQueueService
-            .EnqueueWorkflowManagedTestRunAsync(taskId, verifyPreset, filter, testTarget, cancellationToken)
-            .ConfigureAwait(false);
-
-        _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        TestRunRecord testRun;
+        try
         {
-            exec.TestRunId = testRun.RunId;
-            _workflowRepository.UpdateStepExecution(exec);
+            testRun = await _testQueueService
+                .EnqueueWorkflowManagedTestRunAsync(taskId, verifyPreset, filter, testTarget, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            string err = $"工作流验证步骤 '{step.Id}' 提交托管测试队列失败：{ex.Message}";
+            _logger.LogError(ex, "工单 #{TaskId} 工作流验证步骤 '{StepId}' 提交托管测试失败", taskId, step.Id);
+            MarkRunAndTaskFailedInTransaction(taskId, run.RunId, exec.ExecutionId, err);
+            WorkflowRunRecord latestFailedRun = _workflowRepository.GetRun(run.RunId) ?? run;
+            return BuildOperationFailure(latestFailedRun, graph, "TEST_QUEUE_ENQUEUE_FAILED", err, step.Id);
+        }
+
+        (bool shouldObserve, WorkflowRunRecord latestRunAfterEnqueue) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        {
+            WorkflowRunRecord? latestRun = _workflowRepository.GetRun(run.RunId);
+            WorkflowStepExecutionRecord? latestExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
+            if (latestRun is null
+                || latestRun.IsTerminal
+                || !string.Equals(latestRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal)
+                || latestExec is null
+                || latestExec.Status != WorkflowStepExecutionStatus.WaitingVerify)
+            {
+                return (false, latestRun ?? run);
+            }
+
+            latestExec.TestRunId = testRun.RunId;
+            _workflowRepository.UpdateStepExecution(latestExec);
             repo.AppendEvent(
                 taskId,
                 Enum_EventKind.SystemNotice,
                 $"工作流验证步骤 '{step.Id}' 已提交托管测试队列（TestRunId={testRun.RunId}, Preset={verifyPreset}）。",
-                $"RunId={run.RunId}; StepId={step.Id}; TestRunId={testRun.RunId}");
+                $"RunId={latestRun.RunId}; StepId={step.Id}; TestRunId={testRun.RunId}");
+            return (true, latestRun);
         }, $"workflow_verify_enqueued:{taskId}");
 
-        StartManagedTestObserver(taskId, run.RunId, exec.ExecutionId, exec.StepToken, testRun.RunId);
-        return BuildOperationSuccess(run, graph, taskId, composed);
+        if (shouldObserve)
+        {
+            StartManagedTestObserver(taskId, latestRunAfterEnqueue.RunId, exec.ExecutionId, latestRunAfterEnqueue.CurrentStepToken ?? exec.StepToken, testRun.RunId);
+        }
+
+        return BuildOperationSuccess(latestRunAfterEnqueue, graph, taskId, composed);
     }
 
     private void StartManagedTestObserver(
@@ -1762,7 +1845,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                         verdict: passed ? "pass" : "fail",
                         summary: summary,
                         error: error,
-                        candidateFingerprint: fingerprint,
+                        candidateFingerprint: passed ? fingerprint : null,
                         testRunId: testRunId,
                         artifactPath: finished.LogFilePath).ConfigureAwait(false);
 
@@ -2008,13 +2091,6 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             : composed.RenderedWalkthroughPath.Trim();
 
         WorkflowDeliverMode mode = step.DeliverMode ?? WorkflowDeliverMode.Auto;
-        if (mode == WorkflowDeliverMode.Complete)
-        {
-            await ExecuteDeliverCompleteAsync(taskId, run, exec, graph, summary, walkthroughPath, cancellationToken)
-                .ConfigureAwait(false);
-            return false;
-        }
-
         bool? autoMergeOverride = mode switch
         {
             WorkflowDeliverMode.MergeQueue => true,
@@ -2024,6 +2100,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
 
         try
         {
+            if (mode == WorkflowDeliverMode.Complete)
+            {
+                await ExecuteDeliverCompleteAsync(taskId, run, exec, graph, summary, walkthroughPath, cancellationToken)
+                    .ConfigureAwait(false);
+                return false;
+            }
+
             TaskItem submitted = await taskCoordinator.SubmitTaskDeliverableAsync(
                 taskId,
                 summary,
@@ -2032,20 +2115,41 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 walkthroughContent: null,
                 unresolved: null,
                 autoMergeOverride: autoMergeOverride,
-                skipTestCheck: false).ConfigureAwait(false);
+                skipTestCheck: false,
+                allowWorkflowEngineCaller: true).ConfigureAwait(false);
 
             if (submitted.Status == Enum_TaskStatus.MergeQueued)
             {
                 DateTimeOffset now = DateTimeOffset.UtcNow;
-                _boardService.ExecuteWorkflowTaskTransaction(repo =>
+                (bool updatedWaitingMerge, WorkflowRunRecord? latestRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
                 {
-                    run.Status = WorkflowRunStatus.WaitingMerge;
-                    run.UpdatedAtUtc = now;
-                    exec.Status = WorkflowStepExecutionStatus.WaitingMerge;
-                    _workflowRepository.UpdateStepExecution(exec);
-                    _workflowRepository.UpdateRun(run);
+                    WorkflowRunRecord? currentRun = _workflowRepository.GetRun(run.RunId);
+                    WorkflowStepExecutionRecord? currentExec = _workflowRepository.GetStepExecution(exec.ExecutionId);
+                    if (currentRun is null
+                        || currentRun.IsTerminal
+                        || !string.Equals(currentRun.CurrentExecutionId, exec.ExecutionId, StringComparison.Ordinal)
+                        || currentExec is null
+                        || currentExec.Status is WorkflowStepExecutionStatus.Completed
+                            or WorkflowStepExecutionStatus.Failed
+                            or WorkflowStepExecutionStatus.Cancelled
+                            or WorkflowStepExecutionStatus.WaitingMerge)
+                    {
+                        return (false, currentRun);
+                    }
+
+                    currentRun.Status = WorkflowRunStatus.WaitingMerge;
+                    currentRun.UpdatedAtUtc = now;
+                    currentExec.Status = WorkflowStepExecutionStatus.WaitingMerge;
+                    _workflowRepository.UpdateStepExecution(currentExec);
+                    _workflowRepository.UpdateRun(currentRun);
+                    return (true, currentRun);
                 }, $"workflow_waiting_merge:{taskId}");
-                StateProbe.UpdateFromRun(taskId, run, graph);
+
+                if (updatedWaitingMerge && latestRun is not null)
+                {
+                    StateProbe.UpdateFromRun(taskId, latestRun, graph);
+                }
+
                 return false;
             }
 
@@ -2164,7 +2268,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             repo.UpdateTask(current);
             repo.RecordStageTransition(current.Id, Enum_TaskStatus.Done, now, "工作流 deliver(complete) 完成");
             repo.AppendEvent(current.Id, Enum_EventKind.StatusChanged, summary);
-            UnlockEligibleDependentsInTransaction(repo, allTasks, taskById, now);
+            _boardService.UnlockEligibleDependentsInTransaction(now);
 
             if (!string.IsNullOrWhiteSpace(existingWorktree) || _vcsProvider.Capabilities.UsesInPlaceWorkspace)
             {
@@ -2286,7 +2390,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 return;
             }
 
-            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+            task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
                 ? Enum_TaskStatus.Queued
                 : Enum_TaskStatus.Blocked;
             ClearTaskWaitingFields(task);
@@ -2322,7 +2426,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 return;
             }
 
-            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+            task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
                 ? Enum_TaskStatus.Queued
                 : Enum_TaskStatus.Blocked;
             ClearTaskWaitingFields(task);
@@ -2399,7 +2503,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 if (run is null)
                 {
                     // 从未启动过 Run，直接按普通重试回 Queued。
-                    task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                    task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
                         ? Enum_TaskStatus.Queued
                         : Enum_TaskStatus.Blocked;
                     task.LastError = null;
@@ -2445,7 +2549,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 }
 
                 task.WorkflowRunId = run.RunId;
-                task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
                     ? Enum_TaskStatus.Queued
                     : Enum_TaskStatus.Blocked;
                 task.LastError = null;
@@ -2539,7 +2643,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             task.LastMergeConflictBaseHash = null;
             task.UpstreamConflictRetryCount = 0;
             ClearTaskWaitingFields(task);
-            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+            task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
                 ? Enum_TaskStatus.Queued
                 : Enum_TaskStatus.Blocked;
             task.UpdatedAtUtc = now;
@@ -2606,7 +2710,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             repo.UpdateTask(task);
             repo.RecordStageTransition(task.Id, Enum_TaskStatus.Done, now, "工作流完成");
             repo.AppendEvent(task.Id, Enum_EventKind.StatusChanged, run.OutcomeSummary ?? "工作流执行完成。");
-            UnlockEligibleDependentsInTransaction(repo, allTasks, taskById, now);
+            _boardService.UnlockEligibleDependentsInTransaction(now);
             return;
         }
 
@@ -2652,6 +2756,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
             if (verifiedFp is null
                 && step.Kind == WorkflowStepKind.Verify
                 && step.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command
+                && string.Equals(exec.Verdict, "pass", StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(exec.CandidateFingerprint))
             {
                 verifiedFp = exec.CandidateFingerprint;
@@ -2661,14 +2766,29 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
                 && step.Kind == WorkflowStepKind.Agent
                 && (step.EvidenceKind == WorkflowEvidenceKind.Review
                     || step.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit)
+                && IsPassingReviewVerdict(exec.Verdict)
                 && !string.IsNullOrWhiteSpace(exec.CandidateFingerprint))
             {
                 reviewedFp = exec.CandidateFingerprint;
             }
         }
 
-        reviewedFp ??= task.LatestReviewCandidateHash;
+        if (reviewedFp is null && task.LatestReviewVerdict == Enum_ReviewVerdict.Passed)
+        {
+            reviewedFp = task.LatestReviewCandidateHash;
+        }
+
         return (verifiedFp, reviewedFp, latestVerdict);
+    }
+
+    private static bool IsPassingReviewVerdict(string? verdict)
+    {
+        if (string.IsNullOrWhiteSpace(verdict))
+        {
+            return false;
+        }
+
+        return verdict.Trim().ToLowerInvariant() is "pass" or "passed" or "consensus" or "approved";
     }
 
     private ComposedWorkflowStepPrompt? TryComposeCurrentStep(
@@ -2798,9 +2918,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
         return task.Model;
     }
 
-    private static WorkflowStepWaitSignal BuildStepWaitSignal(
+    internal static WorkflowStepWaitSignal BuildStepWaitSignal(
         WorkflowRunRecord run,
-        WorkflowStepExecutionRecord targetExecution)
+        WorkflowStepExecutionRecord targetExecution,
+        CompiledWorkflowGraph? preloadedGraph = null)
     {
         string outcome = run.Status switch
         {
@@ -2819,7 +2940,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
         {
             try
             {
-                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                CompiledWorkflowGraph graph = preloadedGraph ?? WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
                 nextStepKind = graph.FindStep(run.CurrentStepId)?.Kind;
             }
             catch
@@ -2909,54 +3030,46 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver
         task.WaitReason = null;
     }
 
-    internal static void UnlockEligibleDependentsInTransaction(
-        ITaskRepository repo,
-        IReadOnlyList<TaskItem> allTasks,
-        Dictionary<long, TaskItem> taskById,
-        DateTimeOffset now)
+    private (string AdapterName, string Model, string? ModelOverride) ResolveStepAdapterAndModel(
+        TaskItem task,
+        string? stepAdapter,
+        string? stepModel)
     {
-        foreach (TaskItem candidate in allTasks.Where(item => item.Status == Enum_TaskStatus.Blocked))
+        string? trimmedAdapter = string.IsNullOrWhiteSpace(stepAdapter) ? null : stepAdapter.Trim();
+        string? trimmedModel = string.IsNullOrWhiteSpace(stepModel) ? null : stepModel.Trim();
+        if (trimmedAdapter is null && trimmedModel is null)
         {
-            if (AreTaskPrerequisitesSatisfied(candidate, allTasks, taskById))
-            {
-                candidate.Status = Enum_TaskStatus.Queued;
-                candidate.UpdatedAtUtc = now;
-                repo.UpdateTask(candidate);
-                repo.RecordStageTransition(candidate.Id, Enum_TaskStatus.Queued, now, "前置全部完成自动解锁");
-                repo.AppendEvent(candidate.Id, Enum_EventKind.StatusChanged, "所有前置工单已完成，自动解锁并进入排队就绪状态。");
-            }
+            return (task.AdapterName, task.Model, null);
         }
+
+        (string resolvedAdapter, string resolvedModel) = _boardService.Config.UserModelTiers.ResolveAdapterAndModel(
+            requestedAdapter: trimmedAdapter,
+            requestedModel: trimmedModel,
+            inheritedTagModel: null,
+            defaultAdapter: task.AdapterName,
+            defaultModel: task.Model);
+
+        string? modelOverride = trimmedModel is not null || !string.Equals(resolvedModel, task.Model, StringComparison.OrdinalIgnoreCase)
+            ? resolvedModel
+            : null;
+        return (resolvedAdapter, resolvedModel, modelOverride);
     }
 
-    internal static bool AreTaskPrerequisitesSatisfied(
-        TaskItem task,
-        IReadOnlyList<TaskItem> allTasks,
-        Dictionary<long, TaskItem> taskById)
+    public void Dispose()
     {
-        foreach (long depId in task.DependencyIds)
+        foreach (SemaphoreSlim gate in _runAdvanceGates.Values)
         {
-            if (!taskById.TryGetValue(depId, out TaskItem? dep) || dep.Status != Enum_TaskStatus.Done)
+            try
             {
-                return false;
+                gate.Dispose();
+            }
+            catch
+            {
+                // Ignore dispose errors on shutdown
             }
         }
 
-        bool isPriorityWrapUp = task.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession
-            || (task.ExecutionMode == Enum_ExecutionMode.PlanOnly
-                && allTasks.Any(child => child.ParentTaskId == task.Id && !child.IsArchived));
-
-        if (isPriorityWrapUp)
-        {
-            foreach (TaskItem child in allTasks)
-            {
-                if (child.ParentTaskId == task.Id && !child.IsArchived && !TaskStateMachine.IsTerminal(child.Status))
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        _runAdvanceGates.Clear();
     }
 
     public static string BuildWaitWorkflowStepCommand(string runId, string executionId, string? repoId = null)

@@ -46,6 +46,7 @@ public sealed class TagService
                 DefaultVerifyPreset = NormalizeOptional(request.DefaultVerifyPreset),
                 DefaultRequireWalkthrough = request.DefaultRequireWalkthrough,
                 DefaultWorkflowId = NormalizeOptional(request.DefaultWorkflowId),
+                DefaultWorkflowInputs = TaskBoardService.NormalizeWorkflowInputs(request.DefaultWorkflowInputs),
                 PromptHint = NormalizeOptional(request.PromptHint),
                 SortOrder = request.SortOrder,
                 CreatedAtUtc = now,
@@ -136,6 +137,15 @@ public sealed class TagService
                 existing.DefaultWorkflowId = NormalizeOptional(request.DefaultWorkflowId);
             }
 
+            if (request.ClearDefaultWorkflowInputs)
+            {
+                existing.DefaultWorkflowInputs = null;
+            }
+            else if (request.DefaultWorkflowInputs is not null)
+            {
+                existing.DefaultWorkflowInputs = TaskBoardService.NormalizeWorkflowInputs(request.DefaultWorkflowInputs);
+            }
+
             if (request.ClearPromptHint)
             {
                 existing.PromptHint = null;
@@ -221,17 +231,18 @@ public sealed class TagService
         return expanded;
     }
 
-    public (string? DefaultModel, string? DefaultVerifyPreset, string? DefaultWorkflowId) ResolveInheritedDefaults(IReadOnlyList<long> tagIds)
+    public (string? DefaultModel, string? DefaultVerifyPreset, string? DefaultWorkflowId, Dictionary<string, string>? DefaultWorkflowInputs) ResolveInheritedDefaults(IReadOnlyList<long> tagIds)
     {
         if (tagIds.Count == 0)
         {
-            return (null, null, null);
+            return (null, null, null, null);
         }
 
         Dictionary<long, TagItem> tagById = _tagRepository.GetAllTags().ToDictionary(t => t.Id);
         string? resolvedModel = null;
         string? resolvedPreset = null;
         string? resolvedWorkflowId = null;
+        Dictionary<string, string> mergedWorkflowInputs = new(StringComparer.Ordinal);
 
         foreach (long tagId in tagIds)
         {
@@ -242,15 +253,26 @@ public sealed class TagService
                 resolvedModel ??= current.DefaultModel;
                 resolvedPreset ??= current.DefaultVerifyPreset;
                 resolvedWorkflowId ??= current.DefaultWorkflowId;
-                if (resolvedModel is not null && resolvedPreset is not null && resolvedWorkflowId is not null)
+                if (current.DefaultWorkflowInputs is { Count: > 0 })
                 {
-                    return (resolvedModel, resolvedPreset, resolvedWorkflowId);
+                    foreach ((string key, string value) in current.DefaultWorkflowInputs)
+                    {
+                        string trimmedKey = key.Trim();
+                        if (!string.IsNullOrEmpty(trimmedKey))
+                        {
+                            mergedWorkflowInputs.TryAdd(trimmedKey, value ?? string.Empty);
+                        }
+                    }
                 }
                 cursor = current.ParentId;
             }
         }
 
-        return (resolvedModel, resolvedPreset, resolvedWorkflowId);
+        return (
+            resolvedModel,
+            resolvedPreset,
+            resolvedWorkflowId,
+            mergedWorkflowInputs.Count > 0 ? mergedWorkflowInputs : null);
     }
 
     public bool? ResolveInheritedRequireWalkthrough(IReadOnlyList<long> tagIds)
