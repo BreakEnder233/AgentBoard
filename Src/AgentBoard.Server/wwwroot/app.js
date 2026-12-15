@@ -1199,8 +1199,8 @@ ${kn}`):M.value.trim()||(M.value=kn),x.checked=!0,i.value.trim()||(i.value="walk
               </label>
               <div style="display:flex;gap:6px;align-items:end;margin-top:6px;">
                 <label class="field" style="flex:1;font-size:11.5px;">
-                  <span>\u9ED8\u8BA4\u5141\u8BB8\u4FEE\u6539\u8303\u56F4\uFF08defaultAllowedScopes\uFF0C\u7559\u7A7A\u5373\u4E0D\u9650\u5236\uFF09</span>
-                  <input type="text" class="mono" data-mgr-scopes-input="${a(y.id)}" value="${a((y.defaultAllowedScopes||[]).join(", "))}" placeholder="\u7559\u7A7A\u4E0D\u8BBE\u9650\u5236\uFF1B\u4F8B\u5982 Src/, docs/*.md\uFF08\u9017\u53F7\u5206\u9694\uFF09" />
+                  <span>\u9ED8\u8BA4\u5141\u8BB8\u4FEE\u6539\u8303\u56F4\uFF08defaultAllowedScopes\uFF0C\u7559\u7A7A\u5373\u4E0D\u9650\u5236\uFF1B\u76EE\u5F55\u8BF7\u5E26 /** \u6216\u672B\u5C3E /\uFF09</span>
+                  <input type="text" class="mono" data-mgr-scopes-input="${a(y.id)}" value="${a((y.defaultAllowedScopes||[]).join(", "))}" placeholder="\u7559\u7A7A\u4E0D\u8BBE\u9650\u5236\uFF1B\u4F8B\u5982 Src/**, Docs/, docs/*.md\uFF08\u9017\u53F7\u5206\u9694\uFF09" />
                 </label>
                 <button type="button" class="btn btn-sm" data-mgr-save-scopes="${a(y.id)}">\u4FDD\u5B58\u8303\u56F4</button>
               </div>
