@@ -798,6 +798,20 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         return Math.Max(BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS, _boardService.Runtime.EffectiveMaxConcurrentTestRuns);
     }
 
+    /// <summary>
+    /// 轻量只读获取当前正在执行的测试任务数（纯内存 O(1)，不触发磁盘诊断或 SmartTest 目录探测）。
+    /// </summary>
+    public int ActiveCount
+    {
+        get
+        {
+            lock (_syncRoot)
+            {
+                return _running.Count;
+            }
+        }
+    }
+
     public TestQueueSnapshot GetSnapshot()
     {
         int cpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores;
@@ -854,18 +868,21 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         BoardProjectConfig cfg = reload.EffectiveConfig;
         bool usesSmartToken = cfg.VerifyCommands.Any(SmartTestStepExpander.IsSmartToken)
             || cfg.VerifyPresets.Values.Any(cmds => cmds.Any(SmartTestStepExpander.IsSmartToken));
-        bool canAutoDetect = cfg.AutoDetectSmartTestWhenUnconfigured
-            && SmartTestPresetResolver.DetectProvider(cfg.RepositoryRoot) is not null;
-        if (usesSmartToken && cfg.SmartTest is null && string.IsNullOrWhiteSpace(cfg.SmartTestConfigPath) && !canAutoDetect)
+        if (usesSmartToken && cfg.SmartTest is null && string.IsNullOrWhiteSpace(cfg.SmartTestConfigPath))
         {
-            list.Add(new TestDiagnosticItem
+            bool canAutoDetect = cfg.AutoDetectSmartTestWhenUnconfigured
+                && SmartTestPresetResolver.DetectProvider(cfg.RepositoryRoot) is not null;
+            if (!canAutoDetect)
             {
-                Code = "SMART_TEST_UNCONFIGURED_FALLBACK",
-                Severity = "Warning",
-                Title = "已声明 @smart-test 但未配置 smartTest 规则",
-                Message = "当前仓库验证命令包含 @smart-test，但未配置 smartTest 或 smartTestConfigPath，测试将退化为全量单进程执行。",
-                Suggestion = "打开「测试画像与分片」一键扫描生成 SmartTest.json，或在 smartTest 中设置 preset: \"auto\"。"
-            });
+                list.Add(new TestDiagnosticItem
+                {
+                    Code = "SMART_TEST_UNCONFIGURED_FALLBACK",
+                    Severity = "Warning",
+                    Title = "已声明 @smart-test 但未配置 smartTest 规则",
+                    Message = "当前仓库验证命令包含 @smart-test，但未配置 smartTest 或 smartTestConfigPath，测试将退化为全量单进程执行。",
+                    Suggestion = "打开「测试画像与分片」一键扫描生成 SmartTest.json，或在 smartTest 中设置 preset: \"auto\"。"
+                });
+            }
         }
 
         if (_completedOrder.First is { Value: string latestId } &&

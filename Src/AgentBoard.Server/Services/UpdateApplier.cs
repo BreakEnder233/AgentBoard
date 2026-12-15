@@ -21,7 +21,7 @@ public static class UpdateApplier
 {
     private const string UPDATER_LOG_FILE_NAME = "updater.log";
     private const int SHUTDOWN_WAIT_SECONDS = 8;
-    private const int HEALTH_CHECK_TIMEOUT_SECONDS = 20;
+    private const int HEALTH_CHECK_TIMEOUT_SECONDS = 30;
     private const int KEEP_HISTORICAL_RELEASES = 2;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -165,17 +165,18 @@ public static class UpdateApplier
         log($"启动新版服务：{stableExePath}");
         Process? newServerProc = LaunchDaemonServer(stableExePath, plan.ListenHost, plan.ListenPort, userHome, log);
 
-        // 5. 健康检查（最长 20s，每 500ms 轮询 GET /api/update/status，校验 bootId != oldBootId）
+        // 5. 健康检查（最长 30s，每 500ms 轮询 GET /api/update/status，校验 bootId != oldBootId）
         (bool healthy, string? newBootId, string? healthError) = await WaitForHealthyServerAsync(
             httpClient,
             plan.ServerBaseUrl,
             plan.OldBootId,
             TimeSpan.FromSeconds(HEALTH_CHECK_TIMEOUT_SECONDS),
-            log).ConfigureAwait(false);
+            log,
+            watchedProcess: newServerProc).ConfigureAwait(false);
 
         if (!healthy)
         {
-            string failReason = healthError ?? "新版服务在 20 秒内未通过健康检查";
+            string failReason = healthError ?? $"新版服务在 {HEALTH_CHECK_TIMEOUT_SECONDS} 秒内未通过健康检查";
             log($"[ERROR] 新版健康检查失败，开始自动回滚：{failReason}");
 
             // 停止启动失败的新进程
@@ -195,14 +196,15 @@ public static class UpdateApplier
                     }
 
                     log($"重新拉起旧版服务：{stableExePath}");
-                    LaunchDaemonServer(stableExePath, plan.ListenHost, plan.ListenPort, userHome, log);
+                    using Process? oldServerProc = LaunchDaemonServer(stableExePath, plan.ListenHost, plan.ListenPort, userHome, log);
 
                     (bool oldUp, _, _) = await WaitForHealthyServerAsync(
                         httpClient,
                         plan.ServerBaseUrl,
                         oldBootIdToReject: string.Empty,
-                        TimeSpan.FromSeconds(12),
-                        log).ConfigureAwait(false);
+                        TimeSpan.FromSeconds(15),
+                        log,
+                        watchedProcess: oldServerProc).ConfigureAwait(false);
                     rolledBack = oldUp;
                     log($"旧版回滚拉起结果：online={oldUp}");
                 }
@@ -238,6 +240,7 @@ public static class UpdateApplier
             return false;
         }
 
+        newServerProc?.Dispose();
         log($"新版健康检查通过：bootId={newBootId}");
 
         // 6. 还原 runtime（queuesPaused: false 等）
@@ -998,14 +1001,20 @@ public static class UpdateApplier
         string serverBaseUrl,
         string oldBootIdToReject,
         TimeSpan timeout,
-        Action<string> log)
+        Action<string> log,
+        Process? watchedProcess = null)
     {
         string url = $"{serverBaseUrl.TrimEnd('/')}/api/update/status";
         DateTimeOffset deadline = DateTimeOffset.UtcNow.Add(timeout);
+        Stopwatch totalSw = Stopwatch.StartNew();
         string? lastError = null;
+        string? lastLoggedError = null;
+        int attempt = 0;
 
         while (DateTimeOffset.UtcNow < deadline)
         {
+            attempt++;
+            Stopwatch attemptSw = Stopwatch.StartNew();
             try
             {
                 using HttpResponseMessage resp = await httpClient.GetAsync(url).ConfigureAwait(false);
@@ -1020,6 +1029,7 @@ public static class UpdateApplier
                         (string.IsNullOrWhiteSpace(oldBootIdToReject) ||
                          !string.Equals(bootId, oldBootIdToReject, StringComparison.OrdinalIgnoreCase)))
                     {
+                        log($"健康检查第 {attempt} 次通过（本次 {attemptSw.ElapsedMilliseconds}ms，累计 {totalSw.ElapsedMilliseconds}ms）：bootId={bootId}");
                         return (true, bootId, null);
                     }
 
@@ -1035,10 +1045,36 @@ public static class UpdateApplier
                 lastError = ex.Message;
             }
 
+            attemptSw.Stop();
+            if (!string.Equals(lastError, lastLoggedError, StringComparison.Ordinal) ||
+                attemptSw.ElapsedMilliseconds >= 2000)
+            {
+                log($"健康检查第 {attempt} 次未通过（本次 {attemptSw.ElapsedMilliseconds}ms，累计 {totalSw.ElapsedMilliseconds}ms）：{lastError}");
+                lastLoggedError = lastError;
+            }
+
+            if (watchedProcess is not null)
+            {
+                try
+                {
+                    if (watchedProcess.HasExited)
+                    {
+                        int exitCode = watchedProcess.ExitCode;
+                        string exitedError = $"目标服务进程（PID={watchedProcess.Id}）已提前退出（ExitCode={exitCode}）；最近探活错误：{lastError}";
+                        log($"[ERROR] {exitedError}");
+                        return (false, null, exitedError);
+                    }
+                }
+                catch
+                {
+                    // 忽略进程句柄查询异常。
+                }
+            }
+
             await Task.Delay(500).ConfigureAwait(false);
         }
 
-        log($"健康检查超时（{timeout.TotalSeconds:F0}s）：{lastError}");
+        log($"健康检查超时（{timeout.TotalSeconds:F0}s，共 {attempt} 次，累计 {totalSw.ElapsedMilliseconds}ms）：{lastError}");
         return (false, null, lastError);
     }
 

@@ -23,14 +23,19 @@ public sealed class DotnetAutoSmartTestPresetProvider : ISmartTestPresetProvider
         "TUnit"
     ];
 
+    private static readonly (string Pattern, int MaxDepth)[] DetectionPatterns =
+    [
+        ("*.sln", 2),
+        ("*.slnx", 2),
+        ("*.csproj", 4)
+    ];
+
     public string PresetId => ID;
     public string DisplayName => ".NET 自动依赖图与分片预设";
 
     public bool CanDetect(string repoRoot)
     {
-        return PresetDiscoveryHelper.EnumerateFilesBounded(repoRoot, "*.csproj", maxDepth: 4).Count > 0
-            || PresetDiscoveryHelper.EnumerateFilesBounded(repoRoot, "*.sln", maxDepth: 2).Count > 0
-            || PresetDiscoveryHelper.EnumerateFilesBounded(repoRoot, "*.slnx", maxDepth: 2).Count > 0;
+        return PresetDiscoveryHelper.HasAnyFileBounded(repoRoot, DetectionPatterns);
     }
 
     public SmartTestAutoDraftResult DiscoverDraft(string repoRoot, SmartTestConfig? userOverrides = null)

@@ -109,7 +109,7 @@ public sealed class ServerLifecycleService
                 activeMergeCount++;
             }
 
-            activeTestCount += ctx.TestQueueService.GetSnapshot().ActiveCount;
+            activeTestCount += ctx.TestQueueService.ActiveCount;
 
             try
             {

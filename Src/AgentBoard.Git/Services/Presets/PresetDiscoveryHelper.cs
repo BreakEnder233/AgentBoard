@@ -6,8 +6,103 @@ internal static class PresetDiscoveryHelper
 {
     private static readonly HashSet<string> DefaultIgnoredDirs = new(StringComparer.OrdinalIgnoreCase)
     {
-        "bin", "obj", "TestResults", "node_modules", ".git", ".vs", ".idea", "local", "target", "__pycache__", ".venv", "venv", "dist", "build", "vendor"
+        "bin", "obj", "TestResults", "node_modules", ".git", ".vs", ".idea", "local", "target", "__pycache__", ".venv", "venv", "dist", "build", "vendor",
+        "Intermediate", "DerivedDataCache", "Saved", "coverage", "CMakeFiles", "bazel-out", "bazel-bin", "__MACOSX"
     };
+
+    /// <summary>
+    /// 广度优先探测仓库目录中是否存在任意匹配文件：
+    /// 命中首个文件立即早停返回，并限制最大遍历目录数，避免在超大仓库或非目标技术栈仓库中长时间同步扫描。
+    /// </summary>
+    public static bool HasAnyFileBounded(
+        string rootDir,
+        IReadOnlyList<(string Pattern, int MaxDepth)> patterns,
+        int maxVisitedDirectories = 2000)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || patterns is null || patterns.Count == 0 || !Directory.Exists(rootDir))
+        {
+            return false;
+        }
+
+        int maxOverallDepth = 0;
+        foreach (var (_, maxDepth) in patterns)
+        {
+            if (maxDepth > maxOverallDepth)
+            {
+                maxOverallDepth = maxDepth;
+            }
+        }
+
+        string fullRoot = Path.GetFullPath(rootDir);
+        Queue<(string Dir, int Depth)> queue = new();
+        queue.Enqueue((fullRoot, 0));
+        int visited = 0;
+        int dirLimit = Math.Max(1, maxVisitedDirectories);
+
+        while (queue.Count > 0 && visited < dirLimit)
+        {
+            var (dir, depth) = queue.Dequeue();
+            visited++;
+
+            try
+            {
+                foreach (var (pattern, patternMaxDepth) in patterns)
+                {
+                    if (depth > patternMaxDepth)
+                    {
+                        continue;
+                    }
+
+                    if (Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly).Any())
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (depth >= maxOverallDepth || visited >= dirLimit)
+            {
+                continue;
+            }
+
+            try
+            {
+                foreach (string sub in Directory.EnumerateDirectories(dir))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (string.IsNullOrEmpty(name) || name.StartsWith('.') || DefaultIgnoredDirs.Contains(name))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        FileAttributes attrs = File.GetAttributes(sub);
+                        if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    queue.Enqueue((sub, depth + 1));
+                }
+            }
+            catch
+            {
+                // 忽略无权遍历目录。
+            }
+        }
+
+        return false;
+    }
 
     public static List<string> EnumerateFilesBounded(
         string rootDir,

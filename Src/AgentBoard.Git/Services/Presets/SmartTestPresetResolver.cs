@@ -10,6 +10,12 @@ namespace AgentBoard.Git.Services.Presets;
 /// </summary>
 public static class SmartTestPresetResolver
 {
+    private const int DETECTION_CACHE_MAX_ENTRIES = 64;
+    private static readonly TimeSpan DetectionCacheTtl = TimeSpan.FromSeconds(30);
+    private static readonly Lock DetectionCacheLock = new();
+    private static readonly Dictionary<string, CachedDetectionEntry> DetectionCache = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
     private static readonly ISmartTestPresetProvider[] Providers =
     [
         new DotnetAutoSmartTestPresetProvider(),
@@ -19,6 +25,14 @@ public static class SmartTestPresetResolver
         new PythonAutoSmartTestPresetProvider()
     ];
 
+    public static void ClearDetectionCache()
+    {
+        lock (DetectionCacheLock)
+        {
+            DetectionCache.Clear();
+        }
+    }
+
     public static ISmartTestPresetProvider? DetectProvider(string? workingDirectory, string? preferredPreset = null)
     {
         if (string.IsNullOrWhiteSpace(workingDirectory) || !Directory.Exists(workingDirectory))
@@ -27,6 +41,10 @@ public static class SmartTestPresetResolver
         }
 
         string fullRoot = Path.GetFullPath(workingDirectory);
+        string rootPath = Path.GetPathRoot(fullRoot) ?? string.Empty;
+        string cacheKey = string.Equals(fullRoot, rootPath, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+            ? fullRoot
+            : fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (!string.IsNullOrWhiteSpace(preferredPreset) &&
             !string.Equals(preferredPreset.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
         {
@@ -38,8 +56,45 @@ public static class SmartTestPresetResolver
             }
         }
 
-        return Providers.FirstOrDefault(p => p.CanDetect(fullRoot));
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (DetectionCacheLock)
+        {
+            if (DetectionCache.TryGetValue(cacheKey, out CachedDetectionEntry? cached) &&
+                now - cached.CachedAtUtc < DetectionCacheTtl)
+            {
+                return cached.Provider;
+            }
+        }
+
+        ISmartTestPresetProvider? detected = Providers.FirstOrDefault(p => p.CanDetect(fullRoot));
+        lock (DetectionCacheLock)
+        {
+            if (DetectionCache.Count >= DETECTION_CACHE_MAX_ENTRIES && !DetectionCache.ContainsKey(cacheKey))
+            {
+                string? oldestKey = null;
+                DateTimeOffset oldestTime = DateTimeOffset.MaxValue;
+                foreach (var kv in DetectionCache)
+                {
+                    if (kv.Value.CachedAtUtc < oldestTime)
+                    {
+                        oldestTime = kv.Value.CachedAtUtc;
+                        oldestKey = kv.Key;
+                    }
+                }
+
+                if (oldestKey is not null)
+                {
+                    DetectionCache.Remove(oldestKey);
+                }
+            }
+
+            DetectionCache[cacheKey] = new CachedDetectionEntry(detected, now);
+        }
+
+        return detected;
     }
+
+    private sealed record CachedDetectionEntry(ISmartTestPresetProvider? Provider, DateTimeOffset CachedAtUtc);
 
     public static (SmartTestConfig EffectiveSmartTest, bool UsedPreset, string? AppliedPresetId) ResolveEffectiveSmartTest(
         string? workingDirectory,

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Git.Models;
@@ -207,6 +208,56 @@ public sealed class SmartTestAutoPresetGraphTests : IDisposable
         });
         Assert.Equal("Tools/Testing/SmartTest.json", generatePayload.GetProperty("writtenFilePath").GetString());
         Assert.True(File.Exists(Path.Combine(repoDir, "Tools", "Testing", "SmartTest.json")));
+    }
+
+    [Fact]
+    public void DetectProvider_SkipsIgnoredBuildDirsAndCachesResultUntilCleared()
+    {
+        string repoDir = Path.Combine(_tempDir, "cached-non-dotnet");
+        Directory.CreateDirectory(repoDir);
+        // 仅在忽略目录（如 Unreal Intermediate）下放置 .csproj，不应被误判为 .NET 仓库。
+        CreateFile(repoDir, "Intermediate/ProjectFiles/Game.csproj", "<Project />");
+
+        SmartTestPresetResolver.ClearDetectionCache();
+        Assert.Null(SmartTestPresetResolver.DetectProvider(repoDir));
+
+        // 在 TTL 缓存有效期内新增 .sln，命中缓存仍返回 null（避免高频状态查询反复扫盘）。
+        CreateFile(repoDir, "App.sln", "");
+        Assert.Null(SmartTestPresetResolver.DetectProvider(repoDir));
+
+        // 清除缓存后重新探测，应立刻识别为 dotnet-auto。
+        SmartTestPresetResolver.ClearDetectionCache();
+        ISmartTestPresetProvider? detected = SmartTestPresetResolver.DetectProvider(repoDir);
+        Assert.NotNull(detected);
+        Assert.Equal("dotnet-auto", detected!.PresetId);
+    }
+
+    [Fact]
+    public void TestExecutionQueueService_ActiveCountIsZeroAndSnapshotShortCircuitsWhenSmartTokenUnused()
+    {
+        string repoDir = Path.Combine(_tempDir, "non-smart-repo");
+        Directory.CreateDirectory(repoDir);
+        CreateFile(repoDir, "README.md", "# plain repo");
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryName = "PlainRepo",
+            RepositoryRoot = repoDir,
+            DataDirectory = Path.Combine(repoDir, "local", "ab"),
+            VerifyCommands = ["echo ok"],
+            AutoDetectSmartTestWhenUnconfigured = true
+        };
+
+        SqliteTaskRepository taskRepo = new(cfg.ResolveDatabasePath());
+        taskRepo.Initialize();
+        BoardChangeNotifier notifier = new();
+        TaskBoardService board = new(taskRepo, cfg, notifier);
+        TestExecutionQueueService queue = new(board, new StubProcessRunner(), notifier, NullLogger<TestExecutionQueueService>.Instance);
+
+        Assert.Equal(0, queue.ActiveCount);
+        TestQueueSnapshot snapshot = queue.GetSnapshot();
+        Assert.Equal(0, snapshot.ActiveCount);
+        Assert.DoesNotContain(snapshot.Diagnostics, d => string.Equals(d.Code, "SMART_TEST_UNCONFIGURED_FALLBACK", StringComparison.OrdinalIgnoreCase));
     }
 
     private static void CreateFile(string root, string relPath, string content)

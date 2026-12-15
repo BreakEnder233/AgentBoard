@@ -140,7 +140,7 @@ public sealed class UpdateService
 
         IReadOnlyList<BoardRepositoryContext> loadedContexts = _repoManager.GetAllLoadedContexts();
         int activeMergeCount = loadedContexts.Count(c => c.RuntimeController.ActiveMergeTaskId.HasValue);
-        int activeTestCount = loadedContexts.Sum(c => c.TestQueueService.GetSnapshot().ActiveCount);
+        int activeTestCount = loadedContexts.Sum(c => c.TestQueueService.ActiveCount);
         LastUpdateResult? lastResult = ReadLastResult(_userConfigStore.UserHomeDirectory);
 
         lock (_stateLock)

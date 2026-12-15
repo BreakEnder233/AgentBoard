@@ -319,7 +319,7 @@ public sealed class BoardRepositoryManager : IHostedService
                     runningCount = activeTasks.Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Waiting or Enum_TaskStatus.Planning or Enum_TaskStatus.PlanReady);
                     mergeQueuedCount = activeTasks.Count(t => t.Status == Enum_TaskStatus.MergeQueued);
                     activeMergeTaskId = ctx.RuntimeController.ActiveMergeTaskId;
-                    activeTestCount = ctx.TestQueueService.GetSnapshot().ActiveCount;
+                    activeTestCount = ctx.TestQueueService.ActiveCount;
                 }
                 else
                 {
