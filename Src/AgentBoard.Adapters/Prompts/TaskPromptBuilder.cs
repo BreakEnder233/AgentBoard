@@ -816,7 +816,7 @@ public static class TaskPromptBuilder
 
         if (includeLegacySubmitHints && config.ReviewPolicy != Enum_ReviewPolicy.None)
         {
-            sb.AppendLine($"- **交付前需完成代码审阅记录（ReviewPolicy={config.ReviewPolicy}）**：在提交 `board_submit_for_merge` 前调用 `board_manage_governance(action=\"record_review\", taskId={task.Id}{repoArgSuffix}, verdict=\"Passed\", candidateFingerprint=\"...\")` 绑定最新候选版本。");
+            sb.AppendLine($"- **交付前需完成代码审阅记录（ReviewPolicy={config.ReviewPolicy}）**：在提交 `board_submit_for_merge` 前调用 `board_manage_governance(action=\"record_review\", taskId={task.Id}{repoArgSuffix}, verdict=\"Passed\")`（服务端会自动采集当前工作区树指纹，无需手传 `candidateFingerprint`）。");
         }
     }
 

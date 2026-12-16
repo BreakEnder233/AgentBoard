@@ -228,6 +228,7 @@ public static class BoardConfigHotReloader
             config.SmartTestConfigPath,
             config.VerifyCommands,
             VerifyPresets = config.VerifyPresets.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToList(),
+            VerifyPresetCovers = config.VerifyPresetCovers.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToList(),
             config.StepLabelRules,
             config.NonCodeDocPatterns,
             config.SmartTest
@@ -347,6 +348,10 @@ public static class BoardConfigHotReloader
         target.DefaultTestTarget = source.DefaultTestTarget;
         target.VerifyCommands = [.. source.VerifyCommands];
         target.VerifyPresets = source.VerifyPresets.ToDictionary(
+            kvp => kvp.Key,
+            kvp => new List<string>(kvp.Value),
+            StringComparer.OrdinalIgnoreCase);
+        target.VerifyPresetCovers = source.VerifyPresetCovers.ToDictionary(
             kvp => kvp.Key,
             kvp => new List<string>(kvp.Value),
             StringComparer.OrdinalIgnoreCase);

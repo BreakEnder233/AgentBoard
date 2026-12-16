@@ -133,6 +133,26 @@ public static partial class TestUnitDiscoveryService
         List<DiscoveredTestUnit> units = [];
         HashSet<string> seenKeys = new(StringComparer.OrdinalIgnoreCase);
 
+        foreach (string rootFile in Directory.EnumerateFiles(testRoot, "*.cs").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!rootFile.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (string fullClassName in ExtractCSharpTestClassNames(rootFile))
+            {
+                if (seenKeys.Add(fullClassName))
+                {
+                    units.Add(new DiscoveredTestUnit(
+                        Key: fullClassName,
+                        FilterValue: fullClassName,
+                        IsSuiteUnit: false,
+                        SuiteName: string.Empty));
+                }
+            }
+        }
+
         foreach (string subDir in Directory.EnumerateDirectories(testRoot).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
         {
             string suiteName = Path.GetFileName(subDir);
@@ -303,7 +323,7 @@ public static partial class TestUnitDiscoveryService
         }
 
         int dotIdx = rest.IndexOf('.');
-        return dotIdx > 0 ? rest[..dotIdx] : rest;
+        return dotIdx > 0 ? rest[..dotIdx] : string.Empty;
     }
 
     [GeneratedRegex(@"^\s*namespace\s+([A-Za-z0-9_.]+)\s*[;{]", RegexOptions.Multiline)]

@@ -1,3 +1,4 @@
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Models;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
@@ -29,7 +30,11 @@ public static class VerifiedTreeReuseMatcher
         ITestSlotCoordinator? testSlotCoordinator,
         CancellationToken cancellationToken,
         IReadOnlyList<string>? customNonCodeDocPatterns = null,
-        TimeSpan? gitCommandTimeout = null)
+        TimeSpan? gitCommandTimeout = null,
+        SmartTestConfig? smartTestConfig = null,
+        IReadOnlyCollection<string>? knownTestSuites = null,
+        TestAffinityConfig? affinityConfig = null,
+        BoardProjectConfig? effectiveConfig = null)
     {
         if (testSlotCoordinator is null)
         {
@@ -37,14 +42,14 @@ public static class VerifiedTreeReuseMatcher
         }
 
         string presetKey = verifyPreset ?? string.Empty;
-        if (!testSlotCoordinator.TryGetVerifiedTreeRecord(taskId, verifyPreset, out PersistedVerifiedTree? record))
+        if (testSlotCoordinator.TryFindReusableVerifiedTree(taskId, presetKey, taskTreeHash, effectiveConfig, out string? directRunId) ||
+            testSlotCoordinator.TryFindReusableVerifiedTree(taskId, presetKey, mergedTreeHash, effectiveConfig, out directRunId))
         {
-            if (testSlotCoordinator.TryFindReusableVerifiedTree(taskId, presetKey, taskTreeHash, out string? legacyRunId) ||
-                testSlotCoordinator.TryFindReusableVerifiedTree(taskId, presetKey, mergedTreeHash, out legacyRunId))
-            {
-                return new VerifiedTreeReuseDecision(true, false, legacyRunId);
-            }
+            return new VerifiedTreeReuseDecision(true, false, directRunId);
+        }
 
+        if (!testSlotCoordinator.TryGetVerifiedTreeRecord(taskId, verifyPreset, effectiveConfig, out PersistedVerifiedTree? record))
+        {
             return new VerifiedTreeReuseDecision(false, false, null);
         }
 
@@ -79,7 +84,10 @@ public static class VerifiedTreeReuseMatcher
                 baseHeadHash,
                 cancellationToken,
                 customNonCodeDocPatterns,
-                gitCommandTimeout).ConfigureAwait(false))
+                gitCommandTimeout,
+                smartTestConfig,
+                knownTestSuites,
+                affinityConfig).ConfigureAwait(false))
         {
             return new VerifiedTreeReuseDecision(true, true, record.RunId);
         }
@@ -133,7 +141,10 @@ public static class VerifiedTreeReuseMatcher
         string baseHeadHash,
         CancellationToken cancellationToken,
         IReadOnlyList<string>? customNonCodeDocPatterns = null,
-        TimeSpan? gitCommandTimeout = null)
+        TimeSpan? gitCommandTimeout = null,
+        SmartTestConfig? smartTestConfig = null,
+        IReadOnlyCollection<string>? knownTestSuites = null,
+        TestAffinityConfig? affinityConfig = null)
     {
         if (string.IsNullOrWhiteSpace(verifiedCommitHash) ||
             string.IsNullOrWhiteSpace(mergedHeadHash) ||
@@ -206,12 +217,115 @@ public static class VerifiedTreeReuseMatcher
                 return false;
             }
 
-            return !mergedNonDocEntries.Keys.Any(upstreamChangedPaths.Contains);
+            if (mergedNonDocEntries.Keys.Any(upstreamChangedPaths.Contains))
+            {
+                return false;
+            }
+
+            if (smartTestConfig is not null && upstreamChangedPaths.Count > 0)
+            {
+                return AreRebasedSmartTestSuitesDisjoint(
+                    upstreamChangedPaths,
+                    mergedNonDocEntries.Keys,
+                    smartTestConfig,
+                    knownTestSuites,
+                    affinityConfig,
+                    customNonCodeDocPatterns);
+            }
+
+            return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    internal static bool AreRebasedSmartTestSuitesDisjoint(
+        IReadOnlyCollection<string> upstreamChangedPaths,
+        IReadOnlyCollection<string> taskCodePaths,
+        SmartTestConfig smartTestConfig,
+        IReadOnlyCollection<string>? knownTestSuites,
+        TestAffinityConfig? affinityConfig,
+        IReadOnlyList<string>? customNonCodeDocPatterns)
+    {
+        if (upstreamChangedPaths.Count == 0 || taskCodePaths.Count == 0)
+        {
+            return true;
+        }
+
+        foreach (string p in upstreamChangedPaths)
+        {
+            string norm = NonCodePathClassifier.NormalizePath(p);
+            if (norm.Equals(".agentboard.json", StringComparison.OrdinalIgnoreCase) ||
+                norm.Equals("agentboard.config.json", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith("/SmartTest.json", StringComparison.OrdinalIgnoreCase) ||
+                norm.Equals("SmartTest.json", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        HashSet<string> knownSet = knownTestSuites is not null
+            ? new HashSet<string>(knownTestSuites, StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        TestAffinityConfig affinity = affinityConfig ?? TestAffinityConfig.Empty;
+
+        ChangedScopeClassification upstreamScope = SmartTestScopeClassifier.ClassifyChangedPaths(
+            upstreamChangedPaths.ToList(),
+            knownSet,
+            affinity,
+            smartTestConfig,
+            customNonCodeDocPatterns);
+        if (upstreamScope.IsPureDocsOnly)
+        {
+            return true;
+        }
+
+        if (upstreamScope.FallbackToFull || upstreamScope.HasBroadTestSupportChange)
+        {
+            return false;
+        }
+
+        ChangedScopeClassification taskScope = SmartTestScopeClassifier.ClassifyChangedPaths(
+            taskCodePaths.ToList(),
+            knownSet,
+            affinity,
+            smartTestConfig,
+            customNonCodeDocPatterns);
+        if (taskScope.FallbackToFull || taskScope.HasBroadTestSupportChange)
+        {
+            return false;
+        }
+
+        if (upstreamScope.SelectedSuites.Overlaps(taskScope.SelectedSuites))
+        {
+            return false;
+        }
+
+        if (upstreamScope.MatchedExtraSteps.Count > 0 && taskScope.MatchedExtraSteps.Count > 0)
+        {
+            HashSet<string> upstreamExtras = upstreamScope.MatchedExtraSteps
+                .Select(s => s.Label)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (taskScope.MatchedExtraSteps.Any(s => upstreamExtras.Contains(s.Label)))
+            {
+                return false;
+            }
+        }
+
+        if (knownSet.Count == 0 &&
+            smartTestConfig.SuiteSharding?.PathRules.Any(r => r.MatchKnownTestDir) == true)
+        {
+            return false;
+        }
+
+        if (upstreamScope.MatchedDeclarativeShards.Any(s => taskScope.MatchedDeclarativeShards.Contains(s)))
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private static async Task<Dictionary<string, NonDocDiffEntry>?> TryCollectNonDocDiffEntriesAsync(

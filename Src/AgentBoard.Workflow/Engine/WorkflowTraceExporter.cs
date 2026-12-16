@@ -509,9 +509,13 @@ public static class WorkflowTraceExporter
             hints.Add($"包含 {detail.Subtasks.Count} 个子工单，可参考 builtin:parent-wrapup-audit 编排汇总与独立审计闭单阶段。");
         }
 
-        if (testSpans.Count > 1)
+        int distinctTestRuns = testSpans
+            .Select(s => s.RunId.Split('#')[0])
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count();
+        if (distinctTestRuns > 1)
         {
-            hints.Add($"检测到 {testSpans.Count} 次托管测试运行，建议在工作流中复用 builtin:test-verify-loop 或 builtin:code-verify-review-loop。");
+            hints.Add($"检测到 {distinctTestRuns} 次托管测试运行，建议在工作流中复用 builtin:test-verify-loop 或 builtin:code-verify-review-loop。");
         }
 
         if (gov?.ParentAuditRounds.Count > 0)

@@ -165,6 +165,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget, isWorkflowManaged);
 
         bool stepsExpanded = false;
+        bool isFullSuiteRun = false;
         List<TestDiagnosticItem> diagnostics = [.. reloadDiagnostics];
         if (kind == Enum_TestRunKind.Preset &&
             steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
@@ -187,9 +188,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 .ToList();
             diagnostics = expandResult.Diagnostics;
             stepsExpanded = true;
+            isFullSuiteRun = expandResult.IsFullSuiteRun ||
+                (!expandResult.ContainsSmartToken &&
+                 kind == Enum_TestRunKind.Preset &&
+                 TestCoverageDropGuard.IsImplicitFullSuitePreset(resolvedPreset, rawCommands));
+        }
+        else
+        {
+            isFullSuiteRun = kind == Enum_TestRunKind.Preset &&
+                TestCoverageDropGuard.IsImplicitFullSuitePreset(resolvedPreset, steps.Select(s => s.DisplayCommand ?? s.ShellCommand));
         }
 
-        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics, isWorkflowManaged: isWorkflowManaged);
+        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics, isWorkflowManaged: isWorkflowManaged, isFullSuiteRun: isFullSuiteRun);
     }
 
     private (TaskItem Task, BoardProjectConfig EffectiveConfig, IReadOnlyList<TestDiagnosticItem> ReloadDiagnostics, string ResolvedPreset, string? NormalizedFilter, string? NormalizedTarget, Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) PrepareTaskTestRun(
@@ -231,7 +241,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         List<TestRunStepSpec> steps,
         bool stepsExpanded,
         IReadOnlyList<TestDiagnosticItem>? initialDiagnostics = null,
-        bool isWorkflowManaged = false)
+        bool isWorkflowManaged = false,
+        bool isFullSuiteRun = false)
     {
         string runId = BuildRunId(task.Id);
         int retryTotal = task.RetryCount + task.UpstreamConflictRetryCount;
@@ -262,7 +273,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             testTarget: normalizedTarget,
             stepsExpanded: stepsExpanded,
             stepLabelRules: effectiveConfig.StepLabelRules,
-            isWorkflowManaged: isWorkflowManaged);
+            isWorkflowManaged: isWorkflowManaged)
+        {
+            IsFullSuiteRun = isFullSuiteRun ||
+                (!stepsExpanded &&
+                 kind == Enum_TestRunKind.Preset &&
+                 !steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)) &&
+                 TestCoverageDropGuard.IsImplicitFullSuitePreset(resolvedPreset, steps.Select(s => s.DisplayCommand ?? s.ShellCommand)))
+        };
         if (initialDiagnostics is { Count: > 0 })
         {
             entry.AddDiagnostics(initialDiagnostics);
@@ -417,6 +435,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         long taskId,
         string verifyPreset,
         string treeHash,
+        out string? verifiedRunId) =>
+        TryFindReusableVerifiedTree(taskId, verifyPreset, treeHash, effectiveConfig: null, out verifiedRunId);
+
+    public bool TryFindReusableVerifiedTree(
+        long taskId,
+        string verifyPreset,
+        string treeHash,
+        BoardProjectConfig? effectiveConfig,
         out string? verifiedRunId)
     {
         verifiedRunId = null;
@@ -425,13 +451,28 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             return false;
         }
 
+        BoardProjectConfig dominanceConfig = ResolveEffectiveDominanceConfig(effectiveConfig);
         string presetKey = NormalizePresetKey(verifyPreset);
+        string normalizedTree = treeHash.Trim();
         lock (_syncRoot)
         {
-            if (_verifiedTrees.TryGetValue((taskId, presetKey), out VerifiedTreeRecord? record) &&
-                string.Equals(record.TreeHash, treeHash.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (_verifiedTrees.TryGetValue((taskId, presetKey), out VerifiedTreeRecord? exact) &&
+                string.Equals(exact.TreeHash, normalizedTree, StringComparison.OrdinalIgnoreCase))
             {
-                verifiedRunId = record.RunId;
+                verifiedRunId = exact.RunId;
+                return true;
+            }
+
+            VerifiedTreeRecord? covering = _verifiedTrees
+                .Where(pair => pair.Key.TaskId == taskId &&
+                               string.Equals(pair.Value.TreeHash, normalizedTree, StringComparison.OrdinalIgnoreCase) &&
+                               dominanceConfig.DoesVerifyPresetCover(pair.Key.PresetKey, presetKey))
+                .Select(pair => pair.Value)
+                .OrderByDescending(v => v.VerifiedAtUtc)
+                .FirstOrDefault();
+            if (covering is not null)
+            {
+                verifiedRunId = covering.RunId;
                 return true;
             }
         }
@@ -442,21 +483,37 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     public bool TryGetVerifiedTreeRecord(
         long taskId,
         string? verifyPreset,
+        [NotNullWhen(true)] out PersistedVerifiedTree? record) =>
+        TryGetVerifiedTreeRecord(taskId, verifyPreset, effectiveConfig: null, out record);
+
+    public bool TryGetVerifiedTreeRecord(
+        long taskId,
+        string? verifyPreset,
+        BoardProjectConfig? effectiveConfig,
         [NotNullWhen(true)] out PersistedVerifiedTree? record)
     {
+        BoardProjectConfig dominanceConfig = ResolveEffectiveDominanceConfig(effectiveConfig);
         string presetKey = NormalizePresetKey(verifyPreset);
         lock (_syncRoot)
         {
-            if (_verifiedTrees.TryGetValue((taskId, presetKey), out VerifiedTreeRecord? found))
+            KeyValuePair<(long TaskId, string PresetKey), VerifiedTreeRecord>? best = _verifiedTrees
+                .Where(pair => pair.Key.TaskId == taskId &&
+                               (string.Equals(pair.Key.PresetKey, presetKey, StringComparison.OrdinalIgnoreCase) ||
+                                dominanceConfig.DoesVerifyPresetCover(pair.Key.PresetKey, presetKey)))
+                .OrderByDescending(pair => pair.Value.VerifiedAtUtc)
+                .ThenByDescending(pair => string.Equals(pair.Key.PresetKey, presetKey, StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .Cast<KeyValuePair<(long TaskId, string PresetKey), VerifiedTreeRecord>?>()
+                .FirstOrDefault();
+            if (best is { } matched)
             {
                 record = new PersistedVerifiedTree
                 {
                     TaskId = taskId,
-                    PresetKey = presetKey,
-                    TreeHash = found.TreeHash,
-                    CommitHash = found.CommitHash,
-                    RunId = found.RunId,
-                    VerifiedAtUtc = found.VerifiedAtUtc
+                    PresetKey = matched.Key.PresetKey,
+                    TreeHash = matched.Value.TreeHash,
+                    CommitHash = matched.Value.CommitHash,
+                    RunId = matched.Value.RunId,
+                    VerifiedAtUtc = matched.Value.VerifiedAtUtc
                 };
                 return true;
             }
@@ -466,13 +523,19 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         return false;
     }
 
+    private BoardProjectConfig ResolveEffectiveDominanceConfig(BoardProjectConfig? overrideConfig)
+    {
+        if (overrideConfig is not null)
+        {
+            return overrideConfig;
+        }
+
+        return BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, _boardService.Config.RepositoryRoot).EffectiveConfig;
+    }
+
     public bool HasAnyVerifiedTreeForTask(long taskId, string verifyPreset)
     {
-        string presetKey = NormalizePresetKey(verifyPreset);
-        lock (_syncRoot)
-        {
-            return _verifiedTrees.ContainsKey((taskId, presetKey));
-        }
+        return TryGetVerifiedTreeRecord(taskId, verifyPreset, out _);
     }
 
     public async Task<SubmitTestVerificationCheckResult> CheckTaskVerifiedForSubmitAsync(
@@ -1509,80 +1572,84 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         HotReloadedVerifyConfigResult reloadResult = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, entry.WorkingDirectory);
         BoardProjectConfig effectiveConfig = reloadResult.EffectiveConfig;
 
-        if (!entry.PreStateCaptured)
-        {
-            fullLog.AppendLine($"[TestRun] RunId={entry.RunId} Task=#{entry.TaskId} Kind={entry.Kind} Preset={entry.VerifyPreset} Filter={entry.Filter ?? "-"}");
-            fullLog.AppendLine($"[Worktree] {entry.WorkingDirectory}");
-            if (reloadResult.Diagnostics.Count > 0)
-            {
-                entry.AddDiagnostics(reloadResult.Diagnostics);
-            }
-
-            if (entry.Kind == Enum_TestRunKind.Preset)
-            {
-                (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask).ConfigureAwait(false);
-                entry.PreClean = preClean;
-                entry.CommitHash = preCommitHash;
-                entry.TreeHash = preTreeHash;
-                fullLog.AppendLine($"[GitBefore] clean={preClean} commit={preCommitHash ?? "-"} tree={preTreeHash ?? "-"}");
-            }
-
-            if (!entry.StepsExpanded && entry.Steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
-            {
-                List<string> rawCommands = entry.Steps
-                    .Select(s => s.ShellCommand ?? s.DisplayCommand)
-                    .ToList();
-                SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
-                    rawCommands,
-                    entry.WorkingDirectory,
-                    effectiveConfig,
-                    _processRunner,
-                    CancellationToken.None,
-                    _boardService.Runtime.EffectiveTestMaxCpuCores,
-                    vcsProvider: _vcsProvider,
-                    task: entryTask,
-                    historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
-                List<TestRunStepSpec> expandedSpecs = expandResult.Steps
-                    .Select(TestRunStepSpec.FromExpandedVerifyStep)
-                    .ToList();
-                lock (_syncRoot)
-                {
-                    entry.ReplaceSteps(expandedSpecs);
-                    entry.AddDiagnostics(expandResult.Diagnostics);
-                }
-                effectiveConfig = expandResult.EffectiveConfig;
-                fullLog.AppendLine($"[SmartTest] 已按改动面展开为 {expandedSpecs.Count} 个步骤（{expandResult.ModeSummary ?? "标准模式"}）。");
-            }
-            else if (entry.StepsExpanded)
-            {
-                fullLog.AppendLine($"[SmartTest] 已复用入队前按改动面展开的 {entry.Steps.Count} 个步骤。");
-            }
-
-            foreach (TestDiagnosticItem diag in entry.Diagnostics)
-            {
-                fullLog.AppendLine($"[Diagnostic:{diag.Code}] {diag.Title} - {diag.Message}");
-            }
-
-            entry.PreStateCaptured = true;
-        }
-        else
-        {
-            fullLog.AppendLine();
-            fullLog.AppendLine($"[Resume] 合并队列已排空，从步骤 {entry.NextStepIndex + 1}/{entry.Steps.Count} 继续执行。");
-        }
-
         List<TestRunStepResult> stepResults = entry.AccumulatedStepResults;
+        List<ExpandedVerifyStep> runnerSteps = entry.Steps.Select(s => s.ToExpandedVerifyStep()).ToList();
         bool allSucceeded = true;
         string? failureMessage = null;
-        int totalSteps = entry.Steps.Count;
         bool profilingEnabled = effectiveConfig.EnableTestProfiling && (effectiveConfig.SmartTest?.Profiling?.Enabled ?? true);
-        string reportTempRoot = Path.Combine(effectiveConfig.ResolveTestReportsRootPath(), entry.RunId);
 
         try
         {
-            List<ExpandedVerifyStep> runnerSteps = entry.Steps
-                .Select(s => s.ToExpandedVerifyStep())
-                .ToList();
+            if (!entry.PreStateCaptured)
+            {
+                fullLog.AppendLine($"[TestRun] RunId={entry.RunId} Task=#{entry.TaskId} Kind={entry.Kind} Preset={entry.VerifyPreset} Filter={entry.Filter ?? "-"}");
+                fullLog.AppendLine($"[Worktree] {entry.WorkingDirectory}");
+                if (reloadResult.Diagnostics.Count > 0)
+                {
+                    entry.AddDiagnostics(reloadResult.Diagnostics);
+                }
+
+                if (entry.Kind == Enum_TestRunKind.Preset)
+                {
+                    (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask).ConfigureAwait(false);
+                    entry.PreClean = preClean;
+                    entry.CommitHash = preCommitHash;
+                    entry.TreeHash = preTreeHash;
+                    fullLog.AppendLine($"[GitBefore] clean={preClean} commit={preCommitHash ?? "-"} tree={preTreeHash ?? "-"}");
+                }
+
+                if (!entry.StepsExpanded && entry.Steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)))
+                {
+                    List<string> rawCommands = entry.Steps
+                        .Select(s => s.ShellCommand ?? s.DisplayCommand)
+                        .ToList();
+                    SmartTestExpansionResult expandResult = await SmartTestStepExpander.ExpandDetailedAsync(
+                        rawCommands,
+                        entry.WorkingDirectory,
+                        effectiveConfig,
+                        _processRunner,
+                        CancellationToken.None,
+                        _boardService.Runtime.EffectiveTestMaxCpuCores,
+                        vcsProvider: _vcsProvider,
+                        task: entryTask,
+                        historicalSuiteDurationsMs: _testProfiler?.GetHistoricalSuiteMedians()).ConfigureAwait(false);
+                    List<TestRunStepSpec> expandedSpecs = expandResult.Steps
+                        .Select(TestRunStepSpec.FromExpandedVerifyStep)
+                        .ToList();
+                    lock (_syncRoot)
+                    {
+                        entry.ReplaceSteps(expandedSpecs);
+                        entry.AddDiagnostics(expandResult.Diagnostics);
+                        entry.IsFullSuiteRun = expandResult.IsFullSuiteRun ||
+                            (!expandResult.ContainsSmartToken &&
+                             entry.Kind == Enum_TestRunKind.Preset &&
+                             TestCoverageDropGuard.IsImplicitFullSuitePreset(entry.VerifyPreset, rawCommands));
+                    }
+                    effectiveConfig = expandResult.EffectiveConfig;
+                    profilingEnabled = effectiveConfig.EnableTestProfiling && (effectiveConfig.SmartTest?.Profiling?.Enabled ?? true);
+                    runnerSteps = expandResult.Steps;
+                    fullLog.AppendLine($"[SmartTest] 已按改动面展开为 {expandedSpecs.Count} 个步骤（{expandResult.ModeSummary ?? "标准模式"}）。");
+                }
+                else if (entry.StepsExpanded)
+                {
+                    fullLog.AppendLine($"[SmartTest] 已复用入队前按改动面展开的 {entry.Steps.Count} 个步骤。");
+                }
+
+                foreach (TestDiagnosticItem diag in entry.Diagnostics)
+                {
+                    fullLog.AppendLine($"[Diagnostic:{diag.Code}] {diag.Title} - {diag.Message}");
+                }
+
+                entry.PreStateCaptured = true;
+            }
+            else
+            {
+                fullLog.AppendLine();
+                fullLog.AppendLine($"[Resume] 合并队列已排空，从步骤 {entry.NextStepIndex + 1}/{entry.Steps.Count} 继续执行。");
+            }
+
+            int totalSteps = entry.Steps.Count;
+            string reportTempRoot = Path.Combine(effectiveConfig.ResolveTestReportsRootPath(), entry.RunId);
 
             VerifyBatchRunOutcome outcome = await VerifyStepBatchRunner.RunAsync(new VerifyBatchRunRequest
             {
@@ -1686,6 +1753,37 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             fullLog.AppendLine($"[GitAfter] clean={postClean} tree={postTreeHash ?? "-"} commit={verifiedCommitHash ?? "-"} reusableForMerge={reusableForMerge}");
         }
 
+        long? fullBaselineCases = entry.IsFullSuiteRun ? _testProfiler?.GetFullSuiteBaselineCases() : null;
+        CoverageDropEvaluation dropEval = await TestCoverageDropGuard.EvaluateAsync(
+            _processRunner,
+            effectiveConfig,
+            runnerSteps,
+            stepResults,
+            entry.IsFullSuiteRun,
+            profilingEnabled,
+            allSucceeded,
+            fullBaselineCases,
+            entry.WorkingDirectory,
+            entryTask,
+            _vcsProvider).ConfigureAwait(false);
+        bool coverageDropTripped = dropEval.Tripped;
+        if (dropEval.Tripped)
+        {
+            allSucceeded = false;
+            reusableForMerge = false;
+            verifiedTreeHash = null;
+            verifiedCommitHash = null;
+            failureMessage = dropEval.FailureMessage;
+            if (dropEval.Diagnostic is not null)
+            {
+                lock (_syncRoot)
+                {
+                    entry.AddDiagnostics([dropEval.Diagnostic]);
+                }
+                fullLog.AppendLine($"[Diagnostic:{dropEval.Diagnostic.Code}] {dropEval.Diagnostic.Title} - {dropEval.Diagnostic.Message}");
+            }
+        }
+
         if (_testProfiler is not null && profilingEnabled && stepResults.Count > 0)
         {
             long totalWallMs = entry.StartedAtUtc.HasValue
@@ -1699,6 +1797,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 RunId = entry.RunId,
                 TaskId = entry.TaskId,
                 VerifyPreset = entry.VerifyPreset,
+                IsFullSuiteRun = entry.IsFullSuiteRun && !coverageDropTripped,
+                ExcludedFromBaseline = coverageDropTripped,
                 TotalWallDurationMs = totalWallMs,
                 DefaultAllocatedCores = defaultCores,
                 Steps = stepResults,
@@ -1786,7 +1886,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             PumpQueueUnderLock();
         }
 
-        TryRecordSpanCompleted(previousSpanId, Enum_TestRunStatus.Queued, yieldedAtUtc);
+        TryRecordSpanCompleted(previousSpanId, Enum_TestRunStatus.Yielded, yieldedAtUtc);
         _notifier.NotifyChanged($"test_queue_yielded:{entry.TaskId}");
     }
 
@@ -2221,7 +2321,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                             persisted.EnqueuedAtUtc,
                             isExternalSlotLease: false,
                             testTarget: persisted.TestTarget,
-                            stepLabelRules: _boardService.Config.StepLabelRules);
+                            stepLabelRules: _boardService.Config.StepLabelRules)
+                        {
+                            IsFullSuiteRun = kind == Enum_TestRunKind.Preset &&
+                                !steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)) &&
+                                TestCoverageDropGuard.IsImplicitFullSuitePreset(
+                                    persisted.VerifyPreset,
+                                    steps.Select(s => s.DisplayCommand ?? s.ShellCommand))
+                        };
                         _allRuns[entry.RunId] = entry;
                         InsertQueuedSortedUnderLock(entry);
                         TryRecordSpanEnqueued(entry);

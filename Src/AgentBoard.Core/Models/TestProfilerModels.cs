@@ -100,6 +100,8 @@ public sealed class TestRunProfileSummary
     public required string RunId { get; init; }
     public required long TaskId { get; init; }
     public required string VerifyPreset { get; init; }
+    public bool IsFullSuiteRun { get; init; }
+    public bool ExcludedFromBaseline { get; init; }
     public required DateTimeOffset RecordedAtUtc { get; init; }
     public int TotalCases { get; init; }
     public int PassedCases { get; init; }

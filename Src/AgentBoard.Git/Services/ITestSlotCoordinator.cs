@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Models;
 using AgentBoard.Git.Models;
 
@@ -23,6 +24,14 @@ public interface ITestSlotCoordinator
         string treeHash,
         out string? verifiedRunId);
 
+    bool TryFindReusableVerifiedTree(
+        long taskId,
+        string verifyPreset,
+        string treeHash,
+        BoardProjectConfig? effectiveConfig,
+        out string? verifiedRunId) =>
+        TryFindReusableVerifiedTree(taskId, verifyPreset, treeHash, out verifiedRunId);
+
     bool TryGetVerifiedTreeRecord(
         long taskId,
         string? verifyPreset,
@@ -31,6 +40,13 @@ public interface ITestSlotCoordinator
         record = null;
         return false;
     }
+
+    bool TryGetVerifiedTreeRecord(
+        long taskId,
+        string? verifyPreset,
+        BoardProjectConfig? effectiveConfig,
+        [NotNullWhen(true)] out PersistedVerifiedTree? record) =>
+        TryGetVerifiedTreeRecord(taskId, verifyPreset, out record);
 
     bool HasAnyVerifiedTreeForTask(long taskId, string verifyPreset) => false;
 

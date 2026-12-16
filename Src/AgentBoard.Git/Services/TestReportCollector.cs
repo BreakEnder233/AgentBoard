@@ -17,6 +17,52 @@ public sealed record PreparedReportStep(
 /// </summary>
 public static partial class TestReportCollector
 {
+    public static bool IsReportCollectionSupported(ExpandedVerifyStep step, IReadOnlyList<string>? extraReportGlobs = null)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        if (extraReportGlobs is { Count: > 0 })
+        {
+            return true;
+        }
+
+        if (step.ShellCommand is not null)
+        {
+            string cmd = step.ShellCommand;
+            return (IsSingleInvocationDotnetTest(cmd) &&
+                    !cmd.Contains("--logger", StringComparison.OrdinalIgnoreCase) &&
+                    !cmd.Contains("--results-directory", StringComparison.OrdinalIgnoreCase)) ||
+                   (PytestCommandPattern().IsMatch(cmd) &&
+                    !HasUnquotedChainOperator(cmd) &&
+                    !cmd.Contains("--junitxml", StringComparison.OrdinalIgnoreCase)) ||
+                   GoTestJsonPattern().IsMatch(cmd);
+        }
+
+        if (!string.IsNullOrWhiteSpace(step.Executable) && step.Arguments is not null)
+        {
+            string exeName = Path.GetFileNameWithoutExtension(step.Executable);
+            IReadOnlyList<string> args = step.Arguments;
+            if (string.Equals(exeName, GitConsts.DOTNET_EXECUTABLE, StringComparison.OrdinalIgnoreCase) &&
+                args.Count > 0 &&
+                string.Equals(args[0], SmartTestConsts.DOTNET_TEST_SUBCOMMAND, StringComparison.OrdinalIgnoreCase))
+            {
+                return !args.Any(a => a.Contains("trx", StringComparison.OrdinalIgnoreCase) || a.StartsWith("--logger", StringComparison.OrdinalIgnoreCase)) &&
+                       !args.Any(a => a.StartsWith("--results-directory", StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (string.Equals(exeName, "pytest", StringComparison.OrdinalIgnoreCase))
+            {
+                return !args.Any(a => a.StartsWith("--junitxml", StringComparison.OrdinalIgnoreCase));
+            }
+
+            return string.Equals(exeName, "go", StringComparison.OrdinalIgnoreCase) &&
+                   args.Count > 0 &&
+                   string.Equals(args[0], "test", StringComparison.OrdinalIgnoreCase) &&
+                   args.Any(a => string.Equals(a, "-json", StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
     public static PreparedReportStep PrepareStepForReportCollection(
         ExpandedVerifyStep step,
         string? reportRootDir,

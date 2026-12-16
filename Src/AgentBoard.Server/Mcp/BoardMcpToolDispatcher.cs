@@ -1221,17 +1221,28 @@ public sealed class BoardMcpToolDispatcher
                 string rawVerdict = McpJsonArgReader.RequireString(args, "verdict");
                 Enum_ReviewVerdict verdict = McpJsonArgReader.ParseEnum(rawVerdict, Enum_ReviewVerdict.None);
                 string? baseRef = McpJsonArgReader.GetString(args, "baseRef");
-                string? fingerprint = McpJsonArgReader.GetString(args, "candidateFingerprint");
+                string? fingerprint = McpJsonArgReader.GetString(args, "candidateFingerprint")?.Trim();
                 IReadOnlyDictionary<string, VcsFileEntry>? candidateFiles = null;
                 if (_vcsProvider is not null)
                 {
                     TaskItem t = _boardService.GetTaskDetail(taskId)?.Task
                         ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
                     VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(t, cancellationToken).ConfigureAwait(false);
-                    if (string.IsNullOrWhiteSpace(fingerprint))
+                    string? snapCommit = snap.CommitOrRevision?.Trim();
+                    bool matchesCommitHash = _vcsProvider.Capabilities.SupportsLocalCommit &&
+                        !string.IsNullOrWhiteSpace(fingerprint) &&
+                        !string.IsNullOrWhiteSpace(snapCommit) &&
+                        (string.Equals(fingerprint, snapCommit, StringComparison.OrdinalIgnoreCase) ||
+                         (fingerprint.Length >= 7 && snapCommit.StartsWith(fingerprint, StringComparison.OrdinalIgnoreCase)));
+                    if (string.IsNullOrWhiteSpace(fingerprint) || matchesCommitHash)
                     {
                         fingerprint = snap.Fingerprint;
                     }
+                    else if (!string.Equals(fingerprint, snap.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ArgumentException($"candidateFingerprint ({fingerprint}) 与当前候选树指纹 ({snap.Fingerprint}) 及当前提交 ({snapCommit ?? "-"}) 均不匹配，请省略该参数由服务端自动绑定。");
+                    }
+
                     candidateFiles = snap.Files;
                     if (string.IsNullOrWhiteSpace(baseRef))
                     {

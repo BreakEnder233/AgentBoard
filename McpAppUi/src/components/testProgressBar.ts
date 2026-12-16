@@ -331,11 +331,13 @@ export function renderDetailTestProgressSection(run: TestRunRecord | null | unde
     ? '执行中'
     : run.status === 'Queued'
       ? `排队第 ${run.queuePosition || 1} 位`
-      : run.status === 'Succeeded'
-        ? '已通过'
-        : run.status === 'Failed'
-          ? '未通过'
-          : '已取消';
+      : run.status === 'Yielded'
+        ? '已让路重排'
+        : run.status === 'Succeeded'
+          ? '已通过'
+          : run.status === 'Failed'
+            ? '未通过'
+            : '已取消';
 
   const fillCls = run.status === 'Succeeded'
     ? 'test-progress-fill is-done'

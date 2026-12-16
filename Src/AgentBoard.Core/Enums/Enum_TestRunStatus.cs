@@ -6,5 +6,6 @@ public enum Enum_TestRunStatus
     Running = 1,
     Succeeded = 2,
     Failed = 3,
-    Cancelled = 4
+    Cancelled = 4,
+    Yielded = 5
 }

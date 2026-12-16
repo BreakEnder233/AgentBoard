@@ -9,6 +9,8 @@ public sealed class TestRunProfileInput
     public required string RunId { get; init; }
     public required long TaskId { get; init; }
     public required string VerifyPreset { get; init; }
+    public bool IsFullSuiteRun { get; init; }
+    public bool ExcludedFromBaseline { get; init; }
     public required long TotalWallDurationMs { get; init; }
     public required int DefaultAllocatedCores { get; init; }
     public required IReadOnlyList<TestRunStepResult> Steps { get; init; }
@@ -59,6 +61,32 @@ public sealed class TestProfilerService
             }
 
             return medians;
+        }
+    }
+
+    public long? GetFullSuiteBaselineCases(int window = 5)
+    {
+        int cap = Math.Clamp(window, 1, MAX_RECENT_PROFILES);
+        lock (_syncRoot)
+        {
+            List<int> counts = _recentProfiles
+                .Where(p => !p.ExcludedFromBaseline &&
+                            p.TotalCases >= 20 &&
+                            (p.IsFullSuiteRun || string.Equals(p.VerifyPreset, "full", StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(p => p.RecordedAtUtc)
+                .Take(cap)
+                .Select(p => p.TotalCases)
+                .OrderBy(c => c)
+                .ToList();
+            if (counts.Count == 0)
+            {
+                return null;
+            }
+
+            int mid = counts.Count / 2;
+            return counts.Count % 2 == 1
+                ? counts[mid]
+                : (counts[mid - 1] + counts[mid]) / 2L;
         }
     }
 
@@ -175,7 +203,10 @@ public sealed class TestProfilerService
                     RunId = input.RunId,
                     RecordedAtUtc = now
                 };
-                newSuiteSamples.Add(sample);
+                if (!input.ExcludedFromBaseline)
+                {
+                    newSuiteSamples.Add(sample);
+                }
 
                 long? baselineMs = priorMedians.TryGetValue(grp.Key, out long prior) ? prior : null;
                 int existingSamples = _suiteHistory.TryGetValue(grp.Key, out var hList) ? hList.Count : 0;
@@ -334,6 +365,8 @@ public sealed class TestProfilerService
             RunId = input.RunId,
             TaskId = input.TaskId,
             VerifyPreset = input.VerifyPreset,
+            IsFullSuiteRun = input.IsFullSuiteRun,
+            ExcludedFromBaseline = input.ExcludedFromBaseline,
             RecordedAtUtc = now,
             TotalCases = allCases.Count,
             PassedCases = passedCases,
@@ -588,7 +621,9 @@ public sealed class TestProfilerService
     private long? ComputePresetWallBaselineUnderLock(string verifyPreset)
     {
         List<long> priorWalls = _recentProfiles
-            .Where(p => string.Equals(p.VerifyPreset, verifyPreset, StringComparison.OrdinalIgnoreCase) && p.WallDurationMs > 0)
+            .Where(p => !p.ExcludedFromBaseline &&
+                        string.Equals(p.VerifyPreset, verifyPreset, StringComparison.OrdinalIgnoreCase) &&
+                        p.WallDurationMs > 0)
             .Take(15)
             .Select(p => p.WallDurationMs)
             .OrderBy(v => v)

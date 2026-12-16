@@ -24,6 +24,7 @@ internal sealed class TestQueueEntry
     public int Priority { get; }
     public IReadOnlyList<TestRunStepSpec> Steps { get; private set; }
     public bool StepsExpanded { get; private set; }
+    public bool IsFullSuiteRun { get; set; }
     public IReadOnlyList<StepLabelRule>? StepLabelRules { get; }
     public DateTimeOffset EnqueuedAtUtc { get; }
     public bool IsExternalSlotLease { get; }

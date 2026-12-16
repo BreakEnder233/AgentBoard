@@ -89,17 +89,13 @@ public static class DynamicTestShardPlanner
 
         if (iso is not null && !manualHandlesSerial)
         {
-            HashSet<string> excludedSuiteNames = new(iso.SerialBearingSuites, StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrWhiteSpace(iso.SerialGroupSuite))
             {
-                excludedSuiteNames.Add(iso.SerialGroupSuite);
-            }
-
-            if (excludedSuiteNames.Count > 0)
-            {
+                string serialSuite = iso.SerialGroupSuite.Trim();
                 foreach (DiscoveredTestUnit u in candidateUnits)
                 {
-                    if (!string.IsNullOrWhiteSpace(u.SuiteName) && excludedSuiteNames.Contains(u.SuiteName))
+                    if (!string.IsNullOrWhiteSpace(u.SuiteName) &&
+                        string.Equals(u.SuiteName, serialSuite, StringComparison.OrdinalIgnoreCase))
                     {
                         claimedBySuiteBuckets.Add(u);
                     }
@@ -181,12 +177,43 @@ public static class DynamicTestShardPlanner
 
         if (defaultUnits.Count > 0)
         {
+            int reservedCoresInGroup = 0;
+            if (!string.IsNullOrWhiteSpace(dynamicConfig.ParallelGroup))
+            {
+                foreach (ParallelShardCandidate cand in candidates)
+                {
+                    if (string.Equals(cand.ParallelGroup, dynamicConfig.ParallelGroup, StringComparison.OrdinalIgnoreCase) &&
+                        (!cand.MinBudgetCoresForParallel.HasValue || budgetCores >= cand.MinBudgetCoresForParallel.Value))
+                    {
+                        int defaultMin = cand.Step.ParallelPolicy == Enum_TestParallelPolicy.StrictSingleThread || budgetCores < 4 ? 1 : 2;
+                        reservedCoresInGroup += Math.Max(0, cand.MinCores ?? defaultMin);
+                    }
+                }
+
+                foreach (BucketExecutionPlan bp in bucketPlans)
+                {
+                    string bpGroup = string.IsNullOrWhiteSpace(bp.ParallelGroup) ? dynamicConfig.ParallelGroup : bp.ParallelGroup;
+                    if (string.Equals(bpGroup, dynamicConfig.ParallelGroup, StringComparison.OrdinalIgnoreCase))
+                    {
+                        int defaultMin = bp.Policy == Enum_TestParallelPolicy.StrictSingleThread || budgetCores < 4 ? 1 : 2;
+                        int perBinMin = bp.MinCores ?? (bp.DedicatedCores is > 0 ? bp.DedicatedCores.Value : defaultMin);
+                        int estBins = bp.Units.Count < Math.Max(2, dynamicConfig.MinUnitsToShard)
+                            ? 1
+                            : Math.Clamp(bp.Units.Count, 1, Math.Max(1, bp.MaxShards));
+                        reservedCoresInGroup += perBinMin * estBins;
+                    }
+                }
+            }
+
+            int logicBudgetCores = Math.Max(1, budgetCores - reservedCoresInGroup);
             int autoShardCount = dynamicConfig.TargetShardCount > 0
                 ? dynamicConfig.TargetShardCount
-                : Math.Clamp(
-                    Math.Max(1, budgetCores) / Math.Max(1, dynamicConfig.MinCoresPerShard),
-                    1,
-                    Math.Max(1, dynamicConfig.MaxShards));
+                : (logicBudgetCores <= 1
+                    ? 1
+                    : Math.Clamp(
+                        logicBudgetCores / Math.Max(1, dynamicConfig.MinCoresPerShard),
+                        1,
+                        Math.Max(1, dynamicConfig.MaxShards)));
             string extraAnd = tagFilterExclusions.Count > 0
                 ? string.Join(runner.FilterAndJoiner, tagFilterExclusions.Distinct(StringComparer.Ordinal))
                 : string.Empty;

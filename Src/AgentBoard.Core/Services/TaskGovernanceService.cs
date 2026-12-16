@@ -713,6 +713,11 @@ public sealed class TaskGovernanceService
             throw new ArgumentException("评审结论不能为 None（请使用 Passed / NeedsChanges / Blocked）。", nameof(verdict));
         }
 
+        string normalizedFingerprint = string.IsNullOrWhiteSpace(candidateFingerprint)
+            ? throw new ArgumentException("candidateFingerprint 不能为空。", nameof(candidateFingerprint))
+            : candidateFingerprint.Trim();
+        candidateFingerprint = normalizedFingerprint;
+
         TaskItem task = _taskRepository.GetTask(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 

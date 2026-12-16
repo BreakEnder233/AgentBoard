@@ -8,6 +8,7 @@ using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
+using AgentBoard.Git.Services.Presets;
 using AgentBoard.Git.Vcs;
 
 namespace AgentBoard.Git.Services;
@@ -735,6 +736,28 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         string mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
         string mergedHeadHash = await RequireGitOutputAsync(["rev-parse", "HEAD"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
 
+        BoardProjectConfig effectiveReuseConfig = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_config, mergeWorktreePath).EffectiveConfig;
+        SmartTestConfig? smartReuseCfg = effectiveReuseConfig.SmartTest;
+        if (smartReuseCfg is null && effectiveReuseConfig.AutoDetectSmartTestWhenUnconfigured)
+        {
+            ISmartTestPresetProvider? autoProvider = SmartTestPresetResolver.DetectProvider(mergeWorktreePath);
+            if (autoProvider is not null)
+            {
+                smartReuseCfg = new SmartTestConfig { Preset = autoProvider.PresetId };
+            }
+        }
+        if (smartReuseCfg is not null)
+        {
+            (smartReuseCfg, _, _) = SmartTestPresetResolver.ResolveEffectiveSmartTest(mergeWorktreePath, smartReuseCfg);
+        }
+
+        IReadOnlyCollection<string>? knownSuitesForReuse = smartReuseCfg?.SuiteSharding is not null
+            ? SmartTestScopeClassifier.DiscoverTestDirectories(mergeWorktreePath, smartReuseCfg.SuiteSharding.TestDiscovery)
+            : null;
+        TestAffinityConfig? affinityForReuse = smartReuseCfg?.SuiteSharding is not null
+            ? SmartTestScopeClassifier.LoadAffinityConfig(mergeWorktreePath, smartReuseCfg.SuiteSharding.AffinityFilePath)
+            : null;
+
         VerifiedTreeReuseDecision reuseDecision = await VerifiedTreeReuseMatcher.TryMatchAsync(
             _processRunner,
             mergeWorktreePath,
@@ -746,8 +769,12 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             baseHeadHash,
             _testSlotCoordinator,
             cancellationToken,
-            _config.NonCodeDocPatterns,
-            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds)).ConfigureAwait(false);
+            effectiveReuseConfig.NonCodeDocPatterns,
+            ProcessTimeoutHelper.Resolve(effectiveReuseConfig.GitCommandTimeoutSeconds),
+            smartReuseCfg,
+            knownSuitesForReuse,
+            affinityForReuse,
+            effectiveReuseConfig).ConfigureAwait(false);
 
         if (reuseDecision.Matched)
         {
@@ -832,6 +859,31 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             }).ConfigureAwait(false);
 
             mergeVerifySw.Stop();
+            bool isFullSuiteRun = expandResult.IsFullSuiteRun ||
+                (!expandResult.ContainsSmartToken &&
+                 TestCoverageDropGuard.IsImplicitFullSuitePreset(task.VerifyPreset, verifyCommands));
+            long? preRunFullBaseline = isFullSuiteRun ? _testProfiler?.GetFullSuiteBaselineCases() : null;
+            CoverageDropEvaluation dropEval = await TestCoverageDropGuard.EvaluateAsync(
+                _processRunner,
+                effectiveConfig,
+                expandedSteps,
+                collectedSteps,
+                isFullSuiteRun,
+                profilingEnabled,
+                outcome.Succeeded,
+                preRunFullBaseline,
+                mergeWorktreePath,
+                task,
+                vcsProvider: null,
+                cancellationToken).ConfigureAwait(false);
+
+            List<TestDiagnosticItem> effectiveDiagnostics = [.. expandResult.Diagnostics];
+            if (dropEval.Tripped && dropEval.Diagnostic is not null)
+            {
+                effectiveDiagnostics.Add(dropEval.Diagnostic);
+                logBuilder.AppendLine($"[Diagnostic:{dropEval.Diagnostic.Code}] {dropEval.Diagnostic.Title} - {dropEval.Diagnostic.Message}");
+            }
+
             if (_testProfiler is not null && profilingEnabled && collectedSteps.Count > 0)
             {
                 int defaultCores = _runtimeController?.EffectiveTestMaxCpuCores is > 0
@@ -842,18 +894,25 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     RunId = string.IsNullOrWhiteSpace(activeVerifyRunId) ? $"merge-{task.Id}-{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}" : activeVerifyRunId,
                     TaskId = task.Id,
                     VerifyPreset = task.VerifyPreset,
+                    IsFullSuiteRun = isFullSuiteRun && !dropEval.Tripped,
+                    ExcludedFromBaseline = dropEval.Tripped,
                     TotalWallDurationMs = mergeVerifySw.ElapsedMilliseconds,
                     DefaultAllocatedCores = defaultCores,
                     Steps = collectedSteps,
                     StepLabelRules = effectiveConfig.StepLabelRules,
                     ProfilingConfig = effectiveConfig.SmartTest?.Profiling,
-                    InitialDiagnostics = expandResult.Diagnostics
+                    InitialDiagnostics = effectiveDiagnostics
                 });
                 _testSlotCoordinator?.RecordExternalVerifyProfileAndDiagnostics(task.Id, profile.Diagnostics, profile);
             }
-            else if (expandResult.Diagnostics.Count > 0)
+            else if (effectiveDiagnostics.Count > 0)
             {
-                _testSlotCoordinator?.RecordExternalVerifyProfileAndDiagnostics(task.Id, expandResult.Diagnostics, profile: null);
+                _testSlotCoordinator?.RecordExternalVerifyProfileAndDiagnostics(task.Id, effectiveDiagnostics, profile: null);
+            }
+
+            if (dropEval.Tripped)
+            {
+                return Fail(Enum_MergeFailureKind.VerifyFailed, $"合并前验证失败：{dropEval.FailureMessage}", logBuilder.ToString(), baseHeadHash);
             }
 
             if (!outcome.Succeeded)

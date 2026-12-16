@@ -114,6 +114,7 @@ public sealed class BoardProjectConfig
     public List<string> SetupCommands { get; set; } = [];
     public List<string> VerifyCommands { get; set; } = [];
     public Dictionary<string, List<string>> VerifyPresets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<string>> VerifyPresetCovers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, List<ConfiguredModelOption>> AdapterModels { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public string ResolveWorktreeRootPath()
@@ -212,4 +213,96 @@ public sealed class BoardProjectConfig
 
         return VerifyCommands;
     }
+
+    /// <summary>
+    /// 判断已通过验证的预设（<paramref name="verifiedPreset"/>）是否完全覆盖目标预设（<paramref name="requiredPreset"/>）。
+    /// 支持同名相等、显式 <see cref="VerifyPresetCovers"/> 映射，以及命令集与全量智能测试令牌包含关系推导。
+    /// </summary>
+    public bool DoesVerifyPresetCover(string? verifiedPreset, string? requiredPreset)
+    {
+        string verifiedNorm = NormalizePresetName(verifiedPreset);
+        string requiredNorm = NormalizePresetName(requiredPreset);
+
+        if (string.Equals(verifiedNorm, requiredNorm, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(requiredNorm, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(verifiedNorm, BoardCoreConsts.VERIFY_PRESET_SKIP, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (VerifyPresetCovers.TryGetValue(verifiedNorm, out List<string>? explicitCovers) &&
+            explicitCovers.Any(p => string.Equals(NormalizePresetName(p), requiredNorm, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        // 未在 VerifyPresets 中显式定义的非 default 预设名不得静默回退到 VerifyCommands 来充当/匹配其他预设。
+        bool verifiedIsKnown = string.Equals(verifiedNorm, BoardCoreConsts.VERIFY_PRESET_DEFAULT, StringComparison.OrdinalIgnoreCase)
+            || VerifyPresets.ContainsKey(verifiedNorm);
+        bool requiredIsKnown = string.Equals(requiredNorm, BoardCoreConsts.VERIFY_PRESET_DEFAULT, StringComparison.OrdinalIgnoreCase)
+            || VerifyPresets.ContainsKey(requiredNorm);
+        if (!verifiedIsKnown || !requiredIsKnown)
+        {
+            return false;
+        }
+
+        List<string> requiredCommands = ResolveVerifyCommands(requiredNorm)
+            .Select(c => c.Trim())
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .ToList();
+        if (requiredCommands.Count == 0)
+        {
+            return false;
+        }
+
+        List<string> verifiedCommands = ResolveVerifyCommands(verifiedNorm)
+            .Select(c => c.Trim())
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .ToList();
+        if (verifiedCommands.Count == 0)
+        {
+            return false;
+        }
+
+        bool verifiedHasFullSmartToken = verifiedCommands.Any(IsFullSmartToken);
+        bool verifiedHasAnySmartToken = verifiedHasFullSmartToken || verifiedCommands.Any(IsSmartToken);
+
+        foreach (string req in requiredCommands)
+        {
+            if (verifiedCommands.Any(v => string.Equals(v, req, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            if (IsSmartToken(req))
+            {
+                bool reqIsFull = IsFullSmartToken(req);
+                if (reqIsFull ? verifiedHasFullSmartToken : verifiedHasAnySmartToken)
+                {
+                    continue;
+                }
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string NormalizePresetName(string? preset) =>
+        string.IsNullOrWhiteSpace(preset) ? BoardCoreConsts.VERIFY_PRESET_DEFAULT : preset.Trim();
+
+    private static bool IsSmartToken(string command) =>
+        string.Equals(command, "@smart-test", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(command, "@smart-test:full", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(command, "@smart-dotnet-test", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(command, "@smart-dotnet-test:full", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsFullSmartToken(string command) =>
+        string.Equals(command, "@smart-test:full", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(command, "@smart-dotnet-test:full", StringComparison.OrdinalIgnoreCase);
 }
