@@ -247,6 +247,12 @@ public sealed class TaskBoardService
             if (taskById.TryGetValue(depId, out TaskItem? dep))
             {
                 string? depWalkthroughAbs = ResolveExistingTaskStorageAbsolutePath(dep.Id, dep.WalkthroughDocPath);
+                TaskReviewRecord? depReview = _governanceService?.GetGovernanceDetail(dep.Id).LatestReview;
+                string? reviewSummary = depReview is null
+                    ? null
+                    : depReview.Findings.Count > 0
+                        ? $"{depReview.Verdict}（{depReview.Reviewer}）：{string.Join("；", depReview.Findings.Take(3))}"
+                        : $"{depReview.Verdict}（{depReview.Reviewer}）";
                 prerequisites.Add(new PrerequisiteHandoff
                 {
                     TaskId = dep.Id,
@@ -255,6 +261,7 @@ public sealed class TaskBoardService
                     MergedCommitHash = dep.MergedCommitHash ?? dep.DeliveredBranchHash,
                     CompletionSummary = dep.CompletionSummary,
                     ChangedFiles = [.. dep.ChangedFiles],
+                    ReviewSummary = reviewSummary,
                     WalkthroughAbsolutePath = depWalkthroughAbs
                 });
             }

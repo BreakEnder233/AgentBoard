@@ -413,10 +413,10 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 INSERT INTO TaskParentAuditRounds (
                     TaskId, RoundNumber, AuditorId, AuditorRole, AggregateFingerprint, ParentCandidateFingerprint,
-                    Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc
+                    Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedCommitHash, BlockingFindingsCount, AuditedAtUtc
                 ) VALUES (
                     $taskId, $roundNumber, $auditorId, $auditorRole, $aggregateFingerprint, $parentCandidateFingerprint,
-                    $verdict, $summary, $findingsJson, $reportPath, $reportSha256, $auditedAtUtc
+                    $verdict, $summary, $findingsJson, $reportPath, $reportSha256, $auditedCommitHash, $blockingFindingsCount, $auditedAtUtc
                 );
                 SELECT last_insert_rowid();
                 """);
@@ -431,6 +431,8 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
             cmd.Parameters.AddWithValue("$findingsJson", round.Findings.Count > 0 ? JsonSerializer.Serialize(round.Findings, BoardJsonOptions.McpCompact) : DBNull.Value);
             cmd.Parameters.AddWithValue("$reportPath", (object?)round.ReportPath ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$reportSha256", (object?)round.ReportSha256 ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$auditedCommitHash", (object?)round.AuditedCommitHash ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$blockingFindingsCount", round.BlockingFindingsCount);
             cmd.Parameters.AddWithValue("$auditedAtUtc", round.AuditedAtUtc.ToString("O"));
             long id = (long)(cmd.ExecuteScalar() ?? throw new InvalidOperationException("插入父单独立审计轮次失败。"));
             round.Id = id;
@@ -445,7 +447,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
             List<TaskParentAuditRound> list = [];
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 SELECT Id, TaskId, RoundNumber, AuditorId, AuditorRole, AggregateFingerprint, ParentCandidateFingerprint,
-                       Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc
+                       Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc, AuditedCommitHash, BlockingFindingsCount
                 FROM TaskParentAuditRounds
                 WHERE TaskId = $taskId
                 ORDER BY RoundNumber DESC, Id DESC;
@@ -466,7 +468,7 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         {
             using SqliteCommand cmd = CreateCommand(conn, tx, """
                 SELECT Id, TaskId, RoundNumber, AuditorId, AuditorRole, AggregateFingerprint, ParentCandidateFingerprint,
-                       Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc
+                       Verdict, Summary, FindingsJson, ReportPath, ReportSha256, AuditedAtUtc, AuditedCommitHash, BlockingFindingsCount
                 FROM TaskParentAuditRounds
                 WHERE TaskId = $taskId
                 ORDER BY RoundNumber DESC, Id DESC
@@ -604,7 +606,9 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         Findings = ReadStringList(reader, 9),
         ReportPath = reader.IsDBNull(10) ? null : reader.GetString(10),
         ReportSha256 = reader.IsDBNull(11) ? null : reader.GetString(11),
-        AuditedAtUtc = DateTimeOffset.Parse(reader.GetString(12))
+        AuditedAtUtc = DateTimeOffset.Parse(reader.GetString(12)),
+        AuditedCommitHash = reader.FieldCount > 13 && !reader.IsDBNull(13) ? reader.GetString(13) : null,
+        BlockingFindingsCount = reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetInt32(14) : 0
     };
 
     private static List<string> ReadStringList(SqliteDataReader reader, int ordinal)

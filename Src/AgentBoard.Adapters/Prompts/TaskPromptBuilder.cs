@@ -260,24 +260,7 @@ public static class TaskPromptBuilder
 
         if (detail.Prerequisites.Count > 0)
         {
-            sb.AppendLine();
-            sb.AppendLine("## 前置已完成工单交付记录");
-            foreach (PrerequisiteHandoff pre in detail.Prerequisites)
-            {
-                string hashPart = string.IsNullOrWhiteSpace(pre.MergedCommitHash) ? "无" : pre.MergedCommitHash[..Math.Min(12, pre.MergedCommitHash.Length)];
-                sb.AppendLine($"- 工单 #{pre.TaskId}《{pre.Title}》（提交：`{hashPart}`）：{pre.CompletionSummary ?? "已完成合入"}");
-                if (pre.ChangedFiles.Count > 0)
-                {
-                    const int maxPreviewFiles = 12;
-                    string filesPreview = string.Join("、", pre.ChangedFiles.Take(maxPreviewFiles).Select(f => $"`{f}`"));
-                    string suffix = pre.ChangedFiles.Count > maxPreviewFiles ? $" 等共 {pre.ChangedFiles.Count} 个文件" : string.Empty;
-                    sb.AppendLine($"  - 改动文件（{pre.ChangedFiles.Count}）：{filesPreview}{suffix}");
-                }
-                if (!string.IsNullOrWhiteSpace(pre.WalkthroughAbsolutePath))
-                {
-                    sb.AppendLine($"  - Walkthrough：`{pre.WalkthroughAbsolutePath}`（如需核对细节可按需用{FormatFileReadToolInline(profile)}分段读取）");
-                }
-            }
+            AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
         }
 
         bool hasPreloadedContext = hasSharedParentPrefix
@@ -481,13 +464,7 @@ public static class TaskPromptBuilder
 
         if (detail.Prerequisites.Count > 0)
         {
-            sb.AppendLine();
-            sb.AppendLine("## 前置已完成工单交付记录");
-            foreach (PrerequisiteHandoff pre in detail.Prerequisites)
-            {
-                string hashPart = string.IsNullOrWhiteSpace(pre.MergedCommitHash) ? "无" : pre.MergedCommitHash[..Math.Min(12, pre.MergedCommitHash.Length)];
-                sb.AppendLine($"- 工单 #{pre.TaskId}《{pre.Title}》（提交：`{hashPart}`）：{pre.CompletionSummary ?? "已完成合入"}");
-            }
+            AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
         }
 
         sb.AppendLine();
@@ -735,21 +712,32 @@ public static class TaskPromptBuilder
         }
         sb.AppendLine($"3. **同步定位并更新受影响的旧测试**：修改既有系统的接口、规则、默认值或状态机时，必须先检索引用了被改符号的测试文件，同步修复或更新受影响的旧测试（区分“旧测试预期过时需同步更新”与“新代码引入回归缺陷”，严禁靠删除测试或放宽断言绕过）。");
         string commitClause = vcs.SupportsLocalCommit ? "并提交 `git add` / `git commit` 确保工作区干净后" : "并自查修改无误后";
-        sb.AppendLine($"4. 完成功能与旧测试更新{commitClause}，若项目配置了验证命令，请调用 MCP 工具 `board_run_tests(taskId={task.Id}{repoArgSuffix})`{presetHint}（**若本次改动全部为文档等非代码文件，可跳过 `board_run_tests` 并直接调用 `board_submit_for_merge`**）将构建与测试交由 AgentBoard 托管队列统一限流执行，拿到返回的 `waitTestCommand` 后请{FormatWaitGuidance(profile)}（避免在终端直接并发跑全量测试抢占多核 CPU；开发期仅建议运行精确定向测试）。");
-        if (task.AutoMerge)
+        bool asyncSubmitEligible = config.EnableAsyncSubmitVerification &&
+            task.AutoMerge &&
+            config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
+        if (asyncSubmitEligible)
         {
-            if (config.RequireWaitMergeAfterSubmit)
-            {
-                sb.AppendLine($"5. 验证完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行校验与交付队列；收到返回的 `waitMergeCommand` 后，请{FormatWaitGuidance(profile)}。");
-            }
-            else
-            {
-                sb.AppendLine($"5. 验证完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行校验与交付队列。**提交成功后直接向用户简明汇报并结束本轮即可，无需再挂起等待合入**；交付成功后看板会自动标记会话，若遇冲突或验证失败，看板会自动拉起轻量化修复会话处理（新旧会话均记录在本工单下）。");
-            }
+            sb.AppendLine($"4. **Submit-and-Exit 异步交付模式已开启**：完成功能与局部受影响测试（{commitClause}），可直接调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与自测结果\")` 送交后台异步验证与交付队列（无需在本地阻塞运行或挂起等待全量 `board_run_tests`；仅当需要提前排查跨模块影响时可按需调用 `board_run_tests`）。");
+            sb.AppendLine("5. **提交成功后立即简明汇报并结束本轮**；全量构建测试（及独立 Diff 审查）由后台交付队列异步完成，若未通过看板会自动拉起修复会话跟进。");
         }
         else
         {
-            sb.AppendLine($"5. 本工单采用**保留隔离交付模式（AutoMerge=false）**：交付前同样必须先通过受影响测试验证并修复旧测试，调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")`，看板会校验工作区、范围与测试验证记录并标记为已完成，保留隔离目录供母单或人工验收。");
+            sb.AppendLine($"4. 完成功能与旧测试更新{commitClause}，若项目配置了验证命令，请调用 MCP 工具 `board_run_tests(taskId={task.Id}{repoArgSuffix})`{presetHint}（**若本次改动全部为文档等非代码文件，可跳过 `board_run_tests` 并直接调用 `board_submit_for_merge`**）将构建与测试交由 AgentBoard 托管队列统一限流执行，拿到返回的 `waitTestCommand` 后请{FormatWaitGuidance(profile)}（避免在终端直接并发跑全量测试抢占多核 CPU；开发期仅建议运行精确定向测试）。");
+            if (task.AutoMerge)
+            {
+                if (config.RequireWaitMergeAfterSubmit)
+                {
+                    sb.AppendLine($"5. 验证完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行校验与交付队列；收到返回的 `waitMergeCommand` 后，请{FormatWaitGuidance(profile)}。");
+                }
+                else
+                {
+                    sb.AppendLine($"5. 验证完成后，调用 MCP 工具 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")` 进入串行校验与交付队列。**提交成功后直接向用户简明汇报并结束本轮即可，无需再挂起等待合入**；交付成功后看板会自动标记会话，若遇冲突或验证失败，看板会自动拉起轻量化修复会话处理（新旧会话均记录在本工单下）。");
+                }
+            }
+            else
+            {
+                sb.AppendLine($"5. 本工单采用**保留隔离交付模式（AutoMerge=false）**：交付前同样必须先通过受影响测试验证并修复旧测试，调用 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"简述本次改动与验证结果\")`，看板会校验工作区、范围与测试验证记录并标记为已完成，保留隔离目录供母单或人工验收。");
+            }
         }
         if (task.ParentTaskId.HasValue)
         {
@@ -814,9 +802,20 @@ public static class TaskPromptBuilder
             sb.AppendLine("- **仓库已开启强制范围校验（RequireScope）**：开工前或交卷前必须通过方案审批或扩范围获得明确批准路径。");
         }
 
+        bool deferReviewToIndependentDiff = config.EnableAsyncSubmitVerification &&
+            task.AutoMerge &&
+            config.IndependentDiffReview.Enabled &&
+            config.ReviewPolicy == Enum_ReviewPolicy.Agent;
         if (includeLegacySubmitHints && config.ReviewPolicy != Enum_ReviewPolicy.None)
         {
-            sb.AppendLine($"- **交付前需完成代码审阅记录（ReviewPolicy={config.ReviewPolicy}）**：在提交 `board_submit_for_merge` 前调用 `board_manage_governance(action=\"record_review\", taskId={task.Id}{repoArgSuffix}, verdict=\"Passed\")`（服务端会自动采集当前工作区树指纹，无需手传 `candidateFingerprint`）。");
+            if (deferReviewToIndependentDiff)
+            {
+                sb.AppendLine($"- **交付前独立 Diff 审查**：本仓库已启用合并队列自动独立 Diff 审查（`ReviewPolicy={config.ReviewPolicy}`），直接调用 `board_submit_for_merge` 即可由后台只读独立审查员完成代码审阅，无需在开发会话内重复自审。");
+            }
+            else
+            {
+                sb.AppendLine($"- **交付前需完成代码审阅记录（ReviewPolicy={config.ReviewPolicy}）**：在提交 `board_submit_for_merge` 前调用 `board_manage_governance(action=\"record_review\", taskId={task.Id}{repoArgSuffix}, verdict=\"Passed\")`（服务端会自动采集当前工作区树指纹，无需手传 `candidateFingerprint`）。");
+            }
         }
     }
 
@@ -858,6 +857,12 @@ public static class TaskPromptBuilder
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(pack.DiskPackPath))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"- **完整上下文磁盘包（已超越内联预算，完整片段已导出）**：`{pack.DiskPackPath}`（共 {FormatFileSize(pack.DiskPackBytes)}，如需未截断源码请直接用{FormatFileReadToolInline(profile)}分段读取，无需全仓搜索）。");
+        }
+
         if (pack.DeferredRefs.Count > 0)
         {
             sb.AppendLine();
@@ -866,6 +871,42 @@ public static class TaskPromptBuilder
             {
                 string notePart = string.IsNullOrWhiteSpace(item.Note) ? string.Empty : $"（{item.Note}）";
                 sb.AppendLine($"  - `{item.OriginalRef}`{notePart} — {item.Reason}");
+            }
+        }
+    }
+
+    private static void AppendPrerequisiteHandoffsSection(
+        StringBuilder sb,
+        IReadOnlyList<PrerequisiteHandoff> prerequisites,
+        HarnessPromptProfile profile)
+    {
+        sb.AppendLine();
+        sb.AppendLine("## 前置已完成工单交付记录");
+        foreach (PrerequisiteHandoff pre in prerequisites)
+        {
+            string hashPart = string.IsNullOrWhiteSpace(pre.MergedCommitHash)
+                ? "无"
+                : pre.MergedCommitHash[..Math.Min(12, pre.MergedCommitHash.Length)];
+            sb.AppendLine($"- 工单 #{pre.TaskId}《{pre.Title}》（交付/提交：`{hashPart}`）：{pre.CompletionSummary ?? "已完成合入"}");
+            if (pre.ChangedFiles.Count > 0)
+            {
+                const int maxPreviewFiles = 12;
+                string filesPreview = string.Join("、", pre.ChangedFiles.Take(maxPreviewFiles).Select(f => $"`{f}`"));
+                string suffix = pre.ChangedFiles.Count > maxPreviewFiles ? $" 等共 {pre.ChangedFiles.Count} 个文件" : string.Empty;
+                sb.AppendLine($"  - 改动文件（{pre.ChangedFiles.Count}）：{filesPreview}{suffix}");
+            }
+            if (!string.IsNullOrWhiteSpace(pre.ReviewSummary))
+            {
+                string compactReview = pre.ReviewSummary.Replace("\r\n", " ").Replace('\n', ' ').Trim();
+                if (compactReview.Length > 240)
+                {
+                    compactReview = compactReview[..240] + "…";
+                }
+                sb.AppendLine($"  - 上游审查结论：{compactReview}");
+            }
+            if (!string.IsNullOrWhiteSpace(pre.WalkthroughAbsolutePath))
+            {
+                sb.AppendLine($"  - Walkthrough：`{pre.WalkthroughAbsolutePath}`（如需核对细节可按需用{FormatFileReadToolInline(profile)}分段读取）");
             }
         }
     }
@@ -893,8 +934,22 @@ public static class TaskPromptBuilder
             : profile.AuditSubagentGuidance.Trim();
 
         sb.AppendLine("## 父单验收前独立审计轮次（强制门禁，达成共识前禁止收尾）");
-        sb.AppendLine("1. **完整改动审查**：汇总本父单下所有已完成子单的改动文件与实现目标，确认当前主干或交付基线上的整体变更一致性。");
+        sb.AppendLine($"1. **完整改动审查**：汇总本父单下所有已完成子单的改动文件与实现目标，确认当前主干或交付基线上的整体变更一致性（审计轮次上限：`MaxParentAuditRounds={config.MaxParentAuditRounds}`，请按严重程度分级 `[P0]`/`[P1]` 阻塞项与 `[P2]`/`[Nit]` 建议项）。");
         sb.AppendLine($"2. **派遣独立子代理审查**：{auditGuidance}");
+        if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)
+        {
+            string prevCommitHint = string.IsNullOrWhiteSpace(govSummary.LatestParentAuditCommitHash)
+                ? "上一轮审计基线"
+                : $"`git diff {govSummary.LatestParentAuditCommitHash[..Math.Min(12, govSummary.LatestParentAuditCommitHash.Length)]}..HEAD`";
+            sb.AppendLine($"   - **R2+ 增量 Diff 复审（当前已完成 {govSummary.ParentAuditRoundCount} 轮，上轮结论：{govSummary.LatestParentAuditVerdict}，剩余阻塞项：{govSummary.LatestParentAuditBlockingCount}）**：本轮复审请直接使用 `pro` 档位模型并**仅增量核查 {prevCommitHint} 及上一轮阻塞问题是否已修复**，严禁对未变动模块重新全仓通读。");
+            if (govSummary.LatestParentAuditFindings.Count > 0)
+            {
+                foreach (string f in govSummary.LatestParentAuditFindings.Take(8))
+                {
+                    sb.AppendLine($"     - 上轮遗留项：{f}");
+                }
+            }
+        }
         sb.AppendLine("3. **重点审计内容（清理技术债与不干净的程序边界）**：独立子代理必须重点核查：");
         sb.AppendLine("   - 功能正确性与回归风险（含跨子单集成边界与受影响旧测试）；");
         sb.AppendLine("   - **清理技术债**：重复逻辑、死代码、临时绕过/补丁式写法、硬编码常量、缺失或弱化的断言、过时注释与配置；");

@@ -867,7 +867,8 @@ public sealed class TaskGovernanceService
         string? summary = null,
         IReadOnlyList<string>? findings = null,
         string? reportPath = null,
-        string? reportContent = null)
+        string? reportContent = null,
+        string? auditedCommitHash = null)
     {
         ArgumentNullException.ThrowIfNull(task);
         if (verdict == Enum_ReviewVerdict.None)
@@ -920,6 +921,8 @@ public sealed class TaskGovernanceService
             caption: $"父单第 {nextRound} 轮独立审计报告");
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        int blockingCount = CountBlockingFindings(verdict, normalizedFindings);
+        string? normalizedCommitHash = string.IsNullOrWhiteSpace(auditedCommitHash) ? null : auditedCommitHash.Trim();
         TaskParentAuditRound round = new()
         {
             TaskId = task.Id,
@@ -928,6 +931,8 @@ public sealed class TaskGovernanceService
             AuditorRole = normalizedRole,
             AggregateFingerprint = aggregateFingerprint,
             ParentCandidateFingerprint = normalizedCandidateFp,
+            AuditedCommitHash = normalizedCommitHash,
+            BlockingFindingsCount = blockingCount,
             Verdict = verdict,
             Summary = normalizedSummary,
             Findings = normalizedFindings,
@@ -961,12 +966,51 @@ public sealed class TaskGovernanceService
             _taskRepository.AppendEvent(
                 task.Id,
                 Enum_EventKind.ParentAuditRecorded,
-                $"第 {nextRound} 轮父单独立审计：{verdict}（审查子代理：{trimmedAuditorId}，问题数：{normalizedFindings.Count}）",
+                $"第 {nextRound} 轮父单独立审计：{verdict}（审查子代理：{trimmedAuditorId}，问题数：{normalizedFindings.Count}，阻塞项：{blockingCount}）",
                 normalizedSummary ?? normalizedReportPath);
         });
 
         _notifier.NotifyChanged($"task_parent_audit_recorded:{task.Id}");
         return round;
+    }
+
+    /// <summary>
+    /// 统计父单独立审计轮次中的阻塞级问题数（排除明确以 [P2]/[P3]/[Nit]/[Info]/[Minor] 开头的非阻塞建议）。
+    /// </summary>
+    public static int CountBlockingFindings(Enum_ReviewVerdict verdict, IReadOnlyList<string>? findings)
+    {
+        if (verdict == Enum_ReviewVerdict.Passed)
+        {
+            return 0;
+        }
+
+        if (findings is null || findings.Count == 0)
+        {
+            return verdict == Enum_ReviewVerdict.NeedsChanges || verdict == Enum_ReviewVerdict.Blocked ? 1 : 0;
+        }
+
+        int blocking = 0;
+        foreach (string item in findings)
+        {
+            if (string.IsNullOrWhiteSpace(item))
+            {
+                continue;
+            }
+
+            string t = item.TrimStart();
+            bool nonBlocking =
+                t.StartsWith("[P2]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[P3]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[Nit]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[Info]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[Minor]", StringComparison.OrdinalIgnoreCase);
+            if (!nonBlocking)
+            {
+                blocking++;
+            }
+        }
+
+        return blocking;
     }
 
     public void ValidateParentAuditForClosure(
@@ -1273,6 +1317,9 @@ public sealed class TaskGovernanceService
             LatestParentAuditVerdict = latestParentAudit?.Verdict ?? Enum_ReviewVerdict.None,
             LatestParentAuditorId = latestParentAudit?.AuditorId,
             LatestParentAuditReportPath = latestParentAudit?.ReportPath,
+            LatestParentAuditCommitHash = latestParentAudit?.AuditedCommitHash,
+            LatestParentAuditBlockingCount = latestParentAudit?.BlockingFindingsCount ?? 0,
+            LatestParentAuditFindings = latestParentAudit?.Findings is { Count: > 0 } ? [.. latestParentAudit.Findings] : [],
             ParentAuditStale = parentAuditStale
         };
     }

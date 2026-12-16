@@ -222,6 +222,9 @@ public static class BoardConfigHotReloader
         {
             config.DefaultTestTarget,
             config.EnableTestProfiling,
+            config.EnableAsyncSubmitVerification,
+            config.MaxParentAuditRounds,
+            config.IndependentDiffReview,
             config.AutoDetectSmartTestWhenUnconfigured,
             config.VerifyStepTimeoutSeconds,
             config.SetupCommandTimeoutSeconds,
@@ -360,6 +363,9 @@ public static class BoardConfigHotReloader
         target.VerifyStepTimeoutSeconds = source.VerifyStepTimeoutSeconds;
         target.SetupCommandTimeoutSeconds = source.SetupCommandTimeoutSeconds;
         target.EnableTestProfiling = source.EnableTestProfiling;
+        target.EnableAsyncSubmitVerification = source.EnableAsyncSubmitVerification;
+        target.MaxParentAuditRounds = source.MaxParentAuditRounds;
+        target.IndependentDiffReview = source.IndependentDiffReview;
         target.AutoDetectSmartTestWhenUnconfigured = source.AutoDetectSmartTestWhenUnconfigured;
     }
 

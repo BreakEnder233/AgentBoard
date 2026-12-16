@@ -12,6 +12,7 @@ public static class AdapterConsts
     public const string PASEO_DEFAULT_MODEL_FLASH = "gemini-4-hydrogen";
     public const string PASEO_DEFAULT_MODEL_FLASH_LITE = "gemini-4-hydrogen";
     public const string PASEO_DEFAULT_MODE = "full-access";
+    public const string PASEO_READ_ONLY_MODE = "plan";
     public const string PASEO_TASK_LABEL_KEY = "agentboard_task";
     public const string PASEO_SOURCE_LABEL_KEY = "agentboard_source";
     public const string PASEO_SOURCE_LABEL_VALUE = "agentboard";

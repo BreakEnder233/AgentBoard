@@ -21,6 +21,9 @@ public sealed class TaskGovernanceSummary
     public Enum_ReviewVerdict LatestParentAuditVerdict { get; set; } = Enum_ReviewVerdict.None;
     public string? LatestParentAuditorId { get; set; }
     public string? LatestParentAuditReportPath { get; set; }
+    public string? LatestParentAuditCommitHash { get; set; }
+    public int LatestParentAuditBlockingCount { get; set; }
+    public List<string> LatestParentAuditFindings { get; set; } = [];
     public bool ParentAuditStale { get; set; }
 }
 

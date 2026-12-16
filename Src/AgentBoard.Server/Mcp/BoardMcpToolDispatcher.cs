@@ -531,6 +531,7 @@ public sealed class BoardMcpToolDispatcher
     private async Task<object> HandleGetTaskAsync(JsonElement args, CancellationToken cancellationToken)
     {
         long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        bool includeFull = McpJsonArgReader.GetBool(args, "includeFull") ?? false;
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
@@ -550,9 +551,62 @@ public sealed class BoardMcpToolDispatcher
         }
 
         var liveStatus = await _coordinator.TryGetLiveSessionStatusFastAsync(detail.Task, cancellationToken).ConfigureAwait(false);
+        if (includeFull)
+        {
+            return new
+            {
+                detail,
+                compact = false,
+                sessionOpenHint = openHint,
+                liveSessionState = liveStatus?.RunState.ToString(),
+                waiterConnected = _wakeHub.HasActiveWaiter(taskId),
+                collabWaiterConnected = _collabWaitHub?.HasActiveWaiter(taskId) ?? false,
+                mergeWaiterConnected = _mergeWaitHub?.HasActiveWaiter(taskId) ?? false,
+                pendingMergeRetry = _mergeWaitHub?.HasPendingRetry(taskId) ?? false,
+                isStaleSession = _boardService.Runtime.IsStaleSession(taskId),
+                sessionActivity = _boardService.Runtime.GetSessionActivity(taskId),
+                latestTestRun = _testQueueService?.GetLatestRunForTask(taskId)
+            };
+        }
+
+        object compactDetail = new
+        {
+            detail.Task,
+            parentTask = detail.ParentTask is null
+                ? null
+                : new { detail.ParentTask.Id, detail.ParentTask.Title, status = detail.ParentTask.Status.ToString() },
+            detail.SubtaskProgress,
+            subtasks = detail.Subtasks.Select(s => new
+            {
+                s.Id,
+                s.Title,
+                status = s.Status.ToString(),
+                s.MergedCommitHash,
+                s.DeliveredBranchHash
+            }).ToList(),
+            detail.Tags,
+            detail.Prerequisites,
+            detail.UnreadMessageCount,
+            messages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList(),
+            totalEventCount = detail.Events.Count,
+            events = detail.Events.TakeLast(5).Reverse().ToList(),
+            detail.Attachments,
+            detail.StorageDirPath,
+            workspaceFiles = detail.WorkspaceFiles.Select(f => new
+            {
+                f.RelativePath,
+                f.Role,
+                f.SizeBytes,
+                f.MimeType
+            }).ToList(),
+            detail.Governance
+        };
+
         return new
         {
-            detail,
+            detail = compactDetail,
+            compact = true,
+            hint = "默认返回紧凑详情（仅含未读消息与最近 5 条事件，省略 StageSpans）；传 includeFull=true 可查看完整历史，或调用 board_get_progress 获取更精简进度。",
             sessionOpenHint = openHint,
             liveSessionState = liveStatus?.RunState.ToString(),
             waiterConnected = _wakeHub.HasActiveWaiter(taskId),
@@ -1046,25 +1100,27 @@ public sealed class BoardMcpToolDispatcher
             }
         }
 
-        if (!skipTestCheck && _testQueueService is not null && _boardService.Config.RequireTestBeforeSubmit)
+        TaskDetailSnapshot? preSubmitDetail = _boardService.GetTaskDetail(taskId);
+        bool asyncSubmitEligible = preSubmitDetail is not null &&
+            _boardService.Config.EnableAsyncSubmitVerification &&
+            preSubmitDetail.Task.AutoMerge &&
+            _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
+
+        if (!skipTestCheck && !asyncSubmitEligible && _testQueueService is not null && _boardService.Config.RequireTestBeforeSubmit && preSubmitDetail is not null)
         {
-            TaskDetailSnapshot? detail = _boardService.GetTaskDetail(taskId);
-            if (detail is not null)
+            SubmitTestVerificationCheckResult verifyCheck = await _testQueueService
+                .CheckTaskVerifiedForSubmitAsync(preSubmitDetail.Task, cancellationToken)
+                .ConfigureAwait(false);
+            if (!verifyCheck.IsAllowed)
             {
-                SubmitTestVerificationCheckResult verifyCheck = await _testQueueService
-                    .CheckTaskVerifiedForSubmitAsync(detail.Task, cancellationToken)
-                    .ConfigureAwait(false);
-                if (!verifyCheck.IsAllowed)
+                return new
                 {
-                    return new
-                    {
-                        id = taskId,
-                        blockedByMissingTestVerification = true,
-                        headTreeHash = verifyCheck.HeadTreeHash,
-                        recommendedPreset = verifyCheck.RecommendedPreset,
-                        message = verifyCheck.BlockReason
-                    };
-                }
+                    id = taskId,
+                    blockedByMissingTestVerification = true,
+                    headTreeHash = verifyCheck.HeadTreeHash,
+                    recommendedPreset = verifyCheck.RecommendedPreset,
+                    message = verifyCheck.BlockReason
+                };
             }
         }
 
@@ -1075,13 +1131,14 @@ public sealed class BoardMcpToolDispatcher
             walkthroughDocPath,
             walkthroughContent,
             unresolved).ConfigureAwait(false);
+        bool asyncVerificationQueued = asyncSubmitEligible && updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued;
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
         bool usesInPlaceWorkspace = _vcsProvider?.Capabilities.UsesInPlaceWorkspace ?? false;
         string? waitMergeCommand = null;
         string? instruction = null;
         if (updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued)
         {
-            if (_boardService.Config.RequireWaitMergeAfterSubmit)
+            if (_boardService.Config.RequireWaitMergeAfterSubmit && !asyncVerificationQueued)
             {
                 string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
                     ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
@@ -1101,14 +1158,18 @@ public sealed class BoardMcpToolDispatcher
             }
             else
             {
-                instruction = "已成功送入串行校验与交付队列。请直接简明向用户汇报本次提交并结束本轮，无需运行后台等待命令；交付成功后看板会自动标记全部关联会话。";
+                instruction = asyncVerificationQueued
+                    ? "已进入后台异步验证与独立 Diff 审查交付队列（Submit-and-Exit）。请立即简明汇报并结束本轮，无需等待测试或审查完成；若未通过，看板会自动拉起修复会话跟进。"
+                    : "已成功送入串行校验与交付队列。请直接简明向用户汇报本次提交并结束本轮，无需运行后台等待命令；交付成功后看板会自动标记全部关联会话。";
             }
         }
 
         string msg = updated.AutoMerge
-            ? (_boardService.Config.RequireWaitMergeAfterSubmit
-                ? "已进入串行交付队列，请执行 waitMergeCommand 等待交付通知后再结束任务。"
-                : "已进入串行交付队列，可直接结束本会话；若校验失败看板将自动处理或通知。")
+            ? (asyncVerificationQueued
+                ? "已交由后台异步队列执行托管验证、独立 Diff 审查与合并，可直接结束本轮。"
+                : (_boardService.Config.RequireWaitMergeAfterSubmit
+                    ? "已进入串行交付队列，请执行 waitMergeCommand 等待交付通知后再结束任务。"
+                    : "已进入串行交付队列，可直接结束本会话；若校验失败看板将自动处理或通知。"))
             : (supportsLocalCommit
                 ? $"已完成分支交付（{updated.BranchName} @ {updated.DeliveredBranchHash}），{(usesInPlaceWorkspace ? "已保留分支并释放主工作区。" : "分支与 Worktree 已保留供母单或人工验收。")}"
                 : $"已完成非 Git {(usesInPlaceWorkspace ? "原地备份" : "隔离")}交付（{_boardService.Config.VcsKind} @ {updated.DeliveredBranchHash}），{(usesInPlaceWorkspace ? "已保留主目录交付成果并释放串行占用。" : "隔离目录已保留供母单或人工验收。")}");
@@ -1119,6 +1180,7 @@ public sealed class BoardMcpToolDispatcher
             updated.AutoMerge,
             updated.BranchName,
             updated.DeliveredBranchHash,
+            asyncVerificationQueued,
             waitMergeCommand,
             instruction,
             message = msg
@@ -1286,6 +1348,7 @@ public sealed class BoardMcpToolDispatcher
                 TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
                     ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
                 string? parentCandidateFingerprint = null;
+                string? auditedCommitHash = McpJsonArgReader.GetString(args, "auditedCommitHash");
                 if (!string.IsNullOrWhiteSpace(detail.Task.WorktreePath) && _vcsProvider is not null)
                 {
                     VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(detail.Task, cancellationToken).ConfigureAwait(false);
@@ -1293,6 +1356,22 @@ public sealed class BoardMcpToolDispatcher
                     {
                         parentCandidateFingerprint = snap.Fingerprint;
                     }
+                    if (string.IsNullOrWhiteSpace(auditedCommitHash) && !string.IsNullOrWhiteSpace(snap.CommitOrRevision))
+                    {
+                        auditedCommitHash = snap.CommitOrRevision;
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(auditedCommitHash) && _vcsProvider is not null)
+                {
+                    auditedCommitHash = await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false);
+                }
+                if (string.IsNullOrWhiteSpace(auditedCommitHash))
+                {
+                    auditedCommitHash = detail.Subtasks
+                        .Where(s => s.Status == Enum_TaskStatus.Done && !string.IsNullOrWhiteSpace(s.MergedCommitHash))
+                        .OrderBy(s => s.CompletedAtUtc ?? s.UpdatedAtUtc)
+                        .Select(s => s.MergedCommitHash)
+                        .LastOrDefault();
                 }
 
                 string? summary = McpJsonArgReader.GetString(args, "summary");
@@ -1312,10 +1391,15 @@ public sealed class BoardMcpToolDispatcher
                     summary: summary,
                     findings: findings,
                     reportPath: reportPath,
-                    reportContent: reportContent);
+                    reportContent: reportContent,
+                    auditedCommitHash: auditedCommitHash);
+                bool auditRoundCapReached = round.RoundNumber >= _boardService.Config.MaxParentAuditRounds &&
+                    round.Verdict == Enum_ReviewVerdict.NeedsChanges;
                 string nextStepHint = round.Verdict == Enum_ReviewVerdict.Passed
                     ? "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并调用 board_complete_task 或 board_submit_for_merge 关闭父单）。"
-                    : $"第 {round.RoundNumber} 轮审计未达成共识（{round.Verdict}）。请由父单修正全部问题，修正后必须派遣全新的独立子代理（不可复用 auditorId='{round.AuditorId}'）重新审查。";
+                    : auditRoundCapReached
+                        ? $"第 {round.RoundNumber} 轮审计未通过且已达上限（MaxParentAuditRounds={_boardService.Config.MaxParentAuditRounds}，阻塞项={round.BlockingFindingsCount}）。请仅解决剩余阻塞项或由人工介入裁决是否放行，严禁无限发散审查轮次。"
+                        : $"第 {round.RoundNumber} 轮审计未达成共识（{round.Verdict}，阻塞项={round.BlockingFindingsCount}）。请由父单修正阻塞问题，修正后派遣新的独立子代理仅针对增量改动（{(string.IsNullOrWhiteSpace(round.AuditedCommitHash) ? "最新提交" : $"git diff {round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)]}..HEAD")}）复审。";
                 return new
                 {
                     auditRound = round,
@@ -1324,6 +1408,9 @@ public sealed class BoardMcpToolDispatcher
                     consensusReached = round.Verdict == Enum_ReviewVerdict.Passed,
                     round.AggregateFingerprint,
                     round.ParentCandidateFingerprint,
+                    round.AuditedCommitHash,
+                    round.BlockingFindingsCount,
+                    auditRoundCapReached,
                     nextStepHint
                 };
             }

@@ -26,6 +26,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly IVcsWorkspaceProvider _vcsProvider;
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskDeliveryGateService? _deliveryGateService;
+    private readonly IndependentDiffReviewService? _independentDiffReviewService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
     private readonly TagService? _tagService;
@@ -66,7 +67,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         IVcsWorkspaceProvider? vcsProvider = null,
         TaskGovernanceService? governanceService = null,
         IProcessRunner? processRunner = null,
-        TaskDeliveryGateService? deliveryGateService = null)
+        TaskDeliveryGateService? deliveryGateService = null,
+        IndependentDiffReviewService? independentDiffReviewService = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -75,6 +77,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             : new DirectorySnapshotWorkspaceProvider(boardService.Config));
         _governanceService = governanceService;
         _deliveryGateService = deliveryGateService;
+        _independentDiffReviewService = independentDiffReviewService;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
         _logger = logger;
@@ -385,7 +388,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 hydrationRoot,
                 detail.Task.ContextRefs,
                 _boardService.Config,
-                _boardService.Config.RepositoryRoot);
+                _boardService.Config.RepositoryRoot,
+                detail.StorageDirPath);
             string prompt = TaskPromptBuilder.BuildInitialPrompt(
                 detail,
                 _boardService.Config,
@@ -465,6 +469,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 ExecutionMode = task.ExecutionMode,
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = worktreePath,
+                PromptTempDirectory = detail.StorageDirPath,
                 Tags = tags
             };
             if (launchTimeoutSeconds > 0)
@@ -942,6 +947,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 Governance = latestDetail.Governance
             };
 
+            HydratedContextPack? implHydratedContext = autoDetail.Task.ContextRefs.Count > 0
+                ? TaskContextHydrator.Hydrate(
+                    lease.WorkspacePath,
+                    autoDetail.Task.ContextRefs,
+                    _boardService.Config,
+                    _boardService.Config.RepositoryRoot,
+                    latestDetail.StorageDirPath)
+                : null;
             string basePrompt = TaskPromptBuilder.BuildInitialPrompt(
                 autoDetail,
                 _boardService.Config,
@@ -949,6 +962,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 lease.BranchName,
                 _tagService?.CollectPromptHints(updated.TagIds),
                 adapter.Capabilities.PromptProfile,
+                hydratedContext: implHydratedContext,
                 vcsCapabilities: _vcsProvider.Capabilities);
             string fullPrompt = string.IsNullOrWhiteSpace(updated.PlanSummary)
                 ? basePrompt
@@ -963,6 +977,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 ExecutionMode = Enum_ExecutionMode.AutoImplement,
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = lease.WorkspacePath,
+                PromptTempDirectory = latestDetail.StorageDirPath,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
             }, cancellationToken).ConfigureAwait(false);
 
@@ -1110,11 +1125,124 @@ public sealed class TaskExecutionCoordinator : IDisposable
             VcsCandidateSnapshot? expectedSubmitted = BuildExpectedCandidateSnapshot(task, submittedRound);
             Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = BuildPreCommitGuard(task, expectedSubmitted);
 
-            VcsApplyResult applyResult = await _vcsProvider.ApplyToBaselineAsync(
-                task,
-                expectedSubmitted,
-                preCommitGuard,
-                cancellationToken).ConfigureAwait(false);
+            TaskDetailSnapshot? taskDetailSnapshot = _boardService.GetTaskDetail(task.Id);
+            bool isParentWrapUpWithoutWorktree = taskDetailSnapshot?.Subtasks.Count > 0 &&
+                string.IsNullOrWhiteSpace(task.WorktreePath) &&
+                string.IsNullOrWhiteSpace(task.BranchName);
+            bool requiresIndependentDiffReview = !isParentWrapUpWithoutWorktree &&
+                _boardService.Config.IndependentDiffReview.Enabled &&
+                _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
+                _independentDiffReviewService is not null &&
+                !HasMatchingPassedReview(task, expectedSubmitted?.Fingerprint);
+
+            VcsApplyResult applyResult;
+            if (requiresIndependentDiffReview && _vcsProvider.Capabilities.UsesInPlaceWorkspace)
+            {
+                // InPlaceBackup 模式仅有一份工作区，严禁并发运行独立审查与测试/合入，必须先串行执行只读 Diff 审查。
+                IndependentDiffReviewResult serialReview = await _independentDiffReviewService!
+                    .ReviewCandidateAsync(task, expectedSubmitted, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!serialReview.Passed)
+                {
+                    Enum_MergeFailureKind serialKind = string.Equals(serialReview.FailureCode, "READ_ONLY_REVIEW_MUTATED_WORKTREE", StringComparison.Ordinal)
+                        ? Enum_MergeFailureKind.DeliveryVerificationFailed
+                        : Enum_MergeFailureKind.VerifyFailed;
+                    applyResult = new VcsApplyResult
+                    {
+                        Succeeded = false,
+                        FailureKind = serialKind,
+                        FailureReason = FormatDiffReviewFailure(serialReview),
+                        OutputLog = FormatDiffReviewLog(serialReview)
+                    };
+                }
+                else
+                {
+                    applyResult = await _vcsProvider.ApplyToBaselineAsync(
+                        task,
+                        expectedSubmitted,
+                        preCommitGuard,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+            else if (requiresIndependentDiffReview)
+            {
+                using CancellationTokenSource reviewCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                Task<IndependentDiffReviewResult> parallelReviewTask = _independentDiffReviewService!
+                    .ReviewCandidateAsync(task, expectedSubmitted, reviewCts.Token);
+                IndependentDiffReviewResult? completedReviewInGuard = null;
+                Func<VcsPreCommitGuardContext, Task<string?>> effectiveGuard = async ctx =>
+                {
+                    if (preCommitGuard is not null)
+                    {
+                        string? baseErr = await preCommitGuard(ctx).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(baseErr))
+                        {
+                            return baseErr;
+                        }
+                    }
+
+                    IndependentDiffReviewResult reviewRes = await parallelReviewTask.ConfigureAwait(false);
+                    completedReviewInGuard = reviewRes;
+                    return reviewRes.Passed ? null : FormatDiffReviewFailure(reviewRes);
+                };
+
+                try
+                {
+                    applyResult = await _vcsProvider.ApplyToBaselineAsync(
+                        task,
+                        expectedSubmitted,
+                        effectiveGuard,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (!parallelReviewTask.IsCompleted)
+                    {
+                        reviewCts.Cancel();
+                    }
+                    try
+                    {
+                        await parallelReviewTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 已在 guard 中处理或提前中止清理，吞掉避免未观察异常。
+                    }
+                }
+
+                // 正常审查驳回（NeedsChanges/Timeout）退回开发修复并自动重试（VerifyFailed）；仅只读篡改工作区保留 DeliveryVerificationFailed 阻断。
+                if (!applyResult.Succeeded &&
+                    completedReviewInGuard is { Passed: false } &&
+                    applyResult.FailureKind == Enum_MergeFailureKind.DeliveryVerificationFailed &&
+                    !string.Equals(completedReviewInGuard.FailureCode, "READ_ONLY_REVIEW_MUTATED_WORKTREE", StringComparison.Ordinal) &&
+                    !string.IsNullOrWhiteSpace(applyResult.FailureReason) &&
+                    applyResult.FailureReason.StartsWith(completedReviewInGuard.FailureCode ?? "INDEPENDENT_REVIEW_FAILED", StringComparison.Ordinal))
+                {
+                    applyResult = new VcsApplyResult
+                    {
+                        Succeeded = false,
+                        DeliveredRef = applyResult.DeliveredRef,
+                        TreeOrManifestHash = applyResult.TreeOrManifestHash,
+                        BaseHeadHash = applyResult.BaseHeadHash,
+                        DeliveredFiles = applyResult.DeliveredFiles,
+                        AutoMergedFiles = applyResult.AutoMergedFiles,
+                        Conflicts = applyResult.Conflicts,
+                        FailureKind = Enum_MergeFailureKind.VerifyFailed,
+                        FailureReason = applyResult.FailureReason,
+                        OutputLog = string.IsNullOrWhiteSpace(applyResult.OutputLog)
+                            ? FormatDiffReviewLog(completedReviewInGuard)
+                            : $"{applyResult.OutputLog}\n\n{FormatDiffReviewLog(completedReviewInGuard)}"
+                    };
+                }
+            }
+            else
+            {
+                applyResult = await _vcsProvider.ApplyToBaselineAsync(
+                    task,
+                    expectedSubmitted,
+                    preCommitGuard,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             if (applyResult.Succeeded && !string.IsNullOrWhiteSpace(applyResult.DeliveredRef))
             {
@@ -1342,8 +1470,15 @@ public sealed class TaskExecutionCoordinator : IDisposable
             _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.None;
         bool applyCodeGates = !isParentWrapUpWithoutWorktree && !isUnscopedExternal;
         bool effectiveAutoMerge = autoMergeOverride ?? detail.Task.AutoMerge;
+        bool asyncSubmitEligible = _boardService.Config.EnableAsyncSubmitVerification &&
+            effectiveAutoMerge &&
+            _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
+        bool asyncIndependentReviewEnabled = asyncSubmitEligible &&
+            _boardService.Config.IndependentDiffReview.Enabled &&
+            _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
+            _independentDiffReviewService is not null;
 
-        if (applyCodeGates && _deliveryGateService is not null)
+        if (applyCodeGates && _deliveryGateService is not null && !asyncSubmitEligible)
         {
             await _deliveryGateService
                 .EnsureSubmitTestVerificationAsync(detail.Task, skipTestCheck, cancellationToken)
@@ -1404,7 +1539,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 {
                     _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
                 }
-                _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
+                if (!asyncIndependentReviewEnabled)
+                {
+                    _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
+                }
                 _governanceService.RecordSubmittedCandidate(detail.Task, candidate, unresolved);
             }
         }
@@ -1772,5 +1910,45 @@ public sealed class TaskExecutionCoordinator : IDisposable
             LatestReviewVerdict = source.LatestReviewVerdict,
             LatestReviewCandidateHash = source.LatestReviewCandidateHash
         };
+    }
+
+    private bool HasMatchingPassedReview(TaskItem task, string? expectedFingerprint)
+    {
+        if (_governanceService is null)
+        {
+            return false;
+        }
+
+        TaskReviewRecord? latest = _governanceService.GetGovernanceDetail(task.Id).LatestReview;
+        if (latest is null || latest.Verdict != Enum_ReviewVerdict.Passed)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedFingerprint))
+        {
+            return true;
+        }
+
+        return string.Equals(latest.CandidateFingerprint, expectedFingerprint, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string FormatDiffReviewFailure(IndependentDiffReviewResult reviewRes)
+    {
+        string findingsText = reviewRes.Findings.Count > 0
+            ? $"（发现 {reviewRes.Findings.Count} 项：{string.Join("；", reviewRes.Findings.Take(5))}）"
+            : string.Empty;
+        string codePart = string.IsNullOrWhiteSpace(reviewRes.FailureCode) ? "INDEPENDENT_REVIEW_FAILED" : reviewRes.FailureCode;
+        return $"{codePart}：{reviewRes.Summary}{findingsText}";
+    }
+
+    private static string FormatDiffReviewLog(IndependentDiffReviewResult reviewRes)
+    {
+        if (reviewRes.Findings.Count == 0)
+        {
+            return reviewRes.Summary;
+        }
+
+        return $"{reviewRes.Summary}\n" + string.Join("\n", reviewRes.Findings.Select(f => $"- {f}"));
     }
 }

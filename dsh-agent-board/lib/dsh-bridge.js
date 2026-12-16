@@ -228,7 +228,7 @@ export function createDshBridge(ctx, options = {}) {
     return controller;
   }
 
-  function recordTaskSession(taskId, sessionId, title) {
+  function recordTaskSession(taskId, sessionId, title, extraMeta = {}) {
     const key = taskId !== undefined && taskId !== null && String(taskId).trim() !== ''
       ? String(taskId).trim()
       : null;
@@ -240,9 +240,12 @@ export function createDshBridge(ctx, options = {}) {
       }
       bucket.add(sessionId);
     }
+    const prev = sessionMeta.get(sessionId);
     sessionMeta.set(sessionId, {
-      taskId: key ?? sessionMeta.get(sessionId)?.taskId,
-      title: title || sessionMeta.get(sessionId)?.title || '',
+      ...prev,
+      ...extraMeta,
+      taskId: key ?? prev?.taskId,
+      title: title || prev?.title || '',
       updatedAt: new Date().toISOString(),
     });
   }
@@ -317,7 +320,9 @@ export function createDshBridge(ctx, options = {}) {
       prompt,
       model,
       worktreePath,
+      readOnlyMode,
     } = payload;
+    const isReadOnly = Boolean(readOnlyMode);
 
     // DSH 约束：workspaceId 与 cwd 只能二选一，这里仅在有 worktreePath 时传 cwd
     const createArgs = typeof worktreePath === 'string' && worktreePath.trim()
@@ -333,7 +338,7 @@ export function createDshBridge(ctx, options = {}) {
     }
 
     const finalTitle = typeof sessionTitle === 'string' ? sessionTitle.trim() : '';
-    recordTaskSession(taskId, sessionId, finalTitle);
+    recordTaskSession(taskId, sessionId, finalTitle, { readOnlyMode: isReadOnly });
 
     await trySelectSessionModel(controller, sessionId, model);
 
@@ -346,17 +351,22 @@ export function createDshBridge(ctx, options = {}) {
     }
 
     if (typeof prompt === 'string' && prompt.trim() && typeof controller.prompt === 'function') {
+      // Safe downgrade: DSH controller.create 仅接收 { cwd } 而无 OS 只读沙箱开关，只读模式附加显式只读约束并在服务端校验工作区指纹。
+      const effectivePrompt = isReadOnly
+        ? `[READ-ONLY MODE] 当前处于只读审查模式：严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令。\n\n${prompt}`
+        : prompt;
       await controller.prompt({
         requestId: crypto.randomUUID(),
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: prompt }],
+        content: [{ type: 'text', text: effectivePrompt }],
       }, createBridgeSignal());
     }
 
     return {
       sessionId,
       sessionTitle: finalTitle || sessionId,
+      readOnlyMode: isReadOnly,
       openHint: buildOpenHint(sessionId, openHintTemplate),
     };
   }

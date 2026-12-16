@@ -27,7 +27,16 @@ public static partial class TaskContextHydrator
         string workspaceRoot,
         IReadOnlyList<string>? contextRefs,
         BoardProjectConfig? config = null,
-        string? repositoryRootFallback = null)
+        string? repositoryRootFallback = null) =>
+        Hydrate(workspaceRoot, contextRefs, config, repositoryRootFallback, storageDirPath: null, maxDiskPackBytes: null);
+
+    public static HydratedContextPack Hydrate(
+        string workspaceRoot,
+        IReadOnlyList<string>? contextRefs,
+        BoardProjectConfig? config,
+        string? repositoryRootFallback,
+        string? storageDirPath,
+        int? maxDiskPackBytes = null)
     {
         if (string.IsNullOrWhiteSpace(workspaceRoot) || contextRefs is null || contextRefs.Count == 0)
         {
@@ -47,6 +56,9 @@ public static partial class TaskContextHydrator
         int maxTotalBytes = Math.Max(1024, config?.ContextHydrationMaxTotalBytes ?? BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_TOTAL_BYTES);
         int maxSnippetBytes = Math.Max(512, config?.ContextHydrationMaxSnippetBytes ?? BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_SNIPPET_BYTES);
         int maxRefs = Math.Max(1, config?.ContextHydrationMaxRefs ?? BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_REFS);
+        int effectiveDiskPackMaxBytes = Math.Max(
+            BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_SNIPPET_BYTES,
+            maxDiskPackBytes ?? BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_DISK_PACK_MAX_BYTES);
 
         List<DeferredContextRef> deferred = [];
         List<ResolvedSegment> resolvedSegments = [];
@@ -140,6 +152,7 @@ public static partial class TaskContextHydrator
             int startLine;
             int endLine;
             string? resolvedSymbol = parsed.Symbol;
+            bool isBareFile = false;
 
             if (!string.IsNullOrWhiteSpace(parsed.Symbol))
             {
@@ -173,6 +186,7 @@ public static partial class TaskContextHydrator
             }
             else
             {
+                isBareFile = true;
                 startLine = 1;
                 endLine = lines.Length;
             }
@@ -185,61 +199,135 @@ public static partial class TaskContextHydrator
                 EndLine = endLine,
                 TotalFileLines = lines.Length,
                 SymbolName = resolvedSymbol,
-                Note = parsed.Note
+                Note = parsed.Note,
+                IsBareFile = isBareFile
             });
         }
 
         List<ResolvedSegment> mergedSegments = MergeOverlappingSegments(resolvedSegments);
 
-        List<HydratedContextSnippet> snippets = [];
-        int usedBytes = 0;
-        bool budgetTruncated = false;
+        // Two-Pass 公平配额水合：
+        // 1) 超出 maxRefs 或按 MIN_REMAINING_BUDGET_BYTES 无法分配保底额度的引用延后到 DiskPack/按需读取；
+        // 2) Pass 1 均摊总预算，裸文件路径内联上限收口到前 50 行，Pass 2 将小引用富余预算再分配给需要更多字节的片段；
+        // 3) 发生截断或延后时写出 Tier-2 磁盘包 dispatch-context.md（最高 48 KB）。
+        int eligibleCount = Math.Min(mergedSegments.Count, maxRefs);
+        int fitCount = eligibleCount == 0
+            ? 0
+            : Math.Min(eligibleCount, Math.Max(1, maxTotalBytes / MIN_REMAINING_BUDGET_BYTES));
 
-        foreach (ResolvedSegment seg in mergedSegments)
+        bool budgetTruncated = false;
+        for (int i = fitCount; i < mergedSegments.Count; i++)
         {
-            int remainingTotal = maxTotalBytes - usedBytes;
-            if (snippets.Count >= maxRefs || remainingTotal < MIN_REMAINING_BUDGET_BYTES)
+            ResolvedSegment seg = mergedSegments[i];
+            budgetTruncated = true;
+            deferred.Add(new DeferredContextRef
             {
-                budgetTruncated = true;
-                deferred.Add(new DeferredContextRef
-                {
-                    OriginalRef = seg.OriginalRef,
-                    RelativePath = seg.RelativePath,
-                    Note = seg.Note,
-                    Reason = $"超出上下文内联预算（范围 L{seg.StartLine}-L{seg.EndLine}，请按需分段读取）"
-                });
-                continue;
+                OriginalRef = seg.OriginalRef,
+                RelativePath = seg.RelativePath,
+                Note = seg.Note,
+                Reason = i >= maxRefs
+                    ? $"超出上下文内联引用上限（最多 {maxRefs} 条，range L{seg.StartLine}-L{seg.EndLine}）"
+                    : $"超出上下文内联预算（范围 L{seg.StartLine}-L{seg.EndLine}，请按需分段读取）"
+            });
+        }
+
+        List<(ResolvedSegment Seg, int InlineEndLine, bool BareCapped, string Formatted, int ActualEndLine, int BytesUsed, bool ByteTruncated)> allocated = [];
+        int usedBytes = 0;
+
+        if (fitCount > 0)
+        {
+            int pass1Budget = Math.Min(maxSnippetBytes, Math.Max(MIN_REMAINING_BUDGET_BYTES, maxTotalBytes / fitCount));
+            for (int i = 0; i < fitCount; i++)
+            {
+                ResolvedSegment seg = mergedSegments[i];
+                string[] lines = fileLinesCache[seg.RelativePath];
+                int inlineEnd = seg.IsBareFile
+                    ? Math.Min(seg.EndLine, seg.StartLine + BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_BARE_FILE_MAX_LINES - 1)
+                    : seg.EndLine;
+                bool bareCapped = seg.IsBareFile && inlineEnd < seg.EndLine;
+                int effectiveBudget = Math.Min(pass1Budget, Math.Max(0, maxTotalBytes - usedBytes));
+                (string formatted, int actualEndLine, int bytesUsed, bool byteTruncated) = FormatNumberedLines(
+                    lines,
+                    seg.StartLine,
+                    inlineEnd,
+                    effectiveBudget);
+
+                usedBytes += bytesUsed;
+                allocated.Add((seg, inlineEnd, bareCapped, formatted, actualEndLine, bytesUsed, byteTruncated));
             }
 
-            string[] lines = fileLinesCache[seg.RelativePath];
-            int snippetBudget = Math.Min(maxSnippetBytes, remainingTotal);
-            (string formatted, int actualEndLine, int bytesUsed, bool truncated) = FormatNumberedLines(
-                lines,
-                seg.StartLine,
-                seg.EndLine,
-                snippetBudget);
+            int remainingSlack = Math.Max(0, maxTotalBytes - usedBytes);
+            if (remainingSlack >= 128)
+            {
+                List<int> hungryIndices = allocated
+                    .Select((item, idx) => (item, idx))
+                    .Where(x => x.item.ByteTruncated && x.item.BytesUsed < maxSnippetBytes && x.item.ActualEndLine < x.item.InlineEndLine)
+                    .Select(x => x.idx)
+                    .ToList();
 
-            if (truncated)
+                for (int h = 0; h < hungryIndices.Count && remainingSlack > 0; h++)
+                {
+                    int idx = hungryIndices[h];
+                    var item = allocated[idx];
+                    int leftHungry = hungryIndices.Count - h;
+                    int extraShare = (remainingSlack / leftHungry) + (h == 0 ? remainingSlack % leftHungry : 0);
+                    int targetBudget = Math.Min(maxSnippetBytes, item.BytesUsed + extraShare);
+                    if (targetBudget <= item.BytesUsed)
+                    {
+                        continue;
+                    }
+
+                    string[] lines = fileLinesCache[item.Seg.RelativePath];
+                    (string formatted, int actualEndLine, int bytesUsed, bool byteTruncated) = FormatNumberedLines(
+                        lines,
+                        item.Seg.StartLine,
+                        item.InlineEndLine,
+                        targetBudget);
+                    int delta = bytesUsed - item.BytesUsed;
+                    if (delta > 0 && delta <= remainingSlack)
+                    {
+                        usedBytes += delta;
+                        remainingSlack -= delta;
+                        allocated[idx] = (item.Seg, item.InlineEndLine, item.BareCapped, formatted, actualEndLine, bytesUsed, byteTruncated);
+                    }
+                }
+            }
+        }
+
+        List<HydratedContextSnippet> snippets = [];
+        foreach (var item in allocated)
+        {
+            bool snippetTruncated = item.ByteTruncated || item.BareCapped;
+            if (snippetTruncated)
             {
                 budgetTruncated = true;
             }
 
             snippets.Add(new HydratedContextSnippet
             {
-                RelativePath = seg.RelativePath,
-                OriginalRef = seg.OriginalRef,
-                StartLine = seg.StartLine,
-                EndLine = actualEndLine,
-                TotalFileLines = seg.TotalFileLines,
-                SymbolName = seg.SymbolName,
-                Note = seg.Note,
-                Language = InferFenceLanguage(seg.RelativePath),
-                Content = formatted,
-                ContentBytes = bytesUsed,
-                Truncated = truncated
+                RelativePath = item.Seg.RelativePath,
+                OriginalRef = item.Seg.OriginalRef,
+                StartLine = item.Seg.StartLine,
+                EndLine = item.ActualEndLine,
+                TotalFileLines = item.Seg.TotalFileLines,
+                SymbolName = item.Seg.SymbolName,
+                Note = item.Seg.Note,
+                Language = InferFenceLanguage(item.Seg.RelativePath),
+                Content = item.Formatted,
+                ContentBytes = item.BytesUsed,
+                Truncated = snippetTruncated
             });
+        }
 
-            usedBytes += bytesUsed;
+        string? diskPackPath = null;
+        int diskPackBytes = 0;
+        if (budgetTruncated && !string.IsNullOrWhiteSpace(storageDirPath) && mergedSegments.Count > 0)
+        {
+            (diskPackPath, diskPackBytes) = TryWriteDiskContextPack(
+                storageDirPath,
+                mergedSegments,
+                fileLinesCache,
+                effectiveDiskPackMaxBytes);
         }
 
         return new HydratedContextPack
@@ -247,7 +335,9 @@ public static partial class TaskContextHydrator
             Snippets = snippets,
             DeferredRefs = deferred,
             TotalBytes = usedBytes,
-            BudgetTruncated = budgetTruncated
+            BudgetTruncated = budgetTruncated,
+            DiskPackPath = diskPackPath,
+            DiskPackBytes = diskPackBytes
         };
     }
 
@@ -319,6 +409,113 @@ public static partial class TaskContextHydrator
         public int TotalFileLines { get; init; }
         public string? SymbolName { get; set; }
         public string? Note { get; set; }
+        public bool IsBareFile { get; set; }
+    }
+
+    private static (string? Path, int Bytes) TryWriteDiskContextPack(
+        string storageDirPath,
+        IReadOnlyList<ResolvedSegment> segments,
+        Dictionary<string, string[]> fileLinesCache,
+        int maxDiskPackBytes)
+    {
+        try
+        {
+            Directory.CreateDirectory(storageDirPath);
+            string fullPath = System.IO.Path.Combine(storageDirPath, BoardCoreConsts.DEFAULT_DISPATCH_CONTEXT_FILE_NAME);
+            StringBuilder sb = new();
+            sb.AppendLine("# 派发完整代码上下文磁盘包（Tier-2）");
+            sb.AppendLine();
+            sb.AppendLine($"> 共 {segments.Count} 段引用（磁盘包总预算 {maxDiskPackBytes / 1024} KB）；可按需分段读取。");
+
+            int usedBytes = Encoding.UTF8.GetByteCount(sb.ToString());
+
+            for (int i = 0; i < segments.Count; i++)
+            {
+                ResolvedSegment seg = segments[i];
+                int remaining = maxDiskPackBytes - usedBytes;
+                if (remaining < 256)
+                {
+                    TryAppendOverflowNotice(sb, ref usedBytes, maxDiskPackBytes, seg);
+                    break;
+                }
+
+                string[] lines = fileLinesCache[seg.RelativePath];
+                string symbolPart = string.IsNullOrWhiteSpace(seg.SymbolName) ? string.Empty : $"，符号：`{seg.SymbolName}`";
+                string notePart = string.IsNullOrWhiteSpace(seg.Note) ? string.Empty : $" — {seg.Note}";
+                string header = $"\n## `{seg.RelativePath}`（L{seg.StartLine}-L{seg.EndLine} / 共 {seg.TotalFileLines} 行{symbolPart}）{notePart}\n```{InferFenceLanguage(seg.RelativePath)}\n";
+                string footer = "\n```\n";
+                const int TruncationNoticeReserveBytes = 96;
+                int wrapperBytes = Encoding.UTF8.GetByteCount(header) + Encoding.UTF8.GetByteCount(footer);
+                int remainingSegments = segments.Count - i;
+                int dynamicSegmentCap = Math.Max(4096, remaining / Math.Max(1, remainingSegments));
+                int codeBudget = Math.Min(dynamicSegmentCap, remaining - wrapperBytes - TruncationNoticeReserveBytes);
+                if (codeBudget < 128)
+                {
+                    TryAppendOverflowNotice(sb, ref usedBytes, maxDiskPackBytes, seg);
+                    break;
+                }
+
+                (string formatted, int actualEndLine, _, bool truncated) = FormatNumberedLines(lines, seg.StartLine, seg.EndLine, codeBudget);
+                string block = truncated
+                    ? $"{header}{formatted}{footer}> 注：该文件更大，仅导出 L{seg.StartLine}-L{actualEndLine}。\n"
+                    : $"{header}{formatted}{footer}";
+                int blockBytes = Encoding.UTF8.GetByteCount(block);
+                if (usedBytes + blockBytes > maxDiskPackBytes)
+                {
+                    // 若极长行/多位数行号导致提示微超余量，按剩余精确预算重裁一次（无条件预留最大截断提示字节，避免二次触发截断后再次超限）。
+                    int maxTruncNoticeBytes = Encoding.UTF8.GetByteCount($"> 注：该文件更大，仅导出 L{seg.StartLine}-L{seg.EndLine}。\n") + 8;
+                    int strictBudget = remaining - wrapperBytes - maxTruncNoticeBytes;
+                    if (strictBudget < 64)
+                    {
+                        TryAppendOverflowNotice(sb, ref usedBytes, maxDiskPackBytes, seg);
+                        break;
+                    }
+                    (formatted, actualEndLine, _, truncated) = FormatNumberedLines(lines, seg.StartLine, seg.EndLine, strictBudget);
+                    block = truncated
+                        ? $"{header}{formatted}{footer}> 注：该文件更大，仅导出 L{seg.StartLine}-L{actualEndLine}。\n"
+                        : $"{header}{formatted}{footer}";
+                    blockBytes = Encoding.UTF8.GetByteCount(block);
+                    if (usedBytes + blockBytes > maxDiskPackBytes)
+                    {
+                        TryAppendOverflowNotice(sb, ref usedBytes, maxDiskPackBytes, seg);
+                        break;
+                    }
+                }
+
+                sb.Append(block);
+                usedBytes += blockBytes;
+            }
+
+            string content = sb.ToString();
+            byte[] utf8 = Encoding.UTF8.GetBytes(content);
+            File.WriteAllBytes(fullPath, utf8);
+            return (fullPath, utf8.Length);
+        }
+        catch
+        {
+            return (null, 0);
+        }
+    }
+
+    private static void TryAppendOverflowNotice(StringBuilder builder, ref int usedBytes, int budgetBytes, ResolvedSegment nextSeg)
+    {
+        string nl = Environment.NewLine;
+        string detailed = $"{nl}- 后续片段 `{nextSeg.RelativePath}`（L{nextSeg.StartLine}-L{nextSeg.EndLine}）已达磁盘包上限，请直接读取原文件。{nl}";
+        int detailedBytes = Encoding.UTF8.GetByteCount(detailed);
+        if (usedBytes + detailedBytes <= budgetBytes)
+        {
+            builder.Append(detailed);
+            usedBytes += detailedBytes;
+            return;
+        }
+
+        string compact = $"{nl}- 后续片段已达磁盘包上限。{nl}";
+        int compactBytes = Encoding.UTF8.GetByteCount(compact);
+        if (usedBytes + compactBytes <= budgetBytes)
+        {
+            builder.Append(compact);
+            usedBytes += compactBytes;
+        }
     }
 
     private static ParsedContextRef ParseContextRef(string raw)
@@ -727,6 +924,7 @@ public static partial class TaskContextHydrator
                 if (next.StartLine <= current.EndLine + RANGE_MERGE_GAP_LINES)
                 {
                     current.EndLine = Math.Max(current.EndLine, next.EndLine);
+                    current.IsBareFile = current.IsBareFile && next.IsBareFile;
                     if (!string.IsNullOrWhiteSpace(next.Note))
                     {
                         current.Note = string.IsNullOrWhiteSpace(current.Note)

@@ -168,6 +168,12 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             throw new InvalidOperationException("Antigravity 适配器尚未连接到本地语言服务器。");
         }
 
+        // Safe downgrade: Antigravity Language Server CreateConversation RPC 暂不提供进程级只读沙箱参数，
+        // 只读模式附加显式只读约束，并由 IndependentDiffReviewService 在审查结束后复核工作区树指纹。
+        string effectivePrompt = request.ReadOnlyMode
+            ? $"[只读审查模式] 严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令；服务端将在会话结束后校验工作区树指纹。\n\n{request.Prompt}"
+            : request.Prompt;
+
         Dictionary<string, object?> payload = new()
         {
             ["title"] = request.SessionTitle,
@@ -175,7 +181,7 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
             ["tags"] = request.Tags,
             ["prompt"] = new[]
             {
-                new Dictionary<string, string> { ["text"] = request.Prompt }
+                new Dictionary<string, string> { ["text"] = effectivePrompt }
             }
         };
 

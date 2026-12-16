@@ -221,6 +221,14 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             VcsProvider,
             WorkflowCoordinator.StateProbe);
 
+        IndependentDiffReviewService = new IndependentDiffReviewService(
+            BoardService,
+            adapterRegistry,
+            VcsProvider,
+            processRunner,
+            GovernanceService,
+            scopedLoggerFactory.CreateLogger<IndependentDiffReviewService>());
+
         Coordinator = new TaskExecutionCoordinator(
             BoardService,
             GitWorkspaceManager,
@@ -236,7 +244,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             VcsProvider,
             GovernanceService,
             processRunner,
-            DeliveryGateService);
+            DeliveryGateService,
+            IndependentDiffReviewService);
         Coordinator.AttachWorkflowCoordinator(WorkflowCoordinator);
         WorkflowCoordinator.AttachTaskCoordinator(Coordinator);
 
@@ -350,6 +359,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public WorkflowStartupRecoveryService WorkflowStartupRecoveryService { get; }
     public ParentEscalationCoordinator ParentEscalationCoordinator { get; }
     public BoardSnapshotPayloadBuilder SnapshotPayloadBuilder { get; }
+    public IndependentDiffReviewService IndependentDiffReviewService { get; }
     public TaskExecutionCoordinator Coordinator { get; }
     public BoardMcpToolDispatcher McpDispatcher { get; }
 

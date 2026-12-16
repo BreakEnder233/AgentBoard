@@ -967,3 +967,29 @@ test('dsh-bridge: 严格契约（prompt/list 强校验 signal.throwIfAborted 且
   assert.ok(signalChecks.list >= 4);
 });
 
+test('createSession honours readOnlyMode safe downgrade prompt banner and returns flag', async () => {
+  const { ctx, calls } = createMockDshContext();
+  const bridge = createDshBridge(ctx);
+
+  const ro = await bridge.createSession({
+    taskId: 101,
+    sessionTitle: '[#101][DiffReview]',
+    prompt: '请审查改动 Diff',
+    worktreePath: '/tmp/wt-101',
+    readOnlyMode: true,
+  });
+  assert.equal(ro.readOnlyMode, true);
+  assert.equal(calls.prompt.length, 1);
+  assert.match(calls.prompt[0].content[0].text, /\[READ-ONLY MODE\]/);
+  assert.match(calls.prompt[0].content[0].text, /请审查改动 Diff/);
+
+  const rw = await bridge.createSession({
+    taskId: 102,
+    sessionTitle: '[#102][Dev]',
+    prompt: '正常开发指令',
+    readOnlyMode: false,
+  });
+  assert.equal(rw.readOnlyMode, false);
+  assert.equal(calls.prompt[1].content[0].text, '正常开发指令');
+});
+

@@ -10,5 +10,6 @@ public sealed class PrerequisiteHandoff
     public string? MergedCommitHash { get; set; }
     public string? CompletionSummary { get; set; }
     public IReadOnlyList<string> ChangedFiles { get; set; } = [];
+    public string? ReviewSummary { get; set; }
     public string? WalkthroughAbsolutePath { get; set; }
 }

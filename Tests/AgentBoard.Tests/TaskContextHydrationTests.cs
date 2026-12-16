@@ -217,9 +217,11 @@ public sealed class TaskContextHydrationTests : IDisposable
     {
         string big1 = Path.Combine(_tempDir, "Src", "Big1.cs");
         string big2 = Path.Combine(_tempDir, "Src", "Big2.cs");
+        string big3 = Path.Combine(_tempDir, "Src", "Big3.cs");
         Directory.CreateDirectory(Path.GetDirectoryName(big1)!);
         File.WriteAllLines(big1, Enumerable.Range(1, 200).Select(i => $"// line {i} " + new string('A', 60)));
         File.WriteAllLines(big2, Enumerable.Range(1, 200).Select(i => $"// line {i} " + new string('B', 60)));
+        File.WriteAllLines(big3, Enumerable.Range(1, 200).Select(i => $"// line {i} " + new string('C', 60)));
 
         BoardProjectConfig tightConfig = new()
         {
@@ -229,17 +231,28 @@ public sealed class TaskContextHydrationTests : IDisposable
             ContextHydrationMaxRefs = 5
         };
 
+        string packDir = Path.Combine(_tempDir, "task-storage-budget");
         HydratedContextPack pack = TaskContextHydrator.Hydrate(
             _tempDir,
-            ["Src/Big1.cs", "Src/Big2.cs"],
-            tightConfig);
+            ["Src/Big1.cs", "Src/Big2.cs", "Src/Big3.cs"],
+            tightConfig,
+            storageDirPath: packDir,
+            repositoryRootFallback: null);
 
         Assert.True(pack.BudgetTruncated);
-        Assert.Single(pack.Snippets);
-        Assert.True(pack.Snippets[0].Truncated);
-        Assert.True(pack.Snippets[0].ContentBytes <= 1024);
+        // Pass-1 公平分摊：1400 字节总预算按 MIN_REMAINING_BUDGET_BYTES(512) 容纳前 2 条并各自公平截取 ~700 字节，第 3 条延后，完整切片导出到 dispatch-context.md
+        Assert.Equal(2, pack.Snippets.Count);
+        Assert.All(pack.Snippets, s =>
+        {
+            Assert.True(s.Truncated);
+            Assert.True(s.ContentBytes <= 1024);
+        });
+        Assert.True(pack.TotalBytes <= 1400);
         Assert.Single(pack.DeferredRefs);
+        Assert.Equal("Src/Big3.cs", pack.DeferredRefs[0].RelativePath);
         Assert.Contains("超出上下文内联预算", pack.DeferredRefs[0].Reason);
+        Assert.False(string.IsNullOrWhiteSpace(pack.DiskPackPath));
+        Assert.True(File.Exists(pack.DiskPackPath!));
     }
 
     [Fact]

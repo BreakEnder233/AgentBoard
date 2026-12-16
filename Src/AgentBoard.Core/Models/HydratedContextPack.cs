@@ -31,6 +31,8 @@ public sealed class HydratedContextPack
     public IReadOnlyList<DeferredContextRef> DeferredRefs { get; init; } = [];
     public int TotalBytes { get; init; }
     public bool BudgetTruncated { get; init; }
+    public string? DiskPackPath { get; init; }
+    public int DiskPackBytes { get; init; }
 
-    public bool HasContent => Snippets.Count > 0 || DeferredRefs.Count > 0;
+    public bool HasContent => Snippets.Count > 0 || DeferredRefs.Count > 0 || !string.IsNullOrWhiteSpace(DiskPackPath);
 }

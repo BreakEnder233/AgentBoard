@@ -27,8 +27,8 @@ public sealed class HarnessPromptProfile
     public static HarnessPromptProfile Paseo { get; } = new()
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
-        SupportsSubagentDelegation = false,
-        SubagentGuidance = string.Empty,
+        SupportsSubagentDelegation = true,
+        SubagentGuidance = "需要摸底多个陌生模块、通读大型源码/配置或排查长日志时，优先使用当前宿主/Provider 提供的独立子代理或 Paseo `create_agent` 返回精简结论，避免把整篇大文件塞进主开发会话。",
         WaitCommandGuidance = "以非守护后台命令运行该命令并结束本轮等待；若当前运行环境支持 `WaitMsBeforeAsync=500, IsDaemon=false`，请使用该参数且勿设置超时提醒",
         IdleNoticeGuidance = "等待期间若收到系统闲置提醒且后台等待命令尚未退出，严禁轮询，直接简短回复继续等待并结束本轮。",
         AuditSubagentGuidance = "每轮优先使用当前宿主/Provider 原生独立子代理工具或 Paseo 的 `create_agent` 新开只读独立审查代理（严禁复用上一轮）；若不可用则降级通过看板 `board_create_task(parentTaskId=..., executionMode=\"PlanOnly\")` + `board_wait_tasks` 派发独立只读审计子单。"

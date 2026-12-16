@@ -114,8 +114,8 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory()));
 
         string? resolvedModel = ResolveLaunchModel(request.EffectiveModel);
-        IReadOnlyList<string> effectiveDirectTemplates = BuildTemplatesWithModelFlag(_profile.ArgumentTemplates, resolvedModel);
-        IReadOnlyList<string> effectiveStdinTemplates = BuildTemplatesWithModelFlag(_profile.StdinArgumentTemplates, resolvedModel);
+        IReadOnlyList<string> effectiveDirectTemplates = BuildEffectiveLaunchTemplates(_profile.ArgumentTemplates, resolvedModel, request.ReadOnlyMode);
+        IReadOnlyList<string> effectiveStdinTemplates = BuildEffectiveLaunchTemplates(_profile.StdinArgumentTemplates, resolvedModel, request.ReadOnlyMode);
 
         bool useStdin = ShouldUseStdin(
             request.Prompt,
@@ -421,6 +421,26 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         return trimmed;
+    }
+
+    private IReadOnlyList<string> BuildEffectiveLaunchTemplates(
+        IReadOnlyList<string> baseTemplates,
+        string? resolvedModel,
+        bool readOnlyMode)
+    {
+        if (baseTemplates.Count == 0)
+        {
+            return baseTemplates;
+        }
+
+        List<string> result = [.. BuildTemplatesWithModelFlag(baseTemplates, resolvedModel)];
+        if (readOnlyMode && _profile.ReadOnlyExtraArguments.Count > 0)
+        {
+            int insertIndex = Math.Clamp(_profile.ReadOnlyFlagInsertIndex, 0, result.Count);
+            result.InsertRange(insertIndex, _profile.ReadOnlyExtraArguments);
+        }
+
+        return result;
     }
 
     private IReadOnlyList<string> BuildTemplatesWithModelFlag(IReadOnlyList<string> baseTemplates, string? resolvedModel)

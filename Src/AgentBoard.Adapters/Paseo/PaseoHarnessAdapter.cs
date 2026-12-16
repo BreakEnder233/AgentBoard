@@ -111,20 +111,27 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             throw new InvalidOperationException("未找到 paseo CLI，无法通过 Paseo 拉起会话。");
         }
 
-        // 在主仓库对应的 Paseo 项目下为每个工单创建同名工作区，使侧边栏直接展示工单名称且不产生杂散 pool-* 项目。
         string repoWorkingDir = !string.IsNullOrWhiteSpace(request.RepositoryRoot)
             ? request.RepositoryRoot
             : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir)
                 ? _fallbackWorkingDir
                 : (request.WorktreePath ?? Directory.GetCurrentDirectory()));
-        (string? taskWorkspaceId, bool workspaceNewlyCreated) = await _workspaceCoordinator
-            .FindOrCreateTaskWorkspaceAsync(request.Task.Id, repoWorkingDir, request.SessionTitle, cancellationToken)
-            .ConfigureAwait(false);
+        // 只读模式（如独立 Diff 审查）跳过共享工单工作区创建，直接使用只读 --cwd 与 --mode plan 避免冲突与写入。
+        string effectiveWorkingDir = !string.IsNullOrWhiteSpace(request.WorktreePath) && Directory.Exists(request.WorktreePath)
+            ? request.WorktreePath
+            : repoWorkingDir;
+        (string? taskWorkspaceId, bool workspaceNewlyCreated) = request.ReadOnlyMode
+            ? (null, false)
+            : await _workspaceCoordinator
+                .FindOrCreateTaskWorkspaceAsync(request.Task.Id, repoWorkingDir, request.SessionTitle, cancellationToken)
+                .ConfigureAwait(false);
 
         string? createdAgentId = null;
+        string? writtenPromptFile = null;
         try
         {
             (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.EffectiveModel);
+            string paseoMode = request.ReadOnlyMode ? AdapterConsts.PASEO_READ_ONLY_MODE : AdapterConsts.PASEO_DEFAULT_MODE;
 
             List<string> args =
             [
@@ -133,7 +140,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 "--json",
                 "--provider", provider,
                 "--model", model,
-                "--mode", AdapterConsts.PASEO_DEFAULT_MODE,
+                "--mode", paseoMode,
                 "--title", request.SessionTitle
             ];
 
@@ -145,13 +152,18 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             else
             {
                 args.Add("--cwd");
-                args.Add(repoWorkingDir);
+                args.Add(request.ReadOnlyMode ? effectiveWorkingDir : repoWorkingDir);
             }
 
             args.Add("--label");
             args.Add($"{AdapterConsts.PASEO_SOURCE_LABEL_KEY}={AdapterConsts.PASEO_SOURCE_LABEL_VALUE}");
             args.Add("--label");
             args.Add($"{AdapterConsts.PASEO_TASK_LABEL_KEY}={request.Task.Id}");
+            if (request.ReadOnlyMode)
+            {
+                args.Add("--label");
+                args.Add("read_only=true");
+            }
 
             foreach (string tag in request.Tags.Where(static t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
             {
@@ -159,14 +171,23 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 args.Add($"tag={tag.Trim()}");
             }
 
-            bool useDeferredPromptFile = CliCommandLineGuard.ExceedsDirectArgLimit(
+            bool usePromptFile = CliCommandLineGuard.ExceedsDirectArgLimit(
                 request.Prompt,
                 args,
                 isWindowsCmdWrapper: !_cliRunner.SupportsDirectMultiLineArgs);
 
-            string initialPrompt = useDeferredPromptFile
-                ? $"工单 #{request.Task.Id}（{request.SessionTitle}）会话已创建，完整任务指令紧随其后通过下一条消息送达。本条仅用于初始化会话，请不要调用任何工具或探索代码，直接简短回复「已就绪」并立即结束本轮。"
-                : request.Prompt;
+            string initialPrompt;
+            if (usePromptFile)
+            {
+                writtenPromptFile = await WriteSingleTurnPromptFileAsync(request, cancellationToken).ConfigureAwait(false);
+                // 保持单行，避免 Windows .cmd 封装层截断多行参数；仅需一轮直接读取文件并开始执行。
+                string safeTitle = request.SessionTitle.Replace('\r', ' ').Replace('\n', ' ');
+                initialPrompt = $"工单 #{request.Task.Id}（{safeTitle}）完整任务指令已写入：{writtenPromptFile} 。请立即使用文件读取工具读取该文件全部内容并严格按指令直接开始执行，无需等待后续消息或回复就绪确认。";
+            }
+            else
+            {
+                initialPrompt = request.Prompt;
+            }
 
             args.Add(initialPrompt);
 
@@ -184,10 +205,6 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             }
 
             createdAgentId = agentId;
-            if (useDeferredPromptFile)
-            {
-                await SendPromptViaTempFileAsync(agentId, request.Prompt, repoWorkingDir, cancellationToken).ConfigureAwait(false);
-            }
 
             return new AdapterLaunchResult
             {
@@ -198,6 +215,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         }
         catch
         {
+            TryDeleteFileQuietly(writtenPromptFile);
             await CleanupFailedLaunchAsync(createdAgentId, taskWorkspaceId, workspaceNewlyCreated).ConfigureAwait(false);
             throw;
         }
@@ -367,6 +385,78 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
     public string BuildSessionOpenHint(string sessionId) =>
         string.IsNullOrWhiteSpace(sessionId) ? "paseo ls" : $"paseo agent open {sessionId}";
+
+    private static async Task<string> WriteSingleTurnPromptFileAsync(
+        AdapterLaunchRequest request,
+        CancellationToken cancellationToken)
+    {
+        string targetDir;
+        bool usingGlobalTemp = false;
+        if (!string.IsNullOrWhiteSpace(request.PromptTempDirectory))
+        {
+            targetDir = request.PromptTempDirectory;
+        }
+        else
+        {
+            targetDir = Path.Combine(Path.GetTempPath(), "agentboard-paseo-prompts");
+            usingGlobalTemp = true;
+        }
+
+        Directory.CreateDirectory(targetDir);
+        if (usingGlobalTemp)
+        {
+            CleanupExpiredTempPromptFiles(targetDir, TimeSpan.FromDays(7));
+        }
+
+        string filePath = Path.Combine(
+            targetDir,
+            $"dispatch-prompt-{request.Task.Id}-{Guid.NewGuid().ToString("N")[..8]}.md");
+        await File.WriteAllTextAsync(
+            filePath,
+            request.Prompt,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            cancellationToken).ConfigureAwait(false);
+        return filePath;
+    }
+
+    private static void CleanupExpiredTempPromptFiles(string dir, TimeSpan maxAge)
+    {
+        try
+        {
+            DateTime cutoffUtc = DateTime.UtcNow - maxAge;
+            foreach (string path in Directory.EnumerateFiles(dir, "dispatch-prompt-*.md"))
+            {
+                if (File.GetLastWriteTimeUtc(path) < cutoffUtc)
+                {
+                    File.Delete(path);
+                }
+            }
+        }
+        catch
+        {
+            // 忽略过期提示词文件清理异常。
+        }
+    }
+
+    private static void TryDeleteFileQuietly(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(filePath))
+            {
+                File.Delete(filePath);
+            }
+        }
+        catch
+        {
+            // 忽略提示词文件清理异常。
+        }
+    }
 
     private async Task SendPromptViaTempFileAsync(
         string agentId,

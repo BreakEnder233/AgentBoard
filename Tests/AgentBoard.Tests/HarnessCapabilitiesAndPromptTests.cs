@@ -44,6 +44,8 @@ public sealed class HarnessCapabilitiesAndPromptTests
         Assert.DoesNotContain("invoke_subagent", paseoPrompt);
         Assert.DoesNotContain("read_file", paseoPrompt);
         Assert.DoesNotContain("NotificationTimeoutSeconds", paseoPrompt);
+        Assert.True(HarnessPromptProfile.Paseo.SupportsSubagentDelegation);
+        Assert.Contains("create_agent", paseoPrompt);
         Assert.Contains("若当前运行环境支持 `WaitMsBeforeAsync=500, IsDaemon=false`", paseoPrompt);
 
         string genericPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Generic);

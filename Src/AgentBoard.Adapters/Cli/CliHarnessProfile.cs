@@ -13,6 +13,8 @@ public sealed class CliHarnessProfile
     public IReadOnlyList<string> StdinResumeArgumentTemplates { get; init; } = [];
     public string? ModelArgumentFlag { get; init; }
     public int ModelFlagInsertIndex { get; init; }
+    public IReadOnlyList<string> ReadOnlyExtraArguments { get; init; } = [];
+    public int ReadOnlyFlagInsertIndex { get; init; }
     public IReadOnlyDictionary<string, string>? ModelAliasMap { get; init; }
     public IReadOnlyList<AdapterModelOption> BuiltInModels { get; init; } = [];
     public Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? DynamicModelDiscoverer { get; init; }

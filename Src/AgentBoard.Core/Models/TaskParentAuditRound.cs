@@ -14,6 +14,8 @@ public sealed class TaskParentAuditRound
     public string AuditorRole { get; set; } = "independent_subagent";
     public string AggregateFingerprint { get; set; } = string.Empty;
     public string? ParentCandidateFingerprint { get; set; }
+    public string? AuditedCommitHash { get; set; }
+    public int BlockingFindingsCount { get; set; }
     public Enum_ReviewVerdict Verdict { get; set; } = Enum_ReviewVerdict.None;
     public string? Summary { get; set; }
     public List<string> Findings { get; set; } = [];

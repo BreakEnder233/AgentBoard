@@ -341,6 +341,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     FindingsJson TEXT NULL,
                     ReportPath TEXT NULL,
                     ReportSha256 TEXT NULL,
+                    AuditedCommitHash TEXT NULL,
+                    BlockingFindingsCount INTEGER NOT NULL DEFAULT 0,
                     AuditedAtUtc TEXT NOT NULL,
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
@@ -378,6 +380,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitMode", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitResumeStatus", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitReason", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "TaskParentAuditRounds", "AuditedCommitHash", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "TaskParentAuditRounds", "BlockingFindingsCount", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ScheduledTaskId", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "IsArchived", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ArchivedAtUtc", "TEXT NULL");

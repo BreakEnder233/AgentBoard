@@ -435,7 +435,11 @@ public static class McpToolCatalog
                 {
                     type = "object",
                     required = new[] { "taskId" },
-                    properties = new { taskId = new { type = "integer" } }
+                    properties = new
+                    {
+                        taskId = new { type = "integer" },
+                        includeFull = new { type = "boolean", description = "默认 false 返回精简详情，传 true 返回完整事件与阶段历史。" }
+                    }
                 }
             },
             new
@@ -1062,6 +1066,7 @@ public static class McpToolCatalog
                         summary = new { type = "string" },
                         baseRef = new { type = "string" },
                         candidateFingerprint = new { type = "string" },
+                        auditedCommitHash = new { type = "string" },
                         reportPath = new { type = "string" },
                         reportContent = new { type = "string" },
                         findings = new { type = "array", items = new { type = "string" } },

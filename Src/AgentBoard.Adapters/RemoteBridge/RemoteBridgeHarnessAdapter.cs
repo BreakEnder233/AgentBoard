@@ -314,6 +314,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             ["model"] = request.EffectiveModel,
             ["executionMode"] = request.ExecutionMode.ToString(),
             ["worktreePath"] = request.WorktreePath,
+            ["readOnlyMode"] = request.ReadOnlyMode,
             ["tags"] = request.Tags
         };
 

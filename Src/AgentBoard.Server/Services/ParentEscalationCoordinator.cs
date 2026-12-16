@@ -425,7 +425,7 @@ public sealed class ParentEscalationCoordinator
 
         sb.AppendLine();
         sb.AppendLine("## 你的评估与裁决步骤");
-        sb.AppendLine($"1. 请先调用 `board_list_messages(taskId={parent.Id}, unreadOnly=true{repoArg})`、`board_get_task(taskId={escalation.ChildTaskId}{repoArg})`、`board_manage_governance(action=\"get\", taskId={escalation.ChildTaskId}{repoArg})` 与 `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})` 核对子工单完整请示内容、失败原因、提交差异与改动范围。");
+        sb.AppendLine($"1. 请先调用 `board_get_progress(taskId={escalation.ChildTaskId}{repoArg})`、`board_list_messages(taskId={parent.Id}, unreadOnly=true{repoArg})`、`board_manage_governance(action=\"get\", taskId={escalation.ChildTaskId}{repoArg})` 与 `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})` 核对子工单请示与提交差异（如需完整事件流再调用紧凑默认 `board_get_task(taskId={escalation.ChildTaskId}{repoArg})`）。");
         if (escalation.PendingScopeRevisionId.HasValue)
         {
             sb.AppendLine("2. **独立审慎评价，不要盲目批准范围扩张**：若子工单是因为测试体量/预算超标、单文件过大或局部规范检查失败而想修改基线/配置/预算文件，应优先要求子工单合并重复用例、精简冗余断言或拆分至更细的分片，而不是放开配置修改权限。");

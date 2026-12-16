@@ -94,8 +94,11 @@ public sealed class BoardProjectConfig
     public bool PreferFreshFixSessionOnMergeFailure { get; set; } = true;
     public bool RequireWaitMergeAfterSubmit { get; set; } = false;
     public bool RequireTestBeforeSubmit { get; set; } = false;
+    public bool EnableAsyncSubmitVerification { get; set; } = false;
     public bool RequireWalkthroughByDefault { get; set; } = false;
     public bool RequireParentAuditRound { get; set; } = true;
+    public int MaxParentAuditRounds { get; set; } = 3;
+    public IndependentDiffReviewConfig IndependentDiffReview { get; set; } = new();
     public int ContextHydrationMaxTotalBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_TOTAL_BYTES;
     public int ContextHydrationMaxSnippetBytes { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_SNIPPET_BYTES;
     public int ContextHydrationMaxRefs { get; set; } = BoardCoreConsts.DEFAULT_CONTEXT_HYDRATION_MAX_REFS;
@@ -305,4 +308,15 @@ public sealed class BoardProjectConfig
     private static bool IsFullSmartToken(string command) =>
         string.Equals(command, "@smart-test:full", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(command, "@smart-dotnet-test:full", StringComparison.OrdinalIgnoreCase);
+}
+
+public sealed class IndependentDiffReviewConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string? AdapterName { get; set; }
+    public string? Model { get; set; } = "flash";
+    public int TimeoutSeconds { get; set; } = 180;
+    public int PollIntervalMs { get; set; } = 1000;
+    public int MaxDiffBytes { get; set; } = 64 * 1024;
+    public bool RequirePassedVerdict { get; set; } = true;
 }

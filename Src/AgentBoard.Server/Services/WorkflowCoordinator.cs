@@ -1458,9 +1458,19 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return BuildOperationSuccess(run, graph, taskId);
             }
 
-            // 3) 判断是否原地复用当前会话（需满足：非 fresh + 有活跃会话 + Adapter 一致 + Model 一致）
+            // 3) 判断是否原地复用当前会话（需满足：非 fresh + 有活跃会话 + Adapter 一致 + Model 一致 + ReadOnly/Writable 工作区模式双向匹配且不复用未验证外部会话到 ReadOnly）
+            WorkflowStepExecutionRecord? lastSessionOwnerExec = _workflowRepository.GetStepExecutions(run.RunId)
+                .LastOrDefault(e => !string.IsNullOrWhiteSpace(e.SessionId)
+                    && string.Equals(e.SessionId, task.SessionId, StringComparison.Ordinal));
+            CompiledWorkflowStep? prevStepDef = lastSessionOwnerExec is not null
+                ? graph.FindStep(lastSessionOwnerExec.StepId)
+                : null;
+            bool workspaceModeCompatibleForReuse = prevStepDef is not null
+                ? (prevStepDef.Workspace == WorkflowWorkspaceMode.ReadOnly) == (step.Workspace == WorkflowWorkspaceMode.ReadOnly)
+                : step.Workspace != WorkflowWorkspaceMode.ReadOnly;
             bool canReuseExistingSession = composed.EffectiveSessionMode == WorkflowSessionMode.Reuse
                 && !string.IsNullOrWhiteSpace(task.SessionId)
+                && workspaceModeCompatibleForReuse
                 && string.Equals(TaskBoardService.ResolveCurrentSessionAdapter(task), targetAdapterName, StringComparison.OrdinalIgnoreCase)
                 && (string.IsNullOrWhiteSpace(targetModelOverride)
                     || string.Equals(ResolveCurrentSessionModel(task), effectiveModel, StringComparison.OrdinalIgnoreCase));
@@ -1529,7 +1539,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 effectiveWorkingDir,
                 task.ContextRefs,
                 _boardService.Config,
-                _boardService.Config.RepositoryRoot);
+                _boardService.Config.RepositoryRoot,
+                detail.StorageDirPath);
 
             string fullInitialPrompt = TaskPromptBuilder.BuildWorkflowStepInitialPrompt(
                 detail,
@@ -1554,6 +1565,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = effectiveWorkingDir,
                 ModelOverride = targetModelOverride,
+                ReadOnlyMode = step.Workspace == WorkflowWorkspaceMode.ReadOnly,
+                PromptTempDirectory = detail.StorageDirPath,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{task.Id}", "workflow", $"wf-step-{step.LocalStepId}"]
             };
 

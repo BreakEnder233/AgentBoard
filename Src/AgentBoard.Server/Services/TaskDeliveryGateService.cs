@@ -392,6 +392,35 @@ public sealed class TaskDeliveryGateService
             string? normalizedReportPath = !string.IsNullOrWhiteSpace(reportRelPath)
                 ? (_storageService?.TryNormalizeTaskStoragePath(task.Id, reportRelPath) ?? reportRelPath)
                 : null;
+            string? activeWorktreeCommit = null;
+            if (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
+                await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
+            {
+                try
+                {
+                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(snap.CommitOrRevision))
+                    {
+                        activeWorktreeCommit = snap.CommitOrRevision;
+                    }
+                }
+                catch
+                {
+                    // 忽略工作区 commit 抓取失败，继续回退到基线/子单提交哈希。
+                }
+            }
+
+            string? baselineCommit = await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false);
+            string? latestSubtaskCommit = detail.Subtasks
+                .Where(s => s.Status == Enum_TaskStatus.Done && !string.IsNullOrWhiteSpace(s.MergedCommitHash))
+                .OrderBy(s => s.CompletedAtUtc ?? s.UpdatedAtUtc)
+                .Select(s => s.MergedCommitHash)
+                .LastOrDefault();
+            string? auditedCommitHash = FirstNonEmpty(
+                TryGetField(request.Fields, "auditedCommitHash"),
+                activeWorktreeCommit,
+                baselineCommit,
+                latestSubtaskCommit);
             _governanceService.RecordParentAuditRound(
                 task,
                 detail.Subtasks,
@@ -401,7 +430,8 @@ public sealed class TaskDeliveryGateService
                 parentCandidateFingerprint: candidateFingerprint,
                 summary: FirstNonEmpty(request.Summary, $"工作流父单独立审计步骤 '{step.Id}' 结论：{reviewVerdict}"),
                 findings: findings,
-                reportPath: normalizedReportPath);
+                reportPath: normalizedReportPath,
+                auditedCommitHash: auditedCommitHash);
         }
 
         return new WorkflowGovernanceBridgeOutcome(

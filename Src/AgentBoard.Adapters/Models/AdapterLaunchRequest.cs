@@ -12,6 +12,8 @@ public sealed class AdapterLaunchRequest
     public string? RepositoryRoot { get; init; }
     public string? WorktreePath { get; init; }
     public string? ModelOverride { get; init; }
+    public bool ReadOnlyMode { get; init; }
+    public string? PromptTempDirectory { get; init; }
     public IReadOnlyList<string> Tags { get; init; } = [];
 
     /// <summary>

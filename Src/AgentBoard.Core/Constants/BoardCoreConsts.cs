@@ -84,8 +84,11 @@ public static class BoardCoreConsts
     public const string DEFAULT_WALKTHROUGH_FILE_NAME = "walkthrough.md";
     public const string DEFAULT_PLAN_FILE_NAME = "plan.md";
     public const string DEFAULT_SHARED_CONTEXT_FILE_NAME = "context.md";
-    public const int DEFAULT_CONTEXT_HYDRATION_MAX_TOTAL_BYTES = 20 * 1024;
+    public const string DEFAULT_DISPATCH_CONTEXT_FILE_NAME = "dispatch-context.md";
+    public const int DEFAULT_CONTEXT_HYDRATION_MAX_TOTAL_BYTES = 10 * 1024;
     public const int DEFAULT_CONTEXT_HYDRATION_MAX_SNIPPET_BYTES = 6 * 1024;
+    public const int DEFAULT_CONTEXT_HYDRATION_DISK_PACK_MAX_BYTES = 48 * 1024;
+    public const int DEFAULT_CONTEXT_HYDRATION_BARE_FILE_MAX_LINES = 50;
     public const int DEFAULT_CONTEXT_HYDRATION_MAX_REFS = 12;
     public const int DEFAULT_PARENT_SHARED_CONTEXT_MAX_INLINE_BYTES = 8 * 1024;
     public const int MAX_STORED_CHANGED_FILES = 60;
