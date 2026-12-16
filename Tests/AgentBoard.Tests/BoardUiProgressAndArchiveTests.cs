@@ -368,6 +368,24 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("getTaskStatusLabel", mcpUtils);
     }
 
+    // 行为: AgentBoard/双端看板的已归档分区顶层工单均按单号倒序排列且子单保持升序
+    [Fact]
+    public void ArchivedSectionTopLevelOrder_BothUisSortDescendingByTaskId()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+
+        string mcpBoardView = File.ReadAllText(Path.Combine(repoRoot, "McpAppUi", "src", "views", "boardView.ts"));
+        Assert.Contains("buildTaskForest(archivedTasks, 'desc')", mcpBoardView);
+        Assert.Contains("rootOrder === 'desc'", mcpBoardView);
+
+        string paseoPrimitives = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "ui-primitives.tsx"));
+        Assert.Contains("rootOrder: \"asc\" | \"desc\" = \"asc\"", paseoPrimitives);
+        Assert.Contains("b.id - a.id", paseoPrimitives);
+
+        string paseoBoard = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "board-screen.tsx"));
+        Assert.Contains("buildTaskForest(archivedTasks, \"desc\")", paseoBoard);
+    }
+
     private TaskItem CreateAndRunTask(string title, int priority = 50)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

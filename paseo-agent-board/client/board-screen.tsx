@@ -278,10 +278,10 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
     [mainAllTasks],
   );
 
-  // 分区三：已归档
+  // 分区三：已归档（按父子关系成树，顶层按单号倒序，子单按单号升序）
   const archivedTasks = useMemo(() => allTasks.filter((t) => t.isArchived), [allTasks]);
   const archivedForest = useMemo(
-    () => (archivedExpanded ? buildTaskForest(archivedTasks) : []),
+    () => (archivedExpanded ? buildTaskForest(archivedTasks, "desc") : []),
     [archivedExpanded, archivedTasks],
   );
   const archivedRows = useMemo(
@@ -1113,7 +1113,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                 {archivedExpanded ? "▾" : "▸"} 已归档 ({data.archivedTaskCount})
               </Text>
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                {archivedExpanded ? "点击收起" : "点击展开"}
+                {archivedExpanded ? "顶层按单号倒序 · 点击收起" : "点击展开"}
               </Text>
             </Pressable>
 

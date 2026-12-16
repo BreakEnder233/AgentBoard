@@ -102,27 +102,52 @@ export interface TaskTreeNode {
   parentInSameSection: boolean;
 }
 
-export function buildTaskForest(tasks: BoardTask[]): TaskTreeNode[] {
-  const byId = new Map<number, TaskTreeNode>();
-  for (const task of tasks) {
-    byId.set(task.id, { task, children: [], parentInSameSection: false });
-  }
-  const roots: TaskTreeNode[] = [];
-  for (const node of byId.values()) {
-    const pid = node.task.parentTaskId;
-    if (pid && pid !== node.task.id && byId.has(pid)) {
-      node.parentInSameSection = true;
-      byId.get(pid)!.children.push(node);
+export function buildTaskForest(tasks: BoardTask[], rootOrder: "asc" | "desc" = "asc"): TaskTreeNode[] {
+  const byId = new Map<number, BoardTask>(tasks.map((t) => [t.id, t]));
+  const childrenMap = new Map<number, BoardTask[]>();
+  const roots: BoardTask[] = [];
+
+  for (const t of tasks) {
+    if (t.parentTaskId && byId.has(t.parentTaskId) && t.parentTaskId !== t.id) {
+      const list = childrenMap.get(t.parentTaskId) || [];
+      list.push(t);
+      childrenMap.set(t.parentTaskId, list);
     } else {
-      roots.push(node);
+      roots.push(t);
     }
   }
-  const sortNodes = (list: TaskTreeNode[]) => {
-    list.sort((a, b) => a.task.id - b.task.id);
-    for (const n of list) sortNodes(n.children);
+
+  const rootCmp =
+    rootOrder === "desc"
+      ? (a: BoardTask, b: BoardTask) => b.id - a.id
+      : (a: BoardTask, b: BoardTask) => a.id - b.id;
+  roots.sort(rootCmp);
+  for (const list of childrenMap.values()) {
+    list.sort((a, b) => a.id - b.id);
+  }
+
+  const visited = new Set<number>();
+  const buildNode = (task: BoardTask, parentInSameSection: boolean): TaskTreeNode => {
+    visited.add(task.id);
+    const rawChildren = childrenMap.get(task.id) || [];
+    const childNodes: TaskTreeNode[] = [];
+    for (const child of rawChildren) {
+      if (!visited.has(child.id)) {
+        childNodes.push(buildNode(child, true));
+      }
+    }
+    return { task, children: childNodes, parentInSameSection };
   };
-  sortNodes(roots);
-  return roots;
+
+  const forest = roots.map((r) => buildNode(r, false));
+  // 防环兜底：若有孤立环未挂到根节点，按顶层排序方向补出
+  const leftovers = tasks.filter((t) => !visited.has(t.id)).sort(rootCmp);
+  for (const item of leftovers) {
+    if (!visited.has(item.id)) {
+      forest.push(buildNode(item, false));
+    }
+  }
+  return forest;
 }
 
 export function collectParentIds(forest: TaskTreeNode[]): number[] {
