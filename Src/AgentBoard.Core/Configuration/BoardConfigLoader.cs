@@ -157,6 +157,16 @@ public static class BoardConfigLoader
         config.DefaultAllowedScopes = config.DefaultAllowedScopes is { Count: > 0 }
             ? AgentBoard.Core.Services.TaskGovernanceService.ValidateAndNormalizeScopePatterns(config.DefaultAllowedScopes, fullRepoRoot)
             : [];
+        config.VerifyCommands ??= [];
+        config.VerifyPresets ??= new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        config.VerifyPresetCovers ??= new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        config.StepLabelRules ??= [];
+        config.NonCodeDocPatterns ??= [];
+        config.IndependentDiffReview ??= new IndependentDiffReviewConfig();
+        config.VerifyScalePolicy ??= new VerifyScalePolicyConfig();
+        config.VerifyScalePolicy.TestPathPatterns ??= [];
+        config.VerifyScalePolicy.DisallowedPatterns ??= [];
+        config.GuardedTestAutoExpandPatterns ??= [];
 
         return (config, loadedConfigFile, externalSmartTestPath, externalLoadError);
     }

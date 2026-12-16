@@ -19,6 +19,7 @@ public sealed class VerifyBatchRunRequest
     public required IProcessRunner ProcessRunner { get; init; }
     public TimeSpan? StepTimeout { get; init; }
     public CancellationToken CancellationToken { get; init; }
+    public bool FailFastInBatch { get; init; } = true;
     public int OutputSnippetMaxLength { get; init; } = GitConsts.MAX_LOG_SNIPPET_LENGTH;
     public string? ReportTempRootDirectory { get; init; }
     public bool EnableTestReportCollection { get; init; }

@@ -205,12 +205,15 @@ public static class SmartTestStepExpander
 
         if (scope.FallbackToFull && changedPaths.Count > 0 && !IsAnyFullToken(rawCommands))
         {
+            string triggerDetail = scope.FallbackTriggerPaths.Count > 0
+                ? $"（触发路径：{string.Join("、", scope.FallbackTriggerPaths.Take(5))}{(scope.FallbackTriggerPaths.Count > 5 ? $" 等共 {scope.FallbackTriggerPaths.Count} 项" : string.Empty)}）"
+                : string.Empty;
             diagnostics.Add(new TestDiagnosticItem
             {
                 Code = "SMART_TEST_FULL_FALLBACK",
                 Severity = "Info",
                 Title = "改动命中兜底规则，已切换分片全量验证",
-                Message = $"当前分支共改动 {changedPaths.Count} 个文件，命中全局/未映射路径规则，已自动展开为分片全量测试。",
+                Message = $"当前分支共改动 {changedPaths.Count} 个文件，命中全局/未映射路径规则{triggerDetail}，已自动展开为分片全量测试。",
                 Suggestion = "若属局部业务模块却频繁回退全量，可检查 pathRules 或使用自动预设依赖图。"
             });
         }
@@ -222,6 +225,7 @@ public static class SmartTestStepExpander
             UsedAutoPreset = usedAutoPreset,
             AutoPresetId = appliedPresetId,
             TriggeredFullFallback = scope.FallbackToFull,
+            FallbackTriggerPaths = scope.FallbackTriggerPaths.ToList(),
             IsFullSuiteRun = IsAnyFullToken(rawCommands) || scope.FallbackToFull,
             ContainsSmartToken = true,
             ConfigSourcePath = reloadResult.ConfigSourcePath,

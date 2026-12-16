@@ -347,12 +347,27 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS TaskScaleWaivers (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    CandidateFingerprint TEXT NULL,
+                    MaxAddedTestMethods INTEGER NULL,
+                    MaxAddedTestLines INTEGER NULL,
+                    MaxTotalAddedTestFiles INTEGER NULL,
+                    AllowUnbounded INTEGER NOT NULL DEFAULT 0,
+                    Reason TEXT NOT NULL,
+                    GrantedBy TEXT NOT NULL,
+                    GrantedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskPlanVersions_TaskId ON TaskPlanVersions(TaskId, Version DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskScopeRevisions_TaskId ON TaskScopeRevisions(TaskId, Revision DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskReviews_TaskId ON TaskReviews(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskDeliveredChangeSets_TaskId ON TaskDeliveredChangeSets(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskRoundRecords_TaskId ON TaskRoundRecords(TaskId, RoundNumber DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskParentAuditRounds_TaskId ON TaskParentAuditRounds(TaskId, RoundNumber DESC, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskScaleWaivers_TaskId ON TaskScaleWaivers(TaskId, Id DESC);
                 """;
             command.ExecuteNonQuery();
 
@@ -382,6 +397,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitReason", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskParentAuditRounds", "AuditedCommitHash", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "TaskParentAuditRounds", "BlockingFindingsCount", "INTEGER NOT NULL DEFAULT 0");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "TaskScaleWaivers", "MaxTotalAddedTestFiles", "INTEGER NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "TaskScaleWaivers", "AllowUnbounded", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ScheduledTaskId", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "IsArchived", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "ArchivedAtUtc", "TEXT NULL");

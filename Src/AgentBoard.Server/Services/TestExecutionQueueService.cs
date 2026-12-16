@@ -116,9 +116,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         long taskId,
         string? verifyPreset = null,
         string? filter = null,
-        string? testTarget = null)
+        string? testTarget = null,
+        bool fastSlot = false)
     {
-        return EnqueueTaskTestRunInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: false);
+        return EnqueueTaskTestRunInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: false, fastSlot: fastSlot);
     }
 
     public Task<TestRunRecord> EnqueueWorkflowManagedTestRunAsync(
@@ -128,7 +129,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? testTarget = null,
         CancellationToken cancellationToken = default)
     {
-        return EnqueueTaskTestRunAsyncInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: true, cancellationToken);
+        return EnqueueTaskTestRunAsyncInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: true, fastSlot: false, cancellationToken);
     }
 
     public Task<TestRunRecord> EnqueueTaskTestRunAsync(
@@ -138,7 +139,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? testTarget = null,
         CancellationToken cancellationToken = default)
     {
-        return EnqueueTaskTestRunAsyncInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: false, cancellationToken);
+        return EnqueueTaskTestRunAsyncInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: false, fastSlot: false, cancellationToken);
+    }
+
+    public Task<TestRunRecord> EnqueueTaskTestRunAsync(
+        long taskId,
+        string? verifyPreset,
+        string? filter,
+        string? testTarget,
+        bool fastSlot,
+        CancellationToken cancellationToken = default)
+    {
+        return EnqueueTaskTestRunAsyncInternal(taskId, verifyPreset, filter, testTarget, isWorkflowManaged: false, fastSlot: fastSlot, cancellationToken);
     }
 
     private TestRunRecord EnqueueTaskTestRunInternal(
@@ -146,11 +158,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? verifyPreset,
         string? filter,
         string? testTarget,
-        bool isWorkflowManaged)
+        bool isWorkflowManaged,
+        bool fastSlot = false)
     {
         (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
             PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget, isWorkflowManaged);
-        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false, initialDiagnostics: reloadDiagnostics, isWorkflowManaged: isWorkflowManaged);
+        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false, initialDiagnostics: reloadDiagnostics, isWorkflowManaged: isWorkflowManaged, fastSlot: fastSlot);
     }
 
     private async Task<TestRunRecord> EnqueueTaskTestRunAsyncInternal(
@@ -159,6 +172,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? filter,
         string? testTarget,
         bool isWorkflowManaged,
+        bool fastSlot,
         CancellationToken cancellationToken)
     {
         (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
@@ -199,7 +213,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 TestCoverageDropGuard.IsImplicitFullSuitePreset(resolvedPreset, steps.Select(s => s.DisplayCommand ?? s.ShellCommand));
         }
 
-        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics, isWorkflowManaged: isWorkflowManaged, isFullSuiteRun: isFullSuiteRun);
+        return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded, initialDiagnostics: diagnostics, isWorkflowManaged: isWorkflowManaged, isFullSuiteRun: isFullSuiteRun, fastSlot: fastSlot);
     }
 
     private (TaskItem Task, BoardProjectConfig EffectiveConfig, IReadOnlyList<TestDiagnosticItem> ReloadDiagnostics, string ResolvedPreset, string? NormalizedFilter, string? NormalizedTarget, Enum_TestRunKind Kind, List<TestRunStepSpec> Steps) PrepareTaskTestRun(
@@ -242,11 +256,15 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         bool stepsExpanded,
         IReadOnlyList<TestDiagnosticItem>? initialDiagnostics = null,
         bool isWorkflowManaged = false,
-        bool isFullSuiteRun = false)
+        bool isFullSuiteRun = false,
+        bool fastSlot = false)
     {
         string runId = BuildRunId(task.Id);
         int retryTotal = task.RetryCount + task.UpstreamConflictRetryCount;
         bool isMergeLockOwner = _boardService.Runtime.MergeLockTaskId == task.Id;
+        bool isFastFiltered = kind == Enum_TestRunKind.Filtered &&
+            (fastSlot || !string.IsNullOrWhiteSpace(normalizedFilter) || !string.IsNullOrWhiteSpace(normalizedTarget));
+        bool useFastFilteredSlot = fastSlot && kind == Enum_TestRunKind.Filtered;
         bool isFastLightweight = kind == Enum_TestRunKind.Preset && steps.Count > 0 && !ContainsHeavyBuildOrTestStep(steps);
         int effectivePriority = isMergeLockOwner
             ? BoardCoreConsts.TEST_PRIORITY_MERGE_LOCK_BOOST + task.Priority
@@ -254,9 +272,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 ? BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_BOOST
                   + (retryTotal * BoardCoreConsts.TEST_PRIORITY_MERGE_RETRY_STEP)
                   + task.Priority
-                : isFastLightweight
-                    ? BoardCoreConsts.TEST_PRIORITY_FAST_LIGHTWEIGHT_BOOST + task.Priority
-                    : task.Priority;
+                : isFastFiltered
+                    ? BoardCoreConsts.TEST_PRIORITY_FAST_FILTERED_BOOST + task.Priority
+                    : isFastLightweight
+                        ? BoardCoreConsts.TEST_PRIORITY_FAST_LIGHTWEIGHT_BOOST + task.Priority
+                        : task.Priority;
         DateTimeOffset enqueuedAtUtc = DateTimeOffset.UtcNow;
         TestQueueEntry entry = new(
             runId,
@@ -275,6 +295,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             stepLabelRules: effectiveConfig.StepLabelRules,
             isWorkflowManaged: isWorkflowManaged)
         {
+            IsFastFilteredSlot = useFastFilteredSlot,
             IsFullSuiteRun = isFullSuiteRun ||
                 (!stepsExpanded &&
                  kind == Enum_TestRunKind.Preset &&
@@ -1339,7 +1360,14 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
         bool startedAny = false;
 
-        while (_running.Count < limit && _queued.Count > 0)
+        bool hasHighPriorityDemand = HasHighPriorityTestDemandUnderLock(mergeLockTaskId);
+        bool supportsParallelTest = SupportsConcurrentTestExecutionUnderLock();
+        bool hasFastLaneOccupied = supportsParallelTest && _running.Values.Any(r => r.IsFastFilteredSlot);
+        bool canOpenFastExtraLane = supportsParallelTest && !queuesPaused && !hasExecutableMergeWork && !hasHighPriorityDemand && limit > 0
+            && (hasFastLaneOccupied || _queued.Any(q => q.IsFastFilteredSlot));
+        int effectiveLoopCap = canOpenFastExtraLane ? limit + 1 : limit;
+
+        while (_running.Count < effectiveLoopCap && _queued.Count > 0)
         {
             int nextIndex = FindNextEligibleIndexUnderLock(
                 limit,
@@ -1433,13 +1461,58 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         bool hasHighPriorityDemand = HasHighPriorityTestDemandUnderLock(mergeLockTaskId);
+        if (item.IsFastFilteredSlot)
+        {
+            if (CanUseExtraFastFilteredLaneUnderLock(totalSlots, queuesPaused, mergeLockTaskId, hasExecutableMergeWork))
+            {
+                return true;
+            }
+            // 若快道已被占用或当前存在合并需求，则回落到普通槽位排队上限检查
+        }
+
         int normalSlotLimit = TestSlotAllocationPolicy.ComputeNormalTestSlotLimit(
             totalSlots,
             queuesPaused: false,
             hasHighPriorityDemand,
             hasExecutableMergeWork);
         int runningNormalCount = CountRunningNormalTestsUnderLock(mergeLockTaskId);
-        return runningNormalCount < normalSlotLimit;
+        int maxTotalForNonFast = SupportsConcurrentTestExecutionUnderLock() &&
+            _running.Values.Any(r => r.IsFastFilteredSlot) &&
+            !hasHighPriorityDemand &&
+            !hasExecutableMergeWork
+            ? totalSlots + 1
+            : totalSlots;
+        return runningNormalCount < normalSlotLimit && _running.Count < maxTotalForNonFast;
+    }
+
+    private bool SupportsConcurrentTestExecutionUnderLock()
+    {
+        return !_boardService.Runtime.UsesInPlaceWorkspace &&
+               (_vcsProvider is null || _vcsProvider.Capabilities.SupportsParallelTest);
+    }
+
+    private bool CanUseExtraFastFilteredLaneUnderLock(
+        int totalSlots,
+        bool queuesPaused,
+        long? mergeLockTaskId,
+        bool hasExecutableMergeWork)
+    {
+        if (!SupportsConcurrentTestExecutionUnderLock() || queuesPaused || hasExecutableMergeWork || totalSlots <= 0)
+        {
+            return false;
+        }
+
+        if (HasHighPriorityTestDemandUnderLock(mergeLockTaskId))
+        {
+            return false;
+        }
+
+        if (_running.Count > totalSlots)
+        {
+            return false;
+        }
+
+        return !_running.Values.Any(r => r.IsFastFilteredSlot);
     }
 
     private bool HasHighPriorityTestDemandUnderLock(long? mergeLockTaskId)
@@ -1464,7 +1537,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         int count = 0;
         foreach (TestQueueEntry running in _running.Values)
         {
-            if (IsHighPriorityEntry(running, mergeLockTaskId))
+            if (IsHighPriorityEntry(running, mergeLockTaskId) || running.IsFastFilteredSlot)
             {
                 continue;
             }
@@ -1553,6 +1626,10 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
             bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
             bool hasHighPriorityDemand = HasHighPriorityTestDemandUnderLock(latestMergeLockTaskId);
+            if (entry.IsFastFilteredSlot)
+            {
+                return queuesPaused || hasHighPriorityDemand || hasExecutableMergeWork;
+            }
             int runningNormalCount = CountRunningNormalTestsUnderLock(latestMergeLockTaskId);
             return TestSlotAllocationPolicy.ShouldYieldNormalTest(
                 limit,
@@ -1661,6 +1738,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 ResolveDynamicResourceBudget = () => ResolveDynamicResourceBudget(entry.TaskId, isMergeVerify: false),
                 ProcessRunner = _processRunner,
                 CancellationToken = CancellationToken.None,
+                FailFastInBatch = effectiveConfig.VerifyFailFastInBatch,
                 OutputSnippetMaxLength = STEP_SNIPPET_LIMIT,
                 ReportTempRootDirectory = reportTempRoot,
                 EnableTestReportCollection = profilingEnabled,

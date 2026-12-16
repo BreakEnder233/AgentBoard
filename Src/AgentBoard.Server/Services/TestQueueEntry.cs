@@ -29,6 +29,7 @@ internal sealed class TestQueueEntry
     public DateTimeOffset EnqueuedAtUtc { get; }
     public bool IsExternalSlotLease { get; }
     public bool IsWorkflowManaged { get; }
+    public bool IsFastFilteredSlot { get; init; }
     public TaskCompletionSource<bool>? SlotGrantedTcs { get; }
     public TaskCompletionSource<TestRunRecord> CompletionTcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

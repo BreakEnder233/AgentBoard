@@ -119,7 +119,13 @@ public static class SmartTestScopeClassifier
         result.IsPureDocsOnly = normalizedPaths.All(p => NonCodePathClassifier.IsNonCodeDocPath(p, customNonCodeDocPatterns));
         if (smartTest is null)
         {
-            result.FallbackToFull = !result.IsPureDocsOnly;
+            if (!result.IsPureDocsOnly)
+            {
+                foreach (string nonDoc in normalizedPaths.Where(p => !NonCodePathClassifier.IsNonCodeDocPath(p, customNonCodeDocPatterns)))
+                {
+                    RecordFallbackTrigger(result, nonDoc);
+                }
+            }
             return result;
         }
 
@@ -167,7 +173,7 @@ public static class SmartTestScopeClassifier
 
             if (fallbackFullRules.IsMatch(path) || IsBuildTopologyFile(path))
             {
-                result.FallbackToFull = true;
+                RecordFallbackTrigger(result, path);
                 continue;
             }
 
@@ -183,7 +189,7 @@ public static class SmartTestScopeClassifier
 
             if (!hitAnyShard)
             {
-                result.FallbackToFull = true;
+                RecordFallbackTrigger(result, path);
             }
             else
             {
@@ -244,7 +250,7 @@ public static class SmartTestScopeClassifier
 
                 if (IsBuildTopologyFile(path))
                 {
-                    result.FallbackToFull = true;
+                    RecordFallbackTrigger(result, path);
                     break;
                 }
 
@@ -274,11 +280,11 @@ public static class SmartTestScopeClassifier
 
             if (IsBuildTopologyFile(path) || fallbackFullRules.IsMatch(path))
             {
-                result.FallbackToFull = true;
+                RecordFallbackTrigger(result, path);
                 continue;
             }
 
-            result.FallbackToFull = true;
+            RecordFallbackTrigger(result, path);
         }
     }
 
@@ -303,7 +309,7 @@ public static class SmartTestScopeClassifier
             if (parts.Length < 2 ||
                 discovery.FallbackOnFolderNames.Contains(parts[0], StringComparer.OrdinalIgnoreCase))
             {
-                result.FallbackToFull = true;
+                RecordFallbackTrigger(result, normalizedPath);
                 return;
             }
 
@@ -368,7 +374,17 @@ public static class SmartTestScopeClassifier
 
         if (!matched && rule.FallbackToFullIfUnmatched)
         {
-            result.FallbackToFull = true;
+            RecordFallbackTrigger(result, normalizedPath);
+        }
+    }
+
+    private static void RecordFallbackTrigger(ChangedScopeClassification result, string? path)
+    {
+        result.FallbackToFull = true;
+        if (!string.IsNullOrWhiteSpace(path) &&
+            !result.FallbackTriggerPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+        {
+            result.FallbackTriggerPaths.Add(path);
         }
     }
 

@@ -57,3 +57,13 @@ public sealed class ExportReportApiRequest
     public bool WriteWalkthroughSkeleton { get; set; }
     public string? TestSummary { get; set; }
 }
+
+public sealed class GrantScaleWaiverApiRequest
+{
+    public string Reason { get; set; } = string.Empty;
+    public string? CandidateFingerprint { get; set; }
+    public int? MaxAddedTestMethods { get; set; }
+    public int? MaxAddedTestLines { get; set; }
+    public int? MaxTotalAddedTestFiles { get; set; }
+    public bool AllowUnbounded { get; set; }
+}

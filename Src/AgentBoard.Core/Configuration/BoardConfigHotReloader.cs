@@ -225,6 +225,12 @@ public static class BoardConfigHotReloader
             config.EnableAsyncSubmitVerification,
             config.MaxParentAuditRounds,
             config.IndependentDiffReview,
+            config.VerifyFailFastInBatch,
+            config.VerifyScalePolicy,
+            config.AllowGuardedTestAutoExpand,
+            config.GuardedTestAutoExpandPatterns,
+            config.EnableFastScopeArbiter,
+            config.FastScopeArbiterTimeoutSeconds,
             config.AutoDetectSmartTestWhenUnconfigured,
             config.VerifyStepTimeoutSeconds,
             config.SetupCommandTimeoutSeconds,
@@ -348,24 +354,33 @@ public static class BoardConfigHotReloader
     {
         target.SmartTest = source.SmartTest;
         target.SmartTestConfigPath = source.SmartTestConfigPath;
-        target.DefaultTestTarget = source.DefaultTestTarget;
-        target.VerifyCommands = [.. source.VerifyCommands];
-        target.VerifyPresets = source.VerifyPresets.ToDictionary(
+        target.DefaultTestTarget = source.DefaultTestTarget ?? string.Empty;
+        target.VerifyCommands = [.. (source.VerifyCommands ?? [])];
+        target.VerifyPresets = (source.VerifyPresets ?? new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)).ToDictionary(
             kvp => kvp.Key,
-            kvp => new List<string>(kvp.Value),
+            kvp => new List<string>(kvp.Value ?? []),
             StringComparer.OrdinalIgnoreCase);
-        target.VerifyPresetCovers = source.VerifyPresetCovers.ToDictionary(
+        target.VerifyPresetCovers = (source.VerifyPresetCovers ?? new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)).ToDictionary(
             kvp => kvp.Key,
-            kvp => new List<string>(kvp.Value),
+            kvp => new List<string>(kvp.Value ?? []),
             StringComparer.OrdinalIgnoreCase);
-        target.StepLabelRules = [.. source.StepLabelRules];
-        target.NonCodeDocPatterns = [.. source.NonCodeDocPatterns];
+        target.StepLabelRules = [.. (source.StepLabelRules ?? [])];
+        target.NonCodeDocPatterns = [.. (source.NonCodeDocPatterns ?? [])];
         target.VerifyStepTimeoutSeconds = source.VerifyStepTimeoutSeconds;
         target.SetupCommandTimeoutSeconds = source.SetupCommandTimeoutSeconds;
         target.EnableTestProfiling = source.EnableTestProfiling;
         target.EnableAsyncSubmitVerification = source.EnableAsyncSubmitVerification;
         target.MaxParentAuditRounds = source.MaxParentAuditRounds;
-        target.IndependentDiffReview = source.IndependentDiffReview;
+        target.IndependentDiffReview = source.IndependentDiffReview ?? new IndependentDiffReviewConfig();
+        target.VerifyFailFastInBatch = source.VerifyFailFastInBatch;
+        VerifyScalePolicyConfig scale = source.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
+        scale.TestPathPatterns ??= [];
+        scale.DisallowedPatterns ??= [];
+        target.VerifyScalePolicy = scale;
+        target.AllowGuardedTestAutoExpand = source.AllowGuardedTestAutoExpand;
+        target.GuardedTestAutoExpandPatterns = [.. (source.GuardedTestAutoExpandPatterns ?? [])];
+        target.EnableFastScopeArbiter = source.EnableFastScopeArbiter;
+        target.FastScopeArbiterTimeoutSeconds = source.FastScopeArbiterTimeoutSeconds;
         target.AutoDetectSmartTestWhenUnconfigured = source.AutoDetectSmartTestWhenUnconfigured;
     }
 

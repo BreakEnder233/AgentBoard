@@ -837,6 +837,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     : null,
                 ProcessRunner = _processRunner,
                 CancellationToken = ct,
+                FailFastInBatch = effectiveConfig.VerifyFailFastInBatch,
                 OutputSnippetMaxLength = GitConsts.MAX_LOG_SNIPPET_LENGTH,
                 ReportTempRootDirectory = reportRoot,
                 EnableTestReportCollection = profilingEnabled,

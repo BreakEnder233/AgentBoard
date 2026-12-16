@@ -204,7 +204,10 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             CollaborationWaitHub,
             WakeHub,
             scopedLoggerFactory.CreateLogger<ParentEscalationCoordinator>(),
-            MessageService);
+            MessageService,
+            GovernanceService,
+            StorageService,
+            VcsProvider);
         GovernanceService.ParentEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
         MessageService.MessageSent += ParentEscalationCoordinator.OnTaskMessageSent;
 

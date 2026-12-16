@@ -1427,6 +1427,31 @@ public sealed class BoardMcpToolDispatcher
                 return new { reportFile, walkthroughSkeletonFile = walkthroughFile };
             }
 
+            case "grant_scale_waiver":
+            {
+                string reason = McpJsonArgReader.RequireString(args, "reason");
+                string? candidateFingerprint = McpJsonArgReader.GetString(args, "candidateFingerprint");
+                int? maxAddedTestMethods = McpJsonArgReader.GetInt(args, "maxAddedTestMethods");
+                int? maxAddedTestLines = McpJsonArgReader.GetInt(args, "maxAddedTestLines");
+                int? maxTotalAddedTestFiles = McpJsonArgReader.GetInt(args, "maxTotalAddedTestFiles");
+                bool allowUnbounded = McpJsonArgReader.GetBool(args, "allowUnbounded") ?? false;
+                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
+                string grantedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent:mcp";
+                TaskScaleWaiver waiver = _governanceService.GrantScaleWaiver(
+                    taskId,
+                    reason,
+                    grantedBy,
+                    candidateFingerprint,
+                    maxAddedTestMethods,
+                    maxAddedTestLines,
+                    maxTotalAddedTestFiles,
+                    allowUnbounded,
+                    approvalSource,
+                    callerFromTaskId: fromTaskId);
+                return new { waiver };
+            }
+
             default:
                 throw new ArgumentException($"不支持的治理操作：{action}。");
         }

@@ -140,7 +140,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         if (!string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath))
         {
             CommandExecutionResult statusRes = await RunGitAsync(
-                ["-c", "core.quotepath=false", "status", "--porcelain"],
+                ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
                 task.WorktreePath,
                 cancellationToken).ConfigureAwait(false);
             string effectiveStatus = statusRes.Succeeded
@@ -166,7 +166,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         if (!string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath))
         {
             CommandExecutionResult statusRes = await RunGitAsync(
-                ["-c", "core.quotepath=false", "status", "--porcelain"],
+                ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
                 task.WorktreePath,
                 cancellationToken).ConfigureAwait(false);
             string effectiveStatus = statusRes.Succeeded

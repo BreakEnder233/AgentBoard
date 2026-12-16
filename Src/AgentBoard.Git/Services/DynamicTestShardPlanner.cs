@@ -40,6 +40,7 @@ public static class DynamicTestShardPlanner
         IsolationDimensionConfig? iso = suiteConfig.IsolationDimension;
         List<ParallelShardCandidate> candidates = [];
         List<string> tagFilterExclusions = [];
+        string? exclusiveExclusionFilter = null;
         HashSet<DiscoveredTestUnit> claimedBySuiteBuckets = [];
 
         bool manualHandlesExclusive = iso is not null &&
@@ -84,6 +85,7 @@ public static class DynamicTestShardPlanner
             if (!string.IsNullOrWhiteSpace(notExcl))
             {
                 tagFilterExclusions.Add(notExcl);
+                exclusiveExclusionFilter = notExcl;
             }
         }
 
@@ -267,32 +269,116 @@ public static class DynamicTestShardPlanner
             }
         }
 
-        // 4. 自动追加 SuiteSharding.SerialGroupShards（按 AutoParallelizeSerialGroupShards / ParallelGroup 调度）。
-        if (!manualHandlesSerial && suiteConfig.SerialGroupShards.Count > 0)
+        // 4. 自动追加 SuiteSharding.SerialGroupShards（当 MaxSerialShards > 1 且存在串行组发现单元时支持按历史耗时 LPT 动态拆分）。
+        if (!manualHandlesSerial)
         {
             bool shouldRunSerialGroup = restrictToSuites is null
                 || (!string.IsNullOrWhiteSpace(iso?.SerialGroupSuite) && restrictToSuites.Contains(iso.SerialGroupSuite))
                 || iso?.SerialBearingSuites.Any(s => restrictToSuites.Contains(s)) == true;
             if (shouldRunSerialGroup)
             {
-                foreach (SerialShardConfig serialCfg in suiteConfig.SerialGroupShards)
+                bool emittedDynamicSerialShards = false;
+                if (dynamicConfig.MaxSerialShards > 1 &&
+                    iso is not null &&
+                    !string.IsNullOrWhiteSpace(iso.SerialGroupSuite))
                 {
-                    ExpandedVerifyStep serialStep = CoreTestShardPlanner.CreateSuiteStep(
-                        suiteConfig,
-                        serialCfg.Label,
-                        serialCfg.Filter,
-                        serialCfg.ParallelPolicy);
-                    string? group = !string.IsNullOrWhiteSpace(serialCfg.ParallelGroup)
-                        ? serialCfg.ParallelGroup
-                        : (suiteConfig.AutoParallelizeSerialGroupShards ? "serial-group-parallel" : null);
-                    int? minBudget = serialCfg.MinBudgetCoresForParallel ?? (group is not null ? suiteConfig.MinCoresForParallelPair : null);
-                    candidates.Add(new ParallelShardCandidate(
-                        serialStep,
-                        group,
-                        serialCfg.CoreWeight,
-                        serialCfg.MinCores,
-                        serialCfg.MaxCores,
-                        minBudget));
+                    string serialSuite = iso.SerialGroupSuite.Trim();
+                    List<DiscoveredTestUnit> serialUnits = allUnits
+                        .Where(u => !string.IsNullOrWhiteSpace(u.SuiteName) &&
+                                    string.Equals(u.SuiteName, serialSuite, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    if (serialUnits.Count >= Math.Max(2, dynamicConfig.MinUnitsToShard))
+                    {
+                        int serialMaxShards = Math.Min(dynamicConfig.MaxSerialShards, Math.Max(1, budgetCores));
+                        List<(long EstMs, string Filter)> serialBins = PackUnitsIntoBalancedBins(
+                            serialUnits,
+                            serialMaxShards,
+                            dynamicConfig.MinUnitsToShard,
+                            runner,
+                            historicalMediansMs,
+                            Math.Max(10, dynamicConfig.DefaultUnknownUnitDurationMs));
+                        string? parallelGroup = suiteConfig.AutoParallelizeSerialGroupShards ? "serial-group-parallel" : null;
+                        int? minBudget = parallelGroup is not null ? suiteConfig.MinCoresForParallelPair : null;
+                        for (int idx = 0; idx < serialBins.Count; idx++)
+                        {
+                            var (estMs, binFilter) = serialBins[idx];
+                            string effectiveFilter = string.IsNullOrWhiteSpace(exclusiveExclusionFilter)
+                                ? binFilter
+                                : $"({binFilter}){runner.FilterAndJoiner}{exclusiveExclusionFilter}";
+                            string shardLabel = serialBins.Count > 1
+                                ? $"{serialSuite}#{idx + 1} (~{Math.Max(1, (long)Math.Round(estMs / 1000.0))}s)"
+                                : $"{serialSuite} (~{Math.Max(1, (long)Math.Round(estMs / 1000.0))}s)";
+                            ExpandedVerifyStep serialStep = CoreTestShardPlanner.CreateSuiteStep(
+                                suiteConfig,
+                                shardLabel,
+                                effectiveFilter,
+                                Enum_TestParallelPolicy.StrictSingleThread);
+                            candidates.Add(new ParallelShardCandidate(
+                                serialStep,
+                                parallelGroup,
+                                CoreWeight: 1,
+                                MinCores: 1,
+                                MaxCores: 1,
+                                minBudget));
+                        }
+                        emittedDynamicSerialShards = true;
+
+                        bool shouldIncludeTagIso = !string.IsNullOrWhiteSpace(iso.SerialTagFilter) &&
+                            (restrictToSuites is null ||
+                             restrictToSuites.Any(s => !string.Equals(s, serialSuite, StringComparison.OrdinalIgnoreCase)));
+                        if (shouldIncludeTagIso)
+                        {
+                            string excludeSerialSuite = runner.SuiteExcludeTemplate
+                                .Replace("{suite}", serialSuite, StringComparison.OrdinalIgnoreCase)
+                                .Trim();
+                            List<string> tagClauses = [];
+                            if (!string.IsNullOrWhiteSpace(excludeSerialSuite))
+                            {
+                                tagClauses.Add(excludeSerialSuite);
+                            }
+                            tagClauses.Add(iso.SerialTagFilter!.Trim());
+                            if (!string.IsNullOrWhiteSpace(exclusiveExclusionFilter))
+                            {
+                                tagClauses.Add(exclusiveExclusionFilter);
+                            }
+                            string tagIsoFilter = string.Join(runner.FilterAndJoiner, tagClauses);
+                            ExpandedVerifyStep tagIsoStep = CoreTestShardPlanner.CreateSuiteStep(
+                                suiteConfig,
+                                $"{serialSuite}-TagIso",
+                                tagIsoFilter,
+                                Enum_TestParallelPolicy.StrictSingleThread);
+                            candidates.Add(new ParallelShardCandidate(
+                                tagIsoStep,
+                                parallelGroup,
+                                CoreWeight: 1,
+                                MinCores: 1,
+                                MaxCores: 1,
+                                minBudget));
+                        }
+                    }
+                }
+
+                if (!emittedDynamicSerialShards && suiteConfig.SerialGroupShards.Count > 0)
+                {
+                    foreach (SerialShardConfig serialCfg in suiteConfig.SerialGroupShards)
+                    {
+                        ExpandedVerifyStep serialStep = CoreTestShardPlanner.CreateSuiteStep(
+                            suiteConfig,
+                            serialCfg.Label,
+                            serialCfg.Filter,
+                            serialCfg.ParallelPolicy);
+                        string? group = !string.IsNullOrWhiteSpace(serialCfg.ParallelGroup)
+                            ? serialCfg.ParallelGroup
+                            : (suiteConfig.AutoParallelizeSerialGroupShards ? "serial-group-parallel" : null);
+                        int? minBudget = serialCfg.MinBudgetCoresForParallel ?? (group is not null ? suiteConfig.MinCoresForParallelPair : null);
+                        candidates.Add(new ParallelShardCandidate(
+                            serialStep,
+                            group,
+                            serialCfg.CoreWeight,
+                            serialCfg.MinCores,
+                            serialCfg.MaxCores,
+                            minBudget));
+                    }
                 }
             }
         }

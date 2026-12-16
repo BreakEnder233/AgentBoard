@@ -501,6 +501,27 @@ public static class BoardApiEndpoints
                 return Results.Ok(new { revision, newlyAddedPaths = newlyAdded });
             }).ConfigureAwait(false));
 
+        app.MapPost("/api/tasks/{taskId:long}/governance/grant-scale-waiver", (
+            long taskId,
+            GrantScaleWaiverApiRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                TaskScaleWaiver waiver = ctx.GovernanceService.GrantScaleWaiver(
+                    taskId,
+                    request.Reason,
+                    grantedBy: "user",
+                    candidateFingerprint: request.CandidateFingerprint,
+                    maxAddedTestMethods: request.MaxAddedTestMethods,
+                    maxAddedTestLines: request.MaxAddedTestLines,
+                    maxTotalAddedTestFiles: request.MaxTotalAddedTestFiles,
+                    allowUnbounded: request.AllowUnbounded,
+                    approvalSource: "user:ui");
+                return Results.Ok(new { waiver });
+            }));
+
         app.MapPost("/api/tasks/{taskId:long}/governance/review", async (
             long taskId,
             RecordReviewApiRequest request,

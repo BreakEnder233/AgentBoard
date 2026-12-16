@@ -480,6 +480,75 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         });
     }
 
+    public long InsertScaleWaiver(TaskScaleWaiver waiver)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                INSERT INTO TaskScaleWaivers (
+                    TaskId, CandidateFingerprint, MaxAddedTestMethods, MaxAddedTestLines,
+                    MaxTotalAddedTestFiles, AllowUnbounded, Reason, GrantedBy, GrantedAtUtc
+                ) VALUES (
+                    $taskId, $candidateFingerprint, $maxAddedTestMethods, $maxAddedTestLines,
+                    $maxTotalAddedTestFiles, $allowUnbounded, $reason, $grantedBy, $grantedAtUtc
+                );
+                SELECT last_insert_rowid();
+                """);
+            cmd.Parameters.AddWithValue("$taskId", waiver.TaskId);
+            cmd.Parameters.AddWithValue("$candidateFingerprint", (object?)waiver.CandidateFingerprint ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$maxAddedTestMethods", (object?)waiver.MaxAddedTestMethods ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$maxAddedTestLines", (object?)waiver.MaxAddedTestLines ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$maxTotalAddedTestFiles", (object?)waiver.MaxTotalAddedTestFiles ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$allowUnbounded", waiver.AllowUnbounded ? 1 : 0);
+            cmd.Parameters.AddWithValue("$reason", waiver.Reason);
+            cmd.Parameters.AddWithValue("$grantedBy", waiver.GrantedBy);
+            cmd.Parameters.AddWithValue("$grantedAtUtc", waiver.GrantedAtUtc.ToString("O"));
+            long id = (long)(cmd.ExecuteScalar() ?? throw new InvalidOperationException("插入测试规模豁免记录失败。"));
+            waiver.Id = id;
+            return id;
+        });
+    }
+
+    public IReadOnlyList<TaskScaleWaiver> GetScaleWaivers(long taskId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            List<TaskScaleWaiver> list = [];
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                SELECT Id, TaskId, CandidateFingerprint, MaxAddedTestMethods, MaxAddedTestLines,
+                       Reason, GrantedBy, GrantedAtUtc, MaxTotalAddedTestFiles, AllowUnbounded
+                FROM TaskScaleWaivers
+                WHERE TaskId = $taskId
+                ORDER BY Id DESC;
+                """);
+            cmd.Parameters.AddWithValue("$taskId", taskId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadScaleWaiver(reader));
+            }
+            return list;
+        });
+    }
+
+    public TaskScaleWaiver? GetLatestScaleWaiver(long taskId)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                SELECT Id, TaskId, CandidateFingerprint, MaxAddedTestMethods, MaxAddedTestLines,
+                       Reason, GrantedBy, GrantedAtUtc, MaxTotalAddedTestFiles, AllowUnbounded
+                FROM TaskScaleWaivers
+                WHERE TaskId = $taskId
+                ORDER BY Id DESC
+                LIMIT 1;
+                """);
+            cmd.Parameters.AddWithValue("$taskId", taskId);
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadScaleWaiver(reader) : null;
+        });
+    }
+
     private static void BindRoundParameters(SqliteCommand cmd, TaskRoundRecord round)
     {
         cmd.Parameters.AddWithValue("$triggerEvent", round.TriggerEvent);
@@ -609,6 +678,20 @@ public sealed class SqliteTaskGovernanceRepository : ITaskGovernanceRepository
         AuditedAtUtc = DateTimeOffset.Parse(reader.GetString(12)),
         AuditedCommitHash = reader.FieldCount > 13 && !reader.IsDBNull(13) ? reader.GetString(13) : null,
         BlockingFindingsCount = reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetInt32(14) : 0
+    };
+
+    private static TaskScaleWaiver ReadScaleWaiver(SqliteDataReader reader) => new()
+    {
+        Id = reader.GetInt64(0),
+        TaskId = reader.GetInt64(1),
+        CandidateFingerprint = reader.IsDBNull(2) ? null : reader.GetString(2),
+        MaxAddedTestMethods = reader.IsDBNull(3) ? null : reader.GetInt32(3),
+        MaxAddedTestLines = reader.IsDBNull(4) ? null : reader.GetInt32(4),
+        Reason = reader.GetString(5),
+        GrantedBy = reader.GetString(6),
+        GrantedAtUtc = DateTimeOffset.Parse(reader.GetString(7)),
+        MaxTotalAddedTestFiles = reader.FieldCount > 8 && !reader.IsDBNull(8) ? reader.GetInt32(8) : null,
+        AllowUnbounded = reader.FieldCount > 9 && !reader.IsDBNull(9) && reader.GetInt32(9) != 0
     };
 
     private static List<string> ReadStringList(SqliteDataReader reader, int ordinal)

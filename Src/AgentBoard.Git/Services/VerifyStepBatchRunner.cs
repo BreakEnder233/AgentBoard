@@ -54,13 +54,18 @@ public static class VerifyStepBatchRunner
                     batchEndIndex).ConfigureAwait(false);
 
                 List<string> failures = [];
+                int failFastCancelledCount = 0;
                 foreach (BatchItemOutcome item in outcomes)
                 {
                     WriteOrderedStepLog(request, item, totalSteps);
                     TestRunStepResult stepResult = BuildStepResult(item, request.OutputSnippetMaxLength);
                     request.OnStepCommitted?.Invoke(stepResult, item.StepIndex);
 
-                    if (!stepResult.Succeeded)
+                    if (item.CancelledByFailFast)
+                    {
+                        failFastCancelledCount++;
+                    }
+                    else if (!stepResult.Succeeded)
                     {
                         failures.Add(item.Exception is not null
                             ? $"步骤执行异常（{item.Step.DisplayCommand}）：{item.Exception.Message}"
@@ -68,14 +73,23 @@ public static class VerifyStepBatchRunner
                     }
                 }
 
-                if (failures.Count > 0)
+                if (failures.Count > 0 || failFastCancelledCount > 0)
                 {
+                    string baseMessage = failures.Count switch
+                    {
+                        0 => "同批次步骤触发 Fail-Fast 提前终止",
+                        1 => failures[0],
+                        _ => string.Join("；", failures)
+                    };
+                    string failureMessage = failFastCancelledCount > 0
+                        ? $"{baseMessage}（另有 {failFastCancelledCount} 个同批次步骤因 Fail-Fast 提前终止）"
+                        : baseMessage;
                     return new VerifyBatchRunOutcome
                     {
                         Succeeded = false,
                         Yielded = false,
                         NextStepIndex = currentIndex,
-                        FailureMessage = failures.Count == 1 ? failures[0] : string.Join("；", failures)
+                        FailureMessage = failureMessage
                     };
                 }
 
@@ -117,31 +131,12 @@ public static class VerifyStepBatchRunner
         return endIndex;
     }
 
-    private static async Task<BatchItemOutcome[]> ExecuteBatchStepsAsync(
-        VerifyBatchRunRequest request,
-        int startIndex,
-        int endIndex)
-    {
-        int count = endIndex - startIndex + 1;
-        if (count == 1)
-        {
-            return [await ExecuteSingleStepAsync(request, startIndex).ConfigureAwait(false)];
-        }
-
-        Task<BatchItemOutcome>[] tasks = new Task<BatchItemOutcome>[count];
-        for (int offset = 0; offset < count; offset++)
-        {
-            int stepIndex = startIndex + offset;
-            tasks[offset] = ExecuteSingleStepAsync(request, stepIndex);
-        }
-
-        return await Task.WhenAll(tasks).ConfigureAwait(false);
-    }
-
     private static async Task<BatchItemOutcome> ExecuteSingleStepAsync(
         VerifyBatchRunRequest request,
-        int stepIndex)
+        int stepIndex,
+        CancellationToken stepToken = default)
     {
+        CancellationToken effectiveToken = stepToken == default ? request.CancellationToken : stepToken;
         ExpandedVerifyStep step = request.Steps[stepIndex];
         StepResourceBudget? dynamicBudget = request.ResolveDynamicResourceBudget?.Invoke();
         int? resolvedMaxCpuCores = dynamicBudget?.MaxCpuCores ?? request.EffectiveTestMaxCpuCores;
@@ -174,14 +169,14 @@ public static class VerifyStepBatchRunner
                     request.WorkingDirectory,
                     stepTimeout,
                     executionOptions,
-                    request.CancellationToken).ConfigureAwait(false)
+                    effectiveToken).ConfigureAwait(false)
                 : await request.ProcessRunner.RunAsync(
                     effectiveStep.Executable!,
                     effectiveStep.Arguments!,
                     request.WorkingDirectory,
                     stepTimeout,
                     executionOptions,
-                    request.CancellationToken).ConfigureAwait(false);
+                    effectiveToken).ConfigureAwait(false);
 
             sw.Stop();
             ParsedTestReport? parsedReport = TestReportCollector.CollectStepReport(
@@ -196,6 +191,25 @@ public static class VerifyStepBatchRunner
             TestReportCollector.TryCleanupDirectory(prepared.TempReportDir);
             throw;
         }
+        catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
+        {
+            sw.Stop();
+            TestReportCollector.TryCleanupDirectory(prepared.TempReportDir);
+            CommandExecutionResult failFastResult = new()
+            {
+                ExitCode = -1,
+                StandardError = "[FailFast] 同批次其他步骤已失败，本步骤提前终止。"
+            };
+            return new BatchItemOutcome(
+                stepIndex,
+                step,
+                failFastResult,
+                allocatedCores,
+                CollectedReport: null,
+                sw.ElapsedMilliseconds,
+                Exception: null,
+                CancelledByFailFast: true);
+        }
         catch (Exception ex)
         {
             sw.Stop();
@@ -206,6 +220,56 @@ public static class VerifyStepBatchRunner
                 request.ExtraReportGlobs);
             return new BatchItemOutcome(stepIndex, step, CommandResult: null, allocatedCores, parsedReport, sw.ElapsedMilliseconds, ex);
         }
+    }
+
+    private static async Task<BatchItemOutcome[]> ExecuteBatchStepsAsync(
+        VerifyBatchRunRequest request,
+        int startIndex,
+        int endIndex)
+    {
+        int count = endIndex - startIndex + 1;
+        if (count == 1)
+        {
+            return [await ExecuteSingleStepAsync(request, startIndex, request.CancellationToken).ConfigureAwait(false)];
+        }
+
+        using CancellationTokenSource? batchCts = request.FailFastInBatch
+            ? CancellationTokenSource.CreateLinkedTokenSource(request.CancellationToken)
+            : null;
+        CancellationToken stepToken = batchCts?.Token ?? request.CancellationToken;
+
+        Task<BatchItemOutcome>[] tasks = new Task<BatchItemOutcome>[count];
+        for (int offset = 0; offset < count; offset++)
+        {
+            int stepIndex = startIndex + offset;
+            tasks[offset] = RunStepWithFailFastAsync(request, stepIndex, stepToken, batchCts);
+        }
+
+        return await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private static async Task<BatchItemOutcome> RunStepWithFailFastAsync(
+        VerifyBatchRunRequest request,
+        int stepIndex,
+        CancellationToken stepToken,
+        CancellationTokenSource? batchCts)
+    {
+        BatchItemOutcome outcome = await ExecuteSingleStepAsync(request, stepIndex, stepToken).ConfigureAwait(false);
+        bool stepFailedIndependently = !outcome.CancelledByFailFast
+            && (outcome.Exception is not null || outcome.CommandResult?.Succeeded != true);
+        if (stepFailedIndependently && batchCts is not null && !request.CancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                batchCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // 忽略并发释放时的竞态
+            }
+        }
+
+        return outcome;
     }
 
     private static int ResolveAllocatedCoresForStep(ProcessExecutionOptions options)
@@ -291,5 +355,6 @@ public static class VerifyStepBatchRunner
         int AllocatedCores,
         ParsedTestReport? CollectedReport,
         long DurationMs,
-        Exception? Exception);
+        Exception? Exception,
+        bool CancelledByFailFast = false);
 }

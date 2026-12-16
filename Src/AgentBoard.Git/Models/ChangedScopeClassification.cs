@@ -17,4 +17,5 @@ public sealed class ChangedScopeClassification
     public HashSet<string> TestOnlyClassNames { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<DeclarativeTestShardConfig> MatchedExtraSteps { get; } = [];
     public List<DeclarativeTestShardConfig> MatchedDeclarativeShards { get; } = [];
+    public List<string> FallbackTriggerPaths { get; } = [];
 }

@@ -3,6 +3,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -24,6 +25,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly TaskBoardService _boardService;
     private readonly IGitWorkspaceManager? _gitManager;
     private readonly IVcsWorkspaceProvider _vcsProvider;
+    private readonly IProcessRunner _processRunner;
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskDeliveryGateService? _deliveryGateService;
     private readonly IndependentDiffReviewService? _independentDiffReviewService;
@@ -72,8 +74,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
     {
         _boardService = boardService;
         _gitManager = gitManager;
+        _processRunner = processRunner ?? new ProcessRunner();
         _vcsProvider = vcsProvider ?? (gitManager is not null
-            ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, processRunner ?? new ProcessRunner())
+            ? new GitVcsWorkspaceProvider(gitManager, boardService.Config, _processRunner)
             : new DirectorySnapshotWorkspaceProvider(boardService.Config));
         _governanceService = governanceService;
         _deliveryGateService = deliveryGateService;
@@ -1543,6 +1546,45 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 {
                     _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
                 }
+
+                BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+                VerifyScalePolicyConfig scalePolicy = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
+                if (scalePolicy.Enabled && !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
+                {
+                    Dictionary<string, VcsFileEntry> filesToEvaluate = BuildFilesForScaleEvaluation(candidate);
+                    if (filesToEvaluate.Count > 0)
+                    {
+                        TaskScaleWaiver? activeWaiver = _governanceService.GetActiveScaleWaiver(detail.Task.Id, candidate.Fingerprint);
+                        TestDiffGuardResult guardResult = await TestDiffGuardEvaluator.EvaluateAsync(
+                            detail.Task.WorktreePath,
+                            candidate.BaselineId,
+                            filesToEvaluate,
+                            scalePolicy,
+                            activeWaiver,
+                            _processRunner,
+                            supportsGitDiff: _vcsProvider.Capabilities.SupportsLocalCommit,
+                            cancellationToken).ConfigureAwait(false);
+                        if (!guardResult.Passed)
+                        {
+                            string summaryText = $"测试体量/规范门禁未通过：{string.Join("；", guardResult.Violations)}";
+                            if (scalePolicy.BlockOnViolation)
+                            {
+                                List<string> suggestions = detail.Task.ParentTaskId.HasValue
+                                    ? [$"board_send_message(targetTaskId={detail.Task.ParentTaskId.Value}, fromTaskId={detail.Task.Id}, kind=\"Question\", content=\"申请测试体量豁免：{string.Join("；", guardResult.Violations)}\")"]
+                                    : [$"请经看板 UI 人工授予定量豁免（/api/tasks/{detail.Task.Id}/governance/grant-scale-waiver），或精简/拆分新增测试规模。"];
+                                throw new GovernanceGateException(
+                                    "TEST_SCALE_POLICY_VIOLATION",
+                                    detail.Task.Id,
+                                    summaryText,
+                                    candidateFingerprint: candidate.Fingerprint,
+                                    suggestedActions: suggestions);
+                            }
+
+                            _boardService.AppendTaskNotice(detail.Task.Id, $"[ScalePolicyWarning] {summaryText}");
+                        }
+                    }
+                }
+
                 _governanceService.RecordSubmittedCandidate(detail.Task, candidate, unresolved);
             }
         }
@@ -1940,6 +1982,67 @@ public sealed class TaskExecutionCoordinator : IDisposable
             : string.Empty;
         string codePart = string.IsNullOrWhiteSpace(reviewRes.FailureCode) ? "INDEPENDENT_REVIEW_FAILED" : reviewRes.FailureCode;
         return $"{codePart}：{reviewRes.Summary}{findingsText}";
+    }
+
+    private static Dictionary<string, VcsFileEntry> BuildFilesForScaleEvaluation(VcsCandidateSnapshot candidate)
+    {
+        Dictionary<string, VcsFileEntry> result = new(candidate.Files, StringComparer.OrdinalIgnoreCase);
+        foreach (string dirtyLine in candidate.DirtyFiles)
+        {
+            if (string.IsNullOrWhiteSpace(dirtyLine))
+            {
+                continue;
+            }
+
+            VcsFileChangeKind kind = VcsFileChangeKind.Modified;
+            string relRaw = dirtyLine;
+            if (dirtyLine.Length > 3 && dirtyLine[2] == ' ')
+            {
+                string code = dirtyLine[..2];
+                relRaw = dirtyLine[3..].Trim();
+                if (code == "??" || code.Contains('A'))
+                {
+                    kind = VcsFileChangeKind.Added;
+                }
+                else if (code.Contains('D'))
+                {
+                    kind = VcsFileChangeKind.Deleted;
+                }
+            }
+
+            int arrowIdx = relRaw.IndexOf(" -> ", StringComparison.Ordinal);
+            if (arrowIdx >= 0)
+            {
+                relRaw = relRaw[(arrowIdx + 4)..];
+            }
+
+            string norm = ScopePathMatcher.NormalizePath(relRaw.Trim('"'), allowTrailingSlash: false);
+            if (!string.IsNullOrWhiteSpace(norm) &&
+                (!result.TryGetValue(norm, out VcsFileEntry? existing) ||
+                 (kind != VcsFileChangeKind.Modified && existing.ChangeKind == VcsFileChangeKind.Modified)))
+            {
+                result[norm] = new VcsFileEntry
+                {
+                    RelativePath = norm,
+                    ChangeKind = kind
+                };
+            }
+        }
+
+        foreach (string cleanPath in candidate.ChangedPaths)
+        {
+            string norm = ScopePathMatcher.NormalizePath(cleanPath, allowTrailingSlash: false);
+            if (!string.IsNullOrWhiteSpace(norm) && !result.ContainsKey(norm))
+            {
+                result[norm] = new VcsFileEntry
+                {
+                    RelativePath = norm,
+                    ChangeKind = VcsFileChangeKind.Modified
+                };
+            }
+        }
+
+        return result;
     }
 
     private static string FormatDiffReviewLog(IndependentDiffReviewResult reviewRes)

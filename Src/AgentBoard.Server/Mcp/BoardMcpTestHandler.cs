@@ -31,6 +31,7 @@ internal sealed class BoardMcpTestHandler
         string? filter = McpJsonArgReader.GetString(args, "filter");
         string? testTarget = McpJsonArgReader.GetString(args, "testTarget");
         bool skipConflictPrecheck = McpJsonArgReader.GetBool(args, "skipConflictPrecheck") ?? false;
+        bool fastSlot = McpJsonArgReader.GetBool(args, "fastSlot") ?? false;
 
         if (!skipConflictPrecheck)
         {
@@ -54,7 +55,7 @@ internal sealed class BoardMcpTestHandler
         }
 
         TestRunRecord record = await queue
-            .EnqueueTaskTestRunAsync(taskId, preset, filter, testTarget, cancellationToken)
+            .EnqueueTaskTestRunAsync(taskId, preset, filter, testTarget, fastSlot, cancellationToken)
             .ConfigureAwait(false);
         TestQueueSnapshot snapshot = queue.GetSnapshot();
         string waitTestCommand = BuildWaitTestCommand(record.RunId, _repoId);

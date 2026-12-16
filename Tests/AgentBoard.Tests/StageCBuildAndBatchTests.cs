@@ -215,7 +215,7 @@ public sealed class StageCBuildAndBatchTests : IDisposable
         Assert.Equal(1, runner.StartedCommands.Count(c => c == smartPreset[0]));
     }
 
-    // 行为: AgentBoard/并行批次子步骤失败保留兄弟收尾输出；Queued等待ETA按并行Max估算
+    // 行为: AgentBoard/并行批次默认 Fail-Fast 终止兄弟步骤（关闭 VerifyFailFastInBatch 时保留兄弟收尾输出）；Queued等待ETA按并行Max估算
     [Fact]
     public async Task QueueService_ParallelBatchFailureAndQueuedMaxEta_WorkCorrectly()
     {
@@ -246,15 +246,47 @@ public sealed class StageCBuildAndBatchTests : IDisposable
 
         runner.AutoCompleteRemaining = true;
         runner.Complete(godotPreset[1], 1, "godot-compile-error");
+        TestRunRecord failed = (await queue.WaitForCompletionAsync(r1.RunId, CancellationToken.None))!;
+        Assert.Equal(Enum_TestRunStatus.Failed, failed.Status);
+        Assert.Equal(2, failed.Steps.Count);
+        Assert.False(failed.Steps[0].Succeeded);
+        Assert.False(failed.Steps[1].Succeeded);
+        Assert.Contains("[FailFast]", failed.Steps[1].OutputSnippet);
+
+        TestRunRecord r2Done = (await queue.WaitForCompletionAsync(r2.RunId, CancellationToken.None))!;
+        Assert.Equal(Enum_TestRunStatus.Succeeded, r2Done.Status);
+    }
+
+    // 行为: AgentBoard/关闭 VerifyFailFastInBatch 时并行批次子步骤失败仍保留兄弟步骤完整收尾输出
+    [Fact]
+    public async Task QueueService_ParallelBatchFailure_PreservesSiblingOutput_WhenFailFastDisabled()
+    {
+        string[] godotPreset =
+        [
+            "dotnet build Engine/GalaxyBox.sln",
+            "dotnet build Godot/galaxy-box/GalaxyBox.csproj",
+            "@smart-dotnet-test",
+            "pwsh -File Tools/TestGuard/RunTestGuard.ps1 -CheckAll"
+        ];
+        TestDurationStatsService stats = new();
+        (TaskBoardService board, TestExecutionQueueService queue, ConcurrentBatchRunner runner) = CreateQueueHarness(
+            stats,
+            godotPreset,
+            verifyFailFastInBatch: false);
+        runner.ChangedFilesDiffOutput = "Godot/galaxy-box/scripts/Hud.cs\n";
+        TaskItem runningTask = CreateRunningTaskWithCoreStub(board, "非FailFast占位单");
+
+        TestRunRecord r1 = queue.EnqueueTaskTestRun(runningTask.Id);
+        await runner.WaitShellStartedCountAsync(2, TimeSpan.FromSeconds(5));
+
+        runner.Complete(godotPreset[1], 1, "godot-compile-error");
         runner.Complete(godotPreset[3], 0, "guard-ok");
         TestRunRecord failed = (await queue.WaitForCompletionAsync(r1.RunId, CancellationToken.None))!;
         Assert.Equal(Enum_TestRunStatus.Failed, failed.Status);
         Assert.Equal(2, failed.Steps.Count);
         Assert.False(failed.Steps[0].Succeeded);
         Assert.True(failed.Steps[1].Succeeded);
-
-        TestRunRecord r2Done = (await queue.WaitForCompletionAsync(r2.RunId, CancellationToken.None))!;
-        Assert.Equal(Enum_TestRunStatus.Succeeded, r2Done.Status);
+        Assert.Contains("guard-ok", failed.Steps[1].OutputSnippet);
     }
 
     private static async Task WaitUntilStatusAsync(TestExecutionQueueService queue, string runId, Enum_TestRunStatus target)
@@ -269,7 +301,7 @@ public sealed class StageCBuildAndBatchTests : IDisposable
     }
 
     private (TaskBoardService Board, TestExecutionQueueService Queue, ConcurrentBatchRunner Runner)
-        CreateQueueHarness(TestDurationStatsService stats, IReadOnlyList<string> verifyCommands)
+        CreateQueueHarness(TestDurationStatsService stats, IReadOnlyList<string> verifyCommands, bool verifyFailFastInBatch = true)
     {
         BoardProjectConfig config = new()
         {
@@ -277,6 +309,7 @@ public sealed class StageCBuildAndBatchTests : IDisposable
             DataDirectory = _tempDir,
             MaxConcurrentTestRuns = 1,
             TestMaxCpuCores = 8,
+            VerifyFailFastInBatch = verifyFailFastInBatch,
             VerifyCommands = [.. verifyCommands],
             SmartTest = LoadSampleSmartTestConfig()
         };

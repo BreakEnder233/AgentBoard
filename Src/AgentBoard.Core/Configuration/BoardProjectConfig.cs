@@ -47,6 +47,17 @@ public sealed class BoardProjectConfig
     public Enum_VcsKind VcsKind { get; set; } = Enum_VcsKind.Auto;
     public Enum_ScopeEnforcementMode ScopeEnforcement { get; set; } = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
     public bool AllowAgentSelfExpandScope { get; set; } = false;
+    public bool AllowGuardedTestAutoExpand { get; set; } = false;
+    public List<string> GuardedTestAutoExpandPatterns { get; set; } =
+    [
+        "Tests/**",
+        "**/*Tests.cs",
+        "**/*Test.cs",
+        "**/*.test.*",
+        "**/*.spec.*"
+    ];
+    public bool EnableFastScopeArbiter { get; set; } = false;
+    public int FastScopeArbiterTimeoutSeconds { get; set; } = 90;
     public Enum_ReviewPolicy ReviewPolicy { get; set; } = Enum_ReviewPolicy.Agent;
     public List<string> DefaultAllowedScopes { get; set; } = [];
     public bool BlockPushOnAutoMergedByteDrift { get; set; } = false;
@@ -66,6 +77,8 @@ public sealed class BoardProjectConfig
     public bool SvnAutoCommit { get; set; } = false;
     public bool EnableTestProfiling { get; set; } = true;
     public bool AutoDetectSmartTestWhenUnconfigured { get; set; } = true;
+    public bool VerifyFailFastInBatch { get; set; } = true;
+    public VerifyScalePolicyConfig VerifyScalePolicy { get; set; } = new();
     public SmartTestConfig? SmartTest { get; set; }
     public string? SmartTestConfigPath { get; set; }
     public List<StepLabelRule> StepLabelRules { get; set; } = [];
@@ -319,4 +332,23 @@ public sealed class IndependentDiffReviewConfig
     public int PollIntervalMs { get; set; } = 1000;
     public int MaxDiffBytes { get; set; } = 64 * 1024;
     public bool RequirePassedVerdict { get; set; } = true;
+}
+
+public sealed class VerifyScalePolicyConfig
+{
+    public bool Enabled { get; set; } = false;
+    public int MaxAddedTestMethods { get; set; } = 40;
+    public int MaxAddedTestLines { get; set; } = 800;
+    public int MaxTotalAddedTestFiles { get; set; } = 10;
+    public List<string> TestPathPatterns { get; set; } =
+    [
+        "Tests/**",
+        "**/*Tests.cs",
+        "**/*Test.cs",
+        "**/*.test.*",
+        "**/*.spec.*"
+    ];
+    public List<string> DisallowedPatterns { get; set; } = [];
+    public bool BlockOnViolation { get; set; } = true;
+    public bool AllowAgentSelfWaiver { get; set; } = false;
 }

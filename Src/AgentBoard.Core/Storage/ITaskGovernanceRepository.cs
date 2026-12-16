@@ -29,4 +29,8 @@ public interface ITaskGovernanceRepository
     long InsertParentAuditRound(TaskParentAuditRound round);
     IReadOnlyList<TaskParentAuditRound> GetParentAuditRounds(long taskId);
     TaskParentAuditRound? GetLatestParentAuditRound(long taskId);
+
+    long InsertScaleWaiver(TaskScaleWaiver waiver);
+    IReadOnlyList<TaskScaleWaiver> GetScaleWaivers(long taskId);
+    TaskScaleWaiver? GetLatestScaleWaiver(long taskId);
 }

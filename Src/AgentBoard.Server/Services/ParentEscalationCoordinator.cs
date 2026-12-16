@@ -1,11 +1,15 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Server.Services;
 
@@ -25,6 +29,9 @@ public sealed class ParentEscalationCoordinator
     private readonly CollaborationWaitHub _collaborationWaitHub;
     private readonly ILogger _logger;
     private readonly TaskMessageService? _messageService;
+    private readonly TaskGovernanceService? _governanceService;
+    private readonly TaskStorageService? _storageService;
+    private readonly IVcsWorkspaceProvider? _vcsProvider;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDispatches = new(StringComparer.Ordinal);
 
     public ParentEscalationCoordinator(
@@ -33,7 +40,10 @@ public sealed class ParentEscalationCoordinator
         CollaborationWaitHub collaborationWaitHub,
         SessionWakeHub wakeHub,
         ILogger logger,
-        TaskMessageService? messageService = null)
+        TaskMessageService? messageService = null,
+        TaskGovernanceService? governanceService = null,
+        TaskStorageService? storageService = null,
+        IVcsWorkspaceProvider? vcsProvider = null)
     {
         _ = wakeHub;
         _boardService = boardService;
@@ -41,6 +51,9 @@ public sealed class ParentEscalationCoordinator
         _collaborationWaitHub = collaborationWaitHub;
         _logger = logger;
         _messageService = messageService;
+        _governanceService = governanceService;
+        _storageService = storageService;
+        _vcsProvider = vcsProvider;
     }
 
     public void OnParentEscalationRaised(ParentEscalationEvent escalation)
@@ -284,6 +297,18 @@ public sealed class ParentEscalationCoordinator
             return true;
         }
 
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+        if (_boardService.Config.EnableFastScopeArbiter &&
+            _governanceService is not null &&
+            escalation.PendingScopeRevisionId.HasValue &&
+            string.Equals(escalation.EscalationKind, "ScopeExpandPending", StringComparison.OrdinalIgnoreCase))
+        {
+            if (await TryRunFastScopeArbiterAsync(parent, escalation, cancellationToken).ConfigureAwait(false))
+            {
+                return true;
+            }
+        }
+
         IHarnessAdapter adapter;
         try
         {
@@ -372,6 +397,326 @@ public sealed class ParentEscalationCoordinator
             launched.SessionId,
             escalation.ChildTaskId);
         return true;
+    }
+
+    private async Task<bool> TryRunFastScopeArbiterAsync(
+        TaskItem parent,
+        ParentEscalationEvent escalation,
+        CancellationToken cancellationToken)
+    {
+        long pendingRevisionId = escalation.PendingScopeRevisionId!.Value;
+        UserModelTierConfig? flashTier = _boardService.Config.UserModelTiers.Flash;
+        (string arbiterAdapterName, string arbiterModel) = flashTier is not null && flashTier.IsConfigured
+            ? _boardService.Config.UserModelTiers.ResolveAdapterAndModel(
+                requestedAdapter: null,
+                requestedModel: UserConfigConsts.MODEL_TIER_FLASH,
+                inheritedTagModel: null,
+                defaultAdapter: parent.AdapterName,
+                defaultModel: _boardService.Config.DefaultModel)
+            : (parent.AdapterName, string.Empty);
+
+        IHarnessAdapter arbiterAdapter;
+        try
+        {
+            arbiterAdapter = _adapterRegistry.Resolve(arbiterAdapterName);
+        }
+        catch
+        {
+            try
+            {
+                arbiterAdapter = _adapterRegistry.Resolve(parent.AdapterName);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        if (!arbiterAdapter.IsAvailable)
+        {
+            return false;
+        }
+
+        TaskDetailSnapshot? parentDetail = _boardService.GetTaskDetail(parent.Id);
+        TaskDetailSnapshot? childDetail = _boardService.GetTaskDetail(escalation.ChildTaskId);
+        if (parentDetail is null || childDetail is null)
+        {
+            return false;
+        }
+
+        string storageDir = _storageService is not null
+            ? _storageService.GetTaskStorageDir(parent.Id, createIfMissing: true)
+            : _boardService.Config.ResolveTaskStoragePath(parent.Id);
+        string runNonce = Guid.NewGuid().ToString("N")[..8];
+        string outputJsonPath = Path.Combine(storageDir, $"arbiter-scope-{pendingRevisionId}-{runNonce}.json");
+        try
+        {
+            if (File.Exists(outputJsonPath))
+            {
+                File.Delete(outputJsonPath);
+            }
+        }
+        catch
+        {
+            // 忽略旧文件清理异常
+        }
+
+        string prompt = BuildFastScopeArbiterPrompt(parent, parentDetail, childDetail.Task, escalation, outputJsonPath);
+        string? launchedSessionId = null;
+        AdapterSessionStatus? lastStatus = null;
+        int timeoutSeconds = Math.Max(1, _boardService.Config.FastScopeArbiterTimeoutSeconds);
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
+        try
+        {
+            AdapterLaunchResult launched = await arbiterAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+            {
+                Task = parent,
+                SessionTitle = $"[#{parent.Id}][FastArbiter #{escalation.ChildTaskId}] {parent.Title}",
+                Prompt = prompt,
+                ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                RepositoryRoot = _boardService.Config.RepositoryRoot,
+                WorktreePath = _boardService.Config.RepositoryRoot,
+                ModelOverride = string.IsNullOrWhiteSpace(arbiterModel) ? null : arbiterModel,
+                ReadOnlyMode = true,
+                PromptTempDirectory = storageDir,
+                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", "fast-scope-arbiter"]
+            }, timeoutCts.Token).ConfigureAwait(false);
+            launchedSessionId = launched.SessionId;
+
+            while (!timeoutCts.IsCancellationRequested)
+            {
+                if (TryParseArbiterDecision(outputJsonPath, out string? decision, out string? reason))
+                {
+                    return await ApplyArbiterDecisionAsync(parent, escalation, pendingRevisionId, decision!, reason, cancellationToken).ConfigureAwait(false);
+                }
+
+                lastStatus = await arbiterAdapter
+                    .GetSessionStatusAsync(launchedSessionId, timeoutCts.Token)
+                    .ConfigureAwait(false);
+                if (TryParseArbiterDecision(outputJsonPath, out decision, out reason))
+                {
+                    return await ApplyArbiterDecisionAsync(parent, escalation, pendingRevisionId, decision!, reason, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (lastStatus.RunState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited or Enum_SessionRunState.NotFound)
+                {
+                    break;
+                }
+
+                await Task.Delay(150, timeoutCts.Token).ConfigureAwait(false);
+            }
+
+            if (TryParseArbiterDecision(outputJsonPath, out string? finalDecision, out string? finalReason))
+            {
+                return await ApplyArbiterDecisionAsync(parent, escalation, pendingRevisionId, finalDecision!, finalReason, cancellationToken).ConfigureAwait(false);
+            }
+
+            return false;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogInformation(
+                "FastScopeArbiter 评估父单 #{ParentTaskId} 扩范围申请 #{RevId} 超时（{TimeoutSeconds}s），回退标准设计师仲裁。",
+                parent.Id,
+                pendingRevisionId,
+                timeoutSeconds);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "FastScopeArbiter 评估父单 #{ParentTaskId} 扩范围申请 #{RevId} 失败，回退标准设计师仲裁。",
+                parent.Id,
+                pendingRevisionId);
+            return false;
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(launchedSessionId))
+            {
+                bool isTerminal = lastStatus?.RunState is Enum_SessionRunState.Idle
+                    or Enum_SessionRunState.Exited
+                    or Enum_SessionRunState.NotFound;
+                if (!isTerminal)
+                {
+                    try
+                    {
+                        await arbiterAdapter.CancelSessionAsync(launchedSessionId, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 忽略终止清理异常
+                    }
+                }
+
+                try
+                {
+                    await arbiterAdapter.ArchiveSessionAsync(launchedSessionId, true, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 忽略归档异常
+                }
+            }
+        }
+    }
+
+    private async Task<bool> ApplyArbiterDecisionAsync(
+        TaskItem parent,
+        ParentEscalationEvent escalation,
+        long pendingRevisionId,
+        string decision,
+        string? reason,
+        CancellationToken cancellationToken)
+    {
+        if (string.Equals(decision, "escalate", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string effectiveReason = string.IsNullOrWhiteSpace(reason)
+            ? $"FastScopeArbiter 裁决：{decision}"
+            : reason.Trim();
+
+        try
+        {
+            if (string.Equals(decision, "approve", StringComparison.OrdinalIgnoreCase))
+            {
+                var (_, newlyAdded) = _governanceService!.ApproveExpandScope(
+                    escalation.ChildTaskId,
+                    pendingRevisionId: pendingRevisionId,
+                    approvalText: effectiveReason,
+                    approvedBy: "arbiter:flash",
+                    approvalSource: "agent:fast_scope_arbiter",
+                    callerFromTaskId: parent.Id);
+                if (newlyAdded.Count > 0 && _vcsProvider is not null)
+                {
+                    TaskItem? updatedChild = _boardService.GetTaskDetail(escalation.ChildTaskId)?.Task;
+                    if (updatedChild is not null)
+                    {
+                        await _vcsProvider.HydrateExpandedScopesAsync(updatedChild, newlyAdded, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                return true;
+            }
+
+            if (string.Equals(decision, "reject", StringComparison.OrdinalIgnoreCase))
+            {
+                _governanceService!.RejectExpandScope(
+                    escalation.ChildTaskId,
+                    pendingRevisionId: pendingRevisionId,
+                    reason: effectiveReason,
+                    rejectedBy: "arbiter:flash",
+                    rejectionSource: "agent:fast_scope_arbiter",
+                    callerFromTaskId: parent.Id);
+                return true;
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Pending 记录可能已被人工或其他通道并发裁决；视为已处理避免重复唤醒。
+            _logger.LogInformation(ex, "FastScopeArbiter 写入申请 #{RevId} 时状态已变更，跳过后续仲裁。", pendingRevisionId);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string BuildFastScopeArbiterPrompt(
+        TaskItem parent,
+        TaskDetailSnapshot parentDetail,
+        TaskItem child,
+        ParentEscalationEvent escalation,
+        string outputJsonPath)
+    {
+        StringBuilder sb = new();
+        sb.AppendLine($"[FastScopeArbiter 只读裁决] 父工单 #{parent.Id}《{parent.Title}》");
+        if (!string.IsNullOrWhiteSpace(parent.PlanSummary))
+        {
+            sb.AppendLine($"- 父单方案摘要：{TruncateForSummary(parent.PlanSummary, 400)}");
+        }
+        else if (!string.IsNullOrWhiteSpace(parent.Description))
+        {
+            sb.AppendLine($"- 父单说明：{TruncateForSummary(parent.Description, 400)}");
+        }
+        sb.AppendLine();
+        sb.AppendLine($"- 子工单 #{child.Id}《{child.Title}》");
+        sb.AppendLine($"- 子单当前 AllowedScopes：{(child.AllowedScopes.Count > 0 ? string.Join("、", child.AllowedScopes) : "(无)")}");
+        sb.AppendLine($"- 子单 ExcludedScopes：{(child.ExcludedScopes.Count > 0 ? string.Join("、", child.ExcludedScopes) : "(无)")}");
+        sb.AppendLine($"- 本次申请扩展路径（#{escalation.PendingScopeRevisionId}）：{string.Join("、", escalation.RequestedPaths)}");
+        if (!string.IsNullOrWhiteSpace(escalation.Reason))
+        {
+            sb.AppendLine($"- 子单申请理由：{TruncateForSummary(escalation.Reason, 400)}");
+        }
+
+        List<TaskItem> activeSiblings = parentDetail.Subtasks
+            .Where(s => s.Id != child.Id && !TaskStateMachine.IsTerminal(s.Status) && s.AllowedScopes.Count > 0)
+            .Take(8)
+            .ToList();
+        if (activeSiblings.Count > 0)
+        {
+            sb.AppendLine("- 活跃兄弟子单 AllowedScopes：");
+            foreach (TaskItem sib in activeSiblings)
+            {
+                sb.AppendLine($"  - #{sib.Id}《{sib.Title}》: {string.Join("、", sib.AllowedScopes)}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine($"你处于只读评估模式，禁止修改仓库代码或调用审批工具。请仅评估是否安全允许该扩范围请求，并将严格 JSON 写入 `{outputJsonPath}`：");
+        sb.AppendLine("```json");
+        sb.AppendLine("{\"decision\":\"approve|reject|escalate\",\"reason\":\"一句话裁决依据\"}");
+        sb.AppendLine("```");
+        sb.AppendLine("若申请涉及架构重设计、跨模块耦合冲突或你无法确信是否安全放行，请返回 `\"decision\":\"escalate\"` 交由原父单设计师详细仲裁。");
+        return sb.ToString();
+    }
+
+    private static bool TryParseArbiterDecision(string jsonPath, out string? decision, out string? reason)
+    {
+        decision = null;
+        reason = null;
+        if (!File.Exists(jsonPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string raw = File.ReadAllText(jsonPath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("decision", out JsonElement decEl) ||
+                decEl.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            string? parsedDecision = decEl.GetString()?.Trim().ToLowerInvariant();
+            if (parsedDecision is not ("approve" or "reject" or "escalate"))
+            {
+                return false;
+            }
+
+            decision = parsedDecision;
+            if (doc.RootElement.TryGetProperty("reason", out JsonElement reasonEl) &&
+                reasonEl.ValueKind == JsonValueKind.String)
+            {
+                reason = reasonEl.GetString();
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static bool ShouldAutoWakeDesigner(string? escalationKind) =>

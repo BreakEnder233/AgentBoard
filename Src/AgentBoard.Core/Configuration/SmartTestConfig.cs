@@ -163,6 +163,7 @@ public sealed class DynamicShardingConfig
     public bool Enabled { get; set; } = true;
     public int TargetShardCount { get; set; }
     public int MaxShards { get; set; } = 4;
+    public int MaxSerialShards { get; set; } = 1;
     public int MinCoresPerShard { get; set; } = 2;
     public int MinUnitsToShard { get; set; } = 4;
     public string ParallelGroup { get; set; } = "auto-balanced-shards";

@@ -421,6 +421,8 @@ public sealed class TaskGovernanceService
         TaskItem task = _taskRepository.GetTask(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
+
         List<string> normalizedNew = ValidateAndNormalizeScopePatterns(paths, _config.RepositoryRoot);
         if (normalizedNew.Count == 0)
         {
@@ -440,41 +442,13 @@ public sealed class TaskGovernanceService
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (_config.AllowAgentSelfExpandScope)
         {
-            TaskScopeRevision approved = null!;
-            List<string> addedPaths = [];
-            _taskRepository.ExecuteInTransaction(() =>
-            {
-                List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, normalizedNew, out addedPaths);
-                int nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
-                task.AllowedScopes = cumulative;
-                task.CurrentScopeRevision = nextRev;
-                task.UpdatedAtUtc = now;
-                _taskRepository.UpdateTask(task);
+            string approver = string.IsNullOrWhiteSpace(requestedBy) ? "agent:self" : requestedBy.Trim();
+            return ApplyAutoApprovedExpand(task, normalizedNew, reason, approver, "agent:self_expand", now);
+        }
 
-                approved = new TaskScopeRevision
-                {
-                    TaskId = task.Id,
-                    Revision = nextRev,
-                    PlanVersionId = _govRepository.GetLatestPlanVersion(task.Id)?.Id,
-                    AddedPaths = addedPaths.Count > 0 ? addedPaths : normalizedNew,
-                    CumulativePaths = cumulative,
-                    ApprovedBy = string.IsNullOrWhiteSpace(requestedBy) ? "agent:self" : requestedBy.Trim(),
-                    ApprovalSource = "agent:self_expand",
-                    ApprovalText = reason.Trim(),
-                    Reason = reason.Trim(),
-                    Status = Enum_ScopeRevisionStatus.Approved,
-                    CreatedAtUtc = now
-                };
-                _govRepository.InsertScopeRevision(approved);
-                _taskRepository.AppendEvent(
-                    task.Id,
-                    Enum_EventKind.ScopeUpdated,
-                    $"已自动批准扩范围至 Rev.{nextRev}（新增 {approved.AddedPaths.Count} 项）：{reason.Trim()}",
-                    string.Join(", ", approved.AddedPaths));
-            });
-
-            _notifier.NotifyChanged($"task_scope_updated:{taskId}");
-            return (approved, true, addedPaths);
+        if (_config.AllowGuardedTestAutoExpand && IsEligibleForGuardedTestAutoExpand(task, normalizedNew))
+        {
+            return ApplyAutoApprovedExpand(task, normalizedNew, reason, "policy:guarded_test_auto", "policy:guarded_test_auto", now);
         }
 
         TaskScopeRevision pending = new()
@@ -522,8 +496,7 @@ public sealed class TaskGovernanceService
         string approvalSource = "user:ui",
         long? callerFromTaskId = null)
     {
-        TaskItem task = _taskRepository.GetTask(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
         bool isUserChannel = string.Equals(approvalSource, "user:ui", StringComparison.OrdinalIgnoreCase);
         if (!isUserChannel && !_config.AllowAgentSelfExpandScope)
@@ -539,40 +512,53 @@ public sealed class TaskGovernanceService
             }
         }
 
-        IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
-        TaskScopeRevision? targetPending = null;
-        if (pendingRevisionId.HasValue && pendingRevisionId.Value > 0)
-        {
-            targetPending = allRevisions.FirstOrDefault(r => r.Id == pendingRevisionId.Value)
-                ?? throw new KeyNotFoundException($"找不到范围申请记录 #{pendingRevisionId.Value}。");
-            if (targetPending.Status != Enum_ScopeRevisionStatus.Pending)
-            {
-                throw new InvalidOperationException($"范围记录 #{pendingRevisionId.Value} 当前状态为 {targetPending.Status}，不可重复审批。");
-            }
-        }
-        else if (paths is null || paths.Count == 0)
-        {
-            targetPending = allRevisions.LastOrDefault(r => r.Status == Enum_ScopeRevisionStatus.Pending);
-        }
-
-        List<string> pathsToAdd = paths is { Count: > 0 }
+        List<string>? explicitPaths = paths is { Count: > 0 }
             ? ValidateAndNormalizeScopePatterns(paths, _config.RepositoryRoot)
-            : targetPending?.AddedPaths ?? throw new ArgumentException("请指定 pendingRevisionId 或 paths。");
-
-        if (pathsToAdd.Count == 0)
+            : null;
+        if (paths is { Count: > 0 } && (explicitPaths is null || explicitPaths.Count == 0))
         {
             throw new ArgumentException("批准的路径列表不能为空。");
         }
 
-        EnsureNoExcludedIntersection(task, pathsToAdd);
-
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, pathsToAdd, out List<string> addedPaths);
-        int nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
         TaskScopeRevision resultRevision = null!;
+        List<string> addedPaths = [];
+        int nextRev = 0;
 
         _taskRepository.ExecuteInTransaction(() =>
         {
+            TaskItem task = _taskRepository.GetTask(taskId)
+                ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+            IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
+            TaskScopeRevision? targetPending = null;
+            if (pendingRevisionId.HasValue && pendingRevisionId.Value > 0)
+            {
+                targetPending = allRevisions.FirstOrDefault(r => r.Id == pendingRevisionId.Value)
+                    ?? throw new KeyNotFoundException($"找不到范围申请记录 #{pendingRevisionId.Value}。");
+                if (targetPending.Status != Enum_ScopeRevisionStatus.Pending)
+                {
+                    throw new InvalidOperationException($"范围记录 #{pendingRevisionId.Value} 当前状态为 {targetPending.Status}，不可重复审批。");
+                }
+            }
+            else if (explicitPaths is null || explicitPaths.Count == 0)
+            {
+                targetPending = allRevisions.LastOrDefault(r => r.Status == Enum_ScopeRevisionStatus.Pending);
+            }
+
+            List<string> pathsToAdd = explicitPaths is { Count: > 0 }
+                ? explicitPaths
+                : targetPending?.AddedPaths ?? throw new ArgumentException("请指定 pendingRevisionId 或 paths。");
+            if (pathsToAdd.Count == 0)
+            {
+                throw new ArgumentException("批准的路径列表不能为空。");
+            }
+
+            EnsureNoExcludedIntersection(task, pathsToAdd);
+
+            List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, pathsToAdd, out addedPaths);
+            nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
+
             task.AllowedScopes = cumulative;
             task.CurrentScopeRevision = nextRev;
             task.UpdatedAtUtc = now;
@@ -642,8 +628,7 @@ public sealed class TaskGovernanceService
             throw new ArgumentException("驳回扩大范围申请必须填写理由或替代方案指导（reason）。", nameof(reason));
         }
 
-        TaskItem task = _taskRepository.GetTask(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
         bool isUserChannel = string.Equals(rejectionSource, "user:ui", StringComparison.OrdinalIgnoreCase);
         if (!isUserChannel && !_config.AllowAgentSelfExpandScope && callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
@@ -651,31 +636,36 @@ public sealed class TaskGovernanceService
             throw new InvalidOperationException("仓库未允许施工会话自审自身范围申请（AllowAgentSelfExpandScope=false）。");
         }
 
-        IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
-        TaskScopeRevision? targetPending = pendingRevisionId.HasValue && pendingRevisionId.Value > 0
-            ? allRevisions.FirstOrDefault(r => r.Id == pendingRevisionId.Value)
-                ?? throw new KeyNotFoundException($"找不到范围申请记录 #{pendingRevisionId.Value}。")
-            : allRevisions.LastOrDefault(r => r.Status == Enum_ScopeRevisionStatus.Pending);
-
-        if (targetPending is null)
-        {
-            throw new InvalidOperationException($"工单 #{taskId} 当前没有待处理的扩范围申请。");
-        }
-
-        if (targetPending.Status != Enum_ScopeRevisionStatus.Pending)
-        {
-            throw new InvalidOperationException($"范围记录 #{targetPending.Id} 当前状态为 {targetPending.Status}，不可驳回。");
-        }
-
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string trimmedReason = reason.Trim();
+        TaskScopeRevision targetPending = null!;
         _taskRepository.ExecuteInTransaction(() =>
         {
-            targetPending.ApprovedBy = string.IsNullOrWhiteSpace(rejectedBy) ? "user" : rejectedBy.Trim();
-            targetPending.ApprovalSource = rejectionSource;
-            targetPending.ApprovalText = trimmedReason;
-            targetPending.Status = Enum_ScopeRevisionStatus.Rejected;
-            _govRepository.UpdateScopeRevision(targetPending);
+            TaskItem task = _taskRepository.GetTask(taskId)
+                ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+            IReadOnlyList<TaskScopeRevision> allRevisions = _govRepository.GetScopeRevisions(taskId);
+            TaskScopeRevision? found = pendingRevisionId.HasValue && pendingRevisionId.Value > 0
+                ? allRevisions.FirstOrDefault(r => r.Id == pendingRevisionId.Value)
+                    ?? throw new KeyNotFoundException($"找不到范围申请记录 #{pendingRevisionId.Value}。")
+                : allRevisions.LastOrDefault(r => r.Status == Enum_ScopeRevisionStatus.Pending);
+
+            if (found is null)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前没有待处理的扩范围申请。");
+            }
+
+            if (found.Status != Enum_ScopeRevisionStatus.Pending)
+            {
+                throw new InvalidOperationException($"范围记录 #{found.Id} 当前状态为 {found.Status}，不可驳回。");
+            }
+
+            found.ApprovedBy = string.IsNullOrWhiteSpace(rejectedBy) ? "user" : rejectedBy.Trim();
+            found.ApprovalSource = rejectionSource;
+            found.ApprovalText = trimmedReason;
+            found.Status = Enum_ScopeRevisionStatus.Rejected;
+            _govRepository.UpdateScopeRevision(found);
+            targetPending = found;
 
             task.UpdatedAtUtc = now;
             _taskRepository.UpdateTask(task);
@@ -1451,6 +1441,270 @@ public sealed class TaskGovernanceService
                 excludedViolations: hits,
                 suggestedActions: suggestedActions);
         }
+    }
+
+    public TaskScaleWaiver GrantScaleWaiver(
+        long taskId,
+        string reason,
+        string grantedBy,
+        string? candidateFingerprint = null,
+        int? maxAddedTestMethods = null,
+        int? maxAddedTestLines = null,
+        int? maxTotalAddedTestFiles = null,
+        bool allowUnbounded = false,
+        string approvalSource = "user:ui",
+        long? callerFromTaskId = null)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            throw new ArgumentException("授予测试规模豁免必须提供明确理由（reason）。", nameof(reason));
+        }
+
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
+
+        if (maxAddedTestMethods is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxAddedTestMethods), "豁免上限 maxAddedTestMethods 必须为正整数。");
+        }
+
+        if (maxAddedTestLines is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxAddedTestLines), "豁免上限 maxAddedTestLines 必须为正整数。");
+        }
+
+        if (maxTotalAddedTestFiles is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxTotalAddedTestFiles), "豁免上限 maxTotalAddedTestFiles 必须为正整数。");
+        }
+
+        if (!allowUnbounded && !maxAddedTestMethods.HasValue && !maxAddedTestLines.HasValue && !maxTotalAddedTestFiles.HasValue)
+        {
+            throw new ArgumentException("授予定量测试规模豁免须显式指定至少一项正整数上限（maxAddedTestMethods / maxAddedTestLines / maxTotalAddedTestFiles），或经看板 UI 明确传入 allowUnbounded=true。");
+        }
+
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        bool isUserChannel = string.Equals(approvalSource, "user:ui", StringComparison.OrdinalIgnoreCase);
+        if (!isUserChannel)
+        {
+            if (callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
+            {
+                throw new InvalidOperationException("不允许施工工单自批测试体量豁免（fromTaskId 不得等于目标 taskId）。");
+            }
+
+            bool hasParentAuth = task.ParentTaskId.HasValue
+                && callerFromTaskId.HasValue
+                && callerFromTaskId.Value > 0
+                && callerFromTaskId.Value == task.ParentTaskId.Value;
+            bool allowSelf = _config.VerifyScalePolicy?.AllowAgentSelfWaiver == true;
+            if (!hasParentAuth && !allowSelf)
+            {
+                throw new InvalidOperationException(task.ParentTaskId.HasValue
+                    ? "未开启 AllowAgentSelfWaiver 时，通过 MCP 授予测试体量豁免必须由父单提供 fromTaskId（父工单编号），或经看板 UI 人工授权（user:ui）。"
+                    : "独立工单在未开启 AllowAgentSelfWaiver 时不支持 MCP 自批或代批豁免，请经看板 UI 人工授权（user:ui）。");
+            }
+
+            if (allowUnbounded)
+            {
+                throw new InvalidOperationException("仅看板 UI 人工渠道（user:ui）可授予无上限（allowUnbounded=true）豁免；Agent/MCP 渠道须指定具体数值上限。");
+            }
+        }
+
+        TaskScaleWaiver waiver = new()
+        {
+            TaskId = task.Id,
+            CandidateFingerprint = string.IsNullOrWhiteSpace(candidateFingerprint) ? null : candidateFingerprint.Trim(),
+            MaxAddedTestMethods = maxAddedTestMethods,
+            MaxAddedTestLines = maxAddedTestLines,
+            MaxTotalAddedTestFiles = maxTotalAddedTestFiles,
+            AllowUnbounded = isUserChannel && allowUnbounded,
+            Reason = reason.Trim(),
+            GrantedBy = isUserChannel ? "user" : (string.IsNullOrWhiteSpace(grantedBy) ? "agent:mcp" : grantedBy.Trim()),
+            GrantedAtUtc = DateTimeOffset.UtcNow
+        };
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            _govRepository.InsertScaleWaiver(waiver);
+            _taskRepository.AppendEvent(
+                task.Id,
+                Enum_EventKind.SystemNotice,
+                $"已登记测试规模阈值豁免 #{waiver.Id}（方法上限={(maxAddedTestMethods?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}，行数上限={(maxAddedTestLines?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}，文件上限={(maxTotalAddedTestFiles?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}）：{waiver.Reason}",
+                $"WaiverId={waiver.Id}; GrantedBy={waiver.GrantedBy}; Source={approvalSource}");
+        });
+        _notifier.NotifyChanged($"task_governance:{taskId}");
+        return waiver;
+    }
+
+    public TaskScaleWaiver? GetActiveScaleWaiver(long taskId, string? candidateFingerprint)
+    {
+        IReadOnlyList<TaskScaleWaiver> waivers = _govRepository.GetScaleWaivers(taskId);
+        foreach (TaskScaleWaiver waiver in waivers)
+        {
+            if (string.IsNullOrWhiteSpace(waiver.CandidateFingerprint) ||
+                (!string.IsNullOrWhiteSpace(candidateFingerprint) &&
+                 string.Equals(waiver.CandidateFingerprint, candidateFingerprint, StringComparison.OrdinalIgnoreCase)))
+            {
+                return waiver;
+            }
+        }
+        return null;
+    }
+
+    private (TaskScopeRevision Revision, bool AutoApproved, IReadOnlyList<string> NewlyAddedPaths) ApplyAutoApprovedExpand(
+        TaskItem task,
+        List<string> normalizedNew,
+        string reason,
+        string approvedBy,
+        string approvalSource,
+        DateTimeOffset now)
+    {
+        TaskScopeRevision approved = null!;
+        List<string> addedPaths = [];
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, normalizedNew, out addedPaths);
+            int nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
+            task.AllowedScopes = cumulative;
+            task.CurrentScopeRevision = nextRev;
+            task.UpdatedAtUtc = now;
+            _taskRepository.UpdateTask(task);
+
+            approved = new TaskScopeRevision
+            {
+                TaskId = task.Id,
+                Revision = nextRev,
+                PlanVersionId = _govRepository.GetLatestPlanVersion(task.Id)?.Id,
+                AddedPaths = addedPaths.Count > 0 ? addedPaths : normalizedNew,
+                CumulativePaths = cumulative,
+                ApprovedBy = approvedBy,
+                ApprovalSource = approvalSource,
+                ApprovalText = reason.Trim(),
+                Reason = reason.Trim(),
+                Status = Enum_ScopeRevisionStatus.Approved,
+                CreatedAtUtc = now
+            };
+            _govRepository.InsertScopeRevision(approved);
+            _taskRepository.AppendEvent(
+                task.Id,
+                Enum_EventKind.ScopeUpdated,
+                $"已自动批准扩范围（{approvalSource}）至 Rev.{nextRev}（新增 {approved.AddedPaths.Count} 项）：{reason.Trim()}",
+                string.Join(", ", approved.AddedPaths));
+        });
+
+        _notifier.NotifyChanged($"task_scope_updated:{task.Id}");
+        return (approved, true, addedPaths);
+    }
+
+    private static readonly HashSet<string> AllowedAutoExpandTestExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".cs", ".fs", ".vb",
+        ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+        ".py", ".go", ".rs", ".java", ".kt", ".kts",
+        ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp"
+    };
+
+    private bool IsEligibleForGuardedTestAutoExpand(TaskItem task, IReadOnlyList<string> normalizedNew)
+    {
+        if (normalizedNew.Count is < 1 or > 5)
+        {
+            return false;
+        }
+
+        IReadOnlyList<string> patterns = _config.GuardedTestAutoExpandPatterns is { Count: > 0 }
+            ? _config.GuardedTestAutoExpandPatterns
+            : ["Tests/**", "**/*Tests.cs", "**/*Test.cs", "**/*.test.*", "**/*.spec.*"];
+        ScopePathMatcher.ScopeRuleSet testRules = ScopePathMatcher.Compile(patterns);
+        if (testRules.IsEmpty)
+        {
+            return false;
+        }
+
+        foreach (string rawPath in normalizedNew)
+        {
+            string norm = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: true);
+            if (string.IsNullOrWhiteSpace(norm) ||
+                norm.EndsWith('/') ||
+                norm.Contains('*') ||
+                norm.Contains('?') ||
+                norm.Contains('[') ||
+                norm.Contains("..", StringComparison.Ordinal) ||
+                !Path.HasExtension(norm))
+            {
+                return false;
+            }
+
+            if (IsDisallowedAutoExpandConfigOrBuildFile(norm) ||
+                !IsAllowedAutoExpandTestSourceFile(norm) ||
+                IsExistingDirectoryInWorkspace(_config.RepositoryRoot, norm) ||
+                IsExistingDirectoryInWorkspace(task.WorktreePath, norm) ||
+                !testRules.IsMatch(norm))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsAllowedAutoExpandTestSourceFile(string normalizedPath)
+    {
+        string ext = Path.GetExtension(Path.GetFileName(normalizedPath));
+        return !string.IsNullOrEmpty(ext) && AllowedAutoExpandTestExtensions.Contains(ext);
+    }
+
+    private static bool IsExistingDirectoryInWorkspace(string? rootPath, string normalizedRelativePath)
+    {
+        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullRoot = Path.GetFullPath(rootPath);
+            string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            string fullTarget = Path.GetFullPath(Path.Combine(fullRoot, normalizedRelativePath.Replace('/', Path.DirectorySeparatorChar)));
+            StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return fullTarget.StartsWith(rootPrefix, cmp) && Directory.Exists(fullTarget);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsDisallowedAutoExpandConfigOrBuildFile(string normalizedPath)
+    {
+        string fileName = Path.GetFileName(normalizedPath);
+        if (string.Equals(fileName, "Dockerfile", StringComparison.OrdinalIgnoreCase) ||
+            fileName.StartsWith("Directory.Build.", StringComparison.OrdinalIgnoreCase) ||
+            fileName.StartsWith("Directory.Packages.", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string ext = Path.GetExtension(fileName);
+        return ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".fsproj", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".vbproj", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".vcxproj", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".sln", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".slnx", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".runsettings", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".toml", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".ini", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".props", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".targets", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".json", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".yml", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".yaml", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".sh", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".config", StringComparison.OrdinalIgnoreCase);
     }
 
     private static List<string> MergeCumulativePaths(

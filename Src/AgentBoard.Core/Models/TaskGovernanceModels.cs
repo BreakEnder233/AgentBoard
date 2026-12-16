@@ -48,3 +48,17 @@ public sealed class TaskGovernanceDetail
     public bool ParentAuditSatisfied { get; set; }
     public bool ParentAuditStale { get; set; }
 }
+
+public sealed class TaskScaleWaiver
+{
+    public long Id { get; set; }
+    public long TaskId { get; set; }
+    public string? CandidateFingerprint { get; set; }
+    public int? MaxAddedTestMethods { get; set; }
+    public int? MaxAddedTestLines { get; set; }
+    public int? MaxTotalAddedTestFiles { get; set; }
+    public bool AllowUnbounded { get; set; }
+    public string Reason { get; set; } = string.Empty;
+    public string GrantedBy { get; set; } = "user";
+    public DateTimeOffset GrantedAtUtc { get; set; }
+}

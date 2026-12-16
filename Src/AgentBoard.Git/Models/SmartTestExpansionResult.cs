@@ -15,6 +15,7 @@ public sealed class SmartTestExpansionResult
     public bool UsedAutoPreset { get; init; }
     public string? AutoPresetId { get; init; }
     public bool TriggeredFullFallback { get; init; }
+    public IReadOnlyList<string> FallbackTriggerPaths { get; init; } = [];
     public bool IsFullSuiteRun { get; init; }
     public bool ContainsSmartToken { get; init; }
     public string? ConfigSourcePath { get; init; }

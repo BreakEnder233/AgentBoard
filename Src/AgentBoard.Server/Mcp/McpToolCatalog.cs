@@ -997,7 +997,8 @@ public static class McpToolCatalog
                         verifyPreset = new { type = "string", description = "default/affected/fast/docs-only" },
                         filter = new { type = "string" },
                         testTarget = new { type = "string" },
-                        skipConflictPrecheck = new { type = "boolean" }
+                        skipConflictPrecheck = new { type = "boolean" },
+                        fastSlot = new { type = "boolean", description = "Filtered快速开发模式：提升优先级并在空闲期允许+1并发快速通道" }
                     }
                 }
             },
@@ -1054,9 +1055,13 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "record_parent_audit", "export_report" } },
+                        action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "record_parent_audit", "export_report", "grant_scale_waiver" } },
                         paths = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
                         reason = new { type = "string" },
+                        maxAddedTestMethods = new { type = "integer" },
+                        maxAddedTestLines = new { type = "integer" },
+                        maxTotalAddedTestFiles = new { type = "integer" },
+                        allowUnbounded = new { type = "boolean" },
                         pendingRevisionId = new { type = "integer" },
                         approvalText = new { type = "string" },
                         fromTaskId = new { type = "integer" },
