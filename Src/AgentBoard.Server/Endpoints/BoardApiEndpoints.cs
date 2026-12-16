@@ -6,8 +6,10 @@ using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Endpoints.Requests;
+using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Endpoints;
@@ -659,6 +661,75 @@ public static class BoardApiEndpoints
                     latestVerifyStatus);
                 return Results.Ok(summary);
             }).ConfigureAwait(false));
+
+        app.MapGet("/api/knowledge/search", (
+            string? q,
+            string? query,
+            string? sourceKind,
+            int? limit,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                string searchQuery = !string.IsNullOrWhiteSpace(query) ? query : (q ?? string.Empty);
+                return Results.Ok(ctx.KnowledgeService.Search(searchQuery, sourceKind, limit ?? 15));
+            }));
+
+        app.MapGet("/api/knowledge/lessons", (
+            string? category,
+            int? limit,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                IReadOnlyList<RepoLesson> lessons = ctx.KnowledgeService.ListLessons(category, limit ?? 50);
+                return Results.Ok(new { count = lessons.Count, lessons });
+            }));
+
+        app.MapPost("/api/knowledge/lessons", (
+            RecordRepoLessonRequest request,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                RepoLesson lesson = ctx.KnowledgeService.RecordLesson(request);
+                return Results.Ok(new { lesson });
+            }));
+
+        app.MapGet("/api/analytics/ledger", (
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                IQueryCollection q = httpContext.Request.Query;
+                DateTimeOffset? fromUtc = DateTimeOffset.TryParse(q["fromUtc"].FirstOrDefault(), out DateTimeOffset f) ? f : null;
+                DateTimeOffset? toUtc = DateTimeOffset.TryParse(q["toUtc"].FirstOrDefault(), out DateTimeOffset t) ? t : null;
+                long? taskId = long.TryParse(q["taskId"].FirstOrDefault(), out long tid) ? tid : null;
+                return Results.Ok(ctx.TaskLedgerService.BuildAnalyticsReport(fromUtc, toUtc, taskId));
+            }));
+
+        app.MapPost("/api/maintenance/compact", (
+            double? minFreelistRatio,
+            HttpContext httpContext,
+            BoardRepositoryManager repoManager) =>
+            ExecuteSafe(() =>
+            {
+                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                BoardLogCleanupResult logCleanup = ctx.LogStore.RunRetentionCleanup();
+                int prunedFlaky = ctx.TestQueueStateRepository.PruneNeverFailedFlakyRecords();
+                SqliteCompactionResult? dbCompaction = (ctx.TaskRepository as SqliteTaskRepository)?.RunMaintenanceCompaction(
+                    minFreelistRatio ?? 0.20);
+                return Results.Ok(new
+                {
+                    logCleanup,
+                    prunedFlakyRecords = prunedFlaky,
+                    dbCompaction
+                });
+            }));
 
         app.MapPost(ServerConsts.ROUTE_ANTIGRAVITY_HANDSHAKE, (
             AntigravityHandshakeRequest request,

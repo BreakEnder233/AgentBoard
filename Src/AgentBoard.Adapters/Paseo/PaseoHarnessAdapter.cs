@@ -279,6 +279,36 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         return ParseInspectStatus(sessionId, result.StdOut);
     }
 
+    public async Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (!_cliRunner.IsCliInstalled || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        try
+        {
+            PaseoCliResult result = await _cliRunner
+                .RunAsync(["inspect", sessionId.Trim(), "--json"], workingDirectory: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.StdOut))
+            {
+                return null;
+            }
+
+            return TryParseUsageFromInspectJson(sessionId.Trim(), result.StdOut);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static AdapterSessionUsage? TryParseUsageFromInspectJson(string sessionId, string rawJson)
+    {
+        return AdapterUsageParser.TryParseFromJsonString(sessionId, AdapterConsts.ADAPTER_PASEO, rawJson, "paseo:inspect");
+    }
+
     public async Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
     {
         if (!_cliRunner.IsCliInstalled || string.IsNullOrWhiteSpace(sessionId))

@@ -22,5 +22,6 @@ public interface ITestQueueStateRepository
     TestRunProfileSummary? LoadTestRunProfile(string runId) => null;
     IReadOnlyList<TestRunProfileSummary> LoadRecentTestRunProfiles(int limit) => [];
     void UpsertFlakyRecords(IReadOnlyList<TestFlakyRecord> records) { }
-    IReadOnlyList<TestFlakyRecord> LoadFlakyRecords(int limit) => [];
+    IReadOnlyList<TestFlakyRecord> LoadFlakyRecords(int limit = 0) => [];
+    int PruneNeverFailedFlakyRecords() => 0;
 }

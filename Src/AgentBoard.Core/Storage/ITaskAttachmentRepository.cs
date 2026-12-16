@@ -15,4 +15,5 @@ public interface ITaskAttachmentRepository
     bool UpdateOwner(string attachmentId, long? taskId, long? messageId, Enum_AttachmentOwnerKind ownerKind);
     bool UpdateAttachmentStorageAndContent(TaskAttachment attachment);
     bool DeleteAttachment(string attachmentId);
+    int CountBySha256(string sha256);
 }

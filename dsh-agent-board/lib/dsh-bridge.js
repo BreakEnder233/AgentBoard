@@ -576,11 +576,64 @@ export function createDshBridge(ctx, options = {}) {
     return { accepted: true, sessionId: id };
   }
 
+  /**
+   * 尝试读取会话的 Token/费用用量（若底层 DSH 暂不暴露用量则返回 supported: false 优雅降级）。
+   * @param {string} sessionId
+   */
+  async function getSessionUsage(sessionId) {
+    const controller = requireSessionController();
+    const id = String(sessionId || '').trim();
+    if (!id) {
+      const err = new Error('缺少 sessionId');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let rawUsage = null;
+    if (typeof controller.getUsage === 'function') {
+      rawUsage = await controller.getUsage({ sessionId: id });
+    }
+
+    let state = null;
+    if (!rawUsage) {
+      try {
+        state = await readSessionState(controller, id);
+        rawUsage = state?.usage || state?.tokenUsage || state?.metrics || null;
+      } catch (err) {
+        if (isSessionNotFoundError(err)) {
+          const notFound = new Error(`会话不存在：${id}`);
+          notFound.statusCode = 404;
+          throw notFound;
+        }
+      }
+    }
+
+    const inputTokens = Number(rawUsage?.inputTokens ?? rawUsage?.input_tokens ?? rawUsage?.promptTokens ?? 0) || 0;
+    const outputTokens = Number(rawUsage?.outputTokens ?? rawUsage?.output_tokens ?? rawUsage?.completionTokens ?? 0) || 0;
+    const cachedTokens = Number(rawUsage?.cachedTokens ?? rawUsage?.cached_tokens ?? rawUsage?.cacheReadInputTokens ?? 0) || 0;
+    const estimatedCostUsd = Number(rawUsage?.estimatedCostUsd ?? rawUsage?.costUsd ?? rawUsage?.totalCostUsd ?? 0) || 0;
+    const durationMs = Number(rawUsage?.durationMs ?? rawUsage?.duration_ms ?? 0) || 0;
+    const model = String(rawUsage?.model || state?.model || '').trim();
+    const hasUsage = inputTokens > 0 || outputTokens > 0 || cachedTokens > 0 || estimatedCostUsd > 0;
+
+    return {
+      supported: hasUsage,
+      sessionId: id,
+      model,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      estimatedCostUsd,
+      durationMs,
+    };
+  }
+
   return {
     listModels,
     createSession,
     sendPromptToSession,
     getSessionStatus,
+    getSessionUsage,
     cancelSession,
     archiveSession,
     listTaskSessions,

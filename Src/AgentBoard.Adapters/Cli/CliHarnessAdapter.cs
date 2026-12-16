@@ -9,10 +9,14 @@ namespace AgentBoard.Adapters.Cli;
 
 public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnessAdapter
 {
+    private const int MAX_CLI_STDOUT_CAPTURE_BYTES = 32 * 1024;
+    private const int MAX_CLI_USAGE_CACHE_ENTRIES = 500;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly CliHarnessProfile _profile;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AdapterSessionUsage> _sessionUsage = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _stdoutDrainTasks = new(StringComparer.Ordinal);
     private readonly string _fallbackWorkingDir;
     private readonly Lock _modelsLock = new();
     private IReadOnlyList<AdapterModelOption> _cachedDiscoveredModels = [];
@@ -133,7 +137,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             WorkingDirectory = workingDir,
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardInput = useStdin
+            RedirectStandardInput = useStdin,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
         };
 
         foreach (string template in templates)
@@ -146,6 +152,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         process.Start();
         _runningProcesses[sessionId] = process;
         _sessionWorkingDirs[sessionId] = workingDir;
+        TrackStdoutDrain(sessionId, process);
 
         if (useStdin)
         {
@@ -210,7 +217,9 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 WorkingDirectory = workingDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                RedirectStandardInput = useStdin
+                RedirectStandardInput = useStdin,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
             };
 
             foreach (string template in templates)
@@ -226,6 +235,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             }
 
             _runningProcesses[trimmedId] = process;
+            TrackStdoutDrain(trimmedId, process);
 
             if (useStdin)
             {
@@ -249,7 +259,16 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     {
         if (_runningProcesses.TryGetValue(sessionId, out Process? process))
         {
-            Enum_SessionRunState state = process.HasExited ? Enum_SessionRunState.Exited : Enum_SessionRunState.Running;
+            Enum_SessionRunState state;
+            try
+            {
+                state = process.HasExited ? Enum_SessionRunState.Exited : Enum_SessionRunState.Running;
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                state = Enum_SessionRunState.Exited;
+            }
+
             return Task.FromResult(new AdapterSessionStatus
             {
                 RunState = state,
@@ -283,6 +302,153 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         return Task.FromResult(false);
+    }
+
+    public async Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        string key = sessionId.Trim();
+        if (_stdoutDrainTasks.TryGetValue(key, out Task? drainTask) && !drainTask.IsCompleted)
+        {
+            try
+            {
+                await drainTask.WaitAsync(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 进程尚未完全关闭 stdout 时降级读取已有用量或返回 null。
+            }
+        }
+
+        return _sessionUsage.TryGetValue(key, out AdapterSessionUsage? usage) ? usage : null;
+    }
+
+    internal void TryRecordSessionUsage(string sessionId, AdapterSessionUsage usage)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || usage is null)
+        {
+            return;
+        }
+
+        if (_sessionUsage.Count >= MAX_CLI_USAGE_CACHE_ENTRIES && !_sessionUsage.ContainsKey(sessionId))
+        {
+            foreach (string staleKey in _sessionUsage.Keys.Take(MAX_CLI_USAGE_CACHE_ENTRIES / 2))
+            {
+                _sessionUsage.TryRemove(staleKey, out _);
+                _stdoutDrainTasks.TryRemove(staleKey, out _);
+            }
+        }
+
+        _sessionUsage.AddOrUpdate(
+            sessionId,
+            usage,
+            (_, existing) => new AdapterSessionUsage
+            {
+                SessionId = sessionId,
+                AdapterName = !string.IsNullOrWhiteSpace(usage.AdapterName) ? usage.AdapterName : existing.AdapterName,
+                Model = !string.IsNullOrWhiteSpace(usage.Model) ? usage.Model : existing.Model,
+                InputTokens = existing.InputTokens + usage.InputTokens,
+                OutputTokens = existing.OutputTokens + usage.OutputTokens,
+                CachedTokens = existing.CachedTokens + usage.CachedTokens,
+                EstimatedCostUsd = existing.EstimatedCostUsd + usage.EstimatedCostUsd,
+                DurationMs = existing.DurationMs + usage.DurationMs,
+                Source = usage.Source
+            });
+    }
+
+    internal static AdapterSessionUsage? TryParseCliUsageOutput(string adapterName, string sessionId, string? outputText)
+    {
+        return AdapterUsageParser.TryParseFromCliOutput(adapterName, sessionId, outputText);
+    }
+
+    private void TrackStdoutDrain(string sessionId, Process process)
+    {
+        Task drainTask = DrainStdoutForUsageAsync(process, _profile.Name, sessionId);
+        _stdoutDrainTasks[sessionId] = drainTask;
+    }
+
+    private async Task DrainStdoutForUsageAsync(Process process, string adapterName, string sessionId)
+    {
+        try
+        {
+            Task<string?> stdoutTask = ReadTailTextAsync(process.StandardOutput.BaseStream);
+            Task<string?> stderrTask = ReadTailTextAsync(process.StandardError.BaseStream);
+            string?[] texts = await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+
+            AdapterSessionUsage? parsed = TryParseCliUsageOutput(adapterName, sessionId, texts[0])
+                ?? TryParseCliUsageOutput(adapterName, sessionId, texts[1]);
+            if (parsed is not null)
+            {
+                TryRecordSessionUsage(sessionId, parsed);
+            }
+        }
+        catch
+        {
+            // 忽略子进程强杀或流关闭异常，绝不向外抛错。
+        }
+        finally
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    using CancellationTokenSource exitCts = new(TimeSpan.FromSeconds(1));
+                    await process.WaitForExitAsync(exitCts.Token).ConfigureAwait(false);
+                }
+
+                if (process.HasExited)
+                {
+                    _runningProcesses.TryRemove(new KeyValuePair<string, Process>(sessionId, process));
+                    process.Dispose();
+                }
+            }
+            catch
+            {
+                // 进程可能仍被子句柄占用或已被异步释放，留待后续自然回收。
+            }
+        }
+    }
+
+    private static async Task<string?> ReadTailTextAsync(Stream stream)
+    {
+        byte[] buffer = new byte[4096];
+        using MemoryStream tailStream = new();
+
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, CancellationToken.None).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            tailStream.Write(buffer, 0, read);
+            if (tailStream.Length > MAX_CLI_STDOUT_CAPTURE_BYTES * 2)
+            {
+                byte[] raw = tailStream.GetBuffer();
+                int total = (int)tailStream.Length;
+                int start = Math.Max(0, total - MAX_CLI_STDOUT_CAPTURE_BYTES);
+                byte[] trimmed = new byte[total - start];
+                Buffer.BlockCopy(raw, start, trimmed, 0, trimmed.Length);
+                tailStream.SetLength(0);
+                tailStream.Write(trimmed, 0, trimmed.Length);
+            }
+        }
+
+        if (tailStream.Length == 0)
+        {
+            return null;
+        }
+
+        byte[] finalBytes = tailStream.ToArray();
+        int offset = finalBytes.Length > MAX_CLI_STDOUT_CAPTURE_BYTES
+            ? finalBytes.Length - MAX_CLI_STDOUT_CAPTURE_BYTES
+            : 0;
+        return Utf8NoBom.GetString(finalBytes, offset, finalBytes.Length - offset);
     }
 
     public string BuildSessionOpenHint(string sessionId)

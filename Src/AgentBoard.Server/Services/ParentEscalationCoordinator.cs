@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
@@ -32,6 +33,7 @@ public sealed class ParentEscalationCoordinator
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskStorageService? _storageService;
     private readonly IVcsWorkspaceProvider? _vcsProvider;
+    private readonly TaskLedgerService? _ledgerService;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _recentDispatches = new(StringComparer.Ordinal);
 
     public ParentEscalationCoordinator(
@@ -43,7 +45,8 @@ public sealed class ParentEscalationCoordinator
         TaskMessageService? messageService = null,
         TaskGovernanceService? governanceService = null,
         TaskStorageService? storageService = null,
-        IVcsWorkspaceProvider? vcsProvider = null)
+        IVcsWorkspaceProvider? vcsProvider = null,
+        TaskLedgerService? ledgerService = null)
     {
         _ = wakeHub;
         _boardService = boardService;
@@ -54,6 +57,7 @@ public sealed class ParentEscalationCoordinator
         _governanceService = governanceService;
         _storageService = storageService;
         _vcsProvider = vcsProvider;
+        _ledgerService = ledgerService;
     }
 
     public void OnParentEscalationRaised(ParentEscalationEvent escalation)
@@ -464,6 +468,7 @@ public sealed class ParentEscalationCoordinator
         string prompt = BuildFastScopeArbiterPrompt(parent, parentDetail, childDetail.Task, escalation, outputJsonPath);
         string? launchedSessionId = null;
         AdapterSessionStatus? lastStatus = null;
+        Stopwatch arbiterStopwatch = Stopwatch.StartNew();
         int timeoutSeconds = Math.Max(1, _boardService.Config.FastScopeArbiterTimeoutSeconds);
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
@@ -535,6 +540,7 @@ public sealed class ParentEscalationCoordinator
         }
         finally
         {
+            arbiterStopwatch.Stop();
             if (!string.IsNullOrWhiteSpace(launchedSessionId))
             {
                 bool isTerminal = lastStatus?.RunState is Enum_SessionRunState.Idle
@@ -551,6 +557,17 @@ public sealed class ParentEscalationCoordinator
                         // 忽略终止清理异常
                     }
                 }
+
+                await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+                    _ledgerService,
+                    arbiterAdapter,
+                    _logger,
+                    parent.Id,
+                    launchedSessionId,
+                    string.IsNullOrWhiteSpace(arbiterModel) ? parent.Model : arbiterModel,
+                    "fast_scope_arbiter",
+                    arbiterStopwatch.ElapsedMilliseconds,
+                    CancellationToken.None).ConfigureAwait(false);
 
                 try
                 {

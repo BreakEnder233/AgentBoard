@@ -924,6 +924,47 @@ export interface TimelineReport {
   }>;
 }
 
+export interface TaskLedgerBucket {
+  key: string;
+  entryCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  durationMs: number;
+}
+
+export interface TaskLedgerTaskSummary {
+  taskId: number;
+  taskTitle: string;
+  entryCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  durationMs: number;
+}
+
+export interface TaskLedgerSummaryReport {
+  fromUtc?: string | null;
+  toUtc?: string | null;
+  filterTaskId?: number | null;
+  totalEntries: number;
+  distinctTaskCount: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalTokens: number;
+  totalEstimatedCostUsd: number;
+  totalDurationMs: number;
+  byModel: TaskLedgerBucket[];
+  byAdapter: TaskLedgerBucket[];
+  byPhase: TaskLedgerBucket[];
+  topTasks: TaskLedgerTaskSummary[];
+}
+
 export interface TaskCommitInspection {
   taskId: number;
   branchName?: string | null;

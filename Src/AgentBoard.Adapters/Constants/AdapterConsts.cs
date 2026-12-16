@@ -57,6 +57,7 @@ public static class AdapterConsts
     public const string REMOTE_BRIDGE_ADAPTER_NAME_PATTERN = "^[a-z0-9][a-z0-9-_]{1,47}$";
     public const string REMOTE_BRIDGE_PATH_HEALTH = "/health";
     public const string REMOTE_BRIDGE_PATH_SESSIONS = "/sessions";
+    public const string REMOTE_BRIDGE_PATH_SESSION_USAGE_SUFFIX = "/usage";
     public const string REMOTE_BRIDGE_MODEL_SOURCE = "remote-bridge";
 
     public const string DISPLAY_NAME_ANTIGRAVITY = "Antigravity";

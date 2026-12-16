@@ -68,6 +68,7 @@ public sealed class TaskAttachmentService
     private readonly ITaskRepository _taskRepository;
     private readonly BoardProjectConfig _config;
     private readonly BoardChangeNotifier _notifier;
+    private readonly ContentAddressedBlobStore _casBlobStore;
     private readonly string _attachmentsRoot;
     private readonly string _taskStorageRoot;
 
@@ -81,12 +82,14 @@ public sealed class TaskAttachmentService
         _taskRepository = taskRepository;
         _config = config;
         _notifier = notifier;
+        _casBlobStore = new ContentAddressedBlobStore(config);
         _attachmentsRoot = config.ResolveAttachmentsRootPath();
         _taskStorageRoot = config.ResolveTaskStorageRootPath();
     }
 
     public string AttachmentsRootPath => _attachmentsRoot;
     public string TaskStorageRootPath => _taskStorageRoot;
+    public string BlobsRootPath => _casBlobStore.BlobsRootPath;
 
     public TaskAttachment UploadFromBytes(
         string fileName,
@@ -183,30 +186,38 @@ public sealed class TaskAttachmentService
             Directory.CreateDirectory(targetDir);
         }
         EnsurePathWithinManagedRoots(fullStoragePath);
-        File.WriteAllBytes(fullStoragePath, data);
-
         string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        string? previousSha256 = existingSamePath?.Sha256;
         string? normalizedCaption = NormalizeCaption(caption);
 
         if (existingSamePath is not null)
         {
-            existingSamePath.FileName = displayFileName;
-            existingSamePath.MimeType = resolvedMime;
-            existingSamePath.SizeBytes = data.LongLength;
-            existingSamePath.IsImage = isImage;
-            existingSamePath.StoragePath = fullStoragePath.Replace('\\', '/');
-            existingSamePath.RelativePath = normalizedRelativePath;
-            if (!string.IsNullOrWhiteSpace(sourcePath))
+            _casBlobStore.ExecuteLockedForSha(sha256, () =>
             {
-                existingSamePath.SourcePath = sourcePath.Trim().Replace('\\', '/');
-            }
-            existingSamePath.Sha256 = sha256;
-            if (caption is not null)
+                _casBlobStore.WriteFileWithCas(fullStoragePath, data, sha256, allowHardLink: true);
+                existingSamePath.FileName = displayFileName;
+                existingSamePath.MimeType = resolvedMime;
+                existingSamePath.SizeBytes = data.LongLength;
+                existingSamePath.IsImage = isImage;
+                existingSamePath.StoragePath = fullStoragePath.Replace('\\', '/');
+                existingSamePath.RelativePath = normalizedRelativePath;
+                if (!string.IsNullOrWhiteSpace(sourcePath))
+                {
+                    existingSamePath.SourcePath = sourcePath.Trim().Replace('\\', '/');
+                }
+                existingSamePath.Sha256 = sha256;
+                if (caption is not null)
+                {
+                    existingSamePath.Caption = normalizedCaption;
+                }
+                existingSamePath.UpdatedAtUtc = now;
+                _attachmentRepository.UpdateAttachmentStorageAndContent(existingSamePath);
+            });
+            if (!string.IsNullOrWhiteSpace(previousSha256) &&
+                !string.Equals(previousSha256, sha256, StringComparison.OrdinalIgnoreCase))
             {
-                existingSamePath.Caption = normalizedCaption;
+                TryGarbageCollectBlobIfUnreferenced(previousSha256);
             }
-            existingSamePath.UpdatedAtUtc = now;
-            _attachmentRepository.UpdateAttachmentStorageAndContent(existingSamePath);
             if (taskId.HasValue)
             {
                 _notifier.NotifyChanged($"task_attachment:{taskId.Value}");
@@ -215,9 +226,9 @@ public sealed class TaskAttachmentService
         }
 
         string attachmentId = GenerateAttachmentId();
-        return PersistAttachmentRecord(
+        return PersistNewAttachmentWithLock(
             attachmentId, taskId, messageId, ownerKind, displayFileName, resolvedMime, isImage,
-            fullStoragePath, normalizedRelativePath, sourcePath, sha256, normalizedCaption, data.LongLength, now);
+            fullStoragePath, normalizedRelativePath, sourcePath, sha256, normalizedCaption, data, now);
     }
 
     private TaskAttachment PersistNewAttachment(
@@ -235,15 +246,14 @@ public sealed class TaskAttachmentService
         byte[] data,
         DateTimeOffset now)
     {
-        File.WriteAllBytes(fullStoragePath, data);
         string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
         string? normalizedCaption = NormalizeCaption(caption);
-        return PersistAttachmentRecord(
+        return PersistNewAttachmentWithLock(
             attachmentId, taskId, messageId, ownerKind, displayFileName, resolvedMime, isImage,
-            fullStoragePath, normalizedRelativePath, sourcePath, sha256, normalizedCaption, data.LongLength, now);
+            fullStoragePath, normalizedRelativePath, sourcePath, sha256, normalizedCaption, data, now);
     }
 
-    private TaskAttachment PersistAttachmentRecord(
+    private TaskAttachment PersistNewAttachmentWithLock(
         string attachmentId,
         long? taskId,
         long? messageId,
@@ -256,7 +266,7 @@ public sealed class TaskAttachmentService
         string? sourcePath,
         string sha256,
         string? normalizedCaption,
-        long sizeBytes,
+        byte[] data,
         DateTimeOffset now)
     {
         TaskAttachment attachment = new()
@@ -267,7 +277,7 @@ public sealed class TaskAttachmentService
             OwnerKind = ownerKind,
             FileName = displayFileName,
             MimeType = resolvedMime,
-            SizeBytes = sizeBytes,
+            SizeBytes = data.LongLength,
             IsImage = isImage,
             StoragePath = fullStoragePath.Replace('\\', '/'),
             RelativePath = normalizedRelativePath,
@@ -278,15 +288,20 @@ public sealed class TaskAttachmentService
             UpdatedAtUtc = now
         };
 
-        try
+        _casBlobStore.ExecuteLockedForSha(sha256, () =>
         {
-            _attachmentRepository.InsertAttachment(attachment);
-        }
-        catch
-        {
-            TryDeleteDiskFile(fullStoragePath);
-            throw;
-        }
+            _casBlobStore.WriteFileWithCas(fullStoragePath, data, sha256, allowHardLink: true);
+            try
+            {
+                _attachmentRepository.InsertAttachment(attachment);
+            }
+            catch
+            {
+                TryDeleteDiskFile(fullStoragePath);
+                _casBlobStore.TryGarbageCollectBlob(sha256, sha => _attachmentRepository.CountBySha256(sha) > 0);
+                throw;
+            }
+        });
 
         if (taskId.HasValue)
         {
@@ -681,6 +696,27 @@ public sealed class TaskAttachmentService
         return (attachment, bytes);
     }
 
+    internal void WriteManagedFileBytes(string fullPath, byte[] data, string sha256, bool allowHardLink = true)
+    {
+        EnsurePathWithinManagedRoots(fullPath);
+        _casBlobStore.WriteFileWithCas(fullPath, data, sha256, allowHardLink);
+    }
+
+    internal T ExecuteLockedForSha<T>(string? sha256, Func<T> action)
+    {
+        return _casBlobStore.ExecuteLockedForSha(sha256, action);
+    }
+
+    internal void ExecuteLockedForSha(string? sha256, Action action)
+    {
+        _casBlobStore.ExecuteLockedForSha(sha256, action);
+    }
+
+    internal void TryGarbageCollectBlobIfUnreferenced(string? sha256)
+    {
+        _casBlobStore.TryGarbageCollectBlob(sha256, sha => _attachmentRepository.CountBySha256(sha) > 0);
+    }
+
     public TaskAttachment UpsertTaskFileRecord(
         long taskId,
         string normalizedRelativePath,
@@ -755,9 +791,13 @@ public sealed class TaskAttachmentService
         }
 
         bool removed = _attachmentRepository.DeleteAttachment(existing.Id);
-        if (removed && notify)
+        if (removed)
         {
-            _notifier.NotifyChanged($"task_attachment_deleted:{taskId}");
+            TryGarbageCollectBlobIfUnreferenced(existing.Sha256);
+            if (notify)
+            {
+                _notifier.NotifyChanged($"task_attachment_deleted:{taskId}");
+            }
         }
         return removed;
     }
@@ -787,6 +827,7 @@ public sealed class TaskAttachmentService
         }
 
         TryDeleteDiskFile(existing.StoragePath);
+        TryGarbageCollectBlobIfUnreferenced(existing.Sha256);
 
         if (notify && existing.TaskId.HasValue)
         {
@@ -904,7 +945,7 @@ public sealed class TaskAttachmentService
             EnsurePathWithinManagedRoots(fullPath);
             if (File.Exists(fullPath))
             {
-                File.Delete(fullPath);
+                ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
             }
         }
         catch

@@ -258,6 +258,23 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
         }
     }
 
+    public int CountBySha256(string sha256)
+    {
+        if (string.IsNullOrWhiteSpace(sha256))
+        {
+            return 0;
+        }
+
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(1) FROM TaskAttachments WHERE Sha256 = $sha256 COLLATE NOCASE;";
+            command.Parameters.AddWithValue("$sha256", sha256.Trim());
+            return Convert.ToInt32(command.ExecuteScalar() ?? 0);
+        }
+    }
+
     private static TaskAttachment ReadAttachment(SqliteDataReader reader)
     {
         return new TaskAttachment

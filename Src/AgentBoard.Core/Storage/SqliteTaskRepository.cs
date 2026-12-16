@@ -26,6 +26,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
     private SqliteConnection? _activeTransactionConnection;
     private SqliteTransaction? _activeTransaction;
 
+    public bool IsFts5Supported { get; private set; }
+
     public SqliteTaskRepository(string databasePath)
     {
         _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
@@ -361,6 +363,43 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                     FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS FileManifestBlobs (
+                    Sha256 TEXT PRIMARY KEY,
+                    CompressedPayload BLOB NOT NULL,
+                    RawByteLength INTEGER NOT NULL,
+                    CreatedAtUtc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS RepoLessons (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Category TEXT NOT NULL DEFAULT 'general',
+                    Title TEXT NOT NULL,
+                    Content TEXT NOT NULL,
+                    SourceTaskId INTEGER NULL,
+                    TagsJson TEXT NULL,
+                    CreatedBy TEXT NULL,
+                    CreatedAtUtc TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (SourceTaskId) REFERENCES Tasks(Id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS TaskLedger (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TaskId INTEGER NOT NULL,
+                    SessionId TEXT NOT NULL DEFAULT '',
+                    AdapterName TEXT NOT NULL,
+                    Model TEXT NOT NULL DEFAULT '',
+                    Phase TEXT NOT NULL DEFAULT 'execution',
+                    InputTokens INTEGER NOT NULL DEFAULT 0,
+                    OutputTokens INTEGER NOT NULL DEFAULT 0,
+                    CachedTokens INTEGER NOT NULL DEFAULT 0,
+                    EstimatedCostUsd REAL NOT NULL DEFAULT 0,
+                    DurationMs INTEGER NOT NULL DEFAULT 0,
+                    UsageSource TEXT NOT NULL DEFAULT 'none',
+                    RecordedAtUtc TEXT NOT NULL,
+                    FOREIGN KEY (TaskId) REFERENCES Tasks(Id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS IX_TaskPlanVersions_TaskId ON TaskPlanVersions(TaskId, Version DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskScopeRevisions_TaskId ON TaskScopeRevisions(TaskId, Revision DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskReviews_TaskId ON TaskReviews(TaskId, Id DESC);
@@ -368,8 +407,33 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                 CREATE INDEX IF NOT EXISTS IX_TaskRoundRecords_TaskId ON TaskRoundRecords(TaskId, RoundNumber DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskParentAuditRounds_TaskId ON TaskParentAuditRounds(TaskId, RoundNumber DESC, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskScaleWaivers_TaskId ON TaskScaleWaivers(TaskId, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_RepoLessons_Category ON RepoLessons(Category, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskLedger_TaskId ON TaskLedger(TaskId, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_TaskLedger_RecordedAt ON TaskLedger(RecordedAtUtc DESC);
                 """;
             command.ExecuteNonQuery();
+
+            try
+            {
+                using SqliteCommand ftsCmd = connection.CreateCommand();
+                ftsCmd.CommandText = """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS TaskKnowledgeFts USING fts5(
+                        SourceKind UNINDEXED,
+                        SourceId UNINDEXED,
+                        TaskId UNINDEXED,
+                        Title,
+                        Body,
+                        Tags,
+                        tokenize='unicode61'
+                    );
+                    """;
+                ftsCmd.ExecuteNonQuery();
+                IsFts5Supported = true;
+            }
+            catch
+            {
+                IsFts5Supported = false;
+            }
 
             using (SqliteCommand closeOrphanTestSpans = connection.CreateCommand())
             {
@@ -1283,4 +1347,113 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             return [];
         }
     }
+
+    public SqliteCompactionResult RunMaintenanceCompaction(
+        double minFreelistRatio = 0.20,
+        int maxIncrementalPages = 2000)
+    {
+        double clampedRatio = Math.Clamp(minFreelistRatio, 0.0, 1.0);
+        int clampedPages = Math.Max(1, maxIncrementalPages);
+
+        lock (_syncRoot)
+        {
+            if (_activeTransaction is not null)
+            {
+                return new SqliteCompactionResult(
+                    Compacted: false,
+                    SkippedReason: "active_transaction_in_progress",
+                    Mode: "none",
+                    PagesBefore: 0,
+                    PagesAfter: 0,
+                    FreelistBefore: 0,
+                    FreelistAfter: 0,
+                    ReclaimedBytes: 0);
+            }
+
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            long pageSize = ExecuteScalarInt64(connection, "PRAGMA page_size;");
+            long pagesBefore = ExecuteScalarInt64(connection, "PRAGMA page_count;");
+            long freelistBefore = ExecuteScalarInt64(connection, "PRAGMA freelist_count;");
+            long autoVacuum = ExecuteScalarInt64(connection, "PRAGMA auto_vacuum;");
+
+            if (pagesBefore <= 0 || freelistBefore <= 0)
+            {
+                return new SqliteCompactionResult(false, "no_freelist_pages", "none", pagesBefore, pagesBefore, freelistBefore, freelistBefore, 0);
+            }
+
+            double ratio = (double)freelistBefore / pagesBefore;
+            if (ratio < clampedRatio)
+            {
+                return new SqliteCompactionResult(false, $"freelist_ratio_below_threshold:{ratio:F3}", "none", pagesBefore, pagesBefore, freelistBefore, freelistBefore, 0);
+            }
+
+            try
+            {
+                using (SqliteCommand checkpointCmd = connection.CreateCommand())
+                {
+                    checkpointCmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                    checkpointCmd.ExecuteNonQuery();
+                }
+
+                string mode;
+                if (autoVacuum == 2)
+                {
+                    mode = "incremental_vacuum";
+                    using SqliteCommand vacuumCmd = connection.CreateCommand();
+                    vacuumCmd.CommandText = $"PRAGMA incremental_vacuum({clampedPages});";
+                    vacuumCmd.ExecuteNonQuery();
+                }
+                else
+                {
+                    mode = "vacuum";
+                    using SqliteCommand vacuumCmd = connection.CreateCommand();
+                    vacuumCmd.CommandText = "VACUUM;";
+                    vacuumCmd.ExecuteNonQuery();
+                }
+
+                using (SqliteCommand checkpointAfterCmd = connection.CreateCommand())
+                {
+                    checkpointAfterCmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                    checkpointAfterCmd.ExecuteNonQuery();
+                }
+
+                long pagesAfter = ExecuteScalarInt64(connection, "PRAGMA page_count;");
+                long freelistAfter = ExecuteScalarInt64(connection, "PRAGMA freelist_count;");
+                long reclaimedPages = Math.Max(0, pagesBefore - pagesAfter);
+                long reclaimedBytes = reclaimedPages * Math.Max(0, pageSize);
+
+                return new SqliteCompactionResult(
+                    Compacted: true,
+                    SkippedReason: null,
+                    Mode: mode,
+                    PagesBefore: pagesBefore,
+                    PagesAfter: pagesAfter,
+                    FreelistBefore: freelistBefore,
+                    FreelistAfter: freelistAfter,
+                    ReclaimedBytes: reclaimedBytes);
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+            {
+                return new SqliteCompactionResult(false, "database_busy", "none", pagesBefore, pagesBefore, freelistBefore, freelistBefore, 0);
+            }
+        }
+    }
+
+    private static long ExecuteScalarInt64(SqliteConnection connection, string sql)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        object? raw = cmd.ExecuteScalar();
+        return raw is null or DBNull ? 0L : Convert.ToInt64(raw);
+    }
 }
+
+public sealed record SqliteCompactionResult(
+    bool Compacted,
+    string? SkippedReason,
+    string Mode,
+    long PagesBefore,
+    long PagesAfter,
+    long FreelistBefore,
+    long FreelistAfter,
+    long ReclaimedBytes);

@@ -119,6 +119,8 @@ public sealed class BoardProjectConfig
     public string LogMinLevel { get; set; } = BoardCoreConsts.DEFAULT_LOG_MIN_LEVEL;
     public int LogRetentionDays { get; set; } = BoardCoreConsts.DEFAULT_LOG_RETENTION_DAYS;
     public int LogMaxFileSizeMb { get; set; } = BoardCoreConsts.DEFAULT_LOG_MAX_FILE_SIZE_MB;
+    public int TestLogRetentionDays { get; set; } = BoardCoreConsts.DEFAULT_TEST_LOG_RETENTION_DAYS;
+    public int TestLogMaxTotalMb { get; set; } = BoardCoreConsts.DEFAULT_TEST_LOG_MAX_TOTAL_MB;
     public string WorktreeRoot { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_ROOT_RELATIVE;
     public int WorktreePoolMaxSize { get; set; } = BoardCoreConsts.DEFAULT_WORKTREE_POOL_MAX_SIZE;
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;

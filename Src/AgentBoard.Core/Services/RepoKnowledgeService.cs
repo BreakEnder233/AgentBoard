@@ -1,0 +1,893 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Storage;
+using Microsoft.Data.Sqlite;
+
+namespace AgentBoard.Core.Services;
+
+/// <summary>
+/// 仓库级知识库与全文检索服务：
+/// 持久化高价值复盘教训（<c>RepoLessons</c>），并通过 FTS5（<c>TaskKnowledgeFts</c>）索引工单结论、Walkthrough、父单审计与教训，
+/// 在 CJK 无分词或 FTS5 缺失时自动回退至参数化 LIKE 子串检索。
+/// </summary>
+public sealed class RepoKnowledgeService
+{
+    private const int MAX_WALKTHROUGH_INDEX_CHARS = 8 * 1024;
+
+    private readonly ISqliteTransactionScope _scope;
+    private readonly ITaskRepository _taskRepository;
+    private readonly ITaskGovernanceRepository? _governanceRepository;
+    private readonly TaskStorageService? _storageService;
+    private readonly BoardChangeNotifier? _notifier;
+    private volatile bool _fts5Available = true;
+
+    public RepoKnowledgeService(
+        ISqliteTransactionScope scope,
+        ITaskRepository taskRepository,
+        ITaskGovernanceRepository? governanceRepository = null,
+        TaskStorageService? storageService = null,
+        BoardChangeNotifier? notifier = null)
+    {
+        _scope = scope ?? throw new ArgumentNullException(nameof(scope));
+        _taskRepository = taskRepository ?? throw new ArgumentNullException(nameof(taskRepository));
+        _governanceRepository = governanceRepository;
+        _storageService = storageService;
+        _notifier = notifier;
+        if (taskRepository is SqliteTaskRepository sqliteRepo)
+        {
+            _fts5Available = sqliteRepo.IsFts5Supported;
+        }
+    }
+
+    public RepoLesson RecordLesson(RecordRepoLessonRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.Title))
+        {
+            throw new ArgumentException("教训标题（title）不能为空。", nameof(request));
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Content))
+        {
+            throw new ArgumentException("教训正文（content）不能为空。", nameof(request));
+        }
+
+        if (request.SourceTaskId.HasValue && _taskRepository.GetTask(request.SourceTaskId.Value) is null)
+        {
+            throw new KeyNotFoundException($"找不到关联工单 #{request.SourceTaskId.Value}。");
+        }
+
+        string category = string.IsNullOrWhiteSpace(request.Category) ? "general" : request.Category.Trim();
+        string title = request.Title.Trim();
+        string content = request.Content.Trim();
+        List<string> tags = (request.Tags ?? [])
+            .Select(t => t?.Trim() ?? string.Empty)
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        string? createdBy = string.IsNullOrWhiteSpace(request.CreatedBy) ? null : request.CreatedBy.Trim();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        RepoLesson lesson = _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            using SqliteCommand cmd = CreateCommand(conn, tx, """
+                INSERT INTO RepoLessons (Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc)
+                VALUES ($category, $title, $content, $sourceTaskId, $tagsJson, $createdBy, $createdAtUtc, $updatedAtUtc);
+                SELECT last_insert_rowid();
+                """);
+            cmd.Parameters.AddWithValue("$category", category);
+            cmd.Parameters.AddWithValue("$title", title);
+            cmd.Parameters.AddWithValue("$content", content);
+            cmd.Parameters.AddWithValue("$sourceTaskId", (object?)request.SourceTaskId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$tagsJson", tags.Count > 0 ? JsonSerializer.Serialize(tags, BoardJsonOptions.McpCompact) : DBNull.Value);
+            cmd.Parameters.AddWithValue("$createdBy", (object?)createdBy ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$createdAtUtc", now.ToString("O"));
+            cmd.Parameters.AddWithValue("$updatedAtUtc", now.ToString("O"));
+            long id = (long)(cmd.ExecuteScalar() ?? throw new InvalidOperationException("写入仓库教训失败。"));
+
+            RepoLesson created = new()
+            {
+                Id = id,
+                Category = category,
+                Title = title,
+                Content = content,
+                SourceTaskId = request.SourceTaskId,
+                Tags = tags,
+                CreatedBy = createdBy,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now
+            };
+
+            TryUpsertFtsRow(
+                conn,
+                tx,
+                sourceKind: "lesson",
+                sourceId: $"lesson:{created.Id}",
+                taskId: created.SourceTaskId,
+                title: created.Title,
+                body: $"[{created.Category}] {created.Content}",
+                tags: string.Join(' ', created.Tags));
+
+            return created;
+        });
+
+        _notifier?.NotifyChanged("repo_knowledge_updated");
+        return lesson;
+    }
+
+    public IReadOnlyList<RepoLesson> ListLessons(string? category = null, int limit = 50)
+    {
+        int clampedLimit = Math.Clamp(limit, 1, 500);
+        string? trimmedCategory = string.IsNullOrWhiteSpace(category) ? null : category.Trim();
+
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            List<RepoLesson> list = [];
+            using SqliteCommand cmd = CreateCommand(conn, tx, trimmedCategory is null
+                ? """
+                  SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
+                  FROM RepoLessons
+                  ORDER BY Id DESC
+                  LIMIT $limit;
+                  """
+                : """
+                  SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
+                  FROM RepoLessons
+                  WHERE Category = $category COLLATE NOCASE
+                  ORDER BY Id DESC
+                  LIMIT $limit;
+                  """);
+            if (trimmedCategory is not null)
+            {
+                cmd.Parameters.AddWithValue("$category", trimmedCategory);
+            }
+            cmd.Parameters.AddWithValue("$limit", clampedLimit);
+
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadLesson(reader));
+            }
+            return list;
+        });
+    }
+
+    public void TryIndexTaskQuietly(TaskItem task, string? walkthroughText = null)
+    {
+        try
+        {
+            IndexTask(task, walkthroughText);
+        }
+        catch
+        {
+            // 索引写入失败不阻断工单主生命周期。
+        }
+    }
+
+    public void IndexTask(TaskItem task, string? walkthroughText = null)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (!_fts5Available)
+        {
+            return;
+        }
+
+        string? resolvedWalkthrough = walkthroughText ?? TryLoadTaskWalkthroughText(task);
+        string body = BuildTaskIndexBody(task, resolvedWalkthrough);
+        string tags = $"status:{task.Status} adapter:{task.AdapterName} mode:{task.ExecutionMode}";
+
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            TryUpsertFtsRow(
+                conn,
+                tx,
+                sourceKind: "task",
+                sourceId: $"task:{task.Id}",
+                taskId: task.Id,
+                title: $"#{task.Id} {task.Title}",
+                body: body,
+                tags: tags);
+            return 0;
+        });
+    }
+
+    public void TryIndexParentAuditQuietly(TaskParentAuditRound round, string? taskTitle = null)
+    {
+        try
+        {
+            IndexParentAudit(round, taskTitle);
+        }
+        catch
+        {
+            // 索引写入失败不阻断审计登记流程。
+        }
+    }
+
+    public void IndexParentAudit(TaskParentAuditRound round, string? taskTitle = null)
+    {
+        ArgumentNullException.ThrowIfNull(round);
+        if (!_fts5Available)
+        {
+            return;
+        }
+
+        string titlePrefix = string.IsNullOrWhiteSpace(taskTitle) ? $"父单 #{round.TaskId}" : $"父单 #{round.TaskId} {taskTitle.Trim()}";
+        string body = BuildAuditIndexBody(round);
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            TryUpsertFtsRow(
+                conn,
+                tx,
+                sourceKind: "audit",
+                sourceId: $"audit:{round.TaskId}:{round.RoundNumber}",
+                taskId: round.TaskId,
+                title: $"{titlePrefix} 独立审计 R{round.RoundNumber} ({round.Verdict})",
+                body: body,
+                tags: $"audit verdict:{round.Verdict}");
+            return 0;
+        });
+    }
+
+    public KnowledgeReindexResult RebuildIndex()
+    {
+        if (!_fts5Available)
+        {
+            return new KnowledgeReindexResult(0, 0, 0, Fts5Available: false);
+        }
+
+        IReadOnlyList<TaskItem> tasks = _taskRepository.GetAllTasks();
+        Dictionary<long, string> taskTitles = tasks.ToDictionary(t => t.Id, t => t.Title);
+
+        int tasksIndexed = 0;
+        int lessonsIndexed = 0;
+        int auditsIndexed = 0;
+
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            _scope.ExecuteWithConnection((conn, tx) =>
+            {
+                using (SqliteCommand clearCmd = CreateCommand(conn, tx, "DELETE FROM TaskKnowledgeFts;"))
+                {
+                    clearCmd.ExecuteNonQuery();
+                }
+
+                foreach (TaskItem task in tasks)
+                {
+                    string? walkthrough = TryLoadTaskWalkthroughText(task);
+                    TryUpsertFtsRow(
+                        conn,
+                        tx,
+                        sourceKind: "task",
+                        sourceId: $"task:{task.Id}",
+                        taskId: task.Id,
+                        title: $"#{task.Id} {task.Title}",
+                        body: BuildTaskIndexBody(task, walkthrough),
+                        tags: $"status:{task.Status} adapter:{task.AdapterName} mode:{task.ExecutionMode}");
+                    tasksIndexed++;
+
+                    if (_governanceRepository is not null)
+                    {
+                        foreach (TaskParentAuditRound round in _governanceRepository.GetParentAuditRounds(task.Id))
+                        {
+                            string tTitle = taskTitles.TryGetValue(round.TaskId, out string? t) ? t : string.Empty;
+                            TryUpsertFtsRow(
+                                conn,
+                                tx,
+                                sourceKind: "audit",
+                                sourceId: $"audit:{round.TaskId}:{round.RoundNumber}",
+                                taskId: round.TaskId,
+                                title: $"父单 #{round.TaskId} {tTitle} 独立审计 R{round.RoundNumber} ({round.Verdict})",
+                                body: BuildAuditIndexBody(round),
+                                tags: $"audit verdict:{round.Verdict}");
+                            auditsIndexed++;
+                        }
+                    }
+                }
+
+                List<RepoLesson> lessons = [];
+                using (SqliteCommand lessonCmd = CreateCommand(conn, tx, """
+                    SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
+                    FROM RepoLessons
+                    ORDER BY Id ASC;
+                    """))
+                {
+                    using SqliteDataReader reader = lessonCmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        lessons.Add(ReadLesson(reader));
+                    }
+                }
+
+                foreach (RepoLesson lesson in lessons)
+                {
+                    TryUpsertFtsRow(
+                        conn,
+                        tx,
+                        sourceKind: "lesson",
+                        sourceId: $"lesson:{lesson.Id}",
+                        taskId: lesson.SourceTaskId,
+                        title: lesson.Title,
+                        body: $"[{lesson.Category}] {lesson.Content}",
+                        tags: string.Join(' ', lesson.Tags));
+                    lessonsIndexed++;
+                }
+
+                return 0;
+            });
+        });
+
+        return new KnowledgeReindexResult(tasksIndexed, lessonsIndexed, auditsIndexed, _fts5Available);
+    }
+
+    public KnowledgeSearchResult Search(string query, string? sourceKind = null, int limit = 15)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return new KnowledgeSearchResult
+            {
+                Query = string.Empty,
+                TotalHits = 0,
+                Fts5Used = false,
+                FallbackUsed = false,
+                Hits = []
+            };
+        }
+
+        string trimmedQuery = query.Trim();
+        int clampedLimit = Math.Clamp(limit, 1, 100);
+        string? normalizedKind = NormalizeSourceKind(sourceKind);
+
+        if (_fts5Available)
+        {
+            EnsureFtsPopulatedLazy();
+        }
+
+        List<KnowledgeSearchHit> hits = [];
+        bool ftsUsed = false;
+        bool fallbackUsed = false;
+
+        List<string> tokens = ExtractQueryTokens(trimmedQuery);
+        if (_fts5Available && tokens.Count > 0)
+        {
+            string andExpr = BuildSafeFts5QueryFromTokens(tokens, useOr: false);
+            hits = TryQueryFts5(andExpr, normalizedKind, clampedLimit, out bool okAnd);
+            ftsUsed = okAnd;
+
+            if (okAnd && hits.Count == 0 && tokens.Count > 1)
+            {
+                string orExpr = BuildSafeFts5QueryFromTokens(tokens, useOr: true);
+                hits = TryQueryFts5(orExpr, normalizedKind, clampedLimit, out bool okOr);
+                ftsUsed = okOr;
+            }
+        }
+
+        if (hits.Count == 0)
+        {
+            hits = SearchViaLikeFallback(trimmedQuery, tokens, normalizedKind, clampedLimit);
+            fallbackUsed = true;
+        }
+
+        return new KnowledgeSearchResult
+        {
+            Query = trimmedQuery,
+            TotalHits = hits.Count,
+            Fts5Used = ftsUsed && !fallbackUsed,
+            FallbackUsed = fallbackUsed,
+            Hits = hits
+        };
+    }
+
+    internal static string BuildSafeFts5Query(string rawQuery, bool useOr = false)
+    {
+        List<string> tokens = ExtractQueryTokens(rawQuery);
+        return BuildSafeFts5QueryFromTokens(tokens, useOr);
+    }
+
+    private static string BuildSafeFts5QueryFromTokens(List<string> tokens, bool useOr)
+    {
+        if (tokens.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        string joiner = useOr ? " OR " : " AND ";
+        return string.Join(joiner, tokens.Select(t => $"\"{t.Replace("\"", "\"\"", StringComparison.Ordinal)}\""));
+    }
+
+    private static List<string> ExtractQueryTokens(string rawQuery)
+    {
+        List<string> tokens = [];
+        StringBuilder current = new();
+        foreach (char c in rawQuery)
+        {
+            if (char.IsLetterOrDigit(c) || c == '_')
+            {
+                current.Append(c);
+            }
+            else if (current.Length > 0)
+            {
+                tokens.Add(current.ToString());
+                current.Clear();
+            }
+        }
+
+        if (current.Length > 0)
+        {
+            tokens.Add(current.ToString());
+        }
+
+        return tokens
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(12)
+            .ToList();
+    }
+
+    private void EnsureFtsPopulatedLazy()
+    {
+        bool needsPopulate = _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            try
+            {
+                long ftsCount = ExecuteCount(conn, tx, "SELECT COUNT(1) FROM TaskKnowledgeFts;");
+                if (ftsCount > 0)
+                {
+                    return false;
+                }
+
+                long taskCount = ExecuteCount(conn, tx, "SELECT COUNT(1) FROM Tasks;");
+                long lessonCount = ExecuteCount(conn, tx, "SELECT COUNT(1) FROM RepoLessons;");
+                return taskCount > 0 || lessonCount > 0;
+            }
+            catch
+            {
+                _fts5Available = false;
+                return false;
+            }
+        });
+
+        if (needsPopulate)
+        {
+            try
+            {
+                RebuildIndex();
+            }
+            catch
+            {
+                // 延迟建索引失败时不阻断后续 fallback 检索。
+            }
+        }
+    }
+
+    private List<KnowledgeSearchHit> TryQueryFts5(
+        string ftsMatchExpression,
+        string? sourceKind,
+        int limit,
+        out bool succeeded)
+    {
+        if (string.IsNullOrWhiteSpace(ftsMatchExpression))
+        {
+            succeeded = true;
+            return [];
+        }
+
+        try
+        {
+            List<KnowledgeSearchHit> hits = _scope.ExecuteWithConnection((conn, tx) =>
+            {
+                List<KnowledgeSearchHit> rows = [];
+                using SqliteCommand cmd = CreateCommand(conn, tx, sourceKind is null
+                    ? """
+                      SELECT SourceKind, SourceId, TaskId, Title, snippet(TaskKnowledgeFts, 4, '[', ']', '...', 24), Tags, bm25(TaskKnowledgeFts)
+                      FROM TaskKnowledgeFts
+                      WHERE TaskKnowledgeFts MATCH $match
+                      ORDER BY bm25(TaskKnowledgeFts) ASC
+                      LIMIT $limit;
+                      """
+                    : """
+                      SELECT SourceKind, SourceId, TaskId, Title, snippet(TaskKnowledgeFts, 4, '[', ']', '...', 24), Tags, bm25(TaskKnowledgeFts)
+                      FROM TaskKnowledgeFts
+                      WHERE TaskKnowledgeFts MATCH $match AND SourceKind = $kind
+                      ORDER BY bm25(TaskKnowledgeFts) ASC
+                      LIMIT $limit;
+                      """);
+                cmd.Parameters.AddWithValue("$match", ftsMatchExpression);
+                if (sourceKind is not null)
+                {
+                    cmd.Parameters.AddWithValue("$kind", sourceKind);
+                }
+                cmd.Parameters.AddWithValue("$limit", limit);
+
+                using SqliteDataReader reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    rows.Add(new KnowledgeSearchHit
+                    {
+                        SourceKind = reader.GetString(0),
+                        SourceId = reader.GetString(1),
+                        TaskId = reader.IsDBNull(2) ? null : reader.GetInt64(2),
+                        Title = reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                        Snippet = reader.IsDBNull(4) ? string.Empty : reader.GetString(4),
+                        Tags = reader.IsDBNull(5) ? string.Empty : reader.GetString(5),
+                        Score = reader.IsDBNull(6) ? 0d : Math.Round(-reader.GetDouble(6), 3),
+                        MatchMode = "fts5"
+                    });
+                }
+                return rows;
+            });
+
+            succeeded = true;
+            return hits;
+        }
+        catch (SqliteException)
+        {
+            succeeded = false;
+            return [];
+        }
+    }
+
+    private List<KnowledgeSearchHit> SearchViaLikeFallback(
+        string rawQuery,
+        List<string> tokens,
+        string? sourceKind,
+        int limit)
+    {
+        List<string> terms = tokens.Count > 0 ? tokens : [rawQuery];
+        string primaryTerm = rawQuery.Length <= 80 ? rawQuery : terms[0];
+        List<KnowledgeSearchHit> phraseHits = QueryLikeTerms(terms: [primaryTerm], primaryTerm, sourceKind, limit);
+        if (phraseHits.Count > 0 || terms.Count <= 1)
+        {
+            return phraseHits;
+        }
+
+        return QueryLikeTerms(terms, terms[0], sourceKind, limit);
+    }
+
+    private List<KnowledgeSearchHit> QueryLikeTerms(
+        IReadOnlyList<string> terms,
+        string highlightTerm,
+        string? sourceKind,
+        int limit)
+    {
+        return _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            List<KnowledgeSearchHit> results = [];
+
+            if (sourceKind is null or "lesson")
+            {
+                using SqliteCommand cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                string whereClause = BuildLikeAndClause(
+                    cmd,
+                    terms,
+                    "(Title || ' ' || Content || ' ' || Category || ' ' || COALESCE(TagsJson, ''))");
+                cmd.CommandText = $"""
+                    SELECT Id, Category, Title, Content, SourceTaskId, TagsJson
+                    FROM RepoLessons
+                    WHERE {whereClause}
+                    ORDER BY Id DESC
+                    LIMIT $limit;
+                    """;
+                cmd.Parameters.AddWithValue("$limit", limit);
+                using SqliteDataReader reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    long id = reader.GetInt64(0);
+                    string cat = reader.GetString(1);
+                    string title = reader.GetString(2);
+                    string content = reader.GetString(3);
+                    long? sourceTaskId = reader.IsDBNull(4) ? null : reader.GetInt64(4);
+                    string tags = string.Join(' ', ReadTagsJson(reader, 5));
+                    results.Add(new KnowledgeSearchHit
+                    {
+                        SourceKind = "lesson",
+                        SourceId = $"lesson:{id}",
+                        TaskId = sourceTaskId,
+                        Title = title,
+                        Snippet = BuildExcerpt($"[{cat}] {content}", highlightTerm),
+                        Tags = tags,
+                        Score = 2.0,
+                        MatchMode = "like_fallback"
+                    });
+                }
+            }
+
+            if (sourceKind is null or "task")
+            {
+                using SqliteCommand cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                string whereClause = BuildLikeAndClause(
+                    cmd,
+                    terms,
+                    "(Title || ' ' || Description || ' ' || COALESCE(PlanSummary, '') || ' ' || COALESCE(CompletionSummary, ''))");
+                cmd.CommandText = $"""
+                    SELECT Id, Title, Description, PlanSummary, CompletionSummary, Status, AdapterName
+                    FROM Tasks
+                    WHERE {whereClause}
+                    ORDER BY Id DESC
+                    LIMIT $limit;
+                    """;
+                cmd.Parameters.AddWithValue("$limit", limit);
+                using SqliteDataReader reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    long id = reader.GetInt64(0);
+                    string title = reader.GetString(1);
+                    string desc = reader.GetString(2);
+                    string? plan = reader.IsDBNull(3) ? null : reader.GetString(3);
+                    string? completion = reader.IsDBNull(4) ? null : reader.GetString(4);
+                    string combined = string.Join('\n', new[] { completion, plan, desc }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                    results.Add(new KnowledgeSearchHit
+                    {
+                        SourceKind = "task",
+                        SourceId = $"task:{id}",
+                        TaskId = id,
+                        Title = $"#{id} {title}",
+                        Snippet = BuildExcerpt(combined, highlightTerm),
+                        Tags = $"adapter:{reader.GetString(6)}",
+                        Score = 1.5,
+                        MatchMode = "like_fallback"
+                    });
+                }
+            }
+
+            if (sourceKind is null or "audit")
+            {
+                using SqliteCommand cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                string whereClause = BuildLikeAndClause(
+                    cmd,
+                    terms,
+                    "(COALESCE(Summary, '') || ' ' || COALESCE(FindingsJson, ''))");
+                cmd.CommandText = $"""
+                    SELECT TaskId, RoundNumber, Verdict, Summary, FindingsJson
+                    FROM TaskParentAuditRounds
+                    WHERE {whereClause}
+                    ORDER BY Id DESC
+                    LIMIT $limit;
+                    """;
+                cmd.Parameters.AddWithValue("$limit", limit);
+                using SqliteDataReader reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    long taskId = reader.GetInt64(0);
+                    int roundNum = reader.GetInt32(1);
+                    int verdict = reader.GetInt32(2);
+                    string? summary = reader.IsDBNull(3) ? null : reader.GetString(3);
+                    string? findings = reader.IsDBNull(4) ? null : reader.GetString(4);
+                    string combined = string.Join('\n', new[] { summary, findings }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                    results.Add(new KnowledgeSearchHit
+                    {
+                        SourceKind = "audit",
+                        SourceId = $"audit:{taskId}:{roundNum}",
+                        TaskId = taskId,
+                        Title = $"父单 #{taskId} 独立审计 R{roundNum} ({(Enums.Enum_ReviewVerdict)verdict})",
+                        Snippet = BuildExcerpt(combined, highlightTerm),
+                        Tags = "audit",
+                        Score = 1.0,
+                        MatchMode = "like_fallback"
+                    });
+                }
+            }
+
+            return results
+                .OrderByDescending(h => h.Score)
+                .ThenByDescending(h => h.TaskId ?? 0)
+                .Take(limit)
+                .ToList();
+        });
+    }
+
+    private static string BuildLikeAndClause(SqliteCommand cmd, IReadOnlyList<string> terms, string columnExpr)
+    {
+        List<string> clauses = new(terms.Count);
+        for (int i = 0; i < terms.Count; i++)
+        {
+            string paramName = $"$pat{i}";
+            clauses.Add($"{columnExpr} LIKE {paramName} ESCAPE '\\' COLLATE NOCASE");
+            cmd.Parameters.AddWithValue(paramName, $"%{EscapeLikePattern(terms[i])}%");
+        }
+
+        return string.Join(" AND ", clauses);
+    }
+
+    private void TryUpsertFtsRow(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string sourceKind,
+        string sourceId,
+        long? taskId,
+        string title,
+        string body,
+        string tags)
+    {
+        if (!_fts5Available)
+        {
+            return;
+        }
+
+        try
+        {
+            using (SqliteCommand deleteCmd = CreateCommand(conn, tx, "DELETE FROM TaskKnowledgeFts WHERE SourceId = $sourceId;"))
+            {
+                deleteCmd.Parameters.AddWithValue("$sourceId", sourceId);
+                deleteCmd.ExecuteNonQuery();
+            }
+
+            using SqliteCommand insertCmd = CreateCommand(conn, tx, """
+                INSERT INTO TaskKnowledgeFts (SourceKind, SourceId, TaskId, Title, Body, Tags)
+                VALUES ($sourceKind, $sourceId, $taskId, $title, $body, $tags);
+                """);
+            insertCmd.Parameters.AddWithValue("$sourceKind", sourceKind);
+            insertCmd.Parameters.AddWithValue("$sourceId", sourceId);
+            insertCmd.Parameters.AddWithValue("$taskId", (object?)taskId ?? DBNull.Value);
+            insertCmd.Parameters.AddWithValue("$title", title);
+            insertCmd.Parameters.AddWithValue("$body", body);
+            insertCmd.Parameters.AddWithValue("$tags", tags);
+            insertCmd.ExecuteNonQuery();
+        }
+        catch (SqliteException)
+        {
+            _fts5Available = false;
+        }
+    }
+
+    private string? TryLoadTaskWalkthroughText(TaskItem task)
+    {
+        if (_storageService is null || string.IsNullOrWhiteSpace(task.WalkthroughDocPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            (_, string text, _, _, _) = _storageService.ReadTextDocument(task.Id, task.WalkthroughDocPath);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return null;
+            }
+
+            return text.Length > MAX_WALKTHROUGH_INDEX_CHARS
+                ? text[..MAX_WALKTHROUGH_INDEX_CHARS]
+                : text;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string BuildTaskIndexBody(TaskItem task, string? walkthroughText)
+    {
+        StringBuilder sb = new();
+        if (!string.IsNullOrWhiteSpace(task.CompletionSummary))
+        {
+            sb.AppendLine($"[交付总结] {task.CompletionSummary.Trim()}");
+        }
+        if (!string.IsNullOrWhiteSpace(task.PlanSummary))
+        {
+            sb.AppendLine($"[方案摘要] {task.PlanSummary.Trim()}");
+        }
+        if (!string.IsNullOrWhiteSpace(task.Description))
+        {
+            string desc = task.Description.Trim();
+            sb.AppendLine(desc.Length > 4000 ? desc[..4000] : desc);
+        }
+        if (!string.IsNullOrWhiteSpace(walkthroughText))
+        {
+            sb.AppendLine($"[Walkthrough] {walkthroughText.Trim()}");
+        }
+        return sb.ToString().Trim();
+    }
+
+    private static string BuildAuditIndexBody(TaskParentAuditRound round)
+    {
+        StringBuilder sb = new();
+        if (!string.IsNullOrWhiteSpace(round.Summary))
+        {
+            sb.AppendLine(round.Summary.Trim());
+        }
+        if (round.Findings.Count > 0)
+        {
+            sb.AppendLine(string.Join("\n", round.Findings));
+        }
+        return sb.ToString().Trim();
+    }
+
+    private static string BuildExcerpt(string text, string term, int maxLength = 220)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        string normalized = text.Replace("\r\n", " ", StringComparison.Ordinal).Replace('\n', ' ').Trim();
+        int idx = string.IsNullOrWhiteSpace(term)
+            ? -1
+            : normalized.IndexOf(term, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0 || normalized.Length <= maxLength)
+        {
+            return normalized.Length <= maxLength ? normalized : normalized[..maxLength] + "...";
+        }
+
+        int start = Math.Max(0, idx - maxLength / 3);
+        int len = Math.Min(maxLength, normalized.Length - start);
+        string prefix = start > 0 ? "..." : string.Empty;
+        string suffix = start + len < normalized.Length ? "..." : string.Empty;
+        return $"{prefix}{normalized.Substring(start, len)}{suffix}";
+    }
+
+    private static string EscapeLikePattern(string input)
+    {
+        return input
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("%", "\\%", StringComparison.Ordinal)
+            .Replace("_", "\\_", StringComparison.Ordinal);
+    }
+
+    private static string? NormalizeSourceKind(string? sourceKind)
+    {
+        if (string.IsNullOrWhiteSpace(sourceKind))
+        {
+            return null;
+        }
+
+        string trimmed = sourceKind.Trim().ToLowerInvariant();
+        return trimmed switch
+        {
+            "task" or "lesson" or "audit" => trimmed,
+            "all" => null,
+            _ => throw new ArgumentException($"不支持的知识来源筛选：{sourceKind}（仅支持 all/task/lesson/audit）。", nameof(sourceKind))
+        };
+    }
+
+    private static long ExecuteCount(SqliteConnection conn, SqliteTransaction? tx, string sql)
+    {
+        using SqliteCommand cmd = CreateCommand(conn, tx, sql);
+        object? val = cmd.ExecuteScalar();
+        return val is null or DBNull ? 0L : Convert.ToInt64(val, CultureInfo.InvariantCulture);
+    }
+
+    private static RepoLesson ReadLesson(SqliteDataReader reader) => new()
+    {
+        Id = reader.GetInt64(0),
+        Category = reader.GetString(1),
+        Title = reader.GetString(2),
+        Content = reader.GetString(3),
+        SourceTaskId = reader.IsDBNull(4) ? null : reader.GetInt64(4),
+        Tags = ReadTagsJson(reader, 5),
+        CreatedBy = reader.IsDBNull(6) ? null : reader.GetString(6),
+        CreatedAtUtc = DateTimeOffset.Parse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+        UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+    };
+
+    private static List<string> ReadTagsJson(SqliteDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal))
+        {
+            return [];
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(reader.GetString(ordinal), BoardJsonOptions.McpCompact) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static SqliteCommand CreateCommand(SqliteConnection conn, SqliteTransaction? tx, string sql)
+    {
+        SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        if (tx is not null)
+        {
+            cmd.Transaction = tx;
+        }
+        return cmd;
+    }
+}

@@ -25,6 +25,8 @@ public sealed class BoardLogStore : IDisposable
     private readonly string _testLogsRootPath;
     private readonly long _maxFileBytes;
     private readonly int _retentionDays;
+    private readonly int _testLogRetentionDays;
+    private readonly long _testLogMaxTotalBytes;
     private readonly int _bufferCapacity;
     private readonly Queue<BoardLogEntry> _recentEntries;
 
@@ -42,18 +44,35 @@ public sealed class BoardLogStore : IDisposable
         string testLogsRootPath,
         int retentionDays = BoardCoreConsts.DEFAULT_LOG_RETENTION_DAYS,
         int maxFileSizeMb = BoardCoreConsts.DEFAULT_LOG_MAX_FILE_SIZE_MB,
-        int bufferCapacity = BoardCoreConsts.DEFAULT_LOG_BUFFER_CAPACITY)
+        int bufferCapacity = BoardCoreConsts.DEFAULT_LOG_BUFFER_CAPACITY,
+        int testLogRetentionDays = BoardCoreConsts.DEFAULT_TEST_LOG_RETENTION_DAYS,
+        int testLogMaxTotalMb = BoardCoreConsts.DEFAULT_TEST_LOG_MAX_TOTAL_MB)
     {
         _logsRootPath = Path.GetFullPath(logsRootPath);
         _testLogsRootPath = Path.GetFullPath(testLogsRootPath);
         _retentionDays = Math.Clamp(retentionDays, 1, 365);
         _maxFileBytes = Math.Clamp(maxFileSizeMb, 1, 256) * 1024L * 1024L;
+        _testLogRetentionDays = Math.Clamp(testLogRetentionDays, 1, 365);
+        _testLogMaxTotalBytes = Math.Clamp(testLogMaxTotalMb, 1, 8192) * 1024L * 1024L;
         _bufferCapacity = Math.Clamp(bufferCapacity, 100, 10000);
         _recentEntries = new Queue<BoardLogEntry>(_bufferCapacity);
 
         Directory.CreateDirectory(_logsRootPath);
         Directory.CreateDirectory(_testLogsRootPath);
         CleanupExpiredFilesUnsafe(DateTimeOffset.UtcNow);
+    }
+
+    public BoardLogCleanupResult RunRetentionCleanup(DateTimeOffset? nowUtc = null)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return new BoardLogCleanupResult(0, 0, 0);
+            }
+
+            return CleanupExpiredFilesUnsafe(nowUtc ?? DateTimeOffset.UtcNow);
+        }
     }
 
     public string LogsRootPath => _logsRootPath;
@@ -343,35 +362,40 @@ public sealed class BoardLogStore : IDisposable
         return Path.Combine(_logsRootPath, fileName);
     }
 
-    private void CleanupExpiredFilesUnsafe(DateTimeOffset nowUtc)
+    private BoardLogCleanupResult CleanupExpiredFilesUnsafe(DateTimeOffset nowUtc)
     {
         _lastCleanupUtc = nowUtc;
-        DateTime cutoffUtc = nowUtc.UtcDateTime.AddDays(-_retentionDays);
+        DateTime serverCutoffUtc = nowUtc.UtcDateTime.AddDays(-_retentionDays);
+        int serverDeleted = 0;
+        int testDeleted = 0;
+        long bytesReclaimed = 0;
+
         try
         {
-            if (!Directory.Exists(_logsRootPath))
+            if (Directory.Exists(_logsRootPath))
             {
-                return;
-            }
-
-            foreach (string path in Directory.GetFiles(_logsRootPath, $"{SERVER_LOG_FILE_PREFIX}*{SERVER_LOG_FILE_EXT}"))
-            {
-                if (string.Equals(path, _activeFilePath, StringComparison.OrdinalIgnoreCase))
+                foreach (string path in Directory.GetFiles(_logsRootPath, $"{SERVER_LOG_FILE_PREFIX}*{SERVER_LOG_FILE_EXT}"))
                 {
-                    continue;
-                }
-
-                try
-                {
-                    FileInfo fi = new(path);
-                    if (fi.LastWriteTimeUtc < cutoffUtc)
+                    if (string.Equals(path, _activeFilePath, StringComparison.OrdinalIgnoreCase))
                     {
-                        fi.Delete();
+                        continue;
                     }
-                }
-                catch
-                {
-                    // 忽略占用或权限问题，下次再清理。
+
+                    try
+                    {
+                        FileInfo fi = new(path);
+                        if (fi.LastWriteTimeUtc < serverCutoffUtc)
+                        {
+                            long len = fi.Length;
+                            fi.Delete();
+                            serverDeleted++;
+                            bytesReclaimed += len;
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略占用或权限问题，下次再清理。
+                    }
                 }
             }
         }
@@ -379,6 +403,84 @@ public sealed class BoardLogStore : IDisposable
         {
             // 忽略目录枚举异常。
         }
+
+        // 清理 test-logs/ 过期与超限文件：跳过最近 5 分钟内修改的文件以保护运行中的测试。
+        try
+        {
+            if (Directory.Exists(_testLogsRootPath))
+            {
+                DateTime testAgeCutoffUtc = nowUtc.UtcDateTime.AddDays(-_testLogRetentionDays);
+                DateTime activeGuardUtc = nowUtc.UtcDateTime.AddMinutes(-5);
+                List<(FileInfo Info, long Length, DateTime LastWriteUtc)> surviving = [];
+
+                foreach (string pattern in (string[])["*.log", "*.trx", "*.txt"])
+                {
+                    foreach (string path in Directory.GetFiles(_testLogsRootPath, pattern))
+                    {
+                        try
+                        {
+                            FileInfo fi = new(path);
+                            DateTime mtime = fi.LastWriteTimeUtc;
+                            long len = fi.Length;
+                            if (mtime >= activeGuardUtc)
+                            {
+                                surviving.Add((fi, len, mtime));
+                                continue;
+                            }
+
+                            if (mtime < testAgeCutoffUtc)
+                            {
+                                fi.Delete();
+                                testDeleted++;
+                                bytesReclaimed += len;
+                                continue;
+                            }
+
+                            surviving.Add((fi, len, mtime));
+                        }
+                        catch
+                        {
+                            // 忽略占用或并发删除。
+                        }
+                    }
+                }
+
+                long totalTestBytes = surviving.Sum(x => x.Length);
+                if (totalTestBytes > _testLogMaxTotalBytes)
+                {
+                    foreach (var entry in surviving.OrderBy(x => x.LastWriteUtc))
+                    {
+                        if (totalTestBytes <= _testLogMaxTotalBytes)
+                        {
+                            break;
+                        }
+
+                        if (entry.LastWriteUtc >= activeGuardUtc)
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            entry.Info.Delete();
+                            totalTestBytes -= entry.Length;
+                            testDeleted++;
+                            bytesReclaimed += entry.Length;
+                        }
+                        catch
+                        {
+                            // 忽略被测试 runner 占用的文件。
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 忽略测试日志枚举异常。
+        }
+
+        return new BoardLogCleanupResult(serverDeleted, testDeleted, bytesReclaimed);
     }
 
     private void CloseWriterUnsafe()
@@ -498,3 +600,5 @@ public sealed class BoardLogStore : IDisposable
         }
     }
 }
+
+public sealed record BoardLogCleanupResult(int ServerLogsDeleted, int TestLogsDeleted, long BytesReclaimed);

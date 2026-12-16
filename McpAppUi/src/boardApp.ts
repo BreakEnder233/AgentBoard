@@ -16,7 +16,7 @@ import { createTestProfilerModal } from './components/testProfilerModal';
 import { createUpdateModal, formatVersionTag } from './components/updateModal';
 import { createWorkflowLibraryModal } from './components/workflowLibraryModal';
 import type { BoardTransport } from './transport';
-import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TestRunRecord, TimelineRangePreset, TimelineReport } from './types';
+import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TaskLedgerSummaryReport, TestRunRecord, TimelineRangePreset, TimelineReport } from './types';
 import { buildFilterParams, buildFlatTagTree, confirmAction, esc, formatMsDuration, showToast } from './utils';
 import { svgIcon, type IconName } from './utils/icons';
 import { closeModal, getTopModalId, openModal, registerModal, requestCloseModal } from './utils/modalManager';
@@ -39,6 +39,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   let boardState: BoardPayload | null = null;
   let timelineReport: TimelineReport | null = null;
+  let ledgerReport: TaskLedgerSummaryReport | null = null;
   let selectedTaskId: number | null = null;
   let activeView: ActiveView = 'board';
   let archivedSectionExpanded = false;
@@ -53,6 +54,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   let searchDebounceTimer: number | undefined;
   let lastBoardSignature = '';
   let lastTimelineSignature = '';
+  let lastLedgerSignature = '';
   let lastSeenPerfEventId: string | null = null;
   let perfEventInitialized = false;
   let isUpdateReconnecting = false;
@@ -174,8 +176,10 @@ export function mountBoardApp(transport: BoardTransport): void {
     filterTagSelect.value = '';
     filterSearch.value = '';
     timelineReport = null;
+    ledgerReport = null;
     lastBoardSignature = '';
     lastTimelineSignature = '';
+    lastLedgerSignature = '';
   };
 
   const repoManagerModal = createRepoManagerModal(transport, {
@@ -1281,7 +1285,8 @@ export function mountBoardApp(transport: BoardTransport): void {
               customTimeWrap.classList.add('hidden');
             }
             void refreshAll(false, true);
-          }
+          },
+          ledgerReport
         });
       } else {
         mainEl.className = 'tree-page';
@@ -1456,11 +1461,17 @@ export function mountBoardApp(transport: BoardTransport): void {
           ? { ...filterState, timePreset: timelineRangePreset }
           : filterState;
         const tlParams = buildFilterParams(effectiveTimelineFilter, timelineIncludeArchived);
-        const nextTimeline = await transport.getTimeline(tlParams);
+        const [nextTimeline, nextLedger] = await Promise.all([
+          transport.getTimeline(tlParams),
+          transport.getLedgerAnalytics({ fromUtc: tlParams.fromUtc, toUtc: tlParams.toUtc }).catch(() => null)
+        ]);
         const nextTlSig = JSON.stringify(nextTimeline);
-        timelineChanged = forceRender || !timelineReport || nextTlSig !== lastTimelineSignature;
+        const nextLedgerSig = JSON.stringify(nextLedger);
+        timelineChanged = forceRender || !timelineReport || nextTlSig !== lastTimelineSignature || nextLedgerSig !== lastLedgerSignature;
         timelineReport = nextTimeline;
+        ledgerReport = nextLedger;
         lastTimelineSignature = nextTlSig;
+        lastLedgerSignature = nextLedgerSig;
       }
 
       if (boardChanged || timelineChanged) {

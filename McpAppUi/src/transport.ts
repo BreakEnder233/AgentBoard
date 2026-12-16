@@ -32,6 +32,7 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
+  TaskLedgerSummaryReport,
   TaskStorageFileInfo,
   TestProfilerRadarReport,
   TimelineReport,
@@ -100,6 +101,7 @@ export interface BoardTransport {
   ): Promise<unknown>;
   forceWake(taskId: number, reason?: string): Promise<unknown>;
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport>;
+  getLedgerAnalytics(filterParams?: Record<string, unknown>): Promise<TaskLedgerSummaryReport | null>;
   inspectCommits(taskId: number): Promise<TaskCommitInspection>;
   sendMessage(taskId: number, content: string, kind: string, attachmentIds?: string[]): Promise<unknown>;
   ackMessages(taskId: number): Promise<unknown>;
@@ -467,6 +469,10 @@ export class WebBoardTransport implements BoardTransport {
 
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport> {
     return apiJson<TimelineReport>(`/api/analytics/timeline${toQueryString(filterParams)}`);
+  }
+
+  getLedgerAnalytics(filterParams: Record<string, unknown> = {}): Promise<TaskLedgerSummaryReport | null> {
+    return apiJson<TaskLedgerSummaryReport>(`/api/analytics/ledger${toQueryString(filterParams)}`);
   }
 
   inspectCommits(taskId: number): Promise<TaskCommitInspection> {

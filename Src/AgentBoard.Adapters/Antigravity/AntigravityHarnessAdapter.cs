@@ -292,6 +292,44 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         };
     }
 
+    public async Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        AntigravityConnectionInfo info = _connectionStore.GetSnapshot();
+        if (!info.IsConfigured || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        try
+        {
+            Dictionary<string, object?> payload = new() { ["conversationId"] = sessionId.Trim() };
+            (System.Net.HttpStatusCode statusCode, string rawBody) = await PostConnectRawAsync(
+                info,
+                AdapterConsts.PATH_GET_CONVERSATION,
+                payload,
+                cancellationToken).ConfigureAwait(false);
+            if ((int)statusCode < 200 || (int)statusCode >= 300 || string.IsNullOrWhiteSpace(rawBody))
+            {
+                return null;
+            }
+
+            using JsonDocument responseDoc = JsonDocument.Parse(rawBody);
+            return TryParseUsageFromConversationJson(sessionId.Trim(), Name, responseDoc.RootElement);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static AdapterSessionUsage? TryParseUsageFromConversationJson(string sessionId, string adapterName, JsonElement root)
+    {
+        JsonElement target = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("conversation", out JsonElement wrapped)
+            ? wrapped
+            : root;
+        return AdapterUsageParser.TryParseFromJsonElement(sessionId, adapterName, target, "antigravity:get_conversation");
+    }
+
     public async Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
     {
         AntigravityConnectionInfo info = _connectionStore.GetSnapshot();

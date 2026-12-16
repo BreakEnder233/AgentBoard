@@ -21,6 +21,7 @@ public sealed class TaskGovernanceService
     private readonly TaskStorageService _storageService;
     private readonly TaskMessageService? _messageService;
     private readonly BoardChangeNotifier _notifier;
+    private volatile RepoKnowledgeService? _knowledgeService;
 
     /// <summary>当子工单向父单上报需要裁决的升级事件（如扩范围申请、阻塞上报）时触发。</summary>
     public event Action<ParentEscalationEvent>? ParentEscalationRaised;
@@ -39,6 +40,11 @@ public sealed class TaskGovernanceService
         _storageService = storageService;
         _notifier = notifier;
         _messageService = messageService;
+    }
+
+    public void AttachKnowledgeService(RepoKnowledgeService? service)
+    {
+        _knowledgeService = service;
     }
 
     public static string ComputeBytesSha256(ReadOnlySpan<byte> bytes)
@@ -960,6 +966,7 @@ public sealed class TaskGovernanceService
                 normalizedSummary ?? normalizedReportPath);
         });
 
+        _knowledgeService?.TryIndexParentAuditQuietly(round, task.Title);
         _notifier.NotifyChanged($"task_parent_audit_recorded:{task.Id}");
         return round;
     }

@@ -1,0 +1,152 @@
+schemaVersion: 1
+id: parent-wrapup-audit-codefix
+name: 父单汇总、独立审计与按需隔离修补闭单
+description: 统筹父单收尾与按需代码修补标准工作流：先以只读零开销汇总子单并由独立新会话审计；若审计发现问题再懒惰开通隔离 Worktree 修补、经托管测试队列回归并复审共识，无改动时直接零合入闭单，有代码修补时经自动合并交付闭单。
+kind: workflow
+entry: summarize_subtasks
+maxTotalSteps: 40
+inputs:
+  walkthroughPath:
+    type: string
+    required: false
+    default: walkthrough.md
+    description: 工单专属存储空间内的 Walkthrough 相对路径
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 进入代码修补后调用托管测试队列的 VerifyPreset（如 default / fast / affected）
+  criteria:
+    type: string
+    required: false
+    default: 独立核查全量子单交付成果、跨模块接口边界、技术债残留、测试覆盖与潜在回归风险
+    description: 父单独立审计重点准则
+steps:
+  - id: summarize_subtasks
+    title: 汇总子单交付与边界检查
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: artifact
+    prompt: |
+      你正在执行支持按需代码修补的父工单收尾工作流（父工单：#{{task.id}} {{task.title}}）。
+      目标说明：
+      {{task.description}}
+
+      请调用 `board_get_task` / `board_list_tasks(parentTaskId={{task.id}})` / `board_inspect_task_commits` 核对全部子单提交、交付摘要与跨模块边界，整理一份结构化的汇总与自检报告写入运行存储目录的 `wrapup-summary.md`（供下一步独立审计审阅）。
+      注意：当前处于只读零 Worktree 阶段，严禁在此步骤直接修改仓库源码。
+    outputs:
+      - path: wrapup-summary.md
+        required: true
+        role: summary
+        description: 全量子单交付汇总与跨模块边界核查底稿
+    next: audit_review
+
+  - id: audit_review
+    title: 独立子代理审计（按需触发代码修补）
+    kind: agent
+    workspace: read_only
+    session: fresh
+    sessionLocalFallback: subagent
+    evidenceKind: review
+    prompt: |
+      你正在执行父单第 {{step.globalAttempt}} 轮独立客观审计。
+      {{harness.auditSubagentGuidance}}
+
+      待审查汇总与目标：`wrapup-summary.md`
+      审查准则：{{inputs.criteria}}
+
+      要求：
+      1. 独立核查全部子单实际改动边界、技术债残留、跨模块一致性与潜在回归；若本轮前面已进入过隔离修补工作区，同时复核修复提交与测试结果；
+      2. 将结构化审查报告写入运行存储目录 `reviews/parent-audit-r{{step.globalAttempt}}.md`；
+      3. 明确给出裁决：`Verdict: PASS` 或 `Verdict: NEEDS_CHANGES`。
+    outputs:
+      - path: reviews/parent-audit-r{{step.globalAttempt}}.md
+        required: true
+        role: review
+        description: "父单独立审计报告（含 Verdict: PASS 或 Verdict: NEEDS_CHANGES）"
+    next: verdict_gate
+
+  - id: verdict_gate
+    title: 审计裁决门禁
+    kind: verify
+    mode: check
+    check:
+      artifactPath: reviews/parent-audit-r{{steps.audit_review.globalAttempt}}.md
+      verdictField: verdict
+      passValues:
+        - pass
+        - passed
+        - consensus
+        - approved
+      failValues:
+        - fail
+        - failed
+        - needs_changes
+        - rejected
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onPass: record_audit_consensus
+    onFail: fix_in_isolated_worktree
+
+  - id: fix_in_isolated_worktree
+    title: 懒开通隔离工作区修补问题
+    kind: agent
+    workspace: isolated
+    session: reuse
+    prompt: |
+      独立审计或交付前检查发现需要修补的问题（审计报告：`reviews/parent-audit-r{{steps.audit_review.globalAttempt}}.md`，摘要：{{steps.verdict_gate.summary}}）。
+      当前步骤已为你分配/复用隔离 Worktree（目录：`{{task.worktreePath}}`，分支：`{{task.branch}}`）。
+
+      要求：
+      1. 仅针对审计指出的具体问题或阻塞技术债在隔离工作区内精准修改并完成 Git 提交（严禁提交到 main）；
+      2. 同步更新 `wrapup-summary.md` 补充整改说明，准备进入托管测试队列校验与独立复审。
+    next: verify_fix
+
+  - id: verify_fix
+    title: 托管队列回归验证修补提交
+    kind: verify
+    mode: test_queue
+    verifyPreset: "{{inputs.verifyPreset}}"
+    maxIterations: 3
+    onPass: audit_review
+    onFail: fix_in_isolated_worktree
+    onMaxIterations: $escalate
+
+  - id: record_audit_consensus
+    title: 登记父单审计与评审共识
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: review
+    governanceBridge: record_parent_audit
+    prompt: |
+      独立审计循环已达成共识（第 {{steps.audit_review.globalAttempt}} 轮审查报告：`reviews/parent-audit-r{{steps.audit_review.globalAttempt}}.md`）。
+      请推进本步骤（携带 `verdict="PASS"` 与 `artifactPath="reviews/parent-audit-r{{steps.audit_review.globalAttempt}}.md"`），由工作流引擎同步登记父单审计台账；若父单开启了隔离修补工作区，引擎将自动绑定最新候选指纹评审记录以放行合入。
+    next: write_walkthrough
+
+  - id: write_walkthrough
+    title: 整理交付总结 Walkthrough
+    kind: agent
+    workspace: read_only
+    session: reuse
+    evidenceKind: walkthrough
+    prompt: |
+      父单独立审计已通过共识。
+      若当前仓库或本父单开启了 Walkthrough 要求（`requireWalkthrough=true`），请按高可读规范将最终总结写入工单专属存储空间的 `{{inputs.walkthroughPath}}`；若未开启，可直接简述最终验收结论推进交付。
+    outputs:
+      - path: "{{inputs.walkthroughPath}}"
+        required: false
+        role: walkthrough
+        description: 父工单最终交付总结（Walkthrough）
+    next: deliver
+
+  - id: deliver
+    title: 自适应父单收尾交付
+    kind: deliver
+    mode: auto
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onMergeFail: fix_in_isolated_worktree
+    walkthroughPath: "{{inputs.walkthroughPath}}"
+    summaryTemplate: "父工单 #{{task.id}} 已完成全量子单汇总、独立审计共识与自适应交付。"

@@ -385,31 +385,33 @@ public sealed class TaskDeliveryGateService
         Enum_ReviewVerdict reviewVerdict = ParseReviewVerdict(rawVerdict, request.Succeeded);
         List<string>? findings = ParseStringListField(request.Fields, "findings");
 
-        if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+        VcsCandidateSnapshot? activeSnap = null;
+        string? activeWorktreeCommit = null;
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
+            await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
         {
-            string auditorId = TryGetField(request.Fields, "auditorId")
-                ?? $"wf-{run.RunId}-{execution.ExecutionId}";
-            string? normalizedReportPath = !string.IsNullOrWhiteSpace(reportRelPath)
-                ? (_storageService?.TryNormalizeTaskStoragePath(task.Id, reportRelPath) ?? reportRelPath)
-                : null;
-            string? activeWorktreeCommit = null;
-            if (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
-                await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
+            try
             {
-                try
+                activeSnap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(activeSnap.CommitOrRevision))
                 {
-                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(snap.CommitOrRevision))
-                    {
-                        activeWorktreeCommit = snap.CommitOrRevision;
-                    }
-                }
-                catch
-                {
-                    // 忽略工作区 commit 抓取失败，继续回退到基线/子单提交哈希。
+                    activeWorktreeCommit = activeSnap.CommitOrRevision;
                 }
             }
+            catch
+            {
+                // 忽略工作区 commit 抓取失败，继续回退到基线/子单提交哈希。
+            }
+        }
 
+        string? normalizedReportPath = !string.IsNullOrWhiteSpace(reportRelPath)
+            ? (_storageService?.TryNormalizeTaskStoragePath(task.Id, reportRelPath) ?? reportRelPath)
+            : null;
+        string auditorId = TryGetField(request.Fields, "auditorId")
+            ?? $"wf-{run.RunId}-{execution.ExecutionId}";
+
+        if (_governanceService is not null && TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
+        {
             string? baselineCommit = await _vcsProvider.GetBaselineIdAsync(refreshRemote: false, cancellationToken).ConfigureAwait(false);
             string? latestSubtaskCommit = detail.Subtasks
                 .Where(s => s.Status == Enum_TaskStatus.Done && !string.IsNullOrWhiteSpace(s.MergedCommitHash))
@@ -432,6 +434,24 @@ public sealed class TaskDeliveryGateService
                 findings: findings,
                 reportPath: normalizedReportPath,
                 auditedCommitHash: auditedCommitHash);
+        }
+
+        if (_governanceService is not null &&
+            activeSnap is not null &&
+            !string.IsNullOrWhiteSpace(candidateFingerprint) &&
+            _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.None)
+        {
+            _governanceService.RecordReview(
+                task.Id,
+                reviewVerdict,
+                baseRef: FirstNonEmpty(activeSnap.BaselineId, task.BaselineCommitHash),
+                candidateFingerprint: candidateFingerprint,
+                candidateFiles: activeSnap.Files,
+                reportPath: normalizedReportPath,
+                reportContent: null,
+                findings: findings,
+                reviewer: auditorId,
+                reviewerRole: "independent_subagent");
         }
 
         return new WorkflowGovernanceBridgeOutcome(

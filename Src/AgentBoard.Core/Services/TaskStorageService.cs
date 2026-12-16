@@ -214,8 +214,38 @@ public sealed class TaskStorageService
             Directory.CreateDirectory(parentDir);
         }
 
-        File.WriteAllBytes(fullPath, bytes);
-        _attachmentService?.UpsertTaskFileRecord(taskId, normalized, fullPath, bytes, mimeType: null, caption: caption);
+        string sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+        string? previousSha256 = _attachmentService?.GetTaskAttachmentByRelativePath(taskId, normalized)?.Sha256;
+        bool existedBefore = File.Exists(fullPath);
+        // 可编辑文本文档（plan.md / walkthrough.md 等）始终写为独立可写文件，禁止与 data/blobs 硬链接，
+        // 避免 Agent 直接用文件工具就地编辑时误写穿或触发只读权限拒绝。
+        if (_attachmentService is not null)
+        {
+            _attachmentService.WriteManagedFileBytes(fullPath, bytes, sha256, allowHardLink: false);
+            try
+            {
+                _attachmentService.UpsertTaskFileRecord(taskId, normalized, fullPath, bytes, mimeType: null, caption: caption);
+            }
+            catch
+            {
+                if (!existedBefore)
+                {
+                    ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
+                }
+                throw;
+            }
+        }
+        else
+        {
+            ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
+            File.WriteAllBytes(fullPath, bytes);
+        }
+
+        if (!string.IsNullOrWhiteSpace(previousSha256) &&
+            !string.Equals(previousSha256, sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            _attachmentService?.TryGarbageCollectBlobIfUnreferenced(previousSha256);
+        }
         _notifier.NotifyChanged($"task_storage:{taskId}");
         return BuildFileInfo(taskId, task, normalized, new FileInfo(fullPath), attachmentByRelPath: null);
     }
@@ -317,8 +347,40 @@ public sealed class TaskStorageService
             Directory.CreateDirectory(parentDir);
         }
 
-        File.WriteAllBytes(fullPath, data);
-        _attachmentService?.UpsertTaskFileRecord(taskId, normalized, fullPath, data, mimeType: mimeType, caption: caption, sourcePath: sourcePath);
+        string sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
+        string? previousSha256 = _attachmentService?.GetTaskAttachmentByRelativePath(taskId, normalized)?.Sha256;
+        bool existedBefore = File.Exists(fullPath);
+        if (_attachmentService is not null)
+        {
+            _attachmentService.ExecuteLockedForSha(sha256, () =>
+            {
+                _attachmentService.WriteManagedFileBytes(fullPath, data, sha256, allowHardLink: true);
+                try
+                {
+                    _attachmentService.UpsertTaskFileRecord(taskId, normalized, fullPath, data, mimeType: mimeType, caption: caption, sourcePath: sourcePath);
+                }
+                catch
+                {
+                    if (!existedBefore)
+                    {
+                        ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
+                    }
+                    _attachmentService.TryGarbageCollectBlobIfUnreferenced(sha256);
+                    throw;
+                }
+            });
+        }
+        else
+        {
+            ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
+            File.WriteAllBytes(fullPath, data);
+        }
+
+        if (!string.IsNullOrWhiteSpace(previousSha256) &&
+            !string.Equals(previousSha256, sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            _attachmentService?.TryGarbageCollectBlobIfUnreferenced(previousSha256);
+        }
         _notifier.NotifyChanged($"task_storage:{taskId}");
         return BuildFileInfo(taskId, task, normalized, new FileInfo(fullPath), attachmentByRelPath: null);
     }
@@ -336,7 +398,7 @@ public sealed class TaskStorageService
         bool existed = File.Exists(fullPath);
         if (existed)
         {
-            File.Delete(fullPath);
+            ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
             TryCleanupEmptyParentDirs(Path.GetDirectoryName(fullPath), taskDir);
         }
 

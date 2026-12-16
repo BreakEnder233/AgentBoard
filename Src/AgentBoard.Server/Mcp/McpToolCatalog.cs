@@ -294,7 +294,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_performance_plans",
-                description = "管理性能预设与计划(UI)。",
+                description = "管理性能预设(UI)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -408,7 +408,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_tasks",
-                description = "筛选列出工单(建单前传activeOnly查冲突)。",
+                description = "列出工单(activeOnly查冲突)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -438,7 +438,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        includeFull = new { type = "boolean", description = "默认 false 返回精简详情，传 true 返回完整事件与阶段历史。" }
+                        includeFull = new { type = "boolean", description = "true含完整事件与阶段历史" }
                     }
                 }
             },
@@ -528,7 +528,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_attach_session",
-                description = "绑定现有会话为Running追踪工单。",
+                description = "绑定会话为Running。",
                 inputSchema = new
                 {
                     type = "object",
@@ -547,7 +547,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_update_task",
-                description = "更新单个或批量(taskIds)未终结工单。",
+                description = "更新未终结工单。",
                 inputSchema = new
                 {
                     type = "object",
@@ -703,7 +703,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_for_merge",
-                description = "测试后交卷送审/入合并队列。",
+                description = "交卷送审/入合入队列。",
                 inputSchema = new
                 {
                     type = "object",
@@ -986,7 +986,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_run_tests",
-                description = "提交托管构建/测试至队列(返回waitTestCommand)。",
+                description = "提交托管测试(返回waitTestCommand)。",
                 inputSchema = new
                 {
                     type = "object",
@@ -998,7 +998,7 @@ public static class McpToolCatalog
                         filter = new { type = "string" },
                         testTarget = new { type = "string" },
                         skipConflictPrecheck = new { type = "boolean" },
-                        fastSlot = new { type = "boolean", description = "Filtered快速开发模式：提升优先级并在空闲期允许+1并发快速通道" }
+                        fastSlot = new { type = "boolean", description = "Filtered高优+1并发快道" }
                     }
                 }
             },
@@ -1149,7 +1149,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_workflows",
-                description = "管理工作流库与轨迹(list/get/validate/save/delete/preview_graph/export_trace)。",
+                description = "管理工作流库与轨迹。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1171,7 +1171,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_workflow_run",
-                description = "运行/推进工作流(start/cancel限session_local)。",
+                description = "运行/推进工作流。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1199,6 +1199,27 @@ public static class McpToolCatalog
                         model = new { type = "string" },
                         activeOnly = new { type = "boolean" },
                         limit = new { type = "integer" }
+                    }
+                }
+            },
+            new
+            {
+                name = "board_search_knowledge",
+                description = "检索/沉淀仓库经验库(全文与教训)。",
+                inputSchema = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        action = new { type = "string", @enum = new[] { "search", "record_lesson", "list_lessons", "reindex" } },
+                        query = new { type = "string" },
+                        sourceKind = new { type = "string", @enum = new[] { "all", "task", "lesson", "audit" } },
+                        limit = new { type = "integer" },
+                        title = new { type = "string" },
+                        content = new { type = "string" },
+                        category = new { type = "string" },
+                        taskId = new { type = "integer" },
+                        tags = new { type = "array", items = new { type = "string" } }
                     }
                 }
             },

@@ -145,6 +145,16 @@ public sealed class TaskMessageService
         return updated;
     }
 
+    public int MarkAllMessagesRead(long taskId)
+    {
+        int updated = _messageRepository.MarkMessagesRead(taskId, messageIds: null, DateTimeOffset.UtcNow);
+        if (updated > 0)
+        {
+            _notifier.NotifyChanged($"task_messages_read:{taskId}");
+        }
+        return updated;
+    }
+
     public IReadOnlyList<TaskMessage> GetUnackedInstructions(long taskId)
     {
         IReadOnlyList<TaskMessage> instructions = _messageRepository.GetUnreadByKind(taskId, Enum_MessageKind.Instruction);

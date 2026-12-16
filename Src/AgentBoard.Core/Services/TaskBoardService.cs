@@ -20,6 +20,7 @@ public sealed class TaskBoardService
     private readonly BoardRuntimeController _runtimeController;
     private readonly TaskGovernanceService? _governanceService;
     private volatile IWorkflowRuntimeStateProbe? _workflowStateProbe;
+    private volatile RepoKnowledgeService? _knowledgeService;
     private readonly Lock _mutationLock = new();
 
     public TaskBoardService(
@@ -72,6 +73,11 @@ public sealed class TaskBoardService
     public void AttachWorkflowRuntimeStateProbe(IWorkflowRuntimeStateProbe? probe)
     {
         _workflowStateProbe = probe;
+    }
+
+    public void AttachKnowledgeService(RepoKnowledgeService? service)
+    {
+        _knowledgeService = service;
     }
 
     /// <summary>
@@ -2310,6 +2316,7 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        _knowledgeService?.TryIndexTaskQuietly(updated);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }
@@ -2505,7 +2512,7 @@ public sealed class TaskBoardService
                     task.Id,
                     Enum_EventKind.MergeSucceeded,
                     $"已合入主分支并推送，提交哈希：{mergedCommitHash}",
-                    detail);
+                    CapEventDetail(detail));
 
                 UnlockEligibleDependentsUnderLock(allTasks, taskById, now);
             });
@@ -2513,6 +2520,7 @@ public sealed class TaskBoardService
         }
 
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
+        _knowledgeService?.TryIndexTaskQuietly(updated);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }
@@ -2625,7 +2633,7 @@ public sealed class TaskBoardService
                 Enum_EventKind kind = failureKind == Enum_MergeFailureKind.DeliveryVerificationFailed
                     ? Enum_EventKind.DeliveryMismatch
                     : (canAutoRetry ? Enum_EventKind.MergeRetried : Enum_EventKind.MergeFailed);
-                _repository.AppendEvent(task.Id, kind, eventMessage, outputLog);
+                _repository.AppendEvent(task.Id, kind, eventMessage, CapEventDetail(outputLog, BoardCoreConsts.MAX_FAILURE_EVENT_DETAIL_CHARS));
             });
 
             outcome = new MergeRetryOutcome
@@ -2874,6 +2882,7 @@ public sealed class TaskBoardService
         }
 
         _runtimeController.ClearMergeLockIfHeldBy(updated.Id);
+        _knowledgeService?.TryIndexTaskQuietly(updated);
         _notifier.NotifyChanged($"task_done:{updated.Id}");
         return updated;
     }
@@ -3391,8 +3400,25 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        if (archived)
+        {
+            _messageService?.MarkAllMessagesRead(updated.Id);
+        }
+
         _notifier.NotifyChanged(archived ? $"task_archived:{updated.Id}" : $"task_unarchived:{updated.Id}");
         return updated;
+    }
+
+    public static string? CapEventDetail(string? detail, int maxChars = BoardCoreConsts.MAX_EVENT_DETAIL_CHARS)
+    {
+        if (string.IsNullOrEmpty(detail) || detail.Length <= maxChars)
+        {
+            return detail;
+        }
+
+        const string suffix = "\n...(已截断，完整构建日志请见 test-logs/)";
+        int sliceLen = Math.Max(0, maxChars - suffix.Length);
+        return string.Concat(detail.AsSpan(0, sliceLen), suffix);
     }
 
     private TaskItem CreateTaskUnderLock(CreateTaskRequest request)

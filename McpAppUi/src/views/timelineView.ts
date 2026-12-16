@@ -1,4 +1,4 @@
-import type { TagItem, TimelineRangePreset, TimelineReport } from '../types';
+import type { TagItem, TaskLedgerSummaryReport, TimelineRangePreset, TimelineReport } from '../types';
 import {
   STAGE_COLORS,
   STATUS_LABELS,
@@ -110,6 +110,41 @@ export interface TimelineViewCallbacks {
   onToggleIncludeArchived: () => void;
   rangePreset: TimelineRangePreset | 'custom';
   onChangeRangePreset: (preset: TimelineRangePreset) => void;
+  ledgerReport?: TaskLedgerSummaryReport | null;
+}
+
+function formatTokenCompact(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(tokens);
+}
+
+function renderLedgerSummaryStrip(ledgerReport: TaskLedgerSummaryReport | null | undefined): string {
+  if (!ledgerReport || ledgerReport.totalEntries <= 0) {
+    return '';
+  }
+
+  const topModels = (ledgerReport.byModel || []).slice(0, 3).map(b =>
+    `<span class="badge badge-muted" title="输入 ${b.inputTokens.toLocaleString()} / 输出 ${b.outputTokens.toLocaleString()} / 缓存 ${b.cachedTokens.toLocaleString()}">${esc(b.key)}: ${formatTokenCompact(b.totalTokens)}</span>`
+  ).join(' ');
+  const topPhases = (ledgerReport.byPhase || []).slice(0, 3).map(b =>
+    `<span class="badge badge-info">${esc(b.key)} (${b.entryCount})</span>`
+  ).join(' ');
+  const costHtml = ledgerReport.totalEstimatedCostUsd > 0
+    ? `<span class="tl-kpi-item">估算费用 <strong style="color:var(--ok);">$${ledgerReport.totalEstimatedCostUsd.toFixed(4)}</strong></span>`
+    : '';
+
+  return `
+    <section class="tl-kpi-strip" id="tlLedgerStrip" aria-label="Token 与费用台账">
+      <div class="tl-kpi-items" style="flex-wrap:wrap;">
+        <span class="tl-kpi-item">台账记录 <strong>${ledgerReport.totalEntries}</strong> <span class="text-faint">(${ledgerReport.distinctTaskCount} 单)</span></span>
+        <span class="tl-kpi-item">累计 Token <strong style="color:var(--accent);">${formatTokenCompact(ledgerReport.totalTokens)}</strong> <span class="text-faint">(入 ${formatTokenCompact(ledgerReport.totalInputTokens)} / 出 ${formatTokenCompact(ledgerReport.totalOutputTokens)}${ledgerReport.totalCachedTokens > 0 ? ` / 缓存 ${formatTokenCompact(ledgerReport.totalCachedTokens)}` : ''})</span></span>
+        ${costHtml}
+        ${topModels ? `<span class="tl-kpi-item" style="gap:4px;"><span class="text-faint">模型:</span> ${topModels}</span>` : ''}
+        ${topPhases ? `<span class="tl-kpi-item" style="gap:4px;"><span class="text-faint">阶段:</span> ${topPhases}</span>` : ''}
+      </div>
+    </section>
+  `;
 }
 
 const TIMELINE_RANGE_OPTIONS: Array<{ key: TimelineRangePreset; label: string }> = [
@@ -232,6 +267,8 @@ export function renderTimelineView(
         ${archivedBtnHtml}
       </div>
     </section>
+
+    ${renderLedgerSummaryStrip(callbacks.ledgerReport)}
 
     <section class="tl-workspace" id="tlWorkspace">
       <div class="tl-toolbar">

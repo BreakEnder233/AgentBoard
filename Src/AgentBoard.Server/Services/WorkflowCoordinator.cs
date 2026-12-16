@@ -75,6 +75,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private readonly TaskStorageService? _storageService;
     private readonly TagService? _tagService;
     private readonly MergeWaitHub? _mergeWaitHub;
+    private readonly TaskLedgerService? _taskLedgerService;
+    private readonly RepoKnowledgeService? _knowledgeService;
     private readonly IProcessRunner _processRunner;
     private readonly string _globalWorkflowsRoot;
     private readonly ILogger<WorkflowCoordinator> _logger;
@@ -98,7 +100,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         TaskGovernanceService? governanceService = null,
         TaskStorageService? storageService = null,
         TagService? tagService = null,
-        MergeWaitHub? mergeWaitHub = null)
+        MergeWaitHub? mergeWaitHub = null,
+        TaskLedgerService? taskLedgerService = null,
+        RepoKnowledgeService? knowledgeService = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _workflowRepository = workflowRepository ?? throw new ArgumentNullException(nameof(workflowRepository));
@@ -115,6 +119,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         _storageService = storageService;
         _tagService = tagService;
         _mergeWaitHub = mergeWaitHub;
+        _taskLedgerService = taskLedgerService;
+        _knowledgeService = knowledgeService;
 
         StateProbe = new WorkflowRuntimeStateProbe(_workflowRepository, CreateLibraryStore);
         _boardService.AttachWorkflowRuntimeStateProbe(StateProbe);
@@ -1210,7 +1216,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     currentTask.UpdatedAtUtc = now;
                     repo.UpdateTask(currentTask);
                     repo.RecordStageTransition(currentTask.Id, Enum_TaskStatus.Failed, now, "工作流合并交付失败");
-                    repo.AppendEvent(currentTask.Id, Enum_EventKind.MergeFailed, $"工作流合并失败：{currentTask.LastError}", applyResult.OutputLog);
+                    repo.AppendEvent(currentTask.Id, Enum_EventKind.MergeFailed, $"工作流合并失败：{currentTask.LastError}", TaskBoardService.CapEventDetail(applyResult.OutputLog, BoardCoreConsts.MAX_FAILURE_EVENT_DETAIL_CHARS));
                     return (true, run, compiledGraph, exec.ExecutionId, false);
                 }
 
@@ -1225,7 +1231,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     currentTask.Id,
                     Enum_EventKind.MergeFailed,
                     $"工作流合并失败，已推进至 onMergeFail 步骤 '{run.CurrentStepId}'：{failureReason}",
-                    applyResult.OutputLog);
+                    TaskBoardService.CapEventDetail(applyResult.OutputLog, BoardCoreConsts.MAX_FAILURE_EVENT_DETAIL_CHARS));
                 return (true, run, compiledGraph, exec.ExecutionId, true);
             }, $"workflow_merge_failed:{task.Id}");
 
@@ -1534,6 +1540,22 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             }
 
             // 4) 新开独立会话（fresh / 首次 null→isolated / 跨 Adapter / 跨 Model / 原会话不可追发降级）
+            if (!string.IsNullOrWhiteSpace(task.SessionId))
+            {
+                long handoffDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - task.UpdatedAtUtc).TotalMilliseconds);
+                await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+                    _taskLedgerService,
+                    _adapterRegistry,
+                    _logger,
+                    task.Id,
+                    TaskBoardService.ResolveCurrentSessionAdapter(task),
+                    task.SessionId,
+                    ResolveCurrentSessionModel(task),
+                    phase: $"workflow:{step.LocalStepId}:handoff",
+                    durationMs: handoffDurationMs,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             IReadOnlyList<string>? tagHints = _tagService?.CollectPromptHints(task.TagIds);
             HydratedContextPack hydratedContext = TaskContextHydrator.Hydrate(
                 effectiveWorkingDir,
@@ -2182,8 +2204,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     {
         TaskExecutionCoordinator taskCoordinator = _taskCoordinator
             ?? throw new InvalidOperationException("WorkflowCoordinator 尚未绑定 TaskExecutionCoordinator。");
-        TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        TaskItem task = detail.Task;
+        bool isParentWrapUpWithoutWorktree = detail.Subtasks.Count > 0 &&
+            string.IsNullOrWhiteSpace(task.WorktreePath) &&
+            string.IsNullOrWhiteSpace(task.BranchName);
 
         ComposedWorkflowStepPrompt composed = ComposeStepPrompt(run, graph, step, task);
         string summary = !string.IsNullOrWhiteSpace(composed.RenderedSummary)
@@ -2192,6 +2218,25 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string? walkthroughPath = string.IsNullOrWhiteSpace(composed.RenderedWalkthroughPath)
             ? null
             : composed.RenderedWalkthroughPath.Trim();
+
+        // 当工单未强制开启 Walkthrough（RequireWalkthrough=false）时，内置模板（如 parent-wrapup-audit*）
+        // 可能仍带有默认 walkthroughPath（如 "walkthrough.md"）。仅当该可选文件实际已落盘时才传给闭单校验；
+        // 若文件不存在则清空为 null，避免无故阻塞闭单或触发 onMergeFail。
+        // 若 RequireWalkthrough=true，或路径非法越界（normalizedWt == null），则保持原样交由下游严格拦截。
+        if (!task.RequireWalkthrough && !string.IsNullOrWhiteSpace(walkthroughPath) && _storageService is not null)
+        {
+            string? normalizedWt = _storageService.TryNormalizeTaskStoragePath(taskId, walkthroughPath);
+            if (normalizedWt is not null)
+            {
+                string wtFullPath = Path.Combine(
+                    _storageService.GetTaskStorageDir(taskId, createIfMissing: false),
+                    normalizedWt.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(wtFullPath))
+                {
+                    walkthroughPath = null;
+                }
+            }
+        }
 
         WorkflowDeliverMode mode = step.DeliverMode ?? WorkflowDeliverMode.Auto;
         bool? autoMergeOverride = mode switch
@@ -2203,7 +2248,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         try
         {
-            if (mode == WorkflowDeliverMode.Complete)
+            if (mode == WorkflowDeliverMode.Complete || (mode == WorkflowDeliverMode.Auto && isParentWrapUpWithoutWorktree))
             {
                 await ExecuteDeliverCompleteAsync(taskId, run, exec, graph, summary, walkthroughPath, cancellationToken)
                     .ConfigureAwait(false);
@@ -2401,6 +2446,25 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         StateProbe.ClearTask(taskId);
         WaitHub.NotifyExecutionChanged(run.RunId, exec.ExecutionId, taskId);
         _mergeWaitHub?.NotifyMerged(taskId, baselineRef, _boardService.Config.BaseBranch, summary);
+
+        long completeDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - detail.Task.UpdatedAtUtc).TotalMilliseconds);
+        await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+            _taskLedgerService,
+            _adapterRegistry,
+            _logger,
+            taskId,
+            TaskBoardService.ResolveCurrentSessionAdapter(detail.Task),
+            detail.Task.SessionId,
+            ResolveCurrentSessionModel(detail.Task),
+            phase: "workflow:deliver_complete",
+            durationMs: completeDurationMs,
+            cancellationToken).ConfigureAwait(false);
+
+        TaskItem? completedSnapshot = _boardService.GetTaskDetail(taskId)?.Task;
+        if (completedSnapshot is not null)
+        {
+            _knowledgeService?.TryIndexTaskQuietly(completedSnapshot);
+        }
     }
 
     private Task<bool> AdvanceServerStepAndNotifyAsync(

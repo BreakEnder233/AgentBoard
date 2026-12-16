@@ -115,6 +115,10 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             command.ExecuteNonQuery();
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "VerifiedTestTrees", "CommitHash", "TEXT NULL");
+
+            using SqliteCommand pruneFlaky = connection.CreateCommand();
+            pruneFlaky.CommandText = "DELETE FROM TestFlakyHistory WHERE FailCount = 0 AND FlakyTransitions = 0;";
+            pruneFlaky.ExecuteNonQuery();
         }
     }
 
@@ -624,21 +628,43 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
         }
     }
 
-    public IReadOnlyList<TestFlakyRecord> LoadFlakyRecords(int limit)
+    public int PruneNeverFailedFlakyRecords()
     {
-        int cap = Math.Clamp(limit, 1, 500);
+        lock (_syncRoot)
+        {
+            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
+            using SqliteCommand cmd = connection.CreateCommand();
+            cmd.CommandText = "DELETE FROM TestFlakyHistory WHERE FailCount = 0 AND FlakyTransitions = 0;";
+            return cmd.ExecuteNonQuery();
+        }
+    }
+
+    public IReadOnlyList<TestFlakyRecord> LoadFlakyRecords(int limit = 0)
+    {
         lock (_syncRoot)
         {
             List<TestFlakyRecord> rows = [];
             using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
             using SqliteCommand cmd = connection.CreateCommand();
-            cmd.CommandText = """
-                SELECT CaseKey, SuiteKey, CaseName, PassCount, FailCount, FlakyTransitions, LastOutcome, LastErrorSummary, LastSeenAtUtc
-                FROM TestFlakyHistory
-                ORDER BY FlakyTransitions DESC, FailCount DESC, LastSeenAtUtc DESC
-                LIMIT $limit;
-                """;
-            cmd.Parameters.AddWithValue("$limit", cap);
+            if (limit > 0)
+            {
+                int cap = Math.Clamp(limit, 1, 50_000);
+                cmd.CommandText = """
+                    SELECT CaseKey, SuiteKey, CaseName, PassCount, FailCount, FlakyTransitions, LastOutcome, LastErrorSummary, LastSeenAtUtc
+                    FROM TestFlakyHistory
+                    ORDER BY FlakyTransitions DESC, FailCount DESC, LastSeenAtUtc DESC
+                    LIMIT $limit;
+                    """;
+                cmd.Parameters.AddWithValue("$limit", cap);
+            }
+            else
+            {
+                cmd.CommandText = """
+                    SELECT CaseKey, SuiteKey, CaseName, PassCount, FailCount, FlakyTransitions, LastOutcome, LastErrorSummary, LastSeenAtUtc
+                    FROM TestFlakyHistory
+                    ORDER BY FlakyTransitions DESC, FailCount DESC, LastSeenAtUtc DESC;
+                    """;
+            }
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
             {

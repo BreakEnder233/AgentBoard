@@ -261,6 +261,45 @@ test('bridge-routes: 鉴权拦截与全部 7 个桥接端点行为正确', async
     });
     assert.equal(missingResp.status, 404);
 
+    // 4.5 GET /sessions/<id>/usage（无统计字段时安全降级；存在 usage 字段时准确提取）
+    const noUsageResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/usage`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(noUsageResp.status, 200);
+    const noUsageData = await noUsageResp.json();
+    assert.equal(noUsageData.supported, false);
+    assert.equal(noUsageData.inputTokens, 0);
+
+    const sessionCtrl = ctx.get('sessionController');
+    const origState = sessionCtrl.state;
+    sessionCtrl.state = async ({ sessionId }) => {
+      const base = await origState({ sessionId });
+      return {
+        ...base,
+        model: 'deepseek-reasoner',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 340,
+          cachedTokens: 600,
+          estimatedCostUsd: 0.0125,
+          durationMs: 4200,
+        },
+      };
+    };
+    const withUsageResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/usage`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(withUsageResp.status, 200);
+    const withUsageData = await withUsageResp.json();
+    assert.equal(withUsageData.supported, true);
+    assert.equal(withUsageData.model, 'deepseek-reasoner');
+    assert.equal(withUsageData.inputTokens, 1200);
+    assert.equal(withUsageData.outputTokens, 340);
+    assert.equal(withUsageData.cachedTokens, 600);
+    assert.equal(withUsageData.estimatedCostUsd, 0.0125);
+    assert.equal(withUsageData.durationMs, 4200);
+    sessionCtrl.state = origState;
+
     // 5. POST /sessions/<id>/cancel -> 状态变为 Idle
     const cancelResp = await fetch(`${server.baseUrl}/api/agent-board/bridge/sessions/sess-1/cancel`, {
       method: 'POST',

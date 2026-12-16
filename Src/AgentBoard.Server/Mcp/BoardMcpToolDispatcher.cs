@@ -52,6 +52,7 @@ public sealed class BoardMcpToolDispatcher
     private readonly TaskGovernanceService? _governanceService;
     private readonly ProgressSummaryService? _progressService;
     private readonly TaskReportExportService? _reportExportService;
+    private readonly RepoKnowledgeService? _knowledgeService;
     private readonly ILogger<BoardMcpToolDispatcher> _logger;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
@@ -82,7 +83,8 @@ public sealed class BoardMcpToolDispatcher
         TaskGovernanceService? governanceService = null,
         ProgressSummaryService? progressService = null,
         TaskReportExportService? reportExportService = null,
-        ParentEscalationCoordinator? parentEscalationCoordinator = null)
+        ParentEscalationCoordinator? parentEscalationCoordinator = null,
+        RepoKnowledgeService? knowledgeService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -97,6 +99,7 @@ public sealed class BoardMcpToolDispatcher
         _governanceService = governanceService;
         _progressService = progressService;
         _reportExportService = reportExportService;
+        _knowledgeService = knowledgeService;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _payloadBuilder = new BoardSnapshotPayloadBuilder(
             boardService,
@@ -310,6 +313,7 @@ public sealed class BoardMcpToolDispatcher
                 "board_get_logs" => HandleGetLogs(args),
                 "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_search_knowledge" => HandleSearchKnowledge(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
 
@@ -1487,6 +1491,62 @@ public sealed class BoardMcpToolDispatcher
             : null;
 
         return _progressService.BuildProgress(taskId, budgetBytes, liveChangedPaths, liveFingerprint, latestVerifyStatus);
+    }
+
+    private object HandleSearchKnowledge(JsonElement args)
+    {
+        if (_knowledgeService is null)
+        {
+            throw new InvalidOperationException("仓库知识检索服务未启用。");
+        }
+
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "search").Trim().ToLowerInvariant();
+        switch (action)
+        {
+            case "search":
+            {
+                string query = McpJsonArgReader.RequireString(args, "query");
+                string? sourceKind = McpJsonArgReader.GetString(args, "sourceKind");
+                int limit = McpJsonArgReader.GetInt(args, "limit") ?? 15;
+                return _knowledgeService.Search(query, sourceKind, limit);
+            }
+
+            case "record_lesson":
+            {
+                string title = McpJsonArgReader.RequireString(args, "title");
+                string content = McpJsonArgReader.RequireString(args, "content");
+                string category = McpJsonArgReader.GetString(args, "category") ?? "general";
+                long? sourceTaskId = McpJsonArgReader.GetLong(args, "taskId");
+                IReadOnlyList<string> tags = McpJsonArgReader.GetStringList(args, "tags");
+                RepoLesson created = _knowledgeService.RecordLesson(new RecordRepoLessonRequest
+                {
+                    Title = title,
+                    Content = content,
+                    Category = category,
+                    SourceTaskId = sourceTaskId,
+                    Tags = [.. tags],
+                    CreatedBy = "agent:mcp"
+                });
+                return new { lesson = created };
+            }
+
+            case "list_lessons":
+            {
+                string? category = McpJsonArgReader.GetString(args, "category");
+                int limit = McpJsonArgReader.GetInt(args, "limit") ?? 50;
+                IReadOnlyList<RepoLesson> lessons = _knowledgeService.ListLessons(category, limit);
+                return new { count = lessons.Count, lessons };
+            }
+
+            case "reindex":
+            {
+                KnowledgeReindexResult reindexed = _knowledgeService.RebuildIndex();
+                return reindexed;
+            }
+
+            default:
+                throw new ArgumentException($"不支持的知识库操作：{action}。");
+        }
     }
 
     private async Task<object> HandleArchiveTaskAsync(JsonElement args, CancellationToken cancellationToken)

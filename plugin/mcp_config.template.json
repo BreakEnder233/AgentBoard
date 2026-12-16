@@ -117,6 +117,9 @@
         },
         "board_workflow_run": {
           "eager": true
+        },
+        "board_search_knowledge": {
+          "eager": true
         }
       }
     }

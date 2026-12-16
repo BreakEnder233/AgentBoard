@@ -34,6 +34,7 @@ import type {
   TaskAttachment,
   TaskCommitInspection,
   TaskDetailPayload,
+  TaskLedgerSummaryReport,
   TaskStorageFileInfo,
   TestProfilerRadarReport,
   TimelineReport,
@@ -350,6 +351,10 @@ export class McpBoardTransport implements BoardTransport {
 
   getTimeline(filterParams: Record<string, unknown>): Promise<TimelineReport> {
     return this.callTool<TimelineReport>('board_get_timeline', filterParams);
+  }
+
+  getLedgerAnalytics(_filterParams: Record<string, unknown> = {}): Promise<TaskLedgerSummaryReport | null> {
+    return Promise.resolve(null);
   }
 
   inspectCommits(taskId: number): Promise<TaskCommitInspection> {

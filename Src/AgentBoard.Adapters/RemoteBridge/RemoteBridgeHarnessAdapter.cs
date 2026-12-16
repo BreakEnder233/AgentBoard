@@ -425,6 +425,37 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         };
     }
 
+    public async Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        string trimmedId = sessionId.Trim();
+        RemoteBridgeRegistration snapshot = GetRegistrationSnapshot();
+        string path = $"{AdapterConsts.REMOTE_BRIDGE_PATH_SESSIONS}/{Uri.EscapeDataString(trimmedId)}{AdapterConsts.REMOTE_BRIDGE_PATH_SESSION_USAGE_SUFFIX}";
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            using HttpRequestMessage httpRequest = CreateRequest(HttpMethod.Get, snapshot, path);
+            using HttpResponseMessage response = await CreateHttpClient().SendAsync(httpRequest, timeoutCts.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            string body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            return AdapterUsageParser.TryParseFromJsonString(trimmedId, Name, body, "remote-bridge:usage");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(sessionId))

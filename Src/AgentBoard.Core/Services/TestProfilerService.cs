@@ -27,6 +27,7 @@ public sealed class TestProfilerService
 {
     private const int MAX_SUITE_SAMPLES_PER_KEY = 20;
     private const int MAX_RECENT_PROFILES = 40;
+    private const int MAX_IN_MEMORY_PASSED_CASES = 50_000;
 
     private readonly ITestQueueStateRepository? _stateRepository;
     private readonly Lock _syncRoot = new();
@@ -34,6 +35,7 @@ public sealed class TestProfilerService
     private readonly List<TestRunProfileSummary> _recentProfiles = [];
     private readonly Dictionary<string, TestRunProfileSummary> _profilesByRunId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TestFlakyRecord> _flakyByCaseKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _recentlyPassedCounts = new(StringComparer.OrdinalIgnoreCase);
 
     public TestProfilerService(ITestQueueStateRepository? stateRepository = null)
     {
@@ -268,7 +270,7 @@ public sealed class TestProfilerService
                 }
             }
 
-            // 3. 更新不稳定（Flaky）用例翻转追踪。
+            // 3. 更新不稳定（Flaky）用例翻转追踪（仅将发生过失败的用例持久化至 SQLite，避免纯绿用例撑爆数据库）。
             foreach (ParsedTestCaseResult c in allCases)
             {
                 if (!string.Equals(c.Outcome, "Passed", StringComparison.Ordinal) &&
@@ -281,13 +283,36 @@ public sealed class TestProfilerService
                 bool isFail = string.Equals(c.Outcome, "Failed", StringComparison.Ordinal);
                 if (!_flakyByCaseKey.TryGetValue(caseKey, out TestFlakyRecord? flaky))
                 {
+                    if (!isFail)
+                    {
+                        if (_recentlyPassedCounts.Count >= MAX_IN_MEMORY_PASSED_CASES && !_recentlyPassedCounts.ContainsKey(caseKey))
+                        {
+                            _recentlyPassedCounts.Clear();
+                        }
+                        _recentlyPassedCounts[caseKey] = _recentlyPassedCounts.GetValueOrDefault(caseKey) + 1;
+                        continue;
+                    }
+
+                    _recentlyPassedCounts.Remove(caseKey, out int priorPassCount);
                     flaky = new TestFlakyRecord
                     {
                         CaseKey = caseKey,
                         SuiteKey = c.SuiteKey,
-                        CaseName = c.CaseName
+                        CaseName = c.CaseName,
+                        PassCount = priorPassCount,
+                        FailCount = 1,
+                        FlakyTransitions = priorPassCount > 0 ? 1 : 0,
+                        LastOutcome = "Failed",
+                        LastErrorSummary = string.IsNullOrWhiteSpace(c.ErrorSummary) ? null : c.ErrorSummary,
+                        LastSeenAtUtc = now
                     };
                     _flakyByCaseKey[caseKey] = flaky;
+                    if (flaky.FlakyTransitions > 0)
+                    {
+                        hitFlakyCases.Add($"{c.SuiteKey}.{c.CaseName}");
+                    }
+                    updatedFlakyRecords.Add(flaky);
+                    continue;
                 }
 
                 bool flippedNow = !string.IsNullOrEmpty(flaky.LastOutcome) &&
@@ -684,7 +709,7 @@ public sealed class TestProfilerService
         {
             IReadOnlyList<PersistedTestUnitDurationSample> suiteSamples = _stateRepository.LoadRecentTestUnitDurationSamples(MAX_SUITE_SAMPLES_PER_KEY);
             IReadOnlyList<TestRunProfileSummary> profiles = _stateRepository.LoadRecentTestRunProfiles(MAX_RECENT_PROFILES);
-            IReadOnlyList<TestFlakyRecord> flaky = _stateRepository.LoadFlakyRecords(300);
+            IReadOnlyList<TestFlakyRecord> flaky = _stateRepository.LoadFlakyRecords(0);
 
             lock (_syncRoot)
             {

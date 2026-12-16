@@ -43,7 +43,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             config.ResolveLogsRootPath(),
             config.ResolveTestLogsRootPath(),
             config.LogRetentionDays,
-            config.LogMaxFileSizeMb);
+            config.LogMaxFileSizeMb,
+            testLogRetentionDays: config.TestLogRetentionDays,
+            testLogMaxTotalMb: config.TestLogMaxTotalMb);
         LogLevel minLogLevel = BoardLogStore.ParseMinLevel(config.LogMinLevel, LogLevel.Information);
         ILoggerFactory scopedLoggerFactory = new RepoScopedLoggerFactory(loggerFactory, LogStore, minLogLevel);
 
@@ -82,6 +84,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             MessageService);
         ProgressSummaryService = new ProgressSummaryService(TaskRepository, GovernanceRepository, GovernanceService);
         ReportExportService = new TaskReportExportService(TaskRepository, GovernanceService, StorageService);
+        KnowledgeService = new RepoKnowledgeService(taskRepo, TaskRepository, GovernanceRepository, StorageService, notifier);
+        TaskLedgerRepository = new SqliteTaskLedgerRepository(taskRepo);
+        TaskLedgerService = new TaskLedgerService(TaskLedgerRepository, TaskRepository, notifier);
 
         BoardService = new TaskBoardService(
             TaskRepository,
@@ -95,6 +100,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             AttachmentService,
             StorageService,
             GovernanceService);
+        BoardService.AttachKnowledgeService(KnowledgeService);
+        GovernanceService.AttachKnowledgeService(KnowledgeService);
 
         PrecheckRunner = new ProcessScheduledPrecheckRunner(processRunner);
         ScheduledTaskService = new ScheduledTaskService(
@@ -191,7 +198,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             GovernanceService,
             StorageService,
             TagService,
-            MergeWaitHub);
+            MergeWaitHub,
+            TaskLedgerService,
+            KnowledgeService);
         WorkflowStartupRecoveryService = new WorkflowStartupRecoveryService(
             BoardService,
             WorkflowRunRepository,
@@ -207,7 +216,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             MessageService,
             GovernanceService,
             StorageService,
-            VcsProvider);
+            VcsProvider,
+            TaskLedgerService);
         GovernanceService.ParentEscalationRaised += ParentEscalationCoordinator.OnParentEscalationRaised;
         MessageService.MessageSent += ParentEscalationCoordinator.OnTaskMessageSent;
 
@@ -230,7 +240,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             VcsProvider,
             processRunner,
             GovernanceService,
-            scopedLoggerFactory.CreateLogger<IndependentDiffReviewService>());
+            scopedLoggerFactory.CreateLogger<IndependentDiffReviewService>(),
+            TaskLedgerService);
 
         Coordinator = new TaskExecutionCoordinator(
             BoardService,
@@ -248,7 +259,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             GovernanceService,
             processRunner,
             DeliveryGateService,
-            IndependentDiffReviewService);
+            IndependentDiffReviewService,
+            TaskLedgerService);
         Coordinator.AttachWorkflowCoordinator(WorkflowCoordinator);
         WorkflowCoordinator.AttachTaskCoordinator(Coordinator);
 
@@ -276,7 +288,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             GovernanceService,
             ProgressSummaryService,
             ReportExportService,
-            ParentEscalationCoordinator);
+            ParentEscalationCoordinator,
+            KnowledgeService);
 
         _workers =
         [
@@ -350,6 +363,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public TaskGovernanceService GovernanceService { get; }
     public ProgressSummaryService ProgressSummaryService { get; }
     public TaskReportExportService ReportExportService { get; }
+    public RepoKnowledgeService KnowledgeService { get; }
+    public SqliteTaskLedgerRepository TaskLedgerRepository { get; }
+    public TaskLedgerService TaskLedgerService { get; }
     public ModelCatalogService ModelCatalog { get; }
     public AdapterPromptProfileResolver PromptProfileResolver { get; }
     public BoardMcpAdapterHandler AdapterHandler { get; }

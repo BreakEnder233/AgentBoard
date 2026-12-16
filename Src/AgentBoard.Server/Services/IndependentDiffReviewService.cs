@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
@@ -37,6 +38,7 @@ public sealed class IndependentDiffReviewService
     private readonly IVcsWorkspaceProvider _vcsProvider;
     private readonly IProcessRunner _processRunner;
     private readonly TaskGovernanceService? _governanceService;
+    private readonly TaskLedgerService? _ledgerService;
     private readonly ILogger<IndependentDiffReviewService> _logger;
 
     public IndependentDiffReviewService(
@@ -45,7 +47,8 @@ public sealed class IndependentDiffReviewService
         IVcsWorkspaceProvider vcsProvider,
         IProcessRunner processRunner,
         TaskGovernanceService? governanceService = null,
-        ILogger<IndependentDiffReviewService>? logger = null)
+        ILogger<IndependentDiffReviewService>? logger = null,
+        TaskLedgerService? ledgerService = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _adapterRegistry = adapterRegistry ?? throw new ArgumentNullException(nameof(adapterRegistry));
@@ -53,6 +56,7 @@ public sealed class IndependentDiffReviewService
         _processRunner = processRunner ?? throw new ArgumentNullException(nameof(processRunner));
         _governanceService = governanceService;
         _logger = logger ?? NullLogger<IndependentDiffReviewService>.Instance;
+        _ledgerService = ledgerService;
     }
 
     public async Task<IndependentDiffReviewResult> ReviewCandidateAsync(
@@ -100,6 +104,7 @@ public sealed class IndependentDiffReviewService
         AdapterLaunchResult? launched = null;
         AdapterSessionStatus? lastStatus = null;
         bool timedOut = false;
+        Stopwatch reviewStopwatch = Stopwatch.StartNew();
 
         try
         {
@@ -185,8 +190,20 @@ public sealed class IndependentDiffReviewService
         }
         finally
         {
+            reviewStopwatch.Stop();
             if (launched is not null && !string.IsNullOrWhiteSpace(launched.SessionId) && !cancellationToken.IsCancellationRequested)
             {
+                await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+                    _ledgerService,
+                    adapter,
+                    _logger,
+                    task.Id,
+                    launched.SessionId,
+                    resolvedModel,
+                    "independent_diff_review",
+                    reviewStopwatch.ElapsedMilliseconds,
+                    CancellationToken.None).ConfigureAwait(false);
+
                 try
                 {
                     await adapter.ArchiveSessionAsync(launched.SessionId, archived: true, CancellationToken.None).ConfigureAwait(false);

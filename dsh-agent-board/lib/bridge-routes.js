@@ -104,6 +104,13 @@ export function createBridgeRouteHandler(options) {
           return;
         }
 
+        // 4.5 GET /sessions/<sessionId>/usage
+        if (method === 'GET' && segments.length === 2 && segments[1] === 'usage') {
+          const usage = await bridge.getSessionUsage(sessionId);
+          sendJson(res, 200, usage);
+          return;
+        }
+
         // 5. POST /sessions/<sessionId>/cancel
         if (method === 'POST' && segments.length === 2 && segments[1] === 'cancel') {
           const result = await bridge.cancelSession(sessionId);

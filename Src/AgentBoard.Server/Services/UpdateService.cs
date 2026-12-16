@@ -105,8 +105,11 @@ public sealed class UpdateService
 
         (_currentVersion, _currentCommit, _builtAtUtc) = ProbeLocalBuildMetadata(InstallMode, _installDirectory);
 
-        // 启动时仅执行本地只读探测与旧临时脱壳目录清理，绝不发起任何外网请求或 git fetch。
+        // 启动时仅执行本地只读探测与旧临时脱壳/.old-runtime 目录清理，绝不发起任何外网请求或 git fetch。
         TryCleanupStaleRunners(_userConfigStore.UpdatesDirectory);
+        CleanupStaleOldRuntimeDirectories(Path.Combine(_installDirectory, ServerHostCommandResolver.OLD_RUNTIME_DIR_NAME), TimeSpan.FromDays(3));
+        CleanupStaleOldRuntimeDirectories(Path.Combine(_installDirectory, "Src", "AgentBoard.Server", "bin", "Release", ServerHostCommandResolver.OLD_RUNTIME_DIR_NAME), TimeSpan.FromDays(3));
+        CleanupStaleOldRuntimeDirectories(Path.Combine(_userConfigStore.UserHomeDirectory, "old-runtime"), TimeSpan.FromDays(3));
         if (InstallMode == Enum_UpdateInstallMode.GitSource)
         {
             TryRefreshLocalGitMetadata(force: true);
@@ -1713,6 +1716,56 @@ public sealed class UpdateService
         {
             // 启动期尽力清理残留脱壳目录，忽略锁定或权限异常。
         }
+    }
+
+    public static int CleanupStaleOldRuntimeDirectories(
+        string oldRuntimeRoot,
+        TimeSpan maxAge,
+        DateTimeOffset? nowUtc = null)
+    {
+        if (string.IsNullOrWhiteSpace(oldRuntimeRoot) || !Directory.Exists(oldRuntimeRoot))
+        {
+            return 0;
+        }
+
+        DateTime now = (nowUtc ?? DateTimeOffset.UtcNow).UtcDateTime;
+        DateTime ageCutoff = now - maxAge;
+        DateTime safetyCutoff = now.AddMinutes(-60);
+        int deleted = 0;
+
+        try
+        {
+            List<DirectoryInfo> dirs = new DirectoryInfo(oldRuntimeRoot)
+                .GetDirectories()
+                .OrderByDescending(d => d.LastWriteTimeUtc)
+                .ToList();
+
+            // 保留最近 60 分钟内或未超 maxAge 的目录，仅清理超龄历史退避目录。
+            foreach (DirectoryInfo dir in dirs)
+            {
+                DateTime mtime = dir.LastWriteTimeUtc;
+                if (mtime >= safetyCutoff || mtime >= ageCutoff)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    dir.Delete(recursive: true);
+                    deleted++;
+                }
+                catch
+                {
+                    // 旧进程尚未退出或 DLL 仍被占用时跳过。
+                }
+            }
+        }
+        catch
+        {
+            // 忽略目录枚举异常。
+        }
+
+        return deleted;
     }
 
     private static void CopyDirectoryRecursive(string sourceDir, string destinationDir)

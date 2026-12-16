@@ -29,6 +29,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly TaskGovernanceService? _governanceService;
     private readonly TaskDeliveryGateService? _deliveryGateService;
     private readonly IndependentDiffReviewService? _independentDiffReviewService;
+    private readonly TaskLedgerService? _ledgerService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
     private readonly TagService? _tagService;
@@ -70,7 +71,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         TaskGovernanceService? governanceService = null,
         IProcessRunner? processRunner = null,
         TaskDeliveryGateService? deliveryGateService = null,
-        IndependentDiffReviewService? independentDiffReviewService = null)
+        IndependentDiffReviewService? independentDiffReviewService = null,
+        TaskLedgerService? ledgerService = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -81,6 +83,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         _governanceService = governanceService;
         _deliveryGateService = deliveryGateService;
         _independentDiffReviewService = independentDiffReviewService;
+        _ledgerService = ledgerService;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
         _logger = logger;
@@ -660,6 +663,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             resolvedHash,
             _boardService.Config.BaseBranch,
             $"工单 #{taskId} 已标记完成（提交：{hashText}）。");
+        await TryRecordTaskLedgerAsync(updated, ResolveLedgerPhase(updated), cancellationToken).ConfigureAwait(false);
         return updated;
     }
 
@@ -1078,6 +1082,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 {
                     IHarnessAdapter adapter = _adapterRegistry.Resolve(TaskBoardService.ResolveCurrentSessionAdapter(item));
                     await adapter.CancelSessionAsync(item.SessionId, cancellationToken).ConfigureAwait(false);
+                    await TryRecordTaskLedgerAsync(item, ResolveLedgerPhase(item), cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -1301,6 +1306,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 }
 
                 await NotifyOriginalSessionMergedAsync(task, applyResult.DeliveredRef, worktreeCleaned, cancellationToken).ConfigureAwait(false);
+                await TryRecordTaskLedgerAsync(task, ResolveLedgerPhase(task), cancellationToken).ConfigureAwait(false);
                 _logger.LogInformation("工单 #{TaskId} 已成功交付，Ref={Commit}", task.Id, applyResult.DeliveredRef);
                 return;
             }
@@ -1343,6 +1349,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
             else if (updated.Status == Enum_TaskStatus.Failed)
             {
+                await TryRecordTaskLedgerAsync(updated, ResolveLedgerPhase(updated), cancellationToken).ConfigureAwait(false);
                 _mergeWaitHub?.NotifyMergeFailed(updated.Id, _boardService.Config.BaseBranch, failureReason);
             }
         }
@@ -1417,18 +1424,21 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
         }
 
-        try
+        if (wokeWaiter || !worktreeCleaned)
         {
-            _messageService?.SendMessage(task.Id, new SendTaskMessageRequest
+            try
             {
-                SenderRole = Enum_MessageSenderRole.System,
-                Kind = Enum_MessageKind.Notice,
-                Content = mergedMessage
-            });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "写入工单 #{TaskId} 合入系统通知消息失败", task.Id);
+                _messageService?.SendMessage(task.Id, new SendTaskMessageRequest
+                {
+                    SenderRole = Enum_MessageSenderRole.System,
+                    Kind = Enum_MessageKind.Notice,
+                    Content = mergedMessage
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "写入工单 #{TaskId} 合入系统通知消息失败", task.Id);
+            }
         }
 
         if (wokeWaiter || updatedMetadata)
@@ -1653,6 +1663,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 _boardService.ClearWorktreeLocation(taskId);
             }
 
+            await TryRecordTaskLedgerAsync(deliveredTask, ResolveLedgerPhase(deliveredTask), cancellationToken).ConfigureAwait(false);
             return deliveredTask;
         }
 
@@ -2053,5 +2064,48 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         return $"{reviewRes.Summary}\n" + string.Join("\n", reviewRes.Findings.Select(f => $"- {f}"));
+    }
+
+    private Task TryRecordTaskLedgerAsync(TaskItem task, string phase, CancellationToken cancellationToken)
+    {
+        if (_ledgerService is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        long durationMs = 0;
+        DateTimeOffset endUtc = task.CompletedAtUtc ?? DateTimeOffset.UtcNow;
+        if (endUtc > task.CreatedAtUtc)
+        {
+            durationMs = (long)(endUtc - task.CreatedAtUtc).TotalMilliseconds;
+        }
+
+        string effectiveAdapter = TaskBoardService.ResolveCurrentSessionAdapter(task);
+        string? effectiveModel = !string.IsNullOrWhiteSpace(task.SessionId)
+            ? task.SessionRecords.FirstOrDefault(r => string.Equals(r.SessionId, task.SessionId, StringComparison.OrdinalIgnoreCase))?.Model ?? task.Model
+            : task.Model;
+
+        return SessionUsageLedgerCollector.TryCollectAndRecordAsync(
+            _ledgerService,
+            _adapterRegistry,
+            _logger,
+            task.Id,
+            effectiveAdapter,
+            task.SessionId,
+            effectiveModel,
+            phase,
+            durationMs,
+            cancellationToken);
+    }
+
+    private static string ResolveLedgerPhase(TaskItem task)
+    {
+        return task.ExecutionMode switch
+        {
+            Enum_ExecutionMode.PlanOnly => "plan",
+            Enum_ExecutionMode.Workflow => "workflow",
+            Enum_ExecutionMode.ExternalSession => "external",
+            _ => "execution"
+        };
     }
 }

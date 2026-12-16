@@ -77,6 +77,8 @@ public static class BoardCoreConsts
     public const string DEFAULT_LOG_MIN_LEVEL = "Information";
     public const int DEFAULT_LOG_RETENTION_DAYS = 14;
     public const int DEFAULT_LOG_MAX_FILE_SIZE_MB = 10;
+    public const int DEFAULT_TEST_LOG_RETENTION_DAYS = 7;
+    public const int DEFAULT_TEST_LOG_MAX_TOTAL_MB = 256;
     public const int DEFAULT_LOG_BUFFER_CAPACITY = 2000;
     public const int DEFAULT_LOG_QUERY_LIMIT = 200;
     public const int MAX_LOG_QUERY_LIMIT = 1000;
@@ -93,4 +95,6 @@ public static class BoardCoreConsts
     public const int DEFAULT_CONTEXT_HYDRATION_MAX_REFS = 12;
     public const int DEFAULT_PARENT_SHARED_CONTEXT_MAX_INLINE_BYTES = 8 * 1024;
     public const int MAX_STORED_CHANGED_FILES = 60;
+    public const int MAX_EVENT_DETAIL_CHARS = 2048;
+    public const int MAX_FAILURE_EVENT_DETAIL_CHARS = 8192;
 }

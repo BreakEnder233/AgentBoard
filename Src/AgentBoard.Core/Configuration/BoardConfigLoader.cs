@@ -167,6 +167,14 @@ public static class BoardConfigLoader
         config.VerifyScalePolicy.TestPathPatterns ??= [];
         config.VerifyScalePolicy.DisallowedPatterns ??= [];
         config.GuardedTestAutoExpandPatterns ??= [];
+        if (config.TestLogRetentionDays <= 0)
+        {
+            config.TestLogRetentionDays = BoardCoreConsts.DEFAULT_TEST_LOG_RETENTION_DAYS;
+        }
+        if (config.TestLogMaxTotalMb <= 0)
+        {
+            config.TestLogMaxTotalMb = BoardCoreConsts.DEFAULT_TEST_LOG_MAX_TOTAL_MB;
+        }
 
         return (config, loadedConfigFile, externalSmartTestPath, externalLoadError);
     }
