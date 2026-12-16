@@ -115,12 +115,24 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
   // 热更新切换与无感重连状态
   let activeApplyInProgress = false;
   let initialBootId: string | null = null;
+  let applyStartedAtMs: number | null = null;
   let isReconnecting = false;
   let reconnectingStartedAt: number | null = null;
   let reconnectTimeoutError: string | null = null;
   let pollTimer: number | undefined;
   let pollInFlight = false;
   let startupToastShown = false;
+
+  const isFreshLastResult = (lr: UpdateStatusPayload['lastResult'], startedAtMs: number | null): boolean => {
+    if (!lr) return false;
+    if (startedAtMs !== null && lr.finishedAtUtc) {
+      const finishedMs = Date.parse(lr.finishedAtUtc);
+      if (Number.isFinite(finishedMs) && finishedMs < startedAtMs - 5000) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const close = () => {
     closeModal('updateModal');
@@ -164,21 +176,29 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
   };
 
   const handleRestartCompleted = (next: UpdateStatusPayload) => {
+    const startedAtMs = applyStartedAtMs;
+    const freshResult = isFreshLastResult(next.lastResult, startedAtMs) ? next.lastResult : null;
+    const normalizedNext: UpdateStatusPayload = freshResult ? next : { ...next, lastResult: null };
+
     stopPolling();
     activeApplyInProgress = false;
     initialBootId = null;
+    applyStartedAtMs = null;
     reconnectTimeoutError = null;
     setReconnecting(false);
-    applyStatus(next);
+    applyStatus(normalizedNext);
     render();
 
-    if (next.lastResult?.rolledBack) {
-      const msg = next.lastResult.message || `更新失败并已自动回滚至 ${formatVersionTag(next.lastResult.fromVersion)}`;
+    if (freshResult && (freshResult.rolledBack || !freshResult.succeeded)) {
+      const msg = freshResult.message
+        || (freshResult.rolledBack
+          ? `更新失败并已自动回滚至 ${formatVersionTag(freshResult.fromVersion)}`
+          : `更新未成功（${formatVersionTag(freshResult.fromVersion)} → ${formatVersionTag(freshResult.toVersion)}）`);
       showToast(msg, { isError: true, durationMs: 12000 });
       return;
     }
 
-    const verLabel = formatVersionTag(next.lastResult?.toVersion || next.currentVersion);
+    const verLabel = formatVersionTag(freshResult?.toVersion || normalizedNext.currentVersion);
     if (transport.mode === 'web') {
       void transport.dismissUpdateResult().catch(() => {});
       showToast(`已热更新至 ${verLabel}，正在加载最新界面...`);
@@ -186,7 +206,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
         window.location.reload();
       }, 800);
     } else {
-      void callbacks.onUpdateCompleted?.(next);
+      void callbacks.onUpdateCompleted?.(normalizedNext);
       showToast(`已更新至 ${verLabel}，重新打开看板面板可加载最新界面`, { durationMs: 8000 });
     }
   };
@@ -208,6 +228,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
       if (next.state === 'Switching') {
         activeApplyInProgress = true;
         if (!initialBootId) initialBootId = next.bootId;
+        if (applyStartedAtMs === null) applyStartedAtMs = Date.now();
         setReconnecting(true, '新版服务正在重启，预计 2~10 秒自动重连...');
         render();
         scheduleNextPoll();
@@ -225,6 +246,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
       const wasActiveApply = activeApplyInProgress;
       activeApplyInProgress = false;
       initialBootId = null;
+      applyStartedAtMs = null;
       setReconnecting(false);
       render();
 
@@ -273,6 +295,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
         if (status.state !== 'Checking') {
           activeApplyInProgress = true;
           if (!initialBootId) initialBootId = status.bootId;
+          if (applyStartedAtMs === null) applyStartedAtMs = Date.now();
         }
         if (status.state === 'Switching') {
           setReconnecting(true, '新版服务正在重启，预计 2~10 秒自动重连...');
@@ -333,6 +356,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
 
     initialBootId = currentStatus.bootId;
     activeApplyInProgress = true;
+    applyStartedAtMs = Date.now();
     reconnectTimeoutError = null;
     loadError = null;
     render();
@@ -353,6 +377,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
       } else {
         activeApplyInProgress = false;
         initialBootId = null;
+        applyStartedAtMs = null;
         render();
         if (status.state === 'Failed' && status.errorMessage) {
           showToast(`启动热更新失败：${status.errorMessage}`, { isError: true });
@@ -362,6 +387,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
       const msg = (err as Error).message || '触发更新失败';
       activeApplyInProgress = false;
       initialBootId = null;
+      applyStartedAtMs = null;
       loadError = msg;
       render();
       showToast(`触发更新失败：${msg}`, { isError: true });
@@ -379,6 +405,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
         stopPolling();
         activeApplyInProgress = false;
         initialBootId = null;
+        applyStartedAtMs = null;
         setReconnecting(false);
       }
       showToast('已请求取消更新');
@@ -700,6 +727,7 @@ export function createUpdateModal(transport: BoardTransport, callbacks: UpdateMo
           if (status.state !== 'Checking') {
             activeApplyInProgress = true;
             initialBootId = status.bootId;
+            if (applyStartedAtMs === null) applyStartedAtMs = Date.now();
           }
           if (status.state === 'Switching') {
             setReconnecting(true, '新版服务正在重启，预计 2~10 秒自动重连...');

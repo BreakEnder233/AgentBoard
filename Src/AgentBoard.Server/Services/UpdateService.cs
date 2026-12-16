@@ -318,6 +318,8 @@ public sealed class UpdateService
             }
         }
 
+        // 启动新一轮更新时立即清除历史 last-result.json，避免切换完成后前端抢先读到上一次陈旧结果。
+        DeleteLastResult(_userConfigStore.UserHomeDirectory);
         _notifier.NotifyChanged("update_status_changed");
 
         _ = Task.Run(

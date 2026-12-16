@@ -53,6 +53,13 @@ public static class UpdateApplier
 
         Log($"=== 开始执行自动更新：Mode={plan.Mode}, From={plan.FromVersion}, To={plan.ToVersion}, OldPid={plan.OldPid}, Server={plan.ServerBaseUrl} ===");
 
+        // 入口处强制清除历史 last-result.json（兼容从旧版服务拉起新版 UpdateApplier 的场景），
+        // 避免新版（或回滚旧版）刚启动监听时前端轮询误读上一次失败/回滚记录。
+        if (UpdateService.DeleteLastResult(userHome))
+        {
+            Log("已清除历史更新结果记录（last-result.json）。");
+        }
+
         using HttpClient httpClient = new() { Timeout = TimeSpan.FromSeconds(10) };
         List<string> pausedRepoIds = [];
         bool queuesRestored = false;
@@ -183,6 +190,7 @@ public static class UpdateApplier
             TryKillFailedNewServer(newServerProc, plan.TargetReleaseDirectory, stableExePath, log);
 
             bool rolledBack = false;
+            bool rollbackResultPreWritten = false;
             if (!string.IsNullOrWhiteSpace(plan.PreviousReleaseDirectory) && Directory.Exists(plan.PreviousReleaseDirectory))
             {
                 try
@@ -194,6 +202,19 @@ public static class UpdateApplier
                     {
                         RestoreUserDataBackup(userHome, backupDir, log);
                     }
+
+                    // 在重新拉起旧版服务前先落盘回滚结果，避免前端在旧版刚就绪瞬间抢先轮询读到 null 误判更新成功。
+                    UpdateService.WriteLastResult(userHome, new LastUpdateResult
+                    {
+                        FinishedAtUtc = DateTimeOffset.UtcNow,
+                        Succeeded = false,
+                        RolledBack = true,
+                        FromVersion = plan.FromVersion,
+                        ToVersion = plan.ToVersion,
+                        InstallMode = Enum_UpdateInstallMode.ReleaseBundle,
+                        Message = $"新版健康检查失败，已自动回滚至旧版本：{failReason}"
+                    });
+                    rollbackResultPreWritten = true;
 
                     log($"重新拉起旧版服务：{stableExePath}");
                     using Process? oldServerProc = LaunchDaemonServer(stableExePath, plan.ListenHost, plan.ListenPort, userHome, log);
@@ -218,18 +239,21 @@ public static class UpdateApplier
                 log($"[WARN] 未找到有效的旧版本目录（PreviousReleaseDirectory={plan.PreviousReleaseDirectory}），无法切换回旧版。");
             }
 
-            UpdateService.WriteLastResult(userHome, new LastUpdateResult
+            if (!rolledBack || !rollbackResultPreWritten)
             {
-                FinishedAtUtc = DateTimeOffset.UtcNow,
-                Succeeded = false,
-                RolledBack = rolledBack,
-                FromVersion = plan.FromVersion,
-                ToVersion = plan.ToVersion,
-                InstallMode = Enum_UpdateInstallMode.ReleaseBundle,
-                Message = rolledBack
-                    ? $"新版健康检查失败，已自动回滚至旧版本：{failReason}"
-                    : $"新版健康检查失败且自动回滚未完全恢复：{failReason}"
-            });
+                UpdateService.WriteLastResult(userHome, new LastUpdateResult
+                {
+                    FinishedAtUtc = DateTimeOffset.UtcNow,
+                    Succeeded = false,
+                    RolledBack = rolledBack,
+                    FromVersion = plan.FromVersion,
+                    ToVersion = plan.ToVersion,
+                    InstallMode = Enum_UpdateInstallMode.ReleaseBundle,
+                    Message = rolledBack
+                        ? $"新版健康检查失败，已自动回滚至旧版本：{failReason}"
+                        : $"新版健康检查失败且自动回滚未完全恢复：{failReason}"
+                });
+            }
 
             if (rolledBack)
             {
@@ -243,10 +267,7 @@ public static class UpdateApplier
         newServerProc?.Dispose();
         log($"新版健康检查通过：bootId={newBootId}");
 
-        // 6. 还原 runtime（queuesPaused: false 等）
-        await RestoreSavedRuntimesAsync(httpClient, plan, log).ConfigureAwait(false);
-
-        // 7. 写入成功结果
+        // 6. 先写入成功结果（避免前端在还原 runtime 期间轮询不到结果），再还原 runtime
         UpdateService.WriteLastResult(userHome, new LastUpdateResult
         {
             FinishedAtUtc = DateTimeOffset.UtcNow,
@@ -257,6 +278,9 @@ public static class UpdateApplier
             InstallMode = Enum_UpdateInstallMode.ReleaseBundle,
             Message = $"已成功从 v{plan.FromVersion} 更新至 v{plan.ToVersion}。"
         });
+
+        // 7. 还原 runtime（queuesPaused: false 等）
+        await RestoreSavedRuntimesAsync(httpClient, plan, log).ConfigureAwait(false);
 
         // 8. 清理历史版本目录（保留当前版本 + 最近 2 个历史版本）与 staging
         PruneOldReleases(Path.Combine(appDir, UpdateService.RELEASES_SUBDIR), plan.TargetReleaseDirectory, log);
@@ -324,7 +348,6 @@ public static class UpdateApplier
         if (exitCode != 0)
         {
             string errDetail = string.IsNullOrWhiteSpace(stderr) ? $"Install.ps1 退出码 {exitCode}" : stderr.Trim();
-            await EnsureServerOnlineFallbackAsync(httpClient, plan, userHome, log).ConfigureAwait(false);
             UpdateService.WriteLastResult(userHome, new LastUpdateResult
             {
                 FinishedAtUtc = DateTimeOffset.UtcNow,
@@ -335,6 +358,7 @@ public static class UpdateApplier
                 InstallMode = Enum_UpdateInstallMode.GitSource,
                 Message = $"源码热更新失败：{errDetail}"
             });
+            await EnsureServerOnlineFallbackAsync(httpClient, plan, userHome, log).ConfigureAwait(false);
             return false;
         }
 
@@ -349,7 +373,6 @@ public static class UpdateApplier
         {
             string errDetail = healthError ?? "源码更新后服务健康检查失败";
             log($"[ERROR] GitSource 更新后健康检查失败：{errDetail}");
-            await EnsureServerOnlineFallbackAsync(httpClient, plan, userHome, log).ConfigureAwait(false);
             UpdateService.WriteLastResult(userHome, new LastUpdateResult
             {
                 FinishedAtUtc = DateTimeOffset.UtcNow,
@@ -360,12 +383,11 @@ public static class UpdateApplier
                 InstallMode = Enum_UpdateInstallMode.GitSource,
                 Message = $"源码更新后健康检查未通过：{errDetail}"
             });
+            await EnsureServerOnlineFallbackAsync(httpClient, plan, userHome, log).ConfigureAwait(false);
             return false;
         }
 
         log($"GitSource 更新健康检查通过：bootId={newBootId}");
-        await RestoreSavedRuntimesAsync(httpClient, plan, log).ConfigureAwait(false);
-
         UpdateService.WriteLastResult(userHome, new LastUpdateResult
         {
             FinishedAtUtc = DateTimeOffset.UtcNow,
@@ -376,6 +398,7 @@ public static class UpdateApplier
             InstallMode = Enum_UpdateInstallMode.GitSource,
             Message = $"已从源码成功更新至 {plan.ToVersion}。"
         });
+        await RestoreSavedRuntimesAsync(httpClient, plan, log).ConfigureAwait(false);
         return true;
     }
 

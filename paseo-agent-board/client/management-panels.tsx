@@ -1325,9 +1325,11 @@ export function SoftwareUpdateCard({ theme }: { theme: PluginScreenProps["theme"
 
   const [localStatus, setLocalStatus] = useState<UpdateStatus | null>(null);
   const [forceDuringMerge, setForceDuringMerge] = useState(false);
+  const [applyInProgress, setApplyInProgress] = useState(false);
   const [waitingRestart, setWaitingRestart] = useState(false);
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const initialBootIdRef = useRef<string | null>(null);
+  const applyStartedAtRef = useRef<number | null>(null);
 
   const isStatusActive = localStatus ? ACTIVE_UPDATE_STATES.has(localStatus.state) : false;
 
@@ -1335,43 +1337,79 @@ export function SoftwareUpdateCard({ theme }: { theme: PluginScreenProps["theme"
   const statusQuery = useQuery({
     queryKey: ["agentboard", "updateStatus"],
     queryFn: () => runQuery({ kind: "update_status" }),
-    refetchInterval: isStatusActive || waitingRestart ? 1000 : false,
+    refetchInterval: isStatusActive || applyInProgress || waitingRestart ? 1000 : false,
   });
+
+  useEffect(() => {
+    if (statusQuery.isError && applyInProgress) {
+      setWaitingRestart(true);
+    }
+  }, [statusQuery.isError, applyInProgress]);
 
   useEffect(() => {
     const fetched = statusQuery.data?.updateStatus ?? null;
     if (!fetched) return;
-    setLocalStatus(fetched);
 
-    if (waitingRestart && initialBootIdRef.current && fetched.bootId && fetched.bootId !== initialBootIdRef.current) {
+    if ((applyInProgress || waitingRestart) && initialBootIdRef.current && fetched.bootId && fetched.bootId !== initialBootIdRef.current) {
+      const startedAtMs = applyStartedAtRef.current;
+      const rawResult = fetched.lastResult ?? null;
+      const isFreshResult = (() => {
+        if (!rawResult) return false;
+        if (startedAtMs !== null && rawResult.finishedAtUtc) {
+          const finishedMs = Date.parse(rawResult.finishedAtUtc);
+          if (Number.isFinite(finishedMs) && finishedMs < startedAtMs - 5000) {
+            return false;
+          }
+        }
+        return true;
+      })();
+      const freshResult = isFreshResult ? rawResult : null;
+
+      setLocalStatus(freshResult ? fetched : { ...fetched, lastResult: null });
+      setApplyInProgress(false);
       setWaitingRestart(false);
       initialBootIdRef.current = null;
+      applyStartedAtRef.current = null;
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "snapshot"] });
-      if (fetched.lastResult?.rolledBack) {
+      if (freshResult && (freshResult.rolledBack || !freshResult.succeeded)) {
         setNotice({
-          text: fetched.lastResult.message || `更新失败并已自动回滚至 ${formatUpdateVersion(fetched.lastResult.fromVersion)}`,
+          text:
+            freshResult.message
+            || (freshResult.rolledBack
+              ? `更新失败并已自动回滚至 ${formatUpdateVersion(freshResult.fromVersion)}`
+              : `更新未成功（${formatUpdateVersion(freshResult.fromVersion)} → ${formatUpdateVersion(freshResult.toVersion)}）`),
           isError: true,
         });
       } else {
         setNotice({
-          text: `已热更新至 ${formatUpdateVersion(fetched.lastResult?.toVersion ?? fetched.currentVersion)}`,
+          text: `已热更新至 ${formatUpdateVersion(freshResult?.toVersion ?? fetched.currentVersion)}`,
           isError: false,
         });
       }
       return;
     }
 
+    setLocalStatus(fetched);
+
     if (fetched.state === "Switching") {
       if (!initialBootIdRef.current) initialBootIdRef.current = fetched.bootId;
+      if (applyStartedAtRef.current === null) applyStartedAtRef.current = Date.now();
+      setApplyInProgress(true);
       setWaitingRestart(true);
-    } else if (waitingRestart && !ACTIVE_UPDATE_STATES.has(fetched.state) && fetched.bootId === initialBootIdRef.current) {
+    } else if (ACTIVE_UPDATE_STATES.has(fetched.state) && fetched.state !== "Checking") {
+      if (!initialBootIdRef.current) initialBootIdRef.current = fetched.bootId;
+      if (applyStartedAtRef.current === null) applyStartedAtRef.current = Date.now();
+      setApplyInProgress(true);
+    } else if ((applyInProgress || waitingRestart) && !ACTIVE_UPDATE_STATES.has(fetched.state) && fetched.bootId === initialBootIdRef.current) {
+      setApplyInProgress(false);
       setWaitingRestart(false);
       initialBootIdRef.current = null;
+      applyStartedAtRef.current = null;
       if (fetched.state === "Failed" && fetched.errorMessage) {
         setNotice({ text: `更新失败：${fetched.errorMessage}`, isError: true });
       }
     }
-  }, [statusQuery.data, waitingRestart, queryClient]);
+  }, [statusQuery.data, applyInProgress, waitingRestart, queryClient]);
 
   const updateMutation = useMutation({
     mutationFn: executeAction,
@@ -1380,21 +1418,43 @@ export function SoftwareUpdateCard({ theme }: { theme: PluginScreenProps["theme"
         setLocalStatus(res.updateStatus);
       }
       if (variables.action === "update_apply" && res.ok) {
-        setWaitingRestart(true);
+        if (!initialBootIdRef.current && res.updateStatus?.bootId) {
+          initialBootIdRef.current = res.updateStatus.bootId;
+        }
+        if (applyStartedAtRef.current === null) {
+          applyStartedAtRef.current = Date.now();
+        }
+        setApplyInProgress(true);
+        if (res.updateStatus?.state === "Switching") {
+          setWaitingRestart(true);
+        }
+      } else if (variables.action === "update_cancel" && res.ok) {
+        if (!res.updateStatus || !ACTIVE_UPDATE_STATES.has(res.updateStatus.state)) {
+          setApplyInProgress(false);
+          setWaitingRestart(false);
+          initialBootIdRef.current = null;
+          applyStartedAtRef.current = null;
+        }
       }
       if (res.message) {
         setNotice({ text: res.message, isError: !res.ok });
       }
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "updateStatus"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (variables.action === "update_apply") {
+        setApplyInProgress(false);
+        setWaitingRestart(false);
+        initialBootIdRef.current = null;
+        applyStartedAtRef.current = null;
+      }
       setNotice({ text: err instanceof Error ? err.message : "更新操作失败", isError: true });
     },
   });
 
   const status = localStatus ?? statusQuery.data?.updateStatus ?? null;
   const active = Boolean(status && ACTIVE_UPDATE_STATES.has(status.state));
-  const isBusy = updateMutation.isPending || active || waitingRestart;
+  const isBusy = updateMutation.isPending || active || applyInProgress || waitingRestart;
   const canCancel = Boolean(status && !waitingRestart && CANCELLABLE_UPDATE_STATES.has(status.state));
   const check = status?.lastCheck ?? null;
   const pct =
@@ -1558,6 +1618,7 @@ export function SoftwareUpdateCard({ theme }: { theme: PluginScreenProps["theme"
                   theme={theme}
                   onPress={() => {
                     if (status) initialBootIdRef.current = status.bootId;
+                    applyStartedAtRef.current = Date.now();
                     setNotice(null);
                     updateMutation.mutate({ action: "update_apply", forceDuringMerge });
                   }}

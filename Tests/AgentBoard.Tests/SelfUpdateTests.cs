@@ -596,6 +596,77 @@ public sealed class SelfUpdateTests : IDisposable
         Assert.True(app.Lifetime.ApplicationStopping.IsCancellationRequested);
     }
 
+    [Fact]
+    public async Task StartApplyUpdate_ClearsStaleLastResultImmediately()
+    {
+        string userHome = Path.Combine(_tempRoot, "clear-stale-home");
+        string installDir = Path.Combine(userHome, "app", "releases", "v0.4.1");
+        Directory.CreateDirectory(installDir);
+        File.WriteAllText(
+            Path.Combine(installDir, ServerHostCommandResolver.RELEASE_META_FILE_NAME),
+            """{"installMode":"release","version":"0.4.1","commit":"abc1234"}""",
+            new UTF8Encoding(false));
+
+        UserBoardConfigStore store = new(userHome);
+        store.UpdatePreferences(updateFeedUrl: "https://example.test/releases/manifest.json");
+
+        // 模拟上一次更新失败回滚遗留的 last-result.json
+        UpdateService.WriteLastResult(userHome, new LastUpdateResult
+        {
+            FinishedAtUtc = DateTimeOffset.UtcNow.AddMinutes(-10),
+            Succeeded = false,
+            RolledBack = true,
+            FromVersion = "0.4.1",
+            ToVersion = "0.6.0",
+            InstallMode = Enum_UpdateInstallMode.ReleaseBundle,
+            Message = "新版健康检查失败，已自动回滚至旧版本"
+        });
+        Assert.NotNull(UpdateService.ReadLastResult(userHome));
+
+        TaskCompletionSource<bool> releaseDownloadTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        StubHttpMessageHandler handler = new(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri.EndsWith("manifest.json", StringComparison.Ordinal))
+            {
+                string manifestJson = JsonSerializer.Serialize(new
+                {
+                    version = "0.6.2",
+                    downloadUrl = "https://example.test/releases/AgentBoard-win-x64-v0.6.2.zip",
+                    sha256 = new string('a', 64),
+                    sizeBytes = 1234
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(manifestJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            // 下载请求阻塞至测试取消，避免真正启动外部脱壳进程
+            releaseDownloadTcs.Task.GetAwaiter().GetResult();
+            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        });
+
+        ServerHostInvocation hostInvocation = new(
+            FileName: Path.Combine(installDir, "server", "AgentBoard.Server.exe"),
+            PrefixArguments: [],
+            InstallMode: Enum_UpdateInstallMode.ReleaseBundle,
+            InstallRootDirectory: installDir,
+            StableExecutablePath: null);
+        UpdateService svc = CreateUpdateService(store, handler, hostInvocation);
+
+        UpdateStatusPayload checkedStatus = await svc.CheckForUpdatesAsync();
+        Assert.NotNull(checkedStatus.LastCheck);
+        Assert.True(checkedStatus.LastCheck!.HasUpdate);
+        Assert.NotNull(checkedStatus.LastResult);
+
+        UpdateStatusPayload applyingStatus = svc.StartApplyUpdate(forceDuringMerge: false);
+        Assert.Null(applyingStatus.LastResult);
+        Assert.Null(UpdateService.ReadLastResult(userHome));
+
+        svc.CancelUpdate();
+        releaseDownloadTcs.TrySetResult(true);
+    }
+
     private UpdateService CreateUpdateService(
         UserBoardConfigStore store,
         HttpMessageHandler handler,
