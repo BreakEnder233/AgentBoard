@@ -697,6 +697,61 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         Assert.NotNull(mRead);
     }
 
+    // 行为: AgentBoard/board_get_task紧凑模式返回dependents摘要且includeFull=true返回完整下游、阶段耗时、消息与文件字段
+    [Fact]
+    public async Task CompactAndFullGetTask_IncludesDependentsAndPreservesFullFields()
+    {
+        string dbPath = Path.Combine(_tempDir, "get-task-dependents.db");
+        SqliteTaskRepository repo = new(dbPath);
+        repo.Initialize();
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "GetTaskRepo",
+            RepositoryRoot = _tempDir,
+            DataDirectory = _tempDir
+        };
+        BoardChangeNotifier notifier = new();
+        TaskAttachmentService att = new(new SqliteTaskAttachmentRepository(dbPath), repo, config, notifier);
+        TaskStorageService storage = new(repo, config, notifier, att);
+        TaskMessageService msg = new(repo, new SqliteTaskMessageRepository(dbPath), notifier);
+        SqliteTaskTimelineRepository timeline = new(dbPath);
+        TaskBoardService board = new(repo, config, notifier, timelineRepository: timeline, messageService: msg, attachmentService: att, storageService: storage);
+
+        TaskItem upstream = board.CreateTask(new CreateTaskRequest { Title = "上游工单", PublishImmediately = true });
+        TaskItem downstream = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "下游工单",
+            DependencyIds = [upstream.Id],
+            PublishImmediately = false
+        });
+        storage.WriteTextDocument(upstream.Id, "notes.md", "# Notes\n");
+
+        TaskExecutionCoordinator coord = new(
+            board, gitManager: null, new HarnessAdapterRegistry([]), new SessionWakeHub(notifier),
+            NullLogger<TaskExecutionCoordinator>.Instance, messageService: msg);
+        BoardMcpToolDispatcher mcp = new(board, coord, new HarnessAdapterRegistry([]), new SessionWakeHub(notifier), messageService: msg);
+
+        using JsonDocument compactDoc = await CallMcpAsync(mcp, "board_get_task", new { taskId = upstream.Id });
+        JsonElement compactDetail = compactDoc.RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("detail");
+        Assert.True(compactDetail.TryGetProperty("dependents", out JsonElement compactDeps));
+        Assert.Equal(JsonValueKind.Array, compactDeps.ValueKind);
+        Assert.Single(compactDeps.EnumerateArray());
+        Assert.Equal(downstream.Id, compactDeps[0].GetProperty("id").GetInt64());
+        Assert.Equal("下游工单", compactDeps[0].GetProperty("title").GetString());
+        Assert.False(compactDetail.TryGetProperty("stageSpans", out _));
+
+        using JsonDocument fullDoc = await CallMcpAsync(mcp, "board_get_task", new { taskId = upstream.Id, includeFull = true });
+        JsonElement fullDetail = fullDoc.RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("detail");
+        Assert.True(fullDetail.TryGetProperty("dependents", out JsonElement fullDeps));
+        Assert.Single(fullDeps.EnumerateArray());
+        Assert.Equal(downstream.Id, fullDeps[0].GetProperty("id").GetInt64());
+        Assert.True(fullDetail.TryGetProperty("stageSpans", out _));
+        Assert.True(fullDetail.TryGetProperty("workspaceFiles", out JsonElement wsFiles));
+        Assert.Single(wsFiles.EnumerateArray());
+        Assert.True(wsFiles[0].GetProperty("isText").GetBoolean());
+        Assert.True(wsFiles[0].GetProperty("isMarkdown").GetBoolean());
+    }
+
     // 行为: AgentBoard/IndependentDiffReviewService不采信重试前的旧NeedsChanges、正确超时中止Unknown状态、尊重RequirePassedVerdict且支持Directory并发审查
     [Fact]
     public async Task IndependentDiffReview_EdgeCases_UnknownTimeout_StaleReview_NonRequire_AndDirectoryParallel()

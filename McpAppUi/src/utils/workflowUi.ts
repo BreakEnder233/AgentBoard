@@ -218,7 +218,7 @@ export async function loadWorkflowCatalog(
     }
   }
   const res = await transport.listWorkflows({ kind: 'workflow' });
-  const items = res.workflows || [];
+  const items = Array.isArray(res?.workflows) ? res.workflows : [];
   workflowListCache.set(cacheKey, items);
   return items;
 }

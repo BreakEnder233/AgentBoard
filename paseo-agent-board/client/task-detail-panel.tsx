@@ -673,7 +673,9 @@ export function TaskDetailPanel({
                 {Object.entries(wfRun.run.loopDomainIterations).length > 0
                   ? Object.entries(wfRun.run.loopDomainIterations)
                       .map(([domainId, cnt]) => {
-                        const b = wfPreview?.loopBoundaries.find((x) => x.subflowDomainId === domainId || x.stepId === domainId);
+                        const b = wfPreview?.loopBoundaries?.find(
+                          (x) => x.loopKey === domainId || x.subflowDomainId === domainId || x.stepId === domainId,
+                        );
                         return `${domainId}: ${cnt}${b ? `/${b.maxIterations}` : ""}`;
                       })
                       .join(" · ")

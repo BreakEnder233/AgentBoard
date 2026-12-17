@@ -423,7 +423,10 @@ public static class McpToolCatalog
                         tagIds = new { type = "array", items = new { type = "integer" } },
                         includeChildTags = new { type = "boolean" },
                         parentTaskId = new { type = "integer" },
-                        includeArchived = new { type = "boolean" }
+                        includeArchived = new { type = "boolean" },
+                        archivedOnly = new { type = "boolean" },
+                        limit = new { type = "integer" },
+                        offset = new { type = "integer" }
                     }
                 }
             },
@@ -939,7 +942,8 @@ public static class McpToolCatalog
                         fromUtc = new { type = "string" },
                         toUtc = new { type = "string" },
                         tagIds = new { type = "array", items = new { type = "integer" } },
-                        includeChildTags = new { type = "boolean" }
+                        includeChildTags = new { type = "boolean" },
+                        includeArchived = new { type = "boolean" }
                     }
                 }
             },

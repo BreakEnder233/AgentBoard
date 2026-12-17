@@ -205,9 +205,19 @@ async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
     ...options
   });
   const text = await response.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (!response.ok) {
+        throw new Error(`请求失败（HTTP ${response.status}）`);
+      }
+      throw new Error('服务端返回了非 JSON 响应');
+    }
+  }
   if (!response.ok) {
-    throw new Error(data.error || `请求失败（HTTP ${response.status}）`);
+    throw new Error((typeof data.error === 'string' && data.error) || `请求失败（HTTP ${response.status}）`);
   }
   return data as T;
 }
@@ -516,11 +526,21 @@ export class WebBoardTransport implements BoardTransport {
       body: formData
     });
     const text = await response.text();
-    const data = text ? JSON.parse(text) : {};
-    if (!response.ok) {
-      throw new Error(data.error || `上传附件失败（HTTP ${response.status}）`);
+    let data: Record<string, unknown> = {};
+    if (text) {
+      try {
+        data = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        if (!response.ok) {
+          throw new Error(`上传附件失败（HTTP ${response.status}）`);
+        }
+        throw new Error('上传附件返回了非 JSON 响应');
+      }
     }
-    return data as TaskAttachment;
+    if (!response.ok) {
+      throw new Error((typeof data.error === 'string' && data.error) || `上传附件失败（HTTP ${response.status}）`);
+    }
+    return data as unknown as TaskAttachment;
   }
 
   deleteAttachment(attachmentId: string): Promise<unknown> {
@@ -645,8 +665,9 @@ export class WebBoardTransport implements BoardTransport {
     });
   }
 
-  listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]> {
-    return apiJson<OrphanWorktreeInfo[]>('/api/maintenance/worktrees');
+  async listOrphanWorktrees(): Promise<OrphanWorktreeInfo[]> {
+    const res = await apiJson<OrphanWorktreeInfo[]>('/api/maintenance/worktrees');
+    return Array.isArray(res) ? res : [];
   }
 
   cleanupOrphanWorktrees(paths: string[], deleteBranches: boolean): Promise<{ cleaned: number }> {

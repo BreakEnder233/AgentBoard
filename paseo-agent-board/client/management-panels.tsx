@@ -2633,19 +2633,19 @@ export function WorkflowLibraryPanel({
             ) : graph ? (
               <View style={{ gap: 6 }}>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                  入口：{graph.entryStepId} · 节点 {graph.nodeCount ?? graph.nodes.length} · 连边{" "}
+                  入口：{graph.entryStepId} · 节点 {graph.nodeCount ?? graph.nodes?.length ?? 0} · 连边{" "}
                   {graph.edgeCount ?? graph.edges?.length ?? 0} · 步数熔断 {graph.maxTotalSteps}
                 </Text>
-                {graph.loopBoundaries.length > 0 ? (
+                {(graph.loopBoundaries ?? []).length > 0 ? (
                   <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
                     有界循环：
-                    {graph.loopBoundaries
+                    {(graph.loopBoundaries ?? [])
                       .map((b) => `${b.subflowDomainId || b.stepId} (≤${b.maxIterations}→${b.onMaxIterations ?? "$escalate"})`)
                       .join(" · ")}
                   </Text>
                 ) : null}
                 <View style={{ gap: 4 }}>
-                  {graph.nodes.map((node, idx) => {
+                  {(graph.nodes ?? []).map((node, idx) => {
                     const outEdges = (graph.edges ?? []).filter((e) => e.fromStepId === node.id);
                     return (
                       <View key={node.id} style={{ padding: 6, borderRadius: 6, backgroundColor: colors.surface1, gap: 2 }}>

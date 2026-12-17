@@ -83,60 +83,64 @@ export function createBatchEditModal(
   };
 
   const syncWorkflowSection = async (explicitWorkflowId?: string | null) => {
-    const editable = getEditableTasks();
-    const hasExistingWorkflow = editable.some(t => t.executionMode === 'Workflow' || Boolean(t.workflowId));
-    const showSection = inMode.value === 'Workflow' || (inMode.value === '' && hasExistingWorkflow);
-    beWorkflowWrap.classList.toggle('hidden', !showSection);
-
-    const allLocked = isAllWorkflowLocked();
-    inMode.disabled = allLocked;
-    inWorkflowId.disabled = allLocked || inClearWorkflow.checked;
-    inClearWorkflow.disabled = allLocked || inMode.value === 'Workflow';
-    if (inMode.value === 'Workflow') {
-      inClearWorkflow.checked = false;
-    }
-
-    if (!showSection) {
-      inWorkflowMeta.textContent = '';
-      inWorkflowInputsHost.classList.add('hidden');
-      inWorkflowInputsHost.innerHTML = '';
-      return;
-    }
-
-    const seq = ++workflowLoadSeq;
-    const currentVal = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inWorkflowId.value;
     try {
-      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+      const editable = getEditableTasks();
+      const hasExistingWorkflow = editable.some(t => t.executionMode === 'Workflow' || Boolean(t.workflowId));
+      const showSection = inMode.value === 'Workflow' || (inMode.value === '' && hasExistingWorkflow);
+      beWorkflowWrap.classList.toggle('hidden', !showSection);
+
+      const allLocked = isAllWorkflowLocked();
+      inMode.disabled = allLocked;
+      inWorkflowId.disabled = allLocked || inClearWorkflow.checked;
+      inClearWorkflow.disabled = allLocked || inMode.value === 'Workflow';
+      if (inMode.value === 'Workflow') {
+        inClearWorkflow.checked = false;
+      }
+
+      if (!showSection) {
+        inWorkflowMeta.textContent = '';
+        inWorkflowInputsHost.classList.add('hidden');
+        inWorkflowInputsHost.innerHTML = '';
+        return;
+      }
+
+      const seq = ++workflowLoadSeq;
+      const currentVal = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inWorkflowId.value;
+      try {
+        workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+      } catch {
+        workflowCatalog = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+
+      inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentVal, '— 保持各工单原样 —');
+      inWorkflowId.value = currentVal;
+
+      const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentVal);
+      inWorkflowMeta.textContent = selectedWf
+        ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
+        : '';
+
+      if (!currentVal || inClearWorkflow.checked) {
+        workflowInputSpecs = [];
+        inWorkflowInputsHost.classList.add('hidden');
+        inWorkflowInputsHost.innerHTML = '';
+        return;
+      }
+
+      inWorkflowInputsHost.classList.remove('hidden');
+      inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
+      try {
+        workflowInputSpecs = await loadWorkflowInputs(transport, currentVal);
+      } catch {
+        workflowInputSpecs = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+      inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, {}, allLocked, 'be');
+      updateChangeSummary();
     } catch {
-      workflowCatalog = [];
+      // ignore non-fatal workflow form sync error
     }
-    if (seq !== workflowLoadSeq) return;
-
-    inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentVal, '— 保持各工单原样 —');
-    inWorkflowId.value = currentVal;
-
-    const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentVal);
-    inWorkflowMeta.textContent = selectedWf
-      ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
-      : '';
-
-    if (!currentVal || inClearWorkflow.checked) {
-      workflowInputSpecs = [];
-      inWorkflowInputsHost.classList.add('hidden');
-      inWorkflowInputsHost.innerHTML = '';
-      return;
-    }
-
-    inWorkflowInputsHost.classList.remove('hidden');
-    inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
-    try {
-      workflowInputSpecs = await loadWorkflowInputs(transport, currentVal);
-    } catch {
-      workflowInputSpecs = [];
-    }
-    if (seq !== workflowLoadSeq) return;
-    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, {}, allLocked, 'be');
-    updateChangeSummary();
   };
 
   const getEditableTasks = (): TaskItem[] =>
@@ -248,7 +252,7 @@ export function createBatchEditModal(
     markFieldModified(inTagMode, Boolean(tagMode));
     if (!tagMode || !currentBoard) return;
 
-    const flat = buildFlatTagTree(currentBoard.snapshot.tags || []);
+    const flat = buildFlatTagTree(currentBoard.snapshot?.tags || []);
     if (flat.length === 0) {
       tagPicker.innerHTML = '<span class="task-id">暂无标签（可在“更多 → 标签管理”创建）</span>';
       return;
@@ -497,12 +501,12 @@ export function createBatchEditModal(
     inAutoMerge.value = '';
     inRequireWalkthrough.value = '';
 
-    inAdapter.innerHTML = boardState.adapters
+    inAdapter.innerHTML = (boardState.adapters || [])
       .map(a => `<option value="${esc(a.name)}">${esc(a.displayName || a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
       .join('');
     inAdapter.value = resolveDefaultAdapterName(boardState);
 
-    const presets = [...new Set(['default', ...(boardState.config.verifyPresets || []), 'skip'])];
+    const presets = [...new Set(['default', ...(boardState.config?.verifyPresets || []), 'skip'])];
     inPreset.innerHTML = [
       '<option value="">— 保持各工单原样 —</option>',
       ...presets.map(p => `<option value="${esc(p)}">${p === 'default' ? '默认验证' : p === 'skip' ? '跳过验证' : esc(p)}</option>`)
@@ -510,7 +514,7 @@ export function createBatchEditModal(
     inPreset.value = '';
 
     const selectedIdSet = new Set(targetTasks.map(t => t.id));
-    const parentCandidates = boardState.snapshot.tasks.filter(
+    const parentCandidates = (boardState.snapshot?.tasks || []).filter(
       t => !t.isArchived && !selectedIdSet.has(t.id) && t.status !== 'Cancelled'
     );
     inParent.innerHTML = [

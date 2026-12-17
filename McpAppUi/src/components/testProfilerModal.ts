@@ -5,11 +5,12 @@ import type {
   SmartTestPreviewResult,
   TestProfilerRadarReport
 } from '../types';
-import { confirmAction, esc, formatMsDuration, showToast } from '../utils';
+import { confirmAction, copyTextWithToast, esc, formatMsDuration, showToast } from '../utils';
 import { closeModal, openModal, registerModal } from '../utils/modalManager';
 
 export interface TestProfilerModalController {
   open(boardState: BoardPayload | null): Promise<void>;
+  reset(): void;
   close(): void;
 }
 
@@ -70,7 +71,7 @@ export function createTestProfilerModal(
     const flakyCount = (radarData.flakyTests || []).filter(f => f.flakyTransitions > 0).length;
 
     const effText = latest
-      ? `${latest.effectiveParallelism.toFixed(2)}x (${Math.round(latest.parallelismEfficiencyRatio * 100)}%)`
+      ? `${Number(latest.effectiveParallelism ?? 0).toFixed(2)}x (${Math.round(Number(latest.parallelismEfficiencyRatio ?? 0) * 100)}%)`
       : '-';
     const wallText = latest ? formatMsDuration(latest.wallDurationMs) : '-';
     const caseSummary = latest
@@ -93,7 +94,8 @@ export function createTestProfilerModal(
         }).join('')
       : '<div class="banner" style="margin-bottom:10px;">✓ 当前未发现明显的分片失衡、串行瓶颈或耗时回归告警。</div>';
 
-    const stepProfHtml = latest && latest.stepProfiles.length > 0
+    const stepProfiles = Array.isArray(latest?.stepProfiles) ? latest!.stepProfiles : [];
+    const stepProfHtml = latest && stepProfiles.length > 0
       ? `
         <div class="prof-section-head"><span>最近一轮步骤并行度画像（#${latest.taskId} · ${esc(latest.runId)}）</span></div>
         <div class="prof-table-wrap">
@@ -109,13 +111,13 @@ export function createTestProfilerModal(
               </tr>
             </thead>
             <tbody>
-              ${latest.stepProfiles.map(s => `
+              ${stepProfiles.map(s => `
                 <tr class="${s.isSerialBottleneck ? 'is-bottleneck-row' : ''}">
                   <td title="${esc(s.stepCommand)}">${s.isSerialBottleneck ? '⚠ ' : ''}${esc(s.shortLabel)}</td>
                   <td>${esc(formatMsDuration(s.wallDurationMs))}</td>
                   <td>${s.cumulativeCaseDurationMs > 0 ? esc(formatMsDuration(s.cumulativeCaseDurationMs)) : '-'}</td>
                   <td>${s.allocatedCores} 核</td>
-                  <td>${s.effectiveParallelism > 0 ? `${s.effectiveParallelism.toFixed(2)}x` : '-'}</td>
+                  <td>${(s.effectiveParallelism ?? 0) > 0 ? `${Number(s.effectiveParallelism ?? 0).toFixed(2)}x` : '-'}</td>
                   <td>${s.totalCases > 0 ? `${s.totalCases}${s.failedCases > 0 ? ` (${s.failedCases}失)` : ''}` : '-'}</td>
                 </tr>
               `).join('')}
@@ -136,7 +138,7 @@ export function createTestProfilerModal(
               <div class="prof-trend-row">
                 <span class="mono" style="min-width:92px;">#${r.taskId} · ${esc(r.verifyPreset)}</span>
                 <div class="prof-bar-track"><div class="prof-bar-fill ${r.failedCases > 0 ? 'is-fail' : ''}" style="width:${pct}%;"></div></div>
-                <span class="mono" style="min-width:110px;text-align:right;">${esc(formatMsDuration(r.wallDurationMs))} · ${r.effectiveParallelism.toFixed(1)}x</span>
+                <span class="mono" style="min-width:110px;text-align:right;">${esc(formatMsDuration(r.wallDurationMs))} · ${Number(r.effectiveParallelism ?? 0).toFixed(1)}x</span>
               </div>
             `;
           }).join('')}
@@ -232,7 +234,7 @@ export function createTestProfilerModal(
                     <td>${esc(formatMsDuration(s.latestDurationMs))}</td>
                     <td ${deltaCls}>${esc(delta)}</td>
                     <td>${s.caseCount}</td>
-                    <td>${s.sharePercent.toFixed(1)}%</td>
+                    <td>${Number(s.sharePercent ?? 0).toFixed(1)}%</td>
                   </tr>
                 `;
               }).join('')}
@@ -375,14 +377,17 @@ export function createTestProfilerModal(
           <table class="prof-table">
             <thead><tr><th>模块</th><th>类型</th><th>目录前缀</th><th>受影响测试</th></tr></thead>
             <tbody>
-              ${graph.slice(0, 20).map(n => `
-                <tr>
-                  <td><strong>${esc(n.name)}</strong></td>
-                  <td>${n.isTestProject ? '🧪 测试' : '源码'}</td>
-                  <td class="mono">${esc(n.directoryPrefix || n.relativePath)}</td>
-                  <td class="mono">${n.coveredTestIds.length > 0 ? esc(n.coveredTestIds.join(', ')) : '-'}</td>
-                </tr>
-              `).join('')}
+              ${graph.slice(0, 20).map(n => {
+                const coveredIds = Array.isArray(n.coveredTestIds) ? n.coveredTestIds : [];
+                return `
+                  <tr>
+                    <td><strong>${esc(n.name)}</strong></td>
+                    <td>${n.isTestProject ? '🧪 测试' : '源码'}</td>
+                    <td class="mono">${esc(n.directoryPrefix || n.relativePath)}</td>
+                    <td class="mono">${coveredIds.length > 0 ? esc(coveredIds.join(', ')) : '-'}</td>
+                  </tr>
+                `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -397,7 +402,7 @@ export function createTestProfilerModal(
             <button type="button" class="btn btn-primary btn-sm" id="profWriteDraftBtn">写入仓库文件</button>
           </div>
         </div>
-        ${draftData.notes.length > 0 ? `<div class="banner" style="margin-bottom:6px;font-size:11.5px;">${draftData.notes.map(esc).join('<br>')}</div>` : ''}
+        ${(draftData.notes || []).length > 0 ? `<div class="banner" style="margin-bottom:6px;font-size:11.5px;">${(draftData.notes || []).map(esc).join('<br>')}</div>` : ''}
         <pre class="log-file-pre mono" style="max-height:220px;">${esc(draftJson)}</pre>
       ` : ''}
     `;
@@ -422,7 +427,7 @@ export function createTestProfilerModal(
     const copyBtn = document.getElementById('profCopyDraftBtn');
     if (copyBtn && draftJson) {
       copyBtn.onclick = () => {
-        void navigator.clipboard.writeText(draftJson).then(() => showToast('已复制推荐 SmartTest JSON'));
+        copyTextWithToast(draftJson, '已复制推荐 SmartTest JSON');
       };
     }
     const writeBtn = document.getElementById('profWriteDraftBtn');
@@ -444,14 +449,18 @@ export function createTestProfilerModal(
 
   const loadRadar = async () => {
     loading = true;
-    render();
     try {
+      render();
       radarData = await transport.getTestProfiler(15, 15);
     } catch (err) {
       showToast(`加载测试性能画像失败：${(err as Error).message}`);
     } finally {
       loading = false;
-      render();
+      try {
+        render();
+      } catch (renderErr) {
+        showToast(`渲染测试性能画像失败：${(renderErr as Error).message}`);
+      }
     }
   };
 
@@ -522,6 +531,11 @@ export function createTestProfilerModal(
       activeTab = 'radar';
       openModal('testProfilerModal');
       await loadRadar();
+    },
+    reset: () => {
+      radarData = null;
+      previewData = null;
+      draftData = null;
     },
     close
   };

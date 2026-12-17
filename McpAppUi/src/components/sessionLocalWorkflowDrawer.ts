@@ -23,6 +23,7 @@ export interface SessionLocalDrawerController {
   open(presetWorkflowId?: string): Promise<void>;
   refreshBadge(): Promise<void>;
   refreshIfOpen(): Promise<void>;
+  resetCaches(): void;
   close(): void;
 }
 
@@ -78,7 +79,7 @@ export function createSessionLocalWorkflowDrawer(
   let launchSeq = 0;
 
   const getApprovalKey = (runId: string, detail?: WorkflowRunDetailPayload | null): string =>
-    `${runId}:${detail?.run.currentExecutionId || detail?.run.currentStepId || ''}`;
+    `${runId}:${detail?.run?.currentExecutionId || detail?.run?.currentStepId || ''}`;
 
   const clearApprovalCacheForRun = (runId: string): void => {
     const prefix = `${runId}:`;
@@ -179,7 +180,7 @@ export function createSessionLocalWorkflowDrawer(
       approvalDraftByRun.set(selectedRunId, prevNote.value);
     }
 
-    if (!selectedDetail) {
+    if (!selectedDetail?.run) {
       if (detailHostEl.dataset.wfLocalSig !== '__empty__') {
         detailHostEl.dataset.wfLocalSig = '__empty__';
         detailHostEl.innerHTML = '<div class="empty-col" style="padding:20px;">选择左侧一条轻量工作流运行以查看步骤进度、提示词或执行人工审批。</div>';
@@ -187,7 +188,8 @@ export function createSessionLocalWorkflowDrawer(
       return;
     }
 
-    const { run, executions, currentPrompt } = selectedDetail;
+    const { run, currentPrompt } = selectedDetail;
+    const executions = Array.isArray(selectedDetail.executions) ? selectedDetail.executions : [];
     const isApprovalWait = run.waitingApproval || run.status === 'WaitingApproval';
     const approvalKey = getApprovalKey(run.runId, selectedDetail);
     const pendingApproval = selectedDetail.pendingApproval || approvalCache.get(approvalKey) || null;
@@ -389,20 +391,20 @@ export function createSessionLocalWorkflowDrawer(
         void selectRun(run.runId);
       });
       const resolve = async (approved: boolean) => {
-        const currentApproval = selectedDetail?.pendingApproval || approvalCache.get(getApprovalKey(run.runId, selectedDetail));
-        const nonce = currentApproval?.approvalNonce;
-        if (!nonce) {
-          showToast('尚未获取到审批凭证 (approvalNonce)');
-          return;
-        }
-        const noteElNow = document.getElementById('wfLocalApprovalNote') as HTMLTextAreaElement | null;
-        const note = noteElNow?.value.trim() || undefined;
-        if (!approved && currentApproval?.requireNoteOnReject && !note) {
-          showToast('该审批步骤要求驳回时必须填写原因说明');
-          noteElNow?.focus();
-          return;
-        }
         try {
+          const currentApproval = selectedDetail?.pendingApproval || approvalCache.get(getApprovalKey(run.runId, selectedDetail));
+          const nonce = currentApproval?.approvalNonce;
+          if (!nonce) {
+            showToast('尚未获取到审批凭证 (approvalNonce)');
+            return;
+          }
+          const noteElNow = document.getElementById('wfLocalApprovalNote') as HTMLTextAreaElement | null;
+          const note = noteElNow?.value.trim() || undefined;
+          if (!approved && currentApproval?.requireNoteOnReject && !note) {
+            showToast('该审批步骤要求驳回时必须填写原因说明');
+            noteElNow?.focus();
+            return;
+          }
           await transport.resolveWorkflowApproval(run.runId, { approved, approvalNonce: nonce, note });
           approvalDraftByRun.delete(run.runId);
           clearApprovalCacheForRun(run.runId);
@@ -422,11 +424,14 @@ export function createSessionLocalWorkflowDrawer(
   };
 
   const selectRun = async (runId: string) => {
-    selectedRunId = runId;
-    renderRunList();
     try {
+      selectedRunId = runId;
+      renderRunList();
       const detail = await transport.getWorkflowRun(runId);
       if (selectedRunId !== runId) return;
+      if (!detail?.run) {
+        throw new Error('工作流运行详情数据不完整');
+      }
       selectedDetail = detail;
 
       const isApproval = detail.run.waitingApproval || detail.run.status === 'WaitingApproval';
@@ -549,28 +554,46 @@ export function createSessionLocalWorkflowDrawer(
   return {
     async open(presetWorkflowId?: string) {
       openModal('sessionLocalModal');
-      if (presetWorkflowId) {
-        launchWrapEl.classList.remove('hidden');
-        await syncLaunchInputs(presetWorkflowId);
-      } else {
-        launchWrapEl.classList.add('hidden');
+      try {
+        if (presetWorkflowId) {
+          launchWrapEl.classList.remove('hidden');
+          await syncLaunchInputs(presetWorkflowId);
+        } else {
+          launchWrapEl.classList.add('hidden');
+        }
+        await loadRuns();
+      } catch (err) {
+        showToast(`打开轻量流程面板失败：${(err as Error).message}`);
       }
-      await loadRuns();
     },
     async refreshBadge() {
       try {
         const res = await transport.listWorkflowRuns({ carrier: 'session_local', activeOnly: true, limit: 30 });
-        notifyCounts(res.runs || []);
+        notifyCounts(Array.isArray(res?.runs) ? res.runs : []);
       } catch {
         // ignore transient badge polling error
       }
     },
     async refreshIfOpen() {
-      if (!modal.classList.contains('hidden')) {
-        await loadRuns();
-      } else {
-        await this.refreshBadge();
+      try {
+        if (!modal.classList.contains('hidden')) {
+          await loadRuns();
+        } else {
+          await this.refreshBadge();
+        }
+      } catch {
+        // ignore transient refresh error
       }
+    },
+    resetCaches() {
+      previewCache.clear();
+      approvalCache.clear();
+      approvalErrorMap.clear();
+      approvalDraftByRun.clear();
+      selectedRunId = null;
+      selectedDetail = null;
+      runs = [];
+      delete detailHostEl.dataset.wfLocalSig;
     },
     close
   };

@@ -34,6 +34,8 @@ import type {
   UpdateOperationState,
   UpdateStatus,
   WorkflowCurrentPrompt,
+  WorkflowDiagnostic,
+  WorkflowGraphPreview,
   WorkflowItem,
   WorkflowPreviewGraphOutput,
   WorkflowRunDetail,
@@ -493,6 +495,89 @@ function parsePerformancePlan(raw: unknown): PerformancePlanSnapshot | null {
     presets,
     rules,
     recentEvents,
+  };
+}
+
+function parseWorkflowDiagnostics(raw: unknown): WorkflowDiagnostic[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => item !== null)
+    .map((item) => ({
+      severity: typeof item.severity === "string" ? item.severity : undefined,
+      isWarning: typeof item.isWarning === "boolean" ? item.isWarning : undefined,
+      code: asString(item.code, "DIAGNOSTIC"),
+      message: asString(item.message),
+      stepId: asNullableString(item.stepId),
+    }));
+}
+
+function parseWorkflowGraphPreview(raw: unknown): WorkflowGraphPreview | null {
+  const obj = asRecord(raw);
+  if (!obj) {
+    return null;
+  }
+  const nodes = Array.isArray(obj.nodes)
+    ? obj.nodes
+        .map(asRecord)
+        .filter((item): item is Record<string, unknown> => item !== null)
+        .map((n) => ({
+          id: asString(n.id),
+          label: asString(n.label, asString(n.id)),
+          kind: asString(n.kind, "step"),
+          subflowInstanceId: asNullableString(n.subflowInstanceId),
+          subflowDomainId: asNullableString(n.subflowDomainId),
+          workspace: asNullableString(n.workspace),
+          session: asNullableString(n.session),
+          verifyMode: asNullableString(n.verifyMode),
+          deliverMode: asNullableString(n.deliverMode),
+          maxIterations: asNullableNumber(n.maxIterations),
+          onMaxIterations: asNullableString(n.onMaxIterations),
+        }))
+        .filter((n) => n.id.length > 0)
+    : [];
+  const edges = Array.isArray(obj.edges)
+    ? obj.edges
+        .map(asRecord)
+        .filter((item): item is Record<string, unknown> => item !== null)
+        .map((e) => ({
+          fromStepId: asString(e.fromStepId),
+          toStepId: asString(e.toStepId),
+          kind: asString(e.kind, "next"),
+          branchName: asNullableString(e.branchName),
+          decisionRole: asNullableString(e.decisionRole),
+          isLoopEdge: typeof e.isLoopEdge === "boolean" ? e.isLoopEdge : undefined,
+          isBoundedLoopEdge: typeof e.isBoundedLoopEdge === "boolean" ? e.isBoundedLoopEdge : undefined,
+        }))
+    : [];
+  const loopBoundaries = Array.isArray(obj.loopBoundaries)
+    ? obj.loopBoundaries
+        .map(asRecord)
+        .filter((item): item is Record<string, unknown> => item !== null)
+        .map((lb) => ({
+          stepId: asString(lb.stepId),
+          subflowDomainId: asNullableString(lb.subflowDomainId),
+          loopKey: asNullableString(lb.loopKey),
+          maxIterations: asNumber(lb.maxIterations, 0),
+          onMaxIterations: asNullableString(lb.onMaxIterations),
+        }))
+        .filter((lb) => lb.stepId.length > 0)
+    : [];
+  return {
+    workflowId: asString(obj.workflowId),
+    name: asString(obj.name),
+    kind: asString(obj.kind, "Workflow"),
+    entryStepId: asString(obj.entryStepId),
+    maxTotalSteps: asNumber(obj.maxTotalSteps, 50),
+    hasCommandVerify: asBoolean(obj.hasCommandVerify, false),
+    nodes,
+    edges,
+    loopBoundaries,
+    mermaid: typeof obj.mermaid === "string" ? obj.mermaid : undefined,
+    nodeCount: asNullableNumber(obj.nodeCount) ?? undefined,
+    edgeCount: asNullableNumber(obj.edgeCount) ?? undefined,
   };
 }
 
@@ -1242,8 +1327,17 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
           8000,
         );
         if (!res.ok) return { ok: false, error: `校验工作流失败（HTTP ${res.status}）` };
-        const raw = (await res.json()) as WorkflowValidateOutput;
-        return { ok: true, error: null, workflowValidation: raw };
+        const raw = asRecord(await res.json()) ?? {};
+        const workflowValidation: WorkflowValidateOutput = {
+          valid: asBoolean(raw.valid, false),
+          hasCommandVerify: typeof raw.hasCommandVerify === "boolean" ? raw.hasCommandVerify : undefined,
+          sessionLocalCompatible: typeof raw.sessionLocalCompatible === "boolean" ? raw.sessionLocalCompatible : undefined,
+          workflowId: asNullableString(raw.workflowId),
+          diagnostics: parseWorkflowDiagnostics(raw.diagnostics),
+          sessionLocalDiagnostics: parseWorkflowDiagnostics(raw.sessionLocalDiagnostics),
+          preview: parseWorkflowGraphPreview(raw.preview),
+        };
+        return { ok: true, error: null, workflowValidation };
       }
 
       case "workflow-preview": {
@@ -1260,8 +1354,15 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
           8000,
         );
         if (!res.ok) return { ok: false, error: `预览工作流步骤图失败（HTTP ${res.status}）` };
-        const raw = (await res.json()) as WorkflowPreviewGraphOutput;
-        return { ok: true, error: null, workflowPreview: raw };
+        const raw = asRecord(await res.json()) ?? {};
+        const workflowPreview: WorkflowPreviewGraphOutput = {
+          valid: asBoolean(raw.valid, false),
+          hasCommandVerify: typeof raw.hasCommandVerify === "boolean" ? raw.hasCommandVerify : undefined,
+          diagnostics: parseWorkflowDiagnostics(raw.diagnostics),
+          mermaid: asNullableString(raw.mermaid),
+          graph: parseWorkflowGraphPreview(raw.graph),
+        };
+        return { ok: true, error: null, workflowPreview };
       }
 
       case "workflow-runs": {

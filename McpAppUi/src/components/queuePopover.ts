@@ -103,7 +103,7 @@ export function renderQueuePopoverContent(
   const queuedMerges = mergeQueue?.queued || [];
   const runningTests = testQueue?.running || [];
   const queuedTests = testQueue?.queued || [];
-  const maxTests = testQueue?.maxConcurrentTestRuns ?? boardState.snapshot.maxConcurrentTestRuns ?? 1;
+  const maxTests = testQueue?.maxConcurrentTestRuns ?? boardState.snapshot?.maxConcurrentTestRuns ?? 1;
 
   const mergeVerifyRun = activeMerge
     ? runningTests.find(r => r.taskId === activeMerge.taskId && r.kind === 'MergeVerify')
@@ -254,7 +254,7 @@ export function renderResourcePopoverContent(
   const totalCores = Math.max(1, snapshot?.totalLogicalProcessors ?? 16);
   const configuredCores = snapshot?.testMaxCpuCores ?? 0;
   const coresLabel = configuredCores > 0 && configuredCores < totalCores ? `${configuredCores}/${totalCores}` : `不限(${totalCores})`;
-  const antigravity = adapters.find(a => a.name === 'antigravity');
+  const antigravity = (adapters || []).find(a => a.name === 'antigravity');
   const connectOpen = panel.dataset.antigravityConnectOpen === '1';
   const syncScriptPath = resolveAntigravitySyncScriptPath(boardState);
   const syncTerminalCmd = buildAntigravityTerminalCommand(syncScriptPath);

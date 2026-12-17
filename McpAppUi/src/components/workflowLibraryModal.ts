@@ -115,11 +115,14 @@ function renderFlattenedGraphHtml(preview: WorkflowGraphPreview | null | undefin
       <div class="wf-lib-meta-box">
         <div class="wf-lib-meta-title">子流程展平域 (${preview.subflowDomains!.length})</div>
         <div class="wf-lib-chip-row">
-          ${preview.subflowDomains!.map(d => `
-            <span class="tag tag-wf" title="入口: ${esc(d.entryStepId)} · 步骤数: ${d.stepIds.length}">
-              ${esc(d.domainId)} ← ${esc(d.subflowRef)} (${d.stepIds.length}步)
-            </span>
-          `).join('')}
+          ${preview.subflowDomains!.map(d => {
+            const stepIds = Array.isArray(d.stepIds) ? d.stepIds : [];
+            return `
+              <span class="tag tag-wf" title="入口: ${esc(d.entryStepId)} · 步骤数: ${stepIds.length}">
+                ${esc(d.domainId)} ← ${esc(d.subflowRef)} (${stepIds.length}步)
+              </span>
+            `;
+          }).join('')}
         </div>
       </div>
     `
@@ -186,8 +189,8 @@ function renderFlattenedGraphHtml(preview: WorkflowGraphPreview | null | undefin
   return `
     <div class="wf-lib-graph-summary">
       <span class="tag tag-wf">入口: ${esc(preview.entryStepId)}</span>
-      <span class="tag">节点: ${preview.nodeCount || preview.nodes.length}</span>
-      <span class="tag">连边: ${preview.edgeCount || preview.edges.length}</span>
+      <span class="tag">节点: ${preview.nodeCount ?? (preview.nodes || []).length}</span>
+      <span class="tag">连边: ${preview.edgeCount ?? (preview.edges || []).length}</span>
       <span class="tag">全局步数熔断: ${preview.maxTotalSteps}</span>
       ${preview.hasCommandVerify ? '<span class="tag tag-err">⚠ 含 verify(command)</span>' : ''}
     </div>
@@ -310,13 +313,13 @@ export function createWorkflowLibraryModal(
     const layerVal = layerFilterEl.value;
     const kindVal = kindFilterEl.value;
     const filtered = (listPayload.workflows || []).filter(w => {
-      if (layerVal && w.layer.toLowerCase() !== layerVal.toLowerCase()) return false;
-      if (kindVal && w.kind.toLowerCase() !== kindVal.toLowerCase()) return false;
+      if (layerVal && String(w.layer || '').toLowerCase() !== layerVal.toLowerCase()) return false;
+      if (kindVal && String(w.kind || '').toLowerCase() !== kindVal.toLowerCase()) return false;
       if (!query) return true;
-      return w.canonicalRef.toLowerCase().includes(query)
-        || w.bareId.toLowerCase().includes(query)
-        || w.name.toLowerCase().includes(query)
-        || (w.description || '').toLowerCase().includes(query);
+      return String(w.canonicalRef || '').toLowerCase().includes(query)
+        || String(w.bareId || '').toLowerCase().includes(query)
+        || String(w.name || '').toLowerCase().includes(query)
+        || String(w.description || '').toLowerCase().includes(query);
     });
 
     if (filtered.length === 0) {
@@ -465,12 +468,12 @@ export function createWorkflowLibraryModal(
   };
 
   const selectWorkflow = async (ref: string) => {
-    isNewDraft = false;
-    selectedRef = ref;
-    selectedSummary = listPayload?.workflows.find(w => w.canonicalRef === ref) || null;
-    renderList();
-    graphPaneEl.innerHTML = '<div class="empty-col" style="padding:18px;">正在加载工作流定义与展平步骤图…</div>';
     try {
+      isNewDraft = false;
+      selectedRef = ref;
+      selectedSummary = (listPayload?.workflows || []).find(w => w.canonicalRef === ref) || null;
+      renderList();
+      graphPaneEl.innerHTML = '<div class="empty-col" style="padding:18px;">正在加载工作流定义与展平步骤图…</div>';
       const item = await transport.getWorkflow(ref);
       selectedItem = item;
       yamlTextarea.value = item.yamlContent || '';
@@ -482,7 +485,11 @@ export function createWorkflowLibraryModal(
       selectedItem = null;
       validationState = null;
       showToast(`读取工作流失败：${(err as Error).message}`);
-      renderInspector();
+      try {
+        renderInspector();
+      } catch {
+        // ignore secondary inspector render failure
+      }
     }
   };
 
@@ -490,13 +497,15 @@ export function createWorkflowLibraryModal(
     if (loading) return;
     loading = true;
     try {
-      listPayload = await transport.listWorkflows({
+      const raw = await transport.listWorkflows({
         includeShadowed: includeShadowedEl.checked
       });
+      const workflows = Array.isArray(raw?.workflows) ? raw.workflows : [];
+      listPayload = { ...raw, workflows };
       renderList();
       const targetRef = preferredRef
-        || (selectedRef && listPayload.workflows.some(w => w.canonicalRef === selectedRef) ? selectedRef : null)
-        || listPayload.workflows[0]?.canonicalRef
+        || (selectedRef && workflows.some(w => w.canonicalRef === selectedRef) ? selectedRef : null)
+        || workflows[0]?.canonicalRef
         || null;
       if (targetRef && !isNewDraft) {
         await selectWorkflow(targetRef);
@@ -619,11 +628,19 @@ export function createWorkflowLibraryModal(
       activeTab = 'graph';
       syncTabs();
       openModal('workflowLibraryModal');
-      await loadLibrary(initialRef);
+      try {
+        await loadLibrary(initialRef);
+      } catch (err) {
+        showToast(`打开工作流库失败：${(err as Error).message}`);
+      }
     },
     async refreshIfOpen() {
       if (!modal.classList.contains('hidden')) {
-        await loadLibrary();
+        try {
+          await loadLibrary();
+        } catch {
+          // ignore transient refresh failure
+        }
       }
     },
     close

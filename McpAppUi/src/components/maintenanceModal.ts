@@ -105,7 +105,8 @@ export function createMaintenanceModal(
   const scanWorktrees = async () => {
     wtListEl.innerHTML = '<div class="task-id" style="padding:6px;">正在扫描工作树目录...</div>';
     try {
-      lastOrphans = await transport.listOrphanWorktrees();
+      const orphans = await transport.listOrphanWorktrees();
+      lastOrphans = Array.isArray(orphans) ? orphans : [];
       renderOrphans();
     } catch (err) {
       wtListEl.innerHTML = `<div style="color:var(--err);padding:6px;">扫描失败：${esc((err as Error).message)}</div>`;
@@ -176,7 +177,7 @@ export function createMaintenanceModal(
     open(boardState: BoardPayload) {
       currentBoard = boardState;
       const defaultAdapter = resolveDefaultAdapterName(boardState);
-      modelAdapterSelect.innerHTML = boardState.adapters
+      modelAdapterSelect.innerHTML = (boardState.adapters || [])
         .map(a => `<option value="${esc(a.name)}" ${a.name === defaultAdapter ? 'selected' : ''}>${esc(a.displayName || a.name)}</option>`)
         .join('');
       renderModels();

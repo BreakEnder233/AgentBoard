@@ -719,6 +719,95 @@ public sealed class MultiRepoAndUserConfigTests : IDisposable
         }
     }
 
+    // 行为: AgentBoard/McpToolCatalog与MultiRepoMcpDispatcher对齐board_list_tasks/board_get_timeline字段并默认FilterTerminalOnly=true
+    [Fact]
+    public async Task McpCatalogAndMultiRepoFilter_ExposeExpectedSchemasAndDefaults()
+    {
+        IReadOnlyList<object> tools = McpToolCatalog.BuildToolDefinitions(includeMcpAppOnlyApproval: true);
+        System.Text.Json.Nodes.JsonNode? catalogNode = JsonSerializer.SerializeToNode(tools);
+        Assert.NotNull(catalogNode);
+        System.Text.Json.Nodes.JsonArray toolArray = catalogNode!.AsArray();
+
+        System.Text.Json.Nodes.JsonNode? listTasksProps = toolArray
+            .First(t => t?["name"]?.GetValue<string>() == "board_list_tasks")?["inputSchema"]?["properties"];
+        Assert.NotNull(listTasksProps?["archivedOnly"]);
+        Assert.NotNull(listTasksProps?["limit"]);
+        Assert.NotNull(listTasksProps?["offset"]);
+
+        System.Text.Json.Nodes.JsonNode? timelineProps = toolArray
+            .First(t => t?["name"]?.GetValue<string>() == "board_get_timeline")?["inputSchema"]?["properties"];
+        Assert.NotNull(timelineProps?["includeArchived"]);
+
+        string userHome = Path.Combine(_tempRoot, "user-home-filter");
+        string repoPath = Path.Combine(_tempRoot, "repo-filter");
+        (BoardRepositoryManager manager, MultiRepoMcpDispatcher mcp) = CreateManagerAndDispatcher(
+            userHome,
+            new StubHarnessAdapter(AdapterConsts.ADAPTER_PASEO, isAvailable: true));
+        manager.InitializeFromStartup(explicitRepoPath: null);
+
+        BoardRepositorySummary repo = await manager.AddOrCreateRepositoryAsync(
+            path: repoPath,
+            name: "FilterRepo",
+            baseBranch: "main",
+            createDirectory: true,
+            initializeGit: true,
+            createInitialCommit: true,
+            activate: true);
+
+        BoardRepositoryContext ctx = manager.ResolveRequiredContext(repo.Id);
+        TaskItem activeTask = ctx.BoardService.CreateTask(new CreateTaskRequest { Title = "活跃工单", PublishImmediately = true });
+        TaskItem draftTask = ctx.BoardService.CreateTask(new CreateTaskRequest { Title = "草稿工单", PublishImmediately = false });
+
+        string snapshotReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 10,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_get_snapshot",
+                arguments = new
+                {
+                    fromUtc = DateTimeOffset.UtcNow.AddHours(1).ToString("O")
+                }
+            }
+        });
+        string? snapshotResp = await mcp.HandleJsonRpcAsync(snapshotReq, CancellationToken.None);
+        Assert.NotNull(snapshotResp);
+        using (JsonDocument doc = JsonDocument.Parse(snapshotResp!))
+        {
+            JsonElement tasks = doc.RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("snapshot").GetProperty("tasks");
+            Assert.Equal(2, tasks.GetArrayLength());
+            Assert.Contains(tasks.EnumerateArray(), t => t.GetProperty("id").GetInt64() == activeTask.Id);
+            Assert.Contains(tasks.EnumerateArray(), t => t.GetProperty("id").GetInt64() == draftTask.Id);
+        }
+
+        string listStatusReq = JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 11,
+            method = "tools/call",
+            @params = new
+            {
+                name = "board_list_tasks",
+                arguments = new { status = "Draft" }
+            }
+        });
+        string? listStatusResp = await mcp.HandleJsonRpcAsync(listStatusReq, CancellationToken.None);
+        Assert.NotNull(listStatusResp);
+        using (JsonDocument doc = JsonDocument.Parse(listStatusResp!))
+        {
+            JsonElement tasks = doc.RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("tasks");
+            Assert.Single(tasks.EnumerateArray());
+            Assert.Equal(draftTask.Id, tasks[0].GetProperty("id").GetInt64());
+        }
+
+        foreach (BoardRepositoryContext loaded in manager.GetAllLoadedContexts())
+        {
+            await loaded.DisposeAsync();
+        }
+    }
+
     private sealed class StubHarnessAdapter : IHarnessAdapter
     {
         public StubHarnessAdapter(string name, bool isAvailable)

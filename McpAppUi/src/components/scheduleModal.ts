@@ -75,53 +75,57 @@ export function createScheduleModal(
   };
 
   const syncWorkflowSection = async (explicitWorkflowId?: string | null, preserveInputs = true) => {
-    const isWorkflowMode = inMode.value === 'Workflow';
-    schWorkflowWrap.classList.toggle('hidden', !isWorkflowMode);
-    if (!isWorkflowMode) {
-      inWorkflowMeta.textContent = '';
-      inWorkflowInputsHost.classList.add('hidden');
-      inWorkflowInputsHost.innerHTML = '';
-      return;
-    }
+    try {
+      const isWorkflowMode = inMode.value === 'Workflow';
+      schWorkflowWrap.classList.toggle('hidden', !isWorkflowMode);
+      if (!isWorkflowMode) {
+        inWorkflowMeta.textContent = '';
+        inWorkflowInputsHost.classList.add('hidden');
+        inWorkflowInputsHost.innerHTML = '';
+        return;
+      }
 
-    const seq = ++workflowLoadSeq;
-    workflowInputValues = preserveInputs
-      ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
-      : {};
-    const currentValue = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inWorkflowId.value;
-    if (currentValue && !Array.from(inWorkflowId.options).some(o => o.value === currentValue)) {
-      inWorkflowId.innerHTML = `<option value="">— 请选择工作流模板 —</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+      const seq = ++workflowLoadSeq;
+      workflowInputValues = preserveInputs
+        ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
+        : {};
+      const currentValue = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inWorkflowId.value;
+      if (currentValue && !Array.from(inWorkflowId.options).some(o => o.value === currentValue)) {
+        inWorkflowId.innerHTML = `<option value="">— 请选择工作流模板 —</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+        inWorkflowId.value = currentValue;
+      }
+      try {
+        workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+      } catch {
+        workflowCatalog = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+
+      inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue);
       inWorkflowId.value = currentValue;
-    }
-    try {
-      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
-    } catch {
-      workflowCatalog = [];
-    }
-    if (seq !== workflowLoadSeq) return;
+      const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
+      inWorkflowMeta.textContent = selectedWf
+        ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
+        : '';
 
-    inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue);
-    inWorkflowId.value = currentValue;
-    const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
-    inWorkflowMeta.textContent = selectedWf
-      ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
-      : '';
-
-    if (!currentValue) {
-      workflowInputSpecs = [];
-      inWorkflowInputsHost.classList.add('hidden');
-      inWorkflowInputsHost.innerHTML = '';
-      return;
-    }
-    inWorkflowInputsHost.classList.remove('hidden');
-    inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
-    try {
-      workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
+      if (!currentValue) {
+        workflowInputSpecs = [];
+        inWorkflowInputsHost.classList.add('hidden');
+        inWorkflowInputsHost.innerHTML = '';
+        return;
+      }
+      inWorkflowInputsHost.classList.remove('hidden');
+      inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
+      try {
+        workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
+      } catch {
+        workflowInputSpecs = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+      inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, false, 'sch');
     } catch {
-      workflowInputSpecs = [];
+      // ignore non-fatal workflow form sync error
     }
-    if (seq !== workflowLoadSeq) return;
-    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, false, 'sch');
   };
 
   const renderTierBar = () => {
@@ -137,7 +141,7 @@ export function createScheduleModal(
           if (inAdapter.value === 'auto') {
             populateModelsForAdapter('auto', tierKey);
           } else if (summary.isConfigured) {
-            const matchedAdapter = currentBoard?.adapters.find(a => a.name.toLowerCase() === summary.adapterName.toLowerCase());
+            const matchedAdapter = (currentBoard?.adapters || []).find(a => a.name.toLowerCase() === summary.adapterName.toLowerCase());
             if (matchedAdapter) {
               inAdapter.value = matchedAdapter.name;
             }
@@ -186,11 +190,12 @@ export function createScheduleModal(
   const populateSelectors = (preferredAdapter?: string, preferredModel?: string, preferredPreset?: string) => {
     if (!currentBoard) return;
     const defaultAdapter = resolveDefaultAdapterName(currentBoard);
+    const adapters = currentBoard.adapters || [];
     const adapterOptions = [
       `<option value="auto">自动（跟随用户档位 / 默认环境：${esc(defaultAdapter)}）</option>`,
-      ...currentBoard.adapters.map(a => `<option value="${esc(a.name)}">${esc(a.displayName || a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
+      ...adapters.map(a => `<option value="${esc(a.name)}">${esc(a.displayName || a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
     ];
-    if (preferredAdapter && preferredAdapter !== 'auto' && !currentBoard.adapters.some(a => a.name === preferredAdapter)) {
+    if (preferredAdapter && preferredAdapter !== 'auto' && !adapters.some(a => a.name === preferredAdapter)) {
       adapterOptions.push(`<option value="${esc(preferredAdapter)}">${esc(preferredAdapter)}</option>`);
     }
     inAdapter.innerHTML = adapterOptions.join('');
@@ -199,13 +204,13 @@ export function createScheduleModal(
 
     populateModelsForAdapter(chosenAdapter, preferredModel);
 
-    const presets = [...new Set(['default', ...(currentBoard.config.verifyPresets || []), 'skip'])];
+    const presets = [...new Set(['default', ...(currentBoard.config?.verifyPresets || []), 'skip'])];
     inPreset.innerHTML = presets
       .map(p => `<option value="${esc(p)}">${p === 'default' ? '默认验证' : p === 'skip' ? '跳过验证' : esc(p)}</option>`)
       .join('');
     inPreset.value = preferredPreset || 'default';
 
-    const flatTags = buildFlatTagTree(currentBoard.snapshot.tags || []);
+    const flatTags = buildFlatTagTree(currentBoard.snapshot?.tags || []);
     if (flatTags.length === 0) {
       tagPickerEl.innerHTML = '<div class="empty-col">暂无标签</div>';
       return;
@@ -335,7 +340,7 @@ export function createScheduleModal(
 
   const renderList = () => {
     if (!currentBoard) return;
-    const schedules = currentBoard.snapshot.scheduledTasks || [];
+    const schedules = currentBoard.snapshot?.scheduledTasks || [];
     if (schedules.length === 0) {
       listEl.innerHTML = '<div class="empty-col" style="padding:14px;">暂无定时任务。可在右侧创建定时巡检、每日构建检查等自动建单规则。</div>';
       return;

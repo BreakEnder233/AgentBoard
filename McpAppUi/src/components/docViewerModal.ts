@@ -280,73 +280,80 @@ export function createDocViewerModal(transport: BoardTransport): DocViewerContro
   };
 
   const openDocument = async (options: DocViewerOpenOptions) => {
-    currentTaskId = options.taskId;
-    currentTaskTitle = options.taskTitle;
-    isReadOnly = !!options.readOnly;
-    onSavedCb = options.onSaved;
-    currentFileInfo = null;
+    try {
+      currentTaskId = options.taskId;
+      currentTaskTitle = options.taskTitle;
+      isReadOnly = !!options.readOnly;
+      onSavedCb = options.onSaved;
+      currentFileInfo = null;
 
-    titleEl.textContent = `工单 #${options.taskId} 文档工作台 · ${options.taskTitle}`;
-    markPlanCb.checked = !!options.defaultMarkAsPlan;
-    markWtCb.checked = !!options.defaultMarkAsWalkthrough;
-    void refreshTaskFileOptions(options.taskId, options.relativePath);
+      titleEl.textContent = `工单 #${options.taskId} 文档工作台 · ${options.taskTitle}`;
+      markPlanCb.checked = !!options.defaultMarkAsPlan;
+      markWtCb.checked = !!options.defaultMarkAsWalkthrough;
+      void refreshTaskFileOptions(options.taskId, options.relativePath);
 
-    if (options.relativePath) {
-      pathInput.value = options.relativePath;
-      subEl.textContent = '加载中...';
-      previewPane.innerHTML = '<div class="text-muted" style="padding:24px;text-align:center;">正在读取文档...</div>';
-      openModal('docViewerModal');
+      if (options.relativePath) {
+        pathInput.value = options.relativePath;
+        subEl.textContent = '加载中...';
+        previewPane.innerHTML = '<div class="text-muted" style="padding:24px;text-align:center;">正在读取文档...</div>';
+        openModal('docViewerModal');
 
-      try {
-        const res = await transport.readTaskTextFile(options.taskId, options.relativePath);
-        currentFileInfo = res.file;
-        isCreatingNew = false;
-        pathInput.value = res.file.relativePath;
-        subEl.textContent = res.file.storagePath;
-        editorTextarea.value = res.content;
-        savedBaselinePath = res.file.relativePath;
-        savedBaselineContent = res.content;
-        markPlanCb.checked = options.defaultMarkAsPlan || res.file.role === 'plan';
-        markWtCb.checked = options.defaultMarkAsWalkthrough || res.file.role === 'walkthrough';
-        currentMode = isReadOnly ? 'preview' : (options.mode || 'preview');
-      } catch (err) {
-        // 如果点击的是尚未创建的 walkthrough.md，自动切到新建编辑模式
-        if (!isReadOnly && options.mode === 'edit') {
-          isCreatingNew = true;
-          editorTextarea.value = options.initialTemplate === 'walkthrough'
-            ? NEON_WALKTHROUGH_TEMPLATE
-            : options.initialTemplate === 'plan'
-              ? PLAN_TEMPLATE
-              : '';
-          savedBaselinePath = pathInput.value.trim();
-          savedBaselineContent = editorTextarea.value;
-          subEl.textContent = '新建工单文档（保存后自动写入工单专属存储空间）';
-          currentMode = 'edit';
-        } else {
-          previewPane.innerHTML = `<div class="banner banner-err">读取文档失败：${esc((err as Error).message)}</div>`;
-          currentMode = 'preview';
+        try {
+          const res = await transport.readTaskTextFile(options.taskId, options.relativePath);
+          if (!res?.file) {
+            throw new Error('文档元数据缺失');
+          }
+          currentFileInfo = res.file;
+          isCreatingNew = false;
+          pathInput.value = res.file.relativePath;
+          subEl.textContent = res.file.storagePath;
+          editorTextarea.value = res.content ?? '';
+          savedBaselinePath = res.file.relativePath;
+          savedBaselineContent = res.content ?? '';
+          markPlanCb.checked = options.defaultMarkAsPlan || res.file.role === 'plan';
+          markWtCb.checked = options.defaultMarkAsWalkthrough || res.file.role === 'walkthrough';
+          currentMode = isReadOnly ? 'preview' : (options.mode || 'preview');
+        } catch (err) {
+          // 如果点击的是尚未创建的 walkthrough.md，自动切到新建编辑模式
+          if (!isReadOnly && options.mode === 'edit') {
+            isCreatingNew = true;
+            editorTextarea.value = options.initialTemplate === 'walkthrough'
+              ? NEON_WALKTHROUGH_TEMPLATE
+              : options.initialTemplate === 'plan'
+                ? PLAN_TEMPLATE
+                : '';
+            savedBaselinePath = pathInput.value.trim();
+            savedBaselineContent = editorTextarea.value;
+            subEl.textContent = '新建工单文档（保存后自动写入工单专属存储空间）';
+            currentMode = 'edit';
+          } else {
+            previewPane.innerHTML = `<div class="banner banner-err">读取文档失败：${esc((err as Error).message)}</div>`;
+            currentMode = 'preview';
+          }
         }
+      } else {
+        isCreatingNew = true;
+        pathInput.value = options.initialTemplate === 'walkthrough'
+          ? 'walkthrough.md'
+          : options.initialTemplate === 'plan'
+            ? 'plan.md'
+            : 'docs/notes.md';
+        editorTextarea.value = options.initialTemplate === 'walkthrough'
+          ? NEON_WALKTHROUGH_TEMPLATE
+          : options.initialTemplate === 'plan'
+            ? PLAN_TEMPLATE
+            : '# 文档标题\n\n';
+        savedBaselinePath = pathInput.value.trim();
+        savedBaselineContent = editorTextarea.value;
+        subEl.textContent = '新建工单文档（支持相对路径子目录，如 docs/spec.md）';
+        currentMode = isReadOnly ? 'preview' : 'edit';
+        openModal('docViewerModal');
       }
-    } else {
-      isCreatingNew = true;
-      pathInput.value = options.initialTemplate === 'walkthrough'
-        ? 'walkthrough.md'
-        : options.initialTemplate === 'plan'
-          ? 'plan.md'
-          : 'docs/notes.md';
-      editorTextarea.value = options.initialTemplate === 'walkthrough'
-        ? NEON_WALKTHROUGH_TEMPLATE
-        : options.initialTemplate === 'plan'
-          ? PLAN_TEMPLATE
-          : '# 文档标题\n\n';
-      savedBaselinePath = pathInput.value.trim();
-      savedBaselineContent = editorTextarea.value;
-      subEl.textContent = '新建工单文档（支持相对路径子目录，如 docs/spec.md）';
-      currentMode = isReadOnly ? 'preview' : 'edit';
-      openModal('docViewerModal');
-    }
 
-    syncModeUi();
+      syncModeUi();
+    } catch (err) {
+      showToast(`打开文档失败：${(err as Error).message}`);
+    }
   };
 
   const close = () => {

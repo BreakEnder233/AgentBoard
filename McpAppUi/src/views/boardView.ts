@@ -175,9 +175,11 @@ export function renderBoardView(
   callbacks: BoardViewCallbacks
 ): void {
   const { snapshot, mergeQueue } = boardState;
-  const tagById = new Map<number, TagItem>(snapshot.tags.map(t => [t.id, t]));
+  const tasks = Array.isArray(snapshot?.tasks) ? snapshot.tasks : [];
+  const tags = Array.isArray(snapshot?.tags) ? snapshot.tags : [];
+  const tagById = new Map<number, TagItem>(tags.map(t => [t.id, t]));
   const blockingSchedulesByTaskId = new Map<number, ScheduledTaskItem[]>();
-  for (const sch of snapshot.scheduledTasks || []) {
+  for (const sch of snapshot?.scheduledTasks || []) {
     if (sch.hasOverlapWarning && sch.lastTaskId) {
       const list = blockingSchedulesByTaskId.get(sch.lastTaskId) || [];
       list.push(sch);
@@ -185,15 +187,15 @@ export function renderBoardView(
     }
   }
 
-  const staleSet = new Set<number>(snapshot.staleSessionTaskIds || []);
-  const sessionActivities = snapshot.sessionActivities || {};
-  const unreadCounts = snapshot.unreadMessageCounts || {};
-  const subtaskProgressMap = buildSubtaskProgressMap(snapshot.tasks, snapshot.subtaskProgressByTaskId);
+  const staleSet = new Set<number>(snapshot?.staleSessionTaskIds || []);
+  const sessionActivities = snapshot?.sessionActivities || {};
+  const unreadCounts = snapshot?.unreadMessageCounts || {};
+  const subtaskProgressMap = buildSubtaskProgressMap(tasks, snapshot?.subtaskProgressByTaskId);
   const testRunByTaskMap = buildTestRunByTaskMap(boardState.testQueue);
   const mergeEntryByTaskMap = buildMergeQueueEntryMap(mergeQueue);
   const activeMerge = mergeQueue?.active ?? null;
-  const taskById = new Map(snapshot.tasks.map(t => [t.id, t]));
-  const statusEnteredAtByTask = snapshot.statusEnteredAtUtcByTaskId || {};
+  const taskById = new Map(tasks.map(t => [t.id, t]));
+  const statusEnteredAtByTask = snapshot?.statusEnteredAtUtcByTaskId || {};
 
   const ctx: CardRenderContext = {
     boardState,
@@ -220,7 +222,7 @@ export function renderBoardView(
       || (t.status === 'Waiting' && t.waitKind === 'WorkflowApproval')
     );
 
-  const attentionTasks = snapshot.tasks
+  const attentionTasks = tasks
     .filter(isAttentionTask)
     .sort((a, b) => {
       const ta = resolveStatusEnteredMs(a, statusEnteredAtByTask);
@@ -229,7 +231,7 @@ export function renderBoardView(
     });
 
   // 2. 分区二：【未开始、进行中、已完成】按父子关系成树，同级按单号升序
-  const mainTasks = snapshot.tasks.filter(
+  const mainTasks = tasks.filter(
     t => !t.isArchived && !isAttentionTask(t)
   );
   const mainForest = buildTaskForest(mainTasks);
@@ -241,7 +243,7 @@ export function renderBoardView(
   const doneIds = mainTasks.filter(t => t.status === 'Done').map(t => t.id);
 
   // 3. 分区三：【已归档】（默认收起）按父子关系成树，顶层按单号倒序，子单按单号升序
-  const archivedTasks = snapshot.tasks.filter(t => Boolean(t.isArchived));
+  const archivedTasks = tasks.filter(t => Boolean(t.isArchived));
   const archivedCountDisplay = uiState.archivedSectionExpanded
     ? archivedTasks.length
     : (snapshot.archivedTaskCount ?? archivedTasks.length);

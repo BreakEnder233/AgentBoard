@@ -82,7 +82,7 @@ const workflowApprovalDraftByRun = new Map<string, string>();
 const workflowRetryModeByTask = new Map<number, WorkflowRetryMode>();
 
 function getWorkflowApprovalCacheKey(runId: string, wfRun?: WorkflowRunDetailPayload): string {
-  return `${runId}:${wfRun?.run.currentExecutionId || wfRun?.run.currentStepId || ''}`;
+  return `${runId}:${wfRun?.run?.currentExecutionId || wfRun?.run?.currentStepId || ''}`;
 }
 
 function clearWorkflowApprovalCacheForRun(runId: string): void {
@@ -108,6 +108,19 @@ export function resetDetailDrawerState(): void {
   msgUploadingCount = 0;
 }
 
+export function clearDetailDrawerCaches(): void {
+  commitInspectCache.clear();
+  archivedSubtasksExpandedByParent.clear();
+  pendingMsgAttachmentsByTask.clear();
+  workflowRunCache.clear();
+  workflowRunLastFetchAt.clear();
+  workflowPreviewCache.clear();
+  workflowApprovalCache.clear();
+  workflowApprovalError.clear();
+  workflowApprovalDraftByRun.clear();
+  workflowRetryModeByTask.clear();
+}
+
 export function hasUnsavedDetailChanges(): boolean {
   if (mountedTaskId === null) return false;
   if (msgUploadingCount > 0) return true;
@@ -124,6 +137,9 @@ export function renderDetailDrawer(
   callbacks: DetailDrawerCallbacks,
   ctx: DetailDrawerContext
 ): void {
+  if (!payload?.detail?.task) {
+    throw new Error('工单详情数据不完整');
+  }
   const { detail, sessionOpenHint } = payload;
   const t = detail.task;
   const bodyEl = document.getElementById('detailBody')!;
@@ -188,17 +204,35 @@ export function renderDetailDrawer(
     const cachedCommit = commitInspectCache.get(t.id);
     if (cachedCommit) {
       const area = document.getElementById('commitInspectArea');
-      if (area) area.innerHTML = renderCommitInspection(cachedCommit);
+      if (area) {
+        try {
+          area.innerHTML = renderCommitInspection(cachedCommit);
+        } catch {
+          commitInspectCache.delete(t.id);
+        }
+      }
     }
 
-    bindStaticShellEvents(t.id, transport, callbacks);
+    try {
+      bindStaticShellEvents(t.id, transport, callbacks);
+    } catch (err) {
+      mountedTaskId = null;
+      throw err;
+    }
   }
 
   const prevScrollTop = bodyEl.scrollTop;
   const msgListEl = document.getElementById('detailMsgList')!;
   const prevMsgScrollTop = msgListEl.scrollTop;
 
-  updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
+  try {
+    updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
+  } catch (err) {
+    if (!isSameTaskMounted) {
+      mountedTaskId = null;
+    }
+    throw err;
+  }
 
   bodyEl.scrollTop = prevScrollTop;
   msgListEl.scrollTop = prevMsgScrollTop;
@@ -226,21 +260,33 @@ function updateDynamicSlots(
     sessionActivity
   } = payload;
   const t = detail.task;
+  const subtasks = Array.isArray(detail.subtasks) ? detail.subtasks : [];
+  const prerequisites = Array.isArray(detail.prerequisites) ? detail.prerequisites : [];
+  const dependents = Array.isArray(detail.dependents) ? detail.dependents : [];
+  const events = Array.isArray(detail.events) ? detail.events : [];
+  const messages = Array.isArray(detail.messages) ? detail.messages : [];
+  const tags = Array.isArray(detail.tags) ? detail.tags : [];
+  const stageSpans = Array.isArray(detail.stageSpans) ? detail.stageSpans : [];
+  const taskAttachments = Array.isArray(detail.attachments) ? detail.attachments : [];
+  const workspaceFiles = Array.isArray(detail.workspaceFiles) ? detail.workspaceFiles : [];
+  const schedules = Array.isArray(ctx.schedules) ? ctx.schedules : [];
+
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
   const wfRun = t.workflowRunId ? workflowRunCache.get(t.workflowRunId) : undefined;
-  const currentWfExec = wfRun?.executions?.find(e => e.stepId === wfRun.run.currentStepId)
-    || wfRun?.executions?.[wfRun.executions.length - 1];
+  const wfExecutions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
+  const currentWfExec = wfExecutions.find(e => e.stepId === wfRun?.run?.currentStepId)
+    || wfExecutions[wfExecutions.length - 1];
   const currentStepKind = currentWfExec?.stepKind;
   const isWorkflowVerifyPhase = isWorkflowTask && (
-    wfRun?.run.status === 'WaitingVerify'
+    wfRun?.run?.status === 'WaitingVerify'
     || sessionActivity?.kind === 'WaitingTest'
     || currentStepKind === 'Verify'
   );
   const isServerSideWorkflowStep = isWorkflowTask && (
     isWorkflowApproval
     || isWorkflowVerifyPhase
-    || wfRun?.run.status === 'WaitingApproval'
+    || wfRun?.run?.status === 'WaitingApproval'
     || currentStepKind === 'Deliver'
     || currentStepKind === 'Approval'
     || (t.status === 'Running' && !t.sessionId)
@@ -261,7 +307,7 @@ function updateDynamicSlots(
     actions.push('<button type="button" class="btn btn-primary btn-sm" id="actPublish">发布工单</button>');
   }
   if (t.status === 'Queued') {
-    const unmetDeps = (detail.prerequisites || []).filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
+    const unmetDeps = prerequisites.filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
     const depBlocked = unmetDeps.length > 0;
     const tip = depBlocked
       ? `前置依赖 ${unmetDeps.map(d => `#${d.taskId}`).join('、')} 尚未完成`
@@ -317,16 +363,16 @@ function updateDynamicSlots(
   }
   actions.push('<button type="button" class="btn btn-sm" id="actOpenStorageDir" title="在系统文件管理器中打开此工单的文件空间目录">📂 打开文件空间</button>');
   actions.push('<button type="button" class="btn btn-sm" id="actCreateSub">+ 派发子单</button>');
-  const hasSubtasks = (detail.subtasks?.length || 0) > 0;
+  const hasSubtasks = subtasks.length > 0;
   if (t.isArchived) {
     actions.push('<button type="button" class="btn btn-sm" id="actUnarchive">📤 取消归档</button>');
     if (hasSubtasks) {
-      actions.push(`<button type="button" class="btn btn-sm" id="actUnarchiveTree">📤 恢复含子单(${detail.subtasks.length})</button>`);
+      actions.push(`<button type="button" class="btn btn-sm" id="actUnarchiveTree">📤 恢复含子单(${subtasks.length})</button>`);
     }
   } else {
     actions.push('<button type="button" class="btn btn-sm" id="actArchive">📦 归档</button>');
     if (hasSubtasks) {
-      actions.push(`<button type="button" class="btn btn-sm" id="actArchiveTree">📦 归档含子单(${detail.subtasks.length})</button>`);
+      actions.push(`<button type="button" class="btn btn-sm" id="actArchiveTree">📦 归档含子单(${subtasks.length})</button>`);
     }
   }
 
@@ -337,7 +383,7 @@ function updateDynamicSlots(
   if (pendingMergeRetry) {
     warnings.push('<div class="banner banner-warn">⏳ 合并/变基验证失败，修复指令已投递回原会话等待接取。</div>');
   }
-  const blockingSchedules = ctx.schedules.filter(s => s.hasOverlapWarning && s.lastTaskId === t.id);
+  const blockingSchedules = schedules.filter(s => s.hasOverlapWarning && s.lastTaskId === t.id);
   for (const sch of blockingSchedules) {
     warnings.push(`<div class="banner banner-err">⚠ ${esc(sch.overlapWarningMessage || `该工单尚未完成，已阻塞定时任务「${sch.name}」创建新工单。`)}</div>`);
   }
@@ -366,11 +412,10 @@ function updateDynamicSlots(
   `;
 
   renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
-  void hydrateWorkflowData(payload, transport, callbacks, ctx, sessionOpenHint);
 
   // 基本与 Git 信息槽
-  const tagsHtml = detail.tags?.length
-    ? detail.tags.map(tg => `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>`).join(' ')
+  const tagsHtml = tags.length
+    ? tags.map(tg => `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>`).join(' ')
     : '<span class="text-muted">未打标签</span>';
 
   const parentHtml = detail.parentTask
@@ -395,7 +440,7 @@ function updateDynamicSlots(
         `)
     : '';
 
-  const sourceSchedule = t.scheduledTaskId ? ctx.schedules.find(s => s.id === t.scheduledTaskId) : null;
+  const sourceSchedule = t.scheduledTaskId ? schedules.find(s => s.id === t.scheduledTaskId) : null;
   const scheduleRowHtml = t.scheduledTaskId
     ? `
       <div class="kv-k">来源定时</div>
@@ -416,9 +461,7 @@ function updateDynamicSlots(
     ? `<div class="text-muted" style="margin-top:4px;">共关联 ${allSessionIds.length} 个会话（归档时将一并归档）：${allSessionIds.map(s => `<code>${esc(s)}</code>`).join('、')}</div>`
     : '';
 
-  const spansHtml = renderStageSpansSection(detail.stageSpans || []);
-  const taskAttachments = detail.attachments || [];
-  const workspaceFiles = detail.workspaceFiles || [];
+  const spansHtml = renderStageSpansSection(stageSpans);
   const storageDirPath = detail.storageDirPath || '';
   const isTerminal = ['Done', 'Cancelled'].includes(t.status);
   const canWriteStorage = !isTerminal && !t.isArchived;
@@ -431,7 +474,7 @@ function updateDynamicSlots(
     : workspaceFiles.find(f => f.role === 'plan');
 
   const gov = detail.governance;
-  const hasEffectiveSubtasks = (detail.subtasks || []).some(s => s.status !== 'Cancelled');
+  const hasEffectiveSubtasks = subtasks.some(s => s.status !== 'Cancelled');
   const auditRoundCount = gov?.parentAuditRoundCount ?? 0;
   const auditPassed = gov?.latestParentAuditVerdict === 'Passed' && !gov?.parentAuditStale;
   const auditReportPath = gov?.latestParentAuditReportPath || null;
@@ -664,15 +707,15 @@ function updateDynamicSlots(
   `;
 
   // 信箱动态槽（不碰底部表单输入框！）
-  document.getElementById('detailMsgHeading')!.textContent = `工单信箱 / 紧急协调消息（${detail.messages?.length || 0}）`;
-  document.getElementById('detailMsgAckWrap')!.innerHTML = (detail.messages || []).some(m => !m.ackedAtUtc)
+  document.getElementById('detailMsgHeading')!.textContent = `工单信箱 / 紧急协调消息（${messages.length}）`;
+  document.getElementById('detailMsgAckWrap')!.innerHTML = messages.some(m => !m.ackedAtUtc)
     ? '<button type="button" class="btn btn-sm" id="actAckMsgs">全部标为已确认</button>'
     : '';
 
   const msgListEl = document.getElementById('detailMsgList')!;
   const allMsgAttachments: TaskAttachment[] = [];
-  msgListEl.innerHTML = (detail.messages || []).length > 0
-    ? detail.messages.map(m => {
+  msgListEl.innerHTML = messages.length > 0
+    ? messages.map(m => {
         const sender = m.senderRole === 'User'
           ? '用户'
           : m.fromTaskId ? `工单 #${m.fromTaskId}` : m.senderRole;
@@ -710,11 +753,11 @@ function updateDynamicSlots(
 
   // 子单（拓扑分层 + 已归档子单折叠）与前置/下游关系槽
   const lookupMap = new Map<number, TaskItem>(ctx.allTasksById);
-  for (const sub of detail.subtasks || []) lookupMap.set(sub.id, sub);
+  for (const sub of subtasks) lookupMap.set(sub.id, sub);
 
-  const activeSubtasks = (detail.subtasks || []).filter(s => !s.isArchived);
-  const archivedSubtasks = (detail.subtasks || []).filter(s => s.isArchived);
-  const subtaskProgress = detail.subtaskProgress || computeFallbackSubtaskProgress(detail.subtasks || []);
+  const activeSubtasks = subtasks.filter(s => !s.isArchived);
+  const archivedSubtasks = subtasks.filter(s => s.isArchived);
+  const subtaskProgress = detail.subtaskProgress || computeFallbackSubtaskProgress(subtasks);
   const subtaskProgressHtml = renderSubtaskProgressBar(subtaskProgress, 'detail');
 
   const renderSubtaskList = (items: TaskItem[]): string => {
@@ -771,8 +814,8 @@ function updateDynamicSlots(
     `
     : '';
 
-  const prereqHtml = detail.prerequisites.length
-    ? detail.prerequisites.map(p => `
+  const prereqHtml = prerequisites.length
+    ? prerequisites.map(p => `
         <div class="subtask-row" data-jump-task="${p.taskId}">
           <span class="task-key task-key-sm">#${p.taskId}</span>
           <span class="status-badge st-${esc(p.status)}">${esc(STATUS_LABELS[p.status] || p.status)}</span>
@@ -782,8 +825,8 @@ function updateDynamicSlots(
       `).join('')
     : '<span class="text-muted">无前置任务</span>';
 
-  const depHtml = detail.dependents.length
-    ? detail.dependents.map(d => `<button type="button" class="link-chip" data-jump-task="${d.id}">#${d.id} ${esc(d.title)}</button>`).join(' ')
+  const depHtml = dependents.length
+    ? dependents.map(d => `<button type="button" class="link-chip" data-jump-task="${d.id}">#${d.id} ${esc(d.title)}</button>`).join(' ')
     : '<span class="text-muted">无下游任务</span>';
 
   document.getElementById('detailSlotRelations')!.innerHTML = `
@@ -825,7 +868,7 @@ function updateDynamicSlots(
   }
 
   // 事件日志槽
-  const eventsHtml = detail.events.slice().reverse().map(ev => `
+  const eventsHtml = events.slice().reverse().map(ev => `
     <div class="event-item">
       <div class="event-time">${formatTime(ev.createdAtUtc)} · ${esc(ev.kind)}</div>
       <div>${esc(ev.message)}</div>
@@ -835,12 +878,13 @@ function updateDynamicSlots(
 
   document.getElementById('detailSlotEvents')!.innerHTML = `
     <div class="section">
-      <h3>事件记录（最近 ${detail.events.length} 条）</h3>
+      <h3>事件记录（最近 ${events.length} 条）</h3>
       <div>${eventsHtml}</div>
     </div>
   `;
 
   bindDynamicSlotEvents(t, sessionOpenHint, transport, callbacks, payload, ctx);
+  void hydrateWorkflowData(payload, transport, callbacks, ctx, sessionOpenHint);
 }
 
 function formatModelSourceTag(modelSource?: string | null): string {
@@ -902,12 +946,15 @@ function renderStageSpansSection(spans: TaskDetailPayload['detail']['stageSpans'
 }
 
 function renderCommitInspection(info: TaskCommitInspection): string {
-  const dirtyHtml = info.dirtyFiles.length > 0
-    ? `<div style="color:var(--warn);margin-top:6px;">未提交改动（${info.dirtyFiles.length}）：<pre class="event-detail">${esc(info.dirtyFiles.join('\n'))}</pre></div>`
+  const dirtyFiles = Array.isArray(info?.dirtyFiles) ? info.dirtyFiles : [];
+  const commits = Array.isArray(info?.commits) ? info.commits : [];
+
+  const dirtyHtml = dirtyFiles.length > 0
+    ? `<div style="color:var(--warn);margin-top:6px;">未提交改动（${dirtyFiles.length}）：<pre class="event-detail">${esc(dirtyFiles.join('\n'))}</pre></div>`
     : '<div style="color:var(--ok);margin-top:4px;">工作区干净（无未提交文件）</div>';
 
-  const commitsHtml = info.commits.length > 0
-    ? info.commits.map(c => `
+  const commitsHtml = commits.length > 0
+    ? commits.map(c => `
         <div class="commit-row">
           <span class="tag tag-hash">${esc(c.shortHash)}</span>
           <span>${esc(c.subject)}</span>
@@ -940,8 +987,9 @@ function bindStaticShellEvents(
         area.textContent = '正在读取 Git 提交信息...';
         try {
           const info = await transport.inspectCommits(taskId);
+          const html = renderCommitInspection(info);
           commitInspectCache.set(taskId, info);
-          area.innerHTML = renderCommitInspection(info);
+          area.innerHTML = html;
         } catch (err) {
           area.innerHTML = `<div class="banner banner-err">${esc((err as Error).message)}</div>`;
         }
@@ -1413,8 +1461,12 @@ function bindDynamicSlotEvents(
   });
 
   wire('actMerge', async () => {
-    await transport.submitForMerge(task.id, '人工手动触发交付', true);
-    showToast(task.autoMerge ? `工单 #${task.id} 已进入合并队列` : `工单 #${task.id} 已标记分支交付完成`);
+    const res = await transport.submitForMerge(task.id, '人工手动触发交付', true);
+    if (res?.blockedByMissingTestVerification || res?.blockedByUnreadMessages) {
+      showToast(String(res.message || '提交被门禁拦截，请先完成未读消息确认或托管测试验证'), { isError: true });
+    } else {
+      showToast(task.autoMerge ? `工单 #${task.id} 已进入合并队列` : `工单 #${task.id} 已标记分支交付完成`);
+    }
     await callbacks.onRefresh();
   });
 
@@ -1586,7 +1638,7 @@ function renderWorkflowStepProgressHtml(
   previewPayload: WorkflowValidatePayload | undefined
 ): string {
   const preview = previewPayload?.preview;
-  const executions = wfRun?.executions || [];
+  const executions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
   const latestExecByStep = new Map<string, WorkflowStepExecutionSummary>();
   for (const ex of executions) {
     latestExecByStep.set(ex.stepId, ex);
@@ -1612,7 +1664,7 @@ function renderWorkflowStepProgressHtml(
         kind: ex.stepKind
       });
     }
-    if (wfRun?.run.currentStepId && !seen.has(wfRun.run.currentStepId)) {
+    if (wfRun?.run?.currentStepId && !seen.has(wfRun.run.currentStepId)) {
       orderedNodes.push({
         id: wfRun.run.currentStepId,
         label: wfRun.run.currentStepId,
@@ -1629,8 +1681,8 @@ function renderWorkflowStepProgressHtml(
     `;
   }
 
-  const currentStepId = wfRun?.run.currentStepId || '';
-  const runStatus = wfRun?.run.status || (task.status === 'Queued' ? 'Pending' : task.status);
+  const currentStepId = wfRun?.run?.currentStepId || '';
+  const runStatus = wfRun?.run?.status || (task.status === 'Queued' ? 'Pending' : task.status);
 
   const pillsHtml = orderedNodes.map((node, idx) => {
     const ex = latestExecByStep.get(node.id);
@@ -1665,13 +1717,13 @@ function renderWorkflowLoopRecordsHtml(
   wfRun: WorkflowRunDetailPayload | undefined,
   previewPayload: WorkflowValidatePayload | undefined
 ): string {
-  if (!wfRun) return '';
+  if (!wfRun?.run) return '';
   const loopEntries = Object.entries(wfRun.run.loopDomainIterations || {});
-  const boundaries = previewPayload?.preview?.loopBoundaries || [];
-  const executions = wfRun.executions || [];
+  const boundaries = Array.isArray(previewPayload?.preview?.loopBoundaries) ? previewPayload!.preview!.loopBoundaries : [];
+  const executions = Array.isArray(wfRun.executions) ? wfRun.executions : [];
 
   const domainBadges = loopEntries.map(([domainId, count]) => {
-    const boundary = boundaries.find(b => b.subflowDomainId === domainId || b.stepId === domainId);
+    const boundary = boundaries.find(b => b.loopKey === domainId || b.subflowDomainId === domainId || b.stepId === domainId);
     const maxText = boundary ? ` / ${boundary.maxIterations} (超限→${boundary.onMaxIterations})` : '';
     return `<span class="tag tag-wf" title="循环域 ${esc(domainId)}">🔁 ${esc(domainId)}: ${count}${esc(maxText)}</span>`;
   });
@@ -1734,6 +1786,7 @@ function renderWorkflowDetailSlot(
 
   const runId = task.workflowRunId || '';
   const wfRun = runId ? workflowRunCache.get(runId) : undefined;
+  const wfExecutions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
   const preview = task.workflowId ? workflowPreviewCache.get(task.workflowId) : undefined;
   const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
   const approvalCacheKey = runId ? getWorkflowApprovalCacheKey(runId, wfRun) : '';
@@ -1749,14 +1802,14 @@ function renderWorkflowDetailSlot(
     waitReason: task.waitReason,
     workflowId: task.workflowId,
     runId,
-    runStatus: wfRun?.run.status,
-    currentStepId: wfRun?.run.currentStepId,
-    currentExecutionId: wfRun?.run.currentExecutionId,
-    totalSteps: wfRun?.run.totalStepsExecuted,
+    runStatus: wfRun?.run?.status,
+    currentStepId: wfRun?.run?.currentStepId,
+    currentExecutionId: wfRun?.run?.currentExecutionId,
+    totalSteps: wfRun?.run?.totalStepsExecuted,
     maxSteps,
-    execLen: wfRun?.executions?.length || 0,
-    lastExec: wfRun?.executions?.[wfRun.executions.length - 1]?.status,
-    lastExecUpdated: wfRun?.executions?.[wfRun.executions.length - 1]?.endedAtUtc,
+    execLen: wfExecutions.length,
+    lastExec: wfExecutions[wfExecutions.length - 1]?.status,
+    lastExecUpdated: wfExecutions[wfExecutions.length - 1]?.endedAtUtc,
     hasPreview: Boolean(preview?.preview?.nodes?.length),
     approvalStep: pendingApproval?.stepId,
     approvalNonce: pendingApproval?.approvalNonce || '',
@@ -1785,7 +1838,7 @@ function renderWorkflowDetailSlot(
         <div class="wf-approval-head">
           <span class="wf-approval-title">⚠ 工作流人工审批关卡</span>
           <span class="action-bar" style="gap:4px;">
-            <span class="tag tag-warn">${esc(pendingApproval?.stepId || wfRun?.run.currentStepId || 'approval')}</span>
+            <span class="tag tag-warn">${esc(pendingApproval?.stepId || wfRun?.run?.currentStepId || 'approval')}</span>
             ${pendingApproval?.requireNoteOnReject ? '<span class="tag tag-warn">驳回必填说明</span>' : ''}
           </span>
         </div>
@@ -1809,8 +1862,8 @@ function renderWorkflowDetailSlot(
     `;
   }
 
-  const totalExecuted = wfRun?.run.totalStepsExecuted ?? 0;
-  const runStatusText = wfRun?.run.status || (task.workflowRunId ? '加载中…' : '待启动');
+  const totalExecuted = wfRun?.run?.totalStepsExecuted ?? 0;
+  const runStatusText = wfRun?.run?.status || (task.workflowRunId ? '加载中…' : '待启动');
 
   host.innerHTML = `
     ${approvalCardHtml}
@@ -1821,7 +1874,7 @@ function renderWorkflowDetailSlot(
           <code>${esc(task.workflowId || 'Workflow')}</code>
           · 状态 <strong>${esc(runStatusText)}</strong>
           · 步数 ${totalExecuted}/${maxSteps}
-          ${wfRun?.run.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
+          ${wfRun?.run?.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
         </span>
       </div>
       ${renderWorkflowStepProgressHtml(task, wfRun, preview)}
@@ -1843,10 +1896,18 @@ function renderWorkflowDetailSlot(
       void transport.getWorkflowApproval(runId).then(res => {
         workflowApprovalCache.set(key, res);
         workflowApprovalError.delete(key);
-        renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+        try {
+          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+        } catch (renderErr) {
+          showToast(`刷新工作流视图失败：${(renderErr as Error).message}`);
+        }
       }).catch(err => {
         workflowApprovalError.set(key, (err as Error).message);
-        renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+        try {
+          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+        } catch {
+          // ignore render errors during error recovery
+        }
       });
     };
 
@@ -1856,26 +1917,26 @@ function renderWorkflowDetailSlot(
     }
 
     const resolveApproval = async (approved: boolean) => {
-      const currentRun = workflowRunCache.get(runId);
-      const currentKey = getWorkflowApprovalCacheKey(runId, currentRun);
-      const latestApproval = workflowApprovalCache.get(currentKey) || currentRun?.pendingApproval;
-      const nonce = latestApproval?.approvalNonce;
-      if (!nonce) {
-        showToast('尚未获取到审批凭证 (approvalNonce)，请稍候或点击刷新审批凭证');
-        return;
-      }
-      const noteElNow = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
-      const note = noteElNow?.value.trim() || undefined;
-      if (!approved && latestApproval?.requireNoteOnReject && !note) {
-        showToast('该审批步骤要求驳回时必须填写原因说明');
-        noteElNow?.focus();
-        return;
-      }
       const approveBtn = document.getElementById('actWfApprove') as HTMLButtonElement | null;
       const rejectBtn = document.getElementById('actWfReject') as HTMLButtonElement | null;
-      if (approveBtn) approveBtn.disabled = true;
-      if (rejectBtn) rejectBtn.disabled = true;
       try {
+        const currentRun = workflowRunCache.get(runId);
+        const currentKey = getWorkflowApprovalCacheKey(runId, currentRun);
+        const latestApproval = workflowApprovalCache.get(currentKey) || currentRun?.pendingApproval;
+        const nonce = latestApproval?.approvalNonce;
+        if (!nonce) {
+          showToast('尚未获取到审批凭证 (approvalNonce)，请稍候或点击刷新审批凭证');
+          return;
+        }
+        const noteElNow = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;
+        const note = noteElNow?.value.trim() || undefined;
+        if (!approved && latestApproval?.requireNoteOnReject && !note) {
+          showToast('该审批步骤要求驳回时必须填写原因说明');
+          noteElNow?.focus();
+          return;
+        }
+        if (approveBtn) approveBtn.disabled = true;
+        if (rejectBtn) rejectBtn.disabled = true;
         await transport.resolveWorkflowApproval(runId, {
           approved,
           approvalNonce: nonce,
@@ -1947,6 +2008,7 @@ async function hydrateWorkflowData(
         tasks.push(
           transport.getWorkflowRun(runId)
             .then(res => {
+              if (!res?.run) return false;
               workflowRunCache.set(runId, res);
               if (res.run.status !== 'WaitingApproval' && !res.run.waitingApproval) {
                 clearWorkflowApprovalCacheForRun(runId);
@@ -1994,13 +2056,17 @@ async function hydrateWorkflowData(
   }
 
   if (tasks.length === 0) return;
-  const results = await Promise.all(tasks);
-  if (mountedTaskId !== task.id) return;
-  if (results.some(Boolean)) {
-    if (runUpdated) {
-      updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
-    } else {
-      renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+  try {
+    const results = await Promise.all(tasks);
+    if (mountedTaskId !== task.id) return;
+    if (results.some(Boolean)) {
+      if (runUpdated) {
+        updateDynamicSlots(payload, transport, callbacks, ctx, sessionOpenHint);
+      } else {
+        renderWorkflowDetailSlot(payload, transport, callbacks, ctx, sessionOpenHint);
+      }
     }
+  } catch (err) {
+    showToast(`同步工作流详情失败：${(err as Error).message}`);
   }
 }

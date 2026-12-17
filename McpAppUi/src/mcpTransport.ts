@@ -62,15 +62,39 @@ interface ToolResultLike {
 }
 
 function extractStructured<T>(result: ToolResultLike): T {
-  if (result.isError) {
-    const errText = result.content?.map(c => c.text ?? '').join('\n') || '工具调用失败';
-    throw new Error(errText);
+  if (!result) {
+    throw new Error('MCP 工具返回空结果');
   }
-  if (result.structuredContent !== undefined) {
+  if (result.isError) {
+    const structuredError = (result.structuredContent as { error?: unknown } | null | undefined)?.error;
+    if (typeof structuredError === 'string' && structuredError.trim()) {
+      throw new Error(structuredError);
+    }
+    const errText = result.content?.map(c => c.text ?? '').join('\n').trim() || '';
+    if (errText) {
+      try {
+        const parsed = JSON.parse(errText) as { error?: unknown };
+        if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+          throw new Error(parsed.error);
+        }
+      } catch (parseErr) {
+        if (parseErr instanceof Error && !(parseErr instanceof SyntaxError)) {
+          throw parseErr;
+        }
+      }
+      throw new Error(errText);
+    }
+    throw new Error('工具调用失败');
+  }
+  if (result.structuredContent !== undefined && result.structuredContent !== null) {
     return result.structuredContent as T;
   }
   const text = result.content?.[0]?.text ?? '{}';
-  return JSON.parse(text) as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error('MCP 工具返回了无法解析的非 JSON 结果');
+  }
 }
 
 export class McpBoardTransport implements BoardTransport {
@@ -180,7 +204,7 @@ export class McpBoardTransport implements BoardTransport {
   }
 
   getTask(taskId: number): Promise<TaskDetailPayload> {
-    return this.callTool<TaskDetailPayload>('board_get_task', { taskId });
+    return this.callTool<TaskDetailPayload>('board_get_task', { taskId, includeFull: true });
   }
 
   createTask(payload: Record<string, unknown>): Promise<{ id: number }> {
@@ -387,7 +411,10 @@ export class McpBoardTransport implements BoardTransport {
       relativePath: options?.relativePath,
       overwrite: options?.overwrite
     });
-    const created = res.attachment;
+    const created = res?.attachment;
+    if (!created) {
+      throw new Error('上传附件返回数据异常');
+    }
     if (created.isImage) {
       const localUrl = URL.createObjectURL(file);
       this.blobUrlCache.set(created.id, localUrl);
@@ -419,6 +446,9 @@ export class McpBoardTransport implements BoardTransport {
       action: 'read_content',
       attachmentId: attachment.id
     }).then(res => {
+      if (!res?.dataBase64) {
+        throw new Error('附件内容为空');
+      }
       const blob = base64ToBlob(res.dataBase64, res.attachment?.mimeType || attachment.mimeType);
       const url = URL.createObjectURL(blob);
       this.blobUrlCache.set(attachment.id, url);
@@ -508,6 +538,9 @@ export class McpBoardTransport implements BoardTransport {
       taskId,
       relativePath
     }).then(res => {
+      if (!res?.dataBase64) {
+        throw new Error('文件内容为空');
+      }
       const blob = base64ToBlob(res.dataBase64, res.file?.mimeType || mimeType || 'application/octet-stream');
       const url = URL.createObjectURL(blob);
       this.blobUrlCache.set(cacheKey, url);

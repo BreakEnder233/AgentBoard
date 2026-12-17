@@ -392,11 +392,19 @@ export function createRepoManagerModal(
 
   tabReposBtn.onclick = () => {
     activeTab = 'repos';
-    render();
+    try {
+      render();
+    } catch (err) {
+      showToast(`渲染仓库配置面板失败：${(err as Error).message}`);
+    }
   };
   tabUserBtn.onclick = () => {
     activeTab = 'user';
-    render();
+    try {
+      render();
+    } catch (err) {
+      showToast(`渲染仓库配置面板失败：${(err as Error).message}`);
+    }
   };
 
   async function loadLatest(boardState: BoardPayload | null): Promise<void> {
@@ -411,7 +419,11 @@ export function createRepoManagerModal(
       latestActiveId = boardState?.activeRepositoryId || null;
       latestUserCfg = boardState?.userConfig || null;
     }
-    render();
+    try {
+      render();
+    } catch (err) {
+      showToast(`渲染仓库配置面板失败：${(err as Error).message}`);
+    }
   }
 
   function render(): void {
@@ -855,12 +867,16 @@ export function createRepoManagerModal(
           } catch (err) {
             const msg = (err as Error).message;
             if (msg.includes('force=true')) {
-              const forceOk = await confirmAction(`${msg}\n\n是否强制从看板列表移除？`, '强制移除仓库', '强制移除', true);
-              if (!forceOk) return;
-              await transport.removeRepository(repoId, true);
-              showToast(`已强制移除仓库登记：${name}`);
-              await callbacks.onRepositoryChanged();
-              await loadLatest(latestBoard);
+              try {
+                const forceOk = await confirmAction(`${msg}\n\n是否强制从看板列表移除？`, '强制移除仓库', '强制移除', true);
+                if (!forceOk) return;
+                await transport.removeRepository(repoId, true);
+                showToast(`已强制移除仓库登记：${name}`);
+                await callbacks.onRepositoryChanged();
+                await loadLatest(latestBoard);
+              } catch (forceErr) {
+                showToast(`强制移除失败：${(forceErr as Error).message}`);
+              }
             } else {
               showToast(`移除失败：${msg}`);
             }

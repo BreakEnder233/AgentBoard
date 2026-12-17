@@ -17,7 +17,7 @@ export interface TopoSortResult {
 }
 
 function compareStable(a: TaskItem, b: TaskItem): number {
-  return b.priority - a.priority || a.id - b.id;
+  return (b.priority ?? 0) - (a.priority ?? 0) || a.id - b.id;
 }
 
 /**

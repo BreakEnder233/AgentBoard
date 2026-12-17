@@ -864,6 +864,7 @@ export interface TaskDetailPayload {
     }>;
     dependents: TaskItem[];
     events: Array<{ kind: string; message: string; detail?: string | null; createdAtUtc: string }>;
+    totalEventCount?: number;
     stageSpans: TaskStageSpan[];
     messages: TaskMessage[];
     attachments?: TaskAttachment[];
@@ -872,6 +873,8 @@ export interface TaskDetailPayload {
     unreadMessageCount: number;
     governance?: TaskGovernanceSummary | null;
   };
+  compact?: boolean;
+  hint?: string;
   sessionOpenHint: string;
   liveSessionState?: string | null;
   waiterConnected?: boolean;

@@ -125,7 +125,7 @@ function renderLedgerSummaryStrip(ledgerReport: TaskLedgerSummaryReport | null |
   }
 
   const topModels = (ledgerReport.byModel || []).slice(0, 3).map(b =>
-    `<span class="badge badge-muted" title="输入 ${b.inputTokens.toLocaleString()} / 输出 ${b.outputTokens.toLocaleString()} / 缓存 ${b.cachedTokens.toLocaleString()}">${esc(b.key)}: ${formatTokenCompact(b.totalTokens)}</span>`
+    `<span class="badge badge-muted" title="输入 ${(b.inputTokens ?? 0).toLocaleString()} / 输出 ${(b.outputTokens ?? 0).toLocaleString()} / 缓存 ${(b.cachedTokens ?? 0).toLocaleString()}">${esc(b.key)}: ${formatTokenCompact(b.totalTokens ?? 0)}</span>`
   ).join(' ');
   const topPhases = (ledgerReport.byPhase || []).slice(0, 3).map(b =>
     `<span class="badge badge-info">${esc(b.key)} (${b.entryCount})</span>`
@@ -207,7 +207,9 @@ export function renderTimelineView(
   }
 
   container.className = 'timeline-page';
-  const tagById = new Map(tags.map(t => [t.id, t]));
+  const safeTags = Array.isArray(tags) ? tags : [];
+  const reportTasks = Array.isArray(report?.tasks) ? report.tasks : [];
+  const tagById = new Map(safeTags.map(t => [t.id, t]));
   const fullStartMs = new Date(report.windowStartUtc).getTime();
   const fullEndMs = Math.max(fullStartMs + 60_000, new Date(report.windowEndUtc).getTime());
   const windowKey = `${callbacks.rangePreset}|${callbacks.includeArchived}`;
@@ -258,7 +260,7 @@ export function renderTimelineView(
         <span class="tl-kpi-item">均值活跃 <strong style="color:var(--ok);">${report.averageActiveConcurrency}</strong></span>
         <span class="tl-kpi-item">峰值测试 <strong style="color:var(--purple);">${report.peakTestConcurrency ?? 0} / ${report.maxConcurrentTestRuns ?? 1}</strong></span>
         <span class="tl-kpi-item">峰值测试排队 <strong style="color:var(--accent);">${report.peakQueuedTestCount ?? 0}</strong> <span class="text-faint">(均 ${report.averageQueuedTestCount ?? 0})</span></span>
-        <span class="tl-kpi-item">工单数 <strong>${report.tasks.length}</strong></span>
+        <span class="tl-kpi-item">工单数 <strong>${reportTasks.length}</strong></span>
       </div>
       <div class="tl-kpi-controls">
         <div class="view-switch tl-range-switch" role="group" aria-label="时间线范围">
@@ -317,7 +319,7 @@ export function renderTimelineView(
 
       <div class="tl-split-row tl-axis-band tl-axis-band-bottom">
         <div class="tl-left-col" style="justify-content:space-between;">
-          <span class="text-faint">共 ${report.tasks.length} 条工单</span>
+          <span class="text-faint">共 ${reportTasks.length} 条工单</span>
           <span class="text-faint">点击行看详情</span>
         </div>
         <div class="tl-right-col tl-axis-track" id="tlBottomAxisTrack">
@@ -496,7 +498,7 @@ export function renderTimelineView(
   };
 
   const renderGanttRows = () => {
-    const total = report.tasks.length;
+    const total = reportTasks.length;
     if (total === 0) {
       rowsHostEl.style.paddingTop = '0px';
       rowsHostEl.style.paddingBottom = '0px';
@@ -526,14 +528,14 @@ export function renderTimelineView(
       .map(tk => `<span class="gantt-gridline" style="left:${tk.pct.toFixed(3)}%;"></span>`)
       .join('');
 
-    const slice = report.tasks.slice(startIdx, endIdx);
+    const slice = reportTasks.slice(startIdx, endIdx);
     rowsHostEl.innerHTML = slice.map(row => {
-      const tagPills = row.tagIds.slice(0, 1).map(id => {
+      const tagPills = (row.tagIds || []).slice(0, 1).map(id => {
         const tg = tagById.get(id);
         return tg ? `<span class="tag tag-custom" style="border-color:${esc(tg.color)};color:${esc(tg.color)};">${esc(tg.name)}</span>` : '';
       }).join('');
 
-      const bars = row.spans.map(sp => {
+      const bars = (row.spans || []).map(sp => {
         const rawStart = new Date(sp.startedAtUtc).getTime();
         const rawEnd = sp.endedAtUtc ? new Date(sp.endedAtUtc).getTime() : nowMs;
         if (rawEnd <= viewStartMs || rawStart >= viewEndMs) return '';
@@ -768,14 +770,14 @@ export function renderTimelineView(
 
   scrollEl.onscroll = () => {
     savedScrollTop = scrollEl.scrollTop;
-    if (report.tasks.length > VIRTUAL_SCROLL_THRESHOLD) {
+    if (reportTasks.length > VIRTUAL_SCROLL_THRESHOLD) {
       renderGanttRows();
     }
   };
 
   redrawAll();
   scrollEl.scrollTop = savedScrollTop;
-  if (report.tasks.length > VIRTUAL_SCROLL_THRESHOLD && savedScrollTop > 0) {
+  if (reportTasks.length > VIRTUAL_SCROLL_THRESHOLD && savedScrollTop > 0) {
     renderGanttRows();
   }
 

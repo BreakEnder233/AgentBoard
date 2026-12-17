@@ -101,65 +101,69 @@ export function createTaskModal(
   const isWorkflowLocked = (): boolean => Boolean(editingTask?.workflowRunId);
 
   const syncWorkflowSection = async (preserveInputs = true, explicitWorkflowId?: string | null) => {
-    const isWorkflowMode = inMode.value === 'Workflow';
-    const locked = isWorkflowLocked();
-    taskWorkflowLockNotice.classList.toggle('hidden', !locked);
-    inMode.disabled = locked;
-    inWorkflowId.disabled = locked;
-    taskWorkflowWrap.classList.toggle('hidden', !isWorkflowMode);
-    if (!isWorkflowMode) {
-      inWorkflowMeta.textContent = '';
-      inWorkflowInputsHost.classList.add('hidden');
-      inWorkflowInputsHost.innerHTML = '';
-      return;
-    }
+    try {
+      const isWorkflowMode = inMode.value === 'Workflow';
+      const locked = isWorkflowLocked();
+      taskWorkflowLockNotice.classList.toggle('hidden', !locked);
+      inMode.disabled = locked;
+      inWorkflowId.disabled = locked;
+      taskWorkflowWrap.classList.toggle('hidden', !isWorkflowMode);
+      if (!isWorkflowMode) {
+        inWorkflowMeta.textContent = '';
+        inWorkflowInputsHost.classList.add('hidden');
+        inWorkflowInputsHost.innerHTML = '';
+        return;
+      }
 
-    const seq = ++workflowLoadSeq;
-    const prevValues = preserveInputs
-      ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
-      : {};
-    workflowInputValues = prevValues;
+      const seq = ++workflowLoadSeq;
+      const prevValues = preserveInputs
+        ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
+        : {};
+      workflowInputValues = prevValues;
 
-    const currentValue = explicitWorkflowId !== undefined
-      ? (explicitWorkflowId || '')
-      : (inWorkflowId.value || editingTask?.workflowId || '');
+      const currentValue = explicitWorkflowId !== undefined
+        ? (explicitWorkflowId || '')
+        : (inWorkflowId.value || editingTask?.workflowId || '');
 
-    if (currentValue && !Array.from(inWorkflowId.options).some(o => o.value === currentValue)) {
-      inWorkflowId.innerHTML = `<option value="">— 请选择工作流模板 —</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+      if (currentValue && !Array.from(inWorkflowId.options).some(o => o.value === currentValue)) {
+        inWorkflowId.innerHTML = `<option value="">— 请选择工作流模板 —</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+        inWorkflowId.value = currentValue;
+      }
+
+      try {
+        workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+      } catch {
+        workflowCatalog = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+
+      inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue);
       inWorkflowId.value = currentValue;
-    }
 
-    try {
-      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+      const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
+      inWorkflowMeta.textContent = selectedWf
+        ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
+        : (currentValue ? '' : '请选择要执行的工作流模板');
+
+      if (!currentValue) {
+        workflowInputSpecs = [];
+        inWorkflowInputsHost.classList.add('hidden');
+        inWorkflowInputsHost.innerHTML = '';
+        return;
+      }
+
+      inWorkflowInputsHost.classList.remove('hidden');
+      inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
+      try {
+        workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
+      } catch {
+        workflowInputSpecs = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+      inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, locked, 'task');
     } catch {
-      workflowCatalog = [];
+      // ignore non-fatal workflow form sync error
     }
-    if (seq !== workflowLoadSeq) return;
-
-    inWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue);
-    inWorkflowId.value = currentValue;
-
-    const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
-    inWorkflowMeta.textContent = selectedWf
-      ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
-      : (currentValue ? '' : '请选择要执行的工作流模板');
-
-    if (!currentValue) {
-      workflowInputSpecs = [];
-      inWorkflowInputsHost.classList.add('hidden');
-      inWorkflowInputsHost.innerHTML = '';
-      return;
-    }
-
-    inWorkflowInputsHost.classList.remove('hidden');
-    inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
-    try {
-      workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
-    } catch {
-      workflowInputSpecs = [];
-    }
-    if (seq !== workflowLoadSeq) return;
-    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, locked, 'task');
   };
 
   const renderTierBar = () => {
@@ -369,7 +373,7 @@ export function createTaskModal(
         else selectedTagIds.delete(tid);
 
         if (!editingTask && currentBoard) {
-          applyInheritedTagDefaults(currentBoard.snapshot.tags);
+          applyInheritedTagDefaults(currentBoard.snapshot?.tags || []);
         }
       };
     });
@@ -412,7 +416,7 @@ export function createTaskModal(
         selectedTierKey = tierKey;
         const tierSummary = getEffectiveTierSummary(currentBoard, tierKey);
         if (tierSummary.isConfigured) {
-          const matchedAdapter = currentBoard.adapters.find(a => a.name.toLowerCase() === tierSummary.adapterName.toLowerCase());
+          const matchedAdapter = (currentBoard.adapters || []).find(a => a.name.toLowerCase() === tierSummary.adapterName.toLowerCase());
           if (matchedAdapter) {
             inAdapter.value = matchedAdapter.name;
           }
@@ -459,8 +463,8 @@ export function createTaskModal(
 
   const renderDependencyPicker = () => {
     if (!currentBoard) return;
-    const allTasks = currentBoard.snapshot.tasks;
-    const tagById = new Map((currentBoard.snapshot.tags || []).map(t => [t.id, t]));
+    const allTasks = currentBoard.snapshot?.tasks || [];
+    const tagById = new Map((currentBoard.snapshot?.tags || []).map(t => [t.id, t]));
     const taskById = new Map(allTasks.map(t => [t.id, t]));
     const query = depSearchInput.value.trim().toLowerCase();
     const showDone = depShowDone.checked;
@@ -554,7 +558,7 @@ export function createTaskModal(
 
   inParent.onchange = () => {
     if (!editingTask && currentBoard) {
-      applyInheritedTagDefaults(currentBoard.snapshot.tags);
+      applyInheritedTagDefaults(currentBoard.snapshot?.tags || []);
     }
   };
 
@@ -563,18 +567,18 @@ export function createTaskModal(
 
   const populateCommon = (boardState: BoardPayload, selfId: number | null, selectedParentId: number | null, selectedAdapter: string, selectedModel: string, selectedPreset: string) => {
     currentBoard = boardState;
-    inAdapter.innerHTML = boardState.adapters
+    inAdapter.innerHTML = (boardState.adapters || [])
       .map(a => `<option value="${esc(a.name)}">${esc(a.displayName || a.name)} (${a.isAvailable ? '就绪' : '未连'})</option>`)
       .join('');
     inAdapter.value = selectedAdapter;
 
-    const presets = [...new Set(['default', ...(boardState.config.verifyPresets || []), 'skip'])];
+    const presets = [...new Set(['default', ...(boardState.config?.verifyPresets || []), 'skip'])];
     inPreset.innerHTML = presets
       .map(p => `<option value="${esc(p)}">${p === 'default' ? '默认验证' : p === 'skip' ? '跳过验证' : esc(p)}</option>`)
       .join('');
     inPreset.value = presets.includes(selectedPreset) ? selectedPreset : 'default';
 
-    const parentCandidates = boardState.snapshot.tasks.filter(t => !t.isArchived && t.id !== selfId && t.status !== 'Cancelled');
+    const parentCandidates = (boardState.snapshot?.tasks || []).filter(t => !t.isArchived && t.id !== selfId && t.status !== 'Cancelled');
     inParent.innerHTML = [
       '<option value="">（无父工单 / 顶层工单）</option>',
       ...parentCandidates.map(t => `<option value="${t.id}">#${t.id} [${esc(STATUS_LABELS[t.status] || t.status)}] ${esc(t.title)}</option>`)
@@ -703,7 +707,7 @@ export function createTaskModal(
     if (!initialAttachments) {
       const targetId = task.id;
       void transport.getTask(targetId).then(res => {
-        if (editingTask?.id === targetId && res.detail.attachments) {
+        if (editingTask?.id === targetId && res?.detail?.attachments) {
           const addedByUser = draftAttachments.filter(a => newlyUploadedIds.has(a.id));
           draftAttachments = [...res.detail.attachments, ...addedByUser];
           renderTaskAttachments();

@@ -36,7 +36,8 @@ let editingRuleId: string | null = null;
 let ruleFormOpen = false;
 
 export function formatDaysOfWeekLabel(days: number[]): string {
-  const sorted = [...new Set(days)].sort((a, b) => a - b);
+  const list = Array.isArray(days) ? days : [];
+  const sorted = [...new Set(list)].sort((a, b) => a - b);
   const key = sorted.join(',');
   if (key === '0,1,2,3,4,5,6') return '每天';
   if (key === '1,2,3,4,5') return '工作日 (周一至周五)';
@@ -87,15 +88,19 @@ export function renderPerformancePlanModal(
     sub.textContent = `当前最大 CPU 性能：${cpuText} · ${nextText}`;
   }
 
+  const presets = Array.isArray(snapshot?.presets) ? snapshot.presets : [];
+  const rules = Array.isArray(snapshot?.rules) ? snapshot.rules : [];
+  const recentEvents = Array.isArray(snapshot?.recentEvents) ? snapshot.recentEvents : [];
+
   const editingPreset = editingPresetId
-    ? snapshot.presets.find(p => p.id === editingPresetId) || null
+    ? presets.find(p => p.id === editingPresetId) || null
     : null;
   const editingRule = editingRuleId
-    ? snapshot.rules.find(r => r.id === editingRuleId) || null
+    ? rules.find(r => r.id === editingRuleId) || null
     : null;
 
-  const presetsHtml = snapshot.presets.length > 0
-    ? snapshot.presets.map(p => {
+  const presetsHtml = presets.length > 0
+    ? presets.map(p => {
         const isActive = snapshot.activePresetId === p.id;
         return `
           <div class="maint-row" style="align-items:flex-start;padding:10px;border:1px solid ${isActive ? 'var(--accent)' : 'var(--border-subtle)'};border-radius:8px;margin-bottom:8px;background:var(--surface-2);">
@@ -117,9 +122,9 @@ export function renderPerformancePlanModal(
       }).join('')
     : '<div class="empty-col" style="padding:14px;">尚未创建性能预设。可点击右上角「载入推荐作息模板」快速体验，或点击「+ 新增预设」。</div>';
 
-  const presetMap = new Map(snapshot.presets.map(p => [p.id, p]));
-  const rulesHtml = snapshot.rules.length > 0
-    ? snapshot.rules.map(r => {
+  const presetMap = new Map(presets.map(p => [p.id, p]));
+  const rulesHtml = rules.length > 0
+    ? rules.map(r => {
         const preset = presetMap.get(r.presetId);
         const timeHint = r.timeOfDay === '00:00' ? '00:00 (午夜/24:00)' : r.timeOfDay;
         return `
@@ -145,8 +150,8 @@ export function renderPerformancePlanModal(
       }).join('')
     : '<div class="empty-col" style="padding:14px;">尚未配置定时计划规则。</div>';
 
-  const eventsHtml = snapshot.recentEvents.length > 0
-    ? snapshot.recentEvents.slice(0, 10).map(ev => `
+  const eventsHtml = recentEvents.length > 0
+    ? recentEvents.slice(0, 10).map(ev => `
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid var(--border-subtle);font-size:12px;">
           <div style="min-width:0;">
             <span class="tag ${ev.triggerSource === 'schedule' ? 'tag-branch' : ''}">${ev.triggerSource === 'schedule' ? '定时触发' : '手动应用'}</span>
@@ -230,7 +235,7 @@ export function renderPerformancePlanModal(
         <label class="field">
           <span>应用预设 *</span>
           <select id="perfRulePreset" required>
-            ${snapshot.presets.map(p => `<option value="${esc(p.id)}" ${editingRule?.presetId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+            ${presets.map(p => `<option value="${esc(p.id)}" ${editingRule?.presetId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
           </select>
         </label>
       </div>
@@ -293,7 +298,7 @@ export function renderPerformancePlanModal(
     <div class="section">
       <div class="section-head">
         <h3>定时计划规则（按本地时间自动触发）</h3>
-        <button type="button" id="perfAddRuleBtn" class="btn btn-primary btn-sm" ${snapshot.presets.length === 0 ? 'disabled title="请先创建至少一个性能预设"' : ''}>+ 新增定时规则</button>
+        <button type="button" id="perfAddRuleBtn" class="btn btn-primary btn-sm" ${presets.length === 0 ? 'disabled title="请先创建至少一个性能预设"' : ''}>+ 新增定时规则</button>
       </div>
       ${rulesHtml}
       ${ruleFormHtml}
@@ -323,19 +328,19 @@ export function renderPerformancePlanModal(
   const templateBtn = body.querySelector<HTMLButtonElement>('#perfApplyTemplateBtn');
   if (templateBtn) {
     templateBtn.onclick = async () => {
-      const hasExisting = snapshot.presets.length > 0 || snapshot.rules.length > 0;
-      let replace = false;
-      if (hasExisting) {
-        const confirmed = await callbacks.onConfirm(
-          '载入推荐作息模板',
-          '将补充（不删除已有项）以下典型规则：工作日 20:00 暂停派发、每天 00:00 恢复派发并设 CPU 75% / 测试 8 核、工作日 09:00 满负荷 CPU 100% / 测试 12 核、周末 09:00 暂停派发。是否继续？',
-          '载入模板',
-          false
-        );
-        if (!confirmed) return;
-        replace = false;
-      }
       try {
+        const hasExisting = presets.length > 0 || rules.length > 0;
+        let replace = false;
+        if (hasExisting) {
+          const confirmed = await callbacks.onConfirm(
+            '载入推荐作息模板',
+            '将补充（不删除已有项）以下典型规则：工作日 20:00 暂停派发、每天 00:00 恢复派发并设 CPU 75% / 测试 8 核、工作日 09:00 满负荷 CPU 100% / 测试 12 核、周末 09:00 暂停派发。是否继续？',
+            '载入模板',
+            false
+          );
+          if (!confirmed) return;
+          replace = false;
+        }
         const next = await callbacks.onApplyTemplate(replace);
         callbacks.onShowToast('已载入推荐作息预设与定时规则，可按需微调');
         renderPerformancePlanModal(next, callbacks);
@@ -428,11 +433,11 @@ export function renderPerformancePlanModal(
 
   body.querySelectorAll<HTMLButtonElement>('.perf-del-preset-btn').forEach(btn => {
     btn.onclick = async () => {
-      const id = btn.dataset.presetId || '';
-      const preset = snapshot.presets.find(p => p.id === id);
-      const ok = await callbacks.onConfirm('删除性能预设', `确定要删除预设「${preset?.name || id}」吗？`, '删除', true);
-      if (!ok) return;
       try {
+        const id = btn.dataset.presetId || '';
+        const preset = presets.find(p => p.id === id);
+        const ok = await callbacks.onConfirm('删除性能预设', `确定要删除预设「${preset?.name || id}」吗？`, '删除', true);
+        if (!ok) return;
         const next = await callbacks.onDeletePreset(id);
         if (editingPresetId === id) {
           editingPresetId = null;

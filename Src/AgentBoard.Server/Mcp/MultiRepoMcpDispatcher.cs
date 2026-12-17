@@ -662,7 +662,7 @@ public sealed class MultiRepoMcpDispatcher
         }
 
         filter.ActiveOnly = McpJsonArgReader.GetBool(args, "activeOnly") ?? false;
-        filter.FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? false;
+        filter.FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? true;
         filter.IncludeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true;
         filter.IncludeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false;
         filter.ArchivedOnly = McpJsonArgReader.GetBool(args, "archivedOnly") ?? false;
@@ -670,6 +670,12 @@ public sealed class MultiRepoMcpDispatcher
         filter.ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId");
         filter.Limit = McpJsonArgReader.GetInt(args, "limit");
         filter.Offset = McpJsonArgReader.GetInt(args, "offset");
+
+        string? rawStatus = McpJsonArgReader.GetString(args, "status");
+        if (!string.IsNullOrWhiteSpace(rawStatus) && Enum.TryParse(rawStatus, ignoreCase: true, out Enum_TaskStatus parsedStatus))
+        {
+            filter.Status = parsedStatus;
+        }
 
         string? fromRaw = McpJsonArgReader.GetString(args, "fromUtc");
         if (!string.IsNullOrWhiteSpace(fromRaw) && DateTimeOffset.TryParse(fromRaw, out DateTimeOffset fromUtc))

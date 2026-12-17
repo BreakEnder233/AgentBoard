@@ -603,6 +603,7 @@ export type WorkflowGraphNode = z.infer<typeof workflowGraphNodeSchema>;
 export const workflowLoopBoundarySchema = z.object({
   stepId: z.string(),
   subflowDomainId: z.string().nullable().optional(),
+  loopKey: z.string().nullable().optional(),
   maxIterations: z.number(),
   onMaxIterations: z.string().nullable().optional(),
 });
@@ -641,6 +642,8 @@ export const workflowDiagnosticSchema = z.object({
   message: z.string(),
   stepId: z.string().nullable().optional(),
 });
+
+export type WorkflowDiagnostic = z.infer<typeof workflowDiagnosticSchema>;
 
 export const workflowPreviewGraphOutputSchema = z.object({
   valid: z.boolean(),

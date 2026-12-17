@@ -54,52 +54,56 @@ export function createTagManagerModal(
   let workflowLoadSeq = 0;
 
   const syncTagWorkflowSection = async (preserveInputs = true, explicitWorkflowId?: string | null) => {
-    const seq = ++workflowLoadSeq;
-    workflowInputValues = preserveInputs
-      ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
-      : {};
-    const currentValue = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inDefaultWorkflowId.value;
-    if (currentValue && !Array.from(inDefaultWorkflowId.options).some(o => o.value === currentValue)) {
-      inDefaultWorkflowId.innerHTML = `<option value="">（不指定 / 继承父级或默认）</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+    try {
+      const seq = ++workflowLoadSeq;
+      workflowInputValues = preserveInputs
+        ? { ...workflowInputValues, ...collectWorkflowInputValues(inWorkflowInputsHost) }
+        : {};
+      const currentValue = explicitWorkflowId !== undefined ? (explicitWorkflowId || '') : inDefaultWorkflowId.value;
+      if (currentValue && !Array.from(inDefaultWorkflowId.options).some(o => o.value === currentValue)) {
+        inDefaultWorkflowId.innerHTML = `<option value="">（不指定 / 继承父级或默认）</option><option value="${esc(currentValue)}">${esc(currentValue)}</option>`;
+        inDefaultWorkflowId.value = currentValue;
+      }
+
+      try {
+        workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+      } catch {
+        workflowCatalog = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+
+      inDefaultWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue, '（不指定 / 继承父级或默认）');
       inDefaultWorkflowId.value = currentValue;
-    }
 
-    try {
-      workflowCatalog = await loadWorkflowCatalog(transport, currentBoard?.activeRepositoryId);
+      const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
+      inWorkflowMeta.textContent = selectedWf
+        ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
+        : '';
+
+      if (!currentValue) {
+        workflowInputSpecs = [];
+        inWorkflowInputsHost.classList.add('hidden');
+        inWorkflowInputsHost.innerHTML = '';
+        return;
+      }
+
+      inWorkflowInputsHost.classList.remove('hidden');
+      inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
+      try {
+        workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
+      } catch {
+        workflowInputSpecs = [];
+      }
+      if (seq !== workflowLoadSeq) return;
+      inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, false, 'tag');
     } catch {
-      workflowCatalog = [];
+      // ignore non-fatal workflow form sync error
     }
-    if (seq !== workflowLoadSeq) return;
-
-    inDefaultWorkflowId.innerHTML = renderWorkflowOptionsHtml(workflowCatalog, currentValue, '（不指定 / 继承父级或默认）');
-    inDefaultWorkflowId.value = currentValue;
-
-    const selectedWf = workflowCatalog.find(w => w.canonicalRef === currentValue);
-    inWorkflowMeta.textContent = selectedWf
-      ? [selectedWf.description, selectedWf.hasCommandVerify ? '含 command 验证' : ''].filter(Boolean).join(' · ')
-      : '';
-
-    if (!currentValue) {
-      workflowInputSpecs = [];
-      inWorkflowInputsHost.classList.add('hidden');
-      inWorkflowInputsHost.innerHTML = '';
-      return;
-    }
-
-    inWorkflowInputsHost.classList.remove('hidden');
-    inWorkflowInputsHost.innerHTML = '<div class="text-faint" style="font-size:11px;">正在加载工作流参数定义…</div>';
-    try {
-      workflowInputSpecs = await loadWorkflowInputs(transport, currentValue);
-    } catch {
-      workflowInputSpecs = [];
-    }
-    if (seq !== workflowLoadSeq) return;
-    inWorkflowInputsHost.innerHTML = renderDynamicWorkflowInputsHtml(workflowInputSpecs, workflowInputValues, false, 'tag');
   };
 
   const populateParentAndPresets = (excludeTagId: number | null, selectedModel = '') => {
     if (!currentBoard) return;
-    const flat = buildFlatTagTree(currentBoard.snapshot.tags || []);
+    const flat = buildFlatTagTree(currentBoard.snapshot?.tags || []);
     inParent.innerHTML = [
       '<option value="">（根级标签）</option>',
       ...flat
@@ -128,7 +132,7 @@ export function createTagManagerModal(
       });
     }
 
-    const presets = [...new Set(['default', ...(currentBoard.config.verifyPresets || []), 'skip'])];
+    const presets = [...new Set(['default', ...(currentBoard.config?.verifyPresets || []), 'skip'])];
     inDefaultPreset.innerHTML = [
       '<option value="">（不指定 / 继承父级或默认）</option>',
       ...presets.map(p => `<option value="${esc(p)}">${p === 'default' ? '默认验证' : p === 'skip' ? '跳过验证' : esc(p)}</option>`)
@@ -168,7 +172,8 @@ export function createTagManagerModal(
 
   const renderTree = () => {
     if (!currentBoard) return;
-    const flat = buildFlatTagTree(currentBoard.snapshot.tags || []);
+    const tags = currentBoard.snapshot?.tags || [];
+    const flat = buildFlatTagTree(tags);
     if (flat.length === 0) {
       treeEl.innerHTML = '<div class="empty-col" style="padding:14px;">暂无标签。可在右侧创建如“总单 / 架构 / 策划 / 编码 / 资产”等树形分类。</div>';
       return;
@@ -192,7 +197,7 @@ export function createTagManagerModal(
       </div>
     `).join('');
 
-    const byId = new Map((currentBoard.snapshot.tags || []).map(t => [t.id, t]));
+    const byId = new Map((currentBoard.snapshot?.tags || []).map(t => [t.id, t]));
     treeEl.querySelectorAll<HTMLButtonElement>('[data-add-child]').forEach(btn => {
       btn.onclick = () => resetForm(Number(btn.dataset.addChild));
     });

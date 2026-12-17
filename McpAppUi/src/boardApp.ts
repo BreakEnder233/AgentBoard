@@ -1,5 +1,5 @@
 import { createBatchEditModal } from './components/batchEditModal';
-import { hasUnsavedDetailChanges, renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
+import { clearDetailDrawerCaches, hasUnsavedDetailChanges, renderDetailDrawer, resetDetailDrawerState } from './components/detailDrawer';
 import { createDocViewerModal } from './components/docViewerModal';
 import { startLiveClock, tickLiveClock } from './components/liveClock';
 import { createLogViewerModal } from './components/logViewerModal';
@@ -20,6 +20,7 @@ import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TaskLedger
 import { buildFilterParams, buildFlatTagTree, confirmAction, esc, formatMsDuration, showToast } from './utils';
 import { svgIcon, type IconName } from './utils/icons';
 import { closeModal, getTopModalId, openModal, registerModal, requestCloseModal } from './utils/modalManager';
+import { invalidateWorkflowCatalogCache } from './utils/workflowUi';
 import {
   describeThemePreference,
   getResolvedTheme,
@@ -166,6 +167,10 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   const resetViewStateForRepositoryChange = () => {
     closeDetailDrawer();
+    clearDetailDrawerCaches();
+    invalidateWorkflowCatalogCache();
+    testProfilerModal.reset();
+    sessionLocalDrawer.resetCaches();
     archivedSectionExpanded = false;
     collapsedTaskIds.clear();
     selectedTaskIds.clear();
@@ -496,10 +501,10 @@ export function mountBoardApp(transport: BoardTransport): void {
 
   async function openPerformancePlanModal(): Promise<void> {
     openModal('perfPlanModal');
-    if (boardState?.performancePlan) {
-      renderPerformancePlanModal(boardState.performancePlan, perfPlanCallbacks);
-    }
     try {
+      if (boardState?.performancePlan) {
+        renderPerformancePlanModal(boardState.performancePlan, perfPlanCallbacks);
+      }
       const latest = await transport.getPerformancePlans();
       renderPerformancePlanModal(latest, perfPlanCallbacks);
     } catch (err) {
@@ -521,22 +526,26 @@ export function mountBoardApp(transport: BoardTransport): void {
   }
 
   async function jumpToArchivedSection(): Promise<void> {
-    if (!hasActiveRepo(boardState)) {
-      showToast('请先添加或选择一个 Git 仓库');
-      return;
+    try {
+      if (!hasActiveRepo(boardState)) {
+        showToast('请先添加或选择一个 Git 仓库');
+        return;
+      }
+      if (activeView !== 'board') {
+        activeView = 'board';
+      }
+      if (!archivedSectionExpanded) {
+        archivedSectionExpanded = true;
+        await refreshAll(false, true);
+      } else {
+        renderMainView();
+      }
+      window.requestAnimationFrame(() => {
+        scrollBoardToSection(mainEl, 'archived');
+      });
+    } catch (err) {
+      showToast(`跳转归档区失败：${(err as Error).message}`);
     }
-    if (activeView !== 'board') {
-      activeView = 'board';
-    }
-    if (!archivedSectionExpanded) {
-      archivedSectionExpanded = true;
-      await refreshAll(false, true);
-    } else {
-      renderMainView();
-    }
-    window.requestAnimationFrame(() => {
-      scrollBoardToSection(mainEl, 'archived');
-    });
   }
 
   function computeBoardSignature(payload: BoardPayload): string {
@@ -606,7 +615,7 @@ export function mountBoardApp(transport: BoardTransport): void {
       } else if (perf.nextTrigger) {
         perfMetaEl.textContent = `下次 ${perf.nextTrigger.displayText}`;
       } else {
-        perfMetaEl.textContent = perf.presets.length > 0 ? `${perf.presets.length} 预设` : '';
+        perfMetaEl.textContent = (perf.presets || []).length > 0 ? `${perf.presets.length} 预设` : '';
       }
     }
 
@@ -752,8 +761,9 @@ export function mountBoardApp(transport: BoardTransport): void {
     const hasAnyFilter = extraFilterCount > 0 || Boolean(filterState.search.trim()) || filterState.selectedTagId !== null;
     clearFilterBtn.classList.toggle('hidden', !hasAnyFilter);
 
-    const activeTotal = snapshot.activeTotalTaskCount ?? snapshot.tasks.filter(t => !t.isArchived).length;
-    const visibleActiveCount = snapshot.tasks.filter(t => !t.isArchived).length;
+    const snapshotTasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
+    const activeTotal = snapshot.activeTotalTaskCount ?? snapshotTasks.filter(t => !t.isArchived).length;
+    const visibleActiveCount = snapshotTasks.filter(t => !t.isArchived).length;
     filterCountBadge.textContent = visibleActiveCount === activeTotal
       ? `活跃 ${activeTotal} 条`
       : `显示 ${visibleActiveCount} / ${activeTotal} 条`;
@@ -1375,7 +1385,10 @@ export function mountBoardApp(transport: BoardTransport): void {
   }
 
   function renderDetailPayload(payload: TaskDetailPayload): void {
-    const allTasksById = new Map<number, TaskItem>((boardState?.snapshot.tasks || []).map(t => [t.id, t]));
+    if (!payload?.detail?.task) {
+      throw new Error('工单详情数据不完整');
+    }
+    const allTasksById = new Map<number, TaskItem>((boardState?.snapshot?.tasks || []).map(t => [t.id, t]));
     const activeMerge = boardState?.mergeQueue?.active ?? null;
     const mergeQueueEntry = boardState?.mergeQueue?.queued?.find(q => q.taskId === payload.detail.task.id);
 
@@ -1396,7 +1409,7 @@ export function mountBoardApp(transport: BoardTransport): void {
         onCloseDrawer: closeDetailDrawer
       },
       {
-        schedules: boardState?.snapshot.scheduledTasks || [],
+        schedules: boardState?.snapshot?.scheduledTasks || [],
         allTasksById,
         activeMerge,
         mergeQueueEntry
@@ -1416,14 +1429,27 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     if (!silent) {
       const cached = detailPayloadCache.get(taskId);
-      const instantPayload = cached ?? buildOptimisticDetailPayload(taskId);
-      if (instantPayload) {
-        renderDetailPayload(instantPayload);
-        if (!cached) {
-          const eventsSlot = document.getElementById('detailSlotEvents');
-          if (eventsSlot) {
-            eventsSlot.innerHTML = '<div class="text-muted" style="font-size:11.5px;padding:6px 0;">正在同步完整时间线、消息与附件...</div>';
+      let renderedCached = false;
+      if (cached) {
+        try {
+          renderDetailPayload(cached);
+          renderedCached = true;
+        } catch {
+          detailPayloadCache.delete(taskId);
+        }
+      }
+      if (!renderedCached) {
+        try {
+          const optimisticPayload = buildOptimisticDetailPayload(taskId);
+          if (optimisticPayload) {
+            renderDetailPayload(optimisticPayload);
+            const eventsSlot = document.getElementById('detailSlotEvents');
+            if (eventsSlot) {
+              eventsSlot.innerHTML = '<div class="text-muted" style="font-size:11.5px;padding:6px 0;">正在同步完整时间线、消息与附件...</div>';
+            }
           }
+        } catch {
+          // ignore optimistic pre-render errors and wait for authoritative server payload
         }
       }
     }
@@ -1433,8 +1459,11 @@ export function mountBoardApp(transport: BoardTransport): void {
       if (reqSeq !== detailRequestSeq || selectedTaskId !== taskId) {
         return;
       }
-      cacheDetailPayload(taskId, payload);
+      if (!payload?.detail?.task) {
+        throw new Error('服务端返回的工单详情格式异常');
+      }
       renderDetailPayload(payload);
+      cacheDetailPayload(taskId, payload);
     } catch (err) {
       if (isUpdateReconnecting || systemLifecycleMode !== 'normal') return;
       if (!silent && reqSeq === detailRequestSeq && selectedTaskId === taskId) {
@@ -1649,10 +1678,12 @@ export function mountBoardApp(transport: BoardTransport): void {
   document.getElementById('viewTimelineBtn')!.onclick = () => switchView('timeline');
 
   document.getElementById('pauseDispatchBtn')!.onclick = () => {
-    if (!boardState) return;
+    if (!hasActiveRepo(boardState)) return;
     const nextPaused = !boardState.snapshot.dispatchPaused;
     void popoverCallbacks.onUpdateRuntime(nextPaused).then(() => {
       showToast(nextPaused ? '已暂停自动派发新任务' : '已恢复自动派发');
+    }).catch(err => {
+      showToast(`更新派发状态失败：${(err as Error).message}`);
     });
   };
 
@@ -1758,6 +1789,9 @@ export function mountBoardApp(transport: BoardTransport): void {
     try {
       await transport.connect(
         (initialPayload) => {
+          if (!initialPayload || typeof initialPayload !== 'object' || (!('snapshot' in initialPayload) && !('hasActiveRepository' in initialPayload))) {
+            return;
+          }
           boardState = initialPayload;
           lastBoardSignature = computeBoardSignature(initialPayload);
           renderMainView();

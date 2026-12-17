@@ -590,6 +590,12 @@ public sealed class BoardMcpToolDispatcher
             }).ToList(),
             detail.Tags,
             detail.Prerequisites,
+            dependents = detail.Dependents.Select(d => new
+            {
+                d.Id,
+                d.Title,
+                status = d.Status.ToString()
+            }).ToList(),
             detail.UnreadMessageCount,
             messages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList(),
             totalEventCount = detail.Events.Count,
