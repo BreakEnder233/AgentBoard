@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { type BoardSnapshotOutput, type BoardTask, type CreateTaskInput, queryBoardDataRpc } from "../shared/board";
-import { parseWorkflowInputsFromYaml } from "./workflow-helpers";
+import { resolveWorkflowInputs } from "./workflow-helpers";
 import {
   BoardButton,
   ChipButton,
@@ -142,8 +142,8 @@ export function CreateTaskPanel({
     enabled: executionMode === "Workflow" && workflowId.trim().length > 0,
   });
   const workflowInputSpecs = useMemo(
-    () => parseWorkflowInputsFromYaml(workflowItemQuery.data?.workflowItem?.yamlContent),
-    [workflowItemQuery.data?.workflowItem?.yamlContent],
+    () => resolveWorkflowInputs(workflowItemQuery.data?.workflowItem),
+    [workflowItemQuery.data?.workflowItem],
   );
 
   const toggleTag = (tagId: number) => {

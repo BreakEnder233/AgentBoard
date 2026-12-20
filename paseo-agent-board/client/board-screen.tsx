@@ -770,6 +770,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
       {data?.online && activeTool === "workflowLibrary" ? (
         <WorkflowLibraryPanel
           theme={theme}
+          serverUrl={data.serverUrl}
           onStartSessionLocal={(workflowId) => {
             setSessionLocalPresetWfId(workflowId);
             setActiveTool("sessionLocal");

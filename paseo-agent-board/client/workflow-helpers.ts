@@ -1,3 +1,16 @@
+import type {
+  WorkflowDefinition,
+  WorkflowExitConditions,
+  WorkflowGraphEdge,
+  WorkflowGraphNode,
+  WorkflowGraphPreview,
+  WorkflowInputDefinition,
+  WorkflowItem,
+  WorkflowStepDefinition,
+  WorkflowStepExecution,
+  WorkflowSubflowDomainPreview,
+} from "../shared/board";
+
 export interface WorkflowInputSpec {
   name: string;
   type: string;
@@ -21,13 +34,43 @@ function stripInlineYamlComment(raw: string): string {
     const ch = raw[i];
     if (ch === "'" && !inDouble) inSingle = !inSingle;
     else if (ch === '"' && !inSingle) inDouble = !inDouble;
-    else if (ch === "#" && !inSingle && !inDouble && (i === 0 || /\s/.test(raw[i - 1]))) {
+    else if (ch === "#" && !inSingle && !inDouble && (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t")) {
       return raw.slice(0, i).trim();
     }
   }
   return raw.trim();
 }
 
+function isTopLevelInputsHeader(trimmed: string): boolean {
+  if (!trimmed.startsWith("inputs:")) return false;
+  const rest = trimmed.slice("inputs:".length).trim();
+  return rest.length === 0 || rest.startsWith("#");
+}
+
+/**
+ * 优先直接消费后端 GET /api/workflows/item 返回的结构化 definition.inputs；
+ * 仅在后端未提供 definition 时安全降级扫描顶层 inputs 块。
+ */
+export function resolveWorkflowInputs(workflowItem?: WorkflowItem | null): WorkflowInputSpec[] {
+  const structuredInputs = workflowItem?.definition?.inputs;
+  if (structuredInputs && typeof structuredInputs === "object") {
+    return Object.entries(structuredInputs).map(([name, spec]) => ({
+      name,
+      type: spec.type || "string",
+      required: Boolean(spec.required),
+      defaultValue:
+        spec.default !== undefined && spec.default !== null && spec.default !== ""
+          ? String(spec.default)
+          : undefined,
+      description: spec.description ?? undefined,
+    }));
+  }
+  return parseWorkflowInputsFromYaml(workflowItem?.yamlContent);
+}
+
+/**
+ * 仅作无结构化 definition 时的安全兜底，优先使用 resolveWorkflowInputs(workflowItem)。
+ */
 export function parseWorkflowInputsFromYaml(yamlContent?: string | null): WorkflowInputSpec[] {
   if (!yamlContent) return [];
   const lines = yamlContent.replace(/\r\n/g, "\n").split("\n");
@@ -44,7 +87,7 @@ export function parseWorkflowInputsFromYaml(yamlContent?: string | null): Workfl
     const indent = rawLine.length - rawLine.trimStart().length;
 
     if (!inInputsBlock) {
-      if (indent === 0 && /^inputs\s*:\s*(#.*)?$/.test(trimmed)) {
+      if (indent === 0 && isTopLevelInputsHeader(trimmed)) {
         inInputsBlock = true;
         inputsIndent = indent;
       }
@@ -99,6 +142,12 @@ export function getStepStatusStyle(status: string): {
       return { icon: "●", label: "执行中", color: "#3b82f6", bg: "#3b82f61a" };
     case "WaitingApproval":
       return { icon: "⏳", label: "待审批", color: "#d97706", bg: "#f59e0b22" };
+    case "WaitingVerify":
+      return { icon: "🧪", label: "验证中", color: "#06b6d4", bg: "#06b6d41a" };
+    case "WaitingMerge":
+      return { icon: "🔀", label: "待合入", color: "#0ea5e9", bg: "#0ea5e91a" };
+    case "Skipped":
+      return { icon: "↷", label: "已跳过", color: "#64748b", bg: "#64748b1a" };
     case "Failed":
       return { icon: "✕", label: "失败", color: "#ef4444", bg: "#ef44441a" };
     case "Cancelled":
@@ -106,4 +155,438 @@ export function getStepStatusStyle(status: string): {
     default:
       return { icon: "○", label: "待执行", color: "#64748b", bg: "transparent" };
   }
+}
+
+export interface TopoNodeWave {
+  waveIndex: number;
+  nodes: WorkflowGraphNode[];
+}
+
+export type TopoWaveItem =
+  | { kind: "node"; node: WorkflowGraphNode }
+  | {
+      kind: "subflow";
+      domainId: string;
+      subflowRef: string;
+      entryStepId: string;
+      waves: TopoNodeWave[];
+      nodeCount: number;
+    };
+
+export interface WorkflowTopologyWave {
+  waveIndex: number;
+  items: TopoWaveItem[];
+}
+
+function layerItemsTopologically<T>(
+  ids: string[],
+  itemById: Map<string, T>,
+  forwardEdges: Array<{ from: string; to: string }>,
+  entryId?: string | null,
+): Array<{ waveIndex: number; items: T[] }> {
+  if (ids.length === 0) return [];
+
+  const indexOrder = new Map<string, number>();
+  ids.forEach((id, idx) => indexOrder.set(id, idx));
+
+  const inDegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  const wave = new Map<string, number>();
+
+  for (const id of ids) {
+    inDegree.set(id, 0);
+    adj.set(id, []);
+    wave.set(id, 0);
+  }
+
+  const seenEdge = new Set<string>();
+  for (const edge of forwardEdges) {
+    if (edge.from === edge.to) continue;
+    if (!itemById.has(edge.from) || !itemById.has(edge.to)) continue;
+    const key = `${edge.from}\0${edge.to}`;
+    if (seenEdge.has(key)) continue;
+    seenEdge.add(key);
+    adj.get(edge.from)!.push(edge.to);
+    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
+  }
+
+  const ready: string[] = ids.filter((id) => (inDegree.get(id) ?? 0) === 0);
+  const sortQueue = () => {
+    ready.sort((a, b) => {
+      const wa = wave.get(a) ?? 0;
+      const wb = wave.get(b) ?? 0;
+      if (wa !== wb) return wa - wb;
+      if (entryId) {
+        if (a === entryId && b !== entryId) return -1;
+        if (b === entryId && a !== entryId) return 1;
+      }
+      return (indexOrder.get(a) ?? 0) - (indexOrder.get(b) ?? 0);
+    });
+  };
+  sortQueue();
+
+  const visited = new Set<string>();
+  while (ready.length > 0) {
+    const cur = ready.shift()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const curWave = wave.get(cur) ?? 0;
+
+    let pushed = false;
+    for (const nxt of adj.get(cur) ?? []) {
+      const nextWave = Math.max(wave.get(nxt) ?? 0, curWave + 1);
+      wave.set(nxt, nextWave);
+      const deg = (inDegree.get(nxt) ?? 0) - 1;
+      inDegree.set(nxt, deg);
+      if (deg <= 0 && !visited.has(nxt)) {
+        ready.push(nxt);
+        pushed = true;
+      }
+    }
+    if (pushed) sortQueue();
+  }
+
+  // 安全兜底：若存在未标记 isLoopEdge 的环，按顺序追加到最末波次
+  if (visited.size < ids.length) {
+    let maxWave = 0;
+    for (const id of visited) {
+      maxWave = Math.max(maxWave, wave.get(id) ?? 0);
+    }
+    let fallbackWave = visited.size > 0 ? maxWave + 1 : 0;
+    for (const id of ids) {
+      if (visited.has(id)) continue;
+      visited.add(id);
+      wave.set(id, fallbackWave);
+      for (const nxt of adj.get(id) ?? []) {
+        if (!visited.has(nxt)) {
+          wave.set(nxt, Math.max(wave.get(nxt) ?? 0, fallbackWave + 1));
+        }
+      }
+      fallbackWave++;
+    }
+  }
+
+  const byWave = new Map<number, T[]>();
+  for (const id of ids) {
+    const w = wave.get(id) ?? 0;
+    const item = itemById.get(id);
+    if (!item) continue;
+    const list = byWave.get(w) ?? [];
+    list.push(item);
+    byWave.set(w, list);
+  }
+
+  const waveKeys = [...byWave.keys()].sort((a, b) => a - b);
+  return waveKeys.map((rawIdx, compactIdx) => ({
+    waveIndex: compactIdx,
+    items: byWave.get(rawIdx)!,
+  }));
+}
+
+/**
+ * 轻量纯 TS 拓扑分层 + 子流程分组函数：
+ * 1) 复用 edge.isLoopEdge 排除回边，按拓扑层级 Wave 分组渲染；
+ * 2) 将同一 subflowDomainId 的步骤归入子流程分组卡，并在子流程内部同样按 Wave 分层。
+ */
+export function buildWorkflowTopologyWaves(graph: WorkflowGraphPreview): WorkflowTopologyWave[] {
+  const nodes = graph.nodes ?? [];
+  if (nodes.length === 0) return [];
+
+  const edges: WorkflowGraphEdge[] = graph.edges ?? [];
+  const forwardEdges = edges
+    .filter((e) => !e.isLoopEdge && e.fromStepId !== e.toStepId)
+    .map((e) => ({ from: e.fromStepId, to: e.toStepId }));
+
+  const nodeById = new Map<string, WorkflowGraphNode>(nodes.map((n) => [n.id, n]));
+  const domainMetaById = new Map<string, WorkflowSubflowDomainPreview>(
+    (graph.subflowDomains ?? []).map((d) => [d.domainId, d]),
+  );
+
+  const unitIds: string[] = [];
+  const unitById = new Map<string, TopoWaveItem>();
+  const unitKeyForNode = new Map<string, string>();
+  const domainNodesMap = new Map<string, WorkflowGraphNode[]>();
+
+  for (const node of nodes) {
+    const domainId = node.subflowDomainId?.trim();
+    if (domainId) {
+      const unitKey = `domain:${domainId}`;
+      unitKeyForNode.set(node.id, unitKey);
+      const list = domainNodesMap.get(domainId) ?? [];
+      list.push(node);
+      domainNodesMap.set(domainId, list);
+      if (!unitById.has(unitKey)) {
+        unitIds.push(unitKey);
+        const meta = domainMetaById.get(domainId);
+        unitById.set(unitKey, {
+          kind: "subflow",
+          domainId,
+          subflowRef: meta?.subflowRef || domainId,
+          entryStepId: meta?.entryStepId || node.id,
+          waves: [],
+          nodeCount: 0,
+        });
+      }
+    } else {
+      const unitKey = `node:${node.id}`;
+      unitKeyForNode.set(node.id, unitKey);
+      unitIds.push(unitKey);
+      unitById.set(unitKey, { kind: "node", node });
+    }
+  }
+
+  for (const [domainId, domainNodes] of domainNodesMap.entries()) {
+    const unitKey = `domain:${domainId}`;
+    const entry = unitById.get(unitKey);
+    if (!entry || entry.kind !== "subflow") continue;
+    const domainNodeIds = domainNodes.map((n) => n.id);
+    const domainNodeById = new Map(domainNodes.map((n) => [n.id, n]));
+    const internalEdges = forwardEdges.filter(
+      (e) => domainNodeById.has(e.from) && domainNodeById.has(e.to),
+    );
+    const layered = layerItemsTopologically(domainNodeIds, domainNodeById, internalEdges, entry.entryStepId);
+    entry.waves = layered.map((w) => ({ waveIndex: w.waveIndex, nodes: w.items }));
+    entry.nodeCount = domainNodes.length;
+  }
+
+  const topForwardEdges: Array<{ from: string; to: string }> = [];
+  for (const edge of forwardEdges) {
+    if (!nodeById.has(edge.from) || !nodeById.has(edge.to)) continue;
+    const fromUnit = unitKeyForNode.get(edge.from);
+    const toUnit = unitKeyForNode.get(edge.to);
+    if (fromUnit && toUnit && fromUnit !== toUnit) {
+      topForwardEdges.push({ from: fromUnit, to: toUnit });
+    }
+  }
+
+  const entryUnit = graph.entryStepId ? unitKeyForNode.get(graph.entryStepId) : undefined;
+  return layerItemsTopologically(unitIds, unitById, topForwardEdges, entryUnit);
+}
+
+export interface StepModelBadge {
+  label: string;
+  tierKind: "pro" | "flash" | "lite" | "custom";
+}
+
+export interface StepDisplayMeta {
+  modelBadge: StepModelBadge | null;
+  skills: string[];
+  exitSummary: string | null;
+  branchTarget: { mode: string; branch: string } | null;
+  maxIterations: number | null;
+  onMaxIterations: string | null;
+}
+
+const CHECK_KIND_LABELS: Record<string, string> = {
+  required_outputs: "必选产物",
+  workspace_clean: "工作区干净",
+  has_changes: "存在改动",
+  verdict: "裁决标记",
+  reviewer_independent: "独立审查",
+  test_passed: "测试通过",
+  scope_compliant: "范围合规",
+  artifact_exists: "产物存在",
+  expression: "表达式",
+};
+
+function resolveInputTemplate(
+  raw: string | null | undefined,
+  inputs?: Record<string, WorkflowInputDefinition>,
+  withArgs?: Record<string, string>,
+  fallbackInputs?: Record<string, WorkflowInputDefinition>,
+): string | null {
+  if (!raw) return null;
+  let current = raw.trim();
+  if (!current) return null;
+
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    current = current.replace(/\{\{\s*inputs\.([a-zA-Z0-9_-]+)\s*\}\}/g, (_m, key: string) => {
+      if (withArgs && withArgs[key] !== undefined) {
+        changed = true;
+        return withArgs[key];
+      }
+      const inp = inputs?.[key] ?? fallbackInputs?.[key];
+      if (inp && inp.default !== undefined && inp.default !== null && inp.default !== "") {
+        changed = true;
+        return String(inp.default);
+      }
+      return `inputs.${key}`;
+    });
+    if (!changed) break;
+  }
+
+  return current.trim() || null;
+}
+
+function classifyModelTier(model: string): "pro" | "flash" | "lite" | "custom" {
+  const lower = model.trim().toLowerCase();
+  if (lower === "pro" || lower.endsWith("/pro")) return "pro";
+  if (lower === "flash" || lower.endsWith("/flash")) return "flash";
+  if (lower === "lite" || lower.endsWith("/lite")) return "lite";
+  return "custom";
+}
+
+function formatExitConditionsSummary(exit: WorkflowExitConditions | null | undefined): string | null {
+  if (!exit || !exit.checks || exit.checks.length === 0) return null;
+  const matchLabel = (exit.match || "all").toLowerCase() === "any" ? "任一" : "全部";
+  const maxRej = exit.maxRejections ?? 3;
+  const parts = exit.checks.map((c) => CHECK_KIND_LABELS[c.kind] || c.kind);
+  return `退出门禁(${matchLabel}·≤${maxRej}次): ${parts.join("、")}`;
+}
+
+/**
+ * 结合展平节点、顶层 WorkflowDefinition 与子流程 Definition 解析步骤展示元数据：
+ * Model Tier 徽标、Skill 标签、退出条件摘要、publish/deliver 目标分支与循环上限。
+ */
+export function resolveStepDisplayMeta(
+  node: WorkflowGraphNode,
+  definition?: WorkflowDefinition | null,
+  subflowDefinitions?: Record<string, WorkflowDefinition | null | undefined>,
+  graph?: WorkflowGraphPreview | null,
+): StepDisplayMeta {
+  const domain = node.subflowDomainId
+    ? graph?.subflowDomains?.find((d) => d.domainId === node.subflowDomainId)
+    : undefined;
+  const subflowCallStep: WorkflowStepDefinition | undefined = node.subflowDomainId
+    ? definition?.steps?.find((s) => s.id === (node.subflowInstanceId || node.subflowDomainId))
+    : undefined;
+  const subflowDef = domain && subflowDefinitions ? subflowDefinitions[domain.subflowRef] : undefined;
+
+  const defStep: WorkflowStepDefinition | undefined = node.subflowDomainId
+    ? subflowDef?.steps?.find((s) => s.id === (node.localStepId || node.id))
+    : definition?.steps?.find((s) => s.id === node.id);
+
+  // 1. Model Tier 徽标（仅 Agent 步骤或显式配置 model）
+  const rawModel =
+    defStep?.model ||
+    (node.kind === "Agent" ? subflowDef?.defaults?.model || definition?.defaults?.model : null) ||
+    null;
+  const resolvedModel = resolveInputTemplate(
+    rawModel,
+    definition?.inputs,
+    subflowCallStep?.with,
+    subflowDef?.inputs,
+  );
+  const modelBadge: StepModelBadge | null = resolvedModel
+    ? { label: resolvedModel, tierKind: classifyModelTier(resolvedModel) }
+    : null;
+
+  // 2. Skill 标签
+  const skillSet = new Set<string>();
+  if (node.kind === "Agent") {
+    for (const sk of definition?.defaults?.skills ?? []) skillSet.add(sk);
+    for (const sk of subflowDef?.defaults?.skills ?? []) skillSet.add(sk);
+  }
+  for (const sk of defStep?.skills ?? []) skillSet.add(sk);
+  const skills = [...skillSet];
+
+  // 3. 退出条件摘要
+  const exitSummary = formatExitConditionsSummary(defStep?.exitConditions);
+
+  // 4. publish / deliver 目标分支
+  let branchTarget: { mode: string; branch: string } | null = null;
+  if (node.kind === "Publish" || node.kind === "Deliver") {
+    const rawTarget = defStep?.targetBranch || defStep?.remoteBranch || null;
+    const resolvedTarget = resolveInputTemplate(
+      rawTarget,
+      definition?.inputs,
+      subflowCallStep?.with,
+      subflowDef?.inputs,
+    );
+    if (node.kind === "Publish") {
+      const mode = node.publishMode || defStep?.publishMode || defStep?.mode || "push_branch";
+      branchTarget = {
+        mode,
+        branch: resolvedTarget || (mode.toLowerCase().includes("push") ? "当前任务分支" : "目标集成分支"),
+      };
+    } else {
+      const mode = node.deliverMode || defStep?.deliverMode || defStep?.mode || "auto";
+      branchTarget = {
+        mode,
+        branch: resolvedTarget || (mode.toLowerCase().includes("branch") ? "保留分支" : "仓库默认主干"),
+      };
+    }
+  }
+
+  // 5. 循环上限
+  const loopBoundary = graph?.loopBoundaries?.find((lb) => lb.stepId === node.id);
+  const maxIterations = node.maxIterations ?? loopBoundary?.maxIterations ?? defStep?.maxIterations ?? null;
+  const onMaxIterations = node.onMaxIterations ?? loopBoundary?.onMaxIterations ?? defStep?.onMaxIterations ?? null;
+
+  return {
+    modelBadge,
+    skills,
+    exitSummary,
+    branchTarget,
+    maxIterations: maxIterations && maxIterations > 0 ? maxIterations : null,
+    onMaxIterations,
+  };
+}
+
+/**
+ * 合并 /api/workflows/runs/{runId} 与 /api/workflows/runs/{runId}/trace 的执行明细，
+ * 为步骤详情展开提供完整的模型、单步 Token 与耗时数据。
+ */
+export function mergeStepExecutionsWithTrace(
+  executions: WorkflowStepExecution[],
+  traceExecutions?: WorkflowStepExecution[] | null,
+): WorkflowStepExecution[] {
+  if (!traceExecutions || traceExecutions.length === 0) return executions;
+
+  const traceByExecId = new Map<string, WorkflowStepExecution>();
+  const traceByKey = new Map<string, WorkflowStepExecution>();
+  for (const tx of traceExecutions) {
+    if (tx.executionId) traceByExecId.set(tx.executionId, tx);
+    traceByKey.set(`${tx.stepId}\0${tx.globalAttempt}\0${tx.sequence}`, tx);
+  }
+
+  const seenExecIds = new Set<string>();
+  const merged = executions.map((ex) => {
+    if (ex.executionId) seenExecIds.add(ex.executionId);
+    const tx =
+      (ex.executionId ? traceByExecId.get(ex.executionId) : undefined) ??
+      traceByKey.get(`${ex.stepId}\0${ex.globalAttempt}\0${ex.sequence}`);
+    if (!tx) return ex;
+    return {
+      ...ex,
+      adapterName: ex.adapterName ?? tx.adapterName,
+      model: ex.model ?? tx.model,
+      durationSeconds: ex.durationSeconds ?? tx.durationSeconds,
+      inputTokens: ex.inputTokens ?? tx.inputTokens,
+      outputTokens: ex.outputTokens ?? tx.outputTokens,
+      cachedTokens: ex.cachedTokens ?? tx.cachedTokens,
+      estimatedCostUsd: ex.estimatedCostUsd ?? tx.estimatedCostUsd,
+      skillsUsed: ex.skillsUsed?.length ? ex.skillsUsed : tx.skillsUsed,
+      advanceRejectionCount: ex.advanceRejectionCount ?? tx.advanceRejectionCount,
+      artifactPath: ex.artifactPath ?? tx.artifactPath,
+      summary: ex.summary ?? tx.summary,
+      error: ex.error ?? tx.error,
+    };
+  });
+
+  for (const tx of traceExecutions) {
+    if (tx.executionId && !seenExecIds.has(tx.executionId)) {
+      merged.push(tx);
+    }
+  }
+  return merged;
+}
+
+export function formatTokenCount(count: number | null | undefined): string {
+  if (count === null || count === undefined || !Number.isFinite(count)) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(Math.round(count));
+}
+
+export function computeExecutionDurationSeconds(exec: WorkflowStepExecution): number | null {
+  if (typeof exec.durationSeconds === "number" && Number.isFinite(exec.durationSeconds)) {
+    return Math.max(0, exec.durationSeconds);
+  }
+  if (!exec.startedAtUtc || !exec.endedAtUtc) return null;
+  const start = new Date(exec.startedAtUtc).getTime();
+  const end = new Date(exec.endedAtUtc).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return Math.max(0, (end - start) / 1000);
 }

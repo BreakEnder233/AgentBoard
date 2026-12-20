@@ -1,7 +1,7 @@
 import { type PluginScreenProps, useRpc } from "@getpaseo/plugin/client";
 import type { RpcInput } from "@getpaseo/plugin";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import {
   type BoardTask,
@@ -11,6 +11,7 @@ import {
   type runBoardActionRpc,
 } from "../shared/board";
 import { formatShortWorkflowRef, getStepStatusStyle } from "./workflow-helpers";
+import { WorkflowStepProgressStrip } from "./workflow-views";
 import {
   BoardButton,
   ChipButton,
@@ -76,6 +77,11 @@ export function TaskDetailPanel({
   const [approvalNoteError, setApprovalNoteError] = useState<string | null>(null);
   const [retryMode, setRetryMode] = useState<"ResumeFailedStep" | "RestartWorkflow">("ResumeFailedStep");
   const [abortConfirmOpen, setAbortConfirmOpen] = useState(false);
+  const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setExpandedStepId(null);
+  }, [taskId]);
 
   const detailQuery = useQuery({
     queryKey: ["agentboard", "taskDetail", taskId],
@@ -105,6 +111,13 @@ export function TaskDetailPanel({
     queryKey: ["agentboard", "workflowValidate", task?.workflowId ?? ""],
     queryFn: () => runQuery({ kind: "workflow-validate", workflowId: task!.workflowId! }),
     enabled: Boolean(isWorkflowTask && task?.workflowId),
+  });
+
+  const wfTraceQuery = useQuery({
+    queryKey: ["agentboard", "workflowTrace", task?.workflowRunId ?? ""],
+    queryFn: () => runQuery({ kind: "workflow-trace", runId: task!.workflowRunId! }),
+    enabled: Boolean(isWorkflowTask && task?.workflowRunId && expandedStepId),
+    refetchInterval: expandedStepId && !isTerminalTask ? 5000 : false,
   });
 
   const wfRun = wfRunQuery.data?.workflowRun ?? null;
@@ -155,6 +168,7 @@ export function TaskDetailPanel({
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "taskDetail", taskId] });
     if (task?.workflowRunId) {
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun", task.workflowRunId] });
+      void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowTrace", task.workflowRunId] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowApproval", task.workflowRunId] });
     }
   };
@@ -626,41 +640,19 @@ export function TaskDetailPanel({
             </Text>
           </View>
           {stepProgressNodes.length > 0 ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-              {stepProgressNodes.map((node, idx) => {
-                const isCurrent = wfRun?.run.currentStepId === node.id;
-                let status = node.exec?.status ?? "Pending";
-                if (isCurrent && isWorkflowApprovalWait) status = "WaitingApproval";
-                else if (
-                  isCurrent &&
-                  (task.status === "Running" || wfRun?.run.status === "Running" || wfRun?.run.status === "WaitingVerify") &&
-                  status === "Pending"
-                ) {
-                  status = "Running";
-                }
-                const st = getStepStatusStyle(status);
-                return (
-                  <View key={node.id} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                    {idx > 0 ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>→</Text> : null}
-                    <View
-                      style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 6,
-                        borderWidth: isCurrent ? 1.5 : 1,
-                        borderColor: isCurrent ? st.color : colors.border,
-                        backgroundColor: st.bg,
-                      }}
-                    >
-                      <Text style={{ color: st.color, fontSize: 11, fontWeight: "600" }}>
-                        {st.icon} {node.label}
-                        {node.exec && node.exec.loopIteration > 0 ? ` (L${node.exec.loopIteration})` : ""}
-                      </Text>
-                    </View>
-                  </View>
-                );
-              })}
-            </View>
+            <WorkflowStepProgressStrip
+              nodes={stepProgressNodes}
+              executions={wfRun?.executions ?? []}
+              traceExecutions={wfTraceQuery.data?.workflowTrace?.workflowStepExecutions}
+              traceLoading={wfTraceQuery.isLoading}
+              currentStepId={wfRun?.run.currentStepId}
+              runStatus={wfRun?.run.status}
+              taskStatus={task.status}
+              isWaitingApproval={isWorkflowApprovalWait}
+              expandedStepId={expandedStepId}
+              onToggleStep={(stepId) => setExpandedStepId((cur) => (cur === stepId ? null : stepId))}
+              theme={theme}
+            />
           ) : (
             <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
               {task.workflowRunId ? "正在加载步骤进度…" : "尚未启动工作流实例。"}

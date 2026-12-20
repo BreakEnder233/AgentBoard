@@ -9,6 +9,7 @@ import {
   type ScheduledTask,
   type UpdateOperationState,
   type UpdateStatus,
+  type WorkflowDefinition,
   queryBoardDataRpc,
   runBoardActionRpc,
 } from "../shared/board";
@@ -21,7 +22,9 @@ import {
   formatShortTime,
   getInputStyle,
 } from "./ui-primitives";
-import { formatShortWorkflowRef, getStepStatusStyle, parseWorkflowInputsFromYaml } from "./workflow-helpers";
+import { openExternal } from "./web";
+import { formatShortWorkflowRef, getStepStatusStyle, resolveWorkflowInputs } from "./workflow-helpers";
+import { WorkflowStepProgressStrip, WorkflowTopologyGraphView } from "./workflow-views";
 
 type ActionPayload = RpcInput<typeof runBoardActionRpc>;
 
@@ -302,7 +305,7 @@ export function ScheduleManagerPanel({
     queryFn: () => runQuery({ kind: "workflow-item", workflowId }),
     enabled: formOpen && executionMode === "Workflow" && workflowId.trim().length > 0,
   });
-  const workflowInputSpecs = parseWorkflowInputsFromYaml(workflowItemQuery.data?.workflowItem?.yamlContent);
+  const workflowInputSpecs = resolveWorkflowInputs(workflowItemQuery.data?.workflowItem);
   const [workflowInputValues, setWorkflowInputValues] = useState<Record<string, string>>({});
   const [editingOriginal, setEditingOriginal] = useState<ScheduledTask | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -616,7 +619,7 @@ export function TagManagerPanel({
     queryFn: () => runQuery({ kind: "workflow-item", workflowId: defaultWorkflowId }),
     enabled: defaultWorkflowId.trim().length > 0,
   });
-  const workflowInputSpecs = parseWorkflowInputsFromYaml(workflowItemQuery.data?.workflowItem?.yamlContent);
+  const workflowInputSpecs = resolveWorkflowInputs(workflowItemQuery.data?.workflowItem);
 
   const startEdit = (tag: BoardTag) => {
     setEditingId(tag.id);
@@ -1977,6 +1980,7 @@ export function SessionLocalWorkflowsPanel({
   const [launchInputs, setLaunchInputs] = useState<Record<string, string>>({});
   const [approvalNote, setApprovalNote] = useState("");
   const [approvalNoteError, setApprovalNoteError] = useState<string | null>(null);
+  const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
 
   useEffect(() => {
     if (presetWorkflowId) {
@@ -1997,6 +2001,10 @@ export function SessionLocalWorkflowsPanel({
       ? selectedRunId
       : (runs.find((r) => !r.isTerminal)?.runId ?? runs[0]?.runId ?? null);
 
+  useEffect(() => {
+    setExpandedStepId(null);
+  }, [effectiveSelectedRunId]);
+
   const detailQuery = useQuery({
     queryKey: ["agentboard", "workflowRun", effectiveSelectedRunId ?? ""],
     queryFn: () => runQuery({ kind: "workflow-run", runId: effectiveSelectedRunId! }),
@@ -2007,6 +2015,13 @@ export function SessionLocalWorkflowsPanel({
   const isWaitingApproval = Boolean(
     detail && (detail.run.waitingApproval || detail.run.status === "WaitingApproval"),
   );
+
+  const traceQuery = useQuery({
+    queryKey: ["agentboard", "workflowTrace", effectiveSelectedRunId ?? ""],
+    queryFn: () => runQuery({ kind: "workflow-trace", runId: effectiveSelectedRunId! }),
+    enabled: Boolean(effectiveSelectedRunId && expandedStepId),
+    refetchInterval: expandedStepId && detail && !detail.run.isTerminal ? 4000 : false,
+  });
 
   const detailValidateQuery = useQuery({
     queryKey: ["agentboard", "workflowValidate", detail?.run.workflowId ?? ""],
@@ -2039,7 +2054,7 @@ export function SessionLocalWorkflowsPanel({
     queryFn: () => runQuery({ kind: "workflow-item", workflowId: launchWfId }),
     enabled: launchOpen && launchWfId.trim().length > 0,
   });
-  const launchSpecs = parseWorkflowInputsFromYaml(launchItemQuery.data?.workflowItem?.yamlContent);
+  const launchSpecs = resolveWorkflowInputs(launchItemQuery.data?.workflowItem);
 
   const stepProgressNodes = useMemo(() => {
     const execs = detail?.executions ?? [];
@@ -2070,6 +2085,7 @@ export function SessionLocalWorkflowsPanel({
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "sessionLocalBadge"] });
     if (effectiveSelectedRunId) {
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun", effectiveSelectedRunId] });
+      void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowTrace", effectiveSelectedRunId] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowApproval", effectiveSelectedRunId] });
     }
   };
@@ -2346,35 +2362,18 @@ export function SessionLocalWorkflowsPanel({
           {stepProgressNodes.length > 0 ? (
             <View style={{ gap: 5 }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>步骤进度</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                {stepProgressNodes.map((node, idx) => {
-                  const isCurrent = detail.run.currentStepId === node.id;
-                  let status = node.exec?.status ?? "Pending";
-                  if (isCurrent && isWaitingApproval) status = "WaitingApproval";
-                  else if (isCurrent && detail.run.status === "Running" && status === "Pending") status = "Running";
-                  const st = getStepStatusStyle(status);
-                  return (
-                    <View key={node.id} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                      {idx > 0 ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>→</Text> : null}
-                      <View
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 4,
-                          borderRadius: 6,
-                          borderWidth: isCurrent ? 1.5 : 1,
-                          borderColor: isCurrent ? st.color : colors.border,
-                          backgroundColor: st.bg,
-                        }}
-                      >
-                        <Text style={{ color: st.color, fontSize: 11, fontWeight: "600" }}>
-                          {st.icon} {node.label}
-                          {node.exec && node.exec.loopIteration > 0 ? ` (L${node.exec.loopIteration})` : ""}
-                        </Text>
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
+              <WorkflowStepProgressStrip
+                nodes={stepProgressNodes}
+                executions={detail.executions}
+                traceExecutions={traceQuery.data?.workflowTrace?.workflowStepExecutions}
+                traceLoading={traceQuery.isLoading}
+                currentStepId={detail.run.currentStepId}
+                runStatus={detail.run.status}
+                isWaitingApproval={isWaitingApproval}
+                expandedStepId={expandedStepId}
+                onToggleStep={(stepId) => setExpandedStepId((cur) => (cur === stepId ? null : stepId))}
+                theme={theme}
+              />
             </View>
           ) : null}
 
@@ -2432,10 +2431,12 @@ export function SessionLocalWorkflowsPanel({
 /* ===================== 10. 只读流程库浏览与步骤图预览面板 ===================== */
 export function WorkflowLibraryPanel({
   theme,
+  serverUrl,
   onStartSessionLocal,
   onClose,
 }: {
   theme: PluginScreenProps["theme"];
+  serverUrl?: string;
   onStartSessionLocal?: (workflowId: string) => void;
   onClose: () => void;
 }) {
@@ -2448,6 +2449,17 @@ export function WorkflowLibraryPanel({
   const [search, setSearch] = useState("");
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<"graph" | "mermaid" | "yaml">("graph");
+
+  const systemStatusQuery = useQuery({
+    queryKey: ["agentboard", "systemStatusForStudioUrl"],
+    queryFn: () => runQuery({ kind: "system_status" }),
+    enabled: !serverUrl,
+  });
+  const baseServerUrl = (serverUrl || systemStatusQuery.data?.systemStatus?.serverUrl || "http://127.0.0.1:18490").replace(/\/+$/, "");
+  const buildStudioUrl = (wfRef?: string | null) =>
+    wfRef
+      ? `${baseServerUrl}/#view=workflows&ref=${encodeURIComponent(wfRef)}`
+      : `${baseServerUrl}/#view=workflows`;
 
   const listQuery = useQuery({
     queryKey: ["agentboard", "workflowLibrary", "all"],
@@ -2488,9 +2500,35 @@ export function WorkflowLibraryPanel({
     enabled: Boolean(effectiveRef),
   });
 
-  const preview = previewQuery.data?.workflowPreview ?? null;
-  const graph = preview?.graph ?? null;
   const item = itemQuery.data?.workflowItem ?? null;
+  const preview = previewQuery.data?.workflowPreview ?? null;
+  const graph = preview?.graph ?? item?.preview ?? null;
+
+  const subflowRefs = useMemo(() => {
+    const refs = new Set<string>();
+    for (const d of graph?.subflowDomains ?? []) {
+      if (d.subflowRef) refs.add(d.subflowRef);
+    }
+    return [...refs].sort();
+  }, [graph?.subflowDomains]);
+
+  const subflowDefsQuery = useQuery({
+    queryKey: ["agentboard", "workflowSubflowDefs", subflowRefs.join(",")],
+    queryFn: async () => {
+      const entries = await Promise.all(
+        subflowRefs.map(async (ref) => {
+          const res = await runQuery({ kind: "workflow-item", workflowId: ref });
+          return [ref, res.workflowItem?.definition ?? null] as const;
+        }),
+      );
+      const map: Record<string, WorkflowDefinition | null> = {};
+      for (const [ref, def] of entries) {
+        map[ref] = def;
+      }
+      return map;
+    },
+    enabled: subflowRefs.length > 0,
+  });
 
   return (
     <PanelContainer
@@ -2499,7 +2537,16 @@ export function WorkflowLibraryPanel({
       theme={theme}
       onClose={onClose}
       headerRight={
-        <BoardButton label="刷新" size="xs" theme={theme} onPress={() => void listQuery.refetch()} />
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          <BoardButton
+            label="在 Web Studio 中可视化编辑"
+            variant="primary"
+            size="xs"
+            theme={theme}
+            onPress={() => void openExternal(buildStudioUrl(effectiveRef))}
+          />
+          <BoardButton label="刷新" size="xs" theme={theme} onPress={() => void listQuery.refetch()} />
+        </View>
       }
     >
       <View style={{ gap: 6 }}>
@@ -2598,17 +2645,26 @@ export function WorkflowLibraryPanel({
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
                 层级：{selectedSummary.layer} · {selectedSummary.isReadOnly ? "只读内置" : "自定义"}
                 {selectedSummary.hasCommandVerify ? " · 含 verify(command)" : ""}
+                {item?.hasComments ? " · 含 YAML 注释" : ""}
               </Text>
             </View>
-            {onStartSessionLocal && selectedSummary.kind !== "Subflow" && !selectedSummary.hasCommandVerify ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               <BoardButton
-                label="▶ 轻量运行"
-                variant="primary"
+                label="在 Web Studio 中可视化编辑"
                 size="xs"
                 theme={theme}
-                onPress={() => onStartSessionLocal(selectedSummary.canonicalRef)}
+                onPress={() => void openExternal(buildStudioUrl(effectiveRef))}
               />
-            ) : null}
+              {onStartSessionLocal && selectedSummary.kind !== "Subflow" && !selectedSummary.hasCommandVerify ? (
+                <BoardButton
+                  label="▶ 轻量运行"
+                  variant="primary"
+                  size="xs"
+                  theme={theme}
+                  onPress={() => onStartSessionLocal(selectedSummary.canonicalRef)}
+                />
+              ) : null}
+            </View>
           </View>
 
           <View style={{ flexDirection: "row", gap: 6 }}>
@@ -2628,43 +2684,15 @@ export function WorkflowLibraryPanel({
           ) : null}
 
           {inspectorTab === "graph" ? (
-            previewQuery.isLoading ? (
+            previewQuery.isLoading && !graph ? (
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>正在生成展平步骤图…</Text>
             ) : graph ? (
-              <View style={{ gap: 6 }}>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                  入口：{graph.entryStepId} · 节点 {graph.nodeCount ?? graph.nodes?.length ?? 0} · 连边{" "}
-                  {graph.edgeCount ?? graph.edges?.length ?? 0} · 步数熔断 {graph.maxTotalSteps}
-                </Text>
-                {(graph.loopBoundaries ?? []).length > 0 ? (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                    有界循环：
-                    {(graph.loopBoundaries ?? [])
-                      .map((b) => `${b.subflowDomainId || b.stepId} (≤${b.maxIterations}→${b.onMaxIterations ?? "$escalate"})`)
-                      .join(" · ")}
-                  </Text>
-                ) : null}
-                <View style={{ gap: 4 }}>
-                  {(graph.nodes ?? []).map((node, idx) => {
-                    const outEdges = (graph.edges ?? []).filter((e) => e.fromStepId === node.id);
-                    return (
-                      <View key={node.id} style={{ padding: 6, borderRadius: 6, backgroundColor: colors.surface1, gap: 2 }}>
-                        <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
-                          #{idx + 1} {node.id} ({node.kind})
-                          {node.label && node.label !== node.id ? ` · ${node.label}` : ""}
-                        </Text>
-                        {outEdges.length > 0 ? (
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
-                            {outEdges
-                              .map((e) => `${e.branchName || e.kind} → ${e.toStepId}${e.isLoopEdge ? " 🔁" : ""}`)
-                              .join("  |  ")}
-                          </Text>
-                        ) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              </View>
+              <WorkflowTopologyGraphView
+                graph={graph}
+                definition={item?.definition}
+                subflowDefinitions={subflowDefsQuery.data}
+                theme={theme}
+              />
             ) : (
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>暂无展平步骤图数据。</Text>
             )
@@ -2675,7 +2703,12 @@ export function WorkflowLibraryPanel({
               </Text>
             </View>
           ) : (
-            <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1 }}>
+            <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1, gap: 4 }}>
+              {item?.hasComments ? (
+                <Text style={{ color: "#d97706", fontSize: 10 }}>
+                  注：该 YAML 包含注释（hasComments=true），可视化保存可能会规范化重排注释。
+                </Text>
+              ) : null}
               <Text style={{ color: colors.foreground, fontSize: 11 }} selectable>
                 {itemQuery.isLoading ? "正在读取 YAML…" : (item?.yamlContent || "# 暂无 YAML 内容")}
               </Text>
