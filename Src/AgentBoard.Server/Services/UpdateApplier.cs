@@ -1009,10 +1009,22 @@ public static class UpdateApplier
                 CopyDirectoryRecursive(refsSrc, refsDest);
                 log("已同步 SKILL references/ 至用户目录。");
             }
+
+            string[] rulesCandidates =
+            [
+                Path.Combine(currentLink, "AGENTS.md"),
+                Path.Combine(currentLink, "plugin", "rules", "AGENTS.md")
+            ];
+            string? rulesSrc = rulesCandidates.FirstOrDefault(File.Exists);
+            if (!string.IsNullOrWhiteSpace(rulesSrc))
+            {
+                File.Copy(rulesSrc, Path.Combine(userHome, "AGENTS.md"), overwrite: true);
+                log("已同步全局规则 AGENTS.md 至用户目录。");
+            }
         }
         catch (Exception ex)
         {
-            log($"[WARN] 同步 SKILL.md / references 失败：{ex.Message}");
+            log($"[WARN] 同步 SKILL.md / references / AGENTS.md 失败：{ex.Message}");
         }
     }
 

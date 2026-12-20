@@ -1252,7 +1252,10 @@ public sealed class ParentEscalationCoordinator
 
         if (truncated)
         {
-            sb.AppendLine($"请按需调 `board_list_messages(taskId={task.Id}, unreadOnly=true{repoArg})` 查看完整未读消息并继续推进。");
+            string listMsgArgs = profile.SupportsPerSessionMcpBinding
+                ? "unreadOnly=true"
+                : $"taskId={task.Id}, unreadOnly=true{repoArg}";
+            sb.AppendLine($"请按需调 `board_list_messages({listMsgArgs})` 查看完整未读消息并继续推进。");
         }
         else if (unreadCount > 0)
         {

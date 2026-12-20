@@ -52,7 +52,6 @@ public static class TaskPromptBuilder
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         TaskItem task = detail.Task;
-        string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId, profile);
         ParentContextSnapshot? parentCtx = detail.ParentContext;
         bool hasSharedParentPrefix = parentCtx is not null && !string.IsNullOrWhiteSpace(parentCtx.SharedContextInlineContent);
         StringBuilder sb = new();
@@ -83,7 +82,7 @@ public static class TaskPromptBuilder
             AppendRepositoryHeaderLine(sb, config, profile);
         }
 
-        AppendOptionalMetaLine(sb, detail, vcs, shouldPromptWalkthrough, requiresParentAudit);
+        AppendOptionalMetaLine(sb, detail, config, vcs, shouldPromptWalkthrough, requiresParentAudit);
 
         AppendCommonContextSections(
             sb,
@@ -93,7 +92,6 @@ public static class TaskPromptBuilder
             hasSharedParentPrefix,
             hydratedContext,
             tagPromptHints,
-            repoArgSuffix,
             includeLegacySubmitHints: true,
             showStorageSection: shouldShowStorage,
             shouldPromptWalkthrough: shouldPromptWalkthrough,
@@ -106,21 +104,21 @@ public static class TaskPromptBuilder
         sb.AppendLine();
         if (task.ExecutionMode == Enum_ExecutionMode.PlanOnly)
         {
-            AppendPlanOnlyInstructions(sb, detail, config, profile, vcs, repoArgSuffix, hasPreloadedContext);
+            AppendPlanOnlyInstructions(sb, detail, config, profile, vcs, hasPreloadedContext);
         }
         else
         {
-            AppendAutoImplementInstructions(sb, task, config, worktreePath, branchName, vcs, repoArgSuffix, hasPreloadedContext);
+            AppendAutoImplementInstructions(sb, task, config, profile, worktreePath, branchName, vcs, hasPreloadedContext);
             if (requiresParentAudit)
             {
                 sb.AppendLine();
-                AppendParentAuditInstructions(sb, detail, config, profile, vcs, repoArgSuffix);
+                AppendParentAuditInstructions(sb, detail, config, profile);
             }
         }
 
         if (!task.ParentTaskId.HasValue)
         {
-            AppendCollaborationInstructions(sb, task, profile, repoArgSuffix);
+            AppendCollaborationInstructions(sb, task, profile);
         }
 
         return sb.ToString();
@@ -146,7 +144,6 @@ public static class TaskPromptBuilder
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         TaskItem task = detail.Task;
-        string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId, profile);
         ParentContextSnapshot? parentCtx = detail.ParentContext;
         bool hasSharedParentPrefix = parentCtx is not null && !string.IsNullOrWhiteSpace(parentCtx.SharedContextInlineContent);
         StringBuilder sb = new();
@@ -168,7 +165,7 @@ public static class TaskPromptBuilder
             AppendRepositoryHeaderLine(sb, config, profile);
         }
 
-        AppendOptionalMetaLine(sb, detail, vcs, shouldPromptWalkthrough: false, requiresParentAudit: false);
+        AppendOptionalMetaLine(sb, detail, config, vcs, shouldPromptWalkthrough: false, requiresParentAudit: false);
 
         AppendCommonContextSections(
             sb,
@@ -178,7 +175,6 @@ public static class TaskPromptBuilder
             hasSharedParentPrefix,
             hydratedContext,
             tagPromptHints,
-            repoArgSuffix,
             includeLegacySubmitHints: false,
             showStorageSection: shouldShowStorage,
             shouldPromptWalkthrough: false,
@@ -188,27 +184,22 @@ public static class TaskPromptBuilder
         sb.AppendLine("## 工作流执行与工作区边界");
         if (isReadOnlyStep)
         {
-            sb.AppendLine($"- 工作区模式：**只读（read_only）**，仓库根目录：`{config.RepositoryRoot}`；**严禁修改仓库源码**，文档与审查产物请写入工单存储空间。");
+            sb.AppendLine($"- 工作区：**只读（read_only）**，仓库根 `{config.RepositoryRoot}`；严禁改源码，文档与产物写入工单存储空间。");
         }
         else
         {
-            string branchPart = string.IsNullOrWhiteSpace(branchName) ? string.Empty : $"（分支：`{branchName}`）";
+            string branchPart = string.IsNullOrWhiteSpace(branchName) ? string.Empty : $"（分支 `{branchName}`）";
             if (vcs.UsesInPlaceWorkspace)
             {
-                sb.AppendLine($"- 工作区模式：**原地受影响文件备份（isolated / InPlaceBackup）**，目录：`{worktreePath}`{branchPart}。");
+                sb.AppendLine($"- 工作区：**原地受影响文件备份（isolated / InPlaceBackup）**，目录 `{worktreePath}`{branchPart}。");
             }
             else
             {
-                sb.AppendLine($"- 工作区模式：**独立隔离工作区（isolated）**，目录：`{worktreePath}`{branchPart}；严禁改动主目录 `{config.RepositoryRoot}`。");
-            }
-
-            if (vcs.SupportsLocalCommit)
-            {
-                sb.AppendLine("- 严禁自行 `git merge` 主分支或 `git push`。");
+                sb.AppendLine($"- 工作区：**独立隔离工作区（isolated）**，目录 `{worktreePath}`{branchPart}；严禁改动主目录 `{config.RepositoryRoot}`。");
             }
         }
 
-        sb.AppendLine("- 生命周期由工作流引擎统一编排；请专注完成当前步骤，完成后简明汇报并结束本轮。");
+        sb.AppendLine("- 生命周期由工作流引擎统一编排；专注完成当前步骤后简明汇报并结束本轮。");
 
         sb.AppendLine();
         sb.AppendLine($"## 当前工作流步骤指令（{stepId}）");
@@ -231,9 +222,8 @@ public static class TaskPromptBuilder
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         string baseBranch = string.IsNullOrWhiteSpace(config?.BaseBranch) ? "main" : config.BaseBranch.Trim();
-        string remoteName = string.IsNullOrWhiteSpace(config?.RemoteName) ? "origin" : config.RemoteName.Trim();
-        string repoArgSuffix = BuildRepoIdArgSuffix(config?.RepositoryId, profile);
-        string rebaseCmdHint = $"有远端执行 `git fetch {remoteName}` + `git rebase {remoteName}/{baseBranch}`（无远端直接 `git rebase {baseBranch}`）";
+        string runTestsArgs = BuildTaskToolArgs(task.Id, profile);
+        string submitArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
         MergeFailureDiagnostics effectiveDiag = diagnostics ?? MergeFailureDiagnosticsExtractor.Extract(
             failureKind,
             failureReason,
@@ -248,7 +238,7 @@ public static class TaskPromptBuilder
         }
 
         string branchPart = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(task.BranchName)
-            ? $"｜分支：`{task.BranchName}`"
+            ? $"｜分支：`{task.BranchName}`｜基线：`{baseBranch}`"
             : string.Empty;
         sb.AppendLine($"- 工作目录：`{task.WorktreePath}`{branchPart}");
         sb.AppendLine($"- 失败原因：{failureReason}");
@@ -258,58 +248,45 @@ public static class TaskPromptBuilder
             sb.AppendLine();
             sb.AppendLine(effectiveDiag.SummaryMarkdown);
         }
+        else if (!string.IsNullOrWhiteSpace(effectiveDiag.FullLogFilePath))
+        {
+            sb.AppendLine($"- 完整原始日志：`{effectiveDiag.FullLogFilePath}`（按需分段读取）。");
+        }
         else if (!string.IsNullOrWhiteSpace(outputLog))
         {
             sb.AppendLine();
             sb.AppendLine("## 失败日志摘录");
             sb.AppendLine("```text");
-            const int maxFallbackLogBytes = 3072;
+            const int maxFallbackLogBytes = 1536;
             string boundedLog = Encoding.UTF8.GetByteCount(outputLog) <= maxFallbackLogBytes
                 ? outputLog.TrimEnd()
                 : VcsTextDiffBuilder.TakeUtf8Prefix(outputLog, maxFallbackLogBytes).TrimEnd() + "\n... (log truncated)";
             sb.AppendLine(boundedLog);
             sb.AppendLine("```");
-            if (!string.IsNullOrWhiteSpace(effectiveDiag.FullLogFilePath))
-            {
-                sb.AppendLine($"- 完整原始日志：`{effectiveDiag.FullLogFilePath}`（按需分段读取）。");
-            }
-        }
-        else if (!string.IsNullOrWhiteSpace(effectiveDiag.FullLogFilePath))
-        {
-            sb.AppendLine($"- 完整原始日志：`{effectiveDiag.FullLogFilePath}`（按需分段读取）。");
         }
 
         sb.AppendLine();
         sb.AppendLine("## 处理步骤");
         if (vcs.UsesInPlaceWorkspace)
         {
-            sb.AppendLine($"1. 当前为**原地局部备份模式**（{vcs.VcsKind}），直接在 `{task.WorktreePath}` 内修复，勿切离分支或删备份。");
+            sb.AppendLine($"1. 当前为**原地局部备份模式**（{vcs.VcsKind}），直接在 `{task.WorktreePath}` 内修复（勿切分支或删备份）。");
         }
         else
         {
-            sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 内处理，切勿修改主仓库目录。");
-        }
-
-        if (!vcs.SupportsLocalCommit)
-        {
-            sb.AppendLine($"2. 非 Git 模式（无需 `git` 命令）：依据日志在当前目录修复；若配置了测试则调 `board_run_tests(taskId={task.Id}{repoArgSuffix})` 通过后再调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 重新送审。");
-            return sb.ToString();
+            sb.AppendLine($"1. 仅在 `{task.WorktreePath}` 内修复，切勿修改主仓库目录。");
         }
 
         if (failureKind == Enum_MergeFailureKind.PushRejected)
         {
-            sb.AppendLine($"2. 仅远端推进导致推送被拒（非代码失败）：执行 {rebaseCmdHint}。");
-            sb.AppendLine($"3. 若无代码冲突（或仅文档冲突），**无需重跑 `board_run_tests`**，直接调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 秒级复用测试并结束本轮；若改了代码则先 `git commit` 并调 `board_run_tests(taskId={task.Id}{repoArgSuffix})` 通过后再交卷。");
+            sb.AppendLine($"2. 远端推进导致推送被拒（非代码失败）：无代码改动时直接调 `board_submit_for_merge({submitArgs})` 重新入队复用测试；若已改代码则先调 `board_run_tests({runTestsArgs})` 通过后再交卷。");
         }
-        else if (failureKind == Enum_MergeFailureKind.RebaseConflict)
+        else if (!vcs.SupportsLocalCommit)
         {
-            sb.AppendLine($"2. 变基冲突：先看 `git status`/`git log -n 5 --oneline`，再执行 {rebaseCmdHint} 解决冲突。");
-            sb.AppendLine($"3. 仅纯文档冲突可直接调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")`；改动代码须提交后调 `board_run_tests(taskId={task.Id}{repoArgSuffix})` 按返回的 `waitTestCommand` 后台等待通过，再交卷结束本轮。");
+            sb.AppendLine($"2. 非 Git 模式（无需 `git` 命令）：依据上方诊断修复后直接调 `board_run_tests({runTestsArgs})`（纯文档自动短路），通过后调 `board_submit_for_merge({submitArgs})` 结束本轮。");
         }
         else
         {
-            sb.AppendLine($"2. 先看 `git status`/`git log -n 5 --oneline` 定位现状（遇变基冲突执行 {rebaseCmdHint}），修复后 `git commit`。");
-            sb.AppendLine($"3. 调 `board_run_tests(taskId={task.Id}{repoArgSuffix})` 按返回的 `waitTestCommand` 后台等待通过（勿终端并发跑全量测试），随后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 即可汇报结束本轮。");
+            sb.AppendLine($"2. 依据上方诊断解决冲突或修复问题后，直接调 `board_run_tests({runTestsArgs})`（服务端自动按范围提交并短路纯文档测试），通过后调 `board_submit_for_merge({submitArgs})` 结束本轮。");
         }
 
         return sb.ToString();
@@ -353,6 +330,7 @@ public static class TaskPromptBuilder
     private static void AppendOptionalMetaLine(
         StringBuilder sb,
         TaskDetailSnapshot detail,
+        BoardProjectConfig config,
         VcsCapabilities vcs,
         bool shouldPromptWalkthrough,
         bool requiresParentAudit)
@@ -386,7 +364,7 @@ public static class TaskPromptBuilder
 
         if (requiresParentAudit)
         {
-            sb.AppendLine("- 父单独立审计：【必填】收尾前须派遣独立子代理循环审查达成共识");
+            sb.AppendLine($"- 父单独立审计：【必填】收尾前须经 `run_parent_audit` 分轮收敛至 `Passed`（上限 {config.MaxParentAuditRounds} 轮）");
         }
     }
 
@@ -398,7 +376,6 @@ public static class TaskPromptBuilder
         bool hasSharedParentPrefix,
         HydratedContextPack? hydratedContext,
         IReadOnlyList<string>? tagPromptHints,
-        string repoArgSuffix,
         bool includeLegacySubmitHints,
         bool showStorageSection,
         bool shouldPromptWalkthrough,
@@ -423,7 +400,7 @@ public static class TaskPromptBuilder
             AppendHydratedContextSection(sb, hydratedContext, profile);
         }
 
-        AppendGovernanceSection(sb, task, config, repoArgSuffix, includeLegacySubmitHints);
+        AppendGovernanceSection(sb, task, config, profile, includeLegacySubmitHints);
 
         if (task.ExcludedScopes.Count > 0)
         {
@@ -478,9 +455,10 @@ public static class TaskPromptBuilder
 
         if (shouldPromptWalkthrough)
         {
+            string wtWriteArgs = BuildActionToolArgs("write_text", task.Id, profile, "relativePath=\"walkthrough.md\"", "markAsWalkthrough=true");
             sb.AppendLine();
             sb.AppendLine("## Walkthrough 交付硬性要求（未填写禁止关闭）");
-            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`board_manage_attachments(action=\"write_text\", taskId={task.Id}{repoArgSuffix}, relativePath=\"walkthrough.md\", markAsWalkthrough=true)`，或在交卷/关闭时传 `walkthroughDocPath` / `walkthroughContent`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
+            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`board_manage_attachments({wtWriteArgs})`，或在交卷/关闭时传 `walkthroughDocPath` / `walkthroughContent`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
         }
 
         List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();
@@ -528,10 +506,12 @@ public static class TaskPromptBuilder
         BoardProjectConfig config,
         HarnessPromptProfile profile,
         VcsCapabilities vcs,
-        string repoArgSuffix,
         bool hasPreloadedContext = false)
     {
         TaskItem task = detail.Task;
+        string startImplArgs = BuildTaskToolArgs(task.Id, profile);
+        string submitArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
+        string completeArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
         if (detail.Subtasks.Count > 0)
         {
             sb.AppendLine("## 全部子工单交付汇总");
@@ -560,47 +540,47 @@ public static class TaskPromptBuilder
             bool requiresParentAudit = config.RequireParentAuditRound && detail.Subtasks.Any(s => s.Status != Enum_TaskStatus.Cancelled);
             if (requiresParentAudit)
             {
-                AppendParentAuditInstructions(sb, detail, config, profile, vcs, repoArgSuffix);
+                AppendParentAuditInstructions(sb, detail, config, profile);
             }
 
             sb.AppendLine("## 执行要求（统筹父单自动收尾）");
             sb.AppendLine(requiresParentAudit
-                ? "1. 全部子单已终结；须先完成上方独立审计共识并登记 `Passed`，再验收汇总并按需编写 Walkthrough。"
+                ? "1. 全部子单已终结；须先完成上方独立审计并登记 `Passed`，再验收汇总并按需编写 Walkthrough。"
                 : "1. 全部子单已终结；请按总目标验收成果并向用户简明汇报。");
-            sb.AppendLine($"2. 无需改代码时直接调 `board_complete_task(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 结束父单。");
-            string workspaceStep = vcs.SupportsLocalCommit
-                ? $"需改仓库文件合入 `{config.BaseBranch}` 时先调 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取 Worktree；纯文档提交后直接 `board_submit_for_merge`，改代码则先通过测试再交卷结束本轮。"
-                : $"需改仓库文件时先调 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取隔离目录，修改并按需测试后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 结束本轮（无需 `git` 命令）。";
-            sb.AppendLine($"3. {workspaceStep}");
+            sb.AppendLine($"2. 无需改代码时直接调 `board_complete_task({completeArgs})` 结束父单。");
+            string nonGitNote = vcs.SupportsLocalCommit ? string.Empty : "（无需 `git` 命令）";
+            sb.AppendLine($"3. 需改仓库文件时先调 `board_start_implementation({startImplArgs})` 获取隔离目录，改完直接调 `board_run_tests` / `board_submit_for_merge({submitArgs})`（服务端自动按范围提交并短路纯文档测试，勿终端裸跑全量测试）{nonGitNote}。");
             return;
         }
 
+        string submitPlanArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"", "planDocPath=\"plan.md\"", "proposedScopes=[...]");
         sb.AppendLine("## 执行要求（仅制定方案模式）");
-        sb.AppendLine("1. **只读调研出方案，严禁修改任何仓库文件或提交**。");
-        string preloadClause = hasPreloadedContext ? "优先复用上方预加载上下文与切片，避免全仓盲扫；" : string.Empty;
-        sb.AppendLine($"2. {preloadClause}方案须写清步骤、涉及文件（同步传 `proposedScopes`，单文件精确路径、目录带 `/**` 或 `/`）、边界风险、**受本次修改影响的既有测试范围**与验证计划。");
-        sb.AppendLine($"3. 完成后调 `board_submit_plan(taskId={task.Id}{repoArgSuffix}, summary=\"...\", planDocPath=\"plan.md\", proposedScopes=[...])` 并停止等待用户审批，**勿自行开工或标记完成**。");
-        string commitWord = vcs.SupportsLocalCommit ? "提交" : "保存改动";
-        sb.AppendLine($"4. 获批开工后先调 `board_start_implementation(taskId={task.Id}{repoArgSuffix})` 获取隔离目录，完成实现、测试与{commitWord}后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 结束本轮。");
+        sb.AppendLine(profile.SupportsReadOnlyLaunchMode && config.EnforceReadOnlyInPlanOnly
+            ? "1. **只读出方案**（当前会话由运行环境启用原生只读保护），勿修改仓库文件。"
+            : "1. **只读出方案**，严禁修改仓库文件。");
+        string preloadClause = hasPreloadedContext ? "优先复用预加载上下文与切片，避免全仓盲扫；" : string.Empty;
+        sb.AppendLine($"2. {preloadClause}方案写清步骤、涉及文件（同步传 `proposedScopes`）、边界风险、**受本次修改影响的既有测试范围**与验证计划。");
+        sb.AppendLine($"3. 完成后调 `board_submit_plan({submitPlanArgs})` 并停等审批；获批后调 `board_start_implementation({startImplArgs})` 进入开发交付。");
     }
 
     private static void AppendAutoImplementInstructions(
         StringBuilder sb,
         TaskItem task,
         BoardProjectConfig config,
+        HarnessPromptProfile profile,
         string? worktreePath,
         string? branchName,
         VcsCapabilities vcs,
-        string repoArgSuffix,
         bool hasPreloadedContext = false)
     {
         string presetHint = config.VerifyPresets.Count > 0
-            ? $"（预设：{string.Join(" / ", config.VerifyPresets.Keys)}）"
+            ? $"（预设：{string.Join("/", config.VerifyPresets.Keys)}）"
             : string.Empty;
-        string commitClause = vcs.SupportsLocalCommit ? "并提交 `git commit` 后" : "并自查无误后";
         bool asyncSubmitEligible = config.EnableAsyncSubmitVerification &&
             task.AutoMerge &&
             config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
+        string runTestsArgs = BuildTaskToolArgs(task.Id, profile);
+        string submitArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
 
         sb.AppendLine("## 执行要求（自动开发模式）");
 
@@ -608,59 +588,57 @@ public static class TaskPromptBuilder
         {
             if (vcs.UsesInPlaceWorkspace)
             {
-                sb.AppendLine($"1. **工作区（原地局部备份模式）**：目录 `{worktreePath}`（分支：`{branchName}`，脏改动与未跟踪文件已备份保护）；直接修改并用精准 `git add <文件>` + `git commit` 提交（勿 `git add -A`、勿切分支），严禁 `git merge {config.BaseBranch}` 或 `git push`。");
+                sb.AppendLine($"1. **工作区（原地局部备份模式）**：直接在 `{worktreePath}`（分支 `{branchName}`）内修改批准范围文件，勿切分支（受保护文件与范围提交由服务端托管）。");
             }
             else
             {
-                sb.AppendLine($"1. **工作区**：仅在专属 Worktree `{worktreePath}`（分支：`{branchName}`）内修改、测试与 `git commit`，严禁改动主目录 `{config.RepositoryRoot}`；严禁 `git merge {config.BaseBranch}` 或 `git push`（已有提交先看 `git status`/`git log -n 5 --oneline`）。");
+                sb.AppendLine($"1. **工作区**：仅在 `{worktreePath}`（分支 `{branchName}`）内开发，严禁改动主目录 `{config.RepositoryRoot}`（主干保护与范围提交由服务端托管）。");
             }
         }
         else if (vcs.UsesInPlaceWorkspace)
         {
-            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 原地受影响文件备份模式）**：直接在 `{worktreePath}` 内修改已批准范围文件（无需 `git` 命令）；扩范围须先调 `board_manage_governance(action=\"request_expand\")` 获批以备份原文件。");
+            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 原地受影响文件备份模式）**：直接在 `{worktreePath}` 内修改批准范围文件（无需 `git` 命令；扩范围须先获批备份）。");
         }
         else
         {
-            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 隔离目录）**：仅在 `{worktreePath}` 内修改、构建与测试，严禁改动主目录 `{config.RepositoryRoot}`；无需 `git` 命令。");
+            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 隔离目录）**：仅在 `{worktreePath}` 内开发，严禁改动主目录 `{config.RepositoryRoot}`（无需 `git` 命令）。");
         }
 
-        sb.AppendLine("2. **旧测试**：修改既有行为/接口时必须**同步定位并更新受影响的旧测试**（区分旧预期过时与新回归，严禁删测试或放宽断言）。");
+        sb.AppendLine("2. **旧测试**：改既有行为/接口须**同步定位并更新受影响的旧测试**（勿删测试或放宽断言）。");
 
         if (asyncSubmitEligible)
         {
-            sb.AppendLine($"3. **Submit-and-Exit 异步交付**：完成改动与局部自测{commitClause}，直接调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 交由后台异步验证与交付，提交成功即简明汇报结束本轮（无需本地阻塞跑全量测试）。");
+            sb.AppendLine($"3. **异步交付**：改完直接调 `board_submit_for_merge({submitArgs})`（服务端自动按范围提交并后台验证交付），提交成功即汇报结束本轮。");
+        }
+        else if (task.AutoMerge)
+        {
+            string mergeTail = config.RequireWaitMergeAfterSubmit
+                ? "并按 `waitMergeCommand` 后台等待合入。"
+                : config.ReviewPolicy == Enum_ReviewPolicy.Agent && !config.IndependentDiffReview.Enabled
+                    ? "（`ReviewPolicy=Agent` 自动内联自审）即可汇报结束本轮。"
+                    : "即可汇报结束本轮。";
+            sb.AppendLine($"3. **测试与交卷**：改完直接调 `board_run_tests({runTestsArgs})`{presetHint}（自动按范围提交并短路纯文档测试，按返回 `waitTestCommand` 后台等待，勿终端并发跑全量测试）；通过后调 `board_submit_for_merge({submitArgs})`{mergeTail}");
         }
         else
         {
-            sb.AppendLine($"3. **托管测试**：改动就绪{commitClause}，若配了验证命令则调 `board_run_tests(taskId={task.Id}{repoArgSuffix})`{presetHint}（纯文档改动可跳过）并按返回的 `waitTestCommand` 在后台等待结果；勿终端并发跑全量测试。");
-            if (task.AutoMerge)
-            {
-                string inlineReviewNote = config.ReviewPolicy == Enum_ReviewPolicy.Agent && !config.IndependentDiffReview.Enabled
-                    ? "（`ReviewPolicy=Agent` 自动内联自审）"
-                    : string.Empty;
-                sb.AppendLine(config.RequireWaitMergeAfterSubmit
-                    ? $"4. **交卷等待合入**：测试通过后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")`，按返回的 `waitMergeCommand` 后台等待合入。"
-                    : $"4. **交卷即走**：测试通过后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 入队{inlineReviewNote}，提交成功即可汇报结束本轮。");
-            }
-            else
-            {
-                sb.AppendLine($"4. **保留隔离交付（AutoMerge=false）**：测试通过后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 校验范围与测试验证记录并标记完成，保留隔离目录供验收。");
-            }
+            sb.AppendLine($"3. **测试与交卷（AutoMerge=false）**：改完直接调 `board_run_tests({runTestsArgs})`{presetHint}（自动按范围提交并短路纯文档测试）；通过后调 `board_submit_for_merge({submitArgs})` 校验范围与测试验证记录并保留隔离目录。");
         }
 
-        int nextStep = asyncSubmitEligible ? 4 : 5;
         if (task.ParentTaskId.HasValue)
         {
-            sb.AppendLine($"{nextStep}. **升级与扩范围**：**严禁直接跳过父单找人工介入**；需扩范围或遇设计阻塞先调 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, ...)` 或向父单 `#{task.ParentTaskId.Value}` 发消息，再调 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[]{repoArgSuffix})` 等待裁决；仅环境不可恢复时调 `board_report_blocked`。");
+            string expandArgs = BuildActionToolArgs("request_expand", task.Id, profile, "paths=[...]");
+            string waitArgs = BuildWaitTaskArgs(task.Id, "[]", profile);
+            sb.AppendLine($"4. **扩范围/阻塞**：**严禁直接跳过父单找人工介入**；先调 `board_manage_governance({expandArgs})` 或向父单 `#{task.ParentTaskId.Value}` 发消息，再调 `board_wait_tasks({waitArgs})` 等裁决；仅环境不可恢复时调 `board_report_blocked`。");
         }
         else
         {
-            sb.AppendLine($"{nextStep}. **阻塞上报**：遇无法自行决断的问题时调 `board_report_blocked(taskId={task.Id}{repoArgSuffix}, reason=\"...\")` 通知人工介入。");
+            string blockedArgs = BuildTaskToolArgs(task.Id, profile, "reason=\"...\"");
+            sb.AppendLine($"4. **阻塞**：无法决断时调 `board_report_blocked({blockedArgs})` 通知人工。");
         }
 
         if (hasPreloadedContext)
         {
-            sb.AppendLine($"{nextStep + 1}. **上下文复用**：直接基于上方预加载底稿/代码切片施工，严禁重复全仓探索或翻查已排除区域。");
+            sb.AppendLine("5. **上下文复用**：基于预加载底稿/切片施工，勿重复全仓探索或翻查已排除区域。");
         }
     }
 
@@ -668,7 +646,7 @@ public static class TaskPromptBuilder
         StringBuilder sb,
         TaskItem task,
         BoardProjectConfig config,
-        string repoArgSuffix,
+        HarnessPromptProfile profile,
         bool includeLegacySubmitHints = true)
     {
         bool needsHumanReviewHint = includeLegacySubmitHints && config.ReviewPolicy == Enum_ReviewPolicy.RequiredHuman;
@@ -694,10 +672,11 @@ public static class TaskPromptBuilder
                 sb.AppendLine($"  - ... 等共 {task.AllowedScopes.Count} 项");
             }
 
+            string expandArgs = BuildActionToolArgs("request_expand", task.Id, profile, "paths=[...]", "reason=\"...\"");
             string waitTail = includeLegacySubmitHints && task.ParentTaskId.HasValue
-                ? $"；若待审批请调 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[]{repoArgSuffix})` 等待父单 `#{task.ParentTaskId.Value}` 裁决。"
+                ? $"；待审批时调 `board_wait_tasks({BuildWaitTaskArgs(task.Id, "[]", profile)})` 等待父单 `#{task.ParentTaskId.Value}` 裁决。"
                 : "。";
-            sb.AppendLine($"- 严禁越界强改；扩范围调 `board_manage_governance(action=\"request_expand\", taskId={task.Id}{repoArgSuffix}, paths=[...], reason=\"...\")`（单文件精确路径、目录带 `/**` 或 `/`）{waitTail}");
+            sb.AppendLine($"- 严禁越界强改；扩范围调 `board_manage_governance({expandArgs})`{waitTail}");
         }
         else if (config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope)
         {
@@ -805,47 +784,39 @@ public static class TaskPromptBuilder
     private static void AppendCollaborationInstructions(
         StringBuilder sb,
         TaskItem task,
-        HarnessPromptProfile profile,
-        string repoArgSuffix)
+        HarnessPromptProfile profile)
     {
+        string waitArgs = BuildWaitTaskArgs(task.Id, "[...]", profile);
+        string listMsgArgs = BuildTaskToolArgs(task.Id, profile);
         sb.AppendLine();
         sb.AppendLine("## 跨工单协同（按需）");
-        sb.AppendLine($"- 拆子单先 `board_list_tasks(activeOnly=true{repoArgSuffix})` 排冲突，再 `board_create_task(parentTaskId={task.Id}{repoArgSuffix}, ...)`；需等待时调 `board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[...]{repoArgSuffix})`（自动释放槽位）。");
-        sb.AppendLine($"- 查提交用 `board_inspect_task_commits`；信箱协调调 `board_send_message` / `board_list_messages(taskId={task.Id}{repoArgSuffix})`（附件用{FormatFileReadToolInline(profile)}读取）。");
+        sb.AppendLine($"- 拆子单先 `board_list_tasks(activeOnly=true)` 排冲突，再 `board_create_task(parentTaskId={task.Id}, ...)`；需等待时调 `board_wait_tasks({waitArgs})`（自动释放槽位）。");
+        sb.AppendLine($"- 查提交用 `board_inspect_task_commits`；信箱协调调 `board_send_message` / `board_list_messages({listMsgArgs})`（附件用{FormatFileReadToolInline(profile)}读取）。");
     }
 
     private static void AppendParentAuditInstructions(
         StringBuilder sb,
         TaskDetailSnapshot detail,
         BoardProjectConfig config,
-        HarnessPromptProfile profile,
-        VcsCapabilities vcs,
-        string repoArgSuffix)
+        HarnessPromptProfile profile)
     {
         TaskItem task = detail.Task;
+        string runAuditArgs = BuildActionToolArgs("run_parent_audit", task.Id, profile);
         string auditGuidance = string.IsNullOrWhiteSpace(profile.AuditSubagentGuidance)
             ? HarnessPromptProfile.Generic.AuditSubagentGuidance
             : profile.AuditSubagentGuidance.Trim();
 
-        sb.AppendLine("## 父单验收前独立审计轮次（强制门禁，达成共识前禁止收尾）");
-        sb.AppendLine($"1. **优先调用托管只读独立审计**（`MaxParentAuditRounds={config.MaxParentAuditRounds}`，按轮次收敛：R1 全量 `[P0]`/`[P1]` 阻塞、`[P2]`/`[Nit]` 不阻塞；R2 仅验增量回归与上轮阻塞项闭环；达上限轮仅真 `[P0]` 阻塞且非 `[P0]` 自动降级 `[Nit]` 放行）：直接调 `board_manage_governance(action=\"run_parent_audit\", taskId={task.Id}{repoArgSuffix})`；若需手工调度独立子代理则遵循：{auditGuidance}");
+        sb.AppendLine("## 父单验收前独立审计轮次（强制门禁）");
+        sb.AppendLine($"1. **优先托管只读审计**：调 `board_manage_governance({runAuditArgs})`（服务端按 VCS 中立 Diff 自动执行，零 `git` 依赖；降级手工审计须每轮派全新只读子代理并调 `record_parent_audit`：{auditGuidance}）。");
+        sb.AppendLine($"2. **分轮次收敛（`MaxParentAuditRounds={config.MaxParentAuditRounds}`）**：R1 全量核查集成回归、清理技术债与不干净的程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[Nit]` 不阻塞）；R2 增量复核上轮阻塞项与新回归；达上限轮仅真 `[P0]` 阻塞并转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 放行 `Passed`。");
+        sb.AppendLine("3. **整改与测试**：`[收尾]` 需改代码时经 `board_start_implementation` 获取隔离目录，跑全量验证须走 `board_run_tests` 托管队列（勿终端裸跑）后再复审，达成 `Passed` 方可收尾关闭。");
         if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)
         {
-            string prevBaselineHint = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(govSummary.LatestParentAuditCommitHash)
-                ? $"`git diff {govSummary.LatestParentAuditCommitHash[..Math.Min(12, govSummary.LatestParentAuditCommitHash.Length)]}..HEAD`"
-                : "上一轮审计基线对比当前变更文件（非 Git 模式无需 git 命令）";
-            sb.AppendLine($"   - **R2+ 增量 Diff 复审（第 {govSummary.ParentAuditRoundCount} 轮结论：{govSummary.LatestParentAuditVerdict}，剩余阻塞项：{govSummary.LatestParentAuditBlockingCount}）**：直接使用 `pro` 档位模型并仅增量核查 {prevBaselineHint} 及上轮阻塞项。");
-            foreach (string f in govSummary.LatestParentAuditFindings.Take(8))
-            {
-                sb.AppendLine($"     - 上轮遗留项：{f}");
-            }
+            string preview = govSummary.LatestParentAuditFindings.Count > 0
+                ? $"；遗留：{string.Join("；", govSummary.LatestParentAuditFindings.Take(4))}"
+                : string.Empty;
+            sb.AppendLine($"4. **当前审计进度**：已完成第 {govSummary.ParentAuditRoundCount}/{config.MaxParentAuditRounds} 轮（结论 `{govSummary.LatestParentAuditVerdict}`，阻塞 {govSummary.LatestParentAuditBlockingCount} 项{preview}），继续调用 `run_parent_audit` 增量复审。");
         }
-
-        sb.AppendLine("2. **审计重点**：跨子单集成与旧测试回归、清理技术债（重复逻辑/死代码/临时补丁/弱化断言）与不干净的程序边界（职责泄漏/契约漂移/异常吞没）。");
-        string fixHint = vcs.SupportsLocalCommit
-            ? "父单修正（`board_update_task(autoMerge=true)` + `board_start_implementation` 或派修复子单；**在 `[收尾]` 改代码跑全量测试须走 `board_run_tests` 托管队列而非终端裸跑**）"
-            : "父单修正（`board_start_implementation` 隔离目录或派修复子单；**在 `[收尾]` 改代码跑全量测试须走 `board_run_tests` 托管队列而非终端裸跑**）";
-        sb.AppendLine($"3. **分轮收敛**：若未通过则由{fixHint}整改后再次调 `run_parent_audit`（或手工派全新独立子代理并调 `record_parent_audit`）；达成 `Passed` 后方可收尾关闭（达上限轮仍有真 `[P0]` 将自动转 `Blocked` 升级人工拍板）。");
         sb.AppendLine();
     }
 
@@ -878,14 +849,59 @@ public static class TaskPromptBuilder
             : (vcs.SupportsLocalCommit ? "保留任务分支待验收" : "保留隔离目录待验收");
     }
 
-    private static string BuildRepoIdArgSuffix(string? repositoryId, HarnessPromptProfile profile)
+    private static string BuildTaskToolArgs(
+        long taskId,
+        HarnessPromptProfile profile,
+        params string[] extraArgs)
     {
-        if (profile.SupportsPerSessionMcpBinding || string.IsNullOrWhiteSpace(repositoryId))
+        List<string> parts = [];
+        if (!profile.SupportsPerSessionMcpBinding)
         {
-            return string.Empty;
+            parts.Add($"taskId={taskId}");
         }
 
-        return $", repoId=\"{repositoryId.Trim()}\"";
+        foreach (string arg in extraArgs)
+        {
+            if (!string.IsNullOrWhiteSpace(arg))
+            {
+                parts.Add(arg);
+            }
+        }
+
+        return string.Join(", ", parts);
+    }
+
+    private static string BuildActionToolArgs(
+        string action,
+        long taskId,
+        HarnessPromptProfile profile,
+        params string[] extraArgs)
+    {
+        List<string> parts = [$"action=\"{action}\""];
+        if (!profile.SupportsPerSessionMcpBinding)
+        {
+            parts.Add($"taskId={taskId}");
+        }
+
+        foreach (string arg in extraArgs)
+        {
+            if (!string.IsNullOrWhiteSpace(arg))
+            {
+                parts.Add(arg);
+            }
+        }
+
+        return string.Join(", ", parts);
+    }
+
+    private static string BuildWaitTaskArgs(
+        long callerTaskId,
+        string targetTaskIdsExpr,
+        HarnessPromptProfile profile)
+    {
+        return profile.SupportsPerSessionMcpBinding
+            ? $"targetTaskIds={targetTaskIdsExpr}"
+            : $"callerTaskId={callerTaskId}, targetTaskIds={targetTaskIdsExpr}";
     }
 
     private static string FormatFileReadToolDescription(HarnessPromptProfile profile)

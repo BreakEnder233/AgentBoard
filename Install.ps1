@@ -356,11 +356,16 @@ if ($cfgDirty)
     Write-Utf8NoBomFile -Path $userConfigPath -Content (($userCfg | ConvertTo-Json -Depth 12) + "`n")
 }
 
-# 将通用协作指南 SKILL.md 及专题参考目录 references/ 复制到用户目录，便于 Claude Code / Codex / Paseo / DeepSeek / 任意 Harness 按相对路径查阅
+# 将通用协作指南 SKILL.md、专题参考目录 references/ 与全局硬边界规则 AGENTS.md 复制到用户目录，便于 Claude Code / Codex / Paseo / DeepSeek / 任意 Harness 按相对路径查阅
 $skillSource = Join-Path $agentBoardRoot 'plugin\skills\agent-board\SKILL.md'
 if (Test-Path -LiteralPath $skillSource -PathType Leaf)
 {
     Copy-Item -LiteralPath $skillSource -Destination (Join-Path $UserHome 'SKILL.md') -Force
+}
+$rulesSource = Join-Path $agentBoardRoot 'plugin\rules\AGENTS.md'
+if (Test-Path -LiteralPath $rulesSource -PathType Leaf)
+{
+    Copy-Item -LiteralPath $rulesSource -Destination (Join-Path $UserHome 'AGENTS.md') -Force
 }
 $skillRefsSource = Join-Path $agentBoardRoot 'plugin\skills\agent-board\references'
 if (Test-Path -LiteralPath $skillRefsSource -PathType Container)

@@ -39,9 +39,9 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         }
     }
 
-    // 行为: AgentBoard/标准AutoImplement子单固定样板体积控制在2200字节内且覆盖全5大Harness与Git_SVN_Directory双隔离模式
+    // 行为: AgentBoard/标准AutoImplement子单固定样板体积控制在1500字节内且覆盖全5大Harness与Git_SVN_Directory双隔离模式
     [Fact]
-    public void StandardAutoImplementSubtaskBoilerplate_StaysWithin2200Bytes_AcrossAllHarnessesAndVcsModes()
+    public void StandardAutoImplementSubtaskBoilerplate_StaysWithin1500Bytes_AcrossAllHarnessesAndVcsModes()
     {
         BoardProjectConfig config = new()
         {
@@ -120,10 +120,10 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
 
                 int byteCount = Encoding.UTF8.GetByteCount(prompt);
                 Assert.True(
-                    byteCount <= 2200,
-                    $"[{profileName}/{vcsName}] 标准 AutoImplement 子单固定样板体积超限：{byteCount} bytes > 2200 bytes");
+                    byteCount <= 1500,
+                    $"[{profileName}/{vcsName}] 标准 AutoImplement 子单固定样板体积超限：{byteCount} bytes > 1500 bytes");
 
-                // 精简边界校验：不输出重复上下文建议、不输出叶子子单跨工单教程、无附件/Walkthrough 时不输出存储目录、无多行加粗 repoId 警告、无首轮等待参数说教、普通 Agent 不要求单调 record_review
+                // 精简边界校验：移除已由工程层兜底的说教（手工 git add/commit/git add -A、纯文档跳过长篇讨论、路径语法教程、重复 repoId 警告、首轮等待参数、普通 Agent record_review）
                 Assert.DoesNotContain("## 上下文与 Token 开销控制建议", prompt);
                 Assert.DoesNotContain("## 跨工单协同", prompt);
                 Assert.DoesNotContain("task-storage/task-28", prompt);
@@ -131,28 +131,39 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
                 Assert.DoesNotContain("WaitMsBeforeAsync", prompt);
                 Assert.DoesNotContain("NotificationTimeoutSeconds", prompt);
                 Assert.DoesNotContain("action=\"record_review\"", prompt);
+                Assert.DoesNotContain("git add", prompt);
+                Assert.DoesNotContain("git commit", prompt);
+                Assert.DoesNotContain("git merge", prompt);
+                Assert.DoesNotContain("git push", prompt);
+                Assert.DoesNotContain("纯文档改动可跳过", prompt);
 
-                // SupportsPerSessionMcpBinding 控制 repoId 省略或头部紧凑保留
+                // 统一收尾流程：自动按范围提交 + 短路纯文档测试
+                Assert.Contains("自动按范围提交并短路纯文档测试", prompt);
+                Assert.Contains("board_run_tests", prompt);
+                Assert.Contains("board_submit_for_merge", prompt);
+
+                // SupportsPerSessionMcpBinding 控制 repoId 与 taskId 同时省略或头部紧凑保留
                 if (expectRepoId)
                 {
-                    Assert.Contains("repoId=\"agentboard-cbd9f2c7\"", prompt);
+                    Assert.Single(Regex.Matches(prompt, @"repoId=""agentboard-cbd9f2c7"""));
+                    Assert.Contains("taskId=28", prompt);
+                    Assert.Contains("callerTaskId=28", prompt);
                 }
                 else
                 {
                     Assert.DoesNotContain("repoId", prompt);
+                    Assert.DoesNotContain("taskId=", prompt);
+                    Assert.DoesNotContain("callerTaskId=", prompt);
                 }
 
                 // 全 VCS 与隔离策略精确边界校验
                 if (!vcs.SupportsLocalCommit)
                 {
-                    Assert.DoesNotContain("git commit", prompt);
-                    Assert.DoesNotContain("git merge", prompt);
                     Assert.Contains("无需 `git` 命令", prompt);
                 }
                 else
                 {
-                    Assert.Contains("git commit", prompt);
-                    Assert.Contains("git merge main", prompt);
+                    Assert.Contains("范围提交由服务端托管", prompt);
                 }
 
                 if (vcs.UsesInPlaceWorkspace)
@@ -250,6 +261,10 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             string retry = TaskPromptBuilder.BuildMergeRetryPrompt(task, "测试失败", "err", Enum_MergeFailureKind.VerifyFailed, bound, config);
             Assert.DoesNotContain("repoId", wf);
             Assert.DoesNotContain("repoId", retry);
+            Assert.DoesNotContain("taskId=", retry);
+            Assert.DoesNotContain("git fetch", retry);
+            Assert.DoesNotContain("git rebase", retry);
+            Assert.DoesNotContain("git status", retry);
         }
 
         foreach (HarnessPromptProfile unbound in new[] { HarnessPromptProfile.Antigravity, HarnessPromptProfile.RemoteBridge, HarnessPromptProfile.Generic })
@@ -259,6 +274,9 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             Assert.Contains("repoId=\"repo-bind-test\"", wf);
             Assert.DoesNotContain("多仓库精准定位", wf);
             Assert.Contains("repoId=\"repo-bind-test\"", retry);
+            Assert.Contains("taskId=99", retry);
+            Assert.DoesNotContain("git fetch", retry);
+            Assert.DoesNotContain("git status", retry);
         }
     }
 
@@ -278,16 +296,26 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
 
         byte[] agentsBytes = File.ReadAllBytes(agentsPath);
         string agentsText = Encoding.UTF8.GetString(agentsBytes);
-        Assert.True(agentsBytes.Length <= 2000, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 2000 bytes");
+        Assert.True(agentsBytes.Length <= 1600, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 1600 bytes");
         Assert.Contains("request_expand", agentsText);
         Assert.Contains("board_run_tests", agentsText);
         Assert.Contains("board_submit_for_merge", agentsText);
+        Assert.Contains("run_parent_audit", agentsText);
         Assert.Contains("record_parent_audit", agentsText);
+        Assert.Contains("[P0]", agentsText);
+        Assert.Contains("[Nit]", agentsText);
         Assert.Contains("approval", agentsText);
+        Assert.DoesNotContain("git commit", agentsText);
+        Assert.DoesNotContain("单文件精确路径", agentsText);
+        Assert.DoesNotContain("直到全部问题清零", agentsText);
 
         byte[] skillBytes = File.ReadAllBytes(skillPath);
         string skillText = Encoding.UTF8.GetString(skillBytes);
         Assert.True(skillBytes.Length <= 8000, $"plugin/skills/agent-board/SKILL.md 体积超限：{skillBytes.Length} bytes > 8000 bytes");
+        Assert.Contains("run_parent_audit", skillText);
+        Assert.Contains("docs-only", skillText);
+        Assert.Contains("switchedToWritableSession", skillText);
+        Assert.Contains("ScopePathMatcher", skillText);
 
         string[] expectedRefs =
         [
@@ -303,10 +331,16 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             Assert.True(new FileInfo(fullRefPath).Length > 200, $"专题参考文件内容过空：{fullRefPath}");
         }
 
-        // Install.ps1 与 InstallRelease.ps1 都必须同步复制 references/ 目录至 $UserHome，且 Eager 兜底工具集合与 McpToolCatalog 严格一致（20 个）
+        // Install.ps1 覆盖全部 5 大 Harness 并同步复制 SKILL.md / references/ / AGENTS.md 至 $UserHome，且 Eager 兜底工具集合与 McpToolCatalog 严格一致
         string installScript = File.ReadAllText(installScriptPath, Encoding.UTF8);
         Assert.Contains("plugin\\skills\\agent-board\\references", installScript);
+        Assert.Contains("plugin\\rules\\AGENTS.md", installScript);
         Assert.Contains("Join-Path $UserHome 'references'", installScript);
+        Assert.Contains("Join-Path $UserHome 'AGENTS.md'", installScript);
+        foreach (string harnessKey in new[] { "'antigravity'", "'dsh'", "'paseo'", "'claude-code'", "'codex'" })
+        {
+            Assert.Contains(harnessKey, installScript);
+        }
 
         string installReleaseScriptPath = Path.Combine(repoRoot, "InstallRelease.ps1");
         Assert.True(File.Exists(installReleaseScriptPath), $"缺少发行安装脚本：{installReleaseScriptPath}");
@@ -383,7 +417,34 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             promptProfile: HarnessPromptProfile.Paseo,
             vcsCapabilities: VcsCapabilities.DirectoryDefault);
         Assert.DoesNotContain("git diff", wrapUpPrompt);
-        Assert.Contains("上一轮审计基线对比当前变更文件", wrapUpPrompt);
+        Assert.Contains("run_parent_audit", wrapUpPrompt);
+        Assert.Contains("MaxParentAuditRounds", wrapUpPrompt);
+        Assert.Contains("board_run_tests", wrapUpPrompt);
+        Assert.DoesNotContain("直到全部问题清零", wrapUpPrompt);
+
+        // Git 模式下父单审计同样零 git diff 硬编码且审计章节 <= 6 行
+        BoardProjectConfig gitCfg = new()
+        {
+            RepositoryId = "git-repo-1",
+            RepositoryName = "GitRepo",
+            RepositoryRoot = "D:/Workspace/GitRepo",
+            VcsKind = Enum_VcsKind.Git,
+            RequireParentAuditRound = true,
+            MaxParentAuditRounds = 3
+        };
+        string gitWrapUpPrompt = TaskPromptBuilder.BuildInitialPrompt(
+            parentWrapUp,
+            gitCfg,
+            worktreePath: null,
+            branchName: null,
+            promptProfile: HarnessPromptProfile.Antigravity,
+            vcsCapabilities: VcsCapabilities.GitDefault);
+        Assert.DoesNotContain("git diff", gitWrapUpPrompt);
+        Assert.Contains("board_manage_governance(action=\"run_parent_audit\", taskId=50)", gitWrapUpPrompt);
+        Assert.Contains("board_manage_governance(action=\"run_parent_audit\")", wrapUpPrompt);
+
+        string[] auditLines = ExtractSectionLines(gitWrapUpPrompt, "## 父单验收前独立审计轮次");
+        Assert.True(auditLines.Length is >= 3 and <= 6, $"父单审计章节行数超限：{auditLines.Length} 行（要求 <= 6 行）");
 
         TaskDetailSnapshot devNoReview = new()
         {
@@ -410,6 +471,158 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.DoesNotContain("ReviewPolicy=Agent", devPrompt);
     }
 
+    // 行为: AgentBoard/PlanOnly与Governance移除路径格式语法教程且按5大Harness区分只读保护与taskId省略
+    [Fact]
+    public void PlanOnlyAndGovernancePrompts_StripPathSyntaxLecture_AndRespectReadOnlyAndBinding()
+    {
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "repo-plan-1",
+            RepositoryName = "PlanRepo",
+            RepositoryRoot = "D:/Workspace/PlanRepo",
+            BaseBranch = "main",
+            EnforceReadOnlyInPlanOnly = true
+        };
+        TaskDetailSnapshot planDetail = new()
+        {
+            Task = new TaskItem
+            {
+                Id = 60,
+                Title = "方案精简校验",
+                Description = "设计方案",
+                ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                AllowedScopes = ["Src/**"]
+            },
+            StorageDirPath = "C:/data/task-60",
+            Prerequisites = [],
+            Dependents = [],
+            Events = []
+        };
+
+        foreach (HarnessPromptProfile roBound in new[] { HarnessPromptProfile.Paseo, HarnessPromptProfile.ClaudeCode, HarnessPromptProfile.Codex })
+        {
+            string p = TaskPromptBuilder.BuildInitialPrompt(planDetail, cfg, null, null, promptProfile: roBound);
+            Assert.Contains("原生只读保护", p);
+            Assert.DoesNotContain("单文件精确路径", p);
+            Assert.DoesNotContain("目录带 `/**`", p);
+            Assert.DoesNotContain("repoId", p);
+            Assert.DoesNotContain("taskId=", p);
+            Assert.Contains("board_submit_plan(summary=\"...\"", p);
+        }
+
+        foreach (HarnessPromptProfile unbound in new[] { HarnessPromptProfile.Antigravity, HarnessPromptProfile.RemoteBridge, HarnessPromptProfile.Generic })
+        {
+            string p = TaskPromptBuilder.BuildInitialPrompt(planDetail, cfg, null, null, promptProfile: unbound);
+            Assert.DoesNotContain("原生只读保护", p);
+            Assert.DoesNotContain("单文件精确路径", p);
+            Assert.Contains("repoId=\"repo-plan-1\"", p);
+            Assert.Contains("board_submit_plan(taskId=60", p);
+        }
+    }
+
+    // 行为: AgentBoard/MergeRetryPrompt全VCS与双隔离模式统一使用结构化诊断卡片与日志路径且无5步git教程
+    [Fact]
+    public void MergeRetryPrompt_UsesStructuredDiagnosticsAndFullLogPath_AcrossAllVcsAndHarnessModes()
+    {
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "repo-retry-all",
+            RepositoryName = "RetryRepo",
+            RepositoryRoot = "D:/Workspace/RetryRepo",
+            BaseBranch = "main",
+            RemoteName = "origin"
+        };
+        TaskItem task = new()
+        {
+            Id = 71,
+            Title = "合并重试精简校验",
+            WorktreePath = "D:/wt/71",
+            BranchName = "task/t-71"
+        };
+
+        (string Name, VcsCapabilities Caps)[] vcsModes =
+        [
+            ("Git-Isolated", VcsCapabilities.GitDefault),
+            ("Git-InPlace", VcsCapabilities.GitDefault.WithIsolationMode(Enum_WorkspaceIsolationMode.InPlaceBackup, "大仓")),
+            ("Svn-Isolated", VcsCapabilities.SvnDefault),
+            ("Svn-InPlace", VcsCapabilities.SvnDefault.WithIsolationMode(Enum_WorkspaceIsolationMode.InPlaceBackup, "大仓")),
+            ("Directory-Isolated", VcsCapabilities.DirectoryDefault),
+            ("Directory-InPlace", VcsCapabilities.DirectoryDefault.WithIsolationMode(Enum_WorkspaceIsolationMode.InPlaceBackup, "大仓"))
+        ];
+
+        string hugeUnstructuredLog = "raw-output-line\n" + new string('X', 8000);
+        foreach ((string vcsName, VcsCapabilities vcs) in vcsModes)
+        {
+            string retryBound = TaskPromptBuilder.BuildMergeRetryPrompt(
+                task,
+                "验证失败",
+                hugeUnstructuredLog,
+                Enum_MergeFailureKind.VerifyFailed,
+                HarnessPromptProfile.Codex,
+                cfg,
+                vcs,
+                fullLogFilePath: "C:/logs/merge-71.log");
+
+            Assert.DoesNotContain("repoId", retryBound);
+            Assert.DoesNotContain("taskId=", retryBound);
+            Assert.DoesNotContain("git fetch", retryBound);
+            Assert.DoesNotContain("git status", retryBound);
+            Assert.DoesNotContain("raw-output-line", retryBound);
+            Assert.Contains("C:/logs/merge-71.log", retryBound);
+            Assert.Contains("board_run_tests()", retryBound);
+            Assert.Contains("board_submit_for_merge(summary=\"...\")", retryBound);
+            if (vcs.UsesInPlaceWorkspace)
+            {
+                Assert.Contains("原地局部备份模式", retryBound);
+                Assert.DoesNotContain("切勿修改主仓库目录", retryBound);
+            }
+            else
+            {
+                Assert.Contains("切勿修改主仓库目录", retryBound);
+            }
+            if (!vcs.SupportsLocalCommit)
+            {
+                Assert.Contains("无需 `git` 命令", retryBound);
+            }
+        }
+
+        // PushRejected 场景仍引导无代码改动时直接复用测试重交卷
+        string pushRetry = TaskPromptBuilder.BuildMergeRetryPrompt(
+            task,
+            "远端推进",
+            string.Empty,
+            Enum_MergeFailureKind.PushRejected,
+            HarnessPromptProfile.ClaudeCode,
+            cfg,
+            VcsCapabilities.GitDefault);
+        Assert.DoesNotContain("git fetch", pushRetry);
+        Assert.DoesNotContain("git rebase", pushRetry);
+        Assert.DoesNotContain("taskId=", pushRetry);
+        Assert.Contains("board_submit_for_merge(summary=\"...\")", pushRetry);
+    }
+
+    private static string[] ExtractSectionLines(string markdown, string sectionHeaderPrefix)
+    {
+        string[] lines = markdown.Replace("\r\n", "\n").Split('\n');
+        int start = Array.FindIndex(lines, l => l.StartsWith(sectionHeaderPrefix, StringComparison.Ordinal));
+        Assert.True(start >= 0, $"未找到章节：{sectionHeaderPrefix}");
+        List<string> section = [];
+        for (int i = start; i < lines.Length; i++)
+        {
+            if (i > start && lines[i].StartsWith("## ", StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            if (!string.IsNullOrWhiteSpace(lines[i]))
+            {
+                section.Add(lines[i]);
+            }
+        }
+
+        return section.ToArray();
+    }
+
     // 行为: AgentBoard/UpdateApplier同步UserHome的SKILL.md时同步复制references目录并清理旧文件
     [Fact]
     public void UpdateApplier_SyncUserHomeSkillFiles_CopiesSkillAndReferencesAndCleansStaleFiles()
@@ -418,9 +631,12 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         string currentLink = Path.Combine(_tempDir, "current");
         string pluginSkillDir = Path.Combine(currentLink, "plugin", "skills", "agent-board");
         string pluginRefsDir = Path.Combine(pluginSkillDir, "references");
+        string pluginRulesDir = Path.Combine(currentLink, "plugin", "rules");
         Directory.CreateDirectory(pluginRefsDir);
+        Directory.CreateDirectory(pluginRulesDir);
 
         File.WriteAllText(Path.Combine(pluginSkillDir, "SKILL.md"), "# Thin Skill Index\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginRulesDir, "AGENTS.md"), "# Hard Boundaries\n", Encoding.UTF8);
         File.WriteAllText(Path.Combine(pluginRefsDir, "orchestration-guide.md"), "# Orchestration\n", Encoding.UTF8);
         File.WriteAllText(Path.Combine(pluginRefsDir, "walkthrough-guide.md"), "# Walkthrough\n", Encoding.UTF8);
         File.WriteAllText(Path.Combine(pluginRefsDir, "workflow-playbook.md"), "# Playbook\n", Encoding.UTF8);
@@ -435,6 +651,8 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
 
         Assert.True(File.Exists(Path.Combine(userHome, "SKILL.md")));
         Assert.Contains("# Thin Skill Index", File.ReadAllText(Path.Combine(userHome, "SKILL.md"), Encoding.UTF8));
+        Assert.True(File.Exists(Path.Combine(userHome, "AGENTS.md")));
+        Assert.Contains("# Hard Boundaries", File.ReadAllText(Path.Combine(userHome, "AGENTS.md"), Encoding.UTF8));
         Assert.True(File.Exists(Path.Combine(userHome, "references", "orchestration-guide.md")));
         Assert.True(File.Exists(Path.Combine(userHome, "references", "walkthrough-guide.md")));
         Assert.True(File.Exists(Path.Combine(userHome, "references", "workflow-playbook.md")));

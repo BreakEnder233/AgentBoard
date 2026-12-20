@@ -85,20 +85,29 @@ public sealed class HarnessCapabilitiesAndPromptTests
             config);
         Assert.DoesNotContain("WaitMsBeforeAsync", genericRetry);
         Assert.DoesNotContain("NotificationTimeoutSeconds", genericRetry);
-        Assert.Contains("git fetch upstream", genericRetry);
-        Assert.Contains("git rebase upstream/develop", genericRetry);
+        Assert.DoesNotContain("git fetch", genericRetry);
+        Assert.DoesNotContain("git status", genericRetry);
+        Assert.Contains("基线：`develop`", genericRetry);
         Assert.Contains("repoId=\"sample-repo-12345678\"", genericRetry);
+        Assert.Contains("taskId=42", genericRetry);
+        Assert.Contains("board_run_tests", genericRetry);
+        Assert.Contains("board_submit_for_merge", genericRetry);
 
         string paseoRetry = TaskPromptBuilder.BuildMergeRetryPrompt(
             detail.Task,
             "变基冲突",
-            "CONFLICT",
+            "CONFLICT (content): Merge conflict in Src/App.cs",
             Enum_MergeFailureKind.RebaseConflict,
             HarnessPromptProfile.Paseo,
             config);
         Assert.DoesNotContain("repoId", paseoRetry);
+        Assert.DoesNotContain("taskId=", paseoRetry);
         Assert.DoesNotContain("WaitMsBeforeAsync", paseoRetry);
-        Assert.Contains("git rebase upstream/develop", paseoRetry);
+        Assert.DoesNotContain("git fetch", paseoRetry);
+        Assert.DoesNotContain("git rebase", paseoRetry);
+        Assert.Contains("## 冲突文件与冲突块预诊断", paseoRetry);
+        Assert.Contains("`Src/App.cs`", paseoRetry);
+        Assert.Contains("board_run_tests()", paseoRetry);
     }
 
     // 行为: AgentBoard/内置适配器能力声明与扩展接口隔离
@@ -189,9 +198,12 @@ public sealed class HarnessCapabilitiesAndPromptTests
             RequireParentAuditRound = true
         };
 
-        // 1. 开启开关且存在有效子单时，各 Harness 生成各自独立子代理审计指引、技术债/程序边界审查要求、record_parent_audit 与子单改动文件预览
+        // 1. 开启开关且存在有效子单时，各 Harness 生成托管 run_parent_audit + 各自降级独立子代理审计指引、技术债/程序边界审查要求、分轮收敛与子单改动文件预览
         string agPrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.Antigravity);
         Assert.Contains("父单验收前独立审计轮次", agPrompt);
+        Assert.Contains("run_parent_audit", agPrompt);
+        Assert.Contains("MaxParentAuditRounds", agPrompt);
+        Assert.Contains("board_run_tests", agPrompt);
         Assert.Contains("清理技术债", agPrompt);
         Assert.Contains("不干净的程序边界", agPrompt);
         Assert.Contains("record_parent_audit", agPrompt);
