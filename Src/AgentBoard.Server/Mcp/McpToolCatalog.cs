@@ -414,7 +414,7 @@ public static class McpToolCatalog
                     type = "object",
                     properties = new
                     {
-                        status = new { type = "string", description = "Draft/Blocked/Queued/Planning/PlanReady/Running/Waiting/MergeQueued/Done/Failed/Cancelled" },
+                        status = new { type = "string", description = "Draft..Cancelled" },
                         activeOnly = new { type = "boolean" },
                         fromUtc = new { type = "string" },
                         toUtc = new { type = "string" },
@@ -458,7 +458,7 @@ public static class McpToolCatalog
                         title = new { type = "string" },
                         description = new { type = "string" },
                         parentTaskId = new { type = "integer" },
-                        priority = new { type = "integer", description = "0-1000" },
+                        priority = new { type = "integer" },
                         executionMode = new { type = "string", @enum = new[] { "AutoImplement", "PlanOnly", "Workflow" } },
                         workflowId = new { type = "string" },
                         workflowInputs = new { type = "object" },
@@ -468,15 +468,15 @@ public static class McpToolCatalog
                         tagIds = new { type = "array", items = new { type = "integer" } },
                         attachmentIds = new { type = "array", items = new { type = "string" } },
                         attachmentPaths = new { type = "array", items = new { type = "string" } },
-                        contextRefs = new { type = "array", items = new { type = "string" }, description = "代码锚点" },
-                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
-                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
-                        sharedContextContent = new { type = "string", description = "共享底稿" },
+                        contextRefs = new { type = "array", items = new { type = "string" } },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
+                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
+                        sharedContextContent = new { type = "string" },
                         publishImmediately = new { type = "boolean" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
                         verifyPreset = new { type = "string" },
-                        baseBranchOverride = new { type = "string", description = "可选覆盖本工单的基线分支（如 dev）" }
+                        baseBranchOverride = new { type = "string" }
                     }
                 }
             },
