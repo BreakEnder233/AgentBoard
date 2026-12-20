@@ -292,9 +292,13 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.DoesNotContain("暂未持久化自定义 inputs", appJs);
         Assert.DoesNotContain("WaitingVerify\"===t.status", appJs);
         Assert.DoesNotContain("t.status===\"WaitingVerify\"", appJs);
-        Assert.Contains("workflowLibraryModal", indexHtml);
+        Assert.DoesNotContain("workflowLibraryModal", indexHtml);
+        Assert.Contains("viewWorkflowsBtn", indexHtml);
         Assert.Contains("sessionLocalModal", indexHtml);
-        Assert.Contains("wfLibTrustCommandVerify", indexHtml);
+        Assert.Contains("wfStudioTrustCommandVerify", appJs);
+        Assert.Contains("agentboard.workflow.nodes.v1", appJs);
+        Assert.Contains("expectedSourceSha256", appJs);
+        Assert.Contains("wf-canvas-world", appJs);
         Assert.Contains("tagDefaultWorkflowId", indexHtml);
         Assert.Contains("board_workflow_approval", mcpAppHtml);
         Assert.Contains("wfApprovalNote", mcpAppHtml);
@@ -302,7 +306,11 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("workflowInputs", mcpAppHtml);
         Assert.Contains("KeepDependentsBlocked", mcpAppHtml);
         Assert.DoesNotContain("暂未持久化自定义 inputs", mcpAppHtml);
-        Assert.Contains("workflowLibraryModal", mcpAppHtml);
+        Assert.DoesNotContain("workflowLibraryModal", mcpAppHtml);
+        Assert.Contains("viewWorkflowsBtn", mcpAppHtml);
+        Assert.Contains("wfStudioTrustCommandVerify", mcpAppHtml);
+        Assert.Contains("agentboard.workflow.nodes.v1", mcpAppHtml);
+        Assert.Contains("expectedSourceSha256", mcpAppHtml);
         Assert.Contains("sessionLocalModal", mcpAppHtml);
         Assert.Contains("tagDefaultWorkflowId", mcpAppHtml);
         Assert.Equal("builtin:plan-review-implement", wfTask.WorkflowId);

@@ -18,6 +18,8 @@ import {
   loadWorkflowInputs,
   renderWorkflowOptionsHtml
 } from '../utils/workflowUi';
+import { buildDagFromPreview } from '../utils/dagLayout';
+import { createWorkflowDagCanvas, type WorkflowDagCanvasController } from './workflowDagCanvas';
 
 export interface SessionLocalDrawerController {
   open(presetWorkflowId?: string): Promise<void>;
@@ -77,6 +79,15 @@ export function createSessionLocalWorkflowDrawer(
   let launchCatalog: WorkflowLibrarySummary[] = [];
   let launchInputSpecs: WorkflowInputSpec[] = [];
   let launchSeq = 0;
+  let localRuntimeCanvas: WorkflowDagCanvasController | null = null;
+  let localWfViewMode: 'graph' | 'strip' = 'graph';
+
+  const destroyLocalCanvas = () => {
+    if (localRuntimeCanvas) {
+      localRuntimeCanvas.destroy();
+      localRuntimeCanvas = null;
+    }
+  };
 
   const getApprovalKey = (runId: string, detail?: WorkflowRunDetailPayload | null): string =>
     `${runId}:${detail?.run?.currentExecutionId || detail?.run?.currentStepId || ''}`;
@@ -219,12 +230,14 @@ export function createSessionLocalWorkflowDrawer(
       requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
       approvalErr,
       promptStep: currentPrompt?.stepId,
-      promptText: currentPrompt?.fullPrompt || currentPrompt?.prompt || ''
+      promptText: currentPrompt?.fullPrompt || currentPrompt?.prompt || '',
+      viewMode: localWfViewMode
     });
 
     if (detailHostEl.dataset.wfLocalSig === detailSig) {
       return;
     }
+    destroyLocalCanvas();
     detailHostEl.dataset.wfLocalSig = detailSig;
 
     let approvalCardHtml = '';
@@ -310,6 +323,9 @@ export function createSessionLocalWorkflowDrawer(
       `;
     }).join('');
 
+    const canRenderGraph = Boolean(preview?.preview?.nodes?.length);
+    const useGraphView = canRenderGraph && localWfViewMode === 'graph';
+
     detailHostEl.innerHTML = `
       <div class="wf-local-detail-head">
         <div>
@@ -324,7 +340,7 @@ export function createSessionLocalWorkflowDrawer(
           </div>
         </div>
         <div class="action-bar">
-          ${callbacks.onOpenLibrary ? '<button type="button" class="btn btn-xs" id="wfLocalViewTplBtn">查看模板图</button>' : ''}
+          ${callbacks.onOpenLibrary ? '<button type="button" class="btn btn-xs" id="wfLocalViewTplBtn">在工作流视图打开</button>' : ''}
           ${!run.isTerminal ? '<button type="button" class="btn btn-danger btn-xs" id="wfLocalCancelRunBtn">取消运行</button>' : ''}
         </div>
       </div>
@@ -336,9 +352,12 @@ export function createSessionLocalWorkflowDrawer(
       <div class="section">
         <div class="section-head">
           <h3>步骤进度</h3>
-          <div class="wf-loop-domains">${loopBadges || '<span class="text-faint">无循环迭代</span>'}</div>
+          <div class="action-bar" style="gap:6px;">
+            <div class="wf-loop-domains">${loopBadges || '<span class="text-faint">无循环迭代</span>'}</div>
+            ${canRenderGraph ? `<button type="button" class="btn btn-xs" id="wfLocalToggleGraphBtn">${useGraphView ? '精简条' : '图视图'}</button>` : ''}
+          </div>
         </div>
-        ${progressHtml}
+        ${useGraphView ? '<div id="wfLocalGraphHost"></div>' : progressHtml}
       </div>
 
       ${currentPrompt && !run.isTerminal ? `
@@ -358,6 +377,34 @@ export function createSessionLocalWorkflowDrawer(
         <div class="wf-exec-list">${execRowsHtml || '<div class="text-faint" style="font-size:11.5px;">暂无执行记录</div>'}</div>
       </div>
     `;
+
+    document.getElementById('wfLocalToggleGraphBtn')?.addEventListener('click', () => {
+      localWfViewMode = localWfViewMode === 'graph' ? 'strip' : 'graph';
+      delete detailHostEl.dataset.wfLocalSig;
+      renderDetail();
+    });
+
+    if (useGraphView && preview?.preview) {
+      const graphHost = document.getElementById('wfLocalGraphHost');
+      if (graphHost) {
+        localRuntimeCanvas = createWorkflowDagCanvas(graphHost, {
+          mode: 'runtime',
+          direction: 'LR',
+          readOnly: true
+        });
+        localRuntimeCanvas.render(buildDagFromPreview(preview.preview), {
+          direction: 'LR',
+          readOnly: true,
+          fitIfFirst: true,
+          runtimeOverlay: {
+            run,
+            executions,
+            currentPrompt,
+            isApprovalWait
+          }
+        });
+      }
+    }
 
     document.getElementById('wfLocalCopyIdBtn')?.addEventListener('click', () => {
       copyTextWithToast(run.runId, '已复制 session_local Run ID');
@@ -497,6 +544,7 @@ export function createSessionLocalWorkflowDrawer(
   };
 
   const close = () => {
+    destroyLocalCanvas();
     closeModal('sessionLocalModal');
   };
 
@@ -586,6 +634,7 @@ export function createSessionLocalWorkflowDrawer(
       }
     },
     resetCaches() {
+      destroyLocalCanvas();
       previewCache.clear();
       approvalCache.clear();
       approvalErrorMap.clear();

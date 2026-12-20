@@ -45,6 +45,8 @@ import {
 import type { DocViewerOpenOptions } from './docViewerModal';
 import { computeFallbackSubtaskProgress, renderSubtaskProgressBar } from './subtaskProgressBar';
 import { renderDetailMergeProgressSection, renderDetailTestProgressSection } from './testProgressBar';
+import { createWorkflowDagCanvas, type WorkflowDagCanvasController } from './workflowDagCanvas';
+import { buildDagFromPreview } from '../utils/dagLayout';
 import { openModal } from '../utils/modalManager';
 
 export interface DetailDrawerCallbacks {
@@ -80,6 +82,15 @@ const workflowApprovalError = new Map<string, string>();
 const workflowFetchInFlight = new Set<string>();
 const workflowApprovalDraftByRun = new Map<string, string>();
 const workflowRetryModeByTask = new Map<number, WorkflowRetryMode>();
+let detailRuntimeCanvas: WorkflowDagCanvasController | null = null;
+let detailWfViewMode: 'graph' | 'strip' = 'graph';
+
+function destroyDetailRuntimeCanvas(): void {
+  if (detailRuntimeCanvas) {
+    detailRuntimeCanvas.destroy();
+    detailRuntimeCanvas = null;
+  }
+}
 
 function getWorkflowApprovalCacheKey(runId: string, wfRun?: WorkflowRunDetailPayload): string {
   return `${runId}:${wfRun?.run?.currentExecutionId || wfRun?.run?.currentStepId || ''}`;
@@ -106,6 +117,7 @@ function clearWorkflowApprovalCacheForRun(runId: string): void {
 export function resetDetailDrawerState(): void {
   mountedTaskId = null;
   msgUploadingCount = 0;
+  destroyDetailRuntimeCanvas();
 }
 
 export function clearDetailDrawerCaches(): void {
@@ -1814,7 +1826,8 @@ function renderWorkflowDetailSlot(
     approvalStep: pendingApproval?.stepId,
     approvalNonce: pendingApproval?.approvalNonce || '',
     requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
-    approvalErr
+    approvalErr,
+    viewMode: detailWfViewMode
   });
 
   if (host.dataset.wfSig === sig) {
@@ -1826,6 +1839,7 @@ function renderWorkflowDetailSlot(
   if (prevNoteEl && runId) {
     workflowApprovalDraftByRun.set(runId, prevNoteEl.value);
   }
+  destroyDetailRuntimeCanvas();
   host.dataset.wfSig = sig;
 
   let approvalCardHtml = '';
@@ -1864,23 +1878,64 @@ function renderWorkflowDetailSlot(
 
   const totalExecuted = wfRun?.run?.totalStepsExecuted ?? 0;
   const runStatusText = wfRun?.run?.status || (task.workflowRunId ? '加载中…' : '待启动');
+  const canRenderGraph = Boolean(preview?.preview?.nodes?.length);
+  const useGraphView = canRenderGraph && detailWfViewMode === 'graph';
 
   host.innerHTML = `
     ${approvalCardHtml}
     <div class="section wf-panel-section">
       <div class="section-head">
         <h3>工作流执行进度</h3>
-        <span class="text-muted" style="font-size:11.5px;">
-          <code>${esc(task.workflowId || 'Workflow')}</code>
-          · 状态 <strong>${esc(runStatusText)}</strong>
-          · 步数 ${totalExecuted}/${maxSteps}
-          ${wfRun?.run?.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
-        </span>
+        <div class="action-bar" style="gap:6px;">
+          <span class="text-muted" style="font-size:11.5px;">
+            <code>${esc(task.workflowId || 'Workflow')}</code>
+            · 状态 <strong>${esc(runStatusText)}</strong>
+            · 步数 ${totalExecuted}/${maxSteps}
+            ${wfRun?.run?.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
+          </span>
+          ${canRenderGraph ? `<button type="button" class="btn btn-xs" id="actWfToggleViewMode" title="切换交互式运行态图与精简步骤条">${useGraphView ? '精简条' : '图视图'}</button>` : ''}
+        </div>
       </div>
-      ${renderWorkflowStepProgressHtml(task, wfRun, preview)}
+      ${useGraphView ? '<div id="detailWfGraphHost"></div>' : renderWorkflowStepProgressHtml(task, wfRun, preview)}
       ${renderWorkflowLoopRecordsHtml(wfRun, preview)}
     </div>
   `;
+
+  document.getElementById('actWfToggleViewMode')?.addEventListener('click', () => {
+    detailWfViewMode = detailWfViewMode === 'graph' ? 'strip' : 'graph';
+    delete host.dataset.wfSig;
+    renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+  });
+
+  if (useGraphView && preview?.preview) {
+    const graphHost = document.getElementById('detailWfGraphHost');
+    if (graphHost) {
+      detailRuntimeCanvas = createWorkflowDagCanvas(graphHost, {
+        mode: 'runtime',
+        direction: 'LR',
+        readOnly: true
+      });
+      detailRuntimeCanvas.render(buildDagFromPreview(preview.preview), {
+        direction: 'LR',
+        readOnly: true,
+        fitIfFirst: true,
+        runtimeOverlay: {
+          run: wfRun?.run,
+          executions: wfExecutions,
+          currentPrompt: wfRun?.currentPrompt,
+          isApprovalWait,
+          onOpenArtifact: (artifactPath) => {
+            callbacks.onOpenDocument({
+              taskId: task.id,
+              taskTitle: task.title,
+              relativePath: artifactPath,
+              mode: 'preview'
+            });
+          }
+        }
+      });
+    }
+  }
 
   if (isApprovalWait && runId) {
     const noteEl = document.getElementById('wfApprovalNote') as HTMLTextAreaElement | null;

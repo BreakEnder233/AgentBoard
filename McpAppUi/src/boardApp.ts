@@ -14,7 +14,6 @@ import { createTagManagerModal } from './components/tagManagerModal';
 import { createTaskModal } from './components/taskModal';
 import { createTestProfilerModal } from './components/testProfilerModal';
 import { createUpdateModal, formatVersionTag } from './components/updateModal';
-import { createWorkflowLibraryModal } from './components/workflowLibraryModal';
 import type { BoardTransport } from './transport';
 import type { BoardPayload, FilterState, TaskDetailPayload, TaskItem, TaskLedgerSummaryReport, TestRunRecord, TimelineRangePreset, TimelineReport } from './types';
 import { buildFilterParams, buildFlatTagTree, confirmAction, esc, formatMsDuration, showToast } from './utils';
@@ -32,8 +31,40 @@ import {
 } from './utils/theme';
 import { renderBoardView, scrollBoardToSection, unmountBoardView } from './views/boardView';
 import { renderTimelineView } from './views/timelineView';
+import { createWorkflowStudioView } from './views/workflowStudioView';
 
-type ActiveView = 'board' | 'timeline';
+type ActiveView = 'board' | 'timeline' | 'workflows';
+
+function parseLocationHashView(): { view?: ActiveView; ref?: string } {
+  try {
+    const raw = (window.location.hash || '').replace(/^#/, '');
+    if (!raw) return {};
+    const params = new URLSearchParams(raw);
+    const v = params.get('view');
+    const ref = params.get('ref') || undefined;
+    if (v === 'board' || v === 'timeline' || v === 'workflows') {
+      return { view: v, ref };
+    }
+  } catch {
+    // ignore sandboxed location hash restrictions
+  }
+  return {};
+}
+
+function updateLocationHashView(view: ActiveView, ref?: string | null): void {
+  try {
+    if (view === 'workflows') {
+      const next = ref ? `#view=workflows&ref=${encodeURIComponent(ref)}` : '#view=workflows';
+      if (window.location.hash !== next) {
+        window.history.replaceState(null, '', next);
+      }
+    } else if (window.location.hash.startsWith('#view=')) {
+      window.history.replaceState(null, '', `#view=${view}`);
+    }
+  } catch {
+    // ignore sandboxed history restrictions
+  }
+}
 
 export function mountBoardApp(transport: BoardTransport): void {
   initThemeSystem();
@@ -42,7 +73,10 @@ export function mountBoardApp(transport: BoardTransport): void {
   let timelineReport: TimelineReport | null = null;
   let ledgerReport: TaskLedgerSummaryReport | null = null;
   let selectedTaskId: number | null = null;
-  let activeView: ActiveView = 'board';
+  const initialHash = parseLocationHashView();
+  let activeView: ActiveView = initialHash.view || 'board';
+  let pendingWorkflowRef: string | null = initialHash.ref || null;
+  let workflowStudioMounted = false;
   let archivedSectionExpanded = false;
   const collapsedTaskIds = new Set<number>();
   const selectedTaskIds = new Set<number>();
@@ -344,18 +378,36 @@ export function mountBoardApp(transport: BoardTransport): void {
       }
     },
     onOpenLibrary: (wfId) => {
-      void workflowLibraryModal.open(wfId);
+      openWorkflowStudio(wfId);
     }
   });
 
-  const workflowLibraryModal = createWorkflowLibraryModal(transport, {
+  const workflowStudio = createWorkflowStudioView(transport, {
     onLibraryChanged: async () => {
       await refreshAll(false, true);
     },
     onStartSessionLocal: (wfId) => {
       void sessionLocalDrawer.open(wfId);
-    }
+    },
+    onSelectedRefChange: (ref) => {
+      if (activeView === 'workflows') {
+        updateLocationHashView('workflows', ref);
+      }
+    },
+    onOpenUserTierConfig: openUserTierConfig
   });
+
+  function openWorkflowStudio(ref?: string): void {
+    if (ref) pendingWorkflowRef = ref;
+    if (activeView !== 'workflows') {
+      activeView = 'workflows';
+      updateLocationHashView('workflows', ref || workflowStudio.getSelectedRef());
+      renderMainView();
+    } else if (ref) {
+      updateLocationHashView('workflows', ref);
+      void workflowStudio.openRef(ref);
+    }
+  }
 
   const popoverCallbacks = {
     onSelectTask: (taskId: number) => { void openDetail(taskId, false); },
@@ -621,8 +673,12 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     if (!hasActiveRepo(boardState)) {
       repoBadgeBtn.textContent = repos.length > 0 ? `选择仓库 (${repos.length}) ▾` : '+ 添加 / 新建仓库 ▾';
-      viewSwitchEl.classList.add('hidden');
+      // 零仓库模式下保持视图切换栏可见，允许直接进入工作流 Studio 编辑全局/内置流程与运行 session_local
+      viewSwitchEl.classList.remove('hidden');
       filterBarEl.classList.add('hidden');
+      document.getElementById('viewBoardBtn')!.classList.toggle('active', activeView === 'board');
+      document.getElementById('viewTimelineBtn')!.classList.toggle('active', activeView === 'timeline');
+      document.getElementById('viewWorkflowsBtn')!.classList.toggle('active', activeView === 'workflows');
       if (isUpdateReconnecting || systemLifecycleMode !== 'normal') {
         renderSystemAlertBar([]);
       } else {
@@ -650,7 +706,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     }
 
     viewSwitchEl.classList.remove('hidden');
-    filterBarEl.classList.remove('hidden');
+    filterBarEl.classList.toggle('hidden', activeView === 'workflows');
     document.getElementById('pauseDispatchBtn')!.classList.remove('hidden');
     document.getElementById('createBtn')!.classList.remove('hidden');
 
@@ -770,6 +826,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     document.getElementById('viewBoardBtn')!.classList.toggle('active', activeView === 'board');
     document.getElementById('viewTimelineBtn')!.classList.toggle('active', activeView === 'timeline');
+    document.getElementById('viewWorkflowsBtn')!.classList.toggle('active', activeView === 'workflows');
 
     renderSystemAlertBar(warningSchedules);
     renderBatchActionBar();
@@ -1114,6 +1171,27 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (!boardState) return;
     renderHeaderAndPopovers();
 
+    if (activeView === 'workflows') {
+      batchActionBarEl.classList.add('hidden');
+      unmountBoardView(mainEl);
+      const refToOpen = pendingWorkflowRef;
+      pendingWorkflowRef = null;
+      if (!workflowStudioMounted) {
+        workflowStudioMounted = true;
+        void workflowStudio.mount(mainEl, boardState, refToOpen);
+      } else {
+        workflowStudio.updateBoardState(boardState);
+        if (refToOpen) void workflowStudio.openRef(refToOpen);
+      }
+      tickLiveClock();
+      return;
+    }
+
+    if (workflowStudioMounted) {
+      workflowStudio.unmount();
+      workflowStudioMounted = false;
+    }
+
     if (!hasActiveRepo(boardState)) {
       batchActionBarEl.classList.add('hidden');
       unmountBoardView(mainEl);
@@ -1126,7 +1204,7 @@ export function mountBoardApp(transport: BoardTransport): void {
           await refreshAll(false, true);
         },
         onOpenWorkflowLibrary: () => {
-          void workflowLibraryModal.open();
+          openWorkflowStudio();
         },
         onOpenSessionLocal: () => {
           void sessionLocalDrawer.open();
@@ -1512,7 +1590,9 @@ export function mountBoardApp(transport: BoardTransport): void {
       if (selectedTaskId !== null && hasActiveRepo(boardState)) {
         await openDetail(selectedTaskId, true);
       }
-      void workflowLibraryModal.refreshIfOpen();
+      if (activeView === 'workflows' && workflowStudioMounted) {
+        void workflowStudio.refreshCatalogOnly();
+      }
       void sessionLocalDrawer.refreshIfOpen();
     } catch (err) {
       if (isUpdateReconnecting || systemLifecycleMode !== 'normal') return;
@@ -1611,7 +1691,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   createBtn.onclick = () => { closeAllPopovers(); if (hasActiveRepo(boardState)) taskModal.openCreate(boardState, null); };
   sessionLocalBtn.onclick = () => { closeAllPopovers(); void sessionLocalDrawer.open(); };
   archiveBoxBtn.onclick = () => { closeAllPopovers(); void jumpToArchivedSection(); };
-  document.getElementById('menuWorkflowLibraryBtn')!.onclick = () => { closeAllPopovers(); void workflowLibraryModal.open(); };
+  document.getElementById('menuWorkflowLibraryBtn')!.onclick = () => { closeAllPopovers(); openWorkflowStudio(); };
   document.getElementById('menuSessionWorkflowsBtn')!.onclick = () => { closeAllPopovers(); void sessionLocalDrawer.open(); };
   document.getElementById('menuRepoMgrBtn')!.onclick = () => { closeAllPopovers(); repoManagerModal.open(boardState, 'repos'); };
   document.getElementById('menuPerfPlanBtn')!.onclick = () => { closeAllPopovers(); void openPerformancePlanModal(); };
@@ -1669,6 +1749,7 @@ export function mountBoardApp(transport: BoardTransport): void {
   const switchView = (next: ActiveView) => {
     if (activeView === next) return;
     activeView = next;
+    updateLocationHashView(next, next === 'workflows' ? workflowStudio.getSelectedRef() : null);
     renderMainView();
     if (next === 'timeline') {
       void refreshAll(false, true);
@@ -1676,6 +1757,17 @@ export function mountBoardApp(transport: BoardTransport): void {
   };
   document.getElementById('viewBoardBtn')!.onclick = () => switchView('board');
   document.getElementById('viewTimelineBtn')!.onclick = () => switchView('timeline');
+  document.getElementById('viewWorkflowsBtn')!.onclick = () => switchView('workflows');
+
+  window.addEventListener('hashchange', () => {
+    const parsed = parseLocationHashView();
+    if (!parsed.view) return;
+    if (parsed.view === 'workflows') {
+      openWorkflowStudio(parsed.ref);
+    } else {
+      switchView(parsed.view);
+    }
+  });
 
   document.getElementById('pauseDispatchBtn')!.onclick = () => {
     if (!hasActiveRepo(boardState)) return;
@@ -1766,13 +1858,17 @@ export function mountBoardApp(transport: BoardTransport): void {
     if (isTyping || ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
     if (ev.key === '/') {
-      ev.preventDefault();
-      filterSearch.focus();
-      filterSearch.select();
+      if (activeView !== 'workflows') {
+        ev.preventDefault();
+        filterSearch.focus();
+        filterSearch.select();
+      }
     } else if (ev.key === '1') {
       switchView('board');
     } else if (ev.key === '2') {
       switchView('timeline');
+    } else if (ev.key === '3') {
+      switchView('workflows');
     }
   });
 

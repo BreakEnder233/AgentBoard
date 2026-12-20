@@ -42,15 +42,20 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  WorkflowDefinition,
   WorkflowDeletePayload,
   WorkflowItemPayload,
   WorkflowListPayload,
+  WorkflowParsePayload,
   WorkflowPendingApprovalPayload,
   WorkflowPreviewGraphPayload,
   WorkflowRetryMode,
   WorkflowRunDetailPayload,
   WorkflowRunListPayload,
   WorkflowSavePayload,
+  WorkflowSchemaDescription,
+  WorkflowSerializePayload,
+  WorkflowSkillListPayload,
   WorkflowValidatePayload
 } from './types';
 import { setHostThemeHint } from './utils/theme';
@@ -307,6 +312,14 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<WorkflowItemPayload>('board_manage_workflows', { action: 'get', workflowId });
   }
 
+  parseWorkflow(params: { yamlContent?: string; workflowId?: string; layer?: string; scope?: string }): Promise<WorkflowParsePayload> {
+    return this.callTool<WorkflowParsePayload>('board_manage_workflows', { action: 'parse', ...params });
+  }
+
+  serializeWorkflow(params: { definition: WorkflowDefinition; workflowId?: string; layer?: string; scope?: string }): Promise<WorkflowSerializePayload> {
+    return this.callTool<WorkflowSerializePayload>('board_manage_workflows', { action: 'serialize', ...params });
+  }
+
   validateWorkflow(input: string | { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowValidatePayload> {
     const payload = typeof input === 'string' ? { workflowId: input } : input;
     return this.callTool<WorkflowValidatePayload>('board_manage_workflows', { action: 'validate', ...payload });
@@ -316,12 +329,13 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<WorkflowPreviewGraphPayload>('board_manage_workflows', { action: 'preview_graph', ...params });
   }
 
-  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean }): Promise<WorkflowSavePayload> {
+  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean; expectedSourceSha256?: string }): Promise<WorkflowSavePayload> {
     return this.callTool<WorkflowSavePayload>('board_manage_workflows', {
       action: 'save',
       workflowId: payload.workflowId,
       yamlContent: payload.yamlContent,
-      scope: payload.scope
+      scope: payload.scope,
+      ...(payload.expectedSourceSha256 ? { expectedSourceSha256: payload.expectedSourceSha256 } : {})
     });
   }
 
@@ -331,6 +345,14 @@ export class McpBoardTransport implements BoardTransport {
       workflowId,
       ...(layer ? { layer } : {})
     });
+  }
+
+  listSkills(params: { layer?: string; includeShadowed?: boolean; tag?: string } = {}): Promise<WorkflowSkillListPayload> {
+    return this.callTool<WorkflowSkillListPayload>('board_manage_workflows', { action: 'list_skills', ...params });
+  }
+
+  getWorkflowSchema(): Promise<WorkflowSchemaDescription> {
+    return this.callTool<WorkflowSchemaDescription>('board_manage_workflows', { action: 'describe_schema' });
   }
 
   listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {

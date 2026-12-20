@@ -2259,7 +2259,7 @@
 }
 .wf-approval-title {
   font-weight: 600;
-  color: var(--warn-fg, #b45309);
+  color: var(--warn-fg);
   font-size: 13px;
 }
 .wf-approval-prompt {
@@ -2492,77 +2492,6 @@
   gap: 10px;
   flex-wrap: wrap;
 }
-.wf-lib-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.wf-lib-graph-summary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.wf-lib-meta-box {
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.wf-lib-meta-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-muted);
-}
-.wf-lib-chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.wf-lib-node-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 48vh;
-  overflow-y: auto;
-}
-.wf-lib-node-card {
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.wf-lib-node-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  font-size: 12px;
-}
-.wf-lib-node-edges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.wf-lib-edge-pill {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--surface);
-}
-.wf-lib-edge-pill.is-loop {
-  border-color: var(--warn, #f59e0b);
-}
-.wf-lib-edge-pill.is-term {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-}
-.wf-lib-code-pre,
 .wf-local-prompt-pre {
   margin: 0;
   padding: 10px;
@@ -2576,27 +2505,6 @@
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-}
-.wf-lib-yaml-editor {
-  width: 100%;
-  min-height: 260px;
-  resize: vertical;
-  padding: 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.45;
-}
-.wf-lib-save-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface);
 }
 @media (max-width: 780px) {
   .wf-lib-split {

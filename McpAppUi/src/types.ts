@@ -1243,6 +1243,157 @@ export interface WorkflowListPayload {
   workflows: WorkflowLibrarySummary[];
 }
 
+export interface WorkflowDefinitionInputSpec {
+  type?: string;
+  required?: boolean;
+  default?: string | null;
+  description?: string | null;
+}
+
+export interface WorkflowKnowledgeSpec {
+  enabled?: boolean | null;
+  sourceKind?: string | null;
+  maxItems?: number | null;
+  maxBytes?: number | null;
+  query?: string | null;
+}
+
+export interface WorkflowDefaultsSpec {
+  adapter?: string | null;
+  model?: string | null;
+  workspace?: string | null;
+  session?: string | null;
+  sessionLocalFallback?: string | null;
+  verifyPreset?: string | null;
+  skills?: string[];
+  knowledge?: WorkflowKnowledgeSpec | null;
+}
+
+export interface WorkflowArtifactSpec {
+  path: string;
+  required?: boolean;
+  role?: string | null;
+  description?: string | null;
+}
+
+export interface WorkflowCheckItemSpec {
+  kind: string;
+  description?: string | null;
+  artifactPath?: string | null;
+  pathScope?: string | null;
+  nonEmpty?: boolean | null;
+  minBytes?: number | null;
+  containsRegex?: string | null;
+  notContainsRegex?: string | null;
+  verdictField?: string | null;
+  passValues?: string[];
+  failValues?: string[];
+  maxBlockingFindings?: number | null;
+  againstStepId?: string | null;
+  requireCandidateMatch?: boolean | null;
+  verifyPreset?: string | null;
+  expression?: string | null;
+}
+
+export interface WorkflowCheckSpec {
+  artifactPath?: string | null;
+  verdictField?: string | null;
+  passValues?: string[];
+  failValues?: string[];
+  expression?: string | null;
+  requireCleanCandidate?: boolean;
+  requireCandidateMatch?: boolean;
+  match?: string | null;
+  checks?: WorkflowCheckItemSpec[];
+}
+
+export interface WorkflowExitConditionsSpec {
+  match?: string | null;
+  maxRejections?: number | null;
+  checks?: WorkflowCheckItemSpec[];
+}
+
+export interface WorkflowDecisionBranch {
+  name: string;
+  target: string;
+  role?: string;
+  countsTowardLoop?: boolean | null;
+  description?: string | null;
+}
+
+export interface WorkflowStepDefinition {
+  id: string;
+  title?: string | null;
+  kind: string;
+  description?: string | null;
+  when?: string | null;
+  maxIterations?: number | null;
+  onMaxIterations?: string | null;
+  workspace?: string | null;
+  session?: string | null;
+  sessionLocalFallback?: string | null;
+  adapter?: string | null;
+  model?: string | null;
+  prompt?: string | null;
+  promptFile?: string | null;
+  skills?: string[];
+  knowledge?: WorkflowKnowledgeSpec | null;
+  evidenceKind?: string | null;
+  governanceBridge?: string | null;
+  governanceBridgeEnabled?: string | null;
+  preserveProposedScopes?: boolean;
+  outputs?: WorkflowArtifactSpec[];
+  exitConditions?: WorkflowExitConditionsSpec | null;
+  next?: string | null;
+  artifactPaths?: string[];
+  onApprove?: string | null;
+  onReject?: string | null;
+  requireNoteOnReject?: boolean;
+  mode?: string | null;
+  verifyMode?: string | null;
+  verifyPreset?: string | null;
+  testTarget?: string | null;
+  filter?: string | null;
+  command?: string | null;
+  executable?: string | null;
+  args?: string[];
+  workingDirectory?: string | null;
+  timeoutSeconds?: number | null;
+  requireCleanCandidate?: boolean | null;
+  checkPreset?: string | null;
+  check?: WorkflowCheckSpec | null;
+  match?: string | null;
+  checks?: WorkflowCheckItemSpec[];
+  onPass?: string | null;
+  onFail?: string | null;
+  branches?: WorkflowDecisionBranch[];
+  deliverMode?: string | null;
+  publishMode?: string | null;
+  targetBranch?: string | null;
+  pushBranch?: boolean | null;
+  remoteBranch?: string | null;
+  summaryTemplate?: string | null;
+  walkthroughPath?: string | null;
+  onMergeFail?: string | null;
+  uses?: string | null;
+  with?: Record<string, string>;
+  exits?: Record<string, string>;
+}
+
+export interface WorkflowDefinition {
+  schemaVersion?: number;
+  id: string;
+  name?: string;
+  description?: string;
+  kind?: string;
+  entry: string;
+  maxTotalSteps?: number | null;
+  inputs?: Record<string, WorkflowDefinitionInputSpec>;
+  exits?: string[];
+  defaults?: WorkflowDefaultsSpec | null;
+  steps: WorkflowStepDefinition[];
+}
+
 export interface WorkflowItemPayload {
   canonicalRef: string;
   bareId: string;
@@ -1251,9 +1402,88 @@ export interface WorkflowItemPayload {
   sourceSha256: string;
   filePath?: string | null;
   yamlContent: string;
+  definition?: WorkflowDefinition | null;
+  hasComments?: boolean;
   valid: boolean;
   hasCommandVerify: boolean;
+  hasCheckPresetVerify?: boolean;
   diagnostics: WorkflowDiagnosticItem[];
+  preview?: WorkflowGraphPreview | null;
+}
+
+export interface WorkflowParsePayload {
+  valid: boolean;
+  definition?: WorkflowDefinition | null;
+  hasComments?: boolean;
+  hasCommandVerify: boolean;
+  hasCheckPresetVerify?: boolean;
+  sessionLocalCompatible: boolean;
+  diagnostics: WorkflowDiagnosticItem[];
+  sessionLocalDiagnostics: WorkflowDiagnosticItem[];
+  preview?: WorkflowGraphPreview | null;
+}
+
+export interface WorkflowSerializePayload {
+  valid: boolean;
+  yamlContent: string;
+  hasCommandVerify: boolean;
+  hasCheckPresetVerify?: boolean;
+  sessionLocalCompatible: boolean;
+  diagnostics: WorkflowDiagnosticItem[];
+  sessionLocalDiagnostics: WorkflowDiagnosticItem[];
+  preview?: WorkflowGraphPreview | null;
+}
+
+export interface WorkflowSkillSummary {
+  canonicalRef: string;
+  bareId: string;
+  layer: string;
+  discoverySource: string;
+  name: string;
+  description: string;
+  tags: string[];
+  contentSha256: string;
+  byteLength: number;
+  isReadOnly: boolean;
+  shadowedBy?: string | null;
+  filePath?: string | null;
+}
+
+export interface WorkflowSkillListPayload {
+  repoId?: string | null;
+  hasRepoLibrary: boolean;
+  globalSkillsRoot?: string;
+  repoSkillsRoot?: string | null;
+  skills: WorkflowSkillSummary[];
+}
+
+export interface WorkflowSchemaDescription {
+  schemaVersion: number;
+  repoId?: string | null;
+  limits: Record<string, number>;
+  stepKinds: Record<string, string>;
+  enums: Record<string, string[]>;
+  exitConditionPrimitives: Record<string, string>;
+  templateVariables: string[];
+  builtinTemplates: Array<{
+    ref: string;
+    kind: string;
+    name: string;
+    inputs: Record<string, string>;
+    exits: string[];
+  }>;
+  availableSkills: Array<{
+    ref: string;
+    name: string;
+    source: string;
+    tags: string[];
+    bytes: number;
+  }>;
+  totalAvailableSkills: number;
+  modelTiers: Record<string, { adapter?: string | null; model?: string | null }>;
+  availableAdapters: string[];
+  verifyPresets: string[];
+  checkPresets: Array<{ name: string; description?: string | null; timeoutSeconds?: number | null }>;
 }
 
 export interface WorkflowGraphPreviewNode {
@@ -1266,6 +1496,8 @@ export interface WorkflowGraphPreviewNode {
   session?: string;
   verifyMode?: string | null;
   deliverMode?: string | null;
+  publishMode?: string | null;
+  when?: string | null;
   maxIterations?: number | null;
   onMaxIterations?: string | null;
   localStepId?: string | null;
@@ -1410,11 +1642,17 @@ export interface WorkflowStepExecutionSummary {
   globalAttempt: number;
   loopIteration: number;
   status: string;
+  adapterName?: string | null;
+  model?: string | null;
   verdict?: string | null;
   nextStepId?: string | null;
   transitionEdgeKind?: string | null;
   summary?: string | null;
   artifactPath?: string | null;
+  advanceRejectionCount?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
   error?: string | null;
   startedAtUtc: string;
   endedAtUtc?: string | null;

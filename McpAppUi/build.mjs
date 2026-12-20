@@ -13,7 +13,8 @@ const STYLE_FILES = [
   'layout.css',
   'board.css',
   'components.css',
-  'timeline.css'
+  'timeline.css',
+  'workflowStudio.css'
 ];
 
 // 剔除 zod/v4 中除英文与索引外的多语言包，大幅缩减通过 MCP stdio 传输的单文件体积。
@@ -33,12 +34,20 @@ const stripUnusedZodLocalesPlugin = {
   }
 };
 
-const combinedCss = STYLE_FILES
+const rawCss = STYLE_FILES
   .map(name => fs.readFileSync(path.join(stylesDir, name), 'utf8'))
   .join('\n\n');
+const combinedCss = esbuild.transformSync(rawCss, {
+  loader: 'css',
+  minify: true,
+  charset: 'utf8'
+}).code;
 
-const rawTemplate = fs.readFileSync(templateFile, 'utf8');
-const template = rawTemplate.replace('<!-- INLINE_STYLE -->', () => `<style>\n${combinedCss}\n</style>`);
+const rawTemplate = fs.readFileSync(templateFile, 'utf8')
+  .replace(/<!--(?!\s*INLINE_(?:STYLE|SCRIPT)\s*-->)[\s\S]*?-->/g, '')
+  .replace(/>\s+</g, '><')
+  .trim();
+const template = rawTemplate.replace('<!-- INLINE_STYLE -->', () => `<style>${combinedCss}</style>`);
 
 fs.mkdirSync(wwwrootDir, { recursive: true });
 
@@ -49,6 +58,7 @@ const mcpBundle = await esbuild.build({
   format: 'iife',
   target: ['es2022'],
   minify: true,
+  charset: 'utf8',
   treeShaking: true,
   plugins: [stripUnusedZodLocalesPlugin],
   write: false
@@ -67,6 +77,7 @@ const webBundle = await esbuild.build({
   format: 'iife',
   target: ['es2022'],
   minify: true,
+  charset: 'utf8',
   treeShaking: true,
   write: false
 });

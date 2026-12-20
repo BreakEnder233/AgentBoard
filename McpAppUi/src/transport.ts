@@ -40,15 +40,20 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  WorkflowDefinition,
   WorkflowDeletePayload,
   WorkflowItemPayload,
   WorkflowListPayload,
+  WorkflowParsePayload,
   WorkflowPendingApprovalPayload,
   WorkflowPreviewGraphPayload,
   WorkflowRetryMode,
   WorkflowRunDetailPayload,
   WorkflowRunListPayload,
   WorkflowSavePayload,
+  WorkflowSchemaDescription,
+  WorkflowSerializePayload,
+  WorkflowSkillListPayload,
   WorkflowValidatePayload
 } from './types';
 
@@ -86,10 +91,14 @@ export interface BoardTransport {
   cancelTask(taskId: number, cascadePolicy: string, cleanupWorktree: boolean, reason?: string): Promise<unknown>;
   listWorkflows(params?: { layer?: string; kind?: string; includeShadowed?: boolean }): Promise<WorkflowListPayload>;
   getWorkflow(workflowId: string): Promise<WorkflowItemPayload>;
+  parseWorkflow(params: { yamlContent?: string; workflowId?: string; layer?: string; scope?: string }): Promise<WorkflowParsePayload>;
+  serializeWorkflow(params: { definition: WorkflowDefinition; workflowId?: string; layer?: string; scope?: string }): Promise<WorkflowSerializePayload>;
   validateWorkflow(input: string | { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowValidatePayload>;
   previewWorkflowGraph(params: { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowPreviewGraphPayload>;
-  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean }): Promise<WorkflowSavePayload>;
+  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean; expectedSourceSha256?: string }): Promise<WorkflowSavePayload>;
   deleteWorkflow(workflowId: string, layer?: 'global' | 'repo'): Promise<WorkflowDeletePayload>;
+  listSkills(params?: { layer?: string; includeShadowed?: boolean; tag?: string }): Promise<WorkflowSkillListPayload>;
+  getWorkflowSchema(): Promise<WorkflowSchemaDescription>;
   listWorkflowRuns(params?: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number }): Promise<WorkflowRunListPayload>;
   startSessionLocalWorkflow(payload: { workflowId: string; inputs?: Record<string, string>; sessionId?: string; adapterName?: string; model?: string }): Promise<{ succeeded: boolean; run?: import('./types').WorkflowRunSummary; currentPrompt?: import('./types').WorkflowCurrentPromptPayload | null }>;
   cancelSessionLocalWorkflow(runId: string, reason?: string): Promise<unknown>;
@@ -217,7 +226,15 @@ async function apiJson<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
   if (!response.ok) {
-    throw new Error((typeof data.error === 'string' && data.error) || `请求失败（HTTP ${response.status}）`);
+    const err = new Error((typeof data.error === 'string' && data.error) || `请求失败（HTTP ${response.status}）`) as Error & {
+      status?: number;
+      code?: string;
+      actualSourceSha256?: string;
+    };
+    err.status = response.status;
+    if (typeof data.code === 'string') err.code = data.code;
+    if (typeof data.actualSourceSha256 === 'string') err.actualSourceSha256 = data.actualSourceSha256;
+    throw err;
   }
   return data as T;
 }
@@ -402,6 +419,20 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<WorkflowItemPayload>(`/api/workflows/item${toQueryString({ ref: workflowId })}`);
   }
 
+  parseWorkflow(params: { yamlContent?: string; workflowId?: string; layer?: string; scope?: string }): Promise<WorkflowParsePayload> {
+    return apiJson<WorkflowParsePayload>('/api/workflows/parse', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  }
+
+  serializeWorkflow(params: { definition: WorkflowDefinition; workflowId?: string; layer?: string; scope?: string }): Promise<WorkflowSerializePayload> {
+    return apiJson<WorkflowSerializePayload>('/api/workflows/serialize', {
+      method: 'POST',
+      body: JSON.stringify(params)
+    });
+  }
+
   validateWorkflow(input: string | { workflowId?: string; yamlContent?: string; layer?: string; scope?: string }): Promise<WorkflowValidatePayload> {
     const body = typeof input === 'string' ? { workflowId: input } : input;
     return apiJson<WorkflowValidatePayload>('/api/workflows/validate', {
@@ -417,7 +448,7 @@ export class WebBoardTransport implements BoardTransport {
     });
   }
 
-  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean }): Promise<WorkflowSavePayload> {
+  saveWorkflow(payload: { workflowId: string; yamlContent: string; scope?: 'global' | 'repo'; trustCommandVerify?: boolean; expectedSourceSha256?: string }): Promise<WorkflowSavePayload> {
     return apiJson<WorkflowSavePayload>('/api/workflows/save', {
       method: 'POST',
       body: JSON.stringify(payload)
@@ -428,6 +459,14 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<WorkflowDeletePayload>(`/api/workflows/item${toQueryString({ ref: workflowId, layer })}`, {
       method: 'DELETE'
     });
+  }
+
+  listSkills(params: { layer?: string; includeShadowed?: boolean; tag?: string } = {}): Promise<WorkflowSkillListPayload> {
+    return apiJson<WorkflowSkillListPayload>(`/api/skills${toQueryString(params)}`);
+  }
+
+  getWorkflowSchema(): Promise<WorkflowSchemaDescription> {
+    return apiJson<WorkflowSchemaDescription>('/api/workflows/schema');
   }
 
   listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {

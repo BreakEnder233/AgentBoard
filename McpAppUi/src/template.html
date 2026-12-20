@@ -19,6 +19,7 @@
       <div class="view-switch" role="tablist">
         <button id="viewBoardBtn" class="view-btn active" title="看板视图 (快捷键 1)">看板</button>
         <button id="viewTimelineBtn" class="view-btn" title="时间与并行度 (快捷键 2)">时间线</button>
+        <button id="viewWorkflowsBtn" class="view-btn" title="工作流可视化编排 Studio (快捷键 3)">工作流</button>
       </div>
     </div>
 
@@ -994,99 +995,6 @@
         </div>
       </div>
       <div id="testProfilerBody" class="panel-body"></div>
-    </div>
-  </div>
-
-  <!-- 工作流流程库管理弹窗 -->
-  <div id="workflowLibraryModal" class="overlay hidden">
-    <div class="modal-card modal-card-wide wf-lib-modal-card">
-      <div class="panel-header">
-        <div>
-          <h2 style="margin:0;font-size:15px;">工作流流程库（Repo &gt; Global &gt; Builtin）</h2>
-          <div id="wfLibRootHint" class="text-muted" style="font-size:11px;margin-top:2px;"></div>
-        </div>
-        <div class="action-bar">
-          <button type="button" id="wfLibNewBtn" class="btn btn-primary btn-sm">+ 新建流程</button>
-          <button type="button" id="wfLibRefreshBtn" class="btn btn-sm">刷新</button>
-          <button type="button" id="closeWorkflowLibraryBtn" class="btn btn-sm">✕</button>
-        </div>
-      </div>
-      <div class="panel-body wf-lib-split">
-        <div class="wf-lib-sidebar">
-          <div class="wf-lib-filters">
-            <input id="wfLibSearch" type="text" placeholder="搜索 ID / 名称 / 描述..." />
-            <div class="field-row">
-              <select id="wfLibLayerFilter">
-                <option value="">全部层级</option>
-                <option value="Repo">仓库 (Repo)</option>
-                <option value="Global">全局 (Global)</option>
-                <option value="Builtin">内置 (Builtin)</option>
-              </select>
-              <select id="wfLibKindFilter">
-                <option value="">全部类型</option>
-                <option value="Workflow">主流程 (Workflow)</option>
-                <option value="Subflow">子流程 (Subflow)</option>
-              </select>
-            </div>
-            <label class="checkbox-inline" style="font-size:11.5px;">
-              <input id="wfLibIncludeShadowed" type="checkbox" checked />
-              <span>显示被高优先级遮蔽的同名流程</span>
-            </label>
-          </div>
-          <div id="wfLibList" class="wf-lib-list"></div>
-        </div>
-        <div class="wf-lib-inspector">
-          <div class="wf-lib-detail-head">
-            <div style="min-width:0;flex:1;">
-              <h3 id="wfLibDetailTitle" style="margin:0;font-size:14px;">请选择左侧工作流模板</h3>
-              <div id="wfLibDetailMeta" class="text-muted mono" style="font-size:11px;margin-top:2px;word-break:break-all;"></div>
-            </div>
-            <div id="wfLibDetailActions" class="action-bar"></div>
-          </div>
-          <div id="wfLibDetailDiag"></div>
-          <div class="view-switch" style="align-self:flex-start;">
-            <button type="button" class="view-btn active" data-wflib-tab="graph">展平步骤图</button>
-            <button type="button" class="view-btn" data-wflib-tab="mermaid">Mermaid 源码</button>
-            <button type="button" class="view-btn" data-wflib-tab="yaml">YAML 编辑 / 复制保存</button>
-          </div>
-          <div id="wfLibPaneGraph" class="wf-lib-pane"></div>
-          <div id="wfLibPaneMermaid" class="wf-lib-pane hidden">
-            <div class="action-bar" style="justify-content:flex-end;margin-bottom:6px;">
-              <button type="button" id="wfLibCopyMermaidBtn" class="btn btn-sm">复制 Mermaid 源码</button>
-            </div>
-            <pre id="wfLibMermaidCode" class="wf-lib-code-pre"></pre>
-          </div>
-          <div id="wfLibPaneYaml" class="wf-lib-pane hidden">
-            <textarea id="wfLibYamlEditor" class="wf-lib-yaml-editor mono" rows="16" spellcheck="false" placeholder="在此编写或修改工作流 YAML..."></textarea>
-            <div class="wf-lib-save-bar">
-              <div class="field-row">
-                <label class="field">
-                  <span>目标流程 ID (bareId)</span>
-                  <input id="wfLibSaveId" type="text" class="mono" placeholder="例如：my-review-flow" />
-                </label>
-                <label class="field">
-                  <span>保存目标库 (Scope)</span>
-                  <select id="wfLibSaveScope">
-                    <option value="global">全局库 (global:~/.agentboard/workflows)</option>
-                    <option value="repo">仓库库 (repo:.agentboard/workflows)</option>
-                  </select>
-                </label>
-              </div>
-              <div id="wfLibTrustWrap" class="banner banner-warn hidden" style="margin:0;">
-                <label class="checkbox-inline" style="font-size:12px;color:var(--text);">
-                  <input id="wfLibTrustCommandVerify" type="checkbox" />
-                  <span><strong>人工授信 verify(command)</strong>（允许保存含静态命令校验的工作流）</span>
-                </label>
-                <div id="wfLibTrustHint" class="text-muted" style="font-size:11px;margin-top:4px;"></div>
-              </div>
-              <div class="action-bar" style="justify-content:flex-end;">
-                <button type="button" id="wfLibValidateBtn" class="btn btn-sm">校验与预览</button>
-                <button type="button" id="wfLibSaveBtn" class="btn btn-primary btn-sm">保存到流程库</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
   </div>
 
