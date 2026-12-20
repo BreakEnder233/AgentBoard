@@ -11,21 +11,35 @@ namespace AgentBoard.Workflow.Dsl;
 /// </summary>
 public static class WorkflowYamlParser
 {
-    private static readonly IDeserializer Deserializer = new DeserializerBuilder()
-        .WithNamingConvention(CamelCaseNamingConvention.Instance)
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowKind>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowStepKind>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowWorkspaceMode>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowSessionMode>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowSessionLocalFallback>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowVerifyMode>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowDeliverMode>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowPublishMode>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowDecisionRole>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowEvidenceKind>())
-        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowGovernanceBridge>())
-        .WithDuplicateKeyChecking()
-        .Build();
+    internal static readonly IYamlTypeConverter[] EnumConverters =
+    [
+        new SnakeCaseEnumYamlConverter<WorkflowKind>(),
+        new SnakeCaseEnumYamlConverter<WorkflowStepKind>(),
+        new SnakeCaseEnumYamlConverter<WorkflowWorkspaceMode>(),
+        new SnakeCaseEnumYamlConverter<WorkflowSessionMode>(),
+        new SnakeCaseEnumYamlConverter<WorkflowSessionLocalFallback>(),
+        new SnakeCaseEnumYamlConverter<WorkflowVerifyMode>(),
+        new SnakeCaseEnumYamlConverter<WorkflowDeliverMode>(),
+        new SnakeCaseEnumYamlConverter<WorkflowPublishMode>(),
+        new SnakeCaseEnumYamlConverter<WorkflowDecisionRole>(),
+        new SnakeCaseEnumYamlConverter<WorkflowEvidenceKind>(),
+        new SnakeCaseEnumYamlConverter<WorkflowGovernanceBridge>()
+    ];
+
+    private static readonly IDeserializer Deserializer = BuildDeserializer();
+
+    private static IDeserializer BuildDeserializer()
+    {
+        DeserializerBuilder builder = new DeserializerBuilder()
+            .WithNamingConvention(CamelCaseNamingConvention.Instance)
+            .WithDuplicateKeyChecking();
+        foreach (IYamlTypeConverter converter in EnumConverters)
+        {
+            builder.WithTypeConverter(converter);
+        }
+
+        return builder.Build();
+    }
 
     public static WorkflowParseResult Parse(string yamlContent)
     {
@@ -218,84 +232,98 @@ public static class WorkflowYamlParser
         }
     }
 
-    private sealed class SnakeCaseEnumYamlConverter<TEnum> : IYamlTypeConverter where TEnum : struct, Enum
+}
+
+internal sealed class SnakeCaseEnumYamlConverter<TEnum> : IYamlTypeConverter where TEnum : struct, Enum
+{
+    private static readonly Dictionary<string, TEnum> Lookup = BuildLookup();
+
+    private static Dictionary<string, TEnum> BuildLookup()
     {
-        private readonly Dictionary<string, TEnum> _lookup;
-
-        public SnakeCaseEnumYamlConverter()
+        Dictionary<string, TEnum> map = new(StringComparer.OrdinalIgnoreCase);
+        foreach (TEnum value in Enum.GetValues<TEnum>())
         {
-            _lookup = new Dictionary<string, TEnum>(StringComparer.OrdinalIgnoreCase);
-            foreach (TEnum value in Enum.GetValues<TEnum>())
-            {
-                string name = value.ToString();
-                _lookup[name] = value;
-                _lookup[ToSnakeCase(name)] = value;
-                _lookup[ToKebabCase(name)] = value;
-            }
+            string name = value.ToString();
+            map[name] = value;
+            map[ToSnakeCase(name)] = value;
+            map[ToKebabCase(name)] = value;
         }
 
-        public bool Accepts(Type type)
+        return map;
+    }
+
+    public static bool TryParse(string? raw, out TEnum parsed)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
         {
-            return type == typeof(TEnum) || type == typeof(TEnum?);
+            parsed = default;
+            return false;
         }
 
-        public object? ReadYaml(IParser parser, Type type, ObjectDeserializer rootDeserializer)
+        return Lookup.TryGetValue(raw.Trim(), out parsed);
+    }
+
+    public bool Accepts(Type type)
+    {
+        return type == typeof(TEnum) || type == typeof(TEnum?);
+    }
+
+    public object? ReadYaml(IParser parser, Type type, ObjectDeserializer rootDeserializer)
+    {
+        Scalar scalar = parser.Consume<Scalar>();
+        if (string.IsNullOrWhiteSpace(scalar.Value))
         {
-            Scalar scalar = parser.Consume<Scalar>();
-            if (string.IsNullOrWhiteSpace(scalar.Value))
+            if (type == typeof(TEnum?))
             {
-                if (type == typeof(TEnum?))
-                {
-                    return null;
-                }
-
-                throw new YamlException(scalar.Start, scalar.End, $"枚举类型 {typeof(TEnum).Name} 的值不能为空。");
-            }
-
-            if (_lookup.TryGetValue(scalar.Value.Trim(), out TEnum parsed))
-            {
-                return parsed;
-            }
-
-            string allowed = string.Join(", ", Enum.GetValues<TEnum>().Select(v => ToSnakeCase(v.ToString())));
-            throw new YamlException(
-                scalar.Start,
-                scalar.End,
-                $"无效的 {typeof(TEnum).Name} 值 '{scalar.Value}'，允许值：{allowed}。");
-        }
-
-        public void WriteYaml(IEmitter emitter, object? value, Type type, ObjectSerializer serializer)
-        {
-            if (value is null)
-            {
-                emitter.Emit(new Scalar(string.Empty));
-                return;
+                return null;
             }
 
-            emitter.Emit(new Scalar(ToSnakeCase(value.ToString() ?? string.Empty)));
+            throw new YamlException(scalar.Start, scalar.End, $"枚举类型 {typeof(TEnum).Name} 的值不能为空。");
         }
 
-        private static string ToSnakeCase(string pascal)
+        if (Lookup.TryGetValue(scalar.Value.Trim(), out TEnum parsed))
         {
-            StringBuilder sb = new(pascal.Length + 4);
-            for (int i = 0; i < pascal.Length; i++)
-            {
-                char ch = pascal[i];
-                if (char.IsUpper(ch) && i > 0)
-                {
-                    sb.Append('_');
-                }
+            return parsed;
+        }
 
-                sb.Append(char.ToLowerInvariant(ch));
+        string allowed = string.Join(", ", Enum.GetValues<TEnum>().Select(v => ToSnakeCase(v.ToString())));
+        throw new YamlException(
+            scalar.Start,
+            scalar.End,
+            $"无效的 {typeof(TEnum).Name} 值 '{scalar.Value}'，允许值：{allowed}。");
+    }
+
+    public void WriteYaml(IEmitter emitter, object? value, Type type, ObjectSerializer serializer)
+    {
+        if (value is null)
+        {
+            emitter.Emit(new Scalar(string.Empty));
+            return;
+        }
+
+        emitter.Emit(new Scalar(ToSnakeCase(value.ToString() ?? string.Empty)));
+    }
+
+    internal static string ToSnakeCase(string pascal)
+    {
+        StringBuilder sb = new(pascal.Length + 4);
+        for (int i = 0; i < pascal.Length; i++)
+        {
+            char ch = pascal[i];
+            if (char.IsUpper(ch) && i > 0)
+            {
+                sb.Append('_');
             }
 
-            return sb.ToString();
+            sb.Append(char.ToLowerInvariant(ch));
         }
 
-        private static string ToKebabCase(string pascal)
-        {
-            return ToSnakeCase(pascal).Replace('_', '-');
-        }
+        return sb.ToString();
+    }
+
+    internal static string ToKebabCase(string pascal)
+    {
+        return ToSnakeCase(pascal).Replace('_', '-');
     }
 }
 

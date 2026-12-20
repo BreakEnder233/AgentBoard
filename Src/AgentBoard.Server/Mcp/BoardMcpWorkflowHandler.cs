@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -24,12 +25,31 @@ public interface ITaskBoundWorkflowRunRouter
         CancellationToken cancellationToken);
 }
 
+public sealed class WorkflowConflictException : InvalidOperationException
+{
+    public string ExpectedSourceSha256 { get; }
+    public string ActualSourceSha256 { get; }
+
+    public WorkflowConflictException(string expectedSourceSha256, string actualSourceSha256, string message)
+        : base($"[WORKFLOW_CONFLICT] {message}")
+    {
+        ExpectedSourceSha256 = expectedSourceSha256;
+        ActualSourceSha256 = actualSourceSha256;
+    }
+}
+
 /// <summary>
 /// 处理 board_manage_workflows 与 board_workflow_run 两个全局/多仓兼容 MCP 工具。
 /// </summary>
 public sealed class BoardMcpWorkflowHandler
 {
     public const string TaskBoundRunIdPrefix = "wft_";
+
+    private static readonly JsonSerializerOptions DefinitionJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new FlexibleSnakeCaseEnumConverterFactory() }
+    };
 
     private readonly BoardRepositoryManager _repoManager;
     private readonly SessionLocalWorkflowService _sessionLocalService;
@@ -68,6 +88,8 @@ public sealed class BoardMcpWorkflowHandler
             "list" => HandleListWorkflows(args, ctx),
             "get" => HandleGetWorkflow(args, ctx),
             "validate" => HandleValidateWorkflow(args, ctx),
+            "parse" => HandleParseWorkflow(args, ctx),
+            "serialize" => HandleSerializeWorkflow(args, ctx),
             "preview_graph" => HandlePreviewGraph(args, ctx),
             "export_trace" => HandleExportTrace(args, repoSelector),
             "delete" => HandleDeleteWorkflow(args, repoSelector, ctx),
@@ -75,7 +97,7 @@ public sealed class BoardMcpWorkflowHandler
             "describe_schema" => DescribeSchemaInternal(ctx),
             "simulate" => HandleSimulateWorkflow(args, ctx),
             "analytics" => HandleAnalytics(args, ctx),
-            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics）。")
+            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / parse / serialize / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics）。")
         };
 
         return result;
@@ -353,7 +375,8 @@ public sealed class BoardMcpWorkflowHandler
         long? taskId,
         string? repoSelector,
         bool rejectCommandVerify,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? expectedSourceSha256 = null)
     {
         if (string.IsNullOrWhiteSpace(workflowId))
         {
@@ -444,6 +467,57 @@ public sealed class BoardMcpWorkflowHandler
         }
 
         WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        if (!string.IsNullOrWhiteSpace(expectedSourceSha256))
+        {
+            WorkflowSourceLayer targetLayer = scope == WorkflowSaveScope.Global
+                ? WorkflowSourceLayer.Global
+                : WorkflowSourceLayer.Repo;
+            if (explicitLayer.HasValue && explicitLayer.Value != targetLayer)
+            {
+                throw new InvalidOperationException(
+                    $"[SCOPE_PREFIX_MISMATCH] 显式前缀 '{explicitLayer.Value}' 与保存范围 '{scope}' 不匹配。");
+            }
+
+            string? targetRoot = scope switch
+            {
+                WorkflowSaveScope.Global => library.GlobalWorkflowsRoot,
+                WorkflowSaveScope.Repo => library.RepoWorkflowsRoot,
+                WorkflowSaveScope.TaskWorktree => string.IsNullOrWhiteSpace(worktreeRoot)
+                    ? null
+                    : Path.Combine(Path.GetFullPath(worktreeRoot), ".agentboard", "workflows"),
+                _ => null
+            };
+
+            WorkflowCompileResult precheck = library.ValidateYaml(yamlContent, bareId, targetLayer, targetRoot);
+            if (!precheck.Succeeded || precheck.Graph is null)
+            {
+                throw new InvalidOperationException(FormatDiagnostics(precheck.Diagnostics));
+            }
+
+            if (rejectCommandVerify && precheck.Graph.HasCommandVerify)
+            {
+                throw new InvalidOperationException(
+                    "[COMMAND_VERIFY_SAVE_FORBIDDEN] 当前保存策略禁止写入包含 verify(mode: command) 的工作流定义。");
+            }
+
+            WorkflowLibraryStore checkStore = scope == WorkflowSaveScope.TaskWorktree
+                ? new WorkflowLibraryStore(library.GlobalWorkflowsRoot, worktreeRoot)
+                : library;
+            string targetRef = $"{(targetLayer == WorkflowSourceLayer.Global ? "global" : "repo")}:{bareId}";
+            if (checkStore.TryGet(targetRef, out WorkflowSourceDocument? existingDoc, out _)
+                && existingDoc is not null)
+            {
+                string expected = expectedSourceSha256.Trim();
+                if (!string.Equals(existingDoc.SourceSha256, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new WorkflowConflictException(
+                        expected,
+                        existingDoc.SourceSha256,
+                        $"工作流 '{targetRef}' 已被并发修改（当前 SHA-256：{existingDoc.SourceSha256}，预期：{expected}），请刷新后重试。");
+                }
+            }
+        }
+
         WorkflowSaveResult saveResult = library.Save(
             workflowId,
             yamlContent,
@@ -553,13 +627,28 @@ public sealed class BoardMcpWorkflowHandler
     private object HandleGetWorkflow(JsonElement args, BoardRepositoryContext? ctx)
     {
         string workflowId = McpJsonArgReader.RequireString(args, "workflowId").Trim();
+        return GetWorkflowItemInternal(workflowId, ctx);
+    }
+
+    internal object GetWorkflowItemInternal(string workflowRef, string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return GetWorkflowItemInternal(workflowRef, ctx);
+    }
+
+    internal object GetWorkflowItemInternal(string workflowRef, BoardRepositoryContext? ctx)
+    {
         WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
-        if (!library.TryGet(workflowId, out WorkflowSourceDocument? doc, out string? error) || doc is null)
+        if (!library.TryGet(workflowRef, out WorkflowSourceDocument? doc, out string? error) || doc is null)
         {
-            throw new KeyNotFoundException(error ?? $"未找到工作流 '{workflowId}'。");
+            throw new KeyNotFoundException(error ?? $"未找到工作流 '{workflowRef}'。");
         }
 
+        WorkflowParseResult parsed = WorkflowYamlParser.Parse(doc.YamlContent);
         WorkflowCompileResult compiled = library.LoadAndCompile(doc.CanonicalRef);
+        bool hasComments = WorkflowYamlSerializer.HasYamlComments(doc.YamlContent);
+        WorkflowGraphPreview? preview = compiled.Graph?.BuildPreview();
+
         return new
         {
             canonicalRef = doc.CanonicalRef,
@@ -569,16 +658,160 @@ public sealed class BoardMcpWorkflowHandler
             sourceSha256 = doc.SourceSha256,
             filePath = doc.FilePath,
             yamlContent = doc.YamlContent,
+            definition = parsed.Succeeded ? parsed.Definition : null,
+            hasComments,
             valid = compiled.Succeeded,
-            hasCommandVerify = compiled.Graph?.HasCommandVerify ?? false,
-            hasCheckPresetVerify = compiled.Graph?.HasCheckPresetVerify ?? false,
-            diagnostics = compiled.Diagnostics
+            hasCommandVerify = compiled.Graph?.HasCommandVerify ?? HasCommandVerifyInDefinition(parsed.Definition),
+            hasCheckPresetVerify = compiled.Graph?.HasCheckPresetVerify ?? HasCheckPresetVerifyInDefinition(parsed.Definition),
+            diagnostics = compiled.Diagnostics,
+            preview
+        };
+    }
+
+    private object HandleParseWorkflow(JsonElement args, BoardRepositoryContext? ctx)
+    {
+        string? yamlContent = McpJsonArgReader.GetString(args, "yamlContent");
+        string? workflowId = McpJsonArgReader.GetString(args, "workflowId");
+        string? rawLayer = McpJsonArgReader.GetString(args, "layer") ?? McpJsonArgReader.GetString(args, "scope");
+        return ParseWorkflowInternal(yamlContent, workflowId, rawLayer, ctx);
+    }
+
+    internal object ParseWorkflowInternal(
+        string? yamlContent,
+        string? workflowId,
+        string? rawLayer,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return ParseWorkflowInternal(yamlContent, workflowId, rawLayer, ctx);
+    }
+
+    internal object ParseWorkflowInternal(
+        string? yamlContent,
+        string? workflowId,
+        string? rawLayer,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        string effectiveYaml = yamlContent ?? string.Empty;
+        bool hasComments = WorkflowYamlSerializer.HasYamlComments(effectiveYaml);
+        WorkflowParseResult parsed = WorkflowYamlParser.Parse(effectiveYaml);
+
+        WorkflowCompileResult compileResult;
+        if (!parsed.Succeeded)
+        {
+            compileResult = new WorkflowCompileResult(
+                false,
+                null,
+                parsed.Error is not null
+                    ? [parsed.Error]
+                    : [new WorkflowDiagnostic("YAML_PARSE_ERROR", "工作流 YAML 解析失败。")]);
+        }
+        else if (!TryResolveValidationTarget(
+            workflowId,
+            rawLayer,
+            fallbackBareId: WorkflowLimits.IsValidBareWorkflowId(parsed.Definition?.Id) ? parsed.Definition!.Id : "inline",
+            out string bareId,
+            out WorkflowSourceLayer targetLayer,
+            out WorkflowDiagnostic? idError))
+        {
+            compileResult = new WorkflowCompileResult(false, null, [idError!]);
+        }
+        else
+        {
+            compileResult = library.ValidateYaml(effectiveYaml, bareId, targetLayer);
+        }
+
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compileResult);
+        return new
+        {
+            valid = compileResult.Succeeded,
+            definition = parsed.Succeeded ? parsed.Definition : null,
+            hasComments,
+            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? HasCommandVerifyInDefinition(parsed.Definition),
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? HasCheckPresetVerifyInDefinition(parsed.Definition),
+            sessionLocalCompatible,
+            diagnostics = compileResult.Diagnostics,
+            sessionLocalDiagnostics,
+            preview = compileResult.Graph?.BuildPreview()
+        };
+    }
+
+    private object HandleSerializeWorkflow(JsonElement args, BoardRepositoryContext? ctx)
+    {
+        if (!args.TryGetProperty("definition", out JsonElement definitionElement) || definitionElement.ValueKind != JsonValueKind.Object)
+        {
+            throw new ArgumentException("缺少必填对象参数：definition");
+        }
+
+        string? workflowId = McpJsonArgReader.GetString(args, "workflowId");
+        string? rawLayer = McpJsonArgReader.GetString(args, "layer") ?? McpJsonArgReader.GetString(args, "scope");
+        return SerializeWorkflowInternal(definitionElement, workflowId, rawLayer, ctx);
+    }
+
+    internal object SerializeWorkflowInternal(
+        JsonElement definitionElement,
+        string? workflowId,
+        string? rawLayer,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return SerializeWorkflowInternal(definitionElement, workflowId, rawLayer, ctx);
+    }
+
+    internal object SerializeWorkflowInternal(
+        JsonElement definitionElement,
+        string? workflowId,
+        string? rawLayer,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowDefinition definition = ParseWorkflowDefinitionFromJson(definitionElement);
+        string yamlContent = WorkflowYamlSerializer.Serialize(definition);
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        WorkflowCompileResult compileResult = TryResolveValidationTarget(
+            workflowId,
+            rawLayer,
+            fallbackBareId: WorkflowLimits.IsValidBareWorkflowId(definition.Id) ? definition.Id.Trim() : "inline",
+            out string bareId,
+            out WorkflowSourceLayer targetLayer,
+            out WorkflowDiagnostic? idError)
+            ? library.ValidateYaml(yamlContent, bareId, targetLayer)
+            : new WorkflowCompileResult(false, null, [idError!]);
+
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compileResult);
+        return new
+        {
+            valid = compileResult.Succeeded,
+            yamlContent,
+            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? HasCommandVerifyInDefinition(definition),
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? HasCheckPresetVerifyInDefinition(definition),
+            sessionLocalCompatible,
+            diagnostics = compileResult.Diagnostics,
+            sessionLocalDiagnostics,
+            preview = compileResult.Graph?.BuildPreview()
         };
     }
 
     private object HandleValidateWorkflow(JsonElement args, BoardRepositoryContext? ctx)
     {
         WorkflowCompileResult compileResult = CompileFromArgs(args, ctx);
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compileResult);
+
+        return new
+        {
+            valid = compileResult.Succeeded,
+            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? false,
+            sessionLocalCompatible,
+            diagnostics = compileResult.Diagnostics,
+            sessionLocalDiagnostics,
+            preview = compileResult.Graph?.BuildPreview()
+        };
+    }
+
+    internal static (List<WorkflowDiagnostic> Diagnostics, bool Compatible) EvaluateSessionLocalDiagnostics(WorkflowCompileResult compileResult)
+    {
         List<WorkflowDiagnostic> sessionLocalDiagnostics = [];
         if (compileResult.Succeeded && compileResult.Graph is not null)
         {
@@ -597,16 +830,60 @@ public sealed class BoardMcpWorkflowHandler
             && compileResult.Graph is not null
             && !sessionLocalDiagnostics.Any(d => !d.IsWarning);
 
-        return new
+        return (sessionLocalDiagnostics, sessionLocalCompatible);
+    }
+
+    private static bool TryResolveValidationTarget(
+        string? workflowId,
+        string? rawLayer,
+        string fallbackBareId,
+        out string bareId,
+        out WorkflowSourceLayer targetLayer,
+        out WorkflowDiagnostic? errorDiagnostic)
+    {
+        bareId = fallbackBareId;
+        targetLayer = ParseSourceLayerOptional(rawLayer) ?? WorkflowSourceLayer.Global;
+        errorDiagnostic = null;
+
+        if (string.IsNullOrWhiteSpace(workflowId))
         {
-            valid = compileResult.Succeeded,
-            hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
-            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? false,
-            sessionLocalCompatible,
-            diagnostics = compileResult.Diagnostics,
-            sessionLocalDiagnostics,
-            preview = compileResult.Graph?.BuildPreview()
-        };
+            return true;
+        }
+
+        if (!WorkflowLibraryStore.TryParseWorkflowRef(
+                workflowId,
+                out WorkflowSourceLayer? explicitLayer,
+                out string parsedBareId,
+                out string? parseError))
+        {
+            errorDiagnostic = new WorkflowDiagnostic("INVALID_WORKFLOW_ID", parseError ?? "无效的工作流 ID。");
+            return false;
+        }
+
+        bareId = parsedBareId;
+        if (explicitLayer.HasValue)
+        {
+            targetLayer = explicitLayer.Value;
+        }
+
+        return true;
+    }
+
+    private static bool HasCommandVerifyInDefinition(WorkflowDefinition? definition)
+    {
+        return definition?.Steps.Any(s =>
+            s.Kind == WorkflowStepKind.Verify
+            && (s.VerifyMode == WorkflowVerifyMode.Command
+                || string.Equals(s.Mode?.Trim(), "command", StringComparison.OrdinalIgnoreCase))) ?? false;
+    }
+
+    private static bool HasCheckPresetVerifyInDefinition(WorkflowDefinition? definition)
+    {
+        return definition?.Steps.Any(s =>
+            s.Kind == WorkflowStepKind.Verify
+            && (s.VerifyMode == WorkflowVerifyMode.CheckPreset
+                || string.Equals(s.Mode?.Trim(), "check_preset", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s.Mode?.Trim(), "checkpreset", StringComparison.OrdinalIgnoreCase))) ?? false;
     }
 
     private object HandlePreviewGraph(JsonElement args, BoardRepositoryContext? ctx)
@@ -1172,6 +1449,7 @@ public sealed class BoardMcpWorkflowHandler
         string yamlContent = McpJsonArgReader.RequireString(args, "yamlContent");
         string? rawScope = McpJsonArgReader.GetString(args, "scope") ?? McpJsonArgReader.GetString(args, "layer");
         long? taskId = McpJsonArgReader.GetLong(args, "taskId");
+        string? expectedSourceSha256 = McpJsonArgReader.GetString(args, "expectedSourceSha256");
 
         return SaveWorkflowInternalAsync(
             workflowId,
@@ -1180,7 +1458,8 @@ public sealed class BoardMcpWorkflowHandler
             taskId,
             repoSelector ?? ctx?.RepoId,
             rejectCommandVerify,
-            cancellationToken);
+            cancellationToken,
+            expectedSourceSha256);
     }
 
     private object HandleDeleteWorkflow(JsonElement args, string? repoSelector, BoardRepositoryContext? ctx)
@@ -1799,5 +2078,142 @@ public sealed class BoardMcpWorkflowHandler
         }
 
         return dict;
+    }
+
+    internal static WorkflowDefinition ParseWorkflowDefinitionFromJson(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            throw new ArgumentException("definition 必须是有效的 JSON 对象。");
+        }
+
+        WorkflowDefinition? definition;
+        try
+        {
+            definition = element.Deserialize<WorkflowDefinition>(DefinitionJsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException($"definition JSON 反序列化失败：{ex.Message}", ex);
+        }
+
+        if (definition is null)
+        {
+            throw new ArgumentException("definition 不能为空。");
+        }
+
+        definition.Inputs ??= new Dictionary<string, WorkflowInputSpec>(StringComparer.Ordinal);
+        definition.Exits ??= [];
+        definition.Steps ??= [];
+        if (definition.Defaults is not null)
+        {
+            definition.Defaults.Skills ??= [];
+        }
+
+        foreach (WorkflowStepDefinition step in definition.Steps)
+        {
+            step.Skills ??= [];
+            step.Outputs ??= [];
+            step.ArtifactPaths ??= [];
+            step.Args ??= [];
+            step.Checks ??= [];
+            step.Branches ??= [];
+            step.With ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            step.Exits ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            if (step.Check is not null)
+            {
+                step.Check.PassValues ??= [];
+                step.Check.FailValues ??= [];
+                step.Check.Checks ??= [];
+            }
+
+            if (step.ExitConditions is not null)
+            {
+                step.ExitConditions.Checks ??= [];
+            }
+        }
+
+        return definition;
+    }
+
+    private sealed class FlexibleSnakeCaseEnumConverterFactory : JsonConverterFactory
+    {
+        public override bool CanConvert(Type typeToConvert)
+        {
+            Type effective = Nullable.GetUnderlyingType(typeToConvert) ?? typeToConvert;
+            return effective.IsEnum;
+        }
+
+        public override JsonConverter CreateConverter(Type typeToConvert, JsonSerializerOptions options)
+        {
+            Type? underlying = Nullable.GetUnderlyingType(typeToConvert);
+            Type enumType = underlying ?? typeToConvert;
+            Type converterType = underlying is not null
+                ? typeof(NullableFlexibleEnumConverter<>).MakeGenericType(enumType)
+                : typeof(FlexibleEnumConverter<>).MakeGenericType(enumType);
+            return (JsonConverter)Activator.CreateInstance(converterType)!;
+        }
+
+        private static TEnum ParseEnum<TEnum>(ref Utf8JsonReader reader) where TEnum : struct, Enum
+        {
+            if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out int numVal) && Enum.IsDefined(typeof(TEnum), numVal))
+            {
+                return (TEnum)Enum.ToObject(typeof(TEnum), numVal);
+            }
+
+            if (reader.TokenType != JsonTokenType.String)
+            {
+                throw new JsonException($"枚举 {typeof(TEnum).Name} 需要字符串值。");
+            }
+
+            string raw = reader.GetString()?.Trim() ?? string.Empty;
+            string compact = raw.Replace("_", string.Empty, StringComparison.Ordinal)
+                .Replace("-", string.Empty, StringComparison.Ordinal);
+            if (Enum.TryParse(compact, ignoreCase: true, out TEnum parsed))
+            {
+                return parsed;
+            }
+
+            throw new JsonException($"无效的 {typeof(TEnum).Name} 枚举值 '{raw}'。");
+        }
+
+        private sealed class FlexibleEnumConverter<TEnum> : JsonConverter<TEnum> where TEnum : struct, Enum
+        {
+            public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+                => ParseEnum<TEnum>(ref reader);
+
+            public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
+                => writer.WriteStringValue(value.ToString());
+        }
+
+        private sealed class NullableFlexibleEnumConverter<TEnum> : JsonConverter<TEnum?> where TEnum : struct, Enum
+        {
+            public override TEnum? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            {
+                if (reader.TokenType == JsonTokenType.Null)
+                {
+                    return null;
+                }
+
+                if (reader.TokenType == JsonTokenType.String && string.IsNullOrWhiteSpace(reader.GetString()))
+                {
+                    return null;
+                }
+
+                return ParseEnum<TEnum>(ref reader);
+            }
+
+            public override void Write(Utf8JsonWriter writer, TEnum? value, JsonSerializerOptions options)
+            {
+                if (value.HasValue)
+                {
+                    writer.WriteStringValue(value.Value.ToString());
+                }
+                else
+                {
+                    writer.WriteNullValue();
+                }
+            }
+        }
     }
 }

@@ -1163,9 +1163,11 @@ public static class McpToolCatalog
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "list", "get", "validate", "save", "delete", "preview_graph", "export_trace", "list_skills", "describe_schema", "simulate", "analytics" } },
+                        action = new { type = "string", @enum = new[] { "list", "get", "validate", "parse", "serialize", "save", "delete", "preview_graph", "export_trace", "list_skills", "describe_schema", "simulate", "analytics" } },
                         workflowId = new { type = "string" },
                         yamlContent = new { type = "string" },
+                        definition = new { type = "object" },
+                        expectedSourceSha256 = new { type = "string" },
                         layer = new { type = "string", @enum = new[] { "builtin", "global", "repo", "user" } },
                         kind = new { type = "string", @enum = new[] { "workflow", "subflow" } },
                         scope = new { type = "string", @enum = new[] { "global", "repo", "task_worktree" } },

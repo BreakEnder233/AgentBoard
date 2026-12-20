@@ -26,6 +26,22 @@ public sealed class ValidateWorkflowApiRequest
     public string? Scope { get; set; }
 }
 
+public sealed class ParseWorkflowApiRequest
+{
+    public string? YamlContent { get; set; }
+    public string? WorkflowId { get; set; }
+    public string? Layer { get; set; }
+    public string? Scope { get; set; }
+}
+
+public sealed class SerializeWorkflowApiRequest
+{
+    public JsonElement? Definition { get; set; }
+    public string? WorkflowId { get; set; }
+    public string? Layer { get; set; }
+    public string? Scope { get; set; }
+}
+
 public sealed class SaveWorkflowApiRequest
 {
     public string WorkflowId { get; set; } = string.Empty;
@@ -34,6 +50,7 @@ public sealed class SaveWorkflowApiRequest
     public string? Layer { get; set; }
     public long? TaskId { get; set; }
     public bool? TrustCommandVerify { get; set; }
+    public string? ExpectedSourceSha256 { get; set; }
 }
 
 public sealed class StartSessionLocalWorkflowApiRequest
@@ -115,9 +132,7 @@ public static class WorkflowApiEndpoints
             }));
 
         app.MapGet("/api/workflows/item", (
-            HttpContext httpContext,
-            BoardRepositoryManager repoManager,
-            SessionLocalWorkflowService workflowService) =>
+            HttpContext httpContext) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
                 string workflowRef = (httpContext.Request.Query["ref"].ToString() is { Length: > 0 } r
@@ -128,27 +143,42 @@ public static class WorkflowApiEndpoints
                     throw new ArgumentException("缺少必填查询参数：ref 或 workflowId。");
                 }
 
-                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(httpContext, repoManager);
-                WorkflowLibraryStore library = workflowService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
-                if (!library.TryGet(workflowRef, out WorkflowSourceDocument? doc, out string? error) || doc is null)
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                object item = sharedWorkflowHandler.GetWorkflowItemInternal(workflowRef, repoSelector);
+                return Results.Ok(item);
+            }));
+
+        app.MapPost("/api/workflows/parse", (
+            ParseWorkflowApiRequest request,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                object result = sharedWorkflowHandler.ParseWorkflowInternal(
+                    request.YamlContent,
+                    request.WorkflowId,
+                    request.Layer ?? request.Scope,
+                    repoSelector);
+                return Results.Ok(result);
+            }));
+
+        app.MapPost("/api/workflows/serialize", (
+            SerializeWorkflowApiRequest request,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                if (!request.Definition.HasValue || request.Definition.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
                 {
-                    throw new KeyNotFoundException(error ?? $"未找到工作流 '{workflowRef}'。");
+                    throw new ArgumentException("缺少必填参数：definition。");
                 }
 
-                WorkflowCompileResult compiled = library.LoadAndCompile(doc.CanonicalRef);
-                return Results.Ok(new
-                {
-                    canonicalRef = doc.CanonicalRef,
-                    bareId = doc.BareId,
-                    layer = doc.Layer,
-                    isReadOnly = doc.IsReadOnly,
-                    sourceSha256 = doc.SourceSha256,
-                    filePath = doc.FilePath,
-                    yamlContent = doc.YamlContent,
-                    valid = compiled.Succeeded,
-                    hasCommandVerify = compiled.Graph?.HasCommandVerify ?? false,
-                    diagnostics = compiled.Diagnostics
-                });
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                object result = sharedWorkflowHandler.SerializeWorkflowInternal(
+                    request.Definition.Value,
+                    request.WorkflowId,
+                    request.Layer ?? request.Scope,
+                    repoSelector);
+                return Results.Ok(result);
             }));
 
         app.MapPost("/api/workflows/validate", (
@@ -160,23 +190,8 @@ public static class WorkflowApiEndpoints
             {
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(httpContext, repoManager);
                 WorkflowCompileResult compileResult = CompileFromRequest(request, ctx, workflowService);
-                List<WorkflowDiagnostic> sessionLocalDiagnostics = [];
-                if (compileResult.Succeeded && compileResult.Graph is not null)
-                {
-                    if (compileResult.Graph.HasCommandVerify)
-                    {
-                        sessionLocalDiagnostics.Add(new WorkflowDiagnostic(
-                            "SESSION_LOCAL_COMMAND_VERIFY_UNSUPPORTED",
-                            "包含 verify(mode: command) 的工作流不支持在 session_local 模式运行。"));
-                    }
-
-                    sessionLocalDiagnostics.AddRange(
-                        WorkflowGuardEvaluator.ValidateCarrierCompatibility(compileResult.Graph, WorkflowCarrierKind.SessionLocal));
-                }
-
-                bool sessionLocalCompatible = compileResult.Succeeded
-                    && compileResult.Graph is not null
-                    && !sessionLocalDiagnostics.Any(d => !d.IsWarning);
+                (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) =
+                    BoardMcpWorkflowHandler.EvaluateSessionLocalDiagnostics(compileResult);
 
                 return Results.Ok(new
                 {
@@ -292,29 +307,43 @@ public static class WorkflowApiEndpoints
                     && !request.TaskId.HasValue
                     && !isTaskWorktreeScope;
 
-                object result = await sharedWorkflowHandler.SaveWorkflowInternalAsync(
-                    request.WorkflowId,
-                    request.YamlContent,
-                    rawScope,
-                    request.TaskId,
-                    repoSelector,
-                    rejectCommandVerify: !allowCommandVerify,
-                    cancellationToken).ConfigureAwait(false);
-
-                if (allowCommandVerify)
+                try
                 {
-                    ILogger logger = loggerFactory.CreateLogger("WorkflowTrustAudit");
-                    string remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "<local>";
-                    string userAgent = httpContext.Request.Headers.UserAgent.FirstOrDefault() ?? "<unknown>";
-                    logger.LogInformation(
-                        "WorkflowCommandVerifyTrustAudit action=save_trusted_command_verify source=user:http_api workflowId={WorkflowId} scope={Scope} remoteIp={RemoteIp} userAgent={UserAgent}",
+                    object result = await sharedWorkflowHandler.SaveWorkflowInternalAsync(
                         request.WorkflowId,
-                        rawScope ?? "<default>",
-                        remoteIp,
-                        userAgent);
-                }
+                        request.YamlContent,
+                        rawScope,
+                        request.TaskId,
+                        repoSelector,
+                        rejectCommandVerify: !allowCommandVerify,
+                        cancellationToken,
+                        request.ExpectedSourceSha256).ConfigureAwait(false);
 
-                return Results.Ok(result);
+                    if (allowCommandVerify)
+                    {
+                        ILogger logger = loggerFactory.CreateLogger("WorkflowTrustAudit");
+                        string remoteIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "<local>";
+                        string userAgent = httpContext.Request.Headers.UserAgent.FirstOrDefault() ?? "<unknown>";
+                        logger.LogInformation(
+                            "WorkflowCommandVerifyTrustAudit action=save_trusted_command_verify source=user:http_api workflowId={WorkflowId} scope={Scope} remoteIp={RemoteIp} userAgent={UserAgent}",
+                            request.WorkflowId,
+                            rawScope ?? "<default>",
+                            remoteIp,
+                            userAgent);
+                    }
+
+                    return Results.Ok(result);
+                }
+                catch (WorkflowConflictException ex)
+                {
+                    return Results.Conflict(new
+                    {
+                        error = ex.Message,
+                        code = "WORKFLOW_CONFLICT",
+                        expectedSourceSha256 = ex.ExpectedSourceSha256,
+                        actualSourceSha256 = ex.ActualSourceSha256
+                    });
+                }
             }).ConfigureAwait(false));
 
         app.MapDelete("/api/workflows/item", (
