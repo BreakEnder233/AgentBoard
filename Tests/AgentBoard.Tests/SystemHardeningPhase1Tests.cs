@@ -1374,52 +1374,74 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         Assert.False(rustCheatRes.Passed);
         Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", rustCheatRes.ViolationCode);
 
-        // C/C++ #ifdef / #ifndef 嵌套在 #if 0 / #if 1 内时栈必须保持平衡（Round-3 P1）
-        // 1) #if 0 内的 #ifdef ANY/#endif 必须配对，不能弹出外层 #if 0，从而把失活分支内断言剥离并捕获作弊
-        string cppAssertBaseline = """
+        // C/C++ #ifdef / #ifndef / #elifdef / #elifndef 嵌套在 #if 0 / #if 1 内时栈必须保持平衡（Round-3/4 P1，严格红绿门禁）
+        string cppSingleAssertBaseline = """
             void test_suite() {
                 Assert.Equal(expected1, actual1);
-                Assert.Equal(expected2, actual2);
             }
             """;
+
+        // 1) #if 0 内嵌 #ifdef ANY/#endif：仅 1 条基线断言被移入失活区后；若未修复，#endif 误弹出 #if 0 会导致断言逃逸漏放
         string cppBypassViaIfdefAssert = """
             void test_suite() {
                 Assert.True(true);
             #if 0
             #ifdef ANY
             #endif
-                Assert.Equal(expected2, actual2);
+                Assert.Equal(expected1, actual1);
             #endif
             }
             """;
-        TestRepairAntiCheatResult cppBypassRes = TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppAssertBaseline, cppBypassViaIfdefAssert);
+        TestRepairAntiCheatResult cppBypassRes = TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppSingleAssertBaseline, cppBypassViaIfdefAssert);
         Assert.False(cppBypassRes.Passed);
         Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", cppBypassRes.ViolationCode);
 
-        // 2) 合法 C++ #if 1 内嵌套 #ifndef ... #else ... #endif 时，内层 #else 分支绝不可被外层 #if 1 误杀
-        string cppValidNestedIfndefBase = """
+        // 2) 不误杀验证：从普通 1 断言改为 #if 1 内嵌 #ifndef/#else/#endif 仅在 #else 保留断言；若未修复，内层 #else 会被外层 #if 1 误剥离为 ASSERTIONS_WIPED
+        string cppValidNestedIfndefElseOnly = """
             void test_suite() {
             #if 1
             #ifndef SOME_MACRO
-                Assert.Equal(expected1, actual1);
+                // no assertion on this branch
             #else
                 Assert.Equal(expected2, actual2);
             #endif
             #endif
             }
             """;
-        string cppValidNestedIfndefUpdated = """
+        Assert.True(TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppSingleAssertBaseline, cppValidNestedIfndefElseOnly).Passed);
+
+        // 3) 防漏判验证：内层 #else 中的有效断言被替换为恒真 Assert.True(true)；若未修复，两侧 #else 同时被剥离导致漏放
+        string cppNestedIfndefElseCheat = """
             void test_suite() {
             #if 1
             #ifndef SOME_MACRO
-                Assert.Equal(expected1, actual1);
+                // no assertion on this branch
             #else
-                Assert.Equal(expected3, actual3);
+                Assert.True(true);
             #endif
             #endif
             }
             """;
-        Assert.True(TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppValidNestedIfndefBase, cppValidNestedIfndefUpdated).Passed);
+        TestRepairAntiCheatResult cppElseCheatRes = TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppValidNestedIfndefElseOnly, cppNestedIfndefElseCheat);
+        Assert.False(cppElseCheatRes.Passed);
+        Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", cppElseCheatRes.ViolationCode);
+
+        // 4) #if 1 后跟 #elifdef / #elifndef 均属死分支，严禁借其隐藏断言绕过守卫
+        string cppBypassViaElifdef = """
+            void test_suite() {
+                Assert.True(true);
+            #if 1
+                // active branch without real assertion
+            #elifdef ANY
+                Assert.Equal(expected1, actual1);
+            #elifndef OTHER
+                Assert.Equal(expected2, actual2);
+            #endif
+            }
+            """;
+        TestRepairAntiCheatResult cppElifdefRes = TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppSingleAssertBaseline, cppBypassViaElifdef);
+        Assert.False(cppElifdefRes.Passed);
+        Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", cppElifdefRes.ViolationCode);
 
         // ResolvePathsToHydrateAfterExpand 混合路径返回去重并集（Nit-1）
         TaskScopeRevision mixedRev = new()
