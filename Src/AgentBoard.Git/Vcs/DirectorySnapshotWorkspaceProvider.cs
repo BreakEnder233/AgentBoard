@@ -810,13 +810,19 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
 
         if (conflicts.Count > 0)
         {
+            string conflictDiagLog = BuildNonGitConflictDiagnosticsLog(
+                repoRoot,
+                task.WorktreePath,
+                candidate,
+                conflicts,
+                MergeFailureDiagnosticsExtractor.DEFAULT_MAX_CONFLICT_BLOCK_BYTES);
             return new VcsApplyResult
             {
                 Succeeded = false,
                 FailureKind = Enum_MergeFailureKind.DeliveryVerificationFailed,
                 Conflicts = conflicts,
                 FailureReason = $"目标目录发生基线漂移冲突（{conflicts.Count} 处），已中止写回以防止覆盖外部变更：{string.Join("；", conflicts.Take(5))}",
-                OutputLog = string.Join(Environment.NewLine, conflicts)
+                OutputLog = conflictDiagLog
             };
         }
 
@@ -2006,6 +2012,81 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             Directory.Delete(path, recursive: true);
         }
         catch { }
+    }
+
+    private static string BuildNonGitConflictDiagnosticsLog(
+        string repoRoot,
+        string worktreePath,
+        VcsCandidateSnapshot candidate,
+        IReadOnlyList<string> conflicts,
+        int maxConflictBlockBytes)
+    {
+        StringBuilder sb = new();
+        foreach (string c in conflicts)
+        {
+            sb.AppendLine(c);
+        }
+
+        List<(string RelativePath, string? BaselineText, string? CandidateText, VcsFileChangeKind ChangeKind)> diffInputs = [];
+        const int maxSingleFileBytes = 512 * 1024;
+        foreach (string conflictEntry in conflicts.Take(8))
+        {
+            int idx = conflictEntry.IndexOf('（');
+            string relPath = (idx > 0 ? conflictEntry[..idx] : conflictEntry).Trim();
+            if (string.IsNullOrWhiteSpace(relPath))
+            {
+                continue;
+            }
+
+            if (!candidate.Files.TryGetValue(relPath, out VcsFileEntry? entry))
+            {
+                continue;
+            }
+
+            try
+            {
+                string targetPath = ResolveSafeTargetPath(repoRoot, relPath);
+                string candidatePath = ResolveSafeTargetPath(worktreePath, relPath);
+
+                byte[]? targetBytes = File.Exists(targetPath) && new FileInfo(targetPath).Length <= maxSingleFileBytes
+                    ? File.ReadAllBytes(targetPath)
+                    : null;
+                byte[]? candBytes = entry.ChangeKind != VcsFileChangeKind.Deleted &&
+                                    File.Exists(candidatePath) &&
+                                    new FileInfo(candidatePath).Length <= maxSingleFileBytes
+                    ? File.ReadAllBytes(candidatePath)
+                    : null;
+
+                if (!VcsTextDiffBuilder.TryDecodeUtf8Text(targetBytes, out string? targetText) ||
+                    !VcsTextDiffBuilder.TryDecodeUtf8Text(candBytes, out string? candText))
+                {
+                    continue;
+                }
+
+                VcsFileChangeKind diffKind = targetText is null && candText is not null
+                    ? VcsFileChangeKind.Added
+                    : targetText is not null && candText is null
+                        ? VcsFileChangeKind.Deleted
+                        : VcsFileChangeKind.Modified;
+                diffInputs.Add((relPath, targetText, candText, diffKind));
+            }
+            catch
+            {
+                // 忽略单个冲突文件读取异常，保留文本冲突列表。
+            }
+        }
+
+        if (diffInputs.Count > 0)
+        {
+            string unifiedDiff = VcsTextDiffBuilder.BuildBoundedUnifiedDiff(diffInputs, maxConflictBlockBytes);
+            if (!string.IsNullOrWhiteSpace(unifiedDiff))
+            {
+                sb.AppendLine("[ConflictDiagnostics] 目标目录当前内容(a) vs 候选交付内容(b)：");
+                sb.AppendLine(unifiedDiff);
+            }
+        }
+
+        return sb.ToString().TrimEnd();
     }
 
     private static VcsApplyResult FailResult(Enum_MergeFailureKind kind, string reason) => new()

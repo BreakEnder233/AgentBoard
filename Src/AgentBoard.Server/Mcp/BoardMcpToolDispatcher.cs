@@ -53,6 +53,7 @@ public sealed class BoardMcpToolDispatcher
     private readonly ProgressSummaryService? _progressService;
     private readonly TaskReportExportService? _reportExportService;
     private readonly RepoKnowledgeService? _knowledgeService;
+    private readonly ParentIndependentAuditService? _parentAuditService;
     private readonly ILogger<BoardMcpToolDispatcher> _logger;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
@@ -84,7 +85,8 @@ public sealed class BoardMcpToolDispatcher
         ProgressSummaryService? progressService = null,
         TaskReportExportService? reportExportService = null,
         ParentEscalationCoordinator? parentEscalationCoordinator = null,
-        RepoKnowledgeService? knowledgeService = null)
+        RepoKnowledgeService? knowledgeService = null,
+        ParentIndependentAuditService? parentAuditService = null)
     {
         _boardService = boardService;
         _coordinator = coordinator;
@@ -100,6 +102,7 @@ public sealed class BoardMcpToolDispatcher
         _progressService = progressService;
         _reportExportService = reportExportService;
         _knowledgeService = knowledgeService;
+        _parentAuditService = parentAuditService;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _payloadBuilder = new BoardSnapshotPayloadBuilder(
             boardService,
@@ -1414,25 +1417,77 @@ public sealed class BoardMcpToolDispatcher
                     reportPath: reportPath,
                     reportContent: reportContent,
                     auditedCommitHash: auditedCommitHash);
-                bool auditRoundCapReached = round.RoundNumber >= _boardService.Config.MaxParentAuditRounds &&
-                    round.Verdict == Enum_ReviewVerdict.NeedsChanges;
+                int maxRounds = Math.Max(1, _boardService.Config.MaxParentAuditRounds);
+                bool auditRoundCapReached = round.RoundNumber >= maxRounds;
+                bool autoConvergedAtCap = auditRoundCapReached &&
+                    verdict == Enum_ReviewVerdict.NeedsChanges &&
+                    round.Verdict == Enum_ReviewVerdict.Passed;
+                bool escalatedToHuman = round.Verdict == Enum_ReviewVerdict.Blocked;
+                bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit
+                    ?? (_boardService.Config.VcsKind == Enum_VcsKind.Git);
+                string incrementalDiffHint = supportsLocalCommit
+                    ? (string.IsNullOrWhiteSpace(round.AuditedCommitHash)
+                        ? "最新提交"
+                        : $"git diff {round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)]}..HEAD")
+                    : $"相对上轮基线（{(string.IsNullOrWhiteSpace(round.AuditedCommitHash) ? "上轮快照" : round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)])}）的增量改动（非 Git 模式无需 git 命令）";
+
                 string nextStepHint = round.Verdict == Enum_ReviewVerdict.Passed
-                    ? "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并调用 board_complete_task 或 board_submit_for_merge 关闭父单）。"
-                    : auditRoundCapReached
-                        ? $"第 {round.RoundNumber} 轮审计未通过且已达上限（MaxParentAuditRounds={_boardService.Config.MaxParentAuditRounds}，阻塞项={round.BlockingFindingsCount}）。请仅解决剩余阻塞项或由人工介入裁决是否放行，严禁无限发散审查轮次。"
-                        : $"第 {round.RoundNumber} 轮审计未达成共识（{round.Verdict}，阻塞项={round.BlockingFindingsCount}）。请由父单修正阻塞问题，修正后派遣新的独立子代理仅针对增量改动（{(string.IsNullOrWhiteSpace(round.AuditedCommitHash) ? "最新提交" : $"git diff {round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)]}..HEAD")}）复审。";
+                    ? (autoConvergedAtCap
+                        ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入审计报告并自动收敛放行 Passed。现在可进行父单收尾（board_complete_task 或 board_submit_for_merge）。"
+                        : "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并调用 board_complete_task 或 board_submit_for_merge 关闭父单）。")
+                    : escalatedToHuman
+                        ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计存在未解真 [P0] 阻塞项（阻塞项={round.BlockingFindingsCount}），已自动转 Blocked 升级人工拍板，严禁进入第 {round.RoundNumber + 1} 轮无限循环。"
+                        : $"第 {round.RoundNumber}/{maxRounds} 轮审计未达成共识（{round.Verdict}，阻塞项={round.BlockingFindingsCount}）。请由父单修正阻塞问题（[收尾] 改代码跑全量测试请走 board_run_tests 托管队列），修正后调用 board_manage_governance(action=\"run_parent_audit\", taskId={taskId}) 或派遣新的独立子代理仅针对增量改动（{incrementalDiffHint}）复审。";
                 return new
                 {
                     auditRound = round,
                     round.RoundNumber,
+                    maxRounds,
                     verdict = round.Verdict.ToString(),
+                    originalVerdict = verdict.ToString(),
                     consensusReached = round.Verdict == Enum_ReviewVerdict.Passed,
+                    autoConvergedAtCap,
+                    escalatedToHuman,
                     round.AggregateFingerprint,
                     round.ParentCandidateFingerprint,
                     round.AuditedCommitHash,
                     round.BlockingFindingsCount,
                     auditRoundCapReached,
                     nextStepHint
+                };
+            }
+
+            case "run_parent_audit":
+            {
+                if (_parentAuditService is null)
+                {
+                    throw new InvalidOperationException("托管父单独立审计服务未启用，可降级为手工派遣独立子代理后调用 record_parent_audit。");
+                }
+
+                ParentIndependentAuditResult result = await _parentAuditService
+                    .RunAuditRoundAsync(taskId, cancellationToken)
+                    .ConfigureAwait(false);
+                return new
+                {
+                    result.Succeeded,
+                    auditRound = result.AuditRound,
+                    result.RoundNumber,
+                    result.MaxRounds,
+                    verdict = result.Verdict.ToString(),
+                    originalVerdict = result.OriginalVerdict.ToString(),
+                    result.ConsensusReached,
+                    result.AutoConvergedAtCap,
+                    result.EscalatedToHuman,
+                    result.FailureCode,
+                    result.AuditorId,
+                    result.SessionId,
+                    result.BlockingFindingsCount,
+                    result.Findings,
+                    result.Summary,
+                    result.ReportPath,
+                    result.AuditedCommitHash,
+                    result.AggregateFingerprint,
+                    result.NextStepHint
                 };
             }
 

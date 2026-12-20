@@ -44,7 +44,8 @@ public sealed class MergeRetryCoordinator
         MergeRetryOutcome retryOutcome,
         string failureReason,
         string retryPrompt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        MergeFailureDiagnostics? diagnostics = null)
     {
         TaskItem updatedTask = retryOutcome.Task;
         string baseBranch = _boardService.Config.BaseBranch;
@@ -77,7 +78,7 @@ public sealed class MergeRetryCoordinator
 
             if (deliveryStatus == Enum_MergeRetryDeliveryStatus.QueuedForOriginalSession)
             {
-                WriteMailboxNotice(retryOutcome, failureReason);
+                WriteMailboxNotice(retryOutcome, failureReason, diagnostics);
                 string queuedNotice = retryOutcome.IsUpstreamConflict
                     ? "上游主干推进导致合并冲突（不计入失败次数），已将修复指令投递至原会话待接取队列（等待原会话运行 waitMergeCommand 接取，不再立即新开 Fix 会话）。"
                     : "合并验证失败，已将修复指令投递至原会话待接取队列（等待原会话运行 waitMergeCommand 接取，不再立即新开 Fix 会话）。";
@@ -365,14 +366,20 @@ public sealed class MergeRetryCoordinator
         }
     }
 
-    private void WriteMailboxNotice(MergeRetryOutcome retryOutcome, string failureReason)
+    private void WriteMailboxNotice(
+        MergeRetryOutcome retryOutcome,
+        string failureReason,
+        MergeFailureDiagnostics? diagnostics = null)
     {
         TaskItem updatedTask = retryOutcome.Task;
         try
         {
+            string diagSuffix = diagnostics is not null && !string.IsNullOrWhiteSpace(diagnostics.SummaryMarkdown)
+                ? $"{Environment.NewLine}{diagnostics.SummaryMarkdown}"
+                : string.Empty;
             string content = retryOutcome.IsUpstreamConflict
-                ? $"上游主干推进导致合并/变基冲突（不计入失败次数，上游冲突第 {updatedTask.UpstreamConflictRetryCount} 次，当前失败计数 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries}）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到完整日志并继续处理。"
-                : $"合并/变基验证失败（第 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries} 次）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到完整日志并继续修复。";
+                ? $"上游主干推进导致合并/变基冲突（不计入失败次数，上游冲突第 {updatedTask.UpstreamConflictRetryCount} 次，当前失败计数 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries}）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到诊断与日志并继续处理。{diagSuffix}"
+                : $"合并/变基验证失败（第 {updatedTask.RetryCount}/{_boardService.Config.MaxMergeRetries} 次）：{failureReason}。修复指令已投递至原会话待接取队列，原会话运行 waitMergeCommand 后会自动收到诊断与日志并继续修复。{diagSuffix}";
             _messageService?.SendMessage(updatedTask.Id, new SendTaskMessageRequest
             {
                 SenderRole = Enum_MessageSenderRole.System,

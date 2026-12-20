@@ -15,13 +15,36 @@ namespace AgentBoard.Git.Services;
 
 public sealed class GitWorkspaceManager : IGitWorkspaceManager
 {
-    private const int MAX_AUTO_REBASE_ON_PUSH_REJECTED = 2;
+    private const int DEFAULT_MAX_AUTO_REBASE_ON_PUSH_REJECTED = 4;
     private const int MAX_REMOTE_FETCH_ATTEMPTS = 3;
+    private static readonly int[] PushRejectedBackoffBaseMs = [200, 500, 1200, 2500];
     private static readonly TimeSpan[] RemoteFetchRetryDelays =
     [
         TimeSpan.FromMilliseconds(500),
         TimeSpan.FromSeconds(1)
     ];
+
+    internal Func<TimeSpan, CancellationToken, Task> PushRejectedDelayAsync { get; set; } =
+        static (delay, ct) => Task.Delay(delay, ct);
+
+    private int ResolveMaxAutoRebaseOnPushRejected()
+    {
+        int configured = _config.MaxAutoRebaseOnPushRejected;
+        return configured < 0 ? DEFAULT_MAX_AUTO_REBASE_ON_PUSH_REJECTED : Math.Clamp(configured, 0, 10);
+    }
+
+    internal static TimeSpan ComputePushRejectedBackoffDelay(int attemptNumber, double? jitterFraction = null)
+    {
+        int index = Math.Clamp(attemptNumber - 1, 0, PushRejectedBackoffBaseMs.Length - 1);
+        int baseMs = PushRejectedBackoffBaseMs[index];
+        // 在 [0.85, 1.15] 范围内注入 ±15% 抖动，避免并发合入重试惊群。
+        double factor = jitterFraction.HasValue
+            ? Math.Clamp(jitterFraction.Value, 0.0, 1.0)
+            : Random.Shared.NextDouble();
+        double multiplier = 0.85 + (0.30 * factor);
+        int delayMs = Math.Max(50, (int)Math.Round(baseMs * multiplier));
+        return TimeSpan.FromMilliseconds(delayMs);
+    }
 
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
@@ -542,6 +565,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
                 if (!rebaseResult.Succeeded)
                 {
+                    await CaptureGitRebaseConflictDiagnosticsAsync(mergeWorktreePath, logBuilder, cancellationToken).ConfigureAwait(false);
                     await RunGitAsync(["rebase", "--abort"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
                     return Fail(Enum_MergeFailureKind.RebaseConflict, $"将分支 {task.BranchName} 变基到 {baseRef} 时发生冲突。", logBuilder.ToString(), baseHeadHash);
                 }
@@ -618,17 +642,24 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     return Fail(Enum_MergeFailureKind.InternalError, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
                 }
 
-                if (autoRebaseAttempt >= MAX_AUTO_REBASE_ON_PUSH_REJECTED)
+                int maxPushRetries = ResolveMaxAutoRebaseOnPushRejected();
+                if (autoRebaseAttempt >= maxPushRetries)
                 {
                     return Fail(Enum_MergeFailureKind.PushRejected, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
                 }
+
+                int nextAttempt = autoRebaseAttempt + 1;
+                TimeSpan backoffDelay = ComputePushRejectedBackoffDelay(nextAttempt);
+                logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端拒绝推送，退避 {(int)backoffDelay.TotalMilliseconds}ms 后执行第 {nextAttempt}/{maxPushRetries} 次自动拉取并重变基。");
+                await PushRejectedDelayAsync(backoffDelay, cancellationToken).ConfigureAwait(false);
 
                 string? refreshedBaseHead = await TryRefreshRemoteBaseAndPrepareWorktreeAsync(
                     task,
                     targetBranch,
                     taskHeadHash,
                     baseHeadHash,
-                    autoRebaseAttempt + 1,
+                    nextAttempt,
+                    maxPushRetries,
                     logBuilder,
                     cancellationToken).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(refreshedBaseHead))
@@ -1041,6 +1072,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
                 if (!rebaseResult.Succeeded)
                 {
+                    await CaptureGitRebaseConflictDiagnosticsAsync(mergeWorktreePath, logBuilder, cancellationToken).ConfigureAwait(false);
                     await RunGitAsync(["rebase", "--abort"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
                     return new VcsBranchPublishResult
                     {
@@ -1128,7 +1160,8 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     };
                 }
 
-                if (autoRebaseAttempt >= MAX_AUTO_REBASE_ON_PUSH_REJECTED)
+                int maxPushRetries = ResolveMaxAutoRebaseOnPushRejected();
+                if (autoRebaseAttempt >= maxPushRetries)
                 {
                     return new VcsBranchPublishResult
                     {
@@ -1142,12 +1175,18 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     };
                 }
 
+                int nextAttempt = autoRebaseAttempt + 1;
+                TimeSpan backoffDelay = ComputePushRejectedBackoffDelay(nextAttempt);
+                logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端拒绝推送，退避 {(int)backoffDelay.TotalMilliseconds}ms 后执行第 {nextAttempt}/{maxPushRetries} 次自动拉取并重变基。");
+                await PushRejectedDelayAsync(backoffDelay, cancellationToken).ConfigureAwait(false);
+
                 string? refreshedBaseHead = await TryRefreshRemoteBaseAndPrepareWorktreeAsync(
                     task,
                     validatedTargetBranch,
                     taskHeadHash,
                     baseHeadHash,
-                    autoRebaseAttempt + 1,
+                    nextAttempt,
+                    maxPushRetries,
                     logBuilder,
                     cancellationToken).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(refreshedBaseHead))
@@ -1296,6 +1335,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         string taskHeadHash,
         string previousBaseHeadHash,
         int attemptNumber,
+        int maxAttempts,
         StringBuilder logBuilder,
         CancellationToken cancellationToken)
     {
@@ -1305,7 +1345,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             _mergeProgressObserver?.ReportStage(
                 task.Id,
                 Enum_MergeStage.FetchingBase,
-                $"远端目标分支 {targetBranch} 已推进，自动拉取并重变基（第 {attemptNumber}/{MAX_AUTO_REBASE_ON_PUSH_REJECTED} 次）");
+                $"远端目标分支 {targetBranch} 已推进，自动拉取并重变基（第 {attemptNumber}/{maxAttempts} 次）");
 
             BaseRefResolution refreshedResolution = await ResolveBaseRefAsync(targetBranch, cancellationToken).ConfigureAwait(false);
             if (!refreshedResolution.Succeeded)
@@ -1321,7 +1361,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             }
 
             string shortHead = latestBaseHeadHash[..Math.Min(12, latestBaseHeadHash.Length)];
-            logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端基线已推进至 {shortHead}，队列内自动重变基（第 {attemptNumber}/{MAX_AUTO_REBASE_ON_PUSH_REJECTED} 次）。");
+            logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端基线已推进至 {shortHead}，队列内自动重变基（第 {attemptNumber}/{maxAttempts} 次）。");
             _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.Rebasing, $"自动重变基到 {refreshedBaseRef}@{shortHead}");
 
             await _poolManager.PrepareMergeWorktreeAsync(
@@ -1335,6 +1375,110 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         finally
         {
             _gitMutationLock.Release();
+        }
+    }
+
+    private async Task CaptureGitRebaseConflictDiagnosticsAsync(
+        string worktreePath,
+        StringBuilder logBuilder,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            CommandExecutionResult unmerged = await RunGitAsync(
+                ["-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"],
+                worktreePath,
+                cancellationToken).ConfigureAwait(false);
+            if (!unmerged.Succeeded || string.IsNullOrWhiteSpace(unmerged.StandardOutput))
+            {
+                return;
+            }
+
+            List<string> conflictFiles = unmerged.StandardOutput
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(12)
+                .ToList();
+            if (conflictFiles.Count == 0)
+            {
+                return;
+            }
+
+            logBuilder.AppendLine("[ConflictDiagnostics]");
+            int remainingBytes = MergeFailureDiagnosticsExtractor.DEFAULT_MAX_CONFLICT_BLOCK_BYTES;
+            foreach (string relPath in conflictFiles)
+            {
+                logBuilder.AppendLine($"[ConflictFile] {relPath} | Git rebase conflict");
+                if (remainingBytes <= 64)
+                {
+                    continue;
+                }
+
+                string fullPath = Path.GetFullPath(Path.Combine(worktreePath, relPath.Replace('/', Path.DirectorySeparatorChar)));
+                if (!File.Exists(fullPath))
+                {
+                    continue;
+                }
+
+                FileInfo info = new(fullPath);
+                if (info.Length > 512 * 1024)
+                {
+                    continue;
+                }
+
+                string content = await File.ReadAllTextAsync(fullPath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+                if (VcsTextDiffBuilder.ContainsNullChar(content))
+                {
+                    continue;
+                }
+
+                StringBuilder fileHunks = new();
+                string[] lines = content.Split(["\r\n", "\n"], StringSplitOptions.None);
+                bool inMarker = false;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i];
+                    if (line.StartsWith("<<<<<<<", StringComparison.Ordinal))
+                    {
+                        inMarker = true;
+                        fileHunks.AppendLine(line);
+                        continue;
+                    }
+
+                    if (inMarker)
+                    {
+                        fileHunks.AppendLine(line);
+                        if (line.StartsWith(">>>>>>>", StringComparison.Ordinal))
+                        {
+                            inMarker = false;
+                        }
+                    }
+                }
+
+                string hunkText = fileHunks.ToString().TrimEnd('\r', '\n');
+                if (string.IsNullOrWhiteSpace(hunkText))
+                {
+                    continue;
+                }
+
+                int bytes = Encoding.UTF8.GetByteCount(hunkText);
+                if (bytes > remainingBytes)
+                {
+                    hunkText = VcsTextDiffBuilder.TakeUtf8Prefix(hunkText, Math.Max(32, remainingBytes - 32)).TrimEnd('\r', '\n')
+                        + "\n... (conflict block truncated)";
+                    remainingBytes = 0;
+                }
+                else
+                {
+                    remainingBytes -= bytes;
+                }
+
+                logBuilder.AppendLine(hunkText);
+            }
+        }
+        catch
+        {
+            // 忽略冲突块采集异常，确保不影响后续 rebase --abort。
         }
     }
 
@@ -1959,6 +2103,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
 
             if (!rebaseResult.Succeeded)
             {
+                await CaptureGitRebaseConflictDiagnosticsAsync(repoRoot, logBuilder, cancellationToken).ConfigureAwait(false);
                 await RunGitAsync(["rebase", "--abort"], repoRoot, CancellationToken.None).ConfigureAwait(false);
                 return Fail(Enum_MergeFailureKind.RebaseConflict, $"将分支 {task.BranchName} 原地变基到 {baseRef} 时发生冲突。", logBuilder.ToString(), baseHeadHash);
             }
@@ -2040,11 +2185,17 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 return Fail(Enum_MergeFailureKind.InternalError, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
             }
 
-            if (autoRebaseAttempt >= MAX_AUTO_REBASE_ON_PUSH_REJECTED)
+            int maxPushRetries = ResolveMaxAutoRebaseOnPushRejected();
+            if (autoRebaseAttempt >= maxPushRetries)
             {
                 await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, CancellationToken.None).ConfigureAwait(false);
                 return Fail(Enum_MergeFailureKind.PushRejected, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
             }
+
+            int nextAttempt = autoRebaseAttempt + 1;
+            TimeSpan backoffDelay = ComputePushRejectedBackoffDelay(nextAttempt);
+            logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端拒绝推送，退避 {(int)backoffDelay.TotalMilliseconds}ms 后执行第 {nextAttempt}/{maxPushRetries} 次自动拉取并原地重变基。");
+            await PushRejectedDelayAsync(backoffDelay, cancellationToken).ConfigureAwait(false);
 
             await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             string? refreshedBaseHead = null;
@@ -2053,7 +2204,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 _mergeProgressObserver?.ReportStage(
                     task.Id,
                     Enum_MergeStage.FetchingBase,
-                    $"远端目标分支 {targetBranch} 已推进，自动拉取并原地重变基（第 {autoRebaseAttempt + 1}/{MAX_AUTO_REBASE_ON_PUSH_REJECTED} 次）");
+                    $"远端目标分支 {targetBranch} 已推进，自动拉取并原地重变基（第 {nextAttempt}/{maxPushRetries} 次）");
                 BaseRefResolution refreshedResolution = await ResolveBaseRefAsync(targetBranch, cancellationToken).ConfigureAwait(false);
                 if (!refreshedResolution.Succeeded)
                 {

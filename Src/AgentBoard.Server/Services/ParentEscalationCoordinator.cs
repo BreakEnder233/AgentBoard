@@ -24,6 +24,8 @@ namespace AgentBoard.Server.Services;
 public sealed class ParentEscalationCoordinator
 {
     private static readonly TimeSpan DedupeWindow = TimeSpan.FromSeconds(30);
+    public const int MAX_ARBITRATION_CONTEXT_BYTES = 2560;
+    public const int MAX_OFFLINE_WAKE_UNREAD_BYTES = 4096;
 
     private readonly TaskBoardService _boardService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
@@ -266,10 +268,31 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
-        string prompt = BuildOfflineSessionWakePrompt(task, reason, adapter.Capabilities.PromptProfile);
+        string prompt = BuildOfflineSessionWakePrompt(
+            task,
+            reason,
+            adapter.Capabilities.PromptProfile,
+            out bool allUnreadInlined,
+            out long? maxInlinedMessageId);
         bool sent = await adapter.SendPromptToSessionAsync(sessionId, prompt, cancellationToken).ConfigureAwait(false);
         if (sent)
         {
+            if (allUnreadInlined && _messageService is not null && maxInlinedMessageId.HasValue)
+            {
+                try
+                {
+                    IReadOnlyList<TaskMessage> currentUnread = _messageService.GetMessages(task.Id, unreadOnly: true);
+                    if (currentUnread.Count > 0 && currentUnread.All(m => m.Id <= maxInlinedMessageId.Value))
+                    {
+                        _messageService.MarkAllMessagesRead(task.Id);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "离线唤醒工单 #{TaskId} 后标记已读失败（忽略非致命异常）", task.Id);
+                }
+            }
+
             _boardService.AppendTaskNotice(
                 task.Id,
                 $"无在线等待监听连接，已通过 {adapter.Name} 直接向原会话（{sessionId}）追发唤醒通知。");
@@ -351,7 +374,11 @@ public sealed class ParentEscalationCoordinator
 
             if (sessionAdapter is not null && sessionAdapter.IsAvailable)
             {
-                string sessionPrompt = BuildDesignerArbitrationPrompt(parent, escalation, sessionAdapter.Capabilities.PromptProfile);
+                string sessionPrompt = await BuildDesignerArbitrationPromptAsync(
+                    parent,
+                    escalation,
+                    sessionAdapter.Capabilities.PromptProfile,
+                    cancellationToken).ConfigureAwait(false);
                 bool sent = await sessionAdapter
                     .SendPromptToSessionAsync(existingDesignerSessionId, sessionPrompt, cancellationToken)
                     .ConfigureAwait(false);
@@ -374,7 +401,11 @@ public sealed class ParentEscalationCoordinator
             }
         }
 
-        string prompt = BuildDesignerArbitrationPrompt(parent, escalation, adapter.Capabilities.PromptProfile);
+        string prompt = await BuildDesignerArbitrationPromptAsync(
+            parent,
+            escalation,
+            adapter.Capabilities.PromptProfile,
+            cancellationToken).ConfigureAwait(false);
         string arbitrationTitle = $"[#{parent.Id}][仲裁 #{escalation.ChildTaskId}] {parent.Title}";
         AdapterLaunchRequest launchRequest = new()
         {
@@ -772,6 +803,28 @@ public sealed class ParentEscalationCoordinator
         ParentEscalationEvent escalation,
         HarnessPromptProfile? promptProfile = null)
     {
+        return BuildDesignerArbitrationPromptCore(parent, escalation, promptProfile, precollectedVcsSummary: null);
+    }
+
+    public async Task<string> BuildDesignerArbitrationPromptAsync(
+        TaskItem parent,
+        ParentEscalationEvent escalation,
+        HarnessPromptProfile? promptProfile = null,
+        CancellationToken cancellationToken = default)
+    {
+        TaskItem? childTask = _boardService.GetTaskDetail(escalation.ChildTaskId)?.Task;
+        string? vcsSummary = childTask is not null
+            ? await TryCollectChildVcsSummaryAsync(childTask, cancellationToken).ConfigureAwait(false)
+            : null;
+        return BuildDesignerArbitrationPromptCore(parent, escalation, promptProfile, vcsSummary);
+    }
+
+    private string BuildDesignerArbitrationPromptCore(
+        TaskItem parent,
+        ParentEscalationEvent escalation,
+        HarnessPromptProfile? promptProfile,
+        string? precollectedVcsSummary)
+    {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         string repoId = _boardService.Config.RepositoryId;
         string repoArg = profile.SupportsPerSessionMcpBinding || string.IsNullOrWhiteSpace(repoId)
@@ -793,40 +846,355 @@ public sealed class ParentEscalationCoordinator
             sb.AppendLine($"- 说明：{escalation.Reason}");
         }
 
+        string prepackedContext = BuildBoundedArbitrationContext(parent, escalation, precollectedVcsSummary);
+        if (!string.IsNullOrWhiteSpace(prepackedContext))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 预打包仲裁上下文（≤2.5KB，已由服务端自动聚合）");
+            sb.AppendLine(prepackedContext);
+        }
+
         sb.AppendLine();
         sb.AppendLine("## 裁决步骤");
-        sb.AppendLine($"1. 核查现状：调 `board_get_progress(taskId={escalation.ChildTaskId}{repoArg})`、`board_list_messages(taskId={parent.Id}, unreadOnly=true{repoArg})`、`board_manage_governance(action=\"get\", taskId={escalation.ChildTaskId}{repoArg})` 与 `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})`。");
         if (escalation.PendingScopeRevisionId.HasValue)
         {
-            sb.AppendLine("2. 审慎评估：勿盲目放开配置/预算/基线权限，优先指导子单合并用例、精简改动或拆分任务。");
-            sb.AppendLine($"3. 执行裁决（子单若已 Failed 裁决后补调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`）：");
+            sb.AppendLine("1. 基于上方预打包上下文与兄弟冲突预检审慎评估：勿盲目放开配置/预算/基线权限，优先指导子单合并用例、精简改动或拆分任务。");
+            sb.AppendLine($"2. 执行裁决（子单若已 Failed 裁决后补调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`）：");
             sb.AppendLine($"   - 同意：`board_manage_governance(action=\"approve_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, approvalText=\"...\"{repoArg})`");
             sb.AppendLine($"   - 驳回并给替代方案：`board_manage_governance(action=\"reject_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, reason=\"...\"{repoArg})`");
         }
         else if (string.Equals(escalation.EscalationKind, "ChildQuestion", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("2. 尽快评估回复：若涉 `ExcludedScopes` 黑名单（不可直接移除），指导兼容过渡方案或明确边界。");
-            sb.AppendLine($"3. 裁决回复：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Reply\", content=\"...\"{repoArg})`（按需配合 `approve_expand`/`reject_expand` 或 `board_create_task`）。");
+            sb.AppendLine("1. 基于上方预打包请示原文与范围摘要评估回复：若涉 `ExcludedScopes` 黑名单（不可直接移除），指导兼容过渡方案或明确边界。");
+            sb.AppendLine($"2. 裁决回复：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Reply\", content=\"...\"{repoArg})`（按需配合 `approve_expand`/`reject_expand` 或 `board_create_task`）。");
         }
         else if (string.Equals(escalation.EscalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("2. 核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
-            sb.AppendLine($"3. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，必要时调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
+            sb.AppendLine("1. 基于上方预打包改动与失败状态核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
+            sb.AppendLine($"2. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，必要时调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
         }
         else
         {
-            sb.AppendLine("2. 核查失败根因，区分可修复问题与任务拆分边界调整。");
-            sb.AppendLine($"3. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，若已 Failed 则调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
+            sb.AppendLine("1. 基于上方预打包状态与改动摘要核查失败根因，区分可修复问题与任务拆分边界调整。");
+            sb.AppendLine($"2. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，若已 Failed 则调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
         }
+        sb.AppendLine($"3. 按需补查：关键上下文已内联，仅信息不足时再调 `board_list_messages(taskId={parent.Id}, unreadOnly=true{repoArg})` / `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})` / `board_get_progress(taskId={escalation.ChildTaskId}{repoArg})`。");
         sb.AppendLine("4. 仅做评估调度，**禁止修改主仓库代码**；确需人工拍板时在回复中列明权衡后结束本轮。");
         return sb.ToString();
     }
 
-    private string BuildOfflineSessionWakePrompt(
+    public string BuildBoundedArbitrationContext(
+        TaskItem parent,
+        ParentEscalationEvent escalation,
+        string? precollectedVcsSummary = null)
+    {
+        TaskDetailSnapshot? parentDetail = _boardService.GetTaskDetail(parent.Id);
+        TaskDetailSnapshot? childDetail = _boardService.GetTaskDetail(escalation.ChildTaskId);
+        TaskItem? child = childDetail?.Task;
+
+        StringBuilder ctx = new();
+        if (child is not null)
+        {
+            ctx.AppendLine($"- 子单状态：`{child.Status}`｜Scope Rev.{child.CurrentScopeRevision}｜评审：`{child.LatestReviewVerdict}`｜重试：{child.RetryCount}（上游冲突：{child.UpstreamConflictRetryCount}）");
+            if (!string.IsNullOrWhiteSpace(child.LastError))
+            {
+                ctx.AppendLine($"- 最近错误：{TruncateForSummary(child.LastError, 260)}");
+            }
+
+            string vcsLine = !string.IsNullOrWhiteSpace(precollectedVcsSummary)
+                ? precollectedVcsSummary
+                : FormatStaticChangedFilesSummary(child);
+            ctx.AppendLine($"- 改动文件/DiffStat：{vcsLine}");
+
+            string allowedText = child.AllowedScopes.Count > 0
+                ? string.Join("、", child.AllowedScopes.Take(12).Select(s => $"`{s}`")) + (child.AllowedScopes.Count > 12 ? $" 等 {child.AllowedScopes.Count} 项" : string.Empty)
+                : "（未限定）";
+            ctx.AppendLine($"- 当前批准范围：{allowedText}");
+            if (child.ExcludedScopes.Count > 0)
+            {
+                string excludedText = string.Join("、", child.ExcludedScopes.Take(8).Select(s => $"`{s}`")) + (child.ExcludedScopes.Count > 8 ? $" 等 {child.ExcludedScopes.Count} 项" : string.Empty);
+                ctx.AppendLine($"- 当前排除范围：{excludedText}");
+            }
+        }
+
+        // 待审扩范围路径与活跃兄弟子单 AllowedScopes 冲突预检
+        List<string> requestedPaths = escalation.RequestedPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (requestedPaths.Count == 0 && _governanceService is not null && child is not null)
+        {
+            TaskGovernanceDetail govDetail = _governanceService.GetGovernanceDetail(child.Id);
+            TaskScopeRevision? pendingRev = govDetail.ScopeRevisions
+                .Where(r => r.Status == Enum_ScopeRevisionStatus.Pending)
+                .OrderByDescending(r => r.Id)
+                .FirstOrDefault();
+            if (pendingRev is not null)
+            {
+                requestedPaths = pendingRev.AddedPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+            }
+        }
+
+        if (requestedPaths.Count > 0 && parentDetail is not null)
+        {
+            List<string> conflicts = DetectSiblingScopeConflicts(parentDetail.Subtasks, escalation.ChildTaskId, requestedPaths);
+            if (conflicts.Count > 0)
+            {
+                ctx.AppendLine($"- ⚠️ 活跃兄弟范围冲突预检（命中 {conflicts.Count} 处）：");
+                foreach (string conflict in conflicts.Take(6))
+                {
+                    ctx.AppendLine($"  - {conflict}");
+                }
+            }
+            else
+            {
+                int activeSiblingCount = parentDetail.Subtasks.Count(s => s.Id != escalation.ChildTaskId && !TaskStateMachine.IsTerminal(s.Status));
+                ctx.AppendLine($"- ✅ 活跃兄弟范围冲突预检：已比对 {activeSiblingCount} 个活跃兄弟子单，无范围重叠。");
+            }
+        }
+
+        // 未读请示原文内联
+        if (_messageService is not null)
+        {
+            IReadOnlyList<TaskMessage> unreadParentMsgs = _messageService.GetMessages(parent.Id, unreadOnly: true);
+            List<TaskMessage> relevantUnread = unreadParentMsgs
+                .Where(m => m.FromTaskId == escalation.ChildTaskId)
+                .OrderBy(m => m.Id)
+                .ToList();
+            if (relevantUnread.Count == 0 && unreadParentMsgs.Count > 0)
+            {
+                relevantUnread = unreadParentMsgs.OrderByDescending(m => m.Id).Take(2).OrderBy(m => m.Id).ToList();
+            }
+
+            if (relevantUnread.Count > 0)
+            {
+                ctx.AppendLine($"- 未读请示/消息原文（{relevantUnread.Count} 条）：");
+                foreach (TaskMessage msg in relevantUnread.Take(4))
+                {
+                    string sender = msg.SenderRole == Enum_MessageSenderRole.User
+                        ? "用户"
+                        : msg.FromTaskId.HasValue ? $"工单 #{msg.FromTaskId.Value}" : msg.SenderRole.ToString();
+                    string body = string.IsNullOrWhiteSpace(msg.Content) ? "（仅附件）" : msg.Content.Trim();
+                    ctx.AppendLine($"  - [#{msg.Id}][{sender}/{msg.Kind}] {body}");
+                    foreach (TaskAttachment att in msg.Attachments.Take(3))
+                    {
+                        ctx.AppendLine($"    - 附件 `{att.FileName}` — `{att.StoragePath}`");
+                    }
+                }
+            }
+        }
+
+        string raw = ctx.ToString().TrimEnd();
+        if (string.IsNullOrEmpty(raw))
+        {
+            return string.Empty;
+        }
+
+        const string truncSuffix = "\n…（仲裁上下文已按 2.5KB 预算截断）";
+        if (Encoding.UTF8.GetByteCount(raw) <= MAX_ARBITRATION_CONTEXT_BYTES)
+        {
+            return raw;
+        }
+
+        int budget = MAX_ARBITRATION_CONTEXT_BYTES - Encoding.UTF8.GetByteCount(truncSuffix);
+        return VcsTextDiffBuilder.TakeUtf8Prefix(raw, Math.Max(128, budget)).TrimEnd('\r', '\n') + truncSuffix;
+    }
+
+    private async Task<string?> TryCollectChildVcsSummaryAsync(TaskItem child, CancellationToken cancellationToken)
+    {
+        if (_vcsProvider is null || string.IsNullOrWhiteSpace(child.WorktreePath) || !Directory.Exists(child.WorktreePath))
+        {
+            return FormatStaticChangedFilesSummary(child);
+        }
+
+        try
+        {
+            VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(child, cancellationToken).ConfigureAwait(false);
+            if (snap.Files.Count > 0)
+            {
+                int added = snap.Files.Values.Count(f => f.ChangeKind == VcsFileChangeKind.Added);
+                int modified = snap.Files.Values.Count(f => f.ChangeKind == VcsFileChangeKind.Modified);
+                int deleted = snap.Files.Values.Count(f => f.ChangeKind == VcsFileChangeKind.Deleted);
+                string cleanState = snap.IsClean ? "干净" : $"未提交脏文件 {snap.DirtyFiles.Count} 个";
+                List<string> paths = snap.Files.Keys.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(8).ToList();
+                string filePreview = string.Join("、", paths.Select(p => $"`{p}`"));
+                string more = snap.Files.Count > paths.Count ? $" 等共 {snap.Files.Count} 个" : string.Empty;
+                return $"{_vcsProvider.Capabilities.VcsKind}：+{added} / ~{modified} / -{deleted}（{cleanState}）；{filePreview}{more}";
+            }
+
+            if (snap.ChangedPaths.Count > 0)
+            {
+                List<string> paths = snap.ChangedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(8).ToList();
+                string filePreview = string.Join("、", paths.Select(p => $"`{p}`"));
+                string more = snap.ChangedPaths.Count > paths.Count ? $" 等共 {snap.ChangedPaths.Count} 个" : string.Empty;
+                return $"{_vcsProvider.Capabilities.VcsKind}：共 {snap.ChangedPaths.Count} 个改动文件；{filePreview}{more}";
+            }
+
+            return $"{_vcsProvider.Capabilities.VcsKind}：当前无改动（{(snap.IsClean ? "干净" : $"脏文件 {snap.DirtyFiles.Count} 个")}）";
+        }
+        catch
+        {
+            try
+            {
+                IReadOnlySet<string>? paths = await _vcsProvider.ListChangedPathsAsync(child, cancellationToken).ConfigureAwait(false);
+                if (paths is { Count: > 0 })
+                {
+                    List<string> top = paths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(8).ToList();
+                    string more = paths.Count > top.Count ? $" 等共 {paths.Count} 个" : string.Empty;
+                    return $"{_vcsProvider.Capabilities.VcsKind}：共 {paths.Count} 个改动文件；{string.Join("、", top.Select(p => $"`{p}`"))}{more}";
+                }
+            }
+            catch
+            {
+                // 回退到静态已记录文件列表
+            }
+
+            return FormatStaticChangedFilesSummary(child);
+        }
+    }
+
+    private static string FormatStaticChangedFilesSummary(TaskItem child)
+    {
+        if (child.ChangedFiles.Count == 0)
+        {
+            return "当前暂无已记录改动文件";
+        }
+
+        List<string> top = child.ChangedFiles.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).Take(8).ToList();
+        string more = child.ChangedFiles.Count > top.Count ? $" 等共 {child.ChangedFiles.Count} 个" : string.Empty;
+        return $"共 {child.ChangedFiles.Count} 个改动文件；{string.Join("、", top.Select(p => $"`{p}`"))}{more}";
+    }
+
+    internal static List<string> DetectSiblingScopeConflicts(
+        IReadOnlyList<TaskItem> subtasks,
+        long childTaskId,
+        IReadOnlyList<string> requestedPaths)
+    {
+        List<string> conflicts = [];
+        List<TaskItem> activeSiblings = subtasks
+            .Where(s => s.Id != childTaskId && !TaskStateMachine.IsTerminal(s.Status) && s.AllowedScopes.Count > 0)
+            .OrderBy(s => s.Id)
+            .ToList();
+        if (activeSiblings.Count == 0 || requestedPaths.Count == 0)
+        {
+            return conflicts;
+        }
+
+        foreach (string req in requestedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(req))
+            {
+                continue;
+            }
+
+            foreach (TaskItem sib in activeSiblings)
+            {
+                List<string> matchedScopes = sib.AllowedScopes
+                    .Where(sibScope => AreScopePatternsOverlapping(req, sibScope))
+                    .Take(3)
+                    .ToList();
+                if (matchedScopes.Count > 0)
+                {
+                    conflicts.Add($"`{req}` 与活跃兄弟 #{sib.Id}《{sib.Title}》范围 {string.Join("、", matchedScopes.Select(s => $"`{s}`"))} 重叠");
+                }
+            }
+        }
+
+        return conflicts;
+    }
+
+    internal static bool AreScopePatternsOverlapping(string? patternA, string? patternB)
+    {
+        string normA = ScopePathMatcher.NormalizePath(patternA, allowTrailingSlash: true);
+        string normB = ScopePathMatcher.NormalizePath(patternB, allowTrailingSlash: true);
+        if (string.IsNullOrEmpty(normA) || string.IsNullOrEmpty(normB))
+        {
+            return false;
+        }
+
+        if (string.Equals(normA.TrimEnd('/'), normB.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        ScopePathMatcher.ScopeRuleSet rulesA = ScopePathMatcher.Compile([normA]);
+        ScopePathMatcher.ScopeRuleSet rulesB = ScopePathMatcher.Compile([normB]);
+
+        foreach (string probe in BuildScopeProbePaths(normB))
+        {
+            if (rulesA.IsMatch(probe))
+            {
+                return true;
+            }
+        }
+
+        foreach (string probe in BuildScopeProbePaths(normA))
+        {
+            if (rulesB.IsMatch(probe))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<string> BuildScopeProbePaths(string normalizedPattern)
+    {
+        string trimmed = normalizedPattern.TrimEnd('/');
+        if (!trimmed.Contains('*') && !trimmed.Contains('?'))
+        {
+            yield return trimmed;
+            if (normalizedPattern.EndsWith('/'))
+            {
+                yield return $"{trimmed}/__probe__.cs";
+                yield return $"{trimmed}/sub/__probe__.cs";
+            }
+            yield break;
+        }
+
+        // 将通配符替换为典型探针段以检测目录包含或同前缀通配重叠
+        string probe1 = trimmed.Replace("**", "sub/nested", StringComparison.Ordinal)
+            .Replace("*", "sample", StringComparison.Ordinal)
+            .Replace("?", "x", StringComparison.Ordinal);
+        yield return probe1;
+
+        string probe2 = trimmed.Replace("/**", "/__probe__.cs", StringComparison.Ordinal)
+            .Replace("**", "__probe__", StringComparison.Ordinal)
+            .Replace("*", "__probe__", StringComparison.Ordinal)
+            .Replace("?", "a", StringComparison.Ordinal);
+        if (!string.Equals(probe2, probe1, StringComparison.Ordinal))
+        {
+            yield return probe2;
+        }
+
+        int wildIdx = trimmed.IndexOfAny(['*', '?']);
+        if (wildIdx > 0)
+        {
+            int lastSlash = trimmed.LastIndexOf('/', wildIdx - 1);
+            if (lastSlash > 0)
+            {
+                string dirPrefix = trimmed[..lastSlash];
+                yield return $"{dirPrefix}/__probe__.cs";
+            }
+        }
+    }
+
+    internal string BuildOfflineSessionWakePrompt(
         TaskItem task,
         string reason,
         HarnessPromptProfile? promptProfile = null)
     {
+        return BuildOfflineSessionWakePrompt(task, reason, promptProfile, out _, out _);
+    }
+
+    internal string BuildOfflineSessionWakePrompt(
+        TaskItem task,
+        string reason,
+        HarnessPromptProfile? promptProfile,
+        out bool allUnreadInlined,
+        out long? maxInlinedMessageId)
+    {
+        allUnreadInlined = false;
+        maxInlinedMessageId = null;
+
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         string repoId = _boardService.Config.RepositoryId;
         string repoArg = profile.SupportsPerSessionMcpBinding || string.IsNullOrWhiteSpace(repoId)
@@ -835,23 +1203,66 @@ public sealed class ParentEscalationCoordinator
         StringBuilder sb = new();
         sb.AppendLine($"[AgentBoard 会话唤醒] 工单 #{task.Id}《{task.Title}》");
         sb.AppendLine($"- 原因：{reason}");
+
+        bool truncated = false;
+        int unreadCount = 0;
         if (_messageService is not null)
         {
-            IReadOnlyList<TaskMessage> unread = _messageService.GetMessages(task.Id, unreadOnly: true);
-            if (unread.Count > 0)
+            IReadOnlyList<TaskMessage> unread = _messageService
+                .GetMessages(task.Id, unreadOnly: true)
+                .OrderBy(m => m.Id)
+                .ToList();
+            unreadCount = unread.Count;
+            if (unreadCount > 0)
             {
-                sb.AppendLine($"- 未读消息（{unread.Count} 条）：");
-                foreach (TaskMessage msg in unread.Take(5))
+                StringBuilder unreadSb = new();
+                foreach (TaskMessage msg in unread)
                 {
                     string sender = msg.SenderRole == Enum_MessageSenderRole.User
                         ? "用户"
                         : msg.FromTaskId.HasValue ? $"工单 #{msg.FromTaskId.Value}" : msg.SenderRole.ToString();
-                    sb.AppendLine($"  - [#{msg.Id}][{sender}/{msg.Kind}] {TruncateForSummary(msg.Content, 300)}");
+                    string contentText = string.IsNullOrWhiteSpace(msg.Content) ? "（仅附带附件）" : msg.Content.Trim();
+                    unreadSb.AppendLine($"- [#{msg.Id}][{sender}/{msg.Kind}] {contentText}");
+                    foreach (TaskAttachment att in msg.Attachments)
+                    {
+                        string kindTag = att.IsImage ? "图片" : "文件";
+                        unreadSb.AppendLine($"  - 附件[{kindTag}] `{att.FileName}` — `{att.StoragePath}`");
+                    }
+                }
+
+                string fullUnreadText = unreadSb.ToString().TrimEnd('\r', '\n');
+                int unreadBytes = Encoding.UTF8.GetByteCount(fullUnreadText);
+                sb.AppendLine($"- 未读消息（共 {unreadCount} 条）：");
+                if (unreadBytes <= MAX_OFFLINE_WAKE_UNREAD_BYTES)
+                {
+                    sb.AppendLine(fullUnreadText);
+                    allUnreadInlined = true;
+                    maxInlinedMessageId = unread[^1].Id;
+                }
+                else
+                {
+                    const string truncMarker = "\n…（未读消息超过 4KB 预算已截断，其余消息保持未读）";
+                    int budget = MAX_OFFLINE_WAKE_UNREAD_BYTES - Encoding.UTF8.GetByteCount(truncMarker);
+                    string clipped = VcsTextDiffBuilder.TakeUtf8Prefix(fullUnreadText, Math.Max(128, budget)).TrimEnd('\r', '\n');
+                    sb.AppendLine(clipped + truncMarker);
+                    truncated = true;
                 }
             }
         }
 
-        sb.AppendLine($"请调 `board_list_messages(taskId={task.Id}, unreadOnly=true{repoArg})` 查看完整消息并继续推进。");
+        if (truncated)
+        {
+            sb.AppendLine($"请按需调 `board_list_messages(taskId={task.Id}, unreadOnly=true{repoArg})` 查看完整未读消息并继续推进。");
+        }
+        else if (unreadCount > 0)
+        {
+            sb.AppendLine("以上全部未读消息已完整内联并标记已读，请直接继续推进。");
+        }
+        else
+        {
+            sb.AppendLine("请直接继续推进当前工单。");
+        }
+
         return sb.ToString();
     }
 

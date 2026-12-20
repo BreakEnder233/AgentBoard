@@ -4,6 +4,7 @@ using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Adapters.Prompts;
@@ -49,7 +50,7 @@ public static class TaskPromptBuilder
         VcsCapabilities? vcsCapabilities = null)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
-        VcsCapabilities vcs = vcsCapabilities ?? VcsCapabilities.GitDefault;
+        VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         TaskItem task = detail.Task;
         string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId, profile);
         ParentContextSnapshot? parentCtx = detail.ParentContext;
@@ -143,7 +144,7 @@ public static class TaskPromptBuilder
         VcsCapabilities? vcsCapabilities = null)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
-        VcsCapabilities vcs = vcsCapabilities ?? VcsCapabilities.GitDefault;
+        VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         TaskItem task = detail.Task;
         string repoArgSuffix = BuildRepoIdArgSuffix(config.RepositoryId, profile);
         ParentContextSnapshot? parentCtx = detail.ParentContext;
@@ -223,14 +224,21 @@ public static class TaskPromptBuilder
         Enum_MergeFailureKind failureKind = Enum_MergeFailureKind.None,
         HarnessPromptProfile? promptProfile = null,
         BoardProjectConfig? config = null,
-        VcsCapabilities? vcsCapabilities = null)
+        VcsCapabilities? vcsCapabilities = null,
+        MergeFailureDiagnostics? diagnostics = null,
+        string? fullLogFilePath = null)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
-        VcsCapabilities vcs = vcsCapabilities ?? VcsCapabilities.GitDefault;
+        VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         string baseBranch = string.IsNullOrWhiteSpace(config?.BaseBranch) ? "main" : config.BaseBranch.Trim();
         string remoteName = string.IsNullOrWhiteSpace(config?.RemoteName) ? "origin" : config.RemoteName.Trim();
         string repoArgSuffix = BuildRepoIdArgSuffix(config?.RepositoryId, profile);
         string rebaseCmdHint = $"有远端执行 `git fetch {remoteName}` + `git rebase {remoteName}/{baseBranch}`（无远端直接 `git rebase {baseBranch}`）";
+        MergeFailureDiagnostics effectiveDiag = diagnostics ?? MergeFailureDiagnosticsExtractor.Extract(
+            failureKind,
+            failureReason,
+            outputLog,
+            fullLogFilePath: fullLogFilePath);
         StringBuilder sb = new();
 
         sb.AppendLine($"工单 **#{task.Id}：{task.Title}** 合并验证失败，请修复后重新交卷。");
@@ -245,25 +253,31 @@ public static class TaskPromptBuilder
         sb.AppendLine($"- 工作目录：`{task.WorktreePath}`{branchPart}");
         sb.AppendLine($"- 失败原因：{failureReason}");
 
-        IReadOnlyList<string> failedTests = failureKind == Enum_MergeFailureKind.PushRejected
-            ? []
-            : MergeFailureSummaryHelper.ExtractFailedTestNames(outputLog);
-        if (failedTests.Count > 0)
+        if (effectiveDiag.HasStructuredDiagnostics)
         {
             sb.AppendLine();
-            sb.AppendLine("## 失败测试用例速览");
-            foreach (string testName in failedTests)
-            {
-                sb.AppendLine($"- `{testName}`");
-            }
-            sb.AppendLine("- 核对失败用例：旧测试预期过时则同步更新，新代码回归则修生产代码，严禁删测试或放宽断言。");
+            sb.AppendLine(effectiveDiag.SummaryMarkdown);
         }
-
-        sb.AppendLine();
-        sb.AppendLine("## 失败日志摘录");
-        sb.AppendLine("```text");
-        sb.AppendLine(outputLog);
-        sb.AppendLine("```");
+        else if (!string.IsNullOrWhiteSpace(outputLog))
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 失败日志摘录");
+            sb.AppendLine("```text");
+            const int maxFallbackLogBytes = 3072;
+            string boundedLog = Encoding.UTF8.GetByteCount(outputLog) <= maxFallbackLogBytes
+                ? outputLog.TrimEnd()
+                : VcsTextDiffBuilder.TakeUtf8Prefix(outputLog, maxFallbackLogBytes).TrimEnd() + "\n... (log truncated)";
+            sb.AppendLine(boundedLog);
+            sb.AppendLine("```");
+            if (!string.IsNullOrWhiteSpace(effectiveDiag.FullLogFilePath))
+            {
+                sb.AppendLine($"- 完整原始日志：`{effectiveDiag.FullLogFilePath}`（按需分段读取）。");
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(effectiveDiag.FullLogFilePath))
+        {
+            sb.AppendLine($"- 完整原始日志：`{effectiveDiag.FullLogFilePath}`（按需分段读取）。");
+        }
 
         sb.AppendLine();
         sb.AppendLine("## 处理步骤");
@@ -814,25 +828,40 @@ public static class TaskPromptBuilder
             : profile.AuditSubagentGuidance.Trim();
 
         sb.AppendLine("## 父单验收前独立审计轮次（强制门禁，达成共识前禁止收尾）");
-        sb.AppendLine($"1. **派遣独立子代理审查**（`MaxParentAuditRounds={config.MaxParentAuditRounds}`，按 `[P0]`/`[P1]` 阻塞项与 `[P2]`/`[Nit]` 建议项分级）：{auditGuidance}");
+        sb.AppendLine($"1. **优先调用托管只读独立审计**（`MaxParentAuditRounds={config.MaxParentAuditRounds}`，按轮次收敛：R1 全量 `[P0]`/`[P1]` 阻塞、`[P2]`/`[Nit]` 不阻塞；R2 仅验增量回归与上轮阻塞项闭环；达上限轮仅真 `[P0]` 阻塞且非 `[P0]` 自动降级 `[Nit]` 放行）：直接调 `board_manage_governance(action=\"run_parent_audit\", taskId={task.Id}{repoArgSuffix})`；若需手工调度独立子代理则遵循：{auditGuidance}");
         if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)
         {
-            string prevCommitHint = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(govSummary.LatestParentAuditCommitHash)
+            string prevBaselineHint = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(govSummary.LatestParentAuditCommitHash)
                 ? $"`git diff {govSummary.LatestParentAuditCommitHash[..Math.Min(12, govSummary.LatestParentAuditCommitHash.Length)]}..HEAD`"
-                : "上一轮审计基线对比当前变更文件";
-            sb.AppendLine($"   - **R2+ 增量 Diff 复审（第 {govSummary.ParentAuditRoundCount} 轮结论：{govSummary.LatestParentAuditVerdict}，剩余阻塞项：{govSummary.LatestParentAuditBlockingCount}）**：直接使用 `pro` 档位模型并仅增量核查 {prevCommitHint} 及上轮阻塞项。");
+                : "上一轮审计基线对比当前变更文件（非 Git 模式无需 git 命令）";
+            sb.AppendLine($"   - **R2+ 增量 Diff 复审（第 {govSummary.ParentAuditRoundCount} 轮结论：{govSummary.LatestParentAuditVerdict}，剩余阻塞项：{govSummary.LatestParentAuditBlockingCount}）**：直接使用 `pro` 档位模型并仅增量核查 {prevBaselineHint} 及上轮阻塞项。");
             foreach (string f in govSummary.LatestParentAuditFindings.Take(8))
             {
                 sb.AppendLine($"     - 上轮遗留项：{f}");
             }
         }
 
-        sb.AppendLine("2. **审计重点**：跨子单集成与旧测试回归、**清理技术债**（重复逻辑/死代码/临时补丁/弱化断言）、**清理不干净的程序边界**（职责泄漏/契约漂移/异常吞没）。");
+        sb.AppendLine("2. **审计重点**：跨子单集成与旧测试回归、清理技术债（重复逻辑/死代码/临时补丁/弱化断言）与不干净的程序边界（职责泄漏/契约漂移/异常吞没）。");
         string fixHint = vcs.SupportsLocalCommit
-            ? $"父单修正（`board_update_task(autoMerge=true)` + `board_start_implementation` 或派修复子单）"
-            : $"父单修正（`board_start_implementation` 隔离目录或派修复子单）";
-        sb.AppendLine($"3. **循环共识**：发现问题调 `board_manage_governance(action=\"record_parent_audit\", taskId={task.Id}{repoArgSuffix}, verdict=\"NeedsChanges\", auditorId=\"<唯一ID>\", findings=[...])` → {fixHint} → 派**全新独立子代理**（严禁复用历史轮次的子代理）复审；清零达成共识后登记 `verdict=\"Passed\"` 方可收尾关闭。");
+            ? "父单修正（`board_update_task(autoMerge=true)` + `board_start_implementation` 或派修复子单；**在 `[收尾]` 改代码跑全量测试须走 `board_run_tests` 托管队列而非终端裸跑**）"
+            : "父单修正（`board_start_implementation` 隔离目录或派修复子单；**在 `[收尾]` 改代码跑全量测试须走 `board_run_tests` 托管队列而非终端裸跑**）";
+        sb.AppendLine($"3. **分轮收敛**：若未通过则由{fixHint}整改后再次调 `run_parent_audit`（或手工派全新独立子代理并调 `record_parent_audit`）；达成 `Passed` 后方可收尾关闭（达上限轮仍有真 `[P0]` 将自动转 `Blocked` 升级人工拍板）。");
         sb.AppendLine();
+    }
+
+    private static VcsCapabilities ResolveEffectiveVcsCapabilities(VcsCapabilities? vcsCapabilities, BoardProjectConfig? config)
+    {
+        if (vcsCapabilities is not null)
+        {
+            return vcsCapabilities;
+        }
+
+        return config?.VcsKind switch
+        {
+            Enum_VcsKind.Directory => VcsCapabilities.DirectoryDefault,
+            Enum_VcsKind.Svn => VcsCapabilities.SvnDefault,
+            _ => VcsCapabilities.GitDefault
+        };
     }
 
     private static string FormatDeliveryMode(bool autoMerge, VcsCapabilities vcs)

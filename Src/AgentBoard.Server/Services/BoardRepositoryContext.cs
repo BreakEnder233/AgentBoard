@@ -256,6 +256,15 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             scopedLoggerFactory.CreateLogger<IndependentDiffReviewService>(),
             TaskLedgerService);
 
+        ParentIndependentAuditService = new ParentIndependentAuditService(
+            BoardService,
+            adapterRegistry,
+            VcsProvider,
+            processRunner,
+            GovernanceService,
+            scopedLoggerFactory.CreateLogger<ParentIndependentAuditService>(),
+            TaskLedgerService);
+
         Coordinator = new TaskExecutionCoordinator(
             BoardService,
             GitWorkspaceManager,
@@ -303,7 +312,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             ProgressSummaryService,
             ReportExportService,
             ParentEscalationCoordinator,
-            KnowledgeService);
+            KnowledgeService,
+            ParentIndependentAuditService);
 
         _workers =
         [
@@ -393,6 +403,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
     public ParentEscalationCoordinator ParentEscalationCoordinator { get; }
     public BoardSnapshotPayloadBuilder SnapshotPayloadBuilder { get; }
     public IndependentDiffReviewService IndependentDiffReviewService { get; }
+    public ParentIndependentAuditService ParentIndependentAuditService { get; }
     public TaskExecutionCoordinator Coordinator { get; }
     public BoardMcpToolDispatcher McpDispatcher { get; }
 

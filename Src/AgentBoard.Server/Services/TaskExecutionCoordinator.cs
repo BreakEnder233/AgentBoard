@@ -1470,6 +1470,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             if (updated.Status == Enum_TaskStatus.Running)
             {
+                string? fullLogFilePath = TryPersistMergeFailureLog(updated, applyResult.OutputLog);
+                MergeFailureDiagnostics diagnostics = MergeFailureDiagnosticsExtractor.Extract(
+                    applyResult.FailureKind,
+                    failureReason,
+                    applyResult.OutputLog,
+                    applyResult.Conflicts,
+                    fullLogFilePath);
                 HarnessPromptProfile retryProfile = _promptProfileResolver.ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(updated));
                 string retryPrompt = TaskPromptBuilder.BuildMergeRetryPrompt(
                     updated,
@@ -1478,8 +1485,15 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     applyResult.FailureKind,
                     retryProfile,
                     _boardService.Config,
-                    _vcsProvider.Capabilities);
-                await _mergeRetryCoordinator.HandleRetryableFailureAsync(retryOutcome, failureReason, retryPrompt, cancellationToken).ConfigureAwait(false);
+                    _vcsProvider.Capabilities,
+                    diagnostics,
+                    fullLogFilePath);
+                await _mergeRetryCoordinator.HandleRetryableFailureAsync(
+                    retryOutcome,
+                    failureReason,
+                    retryPrompt,
+                    cancellationToken,
+                    diagnostics).ConfigureAwait(false);
             }
             else if (updated.Status == Enum_TaskStatus.Failed)
             {
@@ -2417,6 +2431,30 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         return AdapterConsts.TOOL_PROFILE_WORKER;
+    }
+
+    private string? TryPersistMergeFailureLog(TaskItem task, string? outputLog)
+    {
+        if (string.IsNullOrWhiteSpace(outputLog))
+        {
+            return null;
+        }
+
+        try
+        {
+            string storageDir = _boardService.Storage.GetTaskStorageDir(task.Id, createIfMissing: true);
+            string diagDir = Path.Combine(storageDir, "merge-failures");
+            Directory.CreateDirectory(diagDir);
+            string fileName = $"retry-{task.RetryCount}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6]}.log";
+            string fullPath = Path.Combine(diagDir, fileName);
+            File.WriteAllText(fullPath, outputLog, System.Text.Encoding.UTF8);
+            return fullPath;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "落盘工单 #{TaskId} 合并失败完整日志失败（忽略非致命异常）", task.Id);
+            return null;
+        }
     }
 
     private static string ResolveLedgerPhase(TaskItem task)
