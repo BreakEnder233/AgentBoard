@@ -361,6 +361,20 @@ public sealed class BoardRepositoryManager : IHostedService
         StringComparison comparison = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
+        StringComparer pathComparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+
+        // 仅当某仓库 DataDirectory 未与其他仓库共享同一路径时纳入前缀匹配（默认 ~/.agentboard/repos/<repoId> 相互独立）。
+        Dictionary<string, int> dataDirRefCount = new(pathComparer);
+        foreach (BoardRepositoryContext ctx in _contexts.Values)
+        {
+            string? normalizedDataDir = TryNormalizePath(ctx.Config.ResolveDataDirectoryPath());
+            if (!string.IsNullOrWhiteSpace(normalizedDataDir))
+            {
+                dataDirRefCount[normalizedDataDir] = dataDirRefCount.TryGetValue(normalizedDataDir, out int c) ? c + 1 : 1;
+            }
+        }
 
         string? bestRepoId = null;
         int bestMatchLength = -1;
@@ -380,6 +394,19 @@ public sealed class BoardRepositoryManager : IHostedService
             {
                 bestMatchLength = wtMatch;
                 bestRepoId = ctx.Config.RepositoryId;
+            }
+
+            string? normalizedDataDir = TryNormalizePath(ctx.Config.ResolveDataDirectoryPath());
+            if (!string.IsNullOrWhiteSpace(normalizedDataDir) &&
+                dataDirRefCount.TryGetValue(normalizedDataDir, out int refCount) &&
+                refCount == 1)
+            {
+                int dataDirMatch = GetPathPrefixMatchLength(normalizedPath, normalizedDataDir, comparison);
+                if (dataDirMatch > bestMatchLength)
+                {
+                    bestMatchLength = dataDirMatch;
+                    bestRepoId = ctx.Config.RepositoryId;
+                }
             }
         }
 
@@ -1620,12 +1647,15 @@ public sealed class BoardRepositoryManager : IHostedService
     {
         try
         {
-            if (raw.IndexOfAny(['/', '\\', ':']) < 0)
+            string trimmed = raw.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed) ||
+                !Path.IsPathFullyQualified(trimmed) ||
+                trimmed.Contains("://", StringComparison.Ordinal))
             {
                 return null;
             }
 
-            return UserBoardConfigStore.NormalizeRepositoryPath(raw);
+            return UserBoardConfigStore.NormalizeRepositoryPath(trimmed);
         }
         catch
         {

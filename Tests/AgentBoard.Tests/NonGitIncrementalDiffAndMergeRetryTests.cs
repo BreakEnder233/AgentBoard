@@ -596,6 +596,222 @@ public sealed class NonGitIncrementalDiffAndMergeRetryTests : IDisposable
         Assert.False(coordinatorRef.IsDispatchInFlight(task2.Id));
     }
 
+    // 行为: Audit-R1 非Git基线缺失异常与大基线不伪装全文新增、Git +++count; 不被误过滤、MergeRetry停机取消不标Failed
+    [Fact]
+    public async Task AuditRound1_BaselineUnavailable_GitPlusPlus_AndMergeRetryShutdownCancel()
+    {
+        // 1) VcsTextDiffBuilder 对 Modified + baseline==null 不得伪造 --- /dev/null 全量新增
+        string unavailDiff = VcsTextDiffBuilder.BuildBoundedUnifiedDiff(
+            [("src/legacy.cs", null, "line1\nline2\n", VcsFileChangeKind.Modified)],
+            maxBytes: 4096);
+        Assert.Contains("--- a/src/legacy.cs", unavailDiff);
+        Assert.DoesNotContain("--- /dev/null", unavailDiff);
+        Assert.Contains("baseline unavailable", unavailDiff, StringComparison.OrdinalIgnoreCase);
+
+        // 2) TestDiffGuardEvaluator：非 Git 基线抛 InvalidOperationException 或 >2MB 大基线时跳过全文误计
+        string bigContent = BuildLargeTestFileContent(testMethodCount: 15, paddingLinesPerMethod: 10, assertionSuffix: "v1");
+        byte[] bigCandidateBytes = Encoding.UTF8.GetBytes(bigContent);
+        byte[] hugeBaselineBytes = new byte[2 * 1024 * 1024 + 128];
+        Array.Fill(hugeBaselineBytes, (byte)'a');
+
+        StubVcsProvider throwingBaselineVcs = new(
+            exportBytes: (_, path) => path == "Tests/UnavailTests.cs" || path == "Tests/HugeBaseTests.cs" ? bigCandidateBytes : null,
+            exportBaselineBytes: (_, path) => path == "Tests/UnavailTests.cs"
+                ? throw new InvalidOperationException("truncated baseline unavailable")
+                : hugeBaselineBytes);
+
+        TaskItem dummyTask = new() { Id = 404, Title = "基线不可信回归", WorktreePath = _tempRoot };
+        Dictionary<string, VcsFileEntry> modFiles = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Tests/UnavailTests.cs"] = new VcsFileEntry { RelativePath = "Tests/UnavailTests.cs", ChangeKind = VcsFileChangeKind.Modified },
+            ["Tests/HugeBaseTests.cs"] = new VcsFileEntry { RelativePath = "Tests/HugeBaseTests.cs", ChangeKind = VcsFileChangeKind.Modified }
+        };
+
+        TestDiffGuardResult nonGitRes = await TestDiffGuardEvaluator.EvaluateAsync(
+            _tempRoot,
+            "snap-1",
+            modFiles,
+            new VerifyScalePolicyConfig { Enabled = true, BlockOnViolation = true, MaxAddedTestLines = 5, MaxAddedTestMethods = 1 },
+            activeWaiver: null,
+            new StubProcessRunner((_, _, _) => new CommandExecutionResult { ExitCode = 1 }),
+            supportsGitDiff: false,
+            vcsProvider: throwingBaselineVcs,
+            task: dummyTask,
+            cancellationToken: CancellationToken.None);
+        Assert.True(nonGitRes.Passed, string.Join("；", nonGitRes.Violations));
+        Assert.Equal(0, nonGitRes.AddedTestLines);
+        Assert.Equal(0, nonGitRes.AddedTestMethods);
+
+        // 3) Git diff 中合法代码行 ++count;（unified diff 行文本为 +++count;）不得被文件头 +++ 过滤器误丢弃
+        string fakeGitDiff =
+            "diff --git a/Tests/CounterTests.cs b/Tests/CounterTests.cs\n" +
+            "--- a/Tests/CounterTests.cs\n" +
+            "+++ b/Tests/CounterTests.cs\n" +
+            "@@ -1,2 +1,4 @@\n" +
+            " int count = 0;\n" +
+            "+++count;\n" +
+            "+Assert.Equal(1, count);\n";
+        TestDiffGuardResult gitPlusPlusRes = await TestDiffGuardEvaluator.EvaluateAsync(
+            _tempRoot,
+            "HEAD~1",
+            new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Tests/CounterTests.cs"] = new VcsFileEntry { RelativePath = "Tests/CounterTests.cs", ChangeKind = VcsFileChangeKind.Modified }
+            },
+            new VerifyScalePolicyConfig { Enabled = true, BlockOnViolation = false, MaxAddedTestLines = 100, MaxAddedTestMethods = 10 },
+            activeWaiver: null,
+            new StubProcessRunner((_, args, _) =>
+            {
+                if (args.Contains("diff"))
+                {
+                    return new CommandExecutionResult { ExitCode = 0, StandardOutput = fakeGitDiff };
+                }
+
+                return new CommandExecutionResult { ExitCode = 0, StandardOutput = string.Empty };
+            }),
+            supportsGitDiff: true,
+            cancellationToken: CancellationToken.None);
+        Assert.Equal(2, gitPlusPlusRes.AddedTestLines);
+
+        // 4) IndependentDiffReviewService 非 Git 下基线抛 InvalidOperationException 标注基线不可用而非伪装全新增
+        string indDbPath = Path.Combine(_tempRoot, "ind-unavail.db");
+        BoardProjectConfig indCfg = new()
+        {
+            RepositoryName = "IndUnavail",
+            RepositoryRoot = _tempRoot,
+            DataDirectory = Path.Combine(_tempRoot, "ind-data"),
+            VcsKind = Enum_VcsKind.Directory,
+            IndependentDiffReview = new IndependentDiffReviewConfig { Enabled = true, AdapterName = "capture-unavail", MaxDiffBytes = 8192 }
+        };
+        SqliteTaskRepository indRepo = new(indDbPath);
+        indRepo.Initialize();
+        SqliteTaskGovernanceRepository indGovRepo = new(indRepo);
+        BoardChangeNotifier indNotifier = new();
+        TaskAttachmentService indAtt = new(new SqliteTaskAttachmentRepository(indDbPath), indRepo, indCfg, indNotifier);
+        TaskStorageService indStorage = new(indRepo, indCfg, indNotifier, indAtt);
+        TaskGovernanceService indGov = new(indRepo, indGovRepo, indCfg, indStorage, indNotifier);
+        TaskBoardService indBoard = new(indRepo, indCfg, indNotifier, attachmentService: indAtt, storageService: indStorage, governanceService: indGov);
+        TaskItem indTask = indBoard.CreateTask(new CreateTaskRequest { Title = "独立审查基线缺失", PublishImmediately = true });
+        indBoard.TryClaimNextQueuedTask(t => t.Id == indTask.Id);
+        CapturingReviewAdapter indAdapter = new("capture-unavail", indGov) { ExpectedFingerprint = "fp-unavail" };
+        IndependentDiffReviewService indService = new(
+            indBoard,
+            new HarnessAdapterRegistry([indAdapter]),
+            throwingBaselineVcs,
+            new StubProcessRunner((_, _, _) => new CommandExecutionResult { ExitCode = 0 }),
+            indGov);
+        await indService.ReviewCandidateAsync(
+            indBoard.GetTaskDetail(indTask.Id)!.Task,
+            new VcsCandidateSnapshot
+            {
+                BaselineId = "snap-base",
+                Fingerprint = "fp-unavail",
+                Files = new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Tests/UnavailTests.cs"] = new VcsFileEntry { RelativePath = "Tests/UnavailTests.cs", ChangeKind = VcsFileChangeKind.Modified }
+                },
+                ChangedPaths = new HashSet<string>(["Tests/UnavailTests.cs"], StringComparer.OrdinalIgnoreCase)
+            },
+            CancellationToken.None);
+        Assert.NotNull(indAdapter.LastLaunchRequest);
+        Assert.Contains("基线缺失/不可信", indAdapter.LastLaunchRequest!.Prompt);
+        Assert.DoesNotContain("--- /dev/null", indAdapter.LastLaunchRequest.Prompt);
+
+        // 5) MergeRetryCoordinator 停机取消时不得将工单永久标为 Failed，且确保释放 in-flight
+        string mrDbPath = Path.Combine(_tempRoot, "mr-cancel.db");
+        BoardProjectConfig mrCfg = new()
+        {
+            RepositoryName = "MrCancel",
+            RepositoryRoot = _tempRoot,
+            DataDirectory = Path.Combine(_tempRoot, "mr-data"),
+            DefaultAdapter = "cancel-adapter",
+            PreferFreshFixSessionOnMergeFailure = true,
+            AutoLaunchFixSessionOnMergeFallback = true,
+            MaxMergeRetries = 3
+        };
+        SqliteTaskRepository mrRepo = new(mrDbPath);
+        mrRepo.Initialize();
+        BoardChangeNotifier mrNotifier = new();
+        TaskAttachmentService mrAtt = new(new SqliteTaskAttachmentRepository(mrDbPath), mrRepo, mrCfg, mrNotifier);
+        TaskStorageService mrStorage = new(mrRepo, mrCfg, mrNotifier, mrAtt);
+        TaskBoardService mrBoard = new(mrRepo, mrCfg, mrNotifier, attachmentService: mrAtt, storageService: mrStorage);
+        TaskItem mrTask = mrBoard.CreateTask(new CreateTaskRequest { Title = "停机取消重试测试", AdapterName = "cancel-adapter", AutoMerge = true, PublishImmediately = true });
+        mrBoard.TryClaimNextQueuedTask(t => t.Id == mrTask.Id);
+        mrBoard.BindExecutionContext(mrTask.Id, "old-sess-cancel", mrTask.Title, "task/t-cancel", _tempRoot);
+        mrBoard.MarkSubmittedForMerge(mrTask.Id, "ready");
+        MergeRetryOutcome mrOutcome = mrBoard.MarkMergeRetryNeededWithOutcome(
+            mrTask.Id,
+            "verify failed",
+            outputLog: null,
+            Enum_MergeFailureKind.VerifyFailed,
+            baseHeadHash: null);
+
+        using CancellationTokenSource shutdownCts = new();
+        bool inFlightEntered = false;
+        bool inFlightExited = false;
+        CancellingAdapter cancelAdapter = new("cancel-adapter", shutdownCts);
+        MergeRetryCoordinator mrCoord = new(
+            mrBoard,
+            new HarnessAdapterRegistry([cancelAdapter]),
+            new MergeWaitHub(mrBoard, mrNotifier),
+            messageService: null,
+            NullLogger.Instance,
+            onEnterInFlight: _ => inFlightEntered = true,
+            onExitInFlight: _ => inFlightExited = true);
+
+        await mrCoord.HandleRetryableFailureAsync(
+            mrOutcome,
+            "verify failed",
+            "err log",
+            shutdownCts.Token);
+
+        Assert.True(inFlightEntered);
+        Assert.True(inFlightExited);
+        Assert.Equal(Enum_TaskStatus.Running, mrBoard.GetTaskDetail(mrTask.Id)!.Task.Status);
+    }
+
+    private sealed class StubVcsProvider(
+        Func<TaskItem, string, byte[]?> exportBytes,
+        Func<TaskItem, string, byte[]?> exportBaselineBytes) : IVcsWorkspaceProvider
+    {
+        public VcsCapabilities Capabilities => VcsCapabilities.DirectoryDefault;
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) => Task.FromResult<string?>("snap-base");
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult<IReadOnlySet<string>?>(null);
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) => Task.FromResult(exportBytes(task, relativePath));
+        public Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) => Task.FromResult(exportBaselineBytes(task, relativePath));
+        public Task<VcsApplyResult> ApplyToBaselineAsync(TaskItem task, VcsCandidateSnapshot? expectedSubmittedCandidate, Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard, CancellationToken cancellationToken) => throw new NotImplementedException();
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+    }
+
+    private sealed class CancellingAdapter(string name, CancellationTokenSource shutdownCts) : IHarnessAdapter
+    {
+        public string Name => name;
+        public bool IsAvailable => true;
+        public string StatusSummary => "ok";
+
+        public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+        {
+            shutdownCts.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new OperationCanceledException(shutdownCts.Token);
+        }
+
+        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
+            => Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Idle });
+
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
+        {
+            shutdownCts.Cancel();
+            throw new OperationCanceledException(shutdownCts.Token);
+        }
+
+        public string BuildSessionOpenHint(string sessionId) => sessionId;
+    }
+
     private static string BuildLargeTestFileContent(int testMethodCount, int paddingLinesPerMethod, string assertionSuffix)
     {
         StringBuilder sb = new();

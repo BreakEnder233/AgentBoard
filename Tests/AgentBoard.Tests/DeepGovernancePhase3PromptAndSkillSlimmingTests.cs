@@ -276,7 +276,7 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
 
         byte[] agentsBytes = File.ReadAllBytes(agentsPath);
         string agentsText = Encoding.UTF8.GetString(agentsBytes);
-        Assert.True(agentsBytes.Length <= 2200, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 2200 bytes");
+        Assert.True(agentsBytes.Length <= 2000, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 2000 bytes");
         Assert.Contains("request_expand", agentsText);
         Assert.Contains("board_run_tests", agentsText);
         Assert.Contains("board_submit_for_merge", agentsText);
@@ -285,7 +285,7 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
 
         byte[] skillBytes = File.ReadAllBytes(skillPath);
         string skillText = Encoding.UTF8.GetString(skillBytes);
-        Assert.True(skillBytes.Length <= 8500, $"plugin/skills/agent-board/SKILL.md 体积超限：{skillBytes.Length} bytes > 8500 bytes");
+        Assert.True(skillBytes.Length <= 8000, $"plugin/skills/agent-board/SKILL.md 体积超限：{skillBytes.Length} bytes > 8000 bytes");
 
         string[] expectedRefs =
         [
@@ -301,10 +301,96 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             Assert.True(new FileInfo(fullRefPath).Length > 200, $"专题参考文件内容过空：{fullRefPath}");
         }
 
-        // Install.ps1 必须同步复制 references/ 目录至 $UserHome
+        // Install.ps1 与 InstallRelease.ps1 都必须同步复制 references/ 目录至 $UserHome，且 Eager 兜底工具数收紧为 20 个
         string installScript = File.ReadAllText(installScriptPath, Encoding.UTF8);
         Assert.Contains("plugin\\skills\\agent-board\\references", installScript);
         Assert.Contains("Join-Path $UserHome 'references'", installScript);
+
+        string installReleaseScriptPath = Path.Combine(repoRoot, "InstallRelease.ps1");
+        Assert.True(File.Exists(installReleaseScriptPath), $"缺少发行安装脚本：{installReleaseScriptPath}");
+        string installReleaseScript = File.ReadAllText(installReleaseScriptPath, Encoding.UTF8);
+        Assert.Contains("plugin\\skills\\agent-board\\references", installReleaseScript);
+        Assert.Contains("Join-Path $UserHome 'references'", installReleaseScript);
+        Assert.Contains("'board_workflow_run'", installReleaseScript);
+        Assert.DoesNotContain("'board_manage_adapter'", installReleaseScript);
+        Assert.DoesNotContain("'board_manage_repositories'", installReleaseScript);
+    }
+
+    // 行为: Audit-R1 非Git父单复审不输出git diff且ReviewPolicy=None不误打印自动内联自审
+    [Fact]
+    public void AuditRound1_NonGitParentAudit_AndReviewPolicyNone_PromptAccuracy()
+    {
+        BoardProjectConfig nonGitCfg = new()
+        {
+            RepositoryId = "dir-repo-1",
+            RepositoryName = "DirRepo",
+            RepositoryRoot = "D:/Workspace/DirRepo",
+            VcsKind = Enum_VcsKind.Directory,
+            ReviewPolicy = Enum_ReviewPolicy.None,
+            RequireParentAuditRound = true
+        };
+
+        TaskDetailSnapshot parentWrapUp = new()
+        {
+            Task = new TaskItem
+            {
+                Id = 50,
+                Title = "非Git统筹父单",
+                Description = "收尾验收",
+                ExecutionMode = Enum_ExecutionMode.PlanOnly,
+                AutoMerge = false
+            },
+            Subtasks =
+            [
+                new TaskItem { Id = 51, ParentTaskId = 50, Title = "子单1", Status = Enum_TaskStatus.Done }
+            ],
+            Governance = new TaskGovernanceSummary
+            {
+                RequireParentAuditRound = true,
+                ParentAuditRoundCount = 1,
+                LatestParentAuditVerdict = Enum_ReviewVerdict.NeedsChanges,
+                LatestParentAuditCommitHash = "abcdef123456",
+                LatestParentAuditBlockingCount = 1,
+                LatestParentAuditFindings = ["[P1] 待修项"]
+            },
+            Prerequisites = [],
+            Dependents = [],
+            Events = []
+        };
+
+        string wrapUpPrompt = TaskPromptBuilder.BuildInitialPrompt(
+            parentWrapUp,
+            nonGitCfg,
+            worktreePath: null,
+            branchName: null,
+            promptProfile: HarnessPromptProfile.Paseo,
+            vcsCapabilities: VcsCapabilities.DirectoryDefault);
+        Assert.DoesNotContain("git diff", wrapUpPrompt);
+        Assert.Contains("上一轮审计基线对比当前变更文件", wrapUpPrompt);
+
+        TaskDetailSnapshot devNoReview = new()
+        {
+            Task = new TaskItem
+            {
+                Id = 52,
+                ParentTaskId = 50,
+                Title = "无审阅子单",
+                Description = "施工",
+                ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                AutoMerge = true
+            },
+            Prerequisites = [],
+            Dependents = [],
+            Events = []
+        };
+        string devPrompt = TaskPromptBuilder.BuildInitialPrompt(
+            devNoReview,
+            nonGitCfg,
+            worktreePath: "D:/wt/52",
+            branchName: null,
+            promptProfile: HarnessPromptProfile.Paseo,
+            vcsCapabilities: VcsCapabilities.DirectoryDefault);
+        Assert.DoesNotContain("ReviewPolicy=Agent", devPrompt);
     }
 
     // 行为: AgentBoard/UpdateApplier同步UserHome的SKILL.md时同步复制references目录并清理旧文件

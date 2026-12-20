@@ -26,6 +26,7 @@ public sealed class McpBridgeSessionState
     private Task? _pendingRootsDiscoveryTask;
     private int _clientSupportsRoots;
     private int _rootsDiscoveryAttempted;
+    private int _rootsDiscoveryInFlight;
     private int _replayCount;
 
     public string? CachedInitializeRequestJson => Volatile.Read(ref _cachedInitializeRequestJson);
@@ -65,6 +66,16 @@ public sealed class McpBridgeSessionState
     public bool TryBeginRootsDiscovery()
     {
         return Interlocked.CompareExchange(ref _rootsDiscoveryAttempted, 1, 0) == 0;
+    }
+
+    public bool TryEnterRootsDiscoveryInFlight()
+    {
+        return Interlocked.CompareExchange(ref _rootsDiscoveryInFlight, 1, 0) == 0;
+    }
+
+    public void ExitRootsDiscoveryInFlight()
+    {
+        Volatile.Write(ref _rootsDiscoveryInFlight, 0);
     }
 
     public void SetPendingRootsDiscoveryTask(Task? task)
@@ -218,7 +229,7 @@ public static class McpStdioBridge
                     continue;
                 }
 
-                if (TryCompletePendingClientResponse(line, pendingClientRequests))
+                if (TryCompletePendingClientResponse(line, pendingClientRequests, sessionState))
                 {
                     continue;
                 }
@@ -231,16 +242,31 @@ public static class McpStdioBridge
                          sessionState.ClientSupportsRoots &&
                          sessionState.TryBeginRootsDiscovery())
                 {
-                    Task discoveryTask = DiscoverPrimaryRootAsync(
+                    StartBoundedRootsDiscovery(
                         stdout,
                         stdoutLock,
                         pendingClientRequests,
                         sessionState,
+                        inFlightTasks,
+                        ref taskSeq,
                         cancellationToken);
-                    sessionState.SetPendingRootsDiscoveryTask(discoveryTask);
-                    int discoveryId = Interlocked.Increment(ref taskSeq);
-                    inFlightTasks[discoveryId] = discoveryTask;
-                    _ = discoveryTask.ContinueWith(_ => inFlightTasks.TryRemove(discoveryId, out Task? _), TaskScheduler.Default);
+                }
+                else if (IsRootsListChangedNotification(line))
+                {
+                    if (sessionState.ClientSupportsRoots)
+                    {
+                        StartBoundedRootsDiscovery(
+                            stdout,
+                            stdoutLock,
+                            pendingClientRequests,
+                            sessionState,
+                            inFlightTasks,
+                            ref taskSeq,
+                            cancellationToken);
+                    }
+
+                    // notifications/roots/list_changed 由桥接层本地消费并刷新 root cwd，无需转发后端 /mcp。
+                    continue;
                 }
 
                 int id = Interlocked.Increment(ref taskSeq);
@@ -521,40 +547,106 @@ public static class McpStdioBridge
         }
     }
 
-    private static HttpRequestMessage BuildMcpPostRequest(
+    private const string ROOTS_REQUEST_ID_PREFIX = "agentboard-roots-";
+
+    private static void StartBoundedRootsDiscovery(
+        TextWriter stdout,
+        SemaphoreSlim stdoutLock,
+        ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> pendingClientRequests,
+        McpBridgeSessionState sessionState,
+        ConcurrentDictionary<int, Task> inFlightTasks,
+        ref int taskSeq,
+        CancellationToken cancellationToken)
+    {
+        if (!sessionState.TryEnterRootsDiscoveryInFlight())
+        {
+            return;
+        }
+
+        Task discoveryTask = DiscoverPrimaryRootAsync(
+            stdout,
+            stdoutLock,
+            pendingClientRequests,
+            sessionState,
+            cancellationToken);
+        sessionState.SetPendingRootsDiscoveryTask(discoveryTask);
+        int discoveryId = Interlocked.Increment(ref taskSeq);
+        inFlightTasks[discoveryId] = discoveryTask;
+        _ = discoveryTask.ContinueWith(_ => inFlightTasks.TryRemove(discoveryId, out Task? _), TaskScheduler.Default);
+    }
+
+    public static HttpRequestMessage BuildMcpPostRequest(
         string serverBaseUrl,
         string requestJson,
         string? sessionId,
         McpBridgeSessionState? sessionState)
     {
-        HttpRequestMessage req = new(HttpMethod.Post, $"{serverBaseUrl.TrimEnd('/')}{ServerConsts.ROUTE_MCP}")
+        string? repoId = sessionState?.GetEffectiveRepoId();
+        string? toolProfile = sessionState?.GetEffectiveToolProfile();
+        string? effectiveCwd = sessionState?.GetEffectiveCwd();
+
+        List<string> queryParts = [];
+        if (!string.IsNullOrWhiteSpace(repoId))
+        {
+            queryParts.Add($"repoId={Uri.EscapeDataString(repoId)}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(toolProfile))
+        {
+            queryParts.Add($"profile={Uri.EscapeDataString(toolProfile)}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveCwd))
+        {
+            queryParts.Add($"cwd={Uri.EscapeDataString(effectiveCwd)}");
+        }
+
+        string requestUrl = $"{serverBaseUrl.TrimEnd('/')}{ServerConsts.ROUTE_MCP}";
+        if (queryParts.Count > 0)
+        {
+            requestUrl = $"{requestUrl}?{string.Join("&", queryParts)}";
+        }
+
+        HttpRequestMessage req = new(HttpMethod.Post, requestUrl)
         {
             Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
         };
-        if (!string.IsNullOrWhiteSpace(sessionId))
+        if (!string.IsNullOrWhiteSpace(sessionId) && IsSafeAsciiHeaderValue(sessionId.Trim()))
         {
             req.Headers.TryAddWithoutValidation(McpSessionStore.SESSION_HEADER_NAME, sessionId.Trim());
         }
 
-        string? repoId = sessionState?.GetEffectiveRepoId();
-        if (!string.IsNullOrWhiteSpace(repoId))
+        // 仅当值为严格可见 ASCII 时附带自定义 Header（兼容旧测试/中间代理）；
+        // 非 ASCII（如中文工作区路径）通过上方 UTF-8 百分号编码 Query 参数安全传递，避免 SocketsHttpHandler 抛 InvalidOperationException。
+        if (!string.IsNullOrWhiteSpace(repoId) && IsSafeAsciiHeaderValue(repoId))
         {
             req.Headers.TryAddWithoutValidation(McpSessionStore.REPO_HEADER_NAME, repoId);
         }
 
-        string? toolProfile = sessionState?.GetEffectiveToolProfile();
-        if (!string.IsNullOrWhiteSpace(toolProfile))
+        if (!string.IsNullOrWhiteSpace(toolProfile) && IsSafeAsciiHeaderValue(toolProfile))
         {
             req.Headers.TryAddWithoutValidation(McpSessionStore.TOOL_PROFILE_HEADER_NAME, toolProfile);
         }
 
-        string? effectiveCwd = sessionState?.GetEffectiveCwd();
-        if (!string.IsNullOrWhiteSpace(effectiveCwd))
+        if (!string.IsNullOrWhiteSpace(effectiveCwd) && IsSafeAsciiHeaderValue(effectiveCwd))
         {
             req.Headers.TryAddWithoutValidation(McpSessionStore.CWD_HEADER_NAME, effectiveCwd);
         }
 
         return req;
+    }
+
+    internal static bool IsSafeAsciiHeaderValue(string value)
+    {
+        foreach (char c in value)
+        {
+            if (c < 0x20 || c > 0x7E)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static async Task DiscoverPrimaryRootAsync(
@@ -564,7 +656,7 @@ public static class McpStdioBridge
         McpBridgeSessionState sessionState,
         CancellationToken cancellationToken)
     {
-        string requestId = $"agentboard-roots-{Guid.NewGuid():N}";
+        string requestId = $"{ROOTS_REQUEST_ID_PREFIX}{Guid.NewGuid():N}";
         TaskCompletionSource<JsonElement> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         pendingClientRequests[requestId] = tcs;
 
@@ -608,6 +700,7 @@ public static class McpStdioBridge
         finally
         {
             pendingClientRequests.TryRemove(requestId, out _);
+            sessionState.ExitRootsDiscoveryInFlight();
         }
     }
 
@@ -644,6 +737,22 @@ public static class McpStdioBridge
                    doc.RootElement.TryGetProperty("method", out JsonElement methodEl) &&
                    methodEl.ValueKind == JsonValueKind.String &&
                    string.Equals(methodEl.GetString(), "notifications/initialized", StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsRootsListChangedNotification(string requestJson)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(requestJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("method", out JsonElement methodEl) &&
+                   methodEl.ValueKind == JsonValueKind.String &&
+                   string.Equals(methodEl.GetString(), "notifications/roots/list_changed", StringComparison.Ordinal);
         }
         catch
         {
@@ -695,7 +804,18 @@ public static class McpStdioBridge
 
         try
         {
-            string localPath = parsed.LocalPath;
+            string localPath;
+            if (!string.IsNullOrWhiteSpace(parsed.Host) &&
+                (parsed.IsLoopback || string.Equals(parsed.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+            {
+                // RFC 8089: file://localhost/D:/Repo 表示本机路径，不能解析为 UNC \\localhost\D:\Repo。
+                localPath = Uri.UnescapeDataString(parsed.AbsolutePath);
+            }
+            else
+            {
+                localPath = parsed.LocalPath;
+            }
+
             if (OperatingSystem.IsWindows() &&
                 localPath.Length >= 3 &&
                 localPath[0] == '/' &&
@@ -715,13 +835,9 @@ public static class McpStdioBridge
 
     private static bool TryCompletePendingClientResponse(
         string line,
-        ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> pendingClientRequests)
+        ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> pendingClientRequests,
+        McpBridgeSessionState sessionState)
     {
-        if (pendingClientRequests.IsEmpty)
-        {
-            return false;
-        }
-
         try
         {
             using JsonDocument doc = JsonDocument.Parse(line);
@@ -739,13 +855,30 @@ public static class McpStdioBridge
                 JsonValueKind.Number => idEl.GetRawText(),
                 _ => null
             };
-            if (string.IsNullOrWhiteSpace(idKey) || !pendingClientRequests.TryRemove(idKey, out TaskCompletionSource<JsonElement>? tcs))
+            if (string.IsNullOrWhiteSpace(idKey))
             {
                 return false;
             }
 
-            tcs.TrySetResult(root.Clone());
-            return true;
+            if (pendingClientRequests.TryRemove(idKey, out TaskCompletionSource<JsonElement>? tcs))
+            {
+                tcs.TrySetResult(root.Clone());
+                return true;
+            }
+
+            // 超时后迟到的 roots/list 响应绝不转发给后端 /mcp，直接吸收并刷新 root cwd。
+            if (idKey.StartsWith(ROOTS_REQUEST_ID_PREFIX, StringComparison.Ordinal))
+            {
+                string? lateRoot = TryExtractFirstFileRootPath(root);
+                if (!string.IsNullOrWhiteSpace(lateRoot))
+                {
+                    sessionState.SetResolvedRootCwd(lateRoot);
+                }
+
+                return true;
+            }
+
+            return false;
         }
         catch
         {

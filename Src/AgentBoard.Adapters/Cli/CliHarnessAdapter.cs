@@ -253,6 +253,13 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             {
                 ApplyAgentBoardMcpEnvironment(startInfo, binding.TaskId, binding.RepositoryId, binding.ToolProfile);
             }
+            else
+            {
+                // 防止服务端重启后未命中内存绑定表时继承宿主进程残留的 AGENTBOARD_* 环境变量导致跨仓串台。
+                startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_TASK_ID);
+                startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_REPO_ID);
+                startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE);
+            }
 
             foreach (string template in templates)
             {

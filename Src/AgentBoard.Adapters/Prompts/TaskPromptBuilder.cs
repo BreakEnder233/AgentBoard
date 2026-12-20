@@ -621,9 +621,12 @@ public static class TaskPromptBuilder
             sb.AppendLine($"3. **托管测试**：改动就绪{commitClause}，若配了验证命令则调 `board_run_tests(taskId={task.Id}{repoArgSuffix})`{presetHint}（纯文档改动可跳过）并按返回的 `waitTestCommand` 在后台等待结果；勿终端并发跑全量测试。");
             if (task.AutoMerge)
             {
+                string inlineReviewNote = config.ReviewPolicy == Enum_ReviewPolicy.Agent && !config.IndependentDiffReview.Enabled
+                    ? "（`ReviewPolicy=Agent` 自动内联自审）"
+                    : string.Empty;
                 sb.AppendLine(config.RequireWaitMergeAfterSubmit
                     ? $"4. **交卷等待合入**：测试通过后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")`，按返回的 `waitMergeCommand` 后台等待合入。"
-                    : $"4. **交卷即走**：测试通过后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 入队（`ReviewPolicy=Agent` 自动内联自审），提交成功即可汇报结束本轮。");
+                    : $"4. **交卷即走**：测试通过后调 `board_submit_for_merge(taskId={task.Id}{repoArgSuffix}, summary=\"...\")` 入队{inlineReviewNote}，提交成功即可汇报结束本轮。");
             }
             else
             {
@@ -814,9 +817,9 @@ public static class TaskPromptBuilder
         sb.AppendLine($"1. **派遣独立子代理审查**（`MaxParentAuditRounds={config.MaxParentAuditRounds}`，按 `[P0]`/`[P1]` 阻塞项与 `[P2]`/`[Nit]` 建议项分级）：{auditGuidance}");
         if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)
         {
-            string prevCommitHint = string.IsNullOrWhiteSpace(govSummary.LatestParentAuditCommitHash)
-                ? "上一轮审计基线"
-                : $"`git diff {govSummary.LatestParentAuditCommitHash[..Math.Min(12, govSummary.LatestParentAuditCommitHash.Length)]}..HEAD`";
+            string prevCommitHint = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(govSummary.LatestParentAuditCommitHash)
+                ? $"`git diff {govSummary.LatestParentAuditCommitHash[..Math.Min(12, govSummary.LatestParentAuditCommitHash.Length)]}..HEAD`"
+                : "上一轮审计基线对比当前变更文件";
             sb.AppendLine($"   - **R2+ 增量 Diff 复审（第 {govSummary.ParentAuditRoundCount} 轮结论：{govSummary.LatestParentAuditVerdict}，剩余阻塞项：{govSummary.LatestParentAuditBlockingCount}）**：直接使用 `pro` 档位模型并仅增量核查 {prevCommitHint} 及上轮阻塞项。");
             foreach (string f in govSummary.LatestParentAuditFindings.Take(8))
             {

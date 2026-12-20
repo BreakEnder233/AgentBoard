@@ -917,6 +917,21 @@ public sealed class TaskGovernanceService
             return null;
         }
 
+        // 若内联自检声明了显式阻塞级发现（[P0]/[P1]/[Blocker]/[Critical]），禁止自动登记 Passed 放行。
+        if (HasExplicitBlockingInlineFinding(reviewFindings))
+        {
+            throw new GovernanceGateException(
+                "REVIEW_NOT_PASSED",
+                task.Id,
+                "内联自检 reviewFindings 包含阻塞级问题（[P0]/[P1]/[Blocker]/[Critical]），禁止自动登记 Passed 交卷；请先修复阻塞项后再提交。",
+                candidateFingerprint: normalizedFingerprint,
+                suggestedActions:
+                [
+                    "修复所有阻塞级自检问题并重新提交验证",
+                    $"board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"NeedsChanges\", summary=\"记录待修复阻塞项\")"
+                ]);
+        }
+
         string? effectiveSummary = !string.IsNullOrWhiteSpace(selfReviewSummary)
             ? selfReviewSummary.Trim()
             : (!string.IsNullOrWhiteSpace(completionSummary) ? completionSummary.Trim() : null);
@@ -932,6 +947,33 @@ public sealed class TaskGovernanceService
             findings: reviewFindings,
             reviewer: "agent-submit-inline",
             reviewerRole: "agent");
+    }
+
+    private static bool HasExplicitBlockingInlineFinding(IReadOnlyList<string>? findings)
+    {
+        if (findings is null || findings.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (string item in findings)
+        {
+            if (string.IsNullOrWhiteSpace(item))
+            {
+                continue;
+            }
+
+            string t = item.TrimStart();
+            if (t.StartsWith("[P0]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[P1]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[Blocker]", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("[Critical]", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public void ValidateReviewForSubmit(TaskItem task, string currentCandidateFingerprint)

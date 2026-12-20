@@ -39,7 +39,7 @@
 ## 四、低耗监控、外部会话与定时建单
 
 - **低耗进度查询**：优先调 `board_get_progress(taskId, budgetBytes=2048)` 获取定长紧凑摘要。
-- **治理工具**：`board_manage_governance` 支持 `get` / `check_scope` / `request_expand` / `approve_expand` / `reject_expand` / `record_review` / `record_parent_audit` / `export_report`（未开启 `allowAgentSelfExpandScope` 时子单不可自批扩范围）。
+- **治理工具**：`board_manage_governance` 支持 `get` / `check_scope` / `request_expand` / `approve_expand` / `reject_expand` / `record_review` / `record_parent_audit` / `export_report` / `grant_scale_waiver`（未开启 `allowAgentSelfExpandScope` 时子单不可自批扩范围）。
 - **外部运行中会话追踪**：`board_attach_session(sessionId, autoCompleteOnIdlePush=true)`。
 - **定时自动建单**：`board_manage_schedules`（`list`/`create`/`update`/`delete`/`toggle`/`trigger_now`/`clear_warning`）支持固定间隔或 5 段 Cron；若同定时任务上个工单尚未终结，系统自动拦截并在看板保留警告标识。
 

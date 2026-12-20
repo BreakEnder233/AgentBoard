@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
@@ -649,6 +650,232 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
 
         Assert.True(verifiedSubmitProps);
         Assert.True(totalSchemaBytes <= 28000, $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线");
+    }
+
+    // 行为: Audit-R1 McpStdioBridge中文路径经真实SocketsHttpHandler零异常传输、file://localhost归一化、迟到roots响应吸收与roots/list_changed刷新
+    [Fact]
+    public async Task AuditRound1_McpStdioBridge_NonAsciiRealSocket_LocalhostUri_LateResponse_AndListChanged()
+    {
+        // 1) 真实 loopback TcpListener + SocketsHttpHandler 发送含中文字符的 cwd/repoId，验证绝不触发 ASCII Header InvalidOperationException
+        string chineseWorkspace = Path.Combine(_tempRoot, "中文工作区", "测试项目");
+        Directory.CreateDirectory(chineseWorkspace);
+
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        Task<string> serverTask = Task.Run(async () =>
+        {
+            using TcpClient client = await listener.AcceptTcpClientAsync();
+            await using NetworkStream stream = client.GetStream();
+            using StreamReader reader = new(stream, Encoding.UTF8, leaveOpen: true);
+            string requestLine = await reader.ReadLineAsync() ?? string.Empty;
+            string? headerLine;
+            while (!string.IsNullOrEmpty(headerLine = await reader.ReadLineAsync()))
+            {
+            }
+
+            string responseBody = """{"jsonrpc":"2.0","id":1,"result":{"ok":true}}""";
+            string httpResponse =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json\r\n" +
+                $"Content-Length: {Encoding.UTF8.GetByteCount(responseBody)}\r\n" +
+                "Connection: close\r\n\r\n" +
+                responseBody;
+            byte[] respBytes = Encoding.UTF8.GetBytes(httpResponse);
+            await stream.WriteAsync(respBytes);
+            await stream.FlushAsync();
+            return requestLine;
+        });
+
+        using SocketsHttpHandler realHandler = new();
+        using HttpClient realHttp = new(realHandler) { Timeout = TimeSpan.FromSeconds(10) };
+        McpBridgeSessionState cnState = new()
+        {
+            ExplicitRepoIdOverride = "repo-中文-1",
+            ExplicitToolProfileOverride = "worker",
+            FallbackCwdOverride = chineseWorkspace
+        };
+
+        using HttpRequestMessage postReq = McpStdioBridge.BuildMcpPostRequest(
+            $"http://127.0.0.1:{port}",
+            """{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}""",
+            sessionId: null,
+            cnState);
+        using HttpResponseMessage postResp = await realHttp.SendAsync(postReq);
+        Assert.Equal(HttpStatusCode.OK, postResp.StatusCode);
+
+        string receivedRequestLine = await serverTask;
+        Assert.Contains("POST /mcp?", receivedRequestLine, StringComparison.Ordinal);
+        string requestPathAndQuery = receivedRequestLine.Split(' ')[1];
+        Uri parsedUri = new($"http://127.0.0.1:{port}{requestPathAndQuery}");
+        Dictionary<string, string> queryDict = parsedUri.Query.TrimStart('?')
+            .Split('&', StringSplitOptions.RemoveEmptyEntries)
+            .Select(p => p.Split('=', 2))
+            .ToDictionary(p => p[0], p => Uri.UnescapeDataString(p.Length > 1 ? p[1] : string.Empty));
+        Assert.Equal("repo-中文-1", queryDict["repoId"]);
+        Assert.Equal("worker", queryDict["profile"]);
+        Assert.Equal(chineseWorkspace, queryDict["cwd"]);
+
+        // 2) RFC 8089 file://localhost/... 归一化不得误解析为 UNC \\localhost\...
+        if (OperatingSystem.IsWindows())
+        {
+            string? normalizedLocalhost = McpStdioBridge.TryNormalizeFileRootUri("file://localhost/D:/My%20Repo/Sub");
+            Assert.NotNull(normalizedLocalhost);
+            Assert.False(normalizedLocalhost!.StartsWith(@"\\localhost", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(Path.GetFullPath(@"D:\My Repo\Sub"), normalizedLocalhost);
+        }
+
+        // 3) 超时后的迟到 roots/list 响应直接吸收并更新 ResolvedRootCwd（绝不转发到后端 /mcp），且支持 notifications/roots/list_changed 刷新
+        string lateWorkspace = Path.Combine(_tempRoot, "late-ws");
+        string refreshedWorkspace = Path.Combine(_tempRoot, "refreshed-ws");
+        Directory.CreateDirectory(lateWorkspace);
+        Directory.CreateDirectory(refreshedWorkspace);
+
+        ConcurrentQueue<CapturedHttpHeaders> captured = new();
+        using HttpClient mockHttp = new(new RecordingMcpHttpHandler(captured));
+        McpBridgeSessionState bridgeState = new()
+        {
+            FallbackCwdOverride = _tempRoot,
+            RootsRequestTimeout = TimeSpan.FromMilliseconds(80)
+        };
+
+        await using InteractiveStdioPair stdio = new();
+        using SemaphoreSlim stdoutLock = new(1, 1);
+        using SemaphoreSlim startupLock = new(1, 1);
+        Task loop = McpStdioBridge.RunStreamLoopAsync(
+            stdio.ServerIn,
+            stdio.ServerOut,
+            mockHttp,
+            stdoutLock,
+            startupLock,
+            bridgeState,
+            "http://127.0.0.1:18490",
+            autoStartServer: false,
+            autoStartRepoPath: null,
+            userHomePath: null,
+            isHandshakeDone: () => true,
+            markHandshakeDone: () => { },
+            resetHandshake: () => { },
+            CancellationToken.None);
+
+        await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":true}}}}""");
+        Assert.NotNull(await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5)));
+
+        await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""");
+        string? firstRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        string firstRootsId = JsonDocument.Parse(firstRootsReq!).RootElement.GetProperty("id").GetString()!;
+
+        // 故意等超时后再回复迟到响应
+        await Task.Delay(180);
+        int countBeforeLate = captured.Count;
+        await stdio.ClientWriteLineAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = firstRootsId,
+            result = new { roots = new[] { new { uri = new Uri(lateWorkspace).AbsoluteUri } } }
+        }));
+
+        // 触发 notifications/roots/list_changed 刷新到新目录
+        await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}""");
+        string? secondRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("roots/list", secondRootsReq!, StringComparison.Ordinal);
+        string secondRootsId = JsonDocument.Parse(secondRootsReq!).RootElement.GetProperty("id").GetString()!;
+        await stdio.ClientWriteLineAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = secondRootsId,
+            result = new { roots = new[] { new { uri = new Uri(refreshedWorkspace).AbsoluteUri } } }
+        }));
+
+        await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");
+        Assert.NotNull(await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5)));
+
+        stdio.CompleteClientInput();
+        await loop;
+
+        // 迟到响应绝未触发后端 /mcp 错误回写，且最终刷新到 refreshedWorkspace
+        Assert.Equal(Path.GetFullPath(refreshedWorkspace), Path.GetFullPath(bridgeState.ResolvedRootCwd!));
+        Assert.Equal(Path.GetFullPath(refreshedWorkspace), Path.GetFullPath(captured.Last().CwdHeader!));
+        Assert.True(captured.Count <= countBeforeLate + 2);
+    }
+
+    // 行为: Audit-R1 未登记cwd拦截仓库级workflow/model写操作、相对cwd不按服务端目录误匹配、顶层AutoImplement不启用worker且阻塞自检拒绝Passed
+    [Fact]
+    public async Task AuditRound1_StrictRepoRouting_RelativeCwd_ToolProfile_AndBlockingInlineReview()
+    {
+        string userHome = Path.Combine(_tempRoot, "r1-user-home");
+        string repoAPath = Path.Combine(_tempRoot, "R1RepoA");
+        string unregisteredPath = Path.Combine(_tempRoot, "R1Unregistered");
+        Directory.CreateDirectory(unregisteredPath);
+
+        (BoardRepositoryManager manager, MultiRepoMcpDispatcher dispatcher) = CreateManagerAndDispatcher(userHome);
+        manager.InitializeFromStartup(explicitRepoPath: null);
+        await manager.AddOrCreateRepositoryAsync(repoAPath, name: "R1RepoA", createDirectory: true, initializeGit: true, activate: true);
+
+        // 1) 未登记 cwd 下仓库级 workflow / workflow_run / list_models 写查操作必须报 UNREGISTERED_WORKSPACE_REPO
+        McpRequestContext unregCtx = new(RepoId: null, AdapterSessionId: null, ClientCwd: unregisteredPath, ToolProfile: null);
+        string[] blockedCalls =
+        [
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list_models","arguments":{"action":"save","adapterName":"paseo","modelId":"m1","displayName":"M1"}}}""",
+            """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"save","scope":"repo","workflowId":"repo:bad","yamlContent":"id: bad"}}}""",
+            """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_workflow_run","arguments":{"action":"status","carrier":"task_bound"}}}"""
+        ];
+        foreach (string req in blockedCalls)
+        {
+            McpJsonRpcHttpResult res = await dispatcher.HandleHttpJsonRpcAsync(req, sessionIdHeader: null, unregCtx, CancellationToken.None);
+            Assert.Contains(McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE, res.ResponseJson ?? string.Empty);
+        }
+
+        // 全局无仓工作流列表仍放行
+        McpJsonRpcHttpResult globalListRes = await dispatcher.HandleHttpJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"list","layer":"global"}}}""",
+            sessionIdHeader: null,
+            unregCtx,
+            CancellationToken.None);
+        Assert.DoesNotContain(McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE, globalListRes.ResponseJson ?? string.Empty);
+
+        // 2) 相对路径 cwd 不得按服务端进程目录误匹配仓库，也不得误触发 UNREGISTERED_WORKSPACE_REPO
+        Assert.Null(manager.TryResolveRepoIdByWorkspacePath("./src"));
+        Assert.True(MultiRepoMcpDispatcher.IsGenericNonProjectCwd("./src"));
+        Assert.True(MultiRepoMcpDispatcher.IsGenericNonProjectCwd(userHome, userHome));
+
+        // 3) ResolveLaunchToolProfile：仅叶子子单（AutoImplement + 无子单 + 有父单）返回 worker，顶层独立 AutoImplement 返回 null
+        Assert.Equal(AdapterConsts.TOOL_PROFILE_WORKER, TaskExecutionCoordinator.ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, hasSubtasks: false, isSubtask: true));
+        Assert.Null(TaskExecutionCoordinator.ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, hasSubtasks: false, isSubtask: false));
+        Assert.Null(TaskExecutionCoordinator.ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, hasSubtasks: true, isSubtask: true));
+        Assert.Null(TaskExecutionCoordinator.ResolveLaunchToolProfile(Enum_ExecutionMode.PlanOnly, hasSubtasks: false, isSubtask: true));
+
+        // 4) 内联自检 reviewFindings 包含 [P0]/[P1] 阻塞项时必须拒绝自动登记 Passed
+        string govDb = Path.Combine(_tempRoot, "r1-inline-block.db");
+        BoardProjectConfig govCfg = new()
+        {
+            RepositoryName = "R1Gov",
+            RepositoryRoot = repoAPath,
+            DataDirectory = Path.Combine(_tempRoot, "r1-gov-data"),
+            ReviewPolicy = Enum_ReviewPolicy.Agent
+        };
+        SqliteTaskRepository govTaskRepo = new(govDb);
+        govTaskRepo.Initialize();
+        SqliteTaskGovernanceRepository govStore = new(govTaskRepo);
+        BoardChangeNotifier govNotifier = new();
+        TaskAttachmentService govAtt = new(new SqliteTaskAttachmentRepository(govDb), govTaskRepo, govCfg, govNotifier);
+        TaskStorageService govStorage = new(govTaskRepo, govCfg, govNotifier, govAtt);
+        TaskGovernanceService govSvc = new(govTaskRepo, govStore, govCfg, govStorage, govNotifier);
+        TaskBoardService govBoard = new(govTaskRepo, govCfg, govNotifier, attachmentService: govAtt, storageService: govStorage, governanceService: govSvc);
+        TaskItem govTask = govBoard.CreateTask(new CreateTaskRequest { Title = "阻塞自检拦截", PublishImmediately = true });
+
+        GovernanceGateException blockEx = Assert.Throws<GovernanceGateException>(() =>
+            govSvc.TryRecordInlineSelfReviewForSubmit(
+                govTask,
+                baseRef: "main",
+                candidateFingerprint: "fp-block-1",
+                candidateFiles: null,
+                selfReviewSummary: "发现严重漏洞",
+                completionSummary: "done",
+                reviewFindings: ["[P0] 未校验权限绕过"]));
+        Assert.Equal("REVIEW_NOT_PASSED", blockEx.Code);
+        Assert.Empty(govSvc.GetGovernanceDetail(govTask.Id).Reviews);
     }
 
     private static async Task<string> CallToolTextAsync(

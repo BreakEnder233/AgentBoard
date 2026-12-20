@@ -302,10 +302,26 @@ public sealed class MultiRepoMcpDispatcher
 
             if (string.Equals(toolName, "board_list_models", StringComparison.Ordinal))
             {
-                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(softRepoSelector);
+                string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+                string? modelsRepoSelector = softRepoSelector;
+                if (action is "save" or "delete")
+                {
+                    (string? strictModelsRepo, object? modelsRoutingError) = ResolveRepoRouting(
+                        args,
+                        session,
+                        requestContext,
+                        requireRegisteredWorkspaceCwd: true);
+                    if (modelsRoutingError is not null)
+                    {
+                        return modelsRoutingError;
+                    }
+
+                    modelsRepoSelector = strictModelsRepo;
+                }
+
+                BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(modelsRepoSelector);
                 if (ctx is null)
                 {
-                    string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
                     if (action is "save" or "delete")
                     {
                         throw new NoActiveRepositoryException("当前未选择任何 Git 仓库，请先添加或切换仓库后再维护自定义模型。");
@@ -333,19 +349,51 @@ public sealed class MultiRepoMcpDispatcher
                 }
             }
 
-            // 3.5 工作流库与运行态工具（保留可选 repoId，零仓库可用；wfl_ 直达全局不随切仓漂移，wft_ 经预留接口路由）。
+            // 3.5 工作流库与运行态工具（零仓库模式下 global/session_local 可用；涉及 repo/task_worktree/task_bound 时防未登记 cwd 静默漂移）。
             if (string.Equals(toolName, "board_manage_workflows", StringComparison.Ordinal))
             {
+                string? wfRepoSelector = softRepoSelector;
+                if (RequiresRegisteredRepoForManageWorkflows(args))
+                {
+                    (string? strictWfRepo, object? wfRoutingError) = ResolveRepoRouting(
+                        args,
+                        session,
+                        requestContext,
+                        requireRegisteredWorkspaceCwd: true);
+                    if (wfRoutingError is not null)
+                    {
+                        return wfRoutingError;
+                    }
+
+                    wfRepoSelector = strictWfRepo;
+                }
+
                 object payload = await _workflowHandler
-                    .HandleManageWorkflowsAsync(args, softRepoSelector, cancellationToken)
+                    .HandleManageWorkflowsAsync(args, wfRepoSelector, cancellationToken)
                     .ConfigureAwait(false);
                 return WrapToolSuccess(payload);
             }
 
             if (string.Equals(toolName, "board_workflow_run", StringComparison.Ordinal))
             {
+                string? runRepoSelector = softRepoSelector;
+                if (RequiresRegisteredRepoForWorkflowRun(args))
+                {
+                    (string? strictRunRepo, object? runRoutingError) = ResolveRepoRouting(
+                        args,
+                        session,
+                        requestContext,
+                        requireRegisteredWorkspaceCwd: true);
+                    if (runRoutingError is not null)
+                    {
+                        return runRoutingError;
+                    }
+
+                    runRepoSelector = strictRunRepo;
+                }
+
                 object payload = await _workflowHandler
-                    .HandleWorkflowRunAsync(args, softRepoSelector, cancellationToken)
+                    .HandleWorkflowRunAsync(args, runRepoSelector, cancellationToken)
                     .ConfigureAwait(false);
                 return WrapToolSuccess(payload);
             }
@@ -989,7 +1037,7 @@ public sealed class MultiRepoMcpDispatcher
                 return (repoByCwd, null);
             }
 
-            if (requireRegisteredWorkspaceCwd && !IsGenericNonProjectCwd(clientCwd))
+            if (requireRegisteredWorkspaceCwd && !IsGenericNonProjectCwd(clientCwd, _repoManager.UserConfigStore.UserHomeDirectory))
             {
                 string message =
                     $"当前工作目录 '{clientCwd}' 未登记到 AgentBoard，已拦截防止误操作其他激活仓库。请显式传入 repoId，或先调用 board_manage_repositories(action=\"add\", path=\"{clientCwd}\") 登记该仓库。";
@@ -1014,7 +1062,60 @@ public sealed class MultiRepoMcpDispatcher
         return (null, null);
     }
 
-    internal static bool IsGenericNonProjectCwd(string? rawCwd)
+    private static bool RequiresRegisteredRepoForManageWorkflows(JsonElement args)
+    {
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
+        string? scope = McpJsonArgReader.GetString(args, "scope")?.Trim().ToLowerInvariant();
+        string? layer = McpJsonArgReader.GetString(args, "layer")?.Trim().ToLowerInvariant();
+        string? workflowId = McpJsonArgReader.GetString(args, "workflowId")?.Trim();
+        string? runId = McpJsonArgReader.GetString(args, "runId")?.Trim();
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
+
+        if (taskId.HasValue)
+        {
+            return true;
+        }
+
+        if (scope is "repo" or "task_worktree" || layer is "repo")
+        {
+            return true;
+        }
+
+        if (action is "save" or "delete" &&
+            !string.IsNullOrWhiteSpace(workflowId) &&
+            workflowId.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (action == "export_trace" &&
+            !string.IsNullOrWhiteSpace(runId) &&
+            runId.StartsWith("wft_", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool RequiresRegisteredRepoForWorkflowRun(JsonElement args)
+    {
+        string? carrier = McpJsonArgReader.GetString(args, "carrier")?.Trim().ToLowerInvariant();
+        if (carrier is "task_bound" or "taskbound")
+        {
+            return true;
+        }
+
+        string? runId = McpJsonArgReader.GetString(args, "runId")?.Trim();
+        if (!string.IsNullOrWhiteSpace(runId) && runId.StartsWith("wft_", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool IsGenericNonProjectCwd(string? rawCwd, string? userHomeDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(rawCwd))
         {
@@ -1025,7 +1126,8 @@ public sealed class MultiRepoMcpDispatcher
         try
         {
             string trimmed = rawCwd.Trim();
-            if (trimmed.IndexOfAny(['/', '\\', ':']) < 0)
+            if (!Path.IsPathFullyQualified(trimmed) ||
+                trimmed.Contains("://", StringComparison.Ordinal))
             {
                 return true;
             }
@@ -1044,13 +1146,20 @@ public sealed class MultiRepoMcpDispatcher
             return true;
         }
 
-        // 排除用户主目录、系统目录、Windows 目录或临时目录根本身（不排除临时目录下的具体项目子目录）
+        // 排除用户主目录、系统目录、常见 IDE/应用默认启动目录、服务端目录或临时目录根本身（不排除其下的具体项目子目录）
         string?[] genericDirs =
         [
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             Environment.GetEnvironmentVariable("HOME"),
             Environment.GetFolderPath(Environment.SpecialFolder.Windows),
             Environment.GetFolderPath(Environment.SpecialFolder.System),
+            Environment.GetFolderPath(Environment.SpecialFolder.SystemX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            AppContext.BaseDirectory,
+            userHomeDirectory,
             Path.GetTempPath()
         ];
 

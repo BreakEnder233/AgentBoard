@@ -381,7 +381,11 @@ public sealed class IndependentDiffReviewService
             Directory.Exists(task.WorktreePath))
         {
             TimeSpan timeout = ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds);
-            string baseRef = await GitTaskChangedPathsCollector.ResolveLocalBaseRefAsync(_processRunner, _boardService.Config, cancellationToken).ConfigureAwait(false)
+            string baseRef = await GitTaskChangedPathsCollector.ResolveLocalBaseRefAsync(
+                    _processRunner,
+                    _boardService.Config,
+                    task.BaseBranchOverride,
+                    cancellationToken).ConfigureAwait(false)
                 ?? task.BaselineCommitHash
                 ?? _boardService.Config.BaseBranch;
 
@@ -395,12 +399,12 @@ public sealed class IndependentDiffReviewService
             {
                 sb.AppendLine();
                 sb.AppendLine("```diff");
-                byte[] utf8 = Encoding.UTF8.GetBytes(diffRes.StandardOutput);
-                if (utf8.Length > maxBytes)
+                int totalBytes = Encoding.UTF8.GetByteCount(diffRes.StandardOutput);
+                if (totalBytes > maxBytes)
                 {
-                    sb.AppendLine(Encoding.UTF8.GetString(utf8, 0, maxBytes).TrimEnd('\uFFFD'));
+                    sb.AppendLine(VcsTextDiffBuilder.TakeUtf8Prefix(diffRes.StandardOutput, maxBytes).TrimEnd('\r', '\n'));
                     sb.AppendLine("```");
-                    sb.AppendLine($"> Diff 共 {utf8.Length} 字节，已按 {maxBytes} 字节截断。");
+                    sb.AppendLine($"> Diff 共 {totalBytes} 字节，已按 {maxBytes} 字节截断。");
                 }
                 else
                 {
@@ -411,7 +415,11 @@ public sealed class IndependentDiffReviewService
         }
         else if (!_vcsProvider.Capabilities.SupportsLocalCommit)
         {
-            string unifiedDiff = await BuildNonGitBoundedDiffAsync(task, candidate, maxBytes, cancellationToken)
+            (string unifiedDiff, List<string> baselineUnavailableFiles) = await BuildNonGitBoundedDiffAsync(
+                    task,
+                    candidate,
+                    maxBytes,
+                    cancellationToken)
                 .ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(unifiedDiff))
             {
@@ -420,12 +428,17 @@ public sealed class IndependentDiffReviewService
                 sb.AppendLine(unifiedDiff.TrimEnd());
                 sb.AppendLine("```");
             }
+
+            if (baselineUnavailableFiles.Count > 0)
+            {
+                sb.AppendLine($"> 注意：以下 {baselineUnavailableFiles.Count} 个文件基线缺失/不可信，未生成全量合成新增 Diff：{string.Join(", ", baselineUnavailableFiles.Take(20))}");
+            }
         }
 
         return sb.ToString();
     }
 
-    private async Task<string> BuildNonGitBoundedDiffAsync(
+    private async Task<(string UnifiedDiff, List<string> BaselineUnavailableFiles)> BuildNonGitBoundedDiffAsync(
         TaskItem task,
         VcsCandidateSnapshot candidate,
         int maxBytes,
@@ -446,6 +459,7 @@ public sealed class IndependentDiffReviewService
                 });
 
         List<(string RelativePath, string? BaselineText, string? CandidateText, VcsFileChangeKind ChangeKind)> diffInputs = [];
+        List<string> baselineUnavailableFiles = [];
         long totalReadBytes = 0;
         int inspected = 0;
 
@@ -465,6 +479,7 @@ public sealed class IndependentDiffReviewService
             inspected++;
 
             byte[]? baselineBytes = null;
+            bool baselineUnavailable = false;
             if (entry.ChangeKind != VcsFileChangeKind.Added)
             {
                 try
@@ -476,6 +491,8 @@ public sealed class IndependentDiffReviewService
                 catch (InvalidOperationException)
                 {
                     baselineBytes = null;
+                    baselineUnavailable = true;
+                    baselineUnavailableFiles.Add(entry.RelativePath);
                 }
             }
             byte[]? candidateBytes = entry.ChangeKind == VcsFileChangeKind.Deleted
@@ -507,7 +524,7 @@ public sealed class IndependentDiffReviewService
             }
 
             VcsFileChangeKind effectiveKind = entry.ChangeKind;
-            if (candidate.Files.Count == 0)
+            if (candidate.Files.Count == 0 && !baselineUnavailable)
             {
                 if (baselineText is null && candidateText is not null)
                 {
@@ -522,7 +539,7 @@ public sealed class IndependentDiffReviewService
             diffInputs.Add((entry.RelativePath, baselineText, candidateText, effectiveKind));
         }
 
-        return VcsTextDiffBuilder.BuildBoundedUnifiedDiff(diffInputs, maxBytes);
+        return (VcsTextDiffBuilder.BuildBoundedUnifiedDiff(diffInputs, maxBytes), baselineUnavailableFiles);
     }
 
     private static string BuildDiffReviewPrompt(

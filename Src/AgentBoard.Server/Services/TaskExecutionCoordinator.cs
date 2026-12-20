@@ -490,7 +490,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 ModelOverride = effectiveLaunchModel,
                 PromptTempDirectory = detail.StorageDirPath,
                 RepositoryId = _boardService.Config.RepositoryId,
-                ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0),
+                ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0, task.ParentTaskId.HasValue),
                 Tags = tags
             };
             if (launchTimeoutSeconds > 0)
@@ -1024,7 +1024,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     ModelOverride = ResolveEffectiveLaunchModel(updated, adapter),
                     PromptTempDirectory = latestDetail.StorageDirPath,
                     RepositoryId = _boardService.Config.RepositoryId,
-                    ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0),
+                    ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0, updated.ParentTaskId.HasValue),
                     Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
                 }, cancellationToken).ConfigureAwait(false);
 
@@ -1589,6 +1589,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         _mergeWaitHub?.ClearPendingRetry(taskId);
 
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+
         bool isParentWrapUpWithoutWorktree = detail.Subtasks.Count > 0 &&
             string.IsNullOrWhiteSpace(detail.Task.WorktreePath) &&
             string.IsNullOrWhiteSpace(detail.Task.BranchName);
@@ -1701,7 +1703,6 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
                 }
 
-                BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
                 VerifyScalePolicyConfig scalePolicy = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
                 if (scalePolicy.Enabled && !string.IsNullOrWhiteSpace(detail.Task.WorktreePath))
                 {
@@ -2380,9 +2381,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
             cancellationToken);
     }
 
-    private static string? ResolveLaunchToolProfile(Enum_ExecutionMode executionMode, bool hasSubtasks)
+    public static string? ResolveLaunchToolProfile(Enum_ExecutionMode executionMode, bool hasSubtasks, bool isSubtask)
     {
-        if (executionMode == Enum_ExecutionMode.PlanOnly || hasSubtasks)
+        // 仅对纯执行叶子子单（AutoImplement 且无子单且归属父单）裁剪为 worker 工具集；
+        // 独立顶层 AutoImplement 工单仍保留跨工单协同工具以与 TaskPromptBuilder 提示词保持一致。
+        if (executionMode != Enum_ExecutionMode.AutoImplement || hasSubtasks || !isSubtask)
         {
             return null;
         }

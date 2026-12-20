@@ -252,8 +252,22 @@ public static class VcsTextDiffBuilder
         int contextLines,
         int maxOutputChars)
     {
-        bool isAdded = changeKind == VcsFileChangeKind.Added || (baselineText is null && candidateText is not null);
-        bool isDeleted = changeKind == VcsFileChangeKind.Deleted || (baselineText is not null && candidateText is null);
+        bool isAdded = changeKind == VcsFileChangeKind.Added;
+        bool isDeleted = changeKind == VcsFileChangeKind.Deleted;
+
+        // 当文件显式为 Modified/Renamed 但基线缺失（如截断 InPlaceBackup 基线不可信），严禁伪造 --- /dev/null 全量新增 Diff。
+        if (!isAdded && !isDeleted)
+        {
+            if (baselineText is null && candidateText is not null)
+            {
+                return $"--- a/{normalizedPath}\n+++ b/{normalizedPath}\n@@ -0,0 +0,0 @@\n(baseline unavailable; skipped synthetic full-add diff)";
+            }
+
+            if (baselineText is not null && candidateText is null)
+            {
+                return $"--- a/{normalizedPath}\n+++ b/{normalizedPath}\n@@ -0,0 +0,0 @@\n(candidate content unavailable)";
+            }
+        }
 
         string[] baseLines = isAdded ? [] : SplitLines(baselineText);
         string[] candLines = isDeleted ? [] : SplitLines(candidateText);
@@ -678,7 +692,7 @@ public static class VcsTextDiffBuilder
         return body + TRUNCATION_NOTICE;
     }
 
-    private static string TakeUtf8Prefix(string text, int maxBytes)
+    public static string TakeUtf8Prefix(string text, int maxBytes)
     {
         if (maxBytes <= 0 || string.IsNullOrEmpty(text))
         {

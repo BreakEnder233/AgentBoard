@@ -210,9 +210,33 @@ public sealed class MergeRetryCoordinator
                 return;
             }
 
+            TaskDetailSnapshot? preLaunchDetail = _boardService.GetTaskDetail(updated.Id);
+            if (preLaunchDetail is null ||
+                preLaunchDetail.Task.Status != Enum_TaskStatus.Running ||
+                !string.Equals(preLaunchDetail.Task.SessionId, updated.SessionId, StringComparison.Ordinal))
+            {
+                _logger.LogInformation(
+                    "工单 #{TaskId} 在拉起修复会话前状态或绑定会话已变化（Status={Status}），跳过重复拉起",
+                    updated.Id,
+                    preLaunchDetail?.Task.Status.ToString() ?? "Missing");
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(updated.SessionId))
             {
                 await TryCancelPreviousSessionAsync(updated, cancellationToken).ConfigureAwait(false);
+            }
+
+            TaskDetailSnapshot? afterCancelDetail = _boardService.GetTaskDetail(updated.Id);
+            if (afterCancelDetail is null ||
+                afterCancelDetail.Task.Status != Enum_TaskStatus.Running ||
+                !string.Equals(afterCancelDetail.Task.SessionId, updated.SessionId, StringComparison.Ordinal))
+            {
+                _logger.LogInformation(
+                    "工单 #{TaskId} 在中止原会话后状态或绑定会话已变化（Status={Status}），取消拉起新修复会话",
+                    updated.Id,
+                    afterCancelDetail?.Task.Status.ToString() ?? "Missing");
+                return;
             }
 
             string retryTitle = countedAsFailure
@@ -232,26 +256,61 @@ public sealed class MergeRetryCoordinator
                 effectiveRetryModel = string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel.Trim();
             }
 
-            AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+            int timeoutSeconds = Math.Clamp(_boardService.Config.DispatchLaunchTimeoutSeconds, 10, 600);
+            using CancellationTokenSource launchTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            launchTimeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+            AdapterLaunchResult launch;
+            try
             {
-                Task = updated,
-                SessionTitle = retryTitle,
-                Prompt = retryPrompt,
-                ExecutionMode = Enum_ExecutionMode.AutoImplement,
-                RepositoryRoot = _boardService.Config.RepositoryRoot,
-                WorktreePath = updated.WorktreePath,
-                ModelOverride = effectiveRetryModel,
-                PromptTempDirectory = _boardService.Storage.GetTaskStorageDir(updated.Id, createIfMissing: true),
-                RepositoryId = _boardService.Config.RepositoryId,
-                ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
-                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
-            }, cancellationToken).ConfigureAwait(false);
+                launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+                {
+                    Task = updated,
+                    SessionTitle = retryTitle,
+                    Prompt = retryPrompt,
+                    ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                    RepositoryRoot = _boardService.Config.RepositoryRoot,
+                    WorktreePath = updated.WorktreePath,
+                    ModelOverride = effectiveRetryModel,
+                    PromptTempDirectory = _boardService.Storage.GetTaskStorageDir(updated.Id, createIfMissing: true),
+                    RepositoryId = _boardService.Config.RepositoryId,
+                    ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+                    Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
+                }, launchTimeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && launchTimeoutCts.IsCancellationRequested)
+            {
+                throw new TimeoutException($"适配器 {adapter.Name} 在 {timeoutSeconds}s 内未响应修复会话拉起请求。");
+            }
+
+            TaskDetailSnapshot? postLaunchDetail = _boardService.GetTaskDetail(updated.Id);
+            if (postLaunchDetail is null || postLaunchDetail.Task.Status != Enum_TaskStatus.Running)
+            {
+                _logger.LogWarning(
+                    "工单 #{TaskId} 在拉起修复会话期间已退出 Running（Status={Status}），正在尝试中止孤儿修复会话 {SessionId}",
+                    updated.Id,
+                    postLaunchDetail?.Task.Status.ToString() ?? "Missing",
+                    launch.SessionId);
+                try
+                {
+                    await adapter.CancelSessionAsync(launch.SessionId, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 忽略孤儿会话清理异常。
+                }
+
+                return;
+            }
 
             _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, updated.BranchName, updated.WorktreePath);
             string notice = isFallbackAfterGrace
                 ? $"原会话已空闲/超时未接取合并修复指令，已自动兜底拉起修复会话：{launch.SessionTitle}（新旧会话均已记录在本工单下，归档时将一并归档）。"
                 : $"合并/验证失败，已自动拉起轻量化修复会话：{launch.SessionTitle}（原会话与新修复会话均已记录在本工单下，归档时将一并归档）。";
             _boardService.AppendTaskNotice(updated.Id, notice);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("服务停机取消了工单 #{TaskId} 的合并修复会话拉起，保持当前状态等待恢复", updated.Id);
         }
         catch (Exception ex)
         {

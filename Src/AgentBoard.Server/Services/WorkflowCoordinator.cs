@@ -1973,6 +1973,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 Prompt = fullInitialPrompt,
                 ExecutionMode = Enum_ExecutionMode.Workflow,
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
+                RepositoryId = _boardService.Config.RepositoryId,
                 WorktreePath = effectiveWorkingDir,
                 ModelOverride = targetModelOverride,
                 ReadOnlyMode = step.Workspace == WorkflowWorkspaceMode.ReadOnly,

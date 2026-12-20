@@ -283,15 +283,22 @@ public static partial class TestDiffGuardEvaluator
                     }
                     catch (InvalidOperationException)
                     {
-                        baselineBytes = null;
+                        // 截断 InPlaceBackup 等场景下基线不可信，严禁将既有测试文件伪装为全量新增而误触发规模超限。
+                        continue;
                     }
 
-                    if (baselineBytes is not null &&
-                        baselineBytes.Length <= maxFileBytes &&
-                        VcsTextDiffBuilder.TryDecodeUtf8Text(baselineBytes, out string? decodedBaseline))
+                    if (baselineBytes is null || baselineBytes.Length > maxFileBytes)
                     {
-                        baselineText = decodedBaseline;
+                        // 既有修改文件缺少基线或基线超过单文件解码上限时，跳过增量估算，避免将候选全文误计为新增。
+                        continue;
                     }
+
+                    if (!VcsTextDiffBuilder.TryDecodeUtf8Text(baselineBytes, out string? decodedBaseline) || decodedBaseline is null)
+                    {
+                        continue;
+                    }
+
+                    baselineText = decodedBaseline;
                 }
 
                 IReadOnlyList<string> incrementalAdded = VcsTextDiffBuilder.ComputeAddedLines(baselineText, candidateText);
@@ -327,7 +334,7 @@ public static partial class TestDiffGuardEvaluator
         string? line;
         while ((line = reader.ReadLine()) is not null)
         {
-            if (line.StartsWith('+') && !line.StartsWith("+++", StringComparison.Ordinal))
+            if (line.StartsWith('+') && !line.StartsWith("+++ ", StringComparison.Ordinal))
             {
                 target.Add(line[1..]);
             }
