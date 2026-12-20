@@ -16,7 +16,7 @@ namespace AgentBoard.Server.Services;
 /// <summary>
 /// 多 Git 仓库托管管理器：负责逐用户配置加载、多仓数据隔离、无仓库启动、运行时切仓/建仓/移除与全仓后台 worker 生命周期管理。
 /// </summary>
-public sealed class BoardRepositoryManager : IHostedService
+public sealed class BoardRepositoryManager : IHostedService, IAsyncDisposable
 {
     private static readonly string[] PreferredAdapterOrder =
     [
@@ -35,12 +35,15 @@ public sealed class BoardRepositoryManager : IHostedService
     private readonly ILogger<BoardRepositoryManager> _logger;
     private readonly Lock _syncRoot = new();
     private readonly ConcurrentDictionary<string, Lock> _repoLoadLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, RefCountedAsyncLock> _repoMutationGates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _reloadingRepoIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, BoardRepositoryContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _loadErrors = new(StringComparer.OrdinalIgnoreCase);
     private PerformancePlanService? _performancePlanService;
     private volatile SessionLocalWorkflowService? _sessionLocalWorkflowService;
     private volatile ISessionHibernateCoordinator? _hibernateCoordinator;
     private bool _hostStarted;
+    private bool _disposed;
     private string? _startupExplicitConfigPath;
     private string? _startupExplicitRepoId;
 
@@ -209,6 +212,57 @@ public sealed class BoardRepositoryManager : IHostedService
         foreach (BoardRepositoryContext context in toStop)
         {
             await context.StopWorkersAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        List<BoardRepositoryContext> toDispose;
+        lock (_syncRoot)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _hostStarted = false;
+            toDispose = _contexts.Values.ToList();
+            _contexts.Clear();
+            _loadErrors.Clear();
+            _reloadingRepoIds.Clear();
+        }
+
+        foreach (BoardRepositoryContext context in toDispose)
+        {
+            try
+            {
+                await context.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "停机释放仓库上下文 {RepoId} 失败。", context.RepoId);
+            }
+        }
+
+        foreach (string key in _repoMutationGates.Keys.ToList())
+        {
+            if (_repoMutationGates.TryRemove(key, out RefCountedAsyncLock? gate))
+            {
+                gate.RetireAndDisposeIfUnreferenced();
+            }
+        }
+    }
+
+    public void RefreshUserDefaultsOnLoadedContexts()
+    {
+        UserBoardConfig userConfig = _userConfigStore.Load();
+        lock (_syncRoot)
+        {
+            foreach (BoardRepositoryContext ctx in _contexts.Values)
+            {
+                ApplyUserDefaultsToProjectConfig(ctx.Config, userConfig);
+            }
         }
     }
 
@@ -716,10 +770,12 @@ public sealed class BoardRepositoryManager : IHostedService
             if (_contexts.TryGetValue(updated.Id, out BoardRepositoryContext? ctx))
             {
                 ctx.UpdateRegistrationMetadata(updated);
+                ctx.Config.RepoOverrideRequireWalkthrough = updated.RequireWalkthrough;
                 if (updated.RequireWalkthrough.HasValue)
                 {
                     ctx.Config.RequireWalkthroughByDefault = updated.RequireWalkthrough.Value;
                 }
+                ctx.Config.RepoOverrideRequireParentAuditRound = updated.RequireParentAuditRound;
                 if (updated.RequireParentAuditRound.HasValue)
                 {
                     ctx.Config.RequireParentAuditRound = updated.RequireParentAuditRound.Value;
@@ -797,22 +853,42 @@ public sealed class BoardRepositoryManager : IHostedService
         }
 
         string trimmedId = repoId.Trim();
-        BoardRepositoryContext? oldCtx;
-        lock (_syncRoot)
+        RefCountedAsyncLock repoMutationGate = AcquireRepoMutationGate(trimmedId);
+        bool enteredGate = false;
+        try
         {
-            _contexts.TryGetValue(trimmedId, out oldCtx);
-        }
+            await repoMutationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            enteredGate = true;
 
-        List<string>? normalizedAllowedScopes = defaultAllowedScopes is null
-            ? null
-            : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes, oldCtx?.Config.RepositoryRoot);
+            BoardRepositoryContext? oldCtx;
+            lock (_syncRoot)
+            {
+                _contexts.TryGetValue(trimmedId, out oldCtx);
+            }
 
-        if (vcsKind.HasValue && oldCtx is not null)
-        {
-            Enum_VcsKind targetResolved = vcsKind.Value == Enum_VcsKind.Auto
-                ? DetectVcsKind(oldCtx.Config.RepositoryRoot)
-                : vcsKind.Value;
-            if (targetResolved != oldCtx.EffectiveVcsKind)
+            List<string>? normalizedAllowedScopes = defaultAllowedScopes is null
+                ? null
+                : TaskGovernanceService.ValidateAndNormalizeScopePatterns(defaultAllowedScopes, oldCtx?.Config.RepositoryRoot);
+
+            if (vcsKind.HasValue && oldCtx is not null)
+            {
+                Enum_VcsKind targetResolved = vcsKind.Value == Enum_VcsKind.Auto
+                    ? DetectVcsKind(oldCtx.Config.RepositoryRoot)
+                    : vcsKind.Value;
+                if (targetResolved != oldCtx.EffectiveVcsKind)
+                {
+                    int busyCount = oldCtx.BoardService
+                        .ListTasks(new TaskFilterQuery { IncludeArchived = false })
+                        .Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued);
+                    if (busyCount > 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"仓库 {oldCtx.Config.RepositoryName} 当前仍有 {busyCount} 个运行或合并中工单，暂不可在线切换 VCS 类型（需待清空后切换）。");
+                    }
+                }
+            }
+
+            if (workspaceIsolationMode.HasValue && oldCtx is not null && workspaceIsolationMode.Value != oldCtx.Config.WorkspaceIsolationMode)
             {
                 int busyCount = oldCtx.BoardService
                     .ListTasks(new TaskFilterQuery { IncludeArchived = false })
@@ -820,156 +896,174 @@ public sealed class BoardRepositoryManager : IHostedService
                 if (busyCount > 0)
                 {
                     throw new InvalidOperationException(
-                        $"仓库 {oldCtx.Config.RepositoryName} 当前仍有 {busyCount} 个运行或合并中工单，暂不可在线切换 VCS 类型（需待清空后切换）。");
+                        $"仓库 {oldCtx.Config.RepositoryName} 当前仍有 {busyCount} 个运行或合并中工单，暂不可在线切换工作区隔离策略（需待清空后切换）。");
                 }
             }
-        }
 
-        if (workspaceIsolationMode.HasValue && oldCtx is not null && workspaceIsolationMode.Value != oldCtx.Config.WorkspaceIsolationMode)
-        {
-            int busyCount = oldCtx.BoardService
-                .ListTasks(new TaskFilterQuery { IncludeArchived = false })
-                .Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued);
-            if (busyCount > 0)
+            UserBoardConfig userConfigBefore = _userConfigStore.Load();
+            EffectiveModelDefaultsSnapshot? oldDefaultsSnapshot = null;
+            if (oldCtx is not null)
             {
-                throw new InvalidOperationException(
-                    $"仓库 {oldCtx.Config.RepositoryName} 当前仍有 {busyCount} 个运行或合并中工单，暂不可在线切换工作区隔离策略（需待清空后切换）。");
+                ApplyUserDefaultsToProjectConfig(oldCtx.Config, userConfigBefore);
+                oldDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(oldCtx.Config);
             }
-        }
 
-        UserBoardConfig userConfigBefore = _userConfigStore.Load();
-        EffectiveModelDefaultsSnapshot? oldDefaultsSnapshot = null;
-        if (oldCtx is not null)
-        {
-            ApplyUserDefaultsToProjectConfig(oldCtx.Config, userConfigBefore);
-            oldDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(oldCtx.Config);
-        }
+            RegisteredRepositoryEntry updated = _userConfigStore.UpdateRepositorySettings(
+                trimmedId,
+                requireWalkthrough: requireWalkthrough,
+                displayName: name,
+                baseBranch: baseBranch,
+                vcsKind: vcsKind,
+                scopeEnforcement: scopeEnforcement,
+                reviewPolicy: reviewPolicy,
+                allowAgentSelfExpandScope: allowAgentSelfExpandScope,
+                defaultAllowedScopes: normalizedAllowedScopes,
+                workspaceIsolationMode: workspaceIsolationMode,
+                defaultAdapter: defaultAdapter,
+                defaultModel: defaultModel,
+                requireParentAuditRound: requireParentAuditRound);
 
-        RegisteredRepositoryEntry updated = _userConfigStore.UpdateRepositorySettings(
-            trimmedId,
-            requireWalkthrough: requireWalkthrough,
-            displayName: name,
-            baseBranch: baseBranch,
-            vcsKind: vcsKind,
-            scopeEnforcement: scopeEnforcement,
-            reviewPolicy: reviewPolicy,
-            allowAgentSelfExpandScope: allowAgentSelfExpandScope,
-            defaultAllowedScopes: normalizedAllowedScopes,
-            workspaceIsolationMode: workspaceIsolationMode,
-            defaultAdapter: defaultAdapter,
-            defaultModel: defaultModel,
-            requireParentAuditRound: requireParentAuditRound);
-
-        UserBoardConfig userConfigAfter = _userConfigStore.Load();
-        bool needReloadContext = false;
-        BoardRepositoryContext? targetSyncCtx = null;
-        EffectiveModelDefaultsSnapshot? newDefaultsSnapshot = null;
-        lock (_syncRoot)
-        {
-            if (_contexts.TryGetValue(updated.Id, out BoardRepositoryContext? ctx))
+            UserBoardConfig userConfigAfter = _userConfigStore.Load();
+            bool needReloadContext = false;
+            BoardRepositoryContext? targetSyncCtx = null;
+            EffectiveModelDefaultsSnapshot? newDefaultsSnapshot = null;
+            oldCtx = null;
+            Lock repoLoadLock = _repoLoadLocks.GetOrAdd(updated.Id, static _ => new Lock());
+            lock (repoLoadLock)
             {
-                ctx.UpdateRegistrationMetadata(updated);
-                if (updated.RequireWalkthrough.HasValue)
+                lock (_syncRoot)
                 {
-                    ctx.Config.RequireWalkthroughByDefault = updated.RequireWalkthrough.Value;
-                }
-                if (updated.RequireParentAuditRound.HasValue)
-                {
-                    ctx.Config.RequireParentAuditRound = updated.RequireParentAuditRound.Value;
-                }
-                if (!string.IsNullOrWhiteSpace(baseBranch))
-                {
-                    ctx.Config.BaseBranch = baseBranch.Trim();
-                }
-                if (updated.ScopeEnforcement.HasValue)
-                {
-                    ctx.Config.ScopeEnforcement = updated.ScopeEnforcement.Value;
-                }
-                if (updated.ReviewPolicy.HasValue)
-                {
-                    ctx.Config.ReviewPolicy = updated.ReviewPolicy.Value;
-                }
-                if (updated.AllowAgentSelfExpandScope.HasValue)
-                {
-                    ctx.Config.AllowAgentSelfExpandScope = updated.AllowAgentSelfExpandScope.Value;
-                }
-                if (updated.DefaultAllowedScopes is not null)
-                {
-                    ctx.Config.DefaultAllowedScopes = updated.DefaultAllowedScopes.ToList();
-                }
-
-                if (defaultAdapter is not null)
-                {
-                    ctx.Config.RepoOverrideDefaultAdapter = updated.DefaultAdapter;
-                }
-                if (defaultModel is not null)
-                {
-                    ctx.Config.RepoOverrideDefaultModel = updated.DefaultModel;
-                }
-                ApplyUserDefaultsToProjectConfig(ctx.Config, userConfigAfter);
-                newDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(ctx.Config);
-                targetSyncCtx = ctx;
-
-                if (updated.WorkspaceIsolationMode.HasValue)
-                {
-                    ctx.Config.WorkspaceIsolationMode = updated.WorkspaceIsolationMode.Value;
-                    ctx.Config.HasExplicitWorkspaceIsolationMode = true;
-                    ctx.VcsProvider.InvalidateIsolationModeCache();
-                    Core.Vcs.VcsCapabilities refreshedCaps = ctx.VcsProvider.Capabilities;
-                    ctx.RuntimeController.SetWorkspaceIsolationState(
-                        refreshedCaps.EffectiveIsolationMode,
-                        refreshedCaps.UsesInPlaceWorkspace,
-                        refreshedCaps.IsolationModeReason);
-                }
-
-                if (vcsKind.HasValue)
-                {
-                    Enum_VcsKind targetResolved = vcsKind.Value == Enum_VcsKind.Auto
-                        ? DetectVcsKind(ctx.Config.RepositoryRoot)
-                        : vcsKind.Value;
-                    needReloadContext = targetResolved != ctx.EffectiveVcsKind;
-                    if (needReloadContext)
+                    if (_contexts.TryGetValue(updated.Id, out BoardRepositoryContext? ctx))
                     {
-                        _contexts.Remove(updated.Id);
-                        oldCtx = ctx;
-                        targetSyncCtx = null;
+                        ctx.UpdateRegistrationMetadata(updated);
+                        ctx.Config.RepoOverrideRequireWalkthrough = updated.RequireWalkthrough;
+                        if (updated.RequireWalkthrough.HasValue)
+                        {
+                            ctx.Config.RequireWalkthroughByDefault = updated.RequireWalkthrough.Value;
+                        }
+                        ctx.Config.RepoOverrideRequireParentAuditRound = updated.RequireParentAuditRound;
+                        if (updated.RequireParentAuditRound.HasValue)
+                        {
+                            ctx.Config.RequireParentAuditRound = updated.RequireParentAuditRound.Value;
+                        }
+                        if (!string.IsNullOrWhiteSpace(baseBranch))
+                        {
+                            ctx.Config.BaseBranch = baseBranch.Trim();
+                        }
+                        ctx.Config.RepoOverrideScopeEnforcement = updated.ScopeEnforcement;
+                        if (updated.ScopeEnforcement.HasValue)
+                        {
+                            ctx.Config.ScopeEnforcement = updated.ScopeEnforcement.Value;
+                        }
+                        ctx.Config.RepoOverrideReviewPolicy = updated.ReviewPolicy;
+                        if (updated.ReviewPolicy.HasValue)
+                        {
+                            ctx.Config.ReviewPolicy = updated.ReviewPolicy.Value;
+                        }
+                        ctx.Config.RepoOverrideAllowAgentSelfExpandScope = updated.AllowAgentSelfExpandScope;
+                        if (updated.AllowAgentSelfExpandScope.HasValue)
+                        {
+                            ctx.Config.AllowAgentSelfExpandScope = updated.AllowAgentSelfExpandScope.Value;
+                        }
+                        if (updated.DefaultAllowedScopes is not null)
+                        {
+                            ctx.Config.DefaultAllowedScopes = updated.DefaultAllowedScopes.ToList();
+                        }
+
+                        if (defaultAdapter is not null)
+                        {
+                            ctx.Config.RepoOverrideDefaultAdapter = updated.DefaultAdapter;
+                        }
+                        if (defaultModel is not null)
+                        {
+                            ctx.Config.RepoOverrideDefaultModel = updated.DefaultModel;
+                        }
+                        ApplyUserDefaultsToProjectConfig(ctx.Config, userConfigAfter);
+                        newDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(ctx.Config);
+                        targetSyncCtx = ctx;
+
+                        if (updated.WorkspaceIsolationMode.HasValue)
+                        {
+                            ctx.Config.WorkspaceIsolationMode = updated.WorkspaceIsolationMode.Value;
+                            ctx.Config.HasExplicitWorkspaceIsolationMode = true;
+                            ctx.VcsProvider.InvalidateIsolationModeCache();
+                            Core.Vcs.VcsCapabilities refreshedCaps = ctx.VcsProvider.Capabilities;
+                            ctx.RuntimeController.SetWorkspaceIsolationState(
+                                refreshedCaps.EffectiveIsolationMode,
+                                refreshedCaps.UsesInPlaceWorkspace,
+                                refreshedCaps.IsolationModeReason);
+                        }
+
+                        if (vcsKind.HasValue)
+                        {
+                            Enum_VcsKind targetResolved = vcsKind.Value == Enum_VcsKind.Auto
+                                ? DetectVcsKind(ctx.Config.RepositoryRoot)
+                                : vcsKind.Value;
+                            needReloadContext = targetResolved != ctx.EffectiveVcsKind;
+                            if (needReloadContext)
+                            {
+                                _reloadingRepoIds.Add(updated.Id);
+                                _contexts.Remove(updated.Id, out oldCtx);
+                                targetSyncCtx = null;
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        if (needReloadContext && oldCtx is not null)
+            if (needReloadContext && oldCtx is not null)
+            {
+                try
+                {
+                    await oldCtx.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_syncRoot)
+                    {
+                        _reloadingRepoIds.Remove(updated.Id);
+                    }
+                }
+
+                UserBoardConfig userConfig = _userConfigStore.Load();
+                BoardRepositoryContext? reloaded = TryLoadRepositoryLockedSafe(updated, userConfig, explicitConfigPath: null);
+                bool shouldStartWorkers;
+                lock (_syncRoot)
+                {
+                    shouldStartWorkers = _hostStarted && !_disposed;
+                }
+                if (reloaded is not null && shouldStartWorkers)
+                {
+                    await reloaded.StartWorkersAsync(cancellationToken).ConfigureAwait(false);
+                }
+                if (reloaded is not null)
+                {
+                    targetSyncCtx = reloaded;
+                    newDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(reloaded.Config);
+                }
+            }
+
+            int syncedTaskCount = 0;
+            if (targetSyncCtx is not null && oldDefaultsSnapshot is not null && newDefaultsSnapshot is not null)
+            {
+                syncedTaskCount = targetSyncCtx.BoardService.SyncUnstartedTaskModelsForDefaultChange(
+                    oldDefaultsSnapshot,
+                    newDefaultsSnapshot);
+            }
+
+            _notifier.NotifyChanged($"repository_settings_updated:{updated.Id}");
+            BoardRepositorySummary summaryResult = ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
+            return (summaryResult, syncedTaskCount);
+        }
+        finally
         {
-            await oldCtx.DisposeAsync().ConfigureAwait(false);
-            UserBoardConfig userConfig = _userConfigStore.Load();
-            BoardRepositoryContext? reloaded = TryLoadRepositoryLockedSafe(updated, userConfig, explicitConfigPath: null);
-            bool shouldStartWorkers;
-            lock (_syncRoot)
+            if (enteredGate)
             {
-                shouldStartWorkers = _hostStarted;
+                repoMutationGate.ReleaseSemaphore();
             }
-            if (reloaded is not null && shouldStartWorkers)
-            {
-                await reloaded.StartWorkersAsync(cancellationToken).ConfigureAwait(false);
-            }
-            if (reloaded is not null)
-            {
-                targetSyncCtx = reloaded;
-                newDefaultsSnapshot = CaptureEffectiveDefaultsSnapshot(reloaded.Config);
-            }
-        }
 
-        int syncedTaskCount = 0;
-        if (targetSyncCtx is not null && oldDefaultsSnapshot is not null && newDefaultsSnapshot is not null)
-        {
-            syncedTaskCount = targetSyncCtx.BoardService.SyncUnstartedTaskModelsForDefaultChange(
-                oldDefaultsSnapshot,
-                newDefaultsSnapshot);
+            repoMutationGate.ReleaseRef();
         }
-
-        _notifier.NotifyChanged($"repository_settings_updated:{updated.Id}");
-        BoardRepositorySummary summaryResult = ListRepositories().First(r => string.Equals(r.Id, updated.Id, StringComparison.OrdinalIgnoreCase));
-        return (summaryResult, syncedTaskCount);
     }
 
     public BoardRepositorySummary SwitchActiveRepository(string repoId)
@@ -987,8 +1081,8 @@ public sealed class BoardRepositoryManager : IHostedService
         bool shouldStartWorkers;
         lock (_syncRoot)
         {
-            needsLoad = !_contexts.ContainsKey(target.Id);
-            shouldStartWorkers = _hostStarted;
+            needsLoad = !_contexts.ContainsKey(target.Id) && !_disposed;
+            shouldStartWorkers = _hostStarted && !_disposed;
         }
 
         if (needsLoad && Directory.Exists(target.Path))
@@ -996,7 +1090,7 @@ public sealed class BoardRepositoryManager : IHostedService
             BoardRepositoryContext? loaded = TryLoadRepositoryLockedSafe(target, updated, explicitConfigPath: null);
             if (loaded is not null && shouldStartWorkers)
             {
-                _ = loaded.StartWorkersAsync(CancellationToken.None);
+                _ = StartWorkersSafeBackgroundAsync(loaded, target.Id);
             }
         }
 
@@ -1013,42 +1107,89 @@ public sealed class BoardRepositoryManager : IHostedService
         }
 
         string trimmedId = repoId.Trim();
-        BoardRepositoryContext? existing;
-        lock (_syncRoot)
+        RefCountedAsyncLock repoMutationGate = AcquireRepoMutationGate(trimmedId);
+        bool enteredGate = false;
+        try
         {
-            _contexts.TryGetValue(trimmedId, out existing);
-        }
+            await repoMutationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            enteredGate = true;
 
-        if (existing is not null && !force)
-        {
-            IReadOnlyList<TaskItem> activeTasks = existing.BoardService.ListTasks(new TaskFilterQuery { IncludeArchived = false });
-            int busyCount = activeTasks.Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued);
-            if (busyCount > 0)
+            BoardRepositoryContext? existing;
+            lock (_syncRoot)
             {
-                throw new InvalidOperationException(
-                    $"仓库 {existing.Config.RepositoryName} 仍有 {busyCount} 个正在执行或合并中的工单。请先等待完成，或传 force=true 强制移除。");
+                _contexts.TryGetValue(trimmedId, out existing);
             }
-        }
 
-        if (!_userConfigStore.RemoveRepository(trimmedId, out _))
+            if (existing is not null && !force)
+            {
+                IReadOnlyList<TaskItem> activeTasks = existing.BoardService.ListTasks(new TaskFilterQuery { IncludeArchived = false });
+                int busyCount = activeTasks.Count(t => t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.MergeQueued);
+                if (busyCount > 0)
+                {
+                    throw new InvalidOperationException(
+                        $"仓库 {existing.Config.RepositoryName} 仍有 {busyCount} 个正在执行或合并中的工单。请先等待完成，或传 force=true 强制移除。");
+                }
+            }
+
+            if (!_userConfigStore.RemoveRepository(trimmedId, out _))
+            {
+                return false;
+            }
+
+            Lock repoLoadLock = _repoLoadLocks.GetOrAdd(trimmedId, static _ => new Lock());
+            lock (repoLoadLock)
+            {
+                lock (_syncRoot)
+                {
+                    _contexts.Remove(trimmedId, out existing);
+                    _loadErrors.Remove(trimmedId);
+                }
+            }
+
+            if (existing is not null)
+            {
+                await existing.DisposeAsync().ConfigureAwait(false);
+            }
+
+            _notifier.NotifyChanged($"repository_removed:{trimmedId}");
+            _logger.LogInformation("已从看板移除仓库 {RepoId}（磁盘代码目录未删除）", trimmedId);
+            return true;
+        }
+        finally
         {
-            return false;
-        }
+            if (enteredGate)
+            {
+                repoMutationGate.ReleaseSemaphore();
+            }
 
-        lock (_syncRoot)
+            repoMutationGate.ReleaseRef();
+        }
+    }
+
+    private RefCountedAsyncLock AcquireRepoMutationGate(string repoId)
+    {
+        while (true)
         {
-            _contexts.Remove(trimmedId);
-            _loadErrors.Remove(trimmedId);
-        }
+            RefCountedAsyncLock gate = _repoMutationGates.GetOrAdd(repoId, static _ => new RefCountedAsyncLock());
+            if (gate.TryAddRef())
+            {
+                return gate;
+            }
 
-        if (existing is not null)
+            _repoMutationGates.TryRemove(new KeyValuePair<string, RefCountedAsyncLock>(repoId, gate));
+        }
+    }
+
+    private async Task StartWorkersSafeBackgroundAsync(BoardRepositoryContext context, string repoId)
+    {
+        try
         {
-            await existing.DisposeAsync().ConfigureAwait(false);
+            await context.StartWorkersAsync(CancellationToken.None).ConfigureAwait(false);
         }
-
-        _notifier.NotifyChanged($"repository_removed:{trimmedId}");
-        _logger.LogInformation("已从看板移除仓库 {RepoId}（磁盘代码目录未删除）", trimmedId);
-        return true;
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "切仓后后台启动仓库 {RepoId} 工作线程失败。", repoId);
+        }
     }
 
     public UserBoardConfig UpdateUserPreferences(
@@ -1432,12 +1573,23 @@ public sealed class BoardRepositoryManager : IHostedService
     {
         lock (_syncRoot)
         {
+            if (_disposed || _reloadingRepoIds.Contains(entry.Id))
+            {
+                return null;
+            }
+
             if (_contexts.TryGetValue(entry.Id, out BoardRepositoryContext? existing))
             {
                 existing.UpdateRegistrationMetadata(entry);
                 ApplyUserDefaultsToProjectConfig(existing.Config, userConfig);
                 return existing;
             }
+        }
+
+        UserBoardConfig latestBeforeLoad = _userConfigStore.Load();
+        if (!latestBeforeLoad.Repositories.Any(r => string.Equals(r.Id, entry.Id, StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
         }
 
         if (!Directory.Exists(entry.Path))
@@ -1468,11 +1620,13 @@ public sealed class BoardRepositoryManager : IHostedService
                 projectConfig.BaseBranch = entry.BaseBranch;
             }
 
+            projectConfig.RepoOverrideRequireWalkthrough = entry.RequireWalkthrough;
             if (entry.RequireWalkthrough.HasValue)
             {
                 projectConfig.RequireWalkthroughByDefault = entry.RequireWalkthrough.Value;
             }
 
+            projectConfig.RepoOverrideRequireParentAuditRound = entry.RequireParentAuditRound;
             if (entry.RequireParentAuditRound.HasValue)
             {
                 projectConfig.RequireParentAuditRound = entry.RequireParentAuditRound.Value;
@@ -1489,16 +1643,19 @@ public sealed class BoardRepositoryManager : IHostedService
                 projectConfig.HasExplicitWorkspaceIsolationMode = true;
             }
 
+            projectConfig.RepoOverrideScopeEnforcement = entry.ScopeEnforcement;
             if (entry.ScopeEnforcement.HasValue)
             {
                 projectConfig.ScopeEnforcement = entry.ScopeEnforcement.Value;
             }
 
+            projectConfig.RepoOverrideReviewPolicy = entry.ReviewPolicy;
             if (entry.ReviewPolicy.HasValue)
             {
                 projectConfig.ReviewPolicy = entry.ReviewPolicy.Value;
             }
 
+            projectConfig.RepoOverrideAllowAgentSelfExpandScope = entry.AllowAgentSelfExpandScope;
             if (entry.AllowAgentSelfExpandScope.HasValue)
             {
                 projectConfig.AllowAgentSelfExpandScope = entry.AllowAgentSelfExpandScope.Value;
@@ -1546,10 +1703,16 @@ public sealed class BoardRepositoryManager : IHostedService
                 Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"));
 
             BoardRepositoryContext? duplicateToDispose = null;
-            BoardRepositoryContext winner;
+            BoardRepositoryContext? winner = null;
+            bool stillRegistered = _userConfigStore.Load().Repositories.Any(r =>
+                string.Equals(r.Id, entry.Id, StringComparison.OrdinalIgnoreCase));
             lock (_syncRoot)
             {
-                if (_contexts.TryGetValue(entry.Id, out BoardRepositoryContext? existing))
+                if (_disposed || _reloadingRepoIds.Contains(entry.Id) || !stillRegistered)
+                {
+                    duplicateToDispose = context;
+                }
+                else if (_contexts.TryGetValue(entry.Id, out BoardRepositoryContext? existing))
                 {
                     existing.UpdateRegistrationMetadata(entry);
                     ApplyUserDefaultsToProjectConfig(existing.Config, userConfig);

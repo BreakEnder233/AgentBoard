@@ -1247,6 +1247,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 {
                     task.SessionId = null;
                     task.SessionTitle = null;
+                    task.SessionLaunchedReadOnly = false;
                 }
 
                 task.Status = TaskBoardService.AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
@@ -4127,6 +4128,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             task.BranchName = null;
             task.SessionId = null;
             task.SessionTitle = null;
+            task.SessionLaunchedReadOnly = false;
             task.LastError = null;
             task.RetryCount = 0;
             task.LastMergeConflictBaseHash = null;
@@ -4149,6 +4151,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         StateProbe.ClearTask(taskId);
         if (!string.IsNullOrWhiteSpace(oldRunId))
         {
+            ClearRunUsageWatermarks(oldRunId);
             WaitHub.NotifyExecutionChanged(oldRunId, null, taskId);
         }
         else
@@ -4870,6 +4873,21 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _sessionUsageWatermarks.TryRemove(key, out _);
             }
         }
+
+        RetireAdvanceGate(runId);
+    }
+
+    private void RetireAdvanceGate(string runId)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            return;
+        }
+
+        if (_runAdvanceGates.TryRemove(runId, out RefCountedAsyncLock? gate))
+        {
+            gate.RetireAndDisposeIfUnreferenced();
+        }
     }
 
     public void Dispose()
@@ -4910,121 +4928,5 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         return ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. args]);
-    }
-}
-
-/// <summary>
-/// 引用计数异步互斥门控封装：仅在已标记退役且引用计数归零时释放底层 <see cref="SemaphoreSlim"/>，
-/// 彻底避免 <c>ConcurrentDictionary.TryRemove</c> 后直接 <c>Dispose</c> 导致并发在途调用方触发 <see cref="ObjectDisposedException"/>。
-/// </summary>
-public sealed class RefCountedAsyncLock
-{
-    private readonly SemaphoreSlim _semaphore = new(1, 1);
-    private readonly object _sync = new();
-    private int _refCount;
-    private bool _retired;
-    private bool _disposed;
-
-    public int RefCount
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _refCount;
-            }
-        }
-    }
-
-    public bool IsRetired
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _retired;
-            }
-        }
-    }
-
-    public bool IsDisposed
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _disposed;
-            }
-        }
-    }
-
-    public bool TryAddRef()
-    {
-        lock (_sync)
-        {
-            if (_retired || _disposed)
-            {
-                return false;
-            }
-
-            _refCount++;
-            return true;
-        }
-    }
-
-    public Task WaitAsync(CancellationToken cancellationToken)
-        => _semaphore.WaitAsync(cancellationToken);
-
-    public void ReleaseSemaphore()
-        => _semaphore.Release();
-
-    public void MarkRetired()
-    {
-        lock (_sync)
-        {
-            _retired = true;
-        }
-    }
-
-    public void ReleaseRef()
-    {
-        bool shouldDispose = false;
-        lock (_sync)
-        {
-            if (_refCount > 0)
-            {
-                _refCount--;
-            }
-
-            if (_retired && _refCount == 0 && !_disposed)
-            {
-                _disposed = true;
-                shouldDispose = true;
-            }
-        }
-
-        if (shouldDispose)
-        {
-            _semaphore.Dispose();
-        }
-    }
-
-    public void RetireAndDisposeIfUnreferenced()
-    {
-        bool shouldDispose = false;
-        lock (_sync)
-        {
-            _retired = true;
-            if (_refCount == 0 && !_disposed)
-            {
-                _disposed = true;
-                shouldDispose = true;
-            }
-        }
-
-        if (shouldDispose)
-        {
-            _semaphore.Dispose();
-        }
     }
 }

@@ -21,7 +21,7 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
 
     private readonly BoardRepositoryManager _repoManager;
     private readonly ILogger<SessionHibernateCoordinator> _logger;
-    private readonly SemaphoreSlim _operationGate = new(1, 1);
+    private readonly RefCountedAsyncLock _operationGate = new();
     private readonly Lock _snapshotLock = new();
     private int _disposed;
     private HibernateOperationReport? _lastSuspendReport;
@@ -46,12 +46,14 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
         string normalizedScope = NormalizeScope(scope);
         string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "用户触发全局休眠" : reason.Trim();
         string effectiveTriggeredBy = string.IsNullOrWhiteSpace(triggeredBy) ? "manual" : triggeredBy.Trim();
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0 || !_operationGate.TryAddRef(), this);
         int effectiveDrainSeconds = Math.Clamp(drainMergeTimeoutSeconds, 0, 300);
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool entered = false;
         try
         {
+            await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            entered = true;
             IReadOnlyList<BoardRepositoryContext> targets = ResolveTargetContexts(normalizedScope, repoId);
             string? resolvedRepoId = normalizedScope == "current" ? targets.FirstOrDefault()?.RepoId : null;
 
@@ -307,7 +309,12 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
         }
         finally
         {
-            _operationGate.Release();
+            if (entered)
+            {
+                _operationGate.ReleaseSemaphore();
+            }
+
+            _operationGate.ReleaseRef();
         }
     }
 
@@ -320,12 +327,14 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
     {
         string normalizedScope = NormalizeScope(scope);
         string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "用户触发休眠恢复" : reason.Trim();
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0 || !_operationGate.TryAddRef(), this);
         string effectiveTriggeredBy = string.IsNullOrWhiteSpace(triggeredBy) ? "manual" : triggeredBy.Trim();
 
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        bool entered = false;
         try
         {
+            await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            entered = true;
             IReadOnlyList<BoardRepositoryContext> targets = ResolveTargetContexts(normalizedScope, repoId);
             string? resolvedRepoId = normalizedScope == "current" ? targets.FirstOrDefault()?.RepoId : null;
 
@@ -496,7 +505,12 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
         }
         finally
         {
-            _operationGate.Release();
+            if (entered)
+            {
+                _operationGate.ReleaseSemaphore();
+            }
+
+            _operationGate.ReleaseRef();
         }
     }
 
@@ -659,7 +673,7 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, 
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _operationGate.Dispose();
+            _operationGate.RetireAndDisposeIfUnreferenced();
         }
     }
 }

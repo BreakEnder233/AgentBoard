@@ -1273,3 +1273,50 @@ test('dsh-bridge: getSessionStatus 准确区分 Running / Idle / Cancelling / Ex
   }
 });
 
+test('dsh-bridge: 只读会话追发消息（含重启重载持久化后）自动前置只读约束且不重复叠加', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-ro-followup-'));
+  try {
+    const prompts = [];
+    const sessionController = {
+      async create() {
+        return { sessionId: 'ro-1' };
+      },
+      async prompt(req) {
+        prompts.push(req.content[0].text);
+      },
+      async state() {
+        return { running: false, title: '[#601][Plan] 只读会话' };
+      },
+    };
+    const ctx = {
+      get: (k) => (k === 'sessionController' ? sessionController : null),
+      logger: { info() {}, warn() {}, error() {} },
+    };
+
+    const bridge = createDshBridge(ctx, { stateDir: tempDir });
+    await bridge.createSession({
+      taskId: 601,
+      sessionTitle: '[#601][Plan] 只读会话',
+      prompt: '请先调研',
+      readOnlyMode: true,
+    });
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /^\[READ-ONLY MODE\]/);
+
+    // 模拟进程重启后重新创建 bridge，从持久化状态恢复 readOnlyMode=true
+    const reloadedBridge = createDshBridge(ctx, { stateDir: tempDir });
+    await reloadedBridge.sendPromptToSession('ro-1', '请补充评估模块 B');
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1], /^\[READ-ONLY MODE\]/);
+    assert.match(prompts[1], /请补充评估模块 B/);
+
+    // 已自带 [READ-ONLY MODE] 前缀时不重复叠加
+    await reloadedBridge.sendPromptToSession('ro-1', '[READ-ONLY MODE] 复查结果');
+    assert.equal(prompts.length, 3);
+    assert.equal(prompts[2].match(/\[READ-ONLY MODE\]/g)?.length, 1);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+

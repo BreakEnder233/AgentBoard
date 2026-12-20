@@ -9,6 +9,23 @@ import {
 } from './config.js';
 
 const MAX_PERSISTED_SESSIONS = 1000;
+const READ_ONLY_PROMPT_MARKER = '[READ-ONLY MODE]';
+const READ_ONLY_PROMPT_PREFIX = `${READ_ONLY_PROMPT_MARKER} 当前处于只读审查模式：严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令。`;
+
+/**
+ * 为只读会话统一前置只读约束（避免重复叠加）。
+ * @param {string} prompt
+ * @param {boolean} isReadOnly
+ */
+function applyReadOnlyPromptGuard(prompt, isReadOnly) {
+  if (!isReadOnly || typeof prompt !== 'string' || !prompt.trim()) {
+    return prompt;
+  }
+  if (prompt.trimStart().startsWith(READ_ONLY_PROMPT_MARKER)) {
+    return prompt;
+  }
+  return `${READ_ONLY_PROMPT_PREFIX}\n\n${prompt}`;
+}
 const EXITED_STATUS_SET = new Set([
   'archived',
   'closed',
@@ -615,9 +632,7 @@ export function createDshBridge(ctx, options = {}) {
 
     if (typeof prompt === 'string' && prompt.trim() && typeof controller.prompt === 'function') {
       // Safe downgrade: DSH controller.create 仅接收 { cwd } 而无 OS 只读沙箱开关，只读模式附加显式只读约束并在服务端校验工作区指纹。
-      const effectivePrompt = isReadOnly
-        ? `[READ-ONLY MODE] 当前处于只读审查模式：严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令。\n\n${prompt}`
-        : prompt;
+      const effectivePrompt = applyReadOnlyPromptGuard(prompt, isReadOnly);
       await controller.prompt({
         requestId: crypto.randomUUID(),
         sessionId,
@@ -844,12 +859,15 @@ export function createDshBridge(ctx, options = {}) {
       throw err;
     }
 
+    const isReadOnly = Boolean(sessionMeta.get(id)?.readOnlyMode);
+    const effectiveText = applyReadOnlyPromptGuard(text, isReadOnly);
+
     try {
       await controller.prompt({
         requestId: crypto.randomUUID(),
         sessionId: id,
         mode: 'queue',
-        content: [{ type: 'text', text }],
+        content: [{ type: 'text', text: effectiveText }],
       }, createBridgeSignal());
     } catch (err) {
       if (isSessionNotFoundError(err)) {

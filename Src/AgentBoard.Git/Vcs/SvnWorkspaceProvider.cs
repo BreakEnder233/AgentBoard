@@ -195,10 +195,18 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDispo
         if (inPlaceManifest is not null)
         {
             _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
-            if (!inPlaceManifest.IsDelivered && !inPlaceManifest.IsRolledBack && task.Status != Enum_TaskStatus.Done)
+            if (!inPlaceManifest.IsDelivered && !inPlaceManifest.IsRolledBack)
             {
-                await RollbackInPlaceAsync(task, inPlaceManifest, cancellationToken).ConfigureAwait(false);
-                inPlaceManifest.IsRolledBack = true;
+                if (task.Status != Enum_TaskStatus.Done)
+                {
+                    await RollbackInPlaceAsync(task, inPlaceManifest, cancellationToken).ConfigureAwait(false);
+                    inPlaceManifest.IsRolledBack = true;
+                }
+                else
+                {
+                    inPlaceManifest.IsDelivered = true;
+                }
+
                 SaveInPlaceManifest(task.Id, inPlaceManifest);
             }
 

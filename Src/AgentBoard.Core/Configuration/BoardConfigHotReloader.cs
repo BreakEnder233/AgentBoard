@@ -424,12 +424,12 @@ public static class BoardConfigHotReloader
         target.EnableFastScopeArbiter = source.EnableFastScopeArbiter;
         target.FastScopeArbiterTimeoutSeconds = source.FastScopeArbiterTimeoutSeconds;
         target.AutoDetectSmartTestWhenUnconfigured = source.AutoDetectSmartTestWhenUnconfigured;
-        target.AllowAgentSelfExpandScope = source.AllowAgentSelfExpandScope;
-        target.ScopeEnforcement = source.ScopeEnforcement;
-        target.ReviewPolicy = source.ReviewPolicy;
-        target.RequireParentAuditRound = source.RequireParentAuditRound;
+        target.AllowAgentSelfExpandScope = target.RepoOverrideAllowAgentSelfExpandScope ?? source.AllowAgentSelfExpandScope;
+        target.ScopeEnforcement = target.RepoOverrideScopeEnforcement ?? source.ScopeEnforcement;
+        target.ReviewPolicy = target.RepoOverrideReviewPolicy ?? source.ReviewPolicy;
+        target.RequireParentAuditRound = target.RepoOverrideRequireParentAuditRound ?? source.RequireParentAuditRound;
         target.ScopeExemptPatterns = [.. (source.ScopeExemptPatterns ?? [])];
-        target.RequireWalkthroughByDefault = source.RequireWalkthroughByDefault;
+        target.RequireWalkthroughByDefault = target.RepoOverrideRequireWalkthrough ?? source.RequireWalkthroughByDefault;
     }
 
     private static SmartTestConfig? CloneSmartTestConfig(SmartTestConfig? source)

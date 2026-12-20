@@ -11,6 +11,7 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
 {
     private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _watchedDirtyPaths = new();
     private readonly ConcurrentDictionary<long, FileSystemWatcher> _watchers = new();
+    private readonly Lock _syncRoot = new();
     private int _disposed;
 
     public void Start(long taskId, string repoRoot, ScopePathMatcher.ScopeRuleSet ignoreRules)
@@ -67,18 +68,30 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
             };
             watcher.EnableRaisingEvents = true;
 
-            if (Volatile.Read(ref _disposed) != 0)
+            FileSystemWatcher? replaced = null;
+            bool disposeNew = false;
+            lock (_syncRoot)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    disposeNew = true;
+                }
+                else
+                {
+                    _watchers.TryGetValue(taskId, out replaced);
+                    _watchers[taskId] = watcher;
+                }
+            }
+
+            if (disposeNew)
             {
                 DisposeWatcherSafe(watcher);
                 return;
             }
 
-            _watchers[taskId] = watcher;
-
-            // 二次检查：若并发 Dispose 在写入字典瞬间发生，立即回收避免句柄泄漏。
-            if (Volatile.Read(ref _disposed) != 0 && _watchers.TryRemove(taskId, out FileSystemWatcher? raced))
+            if (replaced is not null && !ReferenceEquals(replaced, watcher))
             {
-                DisposeWatcherSafe(raced);
+                DisposeWatcherSafe(replaced);
             }
         }
         catch
@@ -93,7 +106,13 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
 
     public void Stop(long taskId, bool clearDirtyPaths = false)
     {
-        if (_watchers.TryRemove(taskId, out FileSystemWatcher? watcher))
+        FileSystemWatcher? watcher = null;
+        lock (_syncRoot)
+        {
+            _watchers.TryRemove(taskId, out watcher);
+        }
+
+        if (watcher is not null)
         {
             DisposeWatcherSafe(watcher);
         }
@@ -116,13 +135,22 @@ internal sealed class InPlaceFileWatcherRegistry : IDisposable
 
     public void Dispose()
     {
-        Interlocked.Exchange(ref _disposed, 1);
-        foreach (long taskId in _watchers.Keys.ToList())
+        List<FileSystemWatcher> toDispose = [];
+        lock (_syncRoot)
         {
-            if (_watchers.TryRemove(taskId, out FileSystemWatcher? watcher))
+            Interlocked.Exchange(ref _disposed, 1);
+            foreach (long taskId in _watchers.Keys.ToList())
             {
-                DisposeWatcherSafe(watcher);
+                if (_watchers.TryRemove(taskId, out FileSystemWatcher? watcher))
+                {
+                    toDispose.Add(watcher);
+                }
             }
+        }
+
+        foreach (FileSystemWatcher watcher in toDispose)
+        {
+            DisposeWatcherSafe(watcher);
         }
 
         _watchedDirtyPaths.Clear();

@@ -3433,6 +3433,7 @@ public sealed class TaskBoardService
             task.DispatchMode = Enum_SessionDispatchMode.WakeBoundSession;
             RecordAssociatedSession(task, task.SessionId);
             task.SessionId = sessionId.Trim();
+            task.SessionLaunchedReadOnly = false;
             RecordAssociatedSession(task, task.SessionId);
             task.SessionTitle = string.IsNullOrWhiteSpace(sessionTitle)
                 ? $"[#{task.Id}][等待唤醒] {task.Title}"

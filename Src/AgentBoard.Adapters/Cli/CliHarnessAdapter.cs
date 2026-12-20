@@ -43,9 +43,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     private readonly ConcurrentDictionary<string, PersistedNativeSessionEntry> _nativeSessionEntries = new(StringComparer.Ordinal);
     private readonly Lock _sessionStoreLock = new();
     private readonly string _fallbackWorkingDir;
+    private static readonly TimeSpan FailedDiscoveryRetryInterval = TimeSpan.FromSeconds(30);
     private readonly Lock _modelsLock = new();
     private IReadOnlyList<AdapterModelOption> _cachedDiscoveredModels = [];
-    private bool _hasAttemptedDiscovery;
+    private bool _hasSucceededDiscovery;
+    private DateTimeOffset? _lastFailedDiscoveryUtc;
     private bool _discoveryInFlight;
 
     public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir = "")
@@ -172,14 +174,15 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 lock (_modelsLock)
                 {
                     _cachedDiscoveredModels = discovered.ToList();
-                    _hasAttemptedDiscovery = true;
+                    _hasSucceededDiscovery = true;
+                    _lastFailedDiscoveryUtc = null;
                 }
             }
             catch
             {
                 lock (_modelsLock)
                 {
-                    _hasAttemptedDiscovery = true;
+                    _lastFailedDiscoveryUtc = DateTimeOffset.UtcNow;
                 }
             }
         }
@@ -525,18 +528,22 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 // 忽略已退出进程的 Id 读取异常。
             }
 
+            string persistedEntryKey = TryFindSessionEntry(key, null, out string resolvedEntryKey, out _)
+                ? resolvedEntryKey
+                : key;
+
             try
             {
                 if (!process.HasExited)
                 {
                     process.Kill(entireProcessTree: true);
                 }
-                ClearPersistedProcessInfo(key, pid);
+                ClearPersistedProcessInfo(persistedEntryKey, pid);
                 return Task.FromResult(true);
             }
             catch
             {
-                ClearPersistedProcessInfo(key, pid);
+                ClearPersistedProcessInfo(persistedEntryKey, pid);
                 return Task.FromResult(false);
             }
         }
@@ -1517,10 +1524,13 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
         IReadOnlyList<AdapterModelOption> snapshot;
         bool shouldStartRefresh = false;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
         lock (_modelsLock)
         {
             snapshot = _cachedDiscoveredModels;
-            if (!_hasAttemptedDiscovery && !_discoveryInFlight)
+            bool retryEligible = !_hasSucceededDiscovery &&
+                (!_lastFailedDiscoveryUtc.HasValue || (now - _lastFailedDiscoveryUtc.Value) >= FailedDiscoveryRetryInterval);
+            if (retryEligible && !_discoveryInFlight)
             {
                 _discoveryInFlight = true;
                 shouldStartRefresh = true;
@@ -1545,14 +1555,15 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             lock (_modelsLock)
             {
                 _cachedDiscoveredModels = copy;
-                _hasAttemptedDiscovery = true;
+                _hasSucceededDiscovery = true;
+                _lastFailedDiscoveryUtc = null;
             }
         }
         catch
         {
             lock (_modelsLock)
             {
-                _hasAttemptedDiscovery = true;
+                _lastFailedDiscoveryUtc = DateTimeOffset.UtcNow;
             }
         }
         finally

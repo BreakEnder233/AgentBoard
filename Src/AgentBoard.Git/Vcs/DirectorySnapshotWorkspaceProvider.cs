@@ -341,10 +341,18 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, 
 
         if (manifest is { IsInPlaceBackup: true })
         {
-            if (!manifest.IsDelivered && !manifest.IsRolledBack && task.Status != Enum_TaskStatus.Done)
+            if (!manifest.IsDelivered && !manifest.IsRolledBack)
             {
-                RollbackInPlaceBackup(task.Id, manifest);
-                manifest.IsRolledBack = true;
+                if (task.Status != Enum_TaskStatus.Done)
+                {
+                    RollbackInPlaceBackup(task.Id, manifest);
+                    manifest.IsRolledBack = true;
+                }
+                else
+                {
+                    manifest.IsDelivered = true;
+                }
+
                 SaveManifest(task.Id, manifest);
             }
 

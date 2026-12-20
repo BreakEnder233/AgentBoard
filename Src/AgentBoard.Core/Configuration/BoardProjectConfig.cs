@@ -29,6 +29,16 @@ public sealed class BoardProjectConfig
     [JsonIgnore]
     public string? RepoOverrideDefaultModel { get; set; }
     [JsonIgnore]
+    public Enum_ScopeEnforcementMode? RepoOverrideScopeEnforcement { get; set; }
+    [JsonIgnore]
+    public Enum_ReviewPolicy? RepoOverrideReviewPolicy { get; set; }
+    [JsonIgnore]
+    public bool? RepoOverrideAllowAgentSelfExpandScope { get; set; }
+    [JsonIgnore]
+    public bool? RepoOverrideRequireParentAuditRound { get; set; }
+    [JsonIgnore]
+    public bool? RepoOverrideRequireWalkthrough { get; set; }
+    [JsonIgnore]
     public bool HasExplicitVcsKind { get; set; }
     [JsonIgnore]
     public bool HasExplicitScopeEnforcement { get; set; }

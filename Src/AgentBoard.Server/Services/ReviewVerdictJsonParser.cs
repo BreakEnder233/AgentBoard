@@ -212,7 +212,7 @@ public static class ReviewVerdictJsonParser
             return false;
         }
 
-        if (element.TryGetProperty("verdict", out JsonElement verdictEl) && verdictEl.ValueKind == JsonValueKind.String)
+        if (TryGetPropertyIgnoreCase(element, "verdict", out JsonElement verdictEl) && verdictEl.ValueKind == JsonValueKind.String)
         {
             string rawVerdict = verdictEl.GetString()?.Trim() ?? string.Empty;
             Enum_ReviewVerdict verdict = rawVerdict.ToLowerInvariant() switch
@@ -224,11 +224,11 @@ public static class ReviewVerdictJsonParser
             };
             if (verdict != Enum_ReviewVerdict.None)
             {
-                string summary = element.TryGetProperty("summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String
+                string summary = TryGetPropertyIgnoreCase(element, "summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String
                     ? sumEl.GetString()?.Trim() ?? string.Empty
                     : string.Empty;
                 List<string> findings = [];
-                if (element.TryGetProperty("findings", out JsonElement findingsEl) && findingsEl.ValueKind == JsonValueKind.Array)
+                if (TryGetPropertyIgnoreCase(element, "findings", out JsonElement findingsEl) && findingsEl.ValueKind == JsonValueKind.Array)
                 {
                     foreach (JsonElement item in findingsEl.EnumerateArray())
                     {
@@ -246,13 +246,33 @@ public static class ReviewVerdictJsonParser
 
         foreach (string envelopeProp in EnvelopeProperties)
         {
-            if (element.TryGetProperty(envelopeProp, out JsonElement nested) &&
+            if (TryGetPropertyIgnoreCase(element, envelopeProp, out JsonElement nested) &&
                 TryExtractVerdictFromElement(nested, depth + 1, out result))
             {
                 return true;
             }
         }
 
+        return false;
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement element, string propertyName, out JsonElement value)
+    {
+        if (element.TryGetProperty(propertyName, out value))
+        {
+            return true;
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+
+        value = default;
         return false;
     }
 }

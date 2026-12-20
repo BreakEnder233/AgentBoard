@@ -27,7 +27,7 @@ public sealed class PerformancePlanService : IDisposable
     private readonly Func<DateTimeOffset> _localNowProvider;
     private readonly Action? _onTestConcurrencyChanged;
     private readonly Lock _lock = new();
-    private readonly SemaphoreSlim _applyGate = new(1, 1);
+    private readonly RefCountedAsyncLock _applyGate = new();
     private volatile ISessionHibernateCoordinator? _hibernateCoordinator;
     private int _disposed;
     private PerformancePlanStoreData _data;
@@ -71,7 +71,7 @@ public sealed class PerformancePlanService : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _applyGate.Dispose();
+            _applyGate.RetireAndDisposeIfUnreferenced();
         }
     }
 
@@ -653,10 +653,12 @@ public sealed class PerformancePlanService : IDisposable
         bool sendSystemNotification,
         CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0 || !_applyGate.TryAddRef(), this);
+        bool entered = false;
         try
         {
+            await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            entered = true;
             return await ApplyPresetCoreAsync(
                 presetId,
                 triggerSource,
@@ -666,7 +668,12 @@ public sealed class PerformancePlanService : IDisposable
         }
         finally
         {
-            _applyGate.Release();
+            if (entered)
+            {
+                _applyGate.ReleaseSemaphore();
+            }
+
+            _applyGate.ReleaseRef();
         }
     }
 

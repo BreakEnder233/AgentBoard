@@ -143,6 +143,15 @@ public sealed class ReviewParserAndWorkflowDedupTests : IDisposable
 
         // Case A: Codex JSONL + 干扰花括号 -> 准确识别 NeedsChanges 与 Findings
         IndependentDiffReviewResult jsonlRes = await reviewSvc.ReviewCandidateAsync(runningTask, snap, CancellationToken.None);
+
+        // 审计 F-07：支持 PascalCase 属性名大小写不敏感兜底
+        Assert.True(ReviewVerdictJsonParser.TryParse(
+            """{"Verdict":"Passed","Summary":"PascalCase ok","Findings":["minor note"]}""",
+            out ParsedReviewVerdict? pascalVerdict));
+        Assert.NotNull(pascalVerdict);
+        Assert.Equal(Enum_ReviewVerdict.Passed, pascalVerdict!.Verdict);
+        Assert.Equal("PascalCase ok", pascalVerdict.Summary);
+        Assert.Single(pascalVerdict.Findings);
         Assert.False(jsonlRes.Passed);
         Assert.Equal(Enum_ReviewVerdict.NeedsChanges, jsonlRes.Verdict);
         Assert.Equal("Codex JSONL review caught bug", jsonlRes.Summary);

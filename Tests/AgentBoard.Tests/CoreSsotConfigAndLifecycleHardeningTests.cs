@@ -774,6 +774,162 @@ public sealed class CoreSsotConfigAndLifecycleHardeningTests : IDisposable
         Assert.Null(service.GetSnapshot().ActivePresetId);
     }
 
+    // 行为: 审计 F-01 — 磁盘存在 .agentboard.json 时热重载不得静默覆盖 user-config.json 的仓库级治理策略
+    [Fact]
+    public async Task HotReload_PreservesRepoOverrideGovernancePoliciesOverDiskDefaults()
+    {
+        string userHome = Path.Combine(_tempRoot, "f01-home");
+        string repoRoot = Path.Combine(_tempRoot, "f01-repo");
+        Directory.CreateDirectory(userHome);
+        Directory.CreateDirectory(repoRoot);
+        // 磁盘 .agentboard.json 仅写基础字段，未显式写治理策略（反序列化为默认 Agent / EnforceWhenDeclared / false / true / false）
+        File.WriteAllText(
+            Path.Combine(repoRoot, ".agentboard.json"),
+            """{"repositoryName":"F01Repo","verifyCommands":["dotnet test"]}""",
+            new UTF8Encoding(false));
+
+        UserBoardConfigStore userStore = new(userHome);
+        BoardChangeNotifier notifier = new();
+        HarnessAdapterRegistry registry = new([new MinimalStubAdapter("paseo", isAvailable: true)]);
+        BoardLogStore logStore = new(Path.Combine(userHome, "logs"), Path.Combine(userHome, "test-logs"));
+        await using BoardRepositoryManager manager = new(
+            userStore,
+            notifier,
+            registry,
+            new ProcessRunner(),
+            logStore,
+            NullLoggerFactory.Instance);
+
+        BoardRepositorySummary registered = await manager.AddOrCreateRepositoryAsync(
+            repoRoot,
+            name: "F01Repo",
+            vcsKind: Enum_VcsKind.Directory,
+            cancellationToken: CancellationToken.None);
+
+        await manager.UpdateRepositorySettingsAsync(
+            registered.Id,
+            requireWalkthrough: true,
+            scopeEnforcement: Enum_ScopeEnforcementMode.RequireScope,
+            reviewPolicy: Enum_ReviewPolicy.RequiredHuman,
+            allowAgentSelfExpandScope: true,
+            requireParentAuditRound: false,
+            cancellationToken: CancellationToken.None);
+
+        BoardRepositoryContext ctx = manager.ResolveRequiredContext(registered.Id);
+        Assert.Equal(Enum_ReviewPolicy.RequiredHuman, ctx.Config.ReviewPolicy);
+        Assert.Equal(Enum_ScopeEnforcementMode.RequireScope, ctx.Config.ScopeEnforcement);
+        Assert.True(ctx.Config.AllowAgentSelfExpandScope);
+        Assert.True(ctx.Config.RequireWalkthroughByDefault);
+        Assert.False(ctx.Config.RequireParentAuditRound);
+
+        // 触发热重载（原地刷新与快照重载），验证 user-config.json 仓库级治理策略全部保留，不被 .agentboard.json 默认值覆盖。
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(ctx.Config);
+        Assert.Equal(Enum_ReviewPolicy.RequiredHuman, ctx.Config.ReviewPolicy);
+        Assert.Equal(Enum_ScopeEnforcementMode.RequireScope, ctx.Config.ScopeEnforcement);
+        Assert.True(ctx.Config.AllowAgentSelfExpandScope);
+        Assert.True(ctx.Config.RequireWalkthroughByDefault);
+        Assert.False(ctx.Config.RequireParentAuditRound);
+
+        HotReloadedVerifyConfigResult verifySnapshot = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(ctx.Config, repoRoot);
+        Assert.Equal(Enum_ReviewPolicy.RequiredHuman, verifySnapshot.EffectiveConfig.ReviewPolicy);
+        Assert.Equal(Enum_ScopeEnforcementMode.RequireScope, verifySnapshot.EffectiveConfig.ScopeEnforcement);
+        Assert.True(verifySnapshot.EffectiveConfig.AllowAgentSelfExpandScope);
+        Assert.True(verifySnapshot.EffectiveConfig.RequireWalkthroughByDefault);
+        Assert.False(verifySnapshot.EffectiveConfig.RequireParentAuditRound);
+    }
+
+    // 行为: 审计 F-02 — BoardRepositoryManager.DisposeAsync 停机释放全部上下文及 IDisposable VcsProvider，且幂等安全
+    [Fact]
+    public async Task RepositoryManager_DisposeAsync_DisposesLoadedContextsAndVcsProviders()
+    {
+        string userHome = Path.Combine(_tempRoot, "f02-home");
+        string repoRoot = Path.Combine(_tempRoot, "f02-repo");
+        Directory.CreateDirectory(userHome);
+        Directory.CreateDirectory(repoRoot);
+        File.WriteAllText(Path.Combine(repoRoot, "README.md"), "# F02\n");
+
+        UserBoardConfigStore userStore = new(userHome);
+        BoardChangeNotifier notifier = new();
+        HarnessAdapterRegistry registry = new([new MinimalStubAdapter("paseo", isAvailable: true)]);
+        BoardLogStore logStore = new(Path.Combine(userHome, "logs"), Path.Combine(userHome, "test-logs"));
+        BoardRepositoryManager manager = new(
+            userStore,
+            notifier,
+            registry,
+            new ProcessRunner(),
+            logStore,
+            NullLoggerFactory.Instance);
+
+        BoardRepositorySummary added = await manager.AddOrCreateRepositoryAsync(
+            repoRoot,
+            name: "F02Repo",
+            vcsKind: Enum_VcsKind.Directory,
+            cancellationToken: CancellationToken.None);
+
+        BoardRepositoryContext ctx = manager.ResolveRequiredContext(added.Id);
+        IVcsWorkspaceProvider proxy = DispatchProxy.Create<IVcsWorkspaceProvider, DisposableVcsProxy>();
+        DisposableVcsProxy trackingVcsProxy = (DisposableVcsProxy)(object)proxy;
+        FieldInfo? vcsField = typeof(BoardRepositoryContext).GetField("<VcsProvider>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(vcsField);
+        vcsField!.SetValue(ctx, proxy);
+
+        await manager.DisposeAsync();
+        await manager.DisposeAsync(); // 幂等
+
+        Assert.Equal(1, trackingVcsProxy.DisposeCount);
+        Assert.Empty(manager.GetAllLoadedContexts());
+    }
+
+    // 行为: 审计 F-03 — PerformancePlanService 在途应用预设期间并发 Dispose 不抛 ObjectDisposedException，待释放后延迟销毁锁
+    [Fact]
+    public async Task PerformancePlanService_DisposeDuringInFlightApply_DoesNotThrowObjectDisposedException()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "f03-repo");
+        string dataDir = Path.Combine(_tempRoot, "f03-data");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryName = "F03Repo",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir
+        };
+        BoardChangeNotifier notifier = new();
+        BoardRuntimeController runtime = new(config, notifier);
+        ConcurrencyCheckingCpuController slowCpu = new(delayMs: 120);
+
+        PerformancePlanService service = new(
+            Path.Combine(dataDir, "performance-plan.json"),
+            runtime,
+            notifier,
+            slowCpu,
+            new NoopNotificationSender());
+
+        PerformancePreset saved = service.SavePreset(new PerformancePreset
+        {
+            Name = "InFlightDisposePreset",
+            MaxCpuPerformancePercent = 80
+        });
+
+        Task<PerformancePlanEventRecord> inFlight = service.ApplyPresetManuallyAsync(
+            saved.Id,
+            sendSystemNotification: false,
+            CancellationToken.None);
+
+        // 等待在途任务进入 CPU 设置阶段后并发 Dispose
+        await Task.Delay(30);
+        service.Dispose();
+        service.Dispose(); // 幂等
+
+        PerformancePlanEventRecord completed = await inFlight;
+        Assert.True(completed.Succeeded);
+
+        // 释放后新调用应明确抛出 ObjectDisposedException
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            service.ApplyPresetManuallyAsync(saved.Id, sendSystemNotification: false, CancellationToken.None));
+    }
+
     private sealed class ConcurrencyCheckingCpuController : ISystemCpuPerformanceController
     {
         private readonly int _delayMs;

@@ -437,9 +437,10 @@ RestoreRemoteBridgeAdapters(
     app.Logger,
     app.Lifetime.ApplicationStopping);
 
-// 后台预热内置运行环境的模型列表，使打开看板后各 Harness 的模型选择器立即可选。
+// 后台预热内置运行环境的探活状态与模型列表，避免冷启动 auto 默认适配器误判并使模型选择器立即可选。
 WarmupRefreshableAdapterModels(
     app.Services.GetRequiredService<HarnessAdapterRegistry>(),
+    repositoryManager,
     app.Services.GetRequiredService<BoardChangeNotifier>(),
     app.Logger,
     app.Lifetime.ApplicationStopping);
@@ -611,12 +612,13 @@ static void RestoreRemoteBridgeAdapters(
 
 static void WarmupRefreshableAdapterModels(
     HarnessAdapterRegistry registry,
+    BoardRepositoryManager repositoryManager,
     BoardChangeNotifier notifier,
     ILogger logger,
     CancellationToken applicationStopping)
 {
     List<IHarnessAdapter> targets = registry.GetAll()
-        .Where(a => a is IModelRefreshableHarnessAdapter && registry.IsBuiltIn(a.Name))
+        .Where(a => (a is IModelRefreshableHarnessAdapter || a is IProbeableHarnessAdapter) && registry.IsBuiltIn(a.Name))
         .ToList();
     if (targets.Count == 0)
     {
@@ -634,6 +636,20 @@ static void WarmupRefreshableAdapterModels(
 
             try
             {
+                if (adapter is IProbeableHarnessAdapter probeable)
+                {
+                    bool wasAvailable = adapter.IsAvailable;
+                    using CancellationTokenSource probeCts = CancellationTokenSource.CreateLinkedTokenSource(applicationStopping);
+                    probeCts.CancelAfter(TimeSpan.FromSeconds(12));
+                    AgentBoard.Adapters.Models.HarnessProbeResult probe =
+                        await probeable.ProbeAsync(clearOnFailure: false, probeCts.Token).ConfigureAwait(false);
+                    if (probe.Connected != wasAvailable || adapter.IsAvailable != wasAvailable)
+                    {
+                        repositoryManager.RefreshUserDefaultsOnLoadedContexts();
+                        notifier.NotifyChanged($"adapter_probed:{adapter.Name}");
+                    }
+                }
+
                 if (adapter is IModelRefreshableHarnessAdapter refreshable)
                 {
                     using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(applicationStopping);
@@ -648,7 +664,7 @@ static void WarmupRefreshableAdapterModels(
             }
             catch (Exception ex)
             {
-                logger.LogDebug(ex, "启动预热运行环境 {AdapterName} 模型列表失败（已忽略）。", adapter.Name);
+                logger.LogDebug(ex, "启动预热运行环境 {AdapterName} 状态/模型列表失败（已忽略）。", adapter.Name);
             }
         }
     }, CancellationToken.None);
