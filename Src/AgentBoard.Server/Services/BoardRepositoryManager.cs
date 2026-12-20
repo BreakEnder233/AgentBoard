@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
@@ -33,11 +34,12 @@ public sealed class BoardRepositoryManager : IHostedService
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<BoardRepositoryManager> _logger;
     private readonly Lock _syncRoot = new();
+    private readonly ConcurrentDictionary<string, Lock> _repoLoadLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, BoardRepositoryContext> _contexts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _loadErrors = new(StringComparer.OrdinalIgnoreCase);
     private PerformancePlanService? _performancePlanService;
-    private SessionLocalWorkflowService? _sessionLocalWorkflowService;
-    private ISessionHibernateCoordinator? _hibernateCoordinator;
+    private volatile SessionLocalWorkflowService? _sessionLocalWorkflowService;
+    private volatile ISessionHibernateCoordinator? _hibernateCoordinator;
     private bool _hostStarted;
     private string? _startupExplicitConfigPath;
     private string? _startupExplicitRepoId;
@@ -126,12 +128,18 @@ public sealed class BoardRepositoryManager : IHostedService
 
     public void AttachSessionLocalWorkflowService(SessionLocalWorkflowService sessionLocalWorkflowService)
     {
-        _sessionLocalWorkflowService = sessionLocalWorkflowService;
+        lock (_syncRoot)
+        {
+            _sessionLocalWorkflowService = sessionLocalWorkflowService;
+        }
     }
 
     public void AttachHibernateCoordinator(ISessionHibernateCoordinator hibernateCoordinator)
     {
-        _hibernateCoordinator = hibernateCoordinator;
+        lock (_syncRoot)
+        {
+            _hibernateCoordinator = hibernateCoordinator;
+        }
     }
 
     private SessionLocalWorkflowService EnsureSessionLocalWorkflowService()
@@ -141,7 +149,8 @@ public sealed class BoardRepositoryManager : IHostedService
             return _sessionLocalWorkflowService ??= new SessionLocalWorkflowService(
                 _userConfigStore.UserHomeDirectory,
                 _notifier,
-                _loggerFactory.CreateLogger<SessionLocalWorkflowService>());
+                _loggerFactory.CreateLogger<SessionLocalWorkflowService>(),
+                adapterRegistry: _adapterRegistry);
         }
     }
 
@@ -1408,6 +1417,19 @@ public sealed class BoardRepositoryManager : IHostedService
         UserBoardConfig userConfig,
         string? explicitConfigPath)
     {
+        // 按 repoId 串行门控（不持有 _syncRoot 跨越重构造，不同仓库之间可并行加载，同仓库并发加载不发生双构造与 SQLite 初始化争用）。
+        Lock repoLoadLock = _repoLoadLocks.GetOrAdd(entry.Id, static _ => new Lock());
+        lock (repoLoadLock)
+        {
+            return TryLoadRepositoryUnderRepoGate(entry, userConfig, explicitConfigPath);
+        }
+    }
+
+    private BoardRepositoryContext? TryLoadRepositoryUnderRepoGate(
+        RegisteredRepositoryEntry entry,
+        UserBoardConfig userConfig,
+        string? explicitConfigPath)
+    {
         lock (_syncRoot)
         {
             if (_contexts.TryGetValue(entry.Id, out BoardRepositoryContext? existing))
@@ -1523,13 +1545,39 @@ public sealed class BoardRepositoryManager : IHostedService
                 _loggerFactory,
                 Path.Combine(_userConfigStore.UserHomeDirectory, "workflows"));
 
+            BoardRepositoryContext? duplicateToDispose = null;
+            BoardRepositoryContext winner;
             lock (_syncRoot)
             {
-                _contexts[entry.Id] = context;
-                _loadErrors.Remove(entry.Id);
+                if (_contexts.TryGetValue(entry.Id, out BoardRepositoryContext? existing))
+                {
+                    existing.UpdateRegistrationMetadata(entry);
+                    ApplyUserDefaultsToProjectConfig(existing.Config, userConfig);
+                    winner = existing;
+                    duplicateToDispose = context;
+                }
+                else
+                {
+                    _contexts[entry.Id] = context;
+                    _loadErrors.Remove(entry.Id);
+                    winner = context;
+                }
             }
 
-            return context;
+            if (duplicateToDispose is not null)
+            {
+                _logger.LogDebug("检测到仓库 {RepoId} 并发重复加载，正在释放多余的上下文实例。", entry.Id);
+                try
+                {
+                    Task.Run(() => duplicateToDispose.DisposeAsync().AsTask()).GetAwaiter().GetResult();
+                }
+                catch (Exception disposeEx)
+                {
+                    _logger.LogWarning(disposeEx, "释放并发重复加载的仓库上下文 {RepoId} 失败。", entry.Id);
+                }
+            }
+
+            return winner;
         }
         catch (Exception ex)
         {

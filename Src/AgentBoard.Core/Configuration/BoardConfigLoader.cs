@@ -167,6 +167,7 @@ public static class BoardConfigLoader
         config.VerifyScalePolicy.TestPathPatterns ??= [];
         config.VerifyScalePolicy.DisallowedPatterns ??= [];
         config.GuardedTestAutoExpandPatterns ??= [];
+        config.ScopeExemptPatterns ??= [];
         if (config.EvidenceBackedTestRepairMaxFiles < 1)
         {
             config.EvidenceBackedTestRepairMaxFiles = 5;

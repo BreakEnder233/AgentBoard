@@ -208,46 +208,98 @@ public sealed class TaskStorageService
         string normalized = NormalizeRelativePath(relativePath);
         string taskDir = _config.ResolveTaskStoragePath(taskId);
         string fullPath = TaskAttachmentService.ResolvePathWithinTaskDir(taskDir, normalized);
-        string? parentDir = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrWhiteSpace(parentDir))
-        {
-            Directory.CreateDirectory(parentDir);
-        }
 
-        string sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
-        string? previousSha256 = _attachmentService?.GetTaskAttachmentByRelativePath(taskId, normalized)?.Sha256;
-        bool existedBefore = File.Exists(fullPath);
         // 可编辑文本文档（plan.md / walkthrough.md 等）始终写为独立可写文件，禁止与 data/blobs 硬链接，
         // 避免 Agent 直接用文件工具就地编辑时误写穿或触发只读权限拒绝。
+        // 统一委托 TaskAttachmentService 完成文件落盘、CAS 锁、附件登记、异常回滚与旧 Blob 回收。
+        TaskAttachment? savedAttachment = null;
         if (_attachmentService is not null)
         {
-            _attachmentService.WriteManagedFileBytes(fullPath, bytes, sha256, allowHardLink: false);
-            try
-            {
-                _attachmentService.UpsertTaskFileRecord(taskId, normalized, fullPath, bytes, mimeType: null, caption: caption);
-            }
-            catch
-            {
-                if (!existedBefore)
-                {
-                    ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
-                }
-                throw;
-            }
+            savedAttachment = _attachmentService.WriteAndUpsertTaskFile(
+                taskId,
+                normalized,
+                fullPath,
+                bytes,
+                allowHardLink: false,
+                mimeType: null,
+                caption: caption);
         }
         else
         {
+            string? parentDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
             ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
             File.WriteAllBytes(fullPath, bytes);
         }
 
-        if (!string.IsNullOrWhiteSpace(previousSha256) &&
-            !string.Equals(previousSha256, sha256, StringComparison.OrdinalIgnoreCase))
-        {
-            _attachmentService?.TryGarbageCollectBlobIfUnreferenced(previousSha256);
-        }
         _notifier.NotifyChanged($"task_storage:{taskId}");
-        return BuildFileInfo(taskId, task, normalized, new FileInfo(fullPath), attachmentByRelPath: null);
+        return BuildWrittenFileInfo(taskId, task, normalized, fullPath, bytes.LongLength, savedAttachment);
+    }
+
+    internal string StageTempTextFile(long taskId, byte[] bytes)
+    {
+        if (bytes.LongLength > AttachmentConsts.MAX_TEXT_DOCUMENT_SIZE_BYTES)
+        {
+            long maxMb = AttachmentConsts.MAX_TEXT_DOCUMENT_SIZE_BYTES / (1024 * 1024);
+            throw new ArgumentException($"文本文件不能超过 {maxMb} MB。", nameof(bytes));
+        }
+
+        string taskDir = _config.ResolveTaskStoragePath(taskId);
+        string tempName = $".staged-{Guid.NewGuid():N}.tmp";
+        string tempFullPath = TaskAttachmentService.ResolvePathWithinTaskDir(taskDir, tempName);
+        File.WriteAllBytes(tempFullPath, bytes);
+        return tempFullPath;
+    }
+
+    internal TaskStorageFileInfo CommitStagedTextDocument(
+        long taskId,
+        string tempFullPath,
+        string relativePath,
+        byte[] bytes,
+        string? caption = null)
+    {
+        TaskItem task = _taskRepository.GetTask(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        string normalized = NormalizeRelativePath(relativePath);
+        string taskDir = _config.ResolveTaskStoragePath(taskId);
+        string fullPath = TaskAttachmentService.ResolvePathWithinTaskDir(taskDir, normalized);
+
+        TaskAttachment? savedAttachment = null;
+        if (_attachmentService is not null)
+        {
+            savedAttachment = _attachmentService.CommitPromotedTaskFile(
+                taskId,
+                normalized,
+                tempFullPath,
+                fullPath,
+                bytes,
+                mimeType: null,
+                caption: caption);
+        }
+        else
+        {
+            string? parentDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+            if (File.Exists(fullPath))
+            {
+                FileAttributes attrs = File.GetAttributes(fullPath);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(fullPath, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+            File.Move(tempFullPath, fullPath, overwrite: true);
+        }
+
+        _notifier.NotifyChanged($"task_storage:{taskId}");
+        return BuildWrittenFileInfo(taskId, task, normalized, fullPath, bytes.LongLength, savedAttachment);
     }
 
     public (TaskStorageFileInfo Info, int ReplacedCount) EditTextDocument(
@@ -341,48 +393,32 @@ public sealed class TaskStorageService
             throw new InvalidOperationException($"工单 #{taskId} 存储空间已存在文件：{normalized}");
         }
 
-        string? parentDir = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrWhiteSpace(parentDir))
-        {
-            Directory.CreateDirectory(parentDir);
-        }
-
-        string sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant();
-        string? previousSha256 = _attachmentService?.GetTaskAttachmentByRelativePath(taskId, normalized)?.Sha256;
-        bool existedBefore = File.Exists(fullPath);
+        TaskAttachment? savedAttachment = null;
         if (_attachmentService is not null)
         {
-            _attachmentService.ExecuteLockedForSha(sha256, () =>
-            {
-                _attachmentService.WriteManagedFileBytes(fullPath, data, sha256, allowHardLink: true);
-                try
-                {
-                    _attachmentService.UpsertTaskFileRecord(taskId, normalized, fullPath, data, mimeType: mimeType, caption: caption, sourcePath: sourcePath);
-                }
-                catch
-                {
-                    if (!existedBefore)
-                    {
-                        ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
-                    }
-                    _attachmentService.TryGarbageCollectBlobIfUnreferenced(sha256);
-                    throw;
-                }
-            });
+            savedAttachment = _attachmentService.WriteAndUpsertTaskFile(
+                taskId,
+                normalized,
+                fullPath,
+                data,
+                allowHardLink: true,
+                mimeType: mimeType,
+                caption: caption,
+                sourcePath: sourcePath);
         }
         else
         {
+            string? parentDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
             ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullPath);
             File.WriteAllBytes(fullPath, data);
         }
 
-        if (!string.IsNullOrWhiteSpace(previousSha256) &&
-            !string.Equals(previousSha256, sha256, StringComparison.OrdinalIgnoreCase))
-        {
-            _attachmentService?.TryGarbageCollectBlobIfUnreferenced(previousSha256);
-        }
         _notifier.NotifyChanged($"task_storage:{taskId}");
-        return BuildFileInfo(taskId, task, normalized, new FileInfo(fullPath), attachmentByRelPath: null);
+        return BuildWrittenFileInfo(taskId, task, normalized, fullPath, data.LongLength, savedAttachment);
     }
 
     public bool DeleteFile(long taskId, string relativePath)
@@ -475,7 +511,9 @@ public sealed class TaskStorageService
                 continue;
             }
             if (fi.Name.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase) ||
-                fi.Name.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase))
+                fi.Name.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) ||
+                (fi.Name.StartsWith(".staged-", StringComparison.OrdinalIgnoreCase) &&
+                 fi.Name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
@@ -493,6 +531,50 @@ public sealed class TaskStorageService
             }
             CollectFilesRecursive(taskId, rootDir, subDir, attachmentByRelPath, walkthroughRel, planRel, target);
         }
+    }
+
+    private TaskStorageFileInfo BuildWrittenFileInfo(
+        long taskId,
+        TaskItem task,
+        string normalizedRelativePath,
+        string fullPath,
+        long sizeBytes,
+        TaskAttachment? savedAttachment)
+    {
+        string fileName = Path.GetFileName(normalizedRelativePath);
+        string mime = TaskAttachmentService.ResolveMimeType(fileName, savedAttachment?.MimeType);
+        bool isImage = mime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
+        bool isMarkdown =
+            string.Equals(mime, "text/markdown", StringComparison.OrdinalIgnoreCase) ||
+            fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ||
+            fileName.EndsWith(".markdown", StringComparison.OrdinalIgnoreCase);
+        bool isText =
+            isMarkdown ||
+            mime.StartsWith("text/", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mime, "application/json", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mime, "application/xml", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mime, "application/yaml", StringComparison.OrdinalIgnoreCase);
+
+        string? walkthroughRel = TryNormalizeTaskStoragePath(taskId, task.WalkthroughDocPath);
+        string? planRel = TryNormalizeTaskStoragePath(taskId, task.PlanDocPath);
+        string role = DetermineRole(normalizedRelativePath, walkthroughRel, planRel, isMarkdown, isImage, isText);
+        return new TaskStorageFileInfo
+        {
+            TaskId = taskId,
+            RelativePath = normalizedRelativePath,
+            FileName = fileName,
+            MimeType = mime,
+            SizeBytes = sizeBytes,
+            IsImage = isImage,
+            IsMarkdown = isMarkdown,
+            IsText = isText,
+            StoragePath = fullPath.Replace('\\', '/'),
+            FileUrl = BuildTaskFileUrl(taskId, normalizedRelativePath),
+            UpdatedAtUtc = savedAttachment?.UpdatedAtUtc ?? DateTimeOffset.UtcNow,
+            AttachmentId = savedAttachment?.Id,
+            Caption = savedAttachment?.Caption,
+            Role = role
+        };
     }
 
     private TaskStorageFileInfo BuildFileInfo(

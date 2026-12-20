@@ -513,12 +513,6 @@ public sealed class RepoKnowledgeService
         };
     }
 
-    internal static string BuildSafeFts5Query(string rawQuery, bool useOr = false)
-    {
-        List<string> tokens = ExtractQueryTokens(rawQuery);
-        return BuildSafeFts5QueryFromTokens(tokens, useOr);
-    }
-
     private static string BuildSafeFts5QueryFromTokens(List<string> tokens, bool useOr)
     {
         if (tokens.Count == 0)

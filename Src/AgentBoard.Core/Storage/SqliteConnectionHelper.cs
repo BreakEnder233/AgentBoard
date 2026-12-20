@@ -25,10 +25,80 @@ internal static class SqliteConnectionHelper
         return connection;
     }
 
-    public static void EnsureColumnExists(SqliteConnection connection, string tableName, string columnName, string columnDefinition)
+    public static T ExecuteWithScope<T>(
+        ISqliteTransactionScope? transactionScope,
+        string connectionString,
+        Lock fallbackLock,
+        Func<SqliteConnection, SqliteTransaction?, T> callback)
     {
-        using SqliteCommand checkCommand = connection.CreateCommand();
-        checkCommand.CommandText = $"PRAGMA table_info({tableName});";
+        if (transactionScope is not null)
+        {
+            return transactionScope.ExecuteWithConnection(callback);
+        }
+
+        lock (fallbackLock)
+        {
+            using SqliteConnection connection = Open(connectionString);
+            return callback(connection, null);
+        }
+    }
+
+    public static void ExecuteWithScope(
+        ISqliteTransactionScope? transactionScope,
+        string connectionString,
+        Lock fallbackLock,
+        Action<SqliteConnection, SqliteTransaction?> callback)
+    {
+        ExecuteWithScope(transactionScope, connectionString, fallbackLock, (conn, tx) =>
+        {
+            callback(conn, tx);
+            return 0;
+        });
+    }
+
+    public static void ExecuteInLocalOrAmbientTransaction(
+        SqliteConnection connection,
+        SqliteTransaction? ambientTransaction,
+        Action<SqliteConnection, SqliteTransaction> callback)
+    {
+        if (ambientTransaction is not null)
+        {
+            callback(connection, ambientTransaction);
+            return;
+        }
+
+        using SqliteTransaction localTransaction = connection.BeginTransaction();
+        try
+        {
+            callback(connection, localTransaction);
+            localTransaction.Commit();
+        }
+        catch
+        {
+            localTransaction.Rollback();
+            throw;
+        }
+    }
+
+    public static SqliteCommand CreateCommand(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string commandText)
+    {
+        SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = commandText;
+        return command;
+    }
+
+    public static void EnsureColumnExists(
+        SqliteConnection connection,
+        string tableName,
+        string columnName,
+        string columnDefinition,
+        SqliteTransaction? transaction = null)
+    {
+        using SqliteCommand checkCommand = CreateCommand(connection, transaction, $"PRAGMA table_info({tableName});");
         using SqliteDataReader reader = checkCommand.ExecuteReader();
         while (reader.Read())
         {
@@ -38,8 +108,10 @@ internal static class SqliteConnectionHelper
             }
         }
 
-        using SqliteCommand alterCommand = connection.CreateCommand();
-        alterCommand.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDefinition};";
+        using SqliteCommand alterCommand = CreateCommand(
+            connection,
+            transaction,
+            $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDefinition};");
         alterCommand.ExecuteNonQuery();
     }
 }

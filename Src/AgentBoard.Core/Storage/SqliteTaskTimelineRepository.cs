@@ -7,71 +7,67 @@ namespace AgentBoard.Core.Storage;
 public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
 {
     private readonly string _connectionString;
+    private readonly ISqliteTransactionScope? _transactionScope;
     private readonly Lock _syncRoot = new();
 
-    public SqliteTaskTimelineRepository(string databasePath)
+    public SqliteTaskTimelineRepository(string databasePath, ISqliteTransactionScope? transactionScope = null)
     {
         _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
+        _transactionScope = transactionScope;
     }
 
     public IReadOnlyList<TaskStageSpan> GetSpansForTask(long taskId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TaskStageSpan> spans = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT Id, TaskId, Status, StartedAtUtc, EndedAtUtc, Attempt, Note
                 FROM TaskStageSpans
                 WHERE TaskId = $taskId
                 ORDER BY StartedAtUtc ASC, Id ASC;
-                """;
+                """);
             command.Parameters.AddWithValue("$taskId", taskId);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
                 spans.Add(ReadSpan(reader));
             }
-            return spans;
-        }
+            return (IReadOnlyList<TaskStageSpan>)spans;
+        });
     }
 
     public IReadOnlyList<TaskStageSpan> GetAllSpans()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TaskStageSpan> spans = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT Id, TaskId, Status, StartedAtUtc, EndedAtUtc, Attempt, Note
                 FROM TaskStageSpans
                 ORDER BY StartedAtUtc ASC, Id ASC;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
                 spans.Add(ReadSpan(reader));
             }
-            return spans;
-        }
+            return (IReadOnlyList<TaskStageSpan>)spans;
+        });
     }
 
     public IReadOnlyList<TaskStageSpan> GetSpansOverlappingWindow(DateTimeOffset fromUtc, DateTimeOffset toUtc)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TaskStageSpan> spans = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT Id, TaskId, Status, StartedAtUtc, EndedAtUtc, Attempt, Note
                 FROM TaskStageSpans
                 WHERE StartedAtUtc <= $toUtc
                   AND (EndedAtUtc IS NULL OR EndedAtUtc >= $fromUtc)
                 ORDER BY StartedAtUtc ASC, Id ASC;
-                """;
+                """);
             command.Parameters.AddWithValue("$fromUtc", fromUtc.ToString("O"));
             command.Parameters.AddWithValue("$toUtc", toUtc.ToString("O"));
             using SqliteDataReader reader = command.ExecuteReader();
@@ -79,23 +75,21 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             {
                 spans.Add(ReadSpan(reader));
             }
-            return spans;
-        }
+            return (IReadOnlyList<TaskStageSpan>)spans;
+        });
     }
 
     public IReadOnlyDictionary<long, DateTimeOffset> GetCurrentStageStartedAtByTask()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             Dictionary<long, DateTimeOffset> result = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT TaskId, StartedAtUtc
                 FROM TaskStageSpans
                 WHERE EndedAtUtc IS NULL
                 ORDER BY Id ASC;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
@@ -105,21 +99,19 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
                     result[taskId] = startedAtUtc;
                 }
             }
-            return result;
-        }
+            return (IReadOnlyDictionary<long, DateTimeOffset>)result;
+        });
     }
 
     public void RecordTestRunEnqueued(string runId, long taskId, Enum_TestRunKind kind, string verifyPreset, DateTimeOffset enqueuedAtUtc)
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            EnsureTestRunSpansTable(connection);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            EnsureTestRunSpansTable(connection, tx);
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT OR IGNORE INTO TestRunSpans (RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status)
                 VALUES ($runId, $taskId, $kind, $verifyPreset, $enqueuedAtUtc, '', NULL, $status);
-                """;
+                """);
             command.Parameters.AddWithValue("$runId", runId);
             command.Parameters.AddWithValue("$taskId", taskId);
             command.Parameters.AddWithValue("$kind", (int)kind);
@@ -127,24 +119,22 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             command.Parameters.AddWithValue("$enqueuedAtUtc", enqueuedAtUtc.ToString("O"));
             command.Parameters.AddWithValue("$status", (int)Enum_TestRunStatus.Queued);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public void RecordTestRunStarted(string runId, long taskId, Enum_TestRunKind kind, string verifyPreset, DateTimeOffset startedAtUtc)
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            EnsureTestRunSpansTable(connection);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            EnsureTestRunSpansTable(connection, tx);
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT INTO TestRunSpans (RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status)
                 VALUES ($runId, $taskId, $kind, $verifyPreset, $startedAtUtc, $startedAtUtc, NULL, $status)
                 ON CONFLICT(RunId) DO UPDATE SET
                     StartedAtUtc = excluded.StartedAtUtc,
                     EndedAtUtc = NULL,
                     Status = excluded.Status;
-                """;
+                """);
             command.Parameters.AddWithValue("$runId", runId);
             command.Parameters.AddWithValue("$taskId", taskId);
             command.Parameters.AddWithValue("$kind", (int)kind);
@@ -152,66 +142,60 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             command.Parameters.AddWithValue("$startedAtUtc", startedAtUtc.ToString("O"));
             command.Parameters.AddWithValue("$status", (int)Enum_TestRunStatus.Running);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public void RecordTestRunCompleted(string runId, Enum_TestRunStatus status, DateTimeOffset endedAtUtc)
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            EnsureTestRunSpansTable(connection);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            EnsureTestRunSpansTable(connection, tx);
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 UPDATE TestRunSpans
                 SET EndedAtUtc = $endedAtUtc,
                     Status = $status
                 WHERE RunId = $runId;
-                """;
+                """);
             command.Parameters.AddWithValue("$runId", runId);
             command.Parameters.AddWithValue("$endedAtUtc", endedAtUtc.ToString("O"));
             command.Parameters.AddWithValue("$status", (int)status);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public IReadOnlyList<TestRunSpan> GetAllTestRunSpans()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TestRunSpan> spans = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            EnsureTestRunSpansTable(connection);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            EnsureTestRunSpansTable(connection, tx);
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT Id, RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status
                 FROM TestRunSpans
                 ORDER BY COALESCE(NULLIF(EnqueuedAtUtc, ''), StartedAtUtc) ASC, Id ASC;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
                 spans.Add(ReadTestRunSpan(reader));
             }
-            return spans;
-        }
+            return (IReadOnlyList<TestRunSpan>)spans;
+        });
     }
 
     public IReadOnlyList<TestRunSpan> GetTestRunSpansOverlappingWindow(DateTimeOffset fromUtc, DateTimeOffset toUtc)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TestRunSpan> spans = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            EnsureTestRunSpansTable(connection);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            EnsureTestRunSpansTable(connection, tx);
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT Id, RunId, TaskId, Kind, VerifyPreset, EnqueuedAtUtc, StartedAtUtc, EndedAtUtc, Status
                 FROM TestRunSpans
                 WHERE COALESCE(NULLIF(EnqueuedAtUtc, ''), StartedAtUtc) <= $toUtc
                   AND (EndedAtUtc IS NULL OR EndedAtUtc >= $fromUtc)
                 ORDER BY COALESCE(NULLIF(EnqueuedAtUtc, ''), StartedAtUtc) ASC, Id ASC;
-                """;
+                """);
             command.Parameters.AddWithValue("$fromUtc", fromUtc.ToString("O"));
             command.Parameters.AddWithValue("$toUtc", toUtc.ToString("O"));
             using SqliteDataReader reader = command.ExecuteReader();
@@ -219,14 +203,13 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
             {
                 spans.Add(ReadTestRunSpan(reader));
             }
-            return spans;
-        }
+            return (IReadOnlyList<TestRunSpan>)spans;
+        });
     }
 
-    private static void EnsureTestRunSpansTable(SqliteConnection connection)
+    private static void EnsureTestRunSpansTable(SqliteConnection connection, SqliteTransaction? tx)
     {
-        using SqliteCommand command = connection.CreateCommand();
-        command.CommandText = """
+        using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
             CREATE TABLE IF NOT EXISTS TestRunSpans (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT,
                 RunId TEXT NOT NULL UNIQUE,
@@ -238,30 +221,10 @@ public sealed class SqliteTaskTimelineRepository : ITaskTimelineRepository
                 EndedAtUtc TEXT NULL,
                 Status INTEGER NOT NULL DEFAULT 1
             );
-            """;
+            """);
         command.ExecuteNonQuery();
 
-        bool hasEnqueuedColumn = false;
-        using (SqliteCommand pragma = connection.CreateCommand())
-        {
-            pragma.CommandText = "PRAGMA table_info(TestRunSpans);";
-            using SqliteDataReader reader = pragma.ExecuteReader();
-            while (reader.Read())
-            {
-                if (string.Equals(reader.GetString(1), "EnqueuedAtUtc", StringComparison.OrdinalIgnoreCase))
-                {
-                    hasEnqueuedColumn = true;
-                    break;
-                }
-            }
-        }
-
-        if (!hasEnqueuedColumn)
-        {
-            using SqliteCommand alter = connection.CreateCommand();
-            alter.CommandText = "ALTER TABLE TestRunSpans ADD COLUMN EnqueuedAtUtc TEXT NULL;";
-            alter.ExecuteNonQuery();
-        }
+        SqliteConnectionHelper.EnsureColumnExists(connection, "TestRunSpans", "EnqueuedAtUtc", "TEXT NULL", tx);
     }
 
     private static TestRunSpan ReadTestRunSpan(SqliteDataReader reader)

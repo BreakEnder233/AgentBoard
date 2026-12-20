@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -24,6 +25,9 @@ public static class BoardConfigHotReloader
     private const int MAX_CACHE_ENTRIES = 64;
     private static readonly Lock CacheLock = new();
     private static readonly Dictionary<string, CachedVerifyConfigEntry> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConditionalWeakTable<BoardProjectConfig, Lock> LiveConfigLocks = new();
+
+    private static Lock GetLiveConfigLock(BoardProjectConfig config) => LiveConfigLocks.GetOrCreateValue(config);
 
     public static HotReloadedVerifyConfigResult ResolveEffectiveVerifyConfig(
         BoardProjectConfig baseConfig,
@@ -115,7 +119,14 @@ public static class BoardConfigHotReloader
             };
         }
 
-        BoardProjectConfig effective = ApplyVerifyFields(baseConfig, entry.DiskConfig);
+        string beforeFingerprint;
+        BoardProjectConfig effective;
+        lock (GetLiveConfigLock(baseConfig))
+        {
+            beforeFingerprint = ComputeVerifyFingerprintLocked(baseConfig);
+            effective = ApplyVerifyFields(baseConfig, entry.DiskConfig);
+        }
+
         string? effectiveExternalPath = entry.ExternalSmartTestPath;
         string? effectiveExternalError = entry.ExternalLoadError;
 
@@ -144,8 +155,8 @@ public static class BoardConfigHotReloader
         }
 
         bool changed = !string.Equals(
-            ComputeVerifyFingerprint(baseConfig),
-            ComputeVerifyFingerprint(effective),
+            beforeFingerprint,
+            ComputeVerifyFingerprintLocked(effective),
             StringComparison.Ordinal);
 
         List<TestDiagnosticItem> diagnostics = [];
@@ -204,11 +215,14 @@ public static class BoardConfigHotReloader
 
         try
         {
-            string beforeFingerprint = ComputeVerifyFingerprint(liveConfig);
             CachedVerifyConfigEntry entry = LoadOrGetCached(configBaseDir, configFilePath);
-            CopyVerifyFieldsInPlace(liveConfig, entry.DiskConfig);
-            string afterFingerprint = ComputeVerifyFingerprint(liveConfig);
-            return !string.Equals(beforeFingerprint, afterFingerprint, StringComparison.Ordinal);
+            lock (GetLiveConfigLock(liveConfig))
+            {
+                string beforeFingerprint = ComputeVerifyFingerprintLocked(liveConfig);
+                CopyVerifyFieldsInPlace(liveConfig, entry.DiskConfig);
+                string afterFingerprint = ComputeVerifyFingerprintLocked(liveConfig);
+                return !string.Equals(beforeFingerprint, afterFingerprint, StringComparison.Ordinal);
+            }
         }
         catch
         {
@@ -217,6 +231,15 @@ public static class BoardConfigHotReloader
     }
 
     public static string ComputeVerifyFingerprint(BoardProjectConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        lock (GetLiveConfigLock(config))
+        {
+            return ComputeVerifyFingerprintLocked(config);
+        }
+    }
+
+    private static string ComputeVerifyFingerprintLocked(BoardProjectConfig config)
     {
         var snapshot = new
         {
@@ -243,7 +266,13 @@ public static class BoardConfigHotReloader
             VerifyPresetCovers = config.VerifyPresetCovers.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase).ToList(),
             config.StepLabelRules,
             config.NonCodeDocPatterns,
-            config.SmartTest
+            config.SmartTest,
+            config.AllowAgentSelfExpandScope,
+            config.ScopeEnforcement,
+            config.ReviewPolicy,
+            config.RequireParentAuditRound,
+            config.ScopeExemptPatterns,
+            config.RequireWalkthroughByDefault
         };
         string json = JsonSerializer.Serialize(snapshot, BoardConfigLoader.SerializerOptions);
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(json));
@@ -355,7 +384,7 @@ public static class BoardConfigHotReloader
 
     private static void CopyVerifyFieldsInPlace(BoardProjectConfig target, BoardProjectConfig source)
     {
-        target.SmartTest = source.SmartTest;
+        target.SmartTest = CloneSmartTestConfig(source.SmartTest);
         target.SmartTestConfigPath = source.SmartTestConfigPath;
         target.DefaultTestTarget = source.DefaultTestTarget ?? string.Empty;
         target.VerifyCommands = [.. (source.VerifyCommands ?? [])];
@@ -367,19 +396,22 @@ public static class BoardConfigHotReloader
             kvp => kvp.Key,
             kvp => new List<string>(kvp.Value ?? []),
             StringComparer.OrdinalIgnoreCase);
-        target.StepLabelRules = [.. (source.StepLabelRules ?? [])];
+        target.StepLabelRules = (source.StepLabelRules ?? [])
+            .Select(rule => new StepLabelRule
+            {
+                Contains = rule.Contains,
+                Label = rule.Label
+            })
+            .ToList();
         target.NonCodeDocPatterns = [.. (source.NonCodeDocPatterns ?? [])];
         target.VerifyStepTimeoutSeconds = source.VerifyStepTimeoutSeconds;
         target.SetupCommandTimeoutSeconds = source.SetupCommandTimeoutSeconds;
         target.EnableTestProfiling = source.EnableTestProfiling;
         target.EnableAsyncSubmitVerification = source.EnableAsyncSubmitVerification;
         target.MaxParentAuditRounds = source.MaxParentAuditRounds;
-        target.IndependentDiffReview = source.IndependentDiffReview ?? new IndependentDiffReviewConfig();
+        target.IndependentDiffReview = CloneIndependentDiffReviewConfig(source.IndependentDiffReview);
         target.VerifyFailFastInBatch = source.VerifyFailFastInBatch;
-        VerifyScalePolicyConfig scale = source.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
-        scale.TestPathPatterns ??= [];
-        scale.DisallowedPatterns ??= [];
-        target.VerifyScalePolicy = scale;
+        target.VerifyScalePolicy = CloneVerifyScalePolicyConfig(source.VerifyScalePolicy);
         target.AllowGuardedTestAutoExpand = source.AllowGuardedTestAutoExpand;
         target.EnableEvidenceBackedTestRepair = source.EnableEvidenceBackedTestRepair;
         target.EvidenceBackedTestRepairMaxFiles = source.EvidenceBackedTestRepairMaxFiles > 0
@@ -392,6 +424,66 @@ public static class BoardConfigHotReloader
         target.EnableFastScopeArbiter = source.EnableFastScopeArbiter;
         target.FastScopeArbiterTimeoutSeconds = source.FastScopeArbiterTimeoutSeconds;
         target.AutoDetectSmartTestWhenUnconfigured = source.AutoDetectSmartTestWhenUnconfigured;
+        target.AllowAgentSelfExpandScope = source.AllowAgentSelfExpandScope;
+        target.ScopeEnforcement = source.ScopeEnforcement;
+        target.ReviewPolicy = source.ReviewPolicy;
+        target.RequireParentAuditRound = source.RequireParentAuditRound;
+        target.ScopeExemptPatterns = [.. (source.ScopeExemptPatterns ?? [])];
+        target.RequireWalkthroughByDefault = source.RequireWalkthroughByDefault;
+    }
+
+    private static SmartTestConfig? CloneSmartTestConfig(SmartTestConfig? source)
+    {
+        if (source is null)
+        {
+            return null;
+        }
+
+        string json = JsonSerializer.Serialize(source, BoardConfigLoader.SerializerOptions);
+        return JsonSerializer.Deserialize<SmartTestConfig>(json, BoardConfigLoader.SerializerOptions);
+    }
+
+    private static IndependentDiffReviewConfig CloneIndependentDiffReviewConfig(IndependentDiffReviewConfig? source)
+    {
+        if (source is null)
+        {
+            return new IndependentDiffReviewConfig();
+        }
+
+        return new IndependentDiffReviewConfig
+        {
+            Enabled = source.Enabled,
+            AdapterName = source.AdapterName,
+            Model = source.Model,
+            TimeoutSeconds = source.TimeoutSeconds,
+            PollIntervalMs = source.PollIntervalMs,
+            MaxDiffBytes = source.MaxDiffBytes,
+            RequirePassedVerdict = source.RequirePassedVerdict
+        };
+    }
+
+    private static VerifyScalePolicyConfig CloneVerifyScalePolicyConfig(VerifyScalePolicyConfig? source)
+    {
+        if (source is null)
+        {
+            return new VerifyScalePolicyConfig
+            {
+                TestPathPatterns = [],
+                DisallowedPatterns = []
+            };
+        }
+
+        return new VerifyScalePolicyConfig
+        {
+            Enabled = source.Enabled,
+            MaxAddedTestMethods = source.MaxAddedTestMethods,
+            MaxAddedTestLines = source.MaxAddedTestLines,
+            MaxTotalAddedTestFiles = source.MaxTotalAddedTestFiles,
+            TestPathPatterns = [.. (source.TestPathPatterns ?? [])],
+            DisallowedPatterns = [.. (source.DisallowedPatterns ?? [])],
+            BlockOnViolation = source.BlockOnViolation,
+            AllowAgentSelfWaiver = source.AllowAgentSelfWaiver
+        };
     }
 
     private sealed record CachedVerifyConfigEntry(

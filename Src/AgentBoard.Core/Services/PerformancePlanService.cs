@@ -8,7 +8,7 @@ namespace AgentBoard.Core.Services;
 /// <summary>
 /// 性能计划管理与调度核心服务：维护性能预设、定时规则、触发防重、执行记录及运行期/系统 CPU 参数切换。
 /// </summary>
-public sealed class PerformancePlanService
+public sealed class PerformancePlanService : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -27,7 +27,9 @@ public sealed class PerformancePlanService
     private readonly Func<DateTimeOffset> _localNowProvider;
     private readonly Action? _onTestConcurrencyChanged;
     private readonly Lock _lock = new();
-    private ISessionHibernateCoordinator? _hibernateCoordinator;
+    private readonly SemaphoreSlim _applyGate = new(1, 1);
+    private volatile ISessionHibernateCoordinator? _hibernateCoordinator;
+    private int _disposed;
     private PerformancePlanStoreData _data;
     private int? _cachedCpuPercent;
 
@@ -63,6 +65,14 @@ public sealed class PerformancePlanService
     public void AttachHibernateCoordinator(ISessionHibernateCoordinator? hibernateCoordinator)
     {
         _hibernateCoordinator = hibernateCoordinator;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _applyGate.Dispose();
+        }
     }
 
     /// <summary>
@@ -133,11 +143,7 @@ public sealed class PerformancePlanService
     {
         ArgumentNullException.ThrowIfNull(runtime);
 
-        bool actualDispatchPaused = runtime.DispatchPaused;
-        bool actualHibernateActive = runtime.HibernateActive;
-        int actualMaxConcurrency = runtime.EffectiveMaxConcurrency;
-        int actualMaxConcurrentTestRuns = runtime.EffectiveMaxConcurrentTestRuns;
-        int actualTestMaxCpuCores = runtime.EffectiveTestMaxCpuCores;
+        BoardRuntimeController.RuntimeSettingsSnapshot snapshot = runtime.GetRuntimeSettingsSnapshot();
 
         bool cleared = false;
         lock (_lock)
@@ -152,11 +158,11 @@ public sealed class PerformancePlanService
             if (activePreset is null ||
                 ConflictsWithPreset(
                     activePreset,
-                    actualDispatchPaused,
-                    actualHibernateActive,
-                    actualMaxConcurrency,
-                    actualMaxConcurrentTestRuns,
-                    actualTestMaxCpuCores))
+                    snapshot.DispatchPaused,
+                    snapshot.HibernateActive,
+                    snapshot.EffectiveMaxConcurrency,
+                    snapshot.EffectiveMaxConcurrentTestRuns,
+                    snapshot.EffectiveTestMaxCpuCores))
             {
                 _data.ActivePresetId = null;
                 SaveToDiskLocked();
@@ -647,6 +653,30 @@ public sealed class PerformancePlanService
         bool sendSystemNotification,
         CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await ApplyPresetCoreAsync(
+                presetId,
+                triggerSource,
+                sourceRule,
+                sendSystemNotification,
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _applyGate.Release();
+        }
+    }
+
+    private async Task<PerformancePlanEventRecord> ApplyPresetCoreAsync(
+        string presetId,
+        string triggerSource,
+        PerformanceScheduleRule? sourceRule,
+        bool sendSystemNotification,
+        CancellationToken cancellationToken)
+    {
         PerformancePreset preset;
         lock (_lock)
         {
@@ -887,11 +917,9 @@ public sealed class PerformancePlanService
         };
 
         bool hasPrimarySnapshot = primaryRuntime is not null;
-        bool primaryDispatchPaused = primaryRuntime?.DispatchPaused ?? false;
-        bool primaryHibernateActive = primaryRuntime?.HibernateActive ?? false;
-        int primaryMaxConcurrency = primaryRuntime?.EffectiveMaxConcurrency ?? 0;
-        int primaryMaxTestRuns = primaryRuntime?.EffectiveMaxConcurrentTestRuns ?? 0;
-        int primaryTestCores = primaryRuntime?.EffectiveTestMaxCpuCores ?? 0;
+        BoardRuntimeController.RuntimeSettingsSnapshot primarySnapshot = primaryRuntime is not null
+            ? primaryRuntime.GetRuntimeSettingsSnapshot()
+            : default;
 
         lock (_lock)
         {
@@ -906,11 +934,11 @@ public sealed class PerformancePlanService
                 if (currentActive is null ||
                     (hasPrimarySnapshot && ConflictsWithPreset(
                         currentActive,
-                        primaryDispatchPaused,
-                        primaryHibernateActive,
-                        primaryMaxConcurrency,
-                        primaryMaxTestRuns,
-                        primaryTestCores)))
+                        primarySnapshot.DispatchPaused,
+                        primarySnapshot.HibernateActive,
+                        primarySnapshot.EffectiveMaxConcurrency,
+                        primarySnapshot.EffectiveMaxConcurrentTestRuns,
+                        primarySnapshot.EffectiveTestMaxCpuCores)))
                 {
                     _data.ActivePresetId = null;
                 }

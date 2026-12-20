@@ -81,6 +81,26 @@ public sealed class BoardRuntimeController
         }
     }
 
+    public readonly record struct RuntimeSettingsSnapshot(
+        bool DispatchPaused,
+        bool HibernateActive,
+        int EffectiveMaxConcurrency,
+        int EffectiveMaxConcurrentTestRuns,
+        int EffectiveTestMaxCpuCores);
+
+    public RuntimeSettingsSnapshot GetRuntimeSettingsSnapshot()
+    {
+        lock (_lock)
+        {
+            return new RuntimeSettingsSnapshot(
+                _dispatchPaused,
+                _hibernateActive,
+                _effectiveMaxConcurrency,
+                _effectiveMaxConcurrentTestRuns,
+                _effectiveTestMaxCpuCores);
+        }
+    }
+
     public bool DispatchPaused
     {
         get

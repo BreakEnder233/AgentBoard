@@ -20,58 +20,54 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
         """;
 
     private readonly string _connectionString;
+    private readonly ISqliteTransactionScope? _transactionScope;
     private readonly Lock _syncRoot = new();
 
-    public SqliteScheduledTaskRepository(string databasePath)
+    public SqliteScheduledTaskRepository(string databasePath, ISqliteTransactionScope? transactionScope = null)
     {
         _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
+        _transactionScope = transactionScope;
     }
 
     public IReadOnlyList<ScheduledTaskItem> GetAllSchedules()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<ScheduledTaskItem> result = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = $"""
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, $"""
                 SELECT {SELECT_COLUMNS}
                 FROM ScheduledTasks
                 ORDER BY Enabled DESC, Id ASC;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
                 result.Add(ReadSchedule(reader));
             }
-            return result;
-        }
+            return (IReadOnlyList<ScheduledTaskItem>)result;
+        });
     }
 
     public ScheduledTaskItem? GetSchedule(long scheduleId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = $"""
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, $"""
                 SELECT {SELECT_COLUMNS}
                 FROM ScheduledTasks
                 WHERE Id = $id;
-                """;
+                """);
             command.Parameters.AddWithValue("$id", scheduleId);
             using SqliteDataReader reader = command.ExecuteReader();
             return reader.Read() ? ReadSchedule(reader) : null;
-        }
+        });
     }
 
     public long InsertSchedule(ScheduledTaskItem schedule)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT INTO ScheduledTasks (
                     Name, Enabled, ScheduleKind, IntervalMinutes, CronExpression,
                     TaskTitleTemplate, TaskDescription, Priority, ExecutionMode, AutoMerge,
@@ -92,21 +88,19 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
                     $lastPrecheckSummary, $healthySkipCount, $workflowId, $workflowInputsJson
                 );
                 SELECT last_insert_rowid();
-                """;
+                """);
             BindParameters(command, schedule);
             long id = (long)(command.ExecuteScalar() ?? throw new InvalidOperationException("插入定时任务失败。"));
             schedule.Id = id;
             return id;
-        }
+        });
     }
 
     public void UpdateSchedule(ScheduledTaskItem schedule)
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 UPDATE ScheduledTasks SET
                     Name = $name,
                     Enabled = $enabled,
@@ -141,23 +135,21 @@ public sealed class SqliteScheduledTaskRepository : IScheduledTaskRepository
                     WorkflowInputsJson = $workflowInputsJson,
                     UpdatedAtUtc = $updatedAtUtc
                 WHERE Id = $id;
-                """;
+                """);
             command.Parameters.AddWithValue("$id", schedule.Id);
             BindParameters(command, schedule);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public bool DeleteSchedule(long scheduleId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = "DELETE FROM ScheduledTasks WHERE Id = $id;";
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, "DELETE FROM ScheduledTasks WHERE Id = $id;");
             command.Parameters.AddWithValue("$id", scheduleId);
             return command.ExecuteNonQuery() > 0;
-        }
+        });
     }
 
     private static void BindParameters(SqliteCommand command, ScheduledTaskItem schedule)

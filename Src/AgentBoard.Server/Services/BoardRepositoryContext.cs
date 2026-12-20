@@ -21,7 +21,7 @@ namespace AgentBoard.Server.Services;
 public sealed class BoardRepositoryContext : IAsyncDisposable
 {
     private readonly List<BackgroundService> _workers;
-    private readonly Lock _workerLifecycleLock = new();
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private bool _workersStarted;
     private bool _disposed;
 
@@ -66,13 +66,13 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         SqliteWorkflowRunRepository workflowRunRepo = new(taskRepo);
         workflowRunRepo.Initialize();
         WorkflowRunRepository = workflowRunRepo;
-        TagRepository = new SqliteTagRepository(databasePath);
-        TimelineRepository = new SqliteTaskTimelineRepository(databasePath);
-        MessageRepository = new SqliteTaskMessageRepository(databasePath);
-        AttachmentRepository = new SqliteTaskAttachmentRepository(databasePath);
-        AdapterModelRepository = new SqliteAdapterModelRepository(databasePath);
-        ScheduledTaskRepository = new SqliteScheduledTaskRepository(databasePath);
-        SqliteTestQueueStateRepository testQueueStateRepo = new(databasePath);
+        TagRepository = new SqliteTagRepository(databasePath, taskRepo);
+        TimelineRepository = new SqliteTaskTimelineRepository(databasePath, taskRepo);
+        MessageRepository = new SqliteTaskMessageRepository(databasePath, taskRepo);
+        AttachmentRepository = new SqliteTaskAttachmentRepository(databasePath, taskRepo);
+        AdapterModelRepository = new SqliteAdapterModelRepository(databasePath, taskRepo);
+        ScheduledTaskRepository = new SqliteScheduledTaskRepository(databasePath, taskRepo);
+        SqliteTestQueueStateRepository testQueueStateRepo = new(databasePath, taskRepo);
         testQueueStateRepo.Initialize();
         TestQueueStateRepository = testQueueStateRepo;
 
@@ -590,41 +590,74 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
     public async Task StartWorkersAsync(CancellationToken cancellationToken)
     {
-        lock (_workerLifecycleLock)
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
             if (_workersStarted || _disposed)
             {
                 return;
             }
 
+            // 强制顺序：先执行 task_bound 工作流启动期确定性恢复并预热探针，再启动全部后台 Worker。
+            await WorkflowStartupRecoveryService
+                .RecoverBeforeWorkersStartAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            List<BackgroundService> started = [];
+            try
+            {
+                foreach (BackgroundService worker in _workers)
+                {
+                    await worker.StartAsync(cancellationToken).ConfigureAwait(false);
+                    started.Add(worker);
+                }
+            }
+            catch
+            {
+                foreach (BackgroundService worker in started)
+                {
+                    try
+                    {
+                        using CancellationTokenSource rollbackCts = new(TimeSpan.FromSeconds(5));
+                        await worker.StopAsync(rollbackCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // 回滚部分已启动 Worker 时忽略单项异常。
+                    }
+                }
+                throw;
+            }
+
             _workersStarted = true;
         }
-
-        // 强制顺序：先执行 task_bound 工作流启动期确定性恢复并预热探针，再启动全部后台 Worker。
-        await WorkflowStartupRecoveryService
-            .RecoverBeforeWorkersStartAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (BackgroundService worker in _workers)
+        finally
         {
-            await worker.StartAsync(cancellationToken).ConfigureAwait(false);
+            _lifecycleGate.Release();
         }
     }
 
     public async Task StopWorkersAsync(CancellationToken cancellationToken)
     {
-        bool shouldStop;
-        lock (_workerLifecycleLock)
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            shouldStop = _workersStarted;
-            _workersStarted = false;
+            await StopWorkersLockedAsync(cancellationToken).ConfigureAwait(false);
         }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
 
-        if (!shouldStop)
+    private async Task StopWorkersLockedAsync(CancellationToken cancellationToken)
+    {
+        if (!_workersStarted)
         {
             return;
         }
 
+        _workersStarted = false;
         foreach (BackgroundService worker in _workers)
         {
             try
@@ -640,33 +673,46 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
-        _disposed = true;
-        RuntimeController.SetManualRuntimeSettingsReconciler(null);
-        GovernanceService.ParentEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
-        MessageService.MessageSent -= ParentEscalationCoordinator.OnTaskMessageSent;
-        using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(10));
-        await StopWorkersAsync(stopCts.Token).ConfigureAwait(false);
-
-        foreach (BackgroundService worker in _workers)
-        {
-            worker.Dispose();
-        }
-
-        Coordinator.Dispose();
-        WorkflowCoordinator.Dispose();
-
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            SqliteConnection.ClearAllPools();
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            RuntimeController.SetManualRuntimeSettingsReconciler(null);
+            GovernanceService.ParentEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
+            MessageService.MessageSent -= ParentEscalationCoordinator.OnTaskMessageSent;
+            using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(10));
+            await StopWorkersLockedAsync(stopCts.Token).ConfigureAwait(false);
+
+            foreach (BackgroundService worker in _workers)
+            {
+                worker.Dispose();
+            }
+
+            Coordinator.Dispose();
+            WorkflowCoordinator.Dispose();
+
+            if (VcsProvider is IDisposable disposableVcs)
+            {
+                disposableVcs.Dispose();
+            }
+
+            try
+            {
+                SqliteConnection.ClearAllPools();
+            }
+            catch
+            {
+                // 清理连接池失败时不阻断卸载。
+            }
         }
-        catch
+        finally
         {
-            // 清理连接池失败时不阻断卸载。
+            _lifecycleGate.Release();
         }
     }
 }

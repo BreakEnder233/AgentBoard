@@ -23,7 +23,7 @@ public sealed class TaskBoardService
     private readonly TaskGovernanceService? _governanceService;
     private volatile IWorkflowRuntimeStateProbe? _workflowStateProbe;
     private volatile RepoKnowledgeService? _knowledgeService;
-    private readonly ConcurrentDictionary<long, bool> _taskSessionReadOnlyState = new();
+    private readonly ConcurrentDictionary<long, (string SessionId, bool IsReadOnly)> _taskSessionReadOnlyState = new();
     private readonly Lock _mutationLock = new();
 
     public TaskBoardService(
@@ -133,6 +133,10 @@ public sealed class TaskBoardService
     public BoardSnapshot GetBoardSnapshot(TaskFilterQuery? filter = null)
     {
         IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+        foreach (TaskItem item in allTasks)
+        {
+            HydrateSessionReadOnlyFlag(item, events: null);
+        }
         IReadOnlyList<TaskItem> visibleTasks = TaskFilterMatcher.Apply(allTasks, filter ?? new TaskFilterQuery(), _tagService);
         int archivedCount = allTasks.Count(task => task.IsArchived);
         int activeTotalCount = allTasks.Count - archivedCount;
@@ -2028,7 +2032,14 @@ public sealed class TaskBoardService
                     now,
                     sessionLaunchedReadOnly);
             });
-            _taskSessionReadOnlyState[task.Id] = sessionLaunchedReadOnly;
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                _taskSessionReadOnlyState[task.Id] = (sessionId, sessionLaunchedReadOnly);
+            }
+            else
+            {
+                _taskSessionReadOnlyState.TryRemove(task.Id, out _);
+            }
             updated = task;
         }
 
@@ -2088,13 +2099,27 @@ public sealed class TaskBoardService
 
     private void HydrateSessionReadOnlyFlag(TaskItem task, IReadOnlyList<TaskEvent>? events, bool allowEventFallback = false)
     {
-        if (_taskSessionReadOnlyState.TryGetValue(task.Id, out bool cached))
+        if (string.IsNullOrWhiteSpace(task.SessionId))
         {
-            task.SessionLaunchedReadOnly = cached;
+            task.SessionLaunchedReadOnly = false;
+            _taskSessionReadOnlyState.TryRemove(task.Id, out _);
             return;
         }
 
-        if (!allowEventFallback || string.IsNullOrWhiteSpace(task.SessionId))
+        if (task.SessionLaunchedReadOnly)
+        {
+            _taskSessionReadOnlyState[task.Id] = (task.SessionId, true);
+            return;
+        }
+
+        if (_taskSessionReadOnlyState.TryGetValue(task.Id, out var cached) &&
+            string.Equals(cached.SessionId, task.SessionId, StringComparison.OrdinalIgnoreCase))
+        {
+            task.SessionLaunchedReadOnly = cached.IsReadOnly;
+            return;
+        }
+
+        if (!allowEventFallback)
         {
             return;
         }
@@ -2113,7 +2138,7 @@ public sealed class TaskBoardService
                 ev.Detail.EndsWith(sessionToken, StringComparison.OrdinalIgnoreCase))
             {
                 bool isReadOnly = ev.Detail.Contains("ReadOnly=true", StringComparison.OrdinalIgnoreCase);
-                _taskSessionReadOnlyState[task.Id] = isReadOnly;
+                _taskSessionReadOnlyState[task.Id] = (task.SessionId, isReadOnly);
                 task.SessionLaunchedReadOnly = isReadOnly;
                 return;
             }
@@ -2632,11 +2657,6 @@ public sealed class TaskBoardService
         return updated;
     }
 
-    public TaskItem MarkMergeRetryNeeded(long taskId, string failureReason, string? outputLog)
-    {
-        return MarkMergeRetryNeededWithOutcome(taskId, failureReason, outputLog, Enum_MergeFailureKind.InternalError, baseHeadHash: null).Task;
-    }
-
     public MergeRetryOutcome MarkMergeRetryNeededWithOutcome(
         long taskId,
         string failureReason,
@@ -3014,10 +3034,15 @@ public sealed class TaskBoardService
 
     public IReadOnlyList<TaskItem> GetActiveManagedExecutionTasks()
     {
-        return _repository.GetAllTasks()
+        List<TaskItem> active = _repository.GetAllTasks()
             .Where(item => item.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
                            item.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning)
             .ToList();
+        foreach (TaskItem item in active)
+        {
+            HydrateSessionReadOnlyFlag(item, events: null, allowEventFallback: true);
+        }
+        return active;
     }
 
     public IReadOnlyList<TaskItem> GetWaitingTasks()

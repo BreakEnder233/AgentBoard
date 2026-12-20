@@ -9,60 +9,56 @@ public sealed class SqliteTagRepository : ITagRepository
 {
     private const string DEFAULT_TAGS_SEEDED_KEY = "default_tags_seeded";
     private readonly string _connectionString;
+    private readonly ISqliteTransactionScope? _transactionScope;
     private readonly Lock _syncRoot = new();
 
-    public SqliteTagRepository(string databasePath)
+    public SqliteTagRepository(string databasePath, ISqliteTransactionScope? transactionScope = null)
     {
         _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
+        _transactionScope = transactionScope;
     }
 
     public IReadOnlyList<TagItem> GetAllTags()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TagItem> result = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT Id, Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
                        DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId, DefaultWorkflowInputsJson
                 FROM Tags
                 ORDER BY SortOrder ASC, Id ASC;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
                 result.Add(ReadTag(reader));
             }
-            return result;
-        }
+            return (IReadOnlyList<TagItem>)result;
+        });
     }
 
     public TagItem? GetTag(long tagId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT Id, Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
                        DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId, DefaultWorkflowInputsJson
                 FROM Tags
                 WHERE Id = $id;
-                """;
+                """);
             command.Parameters.AddWithValue("$id", tagId);
             using SqliteDataReader reader = command.ExecuteReader();
             return reader.Read() ? ReadTag(reader) : null;
-        }
+        });
     }
 
     public long InsertTag(TagItem tag)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT INTO Tags (
                     Name, ParentId, Color, Description, DefaultModel, DefaultVerifyPreset,
                     DefaultRequireWalkthrough, PromptHint, SortOrder, CreatedAtUtc, UpdatedAtUtc, DefaultWorkflowId, DefaultWorkflowInputsJson
@@ -71,21 +67,19 @@ public sealed class SqliteTagRepository : ITagRepository
                     $defaultRequireWalkthrough, $promptHint, $sortOrder, $createdAtUtc, $updatedAtUtc, $defaultWorkflowId, $defaultWorkflowInputsJson
                 );
                 SELECT last_insert_rowid();
-                """;
+                """);
             BindTagParameters(command, tag);
             long id = (long)(command.ExecuteScalar() ?? throw new InvalidOperationException("插入标签失败。"));
             tag.Id = id;
             return id;
-        }
+        });
     }
 
     public void UpdateTag(TagItem tag)
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 UPDATE Tags SET
                     Name = $name,
                     ParentId = $parentId,
@@ -100,26 +94,22 @@ public sealed class SqliteTagRepository : ITagRepository
                     DefaultWorkflowId = $defaultWorkflowId,
                     DefaultWorkflowInputsJson = $defaultWorkflowInputsJson
                 WHERE Id = $id;
-                """;
+                """);
             command.Parameters.AddWithValue("$id", tag.Id);
             BindTagParameters(command, tag);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public void DeleteTag(long tagId, Enum_TagDeletePolicy policy)
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, ambientTx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteTransaction transaction = connection.BeginTransaction();
-            try
+            SqliteConnectionHelper.ExecuteInLocalOrAmbientTransaction(connection, ambientTx, (conn, transaction) =>
             {
                 long? parentId = null;
-                using (SqliteCommand getCmd = connection.CreateCommand())
+                using (SqliteCommand getCmd = SqliteConnectionHelper.CreateCommand(conn, transaction, "SELECT ParentId FROM Tags WHERE Id = $id;"))
                 {
-                    getCmd.Transaction = transaction;
-                    getCmd.CommandText = "SELECT ParentId FROM Tags WHERE Id = $id;";
                     getCmd.Parameters.AddWithValue("$id", tagId);
                     object? raw = getCmd.ExecuteScalar();
                     if (raw is long pid)
@@ -130,41 +120,36 @@ public sealed class SqliteTagRepository : ITagRepository
 
                 if (policy == Enum_TagDeletePolicy.PromoteChildren)
                 {
-                    using SqliteCommand promoteCmd = connection.CreateCommand();
-                    promoteCmd.Transaction = transaction;
-                    promoteCmd.CommandText = "UPDATE Tags SET ParentId = $newParentId WHERE ParentId = $id;";
+                    using SqliteCommand promoteCmd = SqliteConnectionHelper.CreateCommand(
+                        conn,
+                        transaction,
+                        "UPDATE Tags SET ParentId = $newParentId WHERE ParentId = $id;");
                     promoteCmd.Parameters.AddWithValue("$newParentId", (object?)parentId ?? DBNull.Value);
                     promoteCmd.Parameters.AddWithValue("$id", tagId);
                     promoteCmd.ExecuteNonQuery();
 
-                    DeleteSingleTag(connection, transaction, tagId);
+                    DeleteSingleTag(conn, transaction, tagId);
                 }
                 else
                 {
-                    List<long> toDelete = CollectSubtreeIds(connection, transaction, tagId);
+                    List<long> toDelete = CollectSubtreeIds(conn, transaction, tagId);
                     for (int i = toDelete.Count - 1; i >= 0; i--)
                     {
-                        DeleteSingleTag(connection, transaction, toDelete[i]);
+                        DeleteSingleTag(conn, transaction, toDelete[i]);
                     }
                 }
-
-                transaction.Commit();
-            }
-            catch
-            {
-                transaction.Rollback();
-                throw;
-            }
-        }
+            });
+        });
     }
 
     public bool IsDefaultTagsSeeded()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = "SELECT Value FROM BoardMetadata WHERE Key = $key;";
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(
+                connection,
+                tx,
+                "SELECT Value FROM BoardMetadata WHERE Key = $key;");
             command.Parameters.AddWithValue("$key", DEFAULT_TAGS_SEEDED_KEY);
             try
             {
@@ -175,26 +160,24 @@ public sealed class SqliteTagRepository : ITagRepository
             {
                 return false;
             }
-        }
+        });
     }
 
     public void MarkDefaultTagsSeeded()
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 CREATE TABLE IF NOT EXISTS BoardMetadata (
                     Key TEXT PRIMARY KEY,
                     Value TEXT NOT NULL
                 );
                 INSERT OR REPLACE INTO BoardMetadata (Key, Value)
                 VALUES ($key, '1');
-                """;
+                """);
             command.Parameters.AddWithValue("$key", DEFAULT_TAGS_SEEDED_KEY);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     private static List<long> CollectSubtreeIds(SqliteConnection connection, SqliteTransaction transaction, long rootId)

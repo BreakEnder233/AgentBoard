@@ -17,20 +17,20 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
     };
 
     private readonly string _connectionString;
+    private readonly ISqliteTransactionScope? _transactionScope;
     private readonly Lock _syncRoot = new();
 
-    public SqliteTestQueueStateRepository(string databasePath)
+    public SqliteTestQueueStateRepository(string databasePath, ISqliteTransactionScope? transactionScope = null)
     {
         _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
+        _transactionScope = transactionScope;
     }
 
     public void Initialize()
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 CREATE TABLE IF NOT EXISTS QueuedTestRuns (
                     RunId TEXT PRIMARY KEY,
                     TaskId INTEGER NOT NULL,
@@ -111,25 +111,25 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                 );
                 CREATE INDEX IF NOT EXISTS IX_TestFlakyHistory_Transitions
                     ON TestFlakyHistory (FlakyTransitions DESC, FailCount DESC);
-                """;
+                """);
             command.ExecuteNonQuery();
 
-            SqliteConnectionHelper.EnsureColumnExists(connection, "VerifiedTestTrees", "CommitHash", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "VerifiedTestTrees", "CommitHash", "TEXT NULL", tx);
 
-            using SqliteCommand pruneFlaky = connection.CreateCommand();
-            pruneFlaky.CommandText = "DELETE FROM TestFlakyHistory WHERE FailCount = 0 AND FlakyTransitions = 0;";
+            using SqliteCommand pruneFlaky = SqliteConnectionHelper.CreateCommand(
+                connection,
+                tx,
+                "DELETE FROM TestFlakyHistory WHERE FailCount = 0 AND FlakyTransitions = 0;");
             pruneFlaky.ExecuteNonQuery();
-        }
+        });
     }
 
     public void UpsertQueuedRun(PersistedQueuedTestRun entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT INTO QueuedTestRuns
                     (RunId, TaskId, TaskTitle, Kind, VerifyPreset, Filter, TestTarget, WorkingDirectory, Priority, EnqueuedAtUtc)
                 VALUES
@@ -143,7 +143,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     WorkingDirectory = excluded.WorkingDirectory,
                     Priority = excluded.Priority,
                     EnqueuedAtUtc = excluded.EnqueuedAtUtc;
-                """;
+                """);
             command.Parameters.AddWithValue("$runId", entry.RunId);
             command.Parameters.AddWithValue("$taskId", entry.TaskId);
             command.Parameters.AddWithValue("$taskTitle", entry.TaskTitle);
@@ -155,7 +155,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             command.Parameters.AddWithValue("$priority", entry.Priority);
             command.Parameters.AddWithValue("$enqueuedAtUtc", entry.EnqueuedAtUtc.ToString("O", CultureInfo.InvariantCulture));
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public void DeleteQueuedRun(string runId)
@@ -165,28 +165,24 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             return;
         }
 
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = "DELETE FROM QueuedTestRuns WHERE RunId = $runId;";
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, "DELETE FROM QueuedTestRuns WHERE RunId = $runId;");
             command.Parameters.AddWithValue("$runId", runId);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public IReadOnlyList<PersistedQueuedTestRun> LoadQueuedRuns()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<PersistedQueuedTestRun> rows = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT RunId, TaskId, TaskTitle, Kind, VerifyPreset, Filter, TestTarget, WorkingDirectory, Priority, EnqueuedAtUtc
                 FROM QueuedTestRuns
                 ORDER BY Priority DESC, EnqueuedAtUtc ASC;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
@@ -208,18 +204,16 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                 });
             }
 
-            return rows;
-        }
+            return (IReadOnlyList<PersistedQueuedTestRun>)rows;
+        });
     }
 
     public void UpsertVerifiedTree(PersistedVerifiedTree record)
     {
         ArgumentNullException.ThrowIfNull(record);
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT INTO VerifiedTestTrees (TaskId, PresetKey, TreeHash, CommitHash, RunId, VerifiedAtUtc)
                 VALUES ($taskId, $presetKey, $treeHash, $commitHash, $runId, $verifiedAtUtc)
                 ON CONFLICT(TaskId, PresetKey) DO UPDATE SET
@@ -227,7 +221,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                     CommitHash = excluded.CommitHash,
                     RunId = excluded.RunId,
                     VerifiedAtUtc = excluded.VerifiedAtUtc;
-                """;
+                """);
             command.Parameters.AddWithValue("$taskId", record.TaskId);
             command.Parameters.AddWithValue("$presetKey", record.PresetKey);
             command.Parameters.AddWithValue("$treeHash", record.TreeHash);
@@ -235,20 +229,18 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             command.Parameters.AddWithValue("$runId", record.RunId);
             command.Parameters.AddWithValue("$verifiedAtUtc", record.VerifiedAtUtc.ToString("O", CultureInfo.InvariantCulture));
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public IReadOnlyList<PersistedVerifiedTree> LoadVerifiedTrees()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<PersistedVerifiedTree> rows = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT TaskId, PresetKey, TreeHash, CommitHash, RunId, VerifiedAtUtc
                 FROM VerifiedTestTrees;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
@@ -263,8 +255,8 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                 });
             }
 
-            return rows;
-        }
+            return (IReadOnlyList<PersistedVerifiedTree>)rows;
+        });
     }
 
     public void AppendStepDurationSample(PersistedStepDurationSample sample)
@@ -275,22 +267,19 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             return;
         }
 
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand insert = connection.CreateCommand();
-            insert.CommandText = """
+            using SqliteCommand insert = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT INTO TestStepDurationHistory (CommandKey, CpuCores, DurationMs, RecordedAtUtc)
                 VALUES ($commandKey, $cpuCores, $durationMs, $recordedAtUtc);
-                """;
+                """);
             insert.Parameters.AddWithValue("$commandKey", sample.CommandKey);
             insert.Parameters.AddWithValue("$cpuCores", sample.CpuCores);
             insert.Parameters.AddWithValue("$durationMs", sample.DurationMs);
             insert.Parameters.AddWithValue("$recordedAtUtc", sample.RecordedAtUtc.ToString("O", CultureInfo.InvariantCulture));
             insert.ExecuteNonQuery();
 
-            using SqliteCommand trim = connection.CreateCommand();
-            trim.CommandText = """
+            using SqliteCommand trim = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 DELETE FROM TestStepDurationHistory
                 WHERE CommandKey = $commandKey
                   AND CpuCores = $cpuCores
@@ -300,26 +289,24 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                       ORDER BY Id DESC
                       LIMIT 20
                   );
-                """;
+                """);
             trim.Parameters.AddWithValue("$commandKey", sample.CommandKey);
             trim.Parameters.AddWithValue("$cpuCores", sample.CpuCores);
             trim.ExecuteNonQuery();
-        }
+        });
     }
 
     public IReadOnlyList<PersistedStepDurationSample> LoadRecentStepDurationSamples(int maxSamplesPerKey)
     {
         int cap = Math.Max(1, maxSamplesPerKey);
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<PersistedStepDurationSample> rows = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT CommandKey, CpuCores, DurationMs, RecordedAtUtc
                 FROM TestStepDurationHistory
                 ORDER BY Id ASC;
-                """;
+                """);
             Dictionary<(string, int), List<PersistedStepDurationSample>> grouped = [];
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
@@ -349,8 +336,8 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                 rows.AddRange(list);
             }
 
-            return rows;
-        }
+            return (IReadOnlyList<PersistedStepDurationSample>)rows;
+        });
     }
 
     public void AppendTestUnitDurationSamples(IReadOnlyList<PersistedTestUnitDurationSample> samples)
@@ -360,74 +347,67 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             return;
         }
 
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, ambientTx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteTransaction tx = connection.BeginTransaction();
-            HashSet<string> touchedSuites = new(StringComparer.OrdinalIgnoreCase);
-
-            foreach (PersistedTestUnitDurationSample sample in samples)
+            SqliteConnectionHelper.ExecuteInLocalOrAmbientTransaction(connection, ambientTx, (conn, tx) =>
             {
-                if (string.IsNullOrWhiteSpace(sample.SuiteKey))
+                HashSet<string> touchedSuites = new(StringComparer.OrdinalIgnoreCase);
+
+                foreach (PersistedTestUnitDurationSample sample in samples)
                 {
-                    continue;
+                    if (string.IsNullOrWhiteSpace(sample.SuiteKey))
+                    {
+                        continue;
+                    }
+
+                    using SqliteCommand insert = SqliteConnectionHelper.CreateCommand(conn, tx, """
+                        INSERT INTO TestUnitDurationHistory
+                            (SuiteKey, CaseCount, TotalDurationMs, MaxCaseDurationMs, FailedCount, PassedCount, RunId, RecordedAtUtc)
+                        VALUES
+                            ($suiteKey, $caseCount, $totalMs, $maxMs, $failedCount, $passedCount, $runId, $recordedAtUtc);
+                        """);
+                    insert.Parameters.AddWithValue("$suiteKey", sample.SuiteKey);
+                    insert.Parameters.AddWithValue("$caseCount", sample.CaseCount);
+                    insert.Parameters.AddWithValue("$totalMs", sample.TotalDurationMs);
+                    insert.Parameters.AddWithValue("$maxMs", sample.MaxCaseDurationMs);
+                    insert.Parameters.AddWithValue("$failedCount", sample.FailedCount);
+                    insert.Parameters.AddWithValue("$passedCount", sample.PassedCount);
+                    insert.Parameters.AddWithValue("$runId", sample.RunId);
+                    insert.Parameters.AddWithValue("$recordedAtUtc", sample.RecordedAtUtc.ToString("O", CultureInfo.InvariantCulture));
+                    insert.ExecuteNonQuery();
+                    touchedSuites.Add(sample.SuiteKey);
                 }
 
-                using SqliteCommand insert = connection.CreateCommand();
-                insert.Transaction = tx;
-                insert.CommandText = """
-                    INSERT INTO TestUnitDurationHistory
-                        (SuiteKey, CaseCount, TotalDurationMs, MaxCaseDurationMs, FailedCount, PassedCount, RunId, RecordedAtUtc)
-                    VALUES
-                        ($suiteKey, $caseCount, $totalMs, $maxMs, $failedCount, $passedCount, $runId, $recordedAtUtc);
-                    """;
-                insert.Parameters.AddWithValue("$suiteKey", sample.SuiteKey);
-                insert.Parameters.AddWithValue("$caseCount", sample.CaseCount);
-                insert.Parameters.AddWithValue("$totalMs", sample.TotalDurationMs);
-                insert.Parameters.AddWithValue("$maxMs", sample.MaxCaseDurationMs);
-                insert.Parameters.AddWithValue("$failedCount", sample.FailedCount);
-                insert.Parameters.AddWithValue("$passedCount", sample.PassedCount);
-                insert.Parameters.AddWithValue("$runId", sample.RunId);
-                insert.Parameters.AddWithValue("$recordedAtUtc", sample.RecordedAtUtc.ToString("O", CultureInfo.InvariantCulture));
-                insert.ExecuteNonQuery();
-                touchedSuites.Add(sample.SuiteKey);
-            }
-
-            foreach (string suiteKey in touchedSuites)
-            {
-                using SqliteCommand trim = connection.CreateCommand();
-                trim.Transaction = tx;
-                trim.CommandText = """
-                    DELETE FROM TestUnitDurationHistory
-                    WHERE SuiteKey = $suiteKey
-                      AND Id NOT IN (
-                          SELECT Id FROM TestUnitDurationHistory
-                          WHERE SuiteKey = $suiteKey
-                          ORDER BY Id DESC
-                          LIMIT 20
-                      );
-                    """;
-                trim.Parameters.AddWithValue("$suiteKey", suiteKey);
-                trim.ExecuteNonQuery();
-            }
-
-            tx.Commit();
-        }
+                foreach (string suiteKey in touchedSuites)
+                {
+                    using SqliteCommand trim = SqliteConnectionHelper.CreateCommand(conn, tx, """
+                        DELETE FROM TestUnitDurationHistory
+                        WHERE SuiteKey = $suiteKey
+                          AND Id NOT IN (
+                              SELECT Id FROM TestUnitDurationHistory
+                              WHERE SuiteKey = $suiteKey
+                              ORDER BY Id DESC
+                              LIMIT 20
+                          );
+                        """);
+                    trim.Parameters.AddWithValue("$suiteKey", suiteKey);
+                    trim.ExecuteNonQuery();
+                }
+            });
+        });
     }
 
     public IReadOnlyList<PersistedTestUnitDurationSample> LoadRecentTestUnitDurationSamples(int maxSamplesPerSuite)
     {
         int cap = Math.Max(1, maxSamplesPerSuite);
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<PersistedTestUnitDurationSample> rows = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT SuiteKey, CaseCount, TotalDurationMs, MaxCaseDurationMs, FailedCount, PassedCount, RunId, RecordedAtUtc
                 FROM TestUnitDurationHistory
                 ORDER BY Id ASC;
-                """;
+                """);
             Dictionary<string, List<PersistedTestUnitDurationSample>> grouped = new(StringComparer.OrdinalIgnoreCase);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
@@ -461,22 +441,19 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                 rows.AddRange(list);
             }
 
-            return rows;
-        }
+            return (IReadOnlyList<PersistedTestUnitDurationSample>)rows;
+        });
     }
 
     public void UpsertTestRunProfile(TestRunProfileSummary profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
         string profileJson = JsonSerializer.Serialize(profile, ProfileJsonOptions);
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, ambientTx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteTransaction tx = connection.BeginTransaction();
-            using (SqliteCommand upsert = connection.CreateCommand())
+            SqliteConnectionHelper.ExecuteInLocalOrAmbientTransaction(connection, ambientTx, (conn, tx) =>
             {
-                upsert.Transaction = tx;
-                upsert.CommandText = """
+                using (SqliteCommand upsert = SqliteConnectionHelper.CreateCommand(conn, tx, """
                     INSERT INTO TestRunProfileHistory
                         (RunId, TaskId, VerifyPreset, TotalCases, PassedCases, FailedCases, SkippedCases,
                          WallDurationMs, CumulativeCaseDurationMs, AllocatedCores, EffectiveParallelism, ProfileJson, RecordedAtUtc)
@@ -496,39 +473,37 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                         EffectiveParallelism = excluded.EffectiveParallelism,
                         ProfileJson = excluded.ProfileJson,
                         RecordedAtUtc = excluded.RecordedAtUtc;
-                    """;
-                upsert.Parameters.AddWithValue("$runId", profile.RunId);
-                upsert.Parameters.AddWithValue("$taskId", profile.TaskId);
-                upsert.Parameters.AddWithValue("$preset", profile.VerifyPreset);
-                upsert.Parameters.AddWithValue("$total", profile.TotalCases);
-                upsert.Parameters.AddWithValue("$passed", profile.PassedCases);
-                upsert.Parameters.AddWithValue("$failed", profile.FailedCases);
-                upsert.Parameters.AddWithValue("$skipped", profile.SkippedCases);
-                upsert.Parameters.AddWithValue("$wallMs", profile.WallDurationMs);
-                upsert.Parameters.AddWithValue("$cumMs", profile.CumulativeCaseDurationMs);
-                upsert.Parameters.AddWithValue("$cores", profile.AllocatedCores);
-                upsert.Parameters.AddWithValue("$effPar", profile.EffectiveParallelism);
-                upsert.Parameters.AddWithValue("$json", profileJson);
-                upsert.Parameters.AddWithValue("$recordedAtUtc", profile.RecordedAtUtc.ToString("O", CultureInfo.InvariantCulture));
-                upsert.ExecuteNonQuery();
-            }
+                    """))
+                {
+                    upsert.Parameters.AddWithValue("$runId", profile.RunId);
+                    upsert.Parameters.AddWithValue("$taskId", profile.TaskId);
+                    upsert.Parameters.AddWithValue("$preset", profile.VerifyPreset);
+                    upsert.Parameters.AddWithValue("$total", profile.TotalCases);
+                    upsert.Parameters.AddWithValue("$passed", profile.PassedCases);
+                    upsert.Parameters.AddWithValue("$failed", profile.FailedCases);
+                    upsert.Parameters.AddWithValue("$skipped", profile.SkippedCases);
+                    upsert.Parameters.AddWithValue("$wallMs", profile.WallDurationMs);
+                    upsert.Parameters.AddWithValue("$cumMs", profile.CumulativeCaseDurationMs);
+                    upsert.Parameters.AddWithValue("$cores", profile.AllocatedCores);
+                    upsert.Parameters.AddWithValue("$effPar", profile.EffectiveParallelism);
+                    upsert.Parameters.AddWithValue("$json", profileJson);
+                    upsert.Parameters.AddWithValue("$recordedAtUtc", profile.RecordedAtUtc.ToString("O", CultureInfo.InvariantCulture));
+                    upsert.ExecuteNonQuery();
+                }
 
-            using (SqliteCommand trim = connection.CreateCommand())
-            {
-                trim.Transaction = tx;
-                trim.CommandText = """
+                using (SqliteCommand trim = SqliteConnectionHelper.CreateCommand(conn, tx, """
                     DELETE FROM TestRunProfileHistory
                     WHERE RunId NOT IN (
                         SELECT RunId FROM TestRunProfileHistory
                         ORDER BY RecordedAtUtc DESC
                         LIMIT 100
                     );
-                    """;
-                trim.ExecuteNonQuery();
-            }
-
-            tx.Commit();
-        }
+                    """))
+                {
+                    trim.ExecuteNonQuery();
+                }
+            });
+        });
     }
 
     public TestRunProfileSummary? LoadTestRunProfile(string runId)
@@ -538,11 +513,12 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             return null;
         }
 
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT ProfileJson FROM TestRunProfileHistory WHERE RunId = $runId LIMIT 1;";
+            using SqliteCommand cmd = SqliteConnectionHelper.CreateCommand(
+                connection,
+                tx,
+                "SELECT ProfileJson FROM TestRunProfileHistory WHERE RunId = $runId LIMIT 1;");
             cmd.Parameters.AddWithValue("$runId", runId.Trim());
             object? raw = cmd.ExecuteScalar();
             if (raw is string json && !string.IsNullOrWhiteSpace(json))
@@ -551,22 +527,20 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             }
 
             return null;
-        }
+        });
     }
 
     public IReadOnlyList<TestRunProfileSummary> LoadRecentTestRunProfiles(int limit)
     {
         int cap = Math.Clamp(limit, 1, 100);
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TestRunProfileSummary> result = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand cmd = connection.CreateCommand();
-            cmd.CommandText = """
+            using SqliteCommand cmd = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT ProfileJson FROM TestRunProfileHistory
                 ORDER BY RecordedAtUtc DESC
                 LIMIT $limit;
-                """;
+                """);
             cmd.Parameters.AddWithValue("$limit", cap);
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
@@ -579,8 +553,8 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                 }
             }
 
-            return result;
-        }
+            return (IReadOnlyList<TestRunProfileSummary>)result;
+        });
     }
 
     public void UpsertFlakyRecords(IReadOnlyList<TestFlakyRecord> records)
@@ -590,80 +564,75 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
             return;
         }
 
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, ambientTx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteTransaction tx = connection.BeginTransaction();
-            foreach (TestFlakyRecord record in records)
+            SqliteConnectionHelper.ExecuteInLocalOrAmbientTransaction(connection, ambientTx, (conn, tx) =>
             {
-                using SqliteCommand cmd = connection.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = """
-                    INSERT INTO TestFlakyHistory
-                        (CaseKey, SuiteKey, CaseName, PassCount, FailCount, FlakyTransitions, LastOutcome, LastErrorSummary, LastSeenAtUtc)
-                    VALUES
-                        ($caseKey, $suiteKey, $caseName, $passCount, $failCount, $transitions, $lastOutcome, $lastErr, $lastSeenAtUtc)
-                    ON CONFLICT(CaseKey) DO UPDATE SET
-                        SuiteKey = excluded.SuiteKey,
-                        CaseName = excluded.CaseName,
-                        PassCount = excluded.PassCount,
-                        FailCount = excluded.FailCount,
-                        FlakyTransitions = excluded.FlakyTransitions,
-                        LastOutcome = excluded.LastOutcome,
-                        LastErrorSummary = excluded.LastErrorSummary,
-                        LastSeenAtUtc = excluded.LastSeenAtUtc;
-                    """;
-                cmd.Parameters.AddWithValue("$caseKey", record.CaseKey);
-                cmd.Parameters.AddWithValue("$suiteKey", record.SuiteKey);
-                cmd.Parameters.AddWithValue("$caseName", record.CaseName);
-                cmd.Parameters.AddWithValue("$passCount", record.PassCount);
-                cmd.Parameters.AddWithValue("$failCount", record.FailCount);
-                cmd.Parameters.AddWithValue("$transitions", record.FlakyTransitions);
-                cmd.Parameters.AddWithValue("$lastOutcome", record.LastOutcome);
-                cmd.Parameters.AddWithValue("$lastErr", (object?)record.LastErrorSummary ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$lastSeenAtUtc", record.LastSeenAtUtc.ToString("O", CultureInfo.InvariantCulture));
-                cmd.ExecuteNonQuery();
-            }
-            tx.Commit();
-        }
+                foreach (TestFlakyRecord record in records)
+                {
+                    using SqliteCommand cmd = SqliteConnectionHelper.CreateCommand(conn, tx, """
+                        INSERT INTO TestFlakyHistory
+                            (CaseKey, SuiteKey, CaseName, PassCount, FailCount, FlakyTransitions, LastOutcome, LastErrorSummary, LastSeenAtUtc)
+                        VALUES
+                            ($caseKey, $suiteKey, $caseName, $passCount, $failCount, $transitions, $lastOutcome, $lastErr, $lastSeenAtUtc)
+                        ON CONFLICT(CaseKey) DO UPDATE SET
+                            SuiteKey = excluded.SuiteKey,
+                            CaseName = excluded.CaseName,
+                            PassCount = excluded.PassCount,
+                            FailCount = excluded.FailCount,
+                            FlakyTransitions = excluded.FlakyTransitions,
+                            LastOutcome = excluded.LastOutcome,
+                            LastErrorSummary = excluded.LastErrorSummary,
+                            LastSeenAtUtc = excluded.LastSeenAtUtc;
+                        """);
+                    cmd.Parameters.AddWithValue("$caseKey", record.CaseKey);
+                    cmd.Parameters.AddWithValue("$suiteKey", record.SuiteKey);
+                    cmd.Parameters.AddWithValue("$caseName", record.CaseName);
+                    cmd.Parameters.AddWithValue("$passCount", record.PassCount);
+                    cmd.Parameters.AddWithValue("$failCount", record.FailCount);
+                    cmd.Parameters.AddWithValue("$transitions", record.FlakyTransitions);
+                    cmd.Parameters.AddWithValue("$lastOutcome", record.LastOutcome);
+                    cmd.Parameters.AddWithValue("$lastErr", (object?)record.LastErrorSummary ?? DBNull.Value);
+                    cmd.Parameters.AddWithValue("$lastSeenAtUtc", record.LastSeenAtUtc.ToString("O", CultureInfo.InvariantCulture));
+                    cmd.ExecuteNonQuery();
+                }
+            });
+        });
     }
 
     public int PruneNeverFailedFlakyRecords()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand cmd = connection.CreateCommand();
-            cmd.CommandText = "DELETE FROM TestFlakyHistory WHERE FailCount = 0 AND FlakyTransitions = 0;";
+            using SqliteCommand cmd = SqliteConnectionHelper.CreateCommand(
+                connection,
+                tx,
+                "DELETE FROM TestFlakyHistory WHERE FailCount = 0 AND FlakyTransitions = 0;");
             return cmd.ExecuteNonQuery();
-        }
+        });
     }
 
     public IReadOnlyList<TestFlakyRecord> LoadFlakyRecords(int limit = 0)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TestFlakyRecord> rows = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand cmd = connection.CreateCommand();
-            if (limit > 0)
-            {
-                int cap = Math.Clamp(limit, 1, 50_000);
-                cmd.CommandText = """
+            string sql = limit > 0
+                ? """
                     SELECT CaseKey, SuiteKey, CaseName, PassCount, FailCount, FlakyTransitions, LastOutcome, LastErrorSummary, LastSeenAtUtc
                     FROM TestFlakyHistory
                     ORDER BY FlakyTransitions DESC, FailCount DESC, LastSeenAtUtc DESC
                     LIMIT $limit;
-                    """;
-                cmd.Parameters.AddWithValue("$limit", cap);
-            }
-            else
-            {
-                cmd.CommandText = """
+                    """
+                : """
                     SELECT CaseKey, SuiteKey, CaseName, PassCount, FailCount, FlakyTransitions, LastOutcome, LastErrorSummary, LastSeenAtUtc
                     FROM TestFlakyHistory
                     ORDER BY FlakyTransitions DESC, FailCount DESC, LastSeenAtUtc DESC;
                     """;
+            using SqliteCommand cmd = SqliteConnectionHelper.CreateCommand(connection, tx, sql);
+            if (limit > 0)
+            {
+                cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 50_000));
             }
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
@@ -682,7 +651,7 @@ public sealed class SqliteTestQueueStateRepository : ITestQueueStateRepository
                 });
             }
 
-            return rows;
-        }
+            return (IReadOnlyList<TestFlakyRecord>)rows;
+        });
     }
 }

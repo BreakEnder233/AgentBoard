@@ -64,6 +64,53 @@ public sealed class TaskAttachmentService
         ["application/zip"] = ".zip"
     };
 
+    private static readonly Lock[] TargetPathLocks = Enumerable.Range(0, 64).Select(_ => new Lock()).ToArray();
+
+    private static void WriteAtomicReplaceFile(string targetFullStoragePath, byte[] data)
+    {
+        string? dir = Path.GetDirectoryName(targetFullStoragePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tempPath = Path.Combine(dir ?? Path.GetTempPath(), $".staged-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllBytes(tempPath, data);
+            if (File.Exists(targetFullStoragePath))
+            {
+                FileAttributes attrs = File.GetAttributes(targetFullStoragePath);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(targetFullStoragePath, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+
+            File.Move(tempPath, targetFullStoragePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch
+                {
+                    // 忽略临时文件清理异常。
+                }
+            }
+        }
+    }
+
+    private static Lock GetTargetPathLock(string fullPath)
+    {
+        int hash = StringComparer.OrdinalIgnoreCase.GetHashCode(Path.GetFullPath(fullPath));
+        return TargetPathLocks[hash & (TargetPathLocks.Length - 1)];
+    }
+
     private readonly ITaskAttachmentRepository _attachmentRepository;
     private readonly ITaskRepository _taskRepository;
     private readonly BoardProjectConfig _config;
@@ -717,6 +764,150 @@ public sealed class TaskAttachmentService
         _casBlobStore.TryGarbageCollectBlob(sha256, sha => _attachmentRepository.CountBySha256(sha) > 0);
     }
 
+    internal TaskAttachment WriteAndUpsertTaskFile(
+        long taskId,
+        string normalizedRelativePath,
+        string fullStoragePath,
+        byte[] data,
+        bool allowHardLink,
+        string? mimeType = null,
+        string? caption = null,
+        string? sourcePath = null,
+        bool notify = true)
+    {
+        EnsureTaskExists(taskId);
+        EnsurePathWithinManagedRoots(fullStoragePath);
+        string? parentDir = Path.GetDirectoryName(fullStoragePath);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        string? previousSha256 = null;
+        TaskAttachment saved = null!;
+
+        lock (GetTargetPathLock(fullStoragePath))
+        {
+            previousSha256 = _attachmentRepository.GetTaskAttachmentByRelativePath(taskId, normalizedRelativePath)?.Sha256;
+            bool existedBefore = File.Exists(fullStoragePath);
+            _casBlobStore.ExecuteLockedForSha(sha256, () =>
+            {
+                if (!allowHardLink)
+                {
+                    WriteAtomicReplaceFile(fullStoragePath, data);
+                }
+                else
+                {
+                    _casBlobStore.WriteFileWithCas(fullStoragePath, data, sha256, allowHardLink: true);
+                }
+
+                try
+                {
+                    saved = UpsertTaskFileRecordInternal(
+                        taskId,
+                        normalizedRelativePath,
+                        fullStoragePath,
+                        data,
+                        sha256,
+                        mimeType,
+                        caption,
+                        sourcePath,
+                        notify);
+                }
+                catch
+                {
+                    if (!existedBefore)
+                    {
+                        ContentAddressedBlobStore.ClearReadOnlyAndDelete(fullStoragePath);
+                    }
+                    if (allowHardLink)
+                    {
+                        TryGarbageCollectBlobIfUnreferenced(sha256);
+                    }
+                    throw;
+                }
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(previousSha256) &&
+            !string.Equals(previousSha256, sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            TryGarbageCollectBlobIfUnreferenced(previousSha256);
+        }
+
+        return saved;
+    }
+
+    internal TaskAttachment CommitPromotedTaskFile(
+        long taskId,
+        string normalizedRelativePath,
+        string tempSourceFullPath,
+        string targetFullStoragePath,
+        byte[] data,
+        string? mimeType = null,
+        string? caption = null,
+        string? sourcePath = null,
+        bool notify = true)
+    {
+        EnsureTaskExists(taskId);
+        EnsurePathWithinManagedRoots(tempSourceFullPath);
+        EnsurePathWithinManagedRoots(targetFullStoragePath);
+        string? parentDir = Path.GetDirectoryName(targetFullStoragePath);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        string? previousSha256;
+        TaskAttachment saved;
+        lock (GetTargetPathLock(targetFullStoragePath))
+        {
+            previousSha256 = _attachmentRepository.GetTaskAttachmentByRelativePath(taskId, normalizedRelativePath)?.Sha256;
+            bool existedBefore = File.Exists(targetFullStoragePath);
+            if (existedBefore)
+            {
+                FileAttributes attrs = File.GetAttributes(targetFullStoragePath);
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(targetFullStoragePath, attrs & ~FileAttributes.ReadOnly);
+                }
+            }
+
+            File.Move(tempSourceFullPath, targetFullStoragePath, overwrite: true);
+            try
+            {
+                saved = UpsertTaskFileRecordInternal(
+                    taskId,
+                    normalizedRelativePath,
+                    targetFullStoragePath,
+                    data,
+                    sha256,
+                    mimeType,
+                    caption,
+                    sourcePath,
+                    notify);
+            }
+            catch
+            {
+                if (!existedBefore)
+                {
+                    ContentAddressedBlobStore.ClearReadOnlyAndDelete(targetFullStoragePath);
+                }
+                throw;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(previousSha256) &&
+            !string.Equals(previousSha256, sha256, StringComparison.OrdinalIgnoreCase))
+        {
+            TryGarbageCollectBlobIfUnreferenced(previousSha256);
+        }
+
+        return saved;
+    }
+
     public TaskAttachment UpsertTaskFileRecord(
         long taskId,
         string normalizedRelativePath,
@@ -728,10 +919,33 @@ public sealed class TaskAttachmentService
     {
         EnsureTaskExists(taskId);
         EnsurePathWithinManagedRoots(fullStoragePath);
+        string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        return UpsertTaskFileRecordInternal(
+            taskId,
+            normalizedRelativePath,
+            fullStoragePath,
+            data,
+            sha256,
+            mimeType,
+            caption,
+            sourcePath,
+            notify: true);
+    }
+
+    private TaskAttachment UpsertTaskFileRecordInternal(
+        long taskId,
+        string normalizedRelativePath,
+        string fullStoragePath,
+        byte[] data,
+        string sha256,
+        string? mimeType,
+        string? caption,
+        string? sourcePath,
+        bool notify)
+    {
         string displayFileName = Path.GetFileName(normalizedRelativePath);
         string resolvedMime = ResolveMimeType(displayFileName, mimeType);
         bool isImage = resolvedMime.StartsWith(AttachmentConsts.IMAGE_MIME_PREFIX, StringComparison.OrdinalIgnoreCase);
-        string sha256 = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
         string? normalizedCaption = NormalizeCaption(caption);
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
@@ -755,7 +969,10 @@ public sealed class TaskAttachmentService
             }
             existing.UpdatedAtUtc = now;
             _attachmentRepository.UpdateAttachmentStorageAndContent(existing);
-            _notifier.NotifyChanged($"task_attachment:{taskId}");
+            if (notify)
+            {
+                _notifier.NotifyChanged($"task_attachment:{taskId}");
+            }
             return existing;
         }
 
@@ -778,7 +995,10 @@ public sealed class TaskAttachmentService
             UpdatedAtUtc = now
         };
         _attachmentRepository.InsertAttachment(created);
-        _notifier.NotifyChanged($"task_attachment:{taskId}");
+        if (notify)
+        {
+            _notifier.NotifyChanged($"task_attachment:{taskId}");
+        }
         return created;
     }
 

@@ -12,20 +12,20 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
         """;
 
     private readonly string _connectionString;
+    private readonly ISqliteTransactionScope? _transactionScope;
     private readonly Lock _syncRoot = new();
 
-    public SqliteTaskAttachmentRepository(string databasePath)
+    public SqliteTaskAttachmentRepository(string databasePath, ISqliteTransactionScope? transactionScope = null)
     {
         _connectionString = SqliteConnectionHelper.BuildConnectionString(databasePath);
+        _transactionScope = transactionScope;
     }
 
     public void InsertAttachment(TaskAttachment attachment)
     {
-        lock (_syncRoot)
+        SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 INSERT INTO TaskAttachments (
                     Id, TaskId, MessageId, OwnerKind, FileName, MimeType, SizeBytes,
                     IsImage, StoragePath, RelativePath, SourcePath, Sha256, Caption, CreatedAtUtc, UpdatedAtUtc
@@ -33,7 +33,7 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
                     $id, $taskId, $messageId, $ownerKind, $fileName, $mimeType, $sizeBytes,
                     $isImage, $storagePath, $relativePath, $sourcePath, $sha256, $caption, $createdAtUtc, $updatedAtUtc
                 );
-                """;
+                """);
             command.Parameters.AddWithValue("$id", attachment.Id);
             command.Parameters.AddWithValue("$taskId", (object?)attachment.TaskId ?? DBNull.Value);
             command.Parameters.AddWithValue("$messageId", (object?)attachment.MessageId ?? DBNull.Value);
@@ -50,59 +50,53 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             command.Parameters.AddWithValue("$createdAtUtc", attachment.CreatedAtUtc.ToString("O"));
             command.Parameters.AddWithValue("$updatedAtUtc", attachment.UpdatedAtUtc.HasValue ? attachment.UpdatedAtUtc.Value.ToString("O") : DBNull.Value);
             command.ExecuteNonQuery();
-        }
+        });
     }
 
     public TaskAttachment? GetAttachment(string attachmentId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = $"""
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, $"""
                 SELECT {SELECT_COLUMNS}
                 FROM TaskAttachments
                 WHERE Id = $id;
-                """;
+                """);
             command.Parameters.AddWithValue("$id", attachmentId);
             using SqliteDataReader reader = command.ExecuteReader();
             return reader.Read() ? ReadAttachment(reader) : null;
-        }
+        });
     }
 
     public TaskAttachment? GetTaskAttachmentByRelativePath(long taskId, string relativePath)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = $"""
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, $"""
                 SELECT {SELECT_COLUMNS}
                 FROM TaskAttachments
                 WHERE TaskId = $taskId AND OwnerKind = $ownerKind AND RelativePath = $relativePath COLLATE NOCASE
                 LIMIT 1;
-                """;
+                """);
             command.Parameters.AddWithValue("$taskId", taskId);
             command.Parameters.AddWithValue("$ownerKind", (int)Enum_AttachmentOwnerKind.Task);
             command.Parameters.AddWithValue("$relativePath", relativePath);
             using SqliteDataReader reader = command.ExecuteReader();
             return reader.Read() ? ReadAttachment(reader) : null;
-        }
+        });
     }
 
     public IReadOnlyList<TaskAttachment> GetTaskAttachments(long taskId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TaskAttachment> list = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = $"""
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, $"""
                 SELECT {SELECT_COLUMNS}
                 FROM TaskAttachments
                 WHERE TaskId = $taskId AND OwnerKind = $ownerKind
                 ORDER BY CreatedAtUtc ASC, Id ASC;
-                """;
+                """);
             command.Parameters.AddWithValue("$taskId", taskId);
             command.Parameters.AddWithValue("$ownerKind", (int)Enum_AttachmentOwnerKind.Task);
             using SqliteDataReader reader = command.ExecuteReader();
@@ -110,23 +104,21 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             {
                 list.Add(ReadAttachment(reader));
             }
-            return list;
-        }
+            return (IReadOnlyList<TaskAttachment>)list;
+        });
     }
 
     public IReadOnlyList<TaskAttachment> GetMessageAttachmentsByTask(long taskId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TaskAttachment> list = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = $"""
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, $"""
                 SELECT {SELECT_COLUMNS}
                 FROM TaskAttachments
                 WHERE TaskId = $taskId AND OwnerKind = $ownerKind AND MessageId IS NOT NULL
                 ORDER BY MessageId ASC, CreatedAtUtc ASC, Id ASC;
-                """;
+                """);
             command.Parameters.AddWithValue("$taskId", taskId);
             command.Parameters.AddWithValue("$ownerKind", (int)Enum_AttachmentOwnerKind.Message);
             using SqliteDataReader reader = command.ExecuteReader();
@@ -134,23 +126,21 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             {
                 list.Add(ReadAttachment(reader));
             }
-            return list;
-        }
+            return (IReadOnlyList<TaskAttachment>)list;
+        });
     }
 
     public IReadOnlyList<TaskAttachment> GetMessageAttachments(long messageId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             List<TaskAttachment> list = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = $"""
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, $"""
                 SELECT {SELECT_COLUMNS}
                 FROM TaskAttachments
                 WHERE MessageId = $messageId AND OwnerKind = $ownerKind
                 ORDER BY CreatedAtUtc ASC, Id ASC;
-                """;
+                """);
             command.Parameters.AddWithValue("$messageId", messageId);
             command.Parameters.AddWithValue("$ownerKind", (int)Enum_AttachmentOwnerKind.Message);
             using SqliteDataReader reader = command.ExecuteReader();
@@ -158,60 +148,35 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             {
                 list.Add(ReadAttachment(reader));
             }
-            return list;
-        }
+            return (IReadOnlyList<TaskAttachment>)list;
+        });
     }
 
     public IReadOnlyDictionary<long, int> GetAttachmentCountsByTask()
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
             Dictionary<long, int> map = [];
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 SELECT TaskId, COUNT(1)
                 FROM TaskAttachments
                 WHERE TaskId IS NOT NULL AND OwnerKind IN (1, 2)
                 GROUP BY TaskId;
-                """;
+                """);
             using SqliteDataReader reader = command.ExecuteReader();
             while (reader.Read())
             {
                 map[reader.GetInt64(0)] = reader.GetInt32(1);
             }
-            return map;
-        }
-    }
-
-    public bool UpdateOwner(string attachmentId, long? taskId, long? messageId, Enum_AttachmentOwnerKind ownerKind)
-    {
-        lock (_syncRoot)
-        {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
-                UPDATE TaskAttachments
-                SET TaskId = $taskId,
-                    MessageId = $messageId,
-                    OwnerKind = $ownerKind
-                WHERE Id = $id;
-                """;
-            command.Parameters.AddWithValue("$taskId", (object?)taskId ?? DBNull.Value);
-            command.Parameters.AddWithValue("$messageId", (object?)messageId ?? DBNull.Value);
-            command.Parameters.AddWithValue("$ownerKind", (int)ownerKind);
-            command.Parameters.AddWithValue("$id", attachmentId);
-            return command.ExecuteNonQuery() > 0;
-        }
+            return (IReadOnlyDictionary<long, int>)map;
+        });
     }
 
     public bool UpdateAttachmentStorageAndContent(TaskAttachment attachment)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = """
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, """
                 UPDATE TaskAttachments
                 SET TaskId = $taskId,
                     MessageId = $messageId,
@@ -227,7 +192,7 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
                     Caption = $caption,
                     UpdatedAtUtc = $updatedAtUtc
                 WHERE Id = $id;
-                """;
+                """);
             command.Parameters.AddWithValue("$id", attachment.Id);
             command.Parameters.AddWithValue("$taskId", (object?)attachment.TaskId ?? DBNull.Value);
             command.Parameters.AddWithValue("$messageId", (object?)attachment.MessageId ?? DBNull.Value);
@@ -243,19 +208,17 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             command.Parameters.AddWithValue("$caption", (object?)attachment.Caption ?? DBNull.Value);
             command.Parameters.AddWithValue("$updatedAtUtc", attachment.UpdatedAtUtc.HasValue ? attachment.UpdatedAtUtc.Value.ToString("O") : DBNull.Value);
             return command.ExecuteNonQuery() > 0;
-        }
+        });
     }
 
     public bool DeleteAttachment(string attachmentId)
     {
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = "DELETE FROM TaskAttachments WHERE Id = $id;";
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(connection, tx, "DELETE FROM TaskAttachments WHERE Id = $id;");
             command.Parameters.AddWithValue("$id", attachmentId);
             return command.ExecuteNonQuery() > 0;
-        }
+        });
     }
 
     public int CountBySha256(string sha256)
@@ -265,14 +228,15 @@ public sealed class SqliteTaskAttachmentRepository : ITaskAttachmentRepository
             return 0;
         }
 
-        lock (_syncRoot)
+        return SqliteConnectionHelper.ExecuteWithScope(_transactionScope, _connectionString, _syncRoot, (connection, tx) =>
         {
-            using SqliteConnection connection = SqliteConnectionHelper.Open(_connectionString);
-            using SqliteCommand command = connection.CreateCommand();
-            command.CommandText = "SELECT COUNT(1) FROM TaskAttachments WHERE Sha256 = $sha256 COLLATE NOCASE;";
+            using SqliteCommand command = SqliteConnectionHelper.CreateCommand(
+                connection,
+                tx,
+                "SELECT COUNT(1) FROM TaskAttachments WHERE Sha256 = $sha256 COLLATE NOCASE;");
             command.Parameters.AddWithValue("$sha256", sha256.Trim());
             return Convert.ToInt32(command.ExecuteScalar() ?? 0);
-        }
+        });
     }
 
     private static TaskAttachment ReadAttachment(SqliteDataReader reader)

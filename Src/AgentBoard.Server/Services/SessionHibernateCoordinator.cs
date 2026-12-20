@@ -13,7 +13,7 @@ namespace AgentBoard.Server.Services;
 /// - 按 5 大 Harness 能力位区分无归档中断（Paseo/ClaudeCode/Codex/DSH）与需人工停止（Antigravity）；
 /// - 恢复时遵守并发上限与 InPlaceBackup 单占位约束，优先原地续跑并在不可原地续跑时同工作区拉起带 VCS 中立断点摘要的新会话。
 /// </summary>
-public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
+public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator, IDisposable
 {
     private const int DEFAULT_DRAIN_MERGE_TIMEOUT_SECONDS = 15;
     private const int MERGE_DRAIN_POLL_MS = 100;
@@ -23,6 +23,7 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
     private readonly ILogger<SessionHibernateCoordinator> _logger;
     private readonly SemaphoreSlim _operationGate = new(1, 1);
     private readonly Lock _snapshotLock = new();
+    private int _disposed;
     private HibernateOperationReport? _lastSuspendReport;
     private ResumeOperationReport? _lastResumeReport;
 
@@ -45,6 +46,7 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
         string normalizedScope = NormalizeScope(scope);
         string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "用户触发全局休眠" : reason.Trim();
         string effectiveTriggeredBy = string.IsNullOrWhiteSpace(triggeredBy) ? "manual" : triggeredBy.Trim();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         int effectiveDrainSeconds = Math.Clamp(drainMergeTimeoutSeconds, 0, 300);
 
         await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -318,6 +320,7 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
     {
         string normalizedScope = NormalizeScope(scope);
         string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "用户触发休眠恢复" : reason.Trim();
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         string effectiveTriggeredBy = string.IsNullOrWhiteSpace(triggeredBy) ? "manual" : triggeredBy.Trim();
 
         await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -650,5 +653,13 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
         return string.Equals(scope?.Trim(), "current", StringComparison.OrdinalIgnoreCase)
             ? "current"
             : "all";
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _operationGate.Dispose();
+        }
     }
 }

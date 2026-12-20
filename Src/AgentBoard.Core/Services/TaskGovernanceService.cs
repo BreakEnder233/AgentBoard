@@ -563,13 +563,16 @@ public sealed partial class TaskGovernanceService
                 out evidenceRepairRejectReason))
         {
             return ApplyAutoApprovedExpand(
-                task,
+                task.Id,
                 normalizedNew,
                 reason,
                 EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE,
                 EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE,
                 now,
-                evidenceApprovalText);
+                approvalText: evidenceApprovalText,
+                expectedPlanVersion: planVersion,
+                bypassExcludedCheck: true,
+                evidenceRepairRejectReason: null);
         }
 
         EnsureNoExcludedIntersection(task, normalizedNew, evidenceRepairRejectReason);
@@ -577,41 +580,73 @@ public sealed partial class TaskGovernanceService
         if (_config.AllowAgentSelfExpandScope)
         {
             string approver = string.IsNullOrWhiteSpace(requestedBy) ? "agent:self" : requestedBy.Trim();
-            return ApplyAutoApprovedExpand(task, normalizedNew, reason, approver, "agent:self_expand", now);
+            return ApplyAutoApprovedExpand(
+                task.Id,
+                normalizedNew,
+                reason,
+                approver,
+                "agent:self_expand",
+                now,
+                expectedPlanVersion: planVersion,
+                bypassExcludedCheck: false,
+                evidenceRepairRejectReason: evidenceRepairRejectReason);
         }
 
         if (_config.AllowGuardedTestAutoExpand && IsEligibleForGuardedTestAutoExpand(task, normalizedNew))
         {
-            return ApplyAutoApprovedExpand(task, normalizedNew, reason, "policy:guarded_test_auto", "policy:guarded_test_auto", now);
+            return ApplyAutoApprovedExpand(
+                task.Id,
+                normalizedNew,
+                reason,
+                "policy:guarded_test_auto",
+                "policy:guarded_test_auto",
+                now,
+                expectedPlanVersion: planVersion,
+                bypassExcludedCheck: false,
+                evidenceRepairRejectReason: evidenceRepairRejectReason);
         }
 
-        TaskScopeRevision pending = new()
-        {
-            TaskId = task.Id,
-            Revision = 0,
-            PlanVersionId = _govRepository.GetLatestPlanVersion(task.Id)?.Id,
-            AddedPaths = normalizedNew,
-            CumulativePaths = [.. task.AllowedScopes],
-            ApprovedBy = string.IsNullOrWhiteSpace(requestedBy) ? "agent" : requestedBy.Trim(),
-            ApprovalSource = "pending_request",
-            Reason = reason.Trim(),
-            Status = Enum_ScopeRevisionStatus.Pending,
-            CreatedAtUtc = now
-        };
-
+        TaskScopeRevision pending = null!;
+        TaskItem latestTaskForNotify = null!;
         _taskRepository.ExecuteInTransaction(() =>
         {
+            TaskItem freshTask = _taskRepository.GetTask(taskId)
+                ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+            if (planVersion.HasValue && freshTask.CurrentPlanVersion > 0 && planVersion.Value != freshTask.CurrentPlanVersion)
+            {
+                throw new GovernanceGateException(
+                    "PLAN_VERSION_MISMATCH",
+                    freshTask.Id,
+                    $"传入的方案版本 v{planVersion.Value} 与当前最新方案 v{freshTask.CurrentPlanVersion} 不一致。");
+            }
+
+            EnsureNoExcludedIntersection(freshTask, normalizedNew, evidenceRepairRejectReason);
+
+            pending = new TaskScopeRevision
+            {
+                TaskId = freshTask.Id,
+                Revision = 0,
+                PlanVersionId = _govRepository.GetLatestPlanVersion(freshTask.Id)?.Id,
+                AddedPaths = normalizedNew,
+                CumulativePaths = [.. freshTask.AllowedScopes],
+                ApprovedBy = string.IsNullOrWhiteSpace(requestedBy) ? "agent" : requestedBy.Trim(),
+                ApprovalSource = "pending_request",
+                Reason = reason.Trim(),
+                Status = Enum_ScopeRevisionStatus.Pending,
+                CreatedAtUtc = now
+            };
             _govRepository.InsertScopeRevision(pending);
             _taskRepository.AppendEvent(
-                task.Id,
+                freshTask.Id,
                 Enum_EventKind.SystemNotice,
                 $"已提交扩大修改范围申请 #{pending.Id}（共 {normalizedNew.Count} 项，等待父单或人工批准）：{reason.Trim()}",
                 string.Join(", ", normalizedNew));
+            latestTaskForNotify = freshTask;
         });
 
         NotifyParentEscalation(
-            task,
-            $"子工单 #{task.Id}《{task.Title}》申请扩大修改范围（申请 #{pending.Id}）：{string.Join("、", normalizedNew.Take(6))}；原因：{reason.Trim()}",
+            latestTaskForNotify,
+            $"子工单 #{latestTaskForNotify.Id}《{latestTaskForNotify.Title}》申请扩大修改范围（申请 #{pending.Id}）：{string.Join("、", normalizedNew.Take(6))}；原因：{reason.Trim()}",
             escalationKind: "ScopeExpandPending",
             pendingScopeRevisionId: pending.Id,
             requestedPaths: normalizedNew,
@@ -843,12 +878,13 @@ public sealed partial class TaskGovernanceService
             : candidateFingerprint.Trim();
         candidateFingerprint = normalizedFingerprint;
 
-        TaskItem task = _taskRepository.GetTask(taskId)
-            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        if (_taskRepository.GetTask(taskId) is null)
+        {
+            throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        }
 
-        string? normalizedReportPath;
-        string? reportSha256;
-        (normalizedReportPath, reportSha256) = ResolveAndPersistReportDocument(
+        // 磁盘报告写入必须在 SQLite 事务锁（_syncRoot）之外完成。
+        (string? normalizedReportPath, string? reportSha256) = ResolveAndPersistReportDocument(
             taskId,
             reportPath,
             reportContent,
@@ -856,32 +892,41 @@ public sealed partial class TaskGovernanceService
             caption: "代码/产物评审报告");
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        TaskReviewRecord record = new()
-        {
-            TaskId = taskId,
-            ScopeRevision = task.CurrentScopeRevision,
-            BaseRef = string.IsNullOrWhiteSpace(baseRef) ? task.BaselineCommitHash : baseRef.Trim(),
-            CandidateFingerprint = candidateFingerprint,
-            CandidateFiles = candidateFiles is null
-                ? new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase)
-                : new Dictionary<string, VcsFileEntry>(candidateFiles, StringComparer.OrdinalIgnoreCase),
-            PlanSha256 = task.CurrentPlanSha256,
-            Verdict = verdict,
-            ReportPath = normalizedReportPath,
-            ReportSha256 = reportSha256,
-            Reviewer = string.IsNullOrWhiteSpace(reviewer) ? "agent" : reviewer.Trim(),
-            ReviewerRole = string.IsNullOrWhiteSpace(reviewerRole) ? "agent" : reviewerRole.Trim(),
-            Findings = findings?.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f.Trim()).ToList() ?? [],
-            ReviewedAtUtc = now
-        };
+        Dictionary<string, VcsFileEntry> copiedCandidateFiles = candidateFiles is null
+            ? new Dictionary<string, VcsFileEntry>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, VcsFileEntry>(candidateFiles, StringComparer.OrdinalIgnoreCase);
+        List<string> normalizedFindings = findings?.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => f.Trim()).ToList() ?? [];
+        string normalizedReviewer = string.IsNullOrWhiteSpace(reviewer) ? "agent" : reviewer.Trim();
+        string normalizedReviewerRole = string.IsNullOrWhiteSpace(reviewerRole) ? "agent" : reviewerRole.Trim();
 
+        TaskReviewRecord record = null!;
         _taskRepository.ExecuteInTransaction(() =>
         {
+            TaskItem freshTask = _taskRepository.GetTask(taskId)
+                ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+            record = new TaskReviewRecord
+            {
+                TaskId = taskId,
+                ScopeRevision = freshTask.CurrentScopeRevision,
+                BaseRef = string.IsNullOrWhiteSpace(baseRef) ? freshTask.BaselineCommitHash : baseRef.Trim(),
+                CandidateFingerprint = candidateFingerprint,
+                CandidateFiles = copiedCandidateFiles,
+                PlanSha256 = freshTask.CurrentPlanSha256,
+                Verdict = verdict,
+                ReportPath = normalizedReportPath,
+                ReportSha256 = reportSha256,
+                Reviewer = normalizedReviewer,
+                ReviewerRole = normalizedReviewerRole,
+                Findings = normalizedFindings,
+                ReviewedAtUtc = now
+            };
+
             _govRepository.InsertReview(record);
-            task.LatestReviewVerdict = verdict;
-            task.LatestReviewCandidateHash = candidateFingerprint;
-            task.UpdatedAtUtc = now;
-            _taskRepository.UpdateTask(task);
+            freshTask.LatestReviewVerdict = verdict;
+            freshTask.LatestReviewCandidateHash = candidateFingerprint;
+            freshTask.UpdatedAtUtc = now;
+            _taskRepository.UpdateTask(freshTask);
             _taskRepository.AppendEvent(
                 taskId,
                 Enum_EventKind.ReviewRecorded,
@@ -1111,235 +1156,353 @@ public sealed partial class TaskGovernanceService
             throw new ArgumentException("审计结论为 NeedsChanges 时必须填写发现的问题清单（findings）或整改说明（summary）。", nameof(findings));
         }
 
-        IReadOnlyList<TaskParentAuditRound> existingRounds = _govRepository.GetParentAuditRounds(task.Id);
-        int nextRound = (existingRounds.Count > 0 ? existingRounds.Max(r => r.RoundNumber) : 0) + 1;
-        int maxRounds = Math.Max(1, _config.MaxParentAuditRounds);
+        if (_taskRepository.GetTask(task.Id) is null)
+        {
+            throw new KeyNotFoundException($"找不到工单 #{task.Id}。");
+        }
+
         bool isUserRole = string.Equals(normalizedRole, "user", StringComparison.OrdinalIgnoreCase);
-
-        if (!isUserRole && nextRound > maxRounds)
-        {
-            throw new GovernanceGateException(
-                "PARENT_AUDIT_ROUND_CAP_EXCEEDED",
-                task.Id,
-                $"父工单 #{task.Id} 已达到独立审计轮次上限（MaxParentAuditRounds={maxRounds}），物理禁止进入第 {nextRound} 轮无限循环；请由人工介入裁决或解决已阻塞的 [P0] 项。",
-                suggestedActions: ["由人工评估当前审计报告与未解 [P0] 项并拍板放行或返工"]);
-        }
-
-        if (!isUserRole &&
-            existingRounds.Any(r => string.Equals(r.AuditorId, trimmedAuditorId, StringComparison.OrdinalIgnoreCase)))
-        {
-            throw new GovernanceGateException(
-                "PARENT_AUDIT_AUDITOR_REUSED",
-                task.Id,
-                $"第 {nextRound} 轮审计不能复用历史轮次的审查子代理标识 '{trimmedAuditorId}'，必须派遣全新的独立子代理重新审查。",
-                suggestedActions: ["派遣全新独立子代理重新审查，并传入本轮唯一的 auditorId"]);
-        }
-
-        // 分轮次硬收敛门禁：
-        // - R1/R2（nextRound < maxRounds）：P0/P1 阻塞，P2/Nit 不阻塞（若仅有非阻塞项则直接放行 Passed）；
-        // - 终审上限轮（nextRound == maxRounds）：仅允许真 [P0]（或显式 Blocked）阻塞并直接转 Blocked 升级人工；
-        //   其余非 [P0] 项统一降级为 [Nit] 记入报告作 follow-up 并放行 Passed。
-        Enum_ReviewVerdict effectiveVerdict = verdict;
-        List<string> effectiveFindings = [.. normalizedFindings];
-        string? effectiveSummary = normalizedSummary;
-        int blockingCount;
-        bool autoConvergedAtCap = false;
-        bool escalatedToHuman = false;
-        bool isCapRound = nextRound >= maxRounds;
-
-        if (isCapRound && !isUserRole)
-        {
-            int p0Count = CountTrueP0Findings(effectiveFindings);
-            if (p0Count == 0 && effectiveFindings.Count == 0 && IsTrueP0Finding(effectiveSummary))
-            {
-                p0Count = 1;
-            }
-            if (verdict == Enum_ReviewVerdict.Blocked ||
-                (verdict == Enum_ReviewVerdict.NeedsChanges && p0Count > 0))
-            {
-                effectiveVerdict = Enum_ReviewVerdict.Blocked;
-                blockingCount = Math.Max(1, p0Count);
-                escalatedToHuman = true;
-                string escalationNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且仍有 {blockingCount} 项未解真 [P0] 阻塞问题，已自动暂停（Failed）并升级人工拍板。";
-                effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
-                    ? escalationNote
-                    : $"{effectiveSummary}（{escalationNote}）";
-            }
-            else if (verdict == Enum_ReviewVerdict.NeedsChanges)
-            {
-                for (int i = 0; i < effectiveFindings.Count; i++)
-                {
-                    if (!IsNonBlockingFinding(effectiveFindings[i]))
-                    {
-                        effectiveFindings[i] = $"[Nit][终审降级] {effectiveFindings[i]}";
-                    }
-                }
-
-                effectiveVerdict = Enum_ReviewVerdict.Passed;
-                blockingCount = 0;
-                autoConvergedAtCap = true;
-                string convergeNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入报告并自动收敛放行 Passed。";
-                effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
-                    ? convergeNote
-                    : $"{effectiveSummary}（{convergeNote}）";
-            }
-            else
-            {
-                blockingCount = 0;
-            }
-        }
-        else
-        {
-            blockingCount = CountBlockingFindings(effectiveVerdict, effectiveFindings);
-            if (!isUserRole &&
-                effectiveVerdict == Enum_ReviewVerdict.NeedsChanges &&
-                effectiveFindings.Count > 0 &&
-                blockingCount == 0)
-            {
-                effectiveVerdict = Enum_ReviewVerdict.Passed;
-                string nonBlockingNote = $"第 {nextRound}/{maxRounds} 轮仅包含非阻塞项（[P2]/[P3]/[Nit]/[Info]/[Minor]），已自动收敛放行 Passed 并保留建议记录。";
-                effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
-                    ? nonBlockingNote
-                    : $"{effectiveSummary}（{nonBlockingNote}）";
-            }
-            else if (effectiveVerdict == Enum_ReviewVerdict.Blocked)
-            {
-                escalatedToHuman = true;
-            }
-        }
-
-        string? effectiveReportContent = reportContent;
-        if (autoConvergedAtCap || escalatedToHuman)
-        {
-            StringBuilder reportPatch = new();
-            if (!string.IsNullOrWhiteSpace(effectiveReportContent))
-            {
-                reportPatch.AppendLine(effectiveReportContent.TrimEnd());
-                reportPatch.AppendLine();
-            }
-            else
-            {
-                reportPatch.AppendLine($"# 父单第 {nextRound}/{maxRounds} 轮独立审计报告");
-                reportPatch.AppendLine();
-            }
-
-            reportPatch.AppendLine(isCapRound ? "## 终审上限轮收敛裁决" : "## 审计阻塞升级人工裁决");
-            reportPatch.AppendLine($"- 最终结论：`{effectiveVerdict}`（原始结论：`{verdict}`，轮次：{nextRound}/{maxRounds}）");
-            if (!string.IsNullOrWhiteSpace(effectiveSummary))
-            {
-                reportPatch.AppendLine($"- 说明：{effectiveSummary}");
-            }
-            if (effectiveFindings.Count > 0)
-            {
-                reportPatch.AppendLine(autoConvergedAtCap ? "- 降级留档 Follow-Up（非阻塞）：" : "- 未解 [P0] / 阻塞项：");
-                foreach (string item in effectiveFindings)
-                {
-                    reportPatch.AppendLine($"  - {item}");
-                }
-            }
-            effectiveReportContent = reportPatch.ToString();
-        }
-
+        string? trimmedReportPath = string.IsNullOrWhiteSpace(reportPath) ? null : reportPath.Trim();
         string? normalizedCandidateFp = string.IsNullOrWhiteSpace(parentCandidateFingerprint)
             ? null
             : parentCandidateFingerprint.Trim();
-        string aggregateFingerprint = ComputeParentAuditFingerprint(task.Id, subtasks, normalizedCandidateFp);
-        (string? normalizedReportPath, string? reportSha256) = ResolveAndPersistReportDocument(
-            task.Id,
-            reportPath,
-            effectiveReportContent,
-            defaultFileName: $"audit-round-{nextRound}.md",
-            caption: $"父单第 {nextRound} 轮独立审计报告");
-
-        DateTimeOffset now = DateTimeOffset.UtcNow;
         string? normalizedCommitHash = string.IsNullOrWhiteSpace(auditedCommitHash) ? null : auditedCommitHash.Trim();
-        TaskParentAuditRound round = new()
+        string aggregateFingerprint = ComputeParentAuditFingerprint(task.Id, subtasks, normalizedCandidateFp);
+
+        // 磁盘预写入与已有报告哈希均在 _syncRoot 之外完成，严禁持锁做文件 I/O。
+        string? existingReportPath = null;
+        string? existingReportSha256 = null;
+        byte[]? preWrittenBytes = null;
+        string? preWrittenSha256 = null;
+        string? stagedTempPath = null;
+
+        if (!string.IsNullOrWhiteSpace(reportContent))
         {
-            TaskId = task.Id,
-            RoundNumber = nextRound,
-            AuditorId = trimmedAuditorId,
-            AuditorRole = normalizedRole,
-            AggregateFingerprint = aggregateFingerprint,
-            ParentCandidateFingerprint = normalizedCandidateFp,
-            AuditedCommitHash = normalizedCommitHash,
-            BlockingFindingsCount = blockingCount,
-            Verdict = effectiveVerdict,
-            Summary = effectiveSummary,
-            Findings = effectiveFindings,
-            ReportPath = normalizedReportPath,
-            ReportSha256 = reportSha256,
-            AuditedAtUtc = now
-        };
-
-        _taskRepository.ExecuteInTransaction(() =>
+            preWrittenBytes = Encoding.UTF8.GetBytes(reportContent);
+            preWrittenSha256 = ComputeBytesSha256(preWrittenBytes);
+            stagedTempPath = _storageService.StageTempTextFile(task.Id, preWrittenBytes);
+        }
+        else if (!string.IsNullOrWhiteSpace(trimmedReportPath))
         {
-            _govRepository.InsertParentAuditRound(round);
-
-            IReadOnlyList<TaskRoundRecord> ledgerRounds = _govRepository.GetRounds(task.Id);
-            int nextLedgerRound = (ledgerRounds.Count > 0 ? ledgerRounds.Max(r => r.RoundNumber) : 0) + 1;
-            _govRepository.InsertOrUpdateRound(new TaskRoundRecord
+            existingReportPath = trimmedReportPath;
+            string? storageRel = _storageService.TryNormalizeTaskStoragePath(task.Id, trimmedReportPath);
+            if (!string.IsNullOrWhiteSpace(storageRel))
             {
-                TaskId = task.Id,
-                RoundNumber = nextLedgerRound,
-                TriggerEvent = "ParentAuditRound",
-                PlanVersion = task.CurrentPlanVersion,
-                ScopeRevision = task.CurrentScopeRevision,
-                CandidateFingerprint = aggregateFingerprint,
-                ReviewVerdict = effectiveVerdict,
-                Unresolved = effectiveFindings,
-                OpenedAtUtc = now,
-                ClosedAtUtc = now
-            });
+                string full = TaskAttachmentService.ResolvePathWithinTaskDir(
+                    _storageService.GetTaskStorageDir(task.Id, createIfMissing: false),
+                    storageRel);
+                if (File.Exists(full))
+                {
+                    existingReportSha256 = ComputeFileSha256(full);
+                    existingReportPath = storageRel;
+                }
+            }
+        }
 
-            TaskItem persistedTask = _taskRepository.GetTask(task.Id) ?? task;
-            persistedTask.UpdatedAtUtc = now;
-            if (escalatedToHuman &&
-                !TaskStateMachine.IsTerminal(persistedTask.Status) &&
-                persistedTask.Status != Enum_TaskStatus.Failed)
+        TaskParentAuditRound round = null!;
+        string persistedTaskTitle = task.Title;
+        string? finalReportRelPath = null;
+        byte[]? finalReportBytes = null;
+        int committedRoundNumber = 0;
+
+        try
+        {
+            _taskRepository.ExecuteInTransaction(() =>
             {
-                string blockReason = isCapRound
-                    ? $"父单独立审计达上限（第 {nextRound}/{maxRounds} 轮）且存在未解 [P0] 阻塞项，已自动暂停（Failed）并升级人工拍板。"
-                    : $"父单独立审计（第 {nextRound}/{maxRounds} 轮）被标为 Blocked，已自动暂停（Failed）并升级人工拍板。";
-                persistedTask.Status = Enum_TaskStatus.Failed;
-                persistedTask.LastError = blockReason;
-                persistedTask.WaitingSinceUtc = null;
-                persistedTask.WaitTimeoutAtUtc = null;
-                persistedTask.WaitingForTaskIds = [];
-                persistedTask.WaitKind = Enum_WaitKind.None;
-                persistedTask.WaitResumeStatus = null;
-                persistedTask.WaitReason = null;
+                TaskItem persistedTask = _taskRepository.GetTask(task.Id)
+                    ?? throw new KeyNotFoundException($"找不到工单 #{task.Id}。");
+                persistedTaskTitle = persistedTask.Title;
 
-                task.Status = Enum_TaskStatus.Failed;
-                task.LastError = blockReason;
-                task.WaitingSinceUtc = null;
-                task.WaitTimeoutAtUtc = null;
-                task.WaitingForTaskIds = [];
-                task.WaitKind = Enum_WaitKind.None;
-                task.WaitResumeStatus = null;
-                task.WaitReason = null;
+                IReadOnlyList<TaskParentAuditRound> existingRounds = _govRepository.GetParentAuditRounds(task.Id);
+                int nextRound = (existingRounds.Count > 0 ? existingRounds.Max(r => r.RoundNumber) : 0) + 1;
+                int maxRounds = Math.Max(1, _config.MaxParentAuditRounds);
 
-                _taskRepository.RecordStageTransition(
-                    task.Id,
-                    Enum_TaskStatus.Failed,
-                    now,
-                    isCapRound ? "父单审计上限未解P0升级人工" : "父单审计阻塞升级人工");
+                if (!isUserRole && nextRound > maxRounds)
+                {
+                    throw new GovernanceGateException(
+                        "PARENT_AUDIT_ROUND_CAP_EXCEEDED",
+                        task.Id,
+                        $"父工单 #{task.Id} 已达到独立审计轮次上限（MaxParentAuditRounds={maxRounds}），物理禁止进入第 {nextRound} 轮无限循环；请由人工介入裁决或解决已阻塞的 [P0] 项。",
+                        suggestedActions: ["由人工评估当前审计报告与未解 [P0] 项并拍板放行或返工"]);
+                }
+
+                if (!isUserRole &&
+                    existingRounds.Any(r => string.Equals(r.AuditorId, trimmedAuditorId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new GovernanceGateException(
+                        "PARENT_AUDIT_AUDITOR_REUSED",
+                        task.Id,
+                        $"第 {nextRound} 轮审计不能复用历史轮次的审查子代理标识 '{trimmedAuditorId}'，必须派遣全新的独立子代理重新审查。",
+                        suggestedActions: ["派遣全新独立子代理重新审查，并传入本轮唯一的 auditorId"]);
+                }
+
+                // 分轮次硬收敛门禁：
+                // - R1/R2（nextRound < maxRounds）：P0/P1 阻塞，P2/Nit 不阻塞（若仅有非阻塞项则直接放行 Passed）；
+                // - 终审上限轮（nextRound == maxRounds）：仅允许真 [P0]（或显式 Blocked）阻塞并直接转 Blocked 升级人工；
+                //   其余非 [P0] 项统一降级为 [Nit] 记入报告作 follow-up 并放行 Passed。
+                Enum_ReviewVerdict effectiveVerdict = verdict;
+                List<string> effectiveFindings = [.. normalizedFindings];
+                string? effectiveSummary = normalizedSummary;
+                int blockingCount;
+                bool autoConvergedAtCap = false;
+                bool escalatedToHuman = false;
+                bool isCapRound = nextRound >= maxRounds;
+
+                if (isCapRound && !isUserRole)
+                {
+                    int p0Count = CountTrueP0Findings(effectiveFindings);
+                    if (p0Count == 0 && effectiveFindings.Count == 0 && IsTrueP0Finding(effectiveSummary))
+                    {
+                        p0Count = 1;
+                    }
+                    if (verdict == Enum_ReviewVerdict.Blocked ||
+                        (verdict == Enum_ReviewVerdict.NeedsChanges && p0Count > 0))
+                    {
+                        effectiveVerdict = Enum_ReviewVerdict.Blocked;
+                        blockingCount = Math.Max(1, p0Count);
+                        escalatedToHuman = true;
+                        string escalationNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且仍有 {blockingCount} 项未解真 [P0] 阻塞问题，已自动暂停（Failed）并升级人工拍板。";
+                        effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
+                            ? escalationNote
+                            : $"{effectiveSummary}（{escalationNote}）";
+                    }
+                    else if (verdict == Enum_ReviewVerdict.NeedsChanges)
+                    {
+                        for (int i = 0; i < effectiveFindings.Count; i++)
+                        {
+                            if (!IsNonBlockingFinding(effectiveFindings[i]))
+                            {
+                                effectiveFindings[i] = $"[Nit][终审降级] {effectiveFindings[i]}";
+                            }
+                        }
+
+                        effectiveVerdict = Enum_ReviewVerdict.Passed;
+                        blockingCount = 0;
+                        autoConvergedAtCap = true;
+                        string convergeNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入报告并自动收敛放行 Passed。";
+                        effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
+                            ? convergeNote
+                            : $"{effectiveSummary}（{convergeNote}）";
+                    }
+                    else
+                    {
+                        blockingCount = 0;
+                    }
+                }
+                else
+                {
+                    blockingCount = CountBlockingFindings(effectiveVerdict, effectiveFindings);
+                    if (!isUserRole &&
+                        effectiveVerdict == Enum_ReviewVerdict.NeedsChanges &&
+                        effectiveFindings.Count > 0 &&
+                        blockingCount == 0)
+                    {
+                        effectiveVerdict = Enum_ReviewVerdict.Passed;
+                        string nonBlockingNote = $"第 {nextRound}/{maxRounds} 轮仅包含非阻塞项（[P2]/[P3]/[Nit]/[Info]/[Minor]），已自动收敛放行 Passed 并保留建议记录。";
+                        effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
+                            ? nonBlockingNote
+                            : $"{effectiveSummary}（{nonBlockingNote}）";
+                    }
+                    else if (effectiveVerdict == Enum_ReviewVerdict.Blocked)
+                    {
+                        escalatedToHuman = true;
+                    }
+                }
+
+                string? effectiveReportContent = reportContent;
+                if (autoConvergedAtCap || escalatedToHuman)
+                {
+                    StringBuilder reportPatch = new();
+                    if (!string.IsNullOrWhiteSpace(effectiveReportContent))
+                    {
+                        reportPatch.AppendLine(effectiveReportContent.TrimEnd());
+                        reportPatch.AppendLine();
+                    }
+                    else
+                    {
+                        reportPatch.AppendLine($"# 父单第 {nextRound}/{maxRounds} 轮独立审计报告");
+                        reportPatch.AppendLine();
+                    }
+
+                    reportPatch.AppendLine(isCapRound ? "## 终审上限轮收敛裁决" : "## 审计阻塞升级人工裁决");
+                    reportPatch.AppendLine($"- 最终结论：`{effectiveVerdict}`（原始结论：`{verdict}`，轮次：{nextRound}/{maxRounds}）");
+                    if (!string.IsNullOrWhiteSpace(effectiveSummary))
+                    {
+                        reportPatch.AppendLine($"- 说明：{effectiveSummary}");
+                    }
+                    if (effectiveFindings.Count > 0)
+                    {
+                        reportPatch.AppendLine(autoConvergedAtCap ? "- 降级留档 Follow-Up（非阻塞）：" : "- 未解 [P0] / 阻塞项：");
+                        foreach (string item in effectiveFindings)
+                        {
+                            reportPatch.AppendLine($"  - {item}");
+                        }
+                    }
+                    effectiveReportContent = reportPatch.ToString();
+                }
+
+                string? normalizedReportPath;
+                string? reportSha256;
+                if (!string.IsNullOrWhiteSpace(effectiveReportContent))
+                {
+                    string defaultFileName = $"audit-round-{nextRound}.md";
+                    normalizedReportPath = !string.IsNullOrWhiteSpace(trimmedReportPath)
+                        ? (_storageService.TryNormalizeTaskStoragePath(task.Id, trimmedReportPath) ?? defaultFileName)
+                        : defaultFileName;
+                    if (preWrittenBytes is not null &&
+                        preWrittenSha256 is not null &&
+                        string.Equals(effectiveReportContent, reportContent, StringComparison.Ordinal))
+                    {
+                        finalReportBytes = preWrittenBytes;
+                        reportSha256 = preWrittenSha256;
+                    }
+                    else
+                    {
+                        finalReportBytes = Encoding.UTF8.GetBytes(effectiveReportContent);
+                        reportSha256 = ComputeBytesSha256(finalReportBytes);
+                    }
+                    finalReportRelPath = normalizedReportPath;
+                }
+                else
+                {
+                    normalizedReportPath = existingReportPath;
+                    reportSha256 = existingReportSha256;
+                    finalReportBytes = null;
+                    finalReportRelPath = null;
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                round = new TaskParentAuditRound
+                {
+                    TaskId = task.Id,
+                    RoundNumber = nextRound,
+                    AuditorId = trimmedAuditorId,
+                    AuditorRole = normalizedRole,
+                    AggregateFingerprint = aggregateFingerprint,
+                    ParentCandidateFingerprint = normalizedCandidateFp,
+                    AuditedCommitHash = normalizedCommitHash,
+                    BlockingFindingsCount = blockingCount,
+                    Verdict = effectiveVerdict,
+                    Summary = effectiveSummary,
+                    Findings = effectiveFindings,
+                    ReportPath = normalizedReportPath,
+                    ReportSha256 = reportSha256,
+                    AuditedAtUtc = now
+                };
+
+                _govRepository.InsertParentAuditRound(round);
+
+                IReadOnlyList<TaskRoundRecord> ledgerRounds = _govRepository.GetRounds(task.Id);
+                int nextLedgerRound = (ledgerRounds.Count > 0 ? ledgerRounds.Max(r => r.RoundNumber) : 0) + 1;
+                _govRepository.InsertOrUpdateRound(new TaskRoundRecord
+                {
+                    TaskId = task.Id,
+                    RoundNumber = nextLedgerRound,
+                    TriggerEvent = "ParentAuditRound",
+                    PlanVersion = persistedTask.CurrentPlanVersion,
+                    ScopeRevision = persistedTask.CurrentScopeRevision,
+                    CandidateFingerprint = aggregateFingerprint,
+                    ReviewVerdict = effectiveVerdict,
+                    Unresolved = effectiveFindings,
+                    OpenedAtUtc = now,
+                    ClosedAtUtc = now
+                });
+
+                persistedTask.UpdatedAtUtc = now;
+                if (escalatedToHuman &&
+                    !TaskStateMachine.IsTerminal(persistedTask.Status) &&
+                    persistedTask.Status != Enum_TaskStatus.Failed)
+                {
+                    string blockReason = isCapRound
+                        ? $"父单独立审计达上限（第 {nextRound}/{maxRounds} 轮）且存在未解 [P0] 阻塞项，已自动暂停（Failed）并升级人工拍板。"
+                        : $"父单独立审计（第 {nextRound}/{maxRounds} 轮）被标为 Blocked，已自动暂停（Failed）并升级人工拍板。";
+                    persistedTask.Status = Enum_TaskStatus.Failed;
+                    persistedTask.LastError = blockReason;
+                    persistedTask.WaitingSinceUtc = null;
+                    persistedTask.WaitTimeoutAtUtc = null;
+                    persistedTask.WaitingForTaskIds = [];
+                    persistedTask.WaitKind = Enum_WaitKind.None;
+                    persistedTask.WaitResumeStatus = null;
+                    persistedTask.WaitReason = null;
+
+                    task.Status = Enum_TaskStatus.Failed;
+                    task.LastError = blockReason;
+                    task.WaitingSinceUtc = null;
+                    task.WaitTimeoutAtUtc = null;
+                    task.WaitingForTaskIds = [];
+                    task.WaitKind = Enum_WaitKind.None;
+                    task.WaitResumeStatus = null;
+                    task.WaitReason = null;
+
+                    _taskRepository.RecordStageTransition(
+                        task.Id,
+                        Enum_TaskStatus.Failed,
+                        now,
+                        isCapRound ? "父单审计上限未解P0升级人工" : "父单审计阻塞升级人工");
+                    _taskRepository.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.BlockedReported,
+                        blockReason,
+                        effectiveSummary ?? normalizedReportPath);
+                }
+
+                task.UpdatedAtUtc = now;
+                _taskRepository.UpdateTask(persistedTask);
                 _taskRepository.AppendEvent(
                     task.Id,
-                    Enum_EventKind.BlockedReported,
-                    blockReason,
+                    Enum_EventKind.ParentAuditRecorded,
+                    $"第 {nextRound}/{maxRounds} 轮父单独立审计：{effectiveVerdict}（审查子代理：{trimmedAuditorId}，问题数：{effectiveFindings.Count}，阻塞项：{blockingCount}）",
                     effectiveSummary ?? normalizedReportPath);
+                committedRoundNumber = nextRound;
+            });
+
+            // 事务提交分配轮次后，在 _syncRoot 外将临时报告原子移动/落盘到最终路径（audit-round-{n}.md）。
+            if (finalReportBytes is not null && !string.IsNullOrWhiteSpace(finalReportRelPath))
+            {
+                string tempToCommit;
+                if (stagedTempPath is not null && ReferenceEquals(finalReportBytes, preWrittenBytes))
+                {
+                    tempToCommit = stagedTempPath;
+                }
+                else
+                {
+                    if (stagedTempPath is not null)
+                    {
+                        File.WriteAllBytes(stagedTempPath, finalReportBytes);
+                        tempToCommit = stagedTempPath;
+                    }
+                    else
+                    {
+                        tempToCommit = _storageService.StageTempTextFile(task.Id, finalReportBytes);
+                        stagedTempPath = tempToCommit;
+                    }
+                }
+
+                _storageService.CommitStagedTextDocument(
+                    task.Id,
+                    tempToCommit,
+                    finalReportRelPath,
+                    finalReportBytes,
+                    $"父单第 {committedRoundNumber} 轮独立审计报告");
+                stagedTempPath = null;
             }
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(stagedTempPath) && File.Exists(stagedTempPath))
+            {
+                try
+                {
+                    File.Delete(stagedTempPath);
+                }
+                catch
+                {
+                    // 忽略临时文件清理异常。
+                }
+            }
+        }
 
-            task.UpdatedAtUtc = now;
-            _taskRepository.UpdateTask(persistedTask);
-            _taskRepository.AppendEvent(
-                task.Id,
-                Enum_EventKind.ParentAuditRecorded,
-                $"第 {nextRound}/{maxRounds} 轮父单独立审计：{effectiveVerdict}（审查子代理：{trimmedAuditorId}，问题数：{effectiveFindings.Count}，阻塞项：{blockingCount}）",
-                effectiveSummary ?? normalizedReportPath);
-        });
-
-        _knowledgeService?.TryIndexParentAuditQuietly(round, task.Title);
+        _knowledgeService?.TryIndexParentAuditQuietly(round, persistedTaskTitle);
         _notifier.NotifyChanged($"task_parent_audit_recorded:{task.Id}");
         return round;
     }
@@ -1989,25 +2152,45 @@ public sealed partial class TaskGovernanceService
     }
 
     private (TaskScopeRevision Revision, bool AutoApproved, IReadOnlyList<string> NewlyAddedPaths) ApplyAutoApprovedExpand(
-        TaskItem task,
+        long taskId,
         List<string> normalizedNew,
         string reason,
         string approvedBy,
         string approvalSource,
         DateTimeOffset now,
-        string? approvalText = null)
+        string? approvalText = null,
+        int? expectedPlanVersion = null,
+        bool bypassExcludedCheck = false,
+        string? evidenceRepairRejectReason = null)
     {
         TaskScopeRevision approved = null!;
         List<string> addedPaths = [];
         string effectiveApprovalText = string.IsNullOrWhiteSpace(approvalText) ? reason.Trim() : approvalText.Trim();
         _taskRepository.ExecuteInTransaction(() =>
         {
-            List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, normalizedNew, out addedPaths);
-            int nextRev = Math.Max(task.CurrentScopeRevision, GetMaxRevisionNumber(task.Id)) + 1;
-            task.AllowedScopes = cumulative;
-            task.CurrentScopeRevision = nextRev;
-            task.UpdatedAtUtc = now;
-            _taskRepository.UpdateTask(task);
+            TaskItem freshTask = _taskRepository.GetTask(taskId)
+                ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+            if (expectedPlanVersion.HasValue &&
+                freshTask.CurrentPlanVersion > 0 &&
+                expectedPlanVersion.Value != freshTask.CurrentPlanVersion)
+            {
+                throw new GovernanceGateException(
+                    "PLAN_VERSION_MISMATCH",
+                    freshTask.Id,
+                    $"传入的方案版本 v{expectedPlanVersion.Value} 与当前最新方案 v{freshTask.CurrentPlanVersion} 不一致。");
+            }
+
+            if (!bypassExcludedCheck)
+            {
+                EnsureNoExcludedIntersection(freshTask, normalizedNew, evidenceRepairRejectReason);
+            }
+
+            List<string> cumulative = MergeCumulativePaths(freshTask.AllowedScopes, normalizedNew, out addedPaths);
+            int nextRev = Math.Max(freshTask.CurrentScopeRevision, GetMaxRevisionNumber(freshTask.Id)) + 1;
+            freshTask.AllowedScopes = cumulative;
+            freshTask.CurrentScopeRevision = nextRev;
+            freshTask.UpdatedAtUtc = now;
+            _taskRepository.UpdateTask(freshTask);
 
             bool isEvidenceRepair = string.Equals(
                 approvalSource,
@@ -2015,9 +2198,9 @@ public sealed partial class TaskGovernanceService
                 StringComparison.OrdinalIgnoreCase);
             approved = new TaskScopeRevision
             {
-                TaskId = task.Id,
+                TaskId = freshTask.Id,
                 Revision = nextRev,
-                PlanVersionId = _govRepository.GetLatestPlanVersion(task.Id)?.Id,
+                PlanVersionId = _govRepository.GetLatestPlanVersion(freshTask.Id)?.Id,
                 AddedPaths = isEvidenceRepair || addedPaths.Count == 0 ? normalizedNew : addedPaths,
                 CumulativePaths = cumulative,
                 ApprovedBy = approvedBy,
@@ -2029,13 +2212,13 @@ public sealed partial class TaskGovernanceService
             };
             _govRepository.InsertScopeRevision(approved);
             _taskRepository.AppendEvent(
-                task.Id,
+                freshTask.Id,
                 Enum_EventKind.ScopeUpdated,
                 $"已自动批准扩范围（{approvalSource}）至 Rev.{nextRev}（新增 {approved.AddedPaths.Count} 项）：{effectiveApprovalText}",
                 string.Join(", ", approved.AddedPaths));
         });
 
-        _notifier.NotifyChanged($"task_scope_updated:{task.Id}");
+        _notifier.NotifyChanged($"task_scope_updated:{taskId}");
         return (approved, true, addedPaths);
     }
 
