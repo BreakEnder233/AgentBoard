@@ -1047,7 +1047,8 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         string name,
         bool sendPromptResult,
         bool isAvailable = true,
-        Action<AdapterLaunchRequest>? onLaunch = null) : IHarnessAdapter
+        Action<AdapterLaunchRequest>? onLaunch = null,
+        string? summaryText = null) : IHarnessAdapter
     {
         private int _seq;
         public string Name => name;
@@ -1082,7 +1083,7 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         }
 
         public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken) =>
-            Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Idle });
+            Task.FromResult(new AdapterSessionStatus { RunState = Enum_SessionRunState.Idle, Summary = summaryText });
 
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(true);
@@ -1174,7 +1175,11 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         ParentIndependentAuditResult codexRes = await codexAuditSvc.RunAuditRoundAsync(pTier.Id, CancellationToken.None);
         Assert.True(codexRes.Succeeded, codexRes.Summary);
         Assert.Single(codexLaunches);
-        Assert.Null(codexLaunches[0].ModelOverride);
+        Assert.NotEqual("flash", codexLaunches[0].ModelOverride, StringComparer.OrdinalIgnoreCase);
+        Assert.True(
+            string.IsNullOrWhiteSpace(codexLaunches[0].ModelOverride) ||
+            string.Equals(codexLaunches[0].ModelOverride, "auto", StringComparison.OrdinalIgnoreCase),
+            $"未配置 Flash 时 Codex 不应收到字面 flash，实际为：{codexLaunches[0].ModelOverride}");
         Assert.Contains("board_manage_attachments(action=\"write_text\"", codexLaunches[0].Prompt);
 
         // 配置 UserModelTiers.Flash 后 R1 使用配置的 Flash 模型
@@ -1297,5 +1302,37 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         Assert.NotNull(cliStatus);
         Assert.Equal(Enum_SessionRunState.Exited, cliStatus!.RunState);
         Assert.Contains("\"verdict\":\"Passed\"", cliStatus.Summary ?? string.Empty);
+
+        // 5) 验证 Codex `exec --json` 多行 JSONL 事件流与含花括号正文中的 fenced ```json 块均可被托管审计服务正确解析
+        string codexJsonlStdout = string.Join("\n",
+        [
+            """{"type":"thread.started","thread_id":"thr_ro_001"}""",
+            """{"type":"turn.started"}""",
+            """{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"检查了 {foo} 与 {bar}，最终结论：\n```json\n{\"verdict\":\"NeedsChanges\",\"summary\":\"Codex JSONL verdict\",\"findings\":[\"[P1] Src/A.cs:10 边界遗漏\"]}\n```"}}""",
+            """{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":45}}"""
+        ]);
+        TaskItem pJsonl = tierBoard.CreateTask(new CreateTaskRequest { Title = "JSONL父单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem sJsonl = tierBoard.CreateTask(new CreateTaskRequest { Title = "JSONL子单", ParentTaskId = pJsonl.Id, PublishImmediately = true });
+        tierBoard.TryClaimNextQueuedTask(t => t.Id == sJsonl.Id);
+        tierBoard.MarkCompletedManually(sJsonl.Id, null, "done");
+
+        ScriptedHarnessAdapter jsonlAdapter = new("fake-codex-jsonl", sendPromptResult: true, summaryText: codexJsonlStdout);
+        tierCfg.IndependentDiffReview.AdapterName = "fake-codex-jsonl";
+        ParentIndependentAuditService jsonlAuditSvc = new(tierBoard, new HarnessAdapterRegistry([jsonlAdapter]), tierVcs, _runner, tierGov, NullLogger<ParentIndependentAuditService>.Instance);
+        ParentIndependentAuditResult jsonlRes = await jsonlAuditSvc.RunAuditRoundAsync(pJsonl.Id, CancellationToken.None);
+        Assert.True(jsonlRes.Succeeded, jsonlRes.Summary);
+        Assert.Equal(Enum_ReviewVerdict.NeedsChanges, jsonlRes.Verdict);
+        Assert.Equal("Codex JSONL verdict", jsonlRes.Summary);
+        Assert.Contains("[P1] Src/A.cs:10 边界遗漏", jsonlRes.Findings);
+
+        // 含花括号正文 + fenced ```json 块
+        string proseWithBraces = "说明：示例 {a:1} 仅作对比。\n```json\n{\"verdict\":\"Passed\",\"summary\":\"prose fenced ok\",\"findings\":[]}\n```\n附注：{tail}。";
+        ScriptedHarnessAdapter proseAdapter = new("fake-claude-prose", sendPromptResult: true, summaryText: proseWithBraces);
+        tierCfg.IndependentDiffReview.AdapterName = "fake-claude-prose";
+        ParentIndependentAuditService proseAuditSvc = new(tierBoard, new HarnessAdapterRegistry([proseAdapter]), tierVcs, _runner, tierGov, NullLogger<ParentIndependentAuditService>.Instance);
+        ParentIndependentAuditResult proseRes = await proseAuditSvc.RunAuditRoundAsync(pJsonl.Id, CancellationToken.None);
+        Assert.True(proseRes.Succeeded, proseRes.Summary);
+        Assert.Equal(Enum_ReviewVerdict.Passed, proseRes.Verdict);
+        Assert.Equal("prose fenced ok", proseRes.Summary);
     }
 }

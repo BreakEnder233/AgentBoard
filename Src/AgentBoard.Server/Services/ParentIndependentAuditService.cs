@@ -1184,32 +1184,154 @@ public sealed class ParentIndependentAuditService
         return false;
     }
 
+    private const int MAX_VERDICT_PARSE_DEPTH = 6;
+
     private static bool TryParseJsonVerdict(string rawText, out ParsedAuditVerdict result)
+        => TryParseJsonVerdictCore(rawText, depth: 0, out result);
+
+    private static bool TryParseJsonVerdictCore(string rawText, int depth, out ParsedAuditVerdict result)
     {
         result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        if (string.IsNullOrWhiteSpace(rawText))
+        if (depth > MAX_VERDICT_PARSE_DEPTH || string.IsNullOrWhiteSpace(rawText))
         {
             return false;
         }
 
         string trimmed = rawText.Trim();
+
+        // 1) 优先尝试整段作为单个 JSON 对象（支持直接裁决对象或单行 CLI 事件信封）
+        if (trimmed.StartsWith('{') && trimmed.EndsWith('}') &&
+            TryParseVerdictJsonDocument(trimmed, depth, out result))
+        {
+            return true;
+        }
+
+        // 2) 反向扫描 Markdown 代码块（```json ... ``` 或 ``` ... ```），避免正文前后花括号干扰
+        if (TryExtractFromFencedBlocksReverse(trimmed, depth, out result))
+        {
+            return true;
+        }
+
+        // 3) 反向扫描 JSONL 事件流（兼容 Codex `exec --json` / Claude `stream-json` 等多行 JSON 信封）
+        if (trimmed.IndexOf('\n') >= 0)
+        {
+            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length >= 2 && line[0] == '{' && line[^1] == '}' &&
+                    TryParseVerdictJsonDocument(line, depth, out result))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 4) 兜底截取首尾花括号区间
         int firstBrace = trimmed.IndexOf('{');
         int lastBrace = trimmed.LastIndexOf('}');
-        if (firstBrace < 0 || lastBrace <= firstBrace)
+        if (firstBrace >= 0 && lastBrace > firstBrace)
+        {
+            string jsonSlice = trimmed[firstBrace..(lastBrace + 1)];
+            if (TryParseVerdictJsonDocument(jsonSlice, depth, out result))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryExtractFromFencedBlocksReverse(string text, int depth, out ParsedAuditVerdict result)
+    {
+        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
+        List<(int Start, int End)> fences = [];
+        int searchPos = 0;
+        while (searchPos < text.Length)
+        {
+            int openIdx = text.IndexOf("```", searchPos, StringComparison.Ordinal);
+            if (openIdx < 0)
+            {
+                break;
+            }
+
+            int contentStart = text.IndexOf('\n', openIdx + 3);
+            if (contentStart < 0)
+            {
+                break;
+            }
+            contentStart++;
+
+            int closeIdx = text.IndexOf("```", contentStart, StringComparison.Ordinal);
+            if (closeIdx < 0)
+            {
+                break;
+            }
+
+            fences.Add((contentStart, closeIdx));
+            searchPos = closeIdx + 3;
+        }
+
+        for (int i = fences.Count - 1; i >= 0; i--)
+        {
+            string block = text[fences[i].Start..fences[i].End].Trim();
+            if (!string.IsNullOrWhiteSpace(block) && TryParseJsonVerdictCore(block, depth + 1, out result))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryParseVerdictJsonDocument(string jsonText, int depth, out ParsedAuditVerdict result)
+    {
+        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(jsonText);
+            return TryExtractVerdictFromElement(doc.RootElement, depth, out result);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryExtractVerdictFromElement(JsonElement element, int depth, out ParsedAuditVerdict result)
+    {
+        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
+        if (depth > MAX_VERDICT_PARSE_DEPTH)
         {
             return false;
         }
 
-        string jsonSlice = trimmed[firstBrace..(lastBrace + 1)];
-        try
+        if (element.ValueKind == JsonValueKind.String)
         {
-            using JsonDocument doc = JsonDocument.Parse(jsonSlice);
-            JsonElement root = doc.RootElement;
-            if (!root.TryGetProperty("verdict", out JsonElement verdictEl) || verdictEl.ValueKind != JsonValueKind.String)
-            {
-                return false;
-            }
+            string? inner = element.GetString();
+            return !string.IsNullOrWhiteSpace(inner) && TryParseJsonVerdictCore(inner, depth + 1, out result);
+        }
 
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            int count = element.GetArrayLength();
+            for (int i = count - 1; i >= 0; i--)
+            {
+                if (TryExtractVerdictFromElement(element[i], depth + 1, out result))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (element.TryGetProperty("verdict", out JsonElement verdictEl) && verdictEl.ValueKind == JsonValueKind.String)
+        {
             string rawVerdict = verdictEl.GetString()?.Trim() ?? string.Empty;
             Enum_ReviewVerdict verdict = rawVerdict.ToLowerInvariant() switch
             {
@@ -1218,32 +1340,38 @@ public sealed class ParentIndependentAuditService
                 "blocked" => Enum_ReviewVerdict.Blocked,
                 _ => Enum_ReviewVerdict.None
             };
-            if (verdict == Enum_ReviewVerdict.None)
+            if (verdict != Enum_ReviewVerdict.None)
             {
-                return false;
-            }
-
-            string summary = root.TryGetProperty("summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String
-                ? sumEl.GetString()?.Trim() ?? string.Empty
-                : string.Empty;
-            List<string> findings = [];
-            if (root.TryGetProperty("findings", out JsonElement findingsEl) && findingsEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (JsonElement item in findingsEl.EnumerateArray())
+                string summary = element.TryGetProperty("summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String
+                    ? sumEl.GetString()?.Trim() ?? string.Empty
+                    : string.Empty;
+                List<string> findings = [];
+                if (element.TryGetProperty("findings", out JsonElement findingsEl) && findingsEl.ValueKind == JsonValueKind.Array)
                 {
-                    if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                    foreach (JsonElement item in findingsEl.EnumerateArray())
                     {
-                        findings.Add(item.GetString()!.Trim());
+                        if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                        {
+                            findings.Add(item.GetString()!.Trim());
+                        }
                     }
                 }
-            }
 
-            result = new ParsedAuditVerdict(verdict, summary, findings);
-            return true;
+                result = new ParsedAuditVerdict(verdict, summary, findings);
+                return true;
+            }
         }
-        catch
+
+        // 解包常见 CLI JSONL 事件信封字段（如 Codex item.text、Claude result/message/content 等）
+        foreach (string envelopeProp in new[] { "item", "result", "message", "content", "text", "output", "response" })
         {
-            return false;
+            if (element.TryGetProperty(envelopeProp, out JsonElement nested) &&
+                TryExtractVerdictFromElement(nested, depth + 1, out result))
+            {
+                return true;
+            }
         }
+
+        return false;
     }
 }
