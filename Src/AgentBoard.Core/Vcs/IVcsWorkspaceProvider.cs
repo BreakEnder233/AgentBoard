@@ -20,6 +20,8 @@ public interface IVcsWorkspaceProvider
     Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken);
     Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken);
     Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken);
+    Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+        => Task.FromResult<byte[]?>(null);
     Task<VcsApplyResult> ApplyToBaselineAsync(
         TaskItem task,
         VcsCandidateSnapshot? expectedSubmittedCandidate,

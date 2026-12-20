@@ -559,6 +559,13 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             {
                 return await File.ReadAllBytesAsync(local, cancellationToken).ConfigureAwait(false);
             }
+
+            // 隔离工作区中若该文件原本属于基线（或非 Scoped 局部副本）但当前已不存在，说明已被删除，不得回退读主仓。
+            BaselineManifest? manifest = LoadManifestOrNull(task.Id);
+            if (manifest is null || !manifest.IsScopedCopy || manifest.Entries.ContainsKey(normalized))
+            {
+                return null;
+            }
         }
 
         string repoFile = Path.Combine(_config.RepositoryRoot, normalized.Replace('/', Path.DirectorySeparatorChar));
@@ -568,6 +575,101 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         return null;
+    }
+
+    public async Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string normalized = ScopePathMatcher.NormalizePath(relativePath);
+        if (string.IsNullOrEmpty(normalized) || HasParentTraversalSegment(normalized))
+        {
+            return null;
+        }
+
+        BaselineManifest? manifest = LoadManifestOrNull(task.Id);
+        if (manifest is null)
+        {
+            return null;
+        }
+
+        if (manifest.IsInPlaceBackup)
+        {
+            if (manifest.Entries.TryGetValue(normalized, out BaselineEntry? baseEntry))
+            {
+                string backupRoot = !string.IsNullOrWhiteSpace(manifest.BackupRootPath)
+                    ? manifest.BackupRootPath
+                    : GetInPlaceBackupPath(task.Id);
+                string backupRel = !string.IsNullOrWhiteSpace(baseEntry.BackupRelativePath)
+                    ? baseEntry.BackupRelativePath
+                    : normalized;
+                try
+                {
+                    string backupFull = ResolveSafeTargetPath(backupRoot, backupRel);
+                    if (File.Exists(backupFull))
+                    {
+                        return await File.ReadAllBytesAsync(backupFull, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            if (manifest.StatIndex.TryGetValue(normalized, out StatIndexEntry? stat))
+            {
+                try
+                {
+                    string repoFull = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
+                    if (File.Exists(repoFull))
+                    {
+                        FileInfo fi = new(repoFull);
+                        if (fi.Length == stat.SizeBytes && fi.LastWriteTimeUtc.Ticks == stat.LastWriteTicksUtc)
+                        {
+                            return await File.ReadAllBytesAsync(repoFull, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            return null;
+        }
+
+        if (!manifest.Entries.ContainsKey(normalized))
+        {
+            return null;
+        }
+
+        try
+        {
+            string repoFile = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
+            if (File.Exists(repoFile))
+            {
+                return await File.ReadAllBytesAsync(repoFile, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        return null;
+    }
+
+    private static bool HasParentTraversalSegment(string normalizedPath)
+    {
+        foreach (string seg in normalizedPath.Split('/'))
+        {
+            if (seg == "..")
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public async Task<VcsApplyResult> ApplyToBaselineAsync(

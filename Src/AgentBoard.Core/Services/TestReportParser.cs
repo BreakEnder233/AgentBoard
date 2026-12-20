@@ -124,10 +124,13 @@ public static class TestReportParser
                 string outcome = NormalizeOutcome(rawOutcome);
                 long durationMs = ParseDurationToMs(rawDuration);
                 string? errorSummary = null;
+                string? stackTrace = null;
                 if (string.Equals(outcome, "Failed", StringComparison.Ordinal))
                 {
                     XElement? errMsg = res.Descendants().FirstOrDefault(e => e.Name.LocalName == "Message");
                     errorSummary = TrimSummary(errMsg?.Value);
+                    XElement? stackEl = res.Descendants().FirstOrDefault(e => e.Name.LocalName == "StackTrace");
+                    stackTrace = TrimStackTrace(stackEl?.Value);
                 }
 
                 cases.Add(new ParsedTestCaseResult
@@ -136,7 +139,8 @@ public static class TestReportParser
                     CaseName = caseName,
                     DurationMs = durationMs,
                     Outcome = outcome,
-                    ErrorSummary = errorSummary
+                    ErrorSummary = errorSummary,
+                    StackTrace = stackTrace
                 });
             }
 
@@ -208,6 +212,9 @@ public static class TestReportParser
                 string? errSummary = failure is not null
                     ? TrimSummary(failure.Attribute("message")?.Value ?? failure.Value)
                     : null;
+                string? stackTrace = failure is not null
+                    ? TrimStackTrace(failure.Value)
+                    : null;
 
                 cases.Add(new ParsedTestCaseResult
                 {
@@ -215,7 +222,8 @@ public static class TestReportParser
                     CaseName = caseName,
                     DurationMs = durationMs,
                     Outcome = outcome,
-                    ErrorSummary = errSummary
+                    ErrorSummary = errSummary,
+                    StackTrace = stackTrace
                 });
             }
 
@@ -271,7 +279,7 @@ public static class TestReportParser
                             buf = [];
                             outputBuffers[key] = buf;
                         }
-                        if (buf.Count < 6)
+                        if (buf.Count < 16)
                         {
                             buf.Add(outLine);
                         }
@@ -298,10 +306,12 @@ public static class TestReportParser
                 }
 
                 string? errorSummary = null;
+                string? stackTrace = null;
                 if (string.Equals(normalizedOutcome, "Failed", StringComparison.Ordinal) &&
                     outputBuffers.TryGetValue(key, out List<string>? failLines))
                 {
                     errorSummary = TrimSummary(string.Join(" | ", failLines));
+                    stackTrace = TrimStackTrace(string.Join('\n', failLines));
                 }
                 outputBuffers.Remove(key);
 
@@ -311,7 +321,8 @@ public static class TestReportParser
                     CaseName = testName,
                     DurationMs = durationMs,
                     Outcome = normalizedOutcome,
-                    ErrorSummary = errorSummary
+                    ErrorSummary = errorSummary,
+                    StackTrace = stackTrace
                 });
             }
             catch
@@ -404,5 +415,17 @@ public static class TestReportParser
 
         string singleLine = string.Join(' ', text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)).Trim();
         return singleLine.Length <= 240 ? singleLine : $"{singleLine[..237]}...";
+    }
+
+    private static string? TrimStackTrace(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        string trimmed = text.Trim();
+        const int maxLen = 8192;
+        return trimmed.Length <= maxLen ? trimmed : trimmed[..maxLen];
     }
 }

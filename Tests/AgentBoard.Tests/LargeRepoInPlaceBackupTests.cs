@@ -798,15 +798,26 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
         TaskItem t3 = board.CreateTask(new CreateTaskRequest { Title = "测试任务3", ExecutionMode = Enum_ExecutionMode.AutoImplement, PublishImmediately = true });
         board.CancelTask(t2.Id, Enum_CancelCascadePolicy.DetachDependents, "switch");
         TaskItem claimed3 = board.TryClaimNextQueuedTask(coordinator.CanDispatchTask)!;
-        board.BindWorktreeLocation(claimed3.Id, null, repoDir, "base");
+        VcsWorkspaceLease lease3 = await provider.IsolateAsync(claimed3, CancellationToken.None);
+        board.BindWorktreeLocation(claimed3.Id, null, lease3.WorkspacePath, lease3.BaselineId);
+
+        // 已终结工单（Cancelled）禁止入队托管测试
+        Assert.Throws<InvalidOperationException>(() => testQueue.EnqueueTaskTestRun(t2.Id, verifyPreset: "default"));
 
         TestRunRecord runA = testQueue.EnqueueTaskTestRun(claimed3.Id, verifyPreset: "default");
-        TestRunRecord runB = testQueue.EnqueueTaskTestRun(t2.Id, verifyPreset: "default");
+        Task<CommandExecutionResult> mergeSlotRun = testQueue.RunWithMergeVerifySlotAsync(
+            claimed3.Id,
+            claimed3.Title,
+            "default",
+            (ct, _) => testRunner.RunShellCommandAsync("echo merge-verify", repoDir, TimeSpan.FromSeconds(5), ct),
+            CancellationToken.None);
         await Task.WhenAll(
             testQueue.WaitForCompletionAsync(runA.RunId, CancellationToken.None),
-            testQueue.WaitForCompletionAsync(runB.RunId, CancellationToken.None));
+            mergeSlotRun);
 
+        Assert.Equal(Enum_TestRunStatus.Succeeded, testQueue.GetRun(runA.RunId)!.Status);
         Assert.Equal(1, testRunner.MaxObservedConcurrency);
+        await provider.ReleaseIsolationAsync(claimed3, deleteBranch: false, CancellationToken.None);
     }
 
     [Fact]

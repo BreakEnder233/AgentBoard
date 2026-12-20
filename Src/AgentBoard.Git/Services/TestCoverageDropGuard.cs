@@ -1,3 +1,4 @@
+using System.Text;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Models;
@@ -120,7 +121,11 @@ public static class TestCoverageDropGuard
 
         if (vcsProvider is not null && !vcsProvider.Capabilities.SupportsLocalCommit)
         {
-            return false;
+            return await HasSignificantNonGitTestDeletionAsync(
+                task,
+                vcsProvider,
+                droppedCases,
+                cancellationToken).ConfigureAwait(false);
         }
 
         try
@@ -165,5 +170,96 @@ public static class TestCoverageDropGuard
         {
             return false;
         }
+    }
+
+    private static async Task<bool> HasSignificantNonGitTestDeletionAsync(
+        TaskItem? task,
+        IVcsWorkspaceProvider vcsProvider,
+        long droppedCases,
+        CancellationToken cancellationToken)
+    {
+        if (task is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            IReadOnlySet<string>? changedPaths = await vcsProvider
+                .ListChangedPathsAsync(task, cancellationToken)
+                .ConfigureAwait(false);
+            if (changedPaths is null || changedPaths.Count == 0)
+            {
+                return false;
+            }
+
+            long deletedTestLines = 0;
+            foreach (string rawPath in changedPaths)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string path = ScopePathMatcher.NormalizePath(rawPath);
+                if (string.IsNullOrEmpty(path) ||
+                    (!path.Contains("test", StringComparison.OrdinalIgnoreCase) &&
+                     !path.Contains("spec", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                byte[]? baselineBytes = await vcsProvider
+                    .ExportBaselineBytesAsync(task, path, cancellationToken)
+                    .ConfigureAwait(false);
+                if (baselineBytes is null || baselineBytes.Length == 0)
+                {
+                    continue;
+                }
+
+                byte[]? currentBytes = await vcsProvider
+                    .ExportBytesAsync(task, path, cancellationToken)
+                    .ConfigureAwait(false);
+
+                long baselineLines = CountTextLines(baselineBytes);
+                long currentLines = currentBytes is { Length: > 0 } ? CountTextLines(currentBytes) : 0;
+                if (baselineLines > currentLines)
+                {
+                    deletedTestLines += baselineLines - currentLines;
+                }
+            }
+
+            return deletedTestLines >= Math.Max(50, droppedCases * 2);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static long CountTextLines(byte[] bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            return 0;
+        }
+
+        string text = Encoding.UTF8.GetString(bytes);
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        long lines = 1;
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\n')
+            {
+                lines++;
+            }
+        }
+
+        if (text[^1] == '\n')
+        {
+            lines--;
+        }
+
+        return Math.Max(0, lines);
     }
 }

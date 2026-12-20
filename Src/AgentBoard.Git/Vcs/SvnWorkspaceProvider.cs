@@ -222,6 +222,95 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
     public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
         => _snapshotEngine.ExportBytesAsync(task, relativePath, cancellationToken);
 
+    public async Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string normalized = ScopePathMatcher.NormalizePath(relativePath);
+        if (string.IsNullOrEmpty(normalized) || HasParentTraversalSegment(normalized))
+        {
+            return null;
+        }
+
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is null)
+        {
+            return await _snapshotEngine.ExportBaselineBytesAsync(task, normalized, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (inPlaceManifest.PreExistingDirty.TryGetValue(normalized, out SvnPreDirtyEntry? pre))
+        {
+            if (!pre.ExistedOnDisk)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(inPlaceManifest.PreExistingBackupRootPath) &&
+                !string.IsNullOrWhiteSpace(pre.BackupRelativePath))
+            {
+                try
+                {
+                    string preBackup = ResolveSafeTargetPath(inPlaceManifest.PreExistingBackupRootPath, pre.BackupRelativePath);
+                    if (File.Exists(preBackup))
+                    {
+                        return await File.ReadAllBytesAsync(preBackup, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        if (inPlaceManifest.ScopeBackups.TryGetValue(normalized, out DirectorySnapshotWorkspaceProvider.BaselineEntry? scopeBase))
+        {
+            string backupRoot = !string.IsNullOrWhiteSpace(inPlaceManifest.ScopeBackupRootPath)
+                ? inPlaceManifest.ScopeBackupRootPath
+                : Path.Combine(GetInPlaceTaskDir(task.Id), "scope-backup");
+            string backupRel = !string.IsNullOrWhiteSpace(scopeBase.BackupRelativePath)
+                ? scopeBase.BackupRelativePath
+                : normalized;
+            try
+            {
+                string scopeBackup = ResolveSafeTargetPath(backupRoot, backupRel);
+                if (File.Exists(scopeBackup))
+                {
+                    return await File.ReadAllBytesAsync(scopeBackup, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        if (inPlaceManifest.FullStatIndexBuilt && !inPlaceManifest.StatIndex.ContainsKey(normalized))
+        {
+            return null;
+        }
+
+        string svnTarget = normalized.Contains('@') ? $"{normalized}@" : normalized;
+        CommandExecutionResult? catRes = await RunSvnSafeAsync(["cat", "-r", "BASE", svnTarget], cancellationToken).ConfigureAwait(false);
+        if (catRes is { Succeeded: true })
+        {
+            return Encoding.UTF8.GetBytes(catRes.StandardOutput);
+        }
+
+        return null;
+    }
+
+    private static bool HasParentTraversalSegment(string normalizedPath)
+    {
+        foreach (string seg in normalizedPath.Split('/'))
+        {
+            if (seg == "..")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

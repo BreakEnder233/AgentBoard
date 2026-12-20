@@ -19,6 +19,7 @@ public sealed class ParsedTestCaseResult
     public required long DurationMs { get; init; }
     public required string Outcome { get; init; }
     public string? ErrorSummary { get; init; }
+    public string? StackTrace { get; init; }
 }
 
 public sealed class ParsedTestReport

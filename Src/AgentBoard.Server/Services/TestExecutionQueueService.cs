@@ -22,7 +22,7 @@ namespace AgentBoard.Server.Services;
 /// 全局托管测试队列服务：统一限制并发测试任务槽位，支持合并队列高优先插队但不顶替正在运行的测试，
 /// 实时上报步骤进度并持久化测试并发时段，同时记录干净代码树的完整预设通过哈希供合并队列复用。
 /// </summary>
-public sealed class TestExecutionQueueService : ITestSlotCoordinator
+public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailureEvidenceProvider
 {
     private const string DEFAULT_FALLBACK_TEST_TARGET = ".";
     private const string DOTNET_EXECUTABLE = "dotnet";
@@ -44,6 +44,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     private readonly Dictionary<string, TestQueueEntry> _allRuns = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _completedOrder = [];
     private readonly Dictionary<(long TaskId, string PresetKey), VerifiedTreeRecord> _verifiedTrees = [];
+    private readonly Dictionary<long, TestFailureEvidence> _latestFailureEvidence = [];
 
     public TestExecutionQueueService(
         TaskBoardService boardService,
@@ -76,6 +77,16 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
     public void SetWorkflowTestCancelHandler(Action<long, string, string>? handler)
     {
         _workflowTestCancelHandler = handler;
+    }
+
+    public TestFailureEvidence? GetLatestFailureEvidence(long taskId)
+    {
+        lock (_syncRoot)
+        {
+            return _latestFailureEvidence.TryGetValue(taskId, out TestFailureEvidence? evidence)
+                ? evidence
+                : null;
+        }
     }
 
     public async Task<MergeConflictPrecheckResult> CheckMergeConflictsBeforeTestAsync(
@@ -227,6 +238,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         TaskItem task = detail.Task;
 
+        if (task.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
+        {
+            throw new InvalidOperationException($"工单 #{taskId} 已处于终态（{task.Status}），禁止提交托管测试。");
+        }
+
         if (!isWorkflowManaged && _boardService.WorkflowStateProbe?.IsWaitingVerify(task.Id) == true)
         {
             throw new InvalidOperationException($"工单 #{taskId} 当前处于工作流托管测试等待状态（WaitingVerify），禁止外部测试请求顶替或并发提交。");
@@ -293,7 +309,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             testTarget: normalizedTarget,
             stepsExpanded: stepsExpanded,
             stepLabelRules: effectiveConfig.StepLabelRules,
-            isWorkflowManaged: isWorkflowManaged)
+            isWorkflowManaged: isWorkflowManaged,
+            expectedBranchName: task.BranchName)
         {
             IsFastFilteredSlot = useFastFilteredSlot,
             IsFullSuiteRun = isFullSuiteRun ||
@@ -311,13 +328,22 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         List<TestQueueEntry> cancelledOld = [];
         lock (_syncRoot)
         {
+            TaskItem? latestTask = _boardService.GetTaskDetail(task.Id)?.Task;
+            if (latestTask is null || latestTask.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
+            {
+                entry.DisposeCancellation();
+                throw new InvalidOperationException($"工单 #{task.Id} 已处于终态（{latestTask?.Status.ToString() ?? "不存在"}），禁止提交托管测试。");
+            }
+
             if (!isWorkflowManaged && _boardService.WorkflowStateProbe?.IsWaitingVerify(task.Id) == true)
             {
+                entry.DisposeCancellation();
                 throw new InvalidOperationException($"工单 #{task.Id} 当前处于工作流托管测试等待状态（WaitingVerify），禁止外部测试请求顶替或并发提交。");
             }
 
             if (!isWorkflowManaged && _queued.Any(e => e.TaskId == task.Id && e.IsWorkflowManaged))
             {
+                entry.DisposeCancellation();
                 throw new InvalidOperationException($"工单 #{task.Id} 已有工作流托管验证测试在排队中，禁止外部测试请求顶替。");
             }
 
@@ -330,6 +356,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                     _queued.RemoveAt(i);
                     TryDeletePersistedQueuedRun(existing.RunId);
                     existing.MarkCancelled($"已被工单 #{task.Id} 的新测试请求 {runId} 替代。");
+                    existing.DisposeCancellation();
                     RecordCompletedUnderLock(existing);
                     cancelledOld.Add(existing);
                 }
@@ -844,6 +871,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
             TryDeletePersistedQueuedRun(entry.RunId);
             entry.MarkCancelled(string.IsNullOrWhiteSpace(reason) ? "排队中的测试任务已被取消。" : reason.Trim());
+            entry.DisposeCancellation();
             RecordCompletedUnderLock(entry);
             cancelled = entry;
         }
@@ -869,6 +897,124 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
 
         return true;
+    }
+
+    public int CancelRunsForTask(long taskId, string? reason = null)
+    {
+        (int totalCancelled, _) = CancelRunsForTaskCore(taskId, reason);
+        return totalCancelled;
+    }
+
+    public async Task<int> CancelRunsForTaskAsync(
+        long taskId,
+        string? reason = null,
+        TimeSpan? waitRunningTimeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        (int totalCancelled, List<Task> runningTasks) = CancelRunsForTaskCore(taskId, reason);
+        if (runningTasks.Count == 0)
+        {
+            return totalCancelled;
+        }
+
+        TimeSpan timeout = waitRunningTimeout ?? TimeSpan.FromSeconds(10);
+        Task waitAll = Task.WhenAll(runningTasks);
+        try
+        {
+            if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            {
+                await waitAll.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await waitAll.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning(
+                "等待工单 #{TaskId} 运行中测试中止退出超时（>{TimeoutMs}ms），继续后续清理。",
+                taskId,
+                timeout.TotalMilliseconds);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // 运行任务以取消状态收尾，属于预期行为。
+        }
+
+        return totalCancelled;
+    }
+
+    private (int TotalCancelled, List<Task> RunningWaitTasks) CancelRunsForTaskCore(long taskId, string? reason)
+    {
+        string effectiveReason = string.IsNullOrWhiteSpace(reason)
+            ? $"工单 #{taskId} 的托管测试任务已被取消。"
+            : reason.Trim();
+        List<TestQueueEntry> cancelledQueued = [];
+        List<TestQueueEntry> runningToCancel = [];
+
+        lock (_syncRoot)
+        {
+            for (int i = _queued.Count - 1; i >= 0; i--)
+            {
+                TestQueueEntry queuedEntry = _queued[i];
+                if (queuedEntry.TaskId != taskId)
+                {
+                    continue;
+                }
+
+                _queued.RemoveAt(i);
+                if (!queuedEntry.IsExternalSlotLease)
+                {
+                    TryDeletePersistedQueuedRun(queuedEntry.RunId);
+                }
+
+                queuedEntry.MarkCancelled(effectiveReason);
+                queuedEntry.DisposeCancellation();
+                RecordCompletedUnderLock(queuedEntry);
+                cancelledQueued.Add(queuedEntry);
+            }
+
+            foreach (TestQueueEntry runningEntry in _running.Values)
+            {
+                if (runningEntry.TaskId != taskId || runningEntry.IsExternalSlotLease)
+                {
+                    continue;
+                }
+
+                runningEntry.RequestCancellation(effectiveReason);
+                runningToCancel.Add(runningEntry);
+            }
+
+            _latestFailureEvidence.Remove(taskId);
+        }
+
+        foreach (TestQueueEntry q in cancelledQueued)
+        {
+            TryRecordSpanCompleted(q.SpanRunId, Enum_TestRunStatus.Cancelled, q.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+            q.SlotGrantedTcs?.TrySetCanceled();
+            q.SignalCompleted();
+
+            if (q.IsWorkflowManaged || _boardService.WorkflowStateProbe?.IsWaitingVerify(q.TaskId) == true)
+            {
+                try
+                {
+                    _workflowTestCancelHandler?.Invoke(q.TaskId, q.RunId, effectiveReason);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "回调处理工作流托管测试取消事件失败（TaskId={TaskId}, RunId={RunId}）", q.TaskId, q.RunId);
+                }
+            }
+        }
+
+        if (cancelledQueued.Count > 0 || runningToCancel.Count > 0)
+        {
+            _notifier.NotifyChanged($"test_queue_cancelled:{taskId}");
+        }
+
+        List<Task> runningWaitTasks = runningToCancel.Select(e => (Task)e.CompletionTcs.Task).ToList();
+        return (cancelledQueued.Count + runningToCancel.Count, runningWaitTasks);
     }
 
     private int GetEffectiveMaxConcurrentTestRuns()
@@ -1382,6 +1528,23 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
             TestQueueEntry next = _queued[nextIndex];
             _queued.RemoveAt(nextIndex);
+
+            if (!next.IsExternalSlotLease && !TryValidateTaskLeaseSync(next, out _, out string? leaseReason))
+            {
+                TryDeletePersistedQueuedRun(next.RunId);
+                next.MarkCancelled(leaseReason!);
+                next.DisposeCancellation();
+                RecordCompletedUnderLock(next);
+                next.SignalCompleted();
+                TestQueueEntry stale = next;
+                _ = Task.Run(() =>
+                {
+                    TryRecordSpanCompleted(stale.SpanRunId, Enum_TestRunStatus.Cancelled, stale.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+                    _notifier.NotifyChanged($"test_queue_cancelled:{stale.TaskId}");
+                });
+                continue;
+            }
+
             next.MarkRunning();
             _running[next.RunId] = next;
             startedAny = true;
@@ -1642,16 +1805,31 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
     private async Task ExecuteManagedTestEntryAsync(TestQueueEntry entry)
     {
+        CancellationToken runToken = entry.GetRunCancellationToken();
+        if (entry.IsRunCancellationRequested || runToken.IsCancellationRequested)
+        {
+            CompleteCancelledManagedEntry(entry, entry.CancelReason ?? $"工单 #{entry.TaskId} 的托管测试已被取消。", logPath: null);
+            return;
+        }
+
+        (bool preLeaseValid, TaskItem? entryTask, string? preLeaseReason) =
+            await ValidateTaskLeaseAsync(entry, runToken).ConfigureAwait(false);
+        if (!preLeaseValid)
+        {
+            CompleteCancelledManagedEntry(entry, preLeaseReason ?? $"工单 #{entry.TaskId} 工作区租约失效，已取消残留测试。", logPath: null);
+            return;
+        }
+
         _notifier.NotifyChanged($"test_queue_started:{entry.TaskId}");
         StringBuilder fullLog = entry.LogBuffer;
 
-        TaskItem? entryTask = _boardService.GetTaskDetail(entry.TaskId)?.Task;
         HotReloadedVerifyConfigResult reloadResult = BoardConfigHotReloader.ResolveEffectiveVerifyConfig(_boardService.Config, entry.WorkingDirectory);
         BoardProjectConfig effectiveConfig = reloadResult.EffectiveConfig;
 
         List<TestRunStepResult> stepResults = entry.AccumulatedStepResults;
         List<ExpandedVerifyStep> runnerSteps = entry.Steps.Select(s => s.ToExpandedVerifyStep()).ToList();
         bool allSucceeded = true;
+        bool wasCancelled = false;
         string? failureMessage = null;
         bool profilingEnabled = effectiveConfig.EnableTestProfiling && (effectiveConfig.SmartTest?.Profiling?.Enabled ?? true);
 
@@ -1668,7 +1846,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
 
                 if (entry.Kind == Enum_TestRunKind.Preset)
                 {
-                    (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask).ConfigureAwait(false);
+                    (bool preClean, string? preCommitHash, string? preTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask, runToken).ConfigureAwait(false);
                     entry.PreClean = preClean;
                     entry.CommitHash = preCommitHash;
                     entry.TreeHash = preTreeHash;
@@ -1685,7 +1863,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                         entry.WorkingDirectory,
                         effectiveConfig,
                         _processRunner,
-                        CancellationToken.None,
+                        runToken,
                         _boardService.Runtime.EffectiveTestMaxCpuCores,
                         vcsProvider: _vcsProvider,
                         task: entryTask,
@@ -1737,7 +1915,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 EffectiveTestMaxCpuCores = _boardService.Runtime.EffectiveTestMaxCpuCores,
                 ResolveDynamicResourceBudget = () => ResolveDynamicResourceBudget(entry.TaskId, isMergeVerify: false),
                 ProcessRunner = _processRunner,
-                CancellationToken = CancellationToken.None,
+                CancellationToken = runToken,
                 FailFastInBatch = effectiveConfig.VerifyFailFastInBatch,
                 OutputSnippetMaxLength = STEP_SNIPPET_LIMIT,
                 ReportTempRootDirectory = reportTempRoot,
@@ -1789,12 +1967,35 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 failureMessage = outcome.FailureMessage;
             }
         }
+        catch (OperationCanceledException) when (runToken.IsCancellationRequested || entry.IsRunCancellationRequested)
+        {
+            wasCancelled = true;
+            failureMessage = entry.CancelReason ?? $"工单 #{entry.TaskId} 的托管测试任务在执行期间被取消。";
+            fullLog.AppendLine($"[Cancelled] {failureMessage}");
+        }
         catch (Exception ex)
         {
-            allSucceeded = false;
-            failureMessage = $"托管测试执行出现异常：{ex.Message}";
-            fullLog.AppendLine($"[Exception] {ex}");
-            _logger.LogError(ex, "托管测试 {RunId}（工单 #{TaskId}）执行异常", entry.RunId, entry.TaskId);
+            if (runToken.IsCancellationRequested || entry.IsRunCancellationRequested)
+            {
+                wasCancelled = true;
+                failureMessage = entry.CancelReason ?? $"工单 #{entry.TaskId} 的托管测试任务在执行期间被取消。";
+                fullLog.AppendLine($"[Cancelled] {failureMessage}");
+            }
+            else
+            {
+                allSucceeded = false;
+                failureMessage = $"托管测试执行出现异常：{ex.Message}";
+                fullLog.AppendLine($"[Exception] {ex}");
+                _logger.LogError(ex, "托管测试 {RunId}（工单 #{TaskId}）执行异常", entry.RunId, entry.TaskId);
+            }
+        }
+
+        if (wasCancelled || entry.IsRunCancellationRequested)
+        {
+            string cancelReason = entry.CancelReason ?? failureMessage ?? $"工单 #{entry.TaskId} 的托管测试任务已被取消。";
+            string? cancelLogPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+            CompleteCancelledManagedEntry(entry, cancelReason, cancelLogPath);
+            return;
         }
 
         bool reusableForMerge = false;
@@ -1802,7 +2003,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         string? verifiedCommitHash = null;
         if (allSucceeded && entry.Kind == Enum_TestRunKind.Preset && entry.PreClean && !string.IsNullOrWhiteSpace(entry.TreeHash))
         {
-            (bool postClean, string? postCommitHash, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask).ConfigureAwait(false);
+            (bool postClean, string? postCommitHash, string? postTreeHash) = await CaptureWorktreeTreeStateAsync(entry.WorkingDirectory, entryTask, runToken).ConfigureAwait(false);
             if (postClean && !string.IsNullOrWhiteSpace(postTreeHash))
             {
                 if (string.Equals(entry.TreeHash, postTreeHash, StringComparison.OrdinalIgnoreCase))
@@ -1817,7 +2018,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                              entry.WorkingDirectory,
                              entry.TreeHash,
                              postTreeHash,
-                             CancellationToken.None,
+                             runToken,
                              _boardService.Config.NonCodeDocPatterns,
                              ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds)).ConfigureAwait(false))
                 {
@@ -1843,7 +2044,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             fullBaselineCases,
             entry.WorkingDirectory,
             entryTask,
-            _vcsProvider).ConfigureAwait(false);
+            _vcsProvider,
+            runToken).ConfigureAwait(false);
         bool coverageDropTripped = dropEval.Tripped;
         if (dropEval.Tripped)
         {
@@ -1862,7 +2064,18 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             }
         }
 
-        if (_testProfiler is not null && profilingEnabled && stepResults.Count > 0)
+        // 第三层归属校验：写入已验证缓存或失败证据前再次核验工单非终态且租约未漂移
+        (bool postLeaseValid, _, string? postLeaseReason) =
+            await ValidateTaskLeaseAsync(entry, CancellationToken.None).ConfigureAwait(false);
+        if (!postLeaseValid)
+        {
+            reusableForMerge = false;
+            verifiedTreeHash = null;
+            verifiedCommitHash = null;
+            fullLog.AppendLine($"[LeaseDrift] {postLeaseReason}（禁止写入已验证代码树缓存与失败证据）");
+        }
+
+        if (_testProfiler is not null && profilingEnabled && stepResults.Count > 0 && postLeaseValid)
         {
             long totalWallMs = entry.StartedAtUtc.HasValue
                 ? Math.Max(1, (long)(DateTimeOffset.UtcNow - entry.StartedAtUtc.Value).TotalMilliseconds)
@@ -1908,7 +2121,25 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             }
         }
 
-        string? logPath = TryPersistLogFile(entry.RunId, fullLog.ToString());
+        string fullLogText = fullLog.ToString();
+        TestFailureEvidence? capturedFailureEvidence = null;
+        if (!allSucceeded && postLeaseValid)
+        {
+            IReadOnlyList<string> discoveredRoots = SmartTestPresetResolver.DiscoverTestProjectRoots(
+                entry.WorkingDirectory,
+                effectiveConfig.SmartTest);
+            capturedFailureEvidence = TestFailureEvidenceExtractor.Extract(
+                entry.RunId,
+                entry.TaskId,
+                entry.TreeHash,
+                entry.WorkingDirectory,
+                _boardService.Config.RepositoryRoot,
+                stepResults,
+                fullLogText,
+                discoveredRoots);
+        }
+
+        string? logPath = TryPersistLogFile(entry.RunId, fullLogText);
         string summary = allSucceeded
             ? (reusableForMerge
                 ? $"全部 {stepResults.Count} 步验证通过（代码树干净，合并队列变基无代码文件冲突时将直接复用本次结果）。"
@@ -1925,21 +2156,130 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
             entry.MarkCompleted(finalStatus, summary, allSucceeded ? null : failureMessage, reusableForMerge);
             endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
 
-            if (reusableForMerge && !string.IsNullOrWhiteSpace(verifiedTreeHash))
+            if (postLeaseValid)
             {
-                string presetKey = NormalizePresetKey(entry.VerifyPreset);
-                DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
-                _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc);
-                TryPersistVerifiedTree(entry.TaskId, presetKey, verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc);
+                if (allSucceeded)
+                {
+                    _latestFailureEvidence.Remove(entry.TaskId);
+                    if (reusableForMerge && !string.IsNullOrWhiteSpace(verifiedTreeHash))
+                    {
+                        string presetKey = NormalizePresetKey(entry.VerifyPreset);
+                        DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
+                        _verifiedTrees[(entry.TaskId, presetKey)] = new VerifiedTreeRecord(verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc);
+                        TryPersistVerifiedTree(entry.TaskId, presetKey, verifiedTreeHash, verifiedCommitHash, entry.RunId, verifiedAtUtc);
+                    }
+                }
+                else if (capturedFailureEvidence is not null)
+                {
+                    _latestFailureEvidence[entry.TaskId] = capturedFailureEvidence;
+                }
             }
 
             RecordCompletedUnderLock(entry);
             PumpQueueUnderLock();
         }
 
+        entry.DisposeCancellation();
         TryRecordSpanCompleted(entry.SpanRunId, finalStatus, endedAtUtc);
         entry.SignalCompleted();
         _notifier.NotifyChanged($"test_queue_completed:{entry.TaskId}");
+    }
+
+    private void CompleteCancelledManagedEntry(TestQueueEntry entry, string reason, string? logPath)
+    {
+        DateTimeOffset endedAtUtc;
+        lock (_syncRoot)
+        {
+            _running.Remove(entry.RunId);
+            if (!string.IsNullOrWhiteSpace(logPath))
+            {
+                entry.LogFilePath = logPath;
+            }
+            entry.StepResults = [.. entry.AccumulatedStepResults];
+            entry.MarkCancelled(reason);
+            endedAtUtc = entry.CompletedAtUtc ?? DateTimeOffset.UtcNow;
+            RecordCompletedUnderLock(entry);
+            PumpQueueUnderLock();
+        }
+
+        entry.DisposeCancellation();
+        TryRecordSpanCompleted(entry.SpanRunId, Enum_TestRunStatus.Cancelled, endedAtUtc);
+        entry.SignalCompleted();
+        _notifier.NotifyChanged($"test_queue_cancelled:{entry.TaskId}");
+    }
+
+    private bool TryValidateTaskLeaseSync(TestQueueEntry entry, out TaskItem? task, out string? mismatchReason)
+    {
+        task = _boardService.GetTaskDetail(entry.TaskId)?.Task;
+        if (task is null)
+        {
+            mismatchReason = $"工单 #{entry.TaskId} 已不存在，取消残留托管测试。";
+            return false;
+        }
+
+        if (task.IsArchived || task.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
+        {
+            mismatchReason = $"工单 #{entry.TaskId} 已处于终态（{task.Status}），取消残留托管测试。";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(task.WorktreePath) ||
+            !Directory.Exists(entry.WorkingDirectory) ||
+            !string.Equals(
+                NormalizeDirectoryPath(task.WorktreePath),
+                NormalizeDirectoryPath(entry.WorkingDirectory),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            mismatchReason = $"工单 #{entry.TaskId} 绑定工作区已变更或已释放，取消残留托管测试。";
+            return false;
+        }
+
+        bool isGitMode = _vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit;
+        if (isGitMode &&
+            !string.IsNullOrWhiteSpace(entry.ExpectedBranchName) &&
+            !string.Equals(task.BranchName?.Trim(), entry.ExpectedBranchName, StringComparison.OrdinalIgnoreCase))
+        {
+            mismatchReason = $"工单 #{entry.TaskId} 绑定分支已变更（预期 {entry.ExpectedBranchName}，实际 {task.BranchName ?? "-"}），取消残留托管测试。";
+            return false;
+        }
+
+        mismatchReason = null;
+        return true;
+    }
+
+    private async Task<(bool Valid, TaskItem? Task, string? Reason)> ValidateTaskLeaseAsync(
+        TestQueueEntry entry,
+        CancellationToken cancellationToken)
+    {
+        if (!TryValidateTaskLeaseSync(entry, out TaskItem? task, out string? syncReason))
+        {
+            return (false, task, syncReason);
+        }
+
+        if (_vcsProvider is not null)
+        {
+            bool hasActive;
+            try
+            {
+                hasActive = await _vcsProvider.HasActiveWorkspaceAsync(task!, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return (false, task, entry.CancelReason ?? $"工单 #{entry.TaskId} 托管测试已被取消。");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "校验工单 #{TaskId} 活动工作区租约失败", entry.TaskId);
+                hasActive = false;
+            }
+
+            if (!hasActive)
+            {
+                return (false, task, $"工单 #{entry.TaskId} 已不再持有有效工作区租约（VCS 校验未通过），取消残留托管测试。");
+            }
+        }
+
+        return (true, task, null);
     }
 
     private void YieldEntryAtStepBoundary(TestQueueEntry entry, int nextStepIndex, int totalSteps)
@@ -2029,15 +2369,22 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
         }
     }
 
-    private async Task<(bool IsClean, string? CommitHash, string? TreeHash)> CaptureWorktreeTreeStateAsync(string worktreePath, TaskItem? task = null)
+    private async Task<(bool IsClean, string? CommitHash, string? TreeHash)> CaptureWorktreeTreeStateAsync(
+        string worktreePath,
+        TaskItem? task = null,
+        CancellationToken cancellationToken = default)
     {
         if (_vcsProvider is not null && (!_vcsProvider.Capabilities.SupportsLocalCommit || _vcsProvider.Capabilities.UsesInPlaceWorkspace))
         {
             try
             {
                 TaskItem targetTask = task ?? new TaskItem { WorktreePath = worktreePath };
-                VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(targetTask, CancellationToken.None).ConfigureAwait(false);
+                VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(targetTask, cancellationToken).ConfigureAwait(false);
                 return (snap.IsClean, snap.CommitOrRevision, snap.Fingerprint);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {
@@ -2053,7 +2400,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 ["status", "--porcelain"],
                 worktreePath,
                 gitTimeout,
-                CancellationToken.None).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(false);
 
             bool clean = statusRes.Succeeded && string.IsNullOrWhiteSpace(statusRes.StandardOutput);
 
@@ -2062,18 +2409,22 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                 ["rev-parse", "HEAD"],
                 worktreePath,
                 gitTimeout,
-                CancellationToken.None).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(false);
 
             CommandExecutionResult treeRes = await _processRunner.RunAsync(
                 GitConsts.GIT_EXECUTABLE,
                 ["rev-parse", "HEAD^{tree}"],
                 worktreePath,
                 gitTimeout,
-                CancellationToken.None).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(false);
 
             string? commitHash = headRes.Succeeded ? headRes.StandardOutput.Trim() : null;
             string? treeHash = treeRes.Succeeded ? treeRes.StandardOutput.Trim() : null;
             return (clean, commitHash, treeHash);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -2399,7 +2750,8 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator
                             persisted.EnqueuedAtUtc,
                             isExternalSlotLease: false,
                             testTarget: persisted.TestTarget,
-                            stepLabelRules: _boardService.Config.StepLabelRules)
+                            stepLabelRules: _boardService.Config.StepLabelRules,
+                            expectedBranchName: taskById.TryGetValue(persisted.TaskId, out TaskItem? restoredTask) ? restoredTask.BranchName : null)
                         {
                             IsFullSuiteRun = kind == Enum_TestRunKind.Preset &&
                                 !steps.Any(s => s.ShellCommand is not null && SmartTestStepExpander.IsSmartToken(s.ShellCommand)) &&

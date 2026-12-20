@@ -12,6 +12,9 @@ internal sealed class TestQueueEntry
     private int _yieldCount;
     private readonly List<TestRunStepResult> _stepResults = [];
     private readonly HashSet<int> _activeStepIndices = [];
+    private readonly Lock _cancellationLock = new();
+    private bool _cancellationDisposed;
+    private string? _cancelReason;
 
     public string RunId { get; }
     public long TaskId { get; }
@@ -21,6 +24,8 @@ internal sealed class TestQueueEntry
     public string? Filter { get; }
     public string? TestTarget { get; }
     public string WorkingDirectory { get; }
+    public string? ExpectedBranchName { get; }
+    public CancellationTokenSource RunCancellation { get; } = new();
     public int Priority { get; }
     public IReadOnlyList<TestRunStepSpec> Steps { get; private set; }
     public bool StepsExpanded { get; private set; }
@@ -86,7 +91,8 @@ internal sealed class TestQueueEntry
         string? testTarget = null,
         bool stepsExpanded = false,
         IReadOnlyList<StepLabelRule>? stepLabelRules = null,
-        bool isWorkflowManaged = false)
+        bool isWorkflowManaged = false,
+        string? expectedBranchName = null)
     {
         RunId = runId;
         SpanRunId = runId;
@@ -97,6 +103,7 @@ internal sealed class TestQueueEntry
         Filter = filter;
         TestTarget = testTarget;
         WorkingDirectory = workingDirectory;
+        ExpectedBranchName = string.IsNullOrWhiteSpace(expectedBranchName) ? null : expectedBranchName.Trim();
         Priority = priority;
         Steps = steps;
         StepsExpanded = stepsExpanded;
@@ -245,6 +252,88 @@ internal sealed class TestQueueEntry
         Summary = summary;
         ErrorMessage = errorMessage;
         ReusableForMerge = reusableForMerge;
+    }
+
+    public string? CancelReason
+    {
+        get
+        {
+            lock (_cancellationLock)
+            {
+                return _cancelReason;
+            }
+        }
+    }
+
+    public bool IsRunCancellationRequested
+    {
+        get
+        {
+            lock (_cancellationLock)
+            {
+                if (_cancellationDisposed)
+                {
+                    return !string.IsNullOrWhiteSpace(_cancelReason);
+                }
+
+                return RunCancellation.IsCancellationRequested;
+            }
+        }
+    }
+
+    public CancellationToken GetRunCancellationToken()
+    {
+        lock (_cancellationLock)
+        {
+            return _cancellationDisposed ? new CancellationToken(canceled: true) : RunCancellation.Token;
+        }
+    }
+
+    public void RequestCancellation(string? reason = null)
+    {
+        lock (_cancellationLock)
+        {
+            if (!string.IsNullOrWhiteSpace(reason) && string.IsNullOrWhiteSpace(_cancelReason))
+            {
+                _cancelReason = reason.Trim();
+            }
+
+            if (_cancellationDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                if (!RunCancellation.IsCancellationRequested)
+                {
+                    RunCancellation.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    public void DisposeCancellation()
+    {
+        lock (_cancellationLock)
+        {
+            if (_cancellationDisposed)
+            {
+                return;
+            }
+
+            _cancellationDisposed = true;
+            try
+            {
+                RunCancellation.Dispose();
+            }
+            catch
+            {
+            }
+        }
     }
 
     public void SignalCompleted()

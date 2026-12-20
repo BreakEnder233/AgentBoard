@@ -1,3 +1,4 @@
+using System.Text;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -317,6 +318,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             {
                 return await File.ReadAllBytesAsync(localPath, cancellationToken).ConfigureAwait(false);
             }
+
+            // 任务已绑定有效工作区时，若工作区内文件不存在（例如已被删除），不得回退读取主仓残留副本。
+            return null;
         }
 
         string repoFile = Path.Combine(_config.RepositoryRoot, normalized.Replace('/', Path.DirectorySeparatorChar));
@@ -326,6 +330,60 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         return null;
+    }
+
+    public async Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string normalized = ScopePathMatcher.NormalizePath(relativePath);
+        if (string.IsNullOrEmpty(normalized) || HasParentTraversalSegment(normalized))
+        {
+            return null;
+        }
+
+        string? localBaseRef = await GitTaskChangedPathsCollector
+            .ResolveLocalBaseRefAsync(_processRunner, _config, task.BaseBranchOverride, cancellationToken)
+            .ConfigureAwait(false);
+        string? baseRef = !string.IsNullOrWhiteSpace(localBaseRef)
+            ? localBaseRef
+            : task.BaselineCommitHash?.Trim();
+        if (string.IsNullOrWhiteSpace(baseRef))
+        {
+            return null;
+        }
+
+        string workDir = !string.IsNullOrWhiteSpace(_config.RepositoryRoot) && Directory.Exists(_config.RepositoryRoot)
+            ? _config.RepositoryRoot
+            : (!string.IsNullOrWhiteSpace(task.WorktreePath) && Directory.Exists(task.WorktreePath)
+                ? task.WorktreePath
+                : string.Empty);
+        if (string.IsNullOrEmpty(workDir))
+        {
+            return null;
+        }
+
+        CommandExecutionResult showRes = await RunGitAsync(
+            ["-c", "core.quotepath=false", "show", $"{baseRef}:{normalized}"],
+            workDir,
+            cancellationToken).ConfigureAwait(false);
+        if (!showRes.Succeeded)
+        {
+            return null;
+        }
+
+        return Encoding.UTF8.GetBytes(showRes.StandardOutput);
+    }
+
+    private static bool HasParentTraversalSegment(string normalizedPath)
+    {
+        foreach (string seg in normalizedPath.Split('/'))
+        {
+            if (seg == "..")
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public Task<VcsApplyResult> ApplyToBaselineAsync(
