@@ -363,13 +363,38 @@ public static class BoardApiEndpoints
             await ExecuteSafeAsync(async () =>
             {
                 BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                bool ackMessages = request?.AcknowledgeMessages ?? false;
+                IReadOnlyList<TaskMessage> unackedInstructions = ctx.MessageService.GetUnackedInstructions(taskId);
+                if (unackedInstructions.Count > 0 && !ackMessages)
+                {
+                    ctx.MessageService.ConsumeUnreadMessages(taskId, markAcked: false);
+                    return Results.Ok(new
+                    {
+                        id = taskId,
+                        blockedByUnreadMessages = true,
+                        unreadInstructions = unackedInstructions,
+                        message = "检测到发给本工单的未确认紧急指令，已暂缓提交。请先阅读上述指令并确认是否需要调整；确认无误后带 acknowledgeMessages=true 再次提交。"
+                    });
+                }
+
+                if (ackMessages)
+                {
+                    ctx.MessageService.AcknowledgeMessages(taskId);
+                }
+
+                string? completionSummary = !string.IsNullOrWhiteSpace(request?.CompletionSummary)
+                    ? request.CompletionSummary
+                    : request?.Summary;
                 return Results.Ok(await ctx.Coordinator.SubmitTaskDeliverableAsync(
                     taskId,
-                    request?.CompletionSummary,
+                    completionSummary,
                     cancellationToken,
                     request?.WalkthroughDocPath,
                     request?.WalkthroughContent,
-                    request?.Unresolved).ConfigureAwait(false));
+                    request?.Unresolved,
+                    skipTestCheck: request?.SkipTestCheck ?? false,
+                    selfReviewSummary: request?.SelfReviewSummary,
+                    reviewFindings: request?.ReviewFindings).ConfigureAwait(false));
             }).ConfigureAwait(false));
 
         app.MapPost("/api/tasks/{taskId:long}/retry", async (

@@ -17,9 +17,6 @@ namespace AgentBoard.Server.Mcp;
 /// </summary>
 public sealed class MultiRepoMcpDispatcher
 {
-    private const string ENV_APP_HTML_PATH = "AGENTBOARD_APP_HTML";
-    private const string DEFAULT_APP_HTML_RELATIVE = "wwwroot/mcp-app.html";
-
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -36,10 +33,6 @@ public sealed class MultiRepoMcpDispatcher
     private readonly ServerLifecycleService? _lifecycleService;
     private readonly ISessionHibernateCoordinator? _hibernateCoordinator;
     private readonly ILogger<MultiRepoMcpDispatcher> _logger;
-    private readonly Lock _htmlCacheLock = new();
-    private string? _cachedHtmlPath;
-    private DateTime _cachedHtmlWriteUtc;
-    private string? _cachedHtmlContent;
 
     public MultiRepoMcpDispatcher(
         BoardRepositoryManager repoManager,
@@ -47,7 +40,6 @@ public sealed class MultiRepoMcpDispatcher
         UpdateService? updateService = null,
         ServerLifecycleService? lifecycleService = null,
         SessionLocalWorkflowService? sessionLocalWorkflowService = null,
-        ITaskBoundWorkflowRunRouter? taskBoundWorkflowRunRouter = null,
         McpSessionStore? sessionStore = null,
         ISessionHibernateCoordinator? hibernateCoordinator = null)
     {
@@ -67,7 +59,6 @@ public sealed class MultiRepoMcpDispatcher
         _workflowHandler = new BoardMcpWorkflowHandler(
             repoManager,
             sessionLocalWorkflowService ?? repoManager.SessionLocalWorkflowService,
-            taskBoundWorkflowRunRouter,
             logger);
     }
 
@@ -264,7 +255,7 @@ public sealed class MultiRepoMcpDispatcher
                     throw new NoActiveRepositoryException($"找不到指定仓库 '{softRepoSelector}'（或该仓库目录不可用）。");
                 }
 
-                TaskFilterQuery? filter = ParseMcpFilter(args);
+                TaskFilterQuery filter = McpFilterArgParser.ParseOrDefault(args);
                 object payload = _repoManager.BuildBoardPayload(filter, softRepoSelector);
                 return WrapToolSuccess(payload);
             }
@@ -434,30 +425,11 @@ public sealed class MultiRepoMcpDispatcher
 
             BoardRepositoryContext targetContext = _repoManager.ResolveRequiredContext(strictRepoSelector);
             long? boundTaskId = ResolveBoundTaskId(args, targetContext, session, requestContext);
-            string? delegatedJson = await targetContext.McpDispatcher
-                .HandleJsonRpcAsync(root.GetRawText(), cancellationToken, boundTaskId)
+            IRepoMcpToolExecutor executor = targetContext.McpDispatcher;
+            McpToolExecutionResult execResult = await executor
+                .ExecuteToolAsync(toolName, args, new McpToolCallContext(boundTaskId), cancellationToken)
                 .ConfigureAwait(false);
-
-            if (string.IsNullOrWhiteSpace(delegatedJson))
-            {
-                return WrapToolSuccess(new { ok = true });
-            }
-
-            using JsonDocument delegatedDoc = JsonDocument.Parse(delegatedJson);
-            if (delegatedDoc.RootElement.TryGetProperty("result", out JsonElement delegatedResult))
-            {
-                return JsonSerializer.Deserialize<JsonElement>(delegatedResult.GetRawText());
-            }
-
-            if (delegatedDoc.RootElement.TryGetProperty("error", out JsonElement delegatedError))
-            {
-                string errMsg = delegatedError.TryGetProperty("message", out JsonElement msgEl)
-                    ? (msgEl.GetString() ?? "工具执行失败")
-                    : "工具执行失败";
-                return WrapToolError(errMsg);
-            }
-
-            return WrapToolSuccess(new { ok = true });
+            return execResult.ToProtocolResult();
         }
         catch (Exception ex)
         {
@@ -759,51 +731,6 @@ public sealed class MultiRepoMcpDispatcher
             ?? McpJsonArgReader.GetString(args, "worktreePath");
     }
 
-    private static TaskFilterQuery ParseMcpFilter(JsonElement args)
-    {
-        TaskFilterQuery filter = new();
-        if (args.ValueKind != JsonValueKind.Object)
-        {
-            return filter;
-        }
-
-        filter.ActiveOnly = McpJsonArgReader.GetBool(args, "activeOnly") ?? false;
-        filter.FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? true;
-        filter.IncludeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true;
-        filter.IncludeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false;
-        filter.ArchivedOnly = McpJsonArgReader.GetBool(args, "archivedOnly") ?? false;
-        filter.SearchText = McpJsonArgReader.GetString(args, "search");
-        filter.ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId");
-        filter.Limit = McpJsonArgReader.GetInt(args, "limit");
-        filter.Offset = McpJsonArgReader.GetInt(args, "offset");
-
-        string? rawStatus = McpJsonArgReader.GetString(args, "status");
-        if (!string.IsNullOrWhiteSpace(rawStatus) && Enum.TryParse(rawStatus, ignoreCase: true, out Enum_TaskStatus parsedStatus))
-        {
-            filter.Status = parsedStatus;
-        }
-
-        string? fromRaw = McpJsonArgReader.GetString(args, "fromUtc");
-        if (!string.IsNullOrWhiteSpace(fromRaw) && DateTimeOffset.TryParse(fromRaw, out DateTimeOffset fromUtc))
-        {
-            filter.FromUtc = fromUtc;
-        }
-
-        string? toRaw = McpJsonArgReader.GetString(args, "toUtc");
-        if (!string.IsNullOrWhiteSpace(toRaw) && DateTimeOffset.TryParse(toRaw, out DateTimeOffset toUtc))
-        {
-            filter.ToUtc = toUtc;
-        }
-
-        List<long> tagIds = McpJsonArgReader.GetLongList(args, "tagIds");
-        if (tagIds.Count > 0)
-        {
-            filter.TagIds = tagIds;
-        }
-
-        return filter;
-    }
-
     private (object Result, McpSessionState Session) HandleInitialize(
         JsonElement root,
         McpRequestContext? requestContext)
@@ -958,52 +885,10 @@ public sealed class MultiRepoMcpDispatcher
                 {
                     uri = ServerConsts.MCP_APP_RESOURCE_URI,
                     mimeType = ServerConsts.MCP_APP_MIME_TYPE,
-                    text = LoadMcpAppHtml()
+                    text = McpAppHtmlCache.Load(fallbackHtmlWhenMissing: true)
                 }
             }
         };
-    }
-
-    private string LoadMcpAppHtml()
-    {
-        string path = ResolveMcpAppHtmlPath();
-        if (!File.Exists(path))
-        {
-            return "<!doctype html><html lang='zh-CN'><body style='background:#0f172a;color:#e2e8f0;font-family:sans-serif;padding:24px'><h3>未找到 mcp-app.html</h3><p>请先运行 Install.ps1 或在 McpAppUi 目录执行 npm run build。</p></body></html>";
-        }
-
-        DateTime writeUtc = File.GetLastWriteTimeUtc(path);
-        lock (_htmlCacheLock)
-        {
-            if (string.Equals(_cachedHtmlPath, path, StringComparison.OrdinalIgnoreCase) &&
-                _cachedHtmlWriteUtc == writeUtc &&
-                _cachedHtmlContent is not null)
-            {
-                return _cachedHtmlContent;
-            }
-
-            _cachedHtmlContent = File.ReadAllText(path);
-            _cachedHtmlPath = path;
-            _cachedHtmlWriteUtc = writeUtc;
-            return _cachedHtmlContent;
-        }
-    }
-
-    private static string ResolveMcpAppHtmlPath()
-    {
-        string? envPath = Environment.GetEnvironmentVariable(ENV_APP_HTML_PATH);
-        if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
-        {
-            return Path.GetFullPath(envPath);
-        }
-
-        string outputCandidate = Path.Combine(AppContext.BaseDirectory, DEFAULT_APP_HTML_RELATIVE);
-        if (File.Exists(outputCandidate))
-        {
-            return outputCandidate;
-        }
-
-        return Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), DEFAULT_APP_HTML_RELATIVE));
     }
 
     private static object WrapToolSuccess(object payload)

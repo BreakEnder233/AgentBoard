@@ -12,19 +12,6 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Server.Mcp;
 
-/// <summary>
-/// Phase 2 预留：task_bound（wft_*）工作流运行态路由接口，供 MultiRepoMcpDispatcher 按 RunId 前缀分发。
-/// </summary>
-public interface ITaskBoundWorkflowRunRouter
-{
-    Task<object> HandleTaskBoundWorkflowRunAsync(
-        string action,
-        string runId,
-        JsonElement args,
-        BoardRepositoryContext? repoContext,
-        CancellationToken cancellationToken);
-}
-
 public sealed class WorkflowConflictException : InvalidOperationException
 {
     public string ExpectedSourceSha256 { get; }
@@ -53,18 +40,15 @@ public sealed class BoardMcpWorkflowHandler
 
     private readonly BoardRepositoryManager _repoManager;
     private readonly SessionLocalWorkflowService _sessionLocalService;
-    private readonly ITaskBoundWorkflowRunRouter? _taskBoundRouter;
     private readonly ILogger _logger;
 
     public BoardMcpWorkflowHandler(
         BoardRepositoryManager repoManager,
         SessionLocalWorkflowService sessionLocalService,
-        ITaskBoundWorkflowRunRouter? taskBoundRouter = null,
         ILogger? logger = null)
     {
         _repoManager = repoManager ?? throw new ArgumentNullException(nameof(repoManager));
         _sessionLocalService = sessionLocalService ?? throw new ArgumentNullException(nameof(sessionLocalService));
-        _taskBoundRouter = taskBoundRouter;
         _logger = logger ?? NullLogger.Instance;
     }
 
@@ -1551,14 +1535,6 @@ public sealed class BoardMcpWorkflowHandler
         string? repoSelector,
         CancellationToken cancellationToken)
     {
-        if (_taskBoundRouter is not null)
-        {
-            BoardRepositoryContext? explicitOrActive = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
-            return await _taskBoundRouter
-                .HandleTaskBoundWorkflowRunAsync(action, runId, args, explicitOrActive, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
         BoardRepositoryContext ctx = ResolveTaskBoundContext(runId, repoSelector);
         switch (action)
         {

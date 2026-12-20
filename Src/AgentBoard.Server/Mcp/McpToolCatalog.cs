@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBoard.Adapters.Constants;
@@ -5,9 +6,37 @@ using AgentBoard.Server.Constants;
 
 namespace AgentBoard.Server.Mcp;
 
+public sealed class McpToolSpec
+{
+    public required string Name { get; init; }
+    public required bool IsAppOnly { get; init; }
+    public required bool IsGlobalOnly { get; init; }
+    public required bool IsEager { get; init; }
+    public required bool IsWorker { get; init; }
+    public required int SchemaBytes { get; init; }
+    public required JsonElement Definition { get; init; }
+}
+
+public sealed record McpTieredSchemaBudgetSnapshot(
+    int TotalToolCount,
+    int ModelVisibleToolCount,
+    int AppOnlyToolCount,
+    int EagerToolCount,
+    int WorkerToolCount,
+    int MaxSingleToolBytes,
+    string LargestToolName,
+    int EagerSchemaBytes,
+    int ModelVisibleSchemaBytes,
+    int TotalSchemaBytes);
+
 public static class McpToolCatalog
 {
     public const string WORKFLOW_APPROVAL_TOOL_NAME = "board_workflow_approval";
+
+    public const int MAX_SINGLE_TOOL_SCHEMA_BYTES = 2_200;
+    public const int MAX_EAGER_TOOLS_SCHEMA_BYTES = 15_000;
+    public const int MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES = 24_000;
+    public const int MAX_TOTAL_TOOLS_SCHEMA_BYTES = 28_000;
 
     private static readonly HashSet<string> GlobalOnlyTools = new(StringComparer.Ordinal)
     {
@@ -59,106 +88,217 @@ public static class McpToolCatalog
         "board_workflow_run"
     };
 
+    private sealed class CatalogCache
+    {
+        public required IReadOnlyList<McpToolSpec> AllSpecs { get; init; }
+        public required IReadOnlyList<object> FullDefinitions { get; init; }
+        public required IReadOnlyList<object> WithoutApprovalDefinitions { get; init; }
+        public required IReadOnlyList<object> WorkerDefinitions { get; init; }
+        public required IReadOnlyList<string> ModelVisibleToolNames { get; init; }
+        public required IReadOnlyList<string> EagerModelVisibleToolNames { get; init; }
+        public required IReadOnlyList<string> WorkerProfileToolNames { get; init; }
+        public required IReadOnlyList<object> ResourceDefinitions { get; init; }
+        public required McpTieredSchemaBudgetSnapshot BudgetSnapshot { get; init; }
+    }
+
+    private static readonly Lazy<CatalogCache> Cache = new(BuildCatalogCache, LazyThreadSafetyMode.ExecutionAndPublication);
+
     public static IReadOnlyList<object> BuildToolDefinitions(
         bool includeMcpAppOnlyApproval = true,
         string? toolProfile = null)
     {
-        IReadOnlyList<object> raw = BuildRawToolDefinitions();
-        if (!includeMcpAppOnlyApproval)
-        {
-            raw = FilterOutWorkflowApproval(raw);
-        }
-
+        CatalogCache cache = Cache.Value;
         if (string.Equals(toolProfile?.Trim(), AdapterConsts.TOOL_PROFILE_WORKER, StringComparison.OrdinalIgnoreCase))
         {
-            raw = FilterToolsByAllowedSet(raw, WorkerProfileTools);
+            return cache.WorkerDefinitions;
         }
 
-        return AttachRepoIdSchemaProperty(raw);
-    }
-
-    private static IReadOnlyList<object> FilterOutWorkflowApproval(IReadOnlyList<object> rawTools)
-    {
-        List<object> filtered = new(rawTools.Count);
-        foreach (object tool in rawTools)
-        {
-            JsonNode? node = JsonSerializer.SerializeToNode(tool);
-            string? name = (node as JsonObject)?["name"]?.GetValue<string>();
-            if (string.Equals(name, WORKFLOW_APPROVAL_TOOL_NAME, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            filtered.Add(tool);
-        }
-
-        return filtered;
-    }
-
-    private static IReadOnlyList<object> FilterToolsByAllowedSet(
-        IReadOnlyList<object> rawTools,
-        HashSet<string> allowedNames)
-    {
-        List<object> filtered = new(Math.Min(rawTools.Count, allowedNames.Count));
-        foreach (object tool in rawTools)
-        {
-            JsonNode? node = JsonSerializer.SerializeToNode(tool);
-            string? name = (node as JsonObject)?["name"]?.GetValue<string>();
-            if (!string.IsNullOrWhiteSpace(name) && allowedNames.Contains(name))
-            {
-                filtered.Add(tool);
-            }
-        }
-
-        return filtered;
+        return includeMcpAppOnlyApproval
+            ? cache.FullDefinitions
+            : cache.WithoutApprovalDefinitions;
     }
 
     /// <summary>
     /// 返回所有对 AI 模型可见（非 app-only）的 MCP 工具名称列表。
     /// </summary>
-    public static IReadOnlyList<string> GetModelVisibleToolNames()
-    {
-        IReadOnlyList<object> rawTools = BuildRawToolDefinitions();
-        List<string> names = new(rawTools.Count);
-        foreach (object tool in rawTools)
-        {
-            JsonNode? node = JsonSerializer.SerializeToNode(tool);
-            if (node is not JsonObject obj)
-            {
-                continue;
-            }
-
-            string? name = obj["name"]?.GetValue<string>();
-            if (string.IsNullOrWhiteSpace(name) || IsAppOnlyTool(obj))
-            {
-                continue;
-            }
-
-            names.Add(name);
-        }
-
-        return names;
-    }
+    public static IReadOnlyList<string> GetModelVisibleToolNames() => Cache.Value.ModelVisibleToolNames;
 
     /// <summary>
     /// 返回高频核心 Eager 直载 MCP 工具名称列表（~20 个），供 Antigravity mcp_config.json 配置 eager=true 使用；
     /// 其余低频运维/管理工具继续在 tools/list 完整暴露，按需 Lazy 加载。
     /// </summary>
-    public static IReadOnlyList<string> GetEagerModelVisibleToolNames()
-    {
-        return GetModelVisibleToolNames()
-            .Where(EagerModelVisibleTools.Contains)
-            .ToList();
-    }
+    public static IReadOnlyList<string> GetEagerModelVisibleToolNames() => Cache.Value.EagerModelVisibleToolNames;
 
     /// <summary>
     /// 返回纯施工/复审子会话（toolProfile="worker"）暴露的精简核心工具名称列表（~12 个）。
     /// </summary>
-    public static IReadOnlyList<string> GetWorkerProfileToolNames()
+    public static IReadOnlyList<string> GetWorkerProfileToolNames() => Cache.Value.WorkerProfileToolNames;
+
+    /// <summary>
+    /// 返回预构建的强类型工具元数据列表（只读缓存）。
+    /// </summary>
+    public static IReadOnlyList<McpToolSpec> GetToolSpecs() => Cache.Value.AllSpecs;
+
+    /// <summary>
+    /// 返回四层（单工具 / Eager / 模型可见 / 全量）Schema 体积快照。
+    /// </summary>
+    public static McpTieredSchemaBudgetSnapshot GetSchemaBudgetSnapshot() => Cache.Value.BudgetSnapshot;
+
+    public static IReadOnlyList<object> BuildResourceDefinitions() => Cache.Value.ResourceDefinitions;
+
+    private static CatalogCache BuildCatalogCache()
     {
-        return GetModelVisibleToolNames()
-            .Where(WorkerProfileTools.Contains)
-            .ToList();
+        IReadOnlyList<object> rawTools = BuildRawToolDefinitions();
+        List<McpToolSpec> specs = new(rawTools.Count);
+        List<object> fullDefs = new(rawTools.Count);
+        List<object> withoutApprovalDefs = new(rawTools.Count);
+        List<object> workerDefs = new(WorkerProfileTools.Count);
+        List<string> modelVisibleNames = new(rawTools.Count);
+        List<string> eagerNames = new(EagerModelVisibleTools.Count);
+        List<string> workerNames = new(WorkerProfileTools.Count);
+
+        int maxSingleBytes = 0;
+        string largestToolName = string.Empty;
+        int eagerBytes = 0;
+        int modelVisibleBytes = 0;
+        int totalBytes = 0;
+        int appOnlyCount = 0;
+
+        foreach (object rawTool in rawTools)
+        {
+            if (JsonSerializer.SerializeToNode(rawTool) is not JsonObject obj)
+            {
+                throw new InvalidOperationException("MCP 工具定义序列化为 JsonObject 失败。");
+            }
+
+            string name = obj["name"]?.GetValue<string>()
+                ?? throw new InvalidOperationException("MCP 工具定义缺少 name 字段。");
+            string description = obj["description"]?.GetValue<string>() ?? string.Empty;
+            bool isGlobalOnly = GlobalOnlyTools.Contains(name);
+            bool isAppOnly = IsAppOnlyTool(obj);
+            bool isEager = !isAppOnly && EagerModelVisibleTools.Contains(name);
+            bool isWorker = !isAppOnly && WorkerProfileTools.Contains(name);
+
+            if (!isGlobalOnly && obj["inputSchema"] is JsonObject schema)
+            {
+                if (schema["properties"] is not JsonObject props)
+                {
+                    props = new JsonObject();
+                    schema["properties"] = props;
+                }
+
+                if (!props.ContainsKey("repoId"))
+                {
+                    props["repoId"] = new JsonObject
+                    {
+                        ["type"] = "string"
+                    };
+                }
+            }
+
+            JsonElement frozenDef = JsonSerializer.SerializeToElement(obj);
+            int schemaBytes = MeasureToolSchemaBytes(name, description, frozenDef.GetProperty("inputSchema"));
+
+            McpToolSpec spec = new()
+            {
+                Name = name,
+                IsAppOnly = isAppOnly,
+                IsGlobalOnly = isGlobalOnly,
+                IsEager = isEager,
+                IsWorker = isWorker,
+                SchemaBytes = schemaBytes,
+                Definition = frozenDef
+            };
+
+            specs.Add(spec);
+            object boxedDef = frozenDef;
+            fullDefs.Add(boxedDef);
+
+            if (!string.Equals(name, WORKFLOW_APPROVAL_TOOL_NAME, StringComparison.Ordinal))
+            {
+                withoutApprovalDefs.Add(boxedDef);
+            }
+
+            if (isWorker)
+            {
+                workerDefs.Add(boxedDef);
+                workerNames.Add(name);
+            }
+
+            if (isAppOnly)
+            {
+                appOnlyCount++;
+            }
+            else
+            {
+                modelVisibleNames.Add(name);
+                modelVisibleBytes += schemaBytes;
+                if (isEager)
+                {
+                    eagerNames.Add(name);
+                    eagerBytes += schemaBytes;
+                }
+            }
+
+            totalBytes += schemaBytes;
+            if (schemaBytes > maxSingleBytes)
+            {
+                maxSingleBytes = schemaBytes;
+                largestToolName = name;
+            }
+        }
+
+        IReadOnlyList<object> resources =
+        [
+            JsonSerializer.SerializeToElement(new
+            {
+                uri = ServerConsts.MCP_APP_RESOURCE_URI,
+                name = "AgentBoard",
+                description = "AgentBoard 任务编排看板交互界面",
+                mimeType = ServerConsts.MCP_APP_MIME_TYPE,
+                _meta = new Dictionary<string, object>
+                {
+                    ["ui"] = new Dictionary<string, object>
+                    {
+                        ["prefersBorder"] = false
+                    }
+                }
+            })
+        ];
+
+        return new CatalogCache
+        {
+            AllSpecs = specs.AsReadOnly(),
+            FullDefinitions = fullDefs.AsReadOnly(),
+            WithoutApprovalDefinitions = withoutApprovalDefs.AsReadOnly(),
+            WorkerDefinitions = workerDefs.AsReadOnly(),
+            ModelVisibleToolNames = modelVisibleNames.AsReadOnly(),
+            EagerModelVisibleToolNames = eagerNames.AsReadOnly(),
+            WorkerProfileToolNames = workerNames.AsReadOnly(),
+            ResourceDefinitions = resources,
+            BudgetSnapshot = new McpTieredSchemaBudgetSnapshot(
+                TotalToolCount: specs.Count,
+                ModelVisibleToolCount: modelVisibleNames.Count,
+                AppOnlyToolCount: appOnlyCount,
+                EagerToolCount: eagerNames.Count,
+                WorkerToolCount: workerNames.Count,
+                MaxSingleToolBytes: maxSingleBytes,
+                LargestToolName: largestToolName,
+                EagerSchemaBytes: eagerBytes,
+                ModelVisibleSchemaBytes: modelVisibleBytes,
+                TotalSchemaBytes: totalBytes)
+        };
+    }
+
+    internal static int MeasureToolSchemaBytes(string name, string description, JsonElement inputSchema)
+    {
+        string serialized = JsonSerializer.Serialize(new
+        {
+            name,
+            description,
+            parameters = inputSchema
+        });
+        return Encoding.UTF8.GetByteCount(serialized);
     }
 
     private static bool IsAppOnlyTool(JsonObject toolObject)
@@ -177,38 +317,6 @@ public static class McpToolCatalog
         }
 
         return false;
-    }
-
-    private static IReadOnlyList<object> AttachRepoIdSchemaProperty(IReadOnlyList<object> rawTools)
-    {
-        List<object> enriched = new(rawTools.Count);
-        foreach (object tool in rawTools)
-        {
-            JsonNode? node = JsonSerializer.SerializeToNode(tool);
-            if (node is JsonObject obj &&
-                obj["name"]?.GetValue<string>() is string toolName &&
-                !GlobalOnlyTools.Contains(toolName) &&
-                obj["inputSchema"] is JsonObject schema)
-            {
-                if (schema["properties"] is not JsonObject props)
-                {
-                    props = new JsonObject();
-                    schema["properties"] = props;
-                }
-
-                if (!props.ContainsKey("repoId"))
-                {
-                    props["repoId"] = new JsonObject
-                    {
-                        ["type"] = "string"
-                    };
-                }
-            }
-
-            enriched.Add(node ?? tool);
-        }
-
-        return enriched;
     }
 
     private static IReadOnlyList<object> BuildRawToolDefinitions()
@@ -243,14 +351,14 @@ public static class McpToolCatalog
             {
                 name = "open_agent_board",
                 title = "AgentBoard",
-                description = "打开 AgentBoard 看板。",
+                description = "打开AgentBoard看板",
                 inputSchema = new { type = "object", properties = new { } },
                 _meta = paneEntrypointMeta
             },
             new
             {
                 name = "board_get_snapshot",
-                description = "获取看板快照(UI)。",
+                description = "看板快照(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -270,7 +378,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_approve_plan",
-                description = "批准方案并开工(UI)。",
+                description = "批方案开工(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -289,7 +397,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_retry_task",
-                description = "重激活失败/撤销工单(UI)。",
+                description = "重激活工单(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -305,7 +413,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_start_task_now",
-                description = "立即启动排队工单(UI)。",
+                description = "立即启动工单(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -317,7 +425,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_requeue_task",
-                description = "重置运行中工单回排队(UI)。",
+                description = "重置工单回排队(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -333,7 +441,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_update_runtime",
-                description = "调整派发与并发设置(UI)。",
+                description = "调整并发设置(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -351,7 +459,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_worktrees",
-                description = "扫描或清理 Worktree(UI)。",
+                description = "清理Worktree(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -367,7 +475,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_fast_forward_main",
-                description = "快进重置本地 main(UI)。",
+                description = "快进重置main(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -381,7 +489,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_performance_plans",
-                description = "管理性能预设(UI)。",
+                description = "性能预设(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -427,7 +535,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_adapter",
-                description = "管理运行环境适配器。",
+                description = "管理适配器",
                 inputSchema = new
                 {
                     type = "object",
@@ -447,7 +555,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_antigravity",
-                description = "探活/配置 Antigravity(UI)。",
+                description = "配置Antigravity(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -465,7 +573,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_update",
-                description = "自动更新管理(UI)。",
+                description = "自动更新(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -481,7 +589,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_system",
-                description = "服务启停与全局休眠(UI)。",
+                description = "服务启停与休眠(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -500,7 +608,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_tasks",
-                description = "列出工单(activeOnly查冲突)。",
+                description = "列工单(activeOnly查冲突)",
                 inputSchema = new
                 {
                     type = "object",
@@ -525,7 +633,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_task",
-                description = "获取工单详情与未读消息。",
+                description = "工单详情与未读消息",
                 inputSchema = new
                 {
                     type = "object",
@@ -539,7 +647,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task",
-                description = "新建工单。",
+                description = "新建工单",
                 inputSchema = new
                 {
                     type = "object",
@@ -574,7 +682,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_create_task_batch",
-                description = "批量建单(父子/依赖/范围)。",
+                description = "批量建单(父子/依赖/范围)",
                 inputSchema = new
                 {
                     type = "object",
@@ -624,7 +732,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_attach_session",
-                description = "绑定会话为Running。",
+                description = "绑定会话为Running",
                 inputSchema = new
                 {
                     type = "object",
@@ -643,7 +751,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_update_task",
-                description = "更新未终结工单。",
+                description = "更新工单",
                 inputSchema = new
                 {
                     type = "object",
@@ -692,7 +800,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_complete_task",
-                description = "完成工单并解锁下游。",
+                description = "完成工单并解锁下游",
                 inputSchema = new
                 {
                     type = "object",
@@ -709,7 +817,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_bind_wait_session",
-                description = "登记会话待父单收尾。",
+                description = "登记会话待父单收尾",
                 inputSchema = new
                 {
                     type = "object",
@@ -726,7 +834,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_switch_to_new_session",
-                description = "工单改回新开会话启动。",
+                description = "改回新会话启动",
                 inputSchema = new
                 {
                     type = "object",
@@ -737,7 +845,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_publish_task",
-                description = "发布草稿工单。",
+                description = "发布草稿",
                 inputSchema = new
                 {
                     type = "object",
@@ -748,7 +856,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_cancel_task",
-                description = "撤销未完成工单并处理下游。",
+                description = "撤销工单并处理下游",
                 inputSchema = new
                 {
                     type = "object",
@@ -765,7 +873,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_plan",
-                description = "提交方案切PlanReady。",
+                description = "提交方案切PlanReady",
                 inputSchema = new
                 {
                     type = "object",
@@ -783,7 +891,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_start_implementation",
-                description = "方案获批后隔离工作区开工。",
+                description = "方案获批后开工",
                 inputSchema = new
                 {
                     type = "object",
@@ -799,7 +907,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_submit_for_merge",
-                description = "交卷送审/入合入队列。",
+                description = "交卷送审/入队",
                 inputSchema = new
                 {
                     type = "object",
@@ -821,7 +929,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_archive_task",
-                description = "归档/取消归档工单及会话。",
+                description = "归档/恢复工单及会话",
                 inputSchema = new
                 {
                     type = "object",
@@ -839,7 +947,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_report_blocked",
-                description = "暂停阻塞工单并通知人工。",
+                description = "上报阻塞并通知人工",
                 inputSchema = new
                 {
                     type = "object",
@@ -854,7 +962,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_tags",
-                description = "管理树形工单标签。",
+                description = "管理树形标签",
                 inputSchema = new
                 {
                     type = "object",
@@ -887,7 +995,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_models",
-                description = "查询/维护运行环境模型。",
+                description = "查询/维护模型",
                 inputSchema = new
                 {
                     type = "object",
@@ -904,7 +1012,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_wait_tasks",
-                description = "等待子单或消息(释放槽)。",
+                description = "等子单或消息(释放槽)",
                 inputSchema = new
                 {
                     type = "object",
@@ -921,7 +1029,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_inspect_task_commits",
-                description = "只读查看提交与改动统计。",
+                description = "只读查提交与改动统计",
                 inputSchema = new
                 {
                     type = "object",
@@ -937,7 +1045,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_send_message",
-                description = "向工单发消息或附件。",
+                description = "向工单发消息/附件",
                 inputSchema = new
                 {
                     type = "object",
@@ -958,7 +1066,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_attachments",
-                description = "管理工单存储文件与附件。",
+                description = "管理工单文件与附件",
                 inputSchema = new
                 {
                     type = "object",
@@ -995,7 +1103,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_list_messages",
-                description = "查看工单信箱消息。",
+                description = "查工单信箱消息",
                 inputSchema = new
                 {
                     type = "object",
@@ -1011,7 +1119,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_force_wake",
-                description = "唤醒等待中工单并拉取未读消息。",
+                description = "唤醒工单并拉未读消息",
                 inputSchema = new
                 {
                     type = "object",
@@ -1026,7 +1134,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_timeline",
-                description = "获取耗时与并行度曲线。",
+                description = "耗时与并行度曲线",
                 inputSchema = new
                 {
                     type = "object",
@@ -1043,7 +1151,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_schedules",
-                description = "管理定时工单。",
+                description = "管理定时工单",
                 inputSchema = new
                 {
                     type = "object",
@@ -1083,7 +1191,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_run_tests",
-                description = "提交托管测试。",
+                description = "提交托管测试",
                 inputSchema = new
                 {
                     type = "object",
@@ -1102,7 +1210,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_test_queue",
-                description = "测试队列与智能分片。",
+                description = "测试队列与智能分片",
                 inputSchema = new
                 {
                     type = "object",
@@ -1122,7 +1230,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_logs",
-                description = "查询服务端或测试日志。",
+                description = "查服务端/测试日志",
                 inputSchema = new
                 {
                     type = "object",
@@ -1144,7 +1252,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_governance",
-                description = "治理门禁与审阅记录。",
+                description = "治理门禁与审阅记录",
                 inputSchema = new
                 {
                     type = "object",
@@ -1181,7 +1289,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_get_progress",
-                description = "获取工单定长进度摘要。",
+                description = "工单定长进度摘要",
                 inputSchema = new
                 {
                     type = "object",
@@ -1195,7 +1303,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_repositories",
-                description = "管理本地仓库与用户配置。",
+                description = "管理仓库与用户配置",
                 inputSchema = new
                 {
                     type = "object",
@@ -1245,7 +1353,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_workflows",
-                description = "管理工作流/技能/演练。",
+                description = "管理工作流/技能/演练",
                 inputSchema = new
                 {
                     type = "object",
@@ -1273,7 +1381,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_workflow_run",
-                description = "运行/推进工作流。",
+                description = "运行/推进工作流",
                 inputSchema = new
                 {
                     type = "object",
@@ -1307,7 +1415,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_search_knowledge",
-                description = "检索/沉淀经验库。",
+                description = "检索/沉淀经验库",
                 inputSchema = new
                 {
                     type = "object",
@@ -1328,7 +1436,7 @@ public static class McpToolCatalog
             new
             {
                 name = WORKFLOW_APPROVAL_TOOL_NAME,
-                description = "工作流审批(UI)。",
+                description = "工作流审批(UI)",
                 inputSchema = new
                 {
                     type = "object",
@@ -1344,27 +1452,6 @@ public static class McpToolCatalog
                     }
                 },
                 _meta = appOnlyMeta
-            }
-        ];
-    }
-
-    public static IReadOnlyList<object> BuildResourceDefinitions()
-    {
-        return
-        [
-            new
-            {
-                uri = ServerConsts.MCP_APP_RESOURCE_URI,
-                name = "AgentBoard",
-                description = "AgentBoard 任务编排看板交互界面",
-                mimeType = ServerConsts.MCP_APP_MIME_TYPE,
-                _meta = new Dictionary<string, object>
-                {
-                    ["ui"] = new Dictionary<string, object>
-                    {
-                        ["prefersBorder"] = false
-                    }
-                }
             }
         ];
     }

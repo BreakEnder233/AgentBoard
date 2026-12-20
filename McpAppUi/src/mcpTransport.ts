@@ -1,5 +1,5 @@
 import { App } from '@modelcontextprotocol/ext-apps';
-import type { BoardTransport } from './transport';
+import type { BoardTransport, SubmitForMergeOptions } from './transport';
 import type {
   AdapterModelOption,
   AdapterModelsRefreshResult,
@@ -244,11 +244,22 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool('board_approve_plan', { taskId, launchNewSession });
   }
 
-  submitForMerge(taskId: number, summary: string, acknowledgeMessages = false): Promise<Record<string, unknown>> {
+  submitForMerge(
+    taskId: number,
+    summary: string,
+    acknowledgeMessages = false,
+    options?: SubmitForMergeOptions
+  ): Promise<Record<string, unknown>> {
     return this.callTool<Record<string, unknown>>('board_submit_for_merge', {
       taskId,
       summary,
-      acknowledgeMessages
+      acknowledgeMessages,
+      ...(options?.skipTestCheck !== undefined ? { skipTestCheck: options.skipTestCheck } : {}),
+      ...(options?.selfReviewSummary !== undefined ? { selfReviewSummary: options.selfReviewSummary } : {}),
+      ...(options?.reviewFindings !== undefined ? { reviewFindings: options.reviewFindings } : {}),
+      ...(options?.walkthroughDocPath !== undefined ? { walkthroughDocPath: options.walkthroughDocPath } : {}),
+      ...(options?.walkthroughContent !== undefined ? { walkthroughContent: options.walkthroughContent } : {}),
+      ...(options?.unresolved !== undefined ? { unresolved: options.unresolved } : {})
     });
   }
 

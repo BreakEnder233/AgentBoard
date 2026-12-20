@@ -11,7 +11,6 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
-using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
@@ -20,11 +19,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentBoard.Server.Mcp;
 
-public sealed class BoardMcpToolDispatcher
+public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 {
-    private const string ENV_APP_HTML_PATH = "AGENTBOARD_APP_HTML";
-    private const string DEFAULT_APP_HTML_RELATIVE = "wwwroot/mcp-app.html";
-
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -56,10 +52,6 @@ public sealed class BoardMcpToolDispatcher
     private readonly RepoKnowledgeService? _knowledgeService;
     private readonly ParentIndependentAuditService? _parentAuditService;
     private readonly ILogger<BoardMcpToolDispatcher> _logger;
-    private readonly Lock _htmlCacheLock = new();
-    private string? _cachedHtmlPath;
-    private DateTime _cachedHtmlWriteUtc;
-    private string? _cachedHtmlContent;
 
     public BoardMcpToolDispatcher(
         TaskBoardService boardService,
@@ -196,7 +188,7 @@ public sealed class BoardMcpToolDispatcher
             throw new KeyNotFoundException($"找不到 MCP 资源：{uri}");
         }
 
-        string html = LoadMcpAppHtml();
+        string html = McpAppHtmlCache.Load(fallbackHtmlWhenMissing: false);
         return new
         {
             contents = new[]
@@ -218,58 +210,25 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private string LoadMcpAppHtml()
-    {
-        string targetPath = ResolveMcpAppHtmlPath();
-        DateTime writeUtc = File.GetLastWriteTimeUtc(targetPath);
-
-        lock (_htmlCacheLock)
-        {
-            if (_cachedHtmlContent is not null &&
-                string.Equals(_cachedHtmlPath, targetPath, StringComparison.OrdinalIgnoreCase) &&
-                _cachedHtmlWriteUtc == writeUtc)
-            {
-                return _cachedHtmlContent;
-            }
-        }
-
-        string html = File.ReadAllText(targetPath);
-        lock (_htmlCacheLock)
-        {
-            _cachedHtmlPath = targetPath;
-            _cachedHtmlWriteUtc = writeUtc;
-            _cachedHtmlContent = html;
-        }
-        return html;
-    }
-
-    private static string ResolveMcpAppHtmlPath()
-    {
-        string? envOverride = Environment.GetEnvironmentVariable(ENV_APP_HTML_PATH);
-        if (!string.IsNullOrWhiteSpace(envOverride) && File.Exists(envOverride))
-        {
-            return envOverride;
-        }
-
-        string outputPath = Path.Combine(AppContext.BaseDirectory, DEFAULT_APP_HTML_RELATIVE);
-        if (File.Exists(outputPath))
-        {
-            return outputPath;
-        }
-
-        string cwdPath = Path.Combine(Directory.GetCurrentDirectory(), DEFAULT_APP_HTML_RELATIVE);
-        if (File.Exists(cwdPath))
-        {
-            return cwdPath;
-        }
-
-        throw new FileNotFoundException($"未找到 MCP App 前端单文件：{outputPath}");
-    }
-
     private async Task<object> DispatchToolCallAsync(JsonElement paramsEl, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
         string toolName = McpJsonArgReader.GetString(paramsEl, "name") ?? throw new ArgumentException("缺少工具名 name。");
         JsonElement args = paramsEl.TryGetProperty("arguments", out JsonElement a) ? a : default;
+        McpToolExecutionResult result = await ExecuteToolAsync(
+            toolName,
+            args,
+            new McpToolCallContext(defaultTaskId),
+            cancellationToken).ConfigureAwait(false);
+        return result.ToProtocolResult();
+    }
+
+    public async Task<McpToolExecutionResult> ExecuteToolAsync(
+        string toolName,
+        JsonElement args,
+        McpToolCallContext context,
+        CancellationToken cancellationToken)
+    {
+        long? defaultTaskId = context.DefaultTaskId;
         Stopwatch sw = Stopwatch.StartNew();
 
         try
@@ -294,7 +253,6 @@ public sealed class BoardMcpToolDispatcher
                 "board_create_task_batch" => HandleCreateTaskBatch(args),
                 "board_attach_session" => await HandleAttachSessionAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_task" => HandleUpdateTask(args),
-                "board_update_task_batch" => HandleUpdateTaskBatch(args),
                 "board_complete_task" => await HandleCompleteTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_bind_wait_session" => HandleBindWaitSession(args),
                 "board_switch_to_new_session" => HandleSwitchToNewSession(args),
@@ -334,34 +292,26 @@ public sealed class BoardMcpToolDispatcher
                 ? BuildBoardSummaryText()
                 : JsonSerializer.Serialize(payload, string.Equals(toolName, "board_get_progress", StringComparison.Ordinal) ? BoardJsonOptions.McpCompact : JsonOptions);
 
-            return new
-            {
-                content = new[] { new { type = "text", text = textContent } },
-                structuredContent = payload,
-                isError = false
-            };
+            return new McpToolExecutionResult(textContent, payload, IsError: false);
         }
         catch (GovernanceGateException gex)
         {
             sw.Stop();
             _logger.LogWarning("MCP 工具 {ToolName} 被治理门禁拦截：{Code} - {Message}", toolName, gex.Code, gex.Message);
             object errorPayload = gex.ToPayload();
-            return new
-            {
-                content = new[] { new { type = "text", text = JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact) } },
-                structuredContent = errorPayload,
-                isError = true
-            };
+            return new McpToolExecutionResult(
+                JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
+                errorPayload,
+                IsError: true);
         }
         catch (Exception ex)
         {
             sw.Stop();
             _logger.LogWarning(ex, "MCP 工具 {ToolName} 调用失败（耗时 {ElapsedMs}ms）：{Message}", toolName, sw.ElapsedMilliseconds, ex.Message);
-            return new
-            {
-                content = new[] { new { type = "text", text = $"调用 {toolName} 失败：{ex.Message}" } },
-                isError = true
-            };
+            return new McpToolExecutionResult(
+                $"调用 {toolName} 失败：{ex.Message}",
+                StructuredContent: null,
+                IsError: true);
         }
     }
 
@@ -418,7 +368,7 @@ public sealed class BoardMcpToolDispatcher
 
     private object BuildBoardSnapshotPayload(JsonElement args)
     {
-        TaskFilterQuery? filter = ParseFilterFromArgs(args);
+        TaskFilterQuery? filter = McpFilterArgParser.ParseOrNull(args);
         return _payloadBuilder.Build(filter);
     }
 
@@ -500,7 +450,7 @@ public sealed class BoardMcpToolDispatcher
 
     private object HandleListTasks(JsonElement args)
     {
-        TaskFilterQuery filter = ParseFilterFromArgs(args) ?? new TaskFilterQuery();
+        TaskFilterQuery filter = McpFilterArgParser.ParseOrDefault(args);
         int totalCount = _boardService.CountMatchingTasks(filter);
         IReadOnlyList<TaskItem> tasks = _boardService.ListTasks(filter);
         return new
@@ -1322,20 +1272,13 @@ public sealed class BoardMcpToolDispatcher
                         Directory.Exists(t.WorktreePath))
                     {
                         IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetEvidenceBackedTestRepairApprovedPaths(t.Id);
-                        VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcs && approvedExcludedExemptions.Count > 0
-                            ? await gitVcs.PrepareCandidateAsync(
-                                t,
-                                commitSummary: null,
-                                allowedScopes: t.AllowedScopes,
-                                excludedScopes: t.ExcludedScopes,
-                                approvedExcludedExemptions: approvedExcludedExemptions,
-                                cancellationToken: cancellationToken).ConfigureAwait(false)
-                            : await _vcsProvider.PrepareCandidateAsync(
-                                t,
-                                commitSummary: null,
-                                allowedScopes: t.AllowedScopes,
-                                excludedScopes: t.ExcludedScopes,
-                                cancellationToken: cancellationToken).ConfigureAwait(false);
+                        VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
+                            t,
+                            commitSummary: null,
+                            allowedScopes: t.AllowedScopes,
+                            excludedScopes: t.ExcludedScopes,
+                            approvedExcludedExemptions: approvedExcludedExemptions.Count > 0 ? approvedExcludedExemptions : null,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
                         if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
                         {
                             _boardService.AppendTaskNotice(taskId, prepResult.Notice);
@@ -1720,43 +1663,6 @@ public sealed class BoardMcpToolDispatcher
             throw new InvalidOperationException(
                 $"[WORKFLOW_MANAGED_TASK] 工单 #{taskId} 正由活跃工作流运行 {task.WorkflowRunId} 编排，禁止 AI 直接调用旧生命周期工具 {toolName}；请通过 board_workflow_run(action=\"advance\") 推进。");
         }
-    }
-
-    private static TaskFilterQuery? ParseFilterFromArgs(JsonElement args)
-    {
-        if (args.ValueKind != JsonValueKind.Object)
-        {
-            return null;
-        }
-
-        TaskFilterQuery filter = new()
-        {
-            ActiveOnly = McpJsonArgReader.GetBool(args, "activeOnly") ?? false,
-            FromUtc = McpJsonArgReader.GetDateTimeOffset(args, "fromUtc"),
-            ToUtc = McpJsonArgReader.GetDateTimeOffset(args, "toUtc"),
-            FilterTerminalOnly = McpJsonArgReader.GetBool(args, "filterTerminalOnly") ?? true,
-            SearchText = McpJsonArgReader.GetString(args, "search"),
-            IncludeChildTags = McpJsonArgReader.GetBool(args, "includeChildTags") ?? true,
-            ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
-            IncludeArchived = McpJsonArgReader.GetBool(args, "includeArchived") ?? false,
-            ArchivedOnly = McpJsonArgReader.GetBool(args, "archivedOnly") ?? false,
-            Limit = McpJsonArgReader.GetInt(args, "limit"),
-            Offset = McpJsonArgReader.GetInt(args, "offset")
-        };
-
-        string? rawStatus = McpJsonArgReader.GetString(args, "status");
-        if (!string.IsNullOrWhiteSpace(rawStatus) && Enum.TryParse(rawStatus, ignoreCase: true, out Enum_TaskStatus parsedStatus))
-        {
-            filter.Status = parsedStatus;
-        }
-
-        List<long> tagIds = McpJsonArgReader.GetLongList(args, "tagIds");
-        if (tagIds.Count > 0)
-        {
-            filter.TagIds = tagIds;
-        }
-
-        return filter;
     }
 
     private static string SerializeResult(JsonElement idElement, object? result)

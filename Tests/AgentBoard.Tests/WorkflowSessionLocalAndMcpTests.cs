@@ -504,13 +504,12 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         }
     }
 
-    // 行为: MultiRepoMcpDispatcher 对 board_workflow_run 应支持零仓库、wfl_ 不随切仓漂移、AI start/cancel 限 session_local、以及 wft_ 预留路由接口
+    // 行为: MultiRepoMcpDispatcher 对 board_workflow_run 应支持零仓库、wfl_ 不随切仓漂移、AI start/cancel 限 session_local、以及 wft_ 直连 WorkflowCoordinator 路由
     [Fact]
     public async Task McpWorkflowRun_ZeroRepo_NoDriftAcrossRepoSwitch_AndWftRouterHook()
     {
         string userHome = Path.Combine(_tempRoot, "home-mcp-run");
-        StubTaskBoundWorkflowRouter stubWftRouter = new();
-        (BoardRepositoryManager manager, MultiRepoMcpDispatcher mcp) = CreateManagerAndDispatcher(userHome, stubWftRouter);
+        (BoardRepositoryManager manager, MultiRepoMcpDispatcher mcp) = CreateManagerAndDispatcher(userHome);
         manager.InitializeFromStartup(explicitRepoPath: null);
 
         // 1. 零仓库模式下启动 session_local 运行
@@ -562,17 +561,14 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         });
         Assert.Contains("SESSION_LOCAL_ONLY", cancelWftErr, StringComparison.Ordinal);
 
-        // 5. wft_ status / current_prompt / advance 走预留的 ITaskBoundWorkflowRunRouter 接口
-        JsonElement wftStatus = await CallToolExpectSuccessAsync(mcp, "board_workflow_run", new
+        // 5. wft_ status / current_prompt / advance 直连目标仓库 WorkflowCoordinator（不存在的运行返回明确未找到错误）
+        string wftMissingErr = await CallToolExpectErrorAsync(mcp, "board_workflow_run", new
         {
             action = "status",
             runId = "wft_01hzzzzzzzzzzzzzzzzzzzzzzz",
             repoId = repoB.Id
         });
-        Assert.True(wftStatus.GetProperty("routed").GetBoolean());
-        Assert.Equal("status", stubWftRouter.LastAction);
-        Assert.Equal("wft_01hzzzzzzzzzzzzzzzzzzzzzzz", stubWftRouter.LastRunId);
-        Assert.Equal(repoB.Id, stubWftRouter.LastRepoId);
+        Assert.Contains("wft_01hzzzzzzzzzzzzzzzzzzzzzzz", wftMissingErr, StringComparison.Ordinal);
 
         // 6. 取消 wfl_ 运行成功
         JsonElement cancelled = await CallToolExpectSuccessAsync(mcp, "board_workflow_run", new
@@ -882,8 +878,7 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
     }
 
     private static (BoardRepositoryManager Manager, MultiRepoMcpDispatcher Dispatcher) CreateManagerAndDispatcher(
-        string userHome,
-        ITaskBoundWorkflowRunRouter? wftRouter = null)
+        string userHome)
     {
         UserBoardConfigStore userConfigStore = new(userHome);
         BoardChangeNotifier notifier = new();
@@ -892,8 +887,7 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         BoardRepositoryManager manager = new(userConfigStore, notifier, registry, new ProcessRunner(), logStore, NullLoggerFactory.Instance);
         MultiRepoMcpDispatcher mcp = new(
             manager,
-            NullLogger<MultiRepoMcpDispatcher>.Instance,
-            taskBoundWorkflowRunRouter: wftRouter);
+            NullLogger<MultiRepoMcpDispatcher>.Instance);
         return (manager, mcp);
     }
 
@@ -938,26 +932,6 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         JsonElement result = doc.RootElement.GetProperty("result");
         Assert.True(result.GetProperty("isError").GetBoolean(), $"工具 {toolName} 预期失败但返回成功：{result.GetRawText()}");
         return result.GetProperty("content")[0].GetProperty("text").GetString() ?? string.Empty;
-    }
-
-    private sealed class StubTaskBoundWorkflowRouter : ITaskBoundWorkflowRunRouter
-    {
-        public string? LastAction { get; private set; }
-        public string? LastRunId { get; private set; }
-        public string? LastRepoId { get; private set; }
-
-        public Task<object> HandleTaskBoundWorkflowRunAsync(
-            string action,
-            string runId,
-            JsonElement args,
-            BoardRepositoryContext? repoContext,
-            CancellationToken cancellationToken)
-        {
-            LastAction = action;
-            LastRunId = runId;
-            LastRepoId = repoContext?.RepoId;
-            return Task.FromResult<object>(new { routed = true, action, runId, repoId = repoContext?.RepoId });
-        }
     }
 
     private sealed class StubHarnessAdapter : IHarnessAdapter

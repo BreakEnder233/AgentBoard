@@ -65,6 +65,7 @@ export interface DetailDrawerContext {
   allTasksById: Map<number, TaskItem>;
   activeMerge?: ActiveMergeStatus | null;
   mergeQueueEntry?: MergeQueueEntrySnapshot;
+  hibernateActive?: boolean;
 }
 
 // 缓存同一工单的提交检查结果、折叠状态、工作流运行快照与消息待发附件队列，避免 4 秒轮询刷没用户输入。
@@ -324,7 +325,7 @@ function updateDynamicSlots(
   if (t.status === 'Queued') {
     const unmetDeps = prerequisites.filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
     const depBlocked = unmetDeps.length > 0;
-    const hibernateBlocked = Boolean(snapshot.hibernateActive);
+    const hibernateBlocked = Boolean(ctx.hibernateActive);
     const tip = hibernateBlocked
       ? '当前仓库处于休眠冻结中，请先在顶栏点击「恢复全部」后再启动工单'
       : depBlocked

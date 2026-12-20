@@ -61,6 +61,15 @@ import type {
   WorkflowValidatePayload
 } from './types';
 
+export interface SubmitForMergeOptions {
+  skipTestCheck?: boolean;
+  selfReviewSummary?: string;
+  reviewFindings?: string[];
+  walkthroughDocPath?: string;
+  walkthroughContent?: string;
+  unresolved?: string[];
+}
+
 export interface BoardTransport {
   readonly mode: 'web' | 'mcp';
   connect(onInitialPayload: (payload: BoardPayload) => void, onLiveChange: () => void, onStatusText: (text: string) => void): Promise<void>;
@@ -74,7 +83,12 @@ export interface BoardTransport {
   publishTask(taskId: number): Promise<unknown>;
   switchToNewSession(taskId: number): Promise<unknown>;
   approvePlan(taskId: number, launchNewSession: boolean): Promise<unknown>;
-  submitForMerge(taskId: number, summary: string, acknowledgeMessages?: boolean): Promise<Record<string, unknown>>;
+  submitForMerge(
+    taskId: number,
+    summary: string,
+    acknowledgeMessages?: boolean,
+    options?: SubmitForMergeOptions
+  ): Promise<Record<string, unknown>>;
   completeTask(taskId: number, summary: string): Promise<unknown>;
   recordParentAudit(
     taskId: number,
@@ -348,10 +362,24 @@ export class WebBoardTransport implements BoardTransport {
     });
   }
 
-  submitForMerge(taskId: number, summary: string): Promise<Record<string, unknown>> {
+  submitForMerge(
+    taskId: number,
+    summary: string,
+    acknowledgeMessages = false,
+    options?: SubmitForMergeOptions
+  ): Promise<Record<string, unknown>> {
     return apiJson<Record<string, unknown>>(`/api/tasks/${taskId}/submit-merge`, {
       method: 'POST',
-      body: JSON.stringify({ completionSummary: summary })
+      body: JSON.stringify({
+        completionSummary: summary,
+        acknowledgeMessages,
+        ...(options?.skipTestCheck !== undefined ? { skipTestCheck: options.skipTestCheck } : {}),
+        ...(options?.selfReviewSummary !== undefined ? { selfReviewSummary: options.selfReviewSummary } : {}),
+        ...(options?.reviewFindings !== undefined ? { reviewFindings: options.reviewFindings } : {}),
+        ...(options?.walkthroughDocPath !== undefined ? { walkthroughDocPath: options.walkthroughDocPath } : {}),
+        ...(options?.walkthroughContent !== undefined ? { walkthroughContent: options.walkthroughContent } : {}),
+        ...(options?.unresolved !== undefined ? { unresolved: options.unresolved } : {})
+      })
     });
   }
 

@@ -2155,7 +2155,22 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
         url = `${serverUrl}/api/tasks/${input.taskId}/submit-merge`;
         method = "POST";
-        body = JSON.stringify({ completionSummary: input.summary?.trim() || "手动送入交付队列" });
+        const submitPayload: Record<string, unknown> = {
+          completionSummary: input.summary?.trim() || "手动送入交付队列",
+        };
+        if (typeof input.acknowledgeMessages === "boolean") {
+          submitPayload.acknowledgeMessages = input.acknowledgeMessages;
+        }
+        if (typeof input.skipTestCheck === "boolean") {
+          submitPayload.skipTestCheck = input.skipTestCheck;
+        }
+        if (input.selfReviewSummary?.trim()) {
+          submitPayload.selfReviewSummary = input.selfReviewSummary.trim();
+        }
+        if (Array.isArray(input.reviewFindings)) {
+          submitPayload.reviewFindings = input.reviewFindings;
+        }
+        body = JSON.stringify(submitPayload);
         defaultOkMessage = `工单 #${input.taskId} 已送入交付队列。`;
         break;
       }
@@ -2597,6 +2612,13 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
           resumeReport,
         };
       }
+    }
+
+    if (parsed && (parsed.blockedByUnreadMessages === true || parsed.blockedByMissingTestVerification === true)) {
+      const blockedMsg = typeof parsed.message === "string" && parsed.message.trim().length > 0
+        ? parsed.message
+        : "提交被门禁拦截，请先确认未读紧急指令或完成托管测试验证。";
+      return { ok: false, message: blockedMsg };
     }
 
     if (parsed && typeof parsed.message === "string" && parsed.message.trim().length > 0) {

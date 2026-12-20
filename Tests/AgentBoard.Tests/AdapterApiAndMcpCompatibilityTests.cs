@@ -214,10 +214,16 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
     {
         IReadOnlyList<object> definitions = McpToolCatalog.BuildToolDefinitions();
         using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(definitions));
+        HashSet<string> eagerSet = new(McpToolCatalog.GetEagerModelVisibleToolNames(), StringComparer.Ordinal);
+        HashSet<string> modelVisibleSet = new(McpToolCatalog.GetModelVisibleToolNames(), StringComparer.Ordinal);
 
         int totalParameterSchemaBytes = 0;
+        int eagerSchemaBytes = 0;
+        int modelVisibleSchemaBytes = 0;
+        int toolCount = 0;
         foreach (JsonElement tool in doc.RootElement.EnumerateArray())
         {
+            toolCount++;
             string name = tool.GetProperty("name").GetString()!;
             string description = tool.GetProperty("description").GetString() ?? string.Empty;
             JsonElement inputSchema = tool.GetProperty("inputSchema");
@@ -230,12 +236,30 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
             });
             int bytes = Encoding.UTF8.GetByteCount(cachedToolJson);
             totalParameterSchemaBytes += bytes;
+            if (modelVisibleSet.Contains(name))
+            {
+                modelVisibleSchemaBytes += bytes;
+            }
+
+            if (eagerSet.Contains(name))
+            {
+                eagerSchemaBytes += bytes;
+            }
 
             Assert.True(
                 bytes <= 2200,
                 $"MCP 工具 {name} 的 schema 体积为 {bytes} bytes，超过 2200 bytes 安全阈值，可能被 Antigravity 静默丢弃。");
         }
 
+        Assert.Equal(50, toolCount);
+        Assert.Equal(37, modelVisibleSet.Count);
+        Assert.Equal(20, eagerSet.Count);
+        Assert.True(
+            eagerSchemaBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES,
+            $"Eager 20 个 MCP 工具 schema 总体积为 {eagerSchemaBytes} bytes，超过 {McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");
+        Assert.True(
+            modelVisibleSchemaBytes <= McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES,
+            $"模型可见 37 个 MCP 工具 schema 总体积为 {modelVisibleSchemaBytes} bytes，超过 {McpToolCatalog.MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");
         Assert.True(
             totalParameterSchemaBytes <= 28000,
             $"全部 MCP 工具 schema 总体积为 {totalParameterSchemaBytes} bytes，超过 28000 bytes 安全阈值。");

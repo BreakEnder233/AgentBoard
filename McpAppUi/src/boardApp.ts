@@ -98,6 +98,9 @@ export function mountBoardApp(transport: BoardTransport): void {
   const detailPayloadCache = new Map<number, TaskDetailPayload>();
   let detailRequestSeq = 0;
   let refreshInFlight = false;
+  let refreshPending = false;
+  let pendingSilent = true;
+  let pendingForceRender = false;
   let searchDebounceTimer: number | undefined;
   let lastBoardSignature = '';
   let lastTimelineSignature = '';
@@ -1932,7 +1935,8 @@ export function mountBoardApp(transport: BoardTransport): void {
         schedules: boardState?.snapshot?.scheduledTasks || [],
         allTasksById,
         activeMerge,
-        mergeQueueEntry
+        mergeQueueEntry,
+        hibernateActive: Boolean(boardState?.snapshot?.hibernateActive)
       }
     );
     tickLiveClock();
@@ -1993,8 +1997,13 @@ export function mountBoardApp(transport: BoardTransport): void {
   }
 
   async function refreshAll(silent = false, forceRender = false): Promise<void> {
-    if (refreshInFlight) return;
     if (silent && systemLifecycleMode === 'stopped') return;
+    if (refreshInFlight) {
+      refreshPending = true;
+      pendingForceRender = pendingForceRender || forceRender;
+      pendingSilent = pendingSilent && silent;
+      return;
+    }
     refreshInFlight = true;
     try {
       const boardParams = buildFilterParams(filterState, archivedSectionExpanded);
@@ -2053,6 +2062,16 @@ export function mountBoardApp(transport: BoardTransport): void {
       }
     } finally {
       refreshInFlight = false;
+      if (refreshPending) {
+        const nextSilent = pendingSilent;
+        const nextForceRender = pendingForceRender;
+        refreshPending = false;
+        pendingSilent = true;
+        pendingForceRender = false;
+        if (!(nextSilent && systemLifecycleMode === 'stopped')) {
+          void refreshAll(nextSilent, nextForceRender);
+        }
+      }
     }
   }
 

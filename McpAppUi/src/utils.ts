@@ -14,24 +14,6 @@ export function resolveDefaultAdapterName(state?: BoardPayload | null): string {
   return 'paseo';
 }
 
-export interface ColumnDef {
-  key: string;
-  title: string;
-  dotColor: string;
-  statuses: string[];
-  collapsible?: boolean;
-  columnClass?: string;
-}
-
-export const COLUMNS: ColumnDef[] = [
-  { key: 'failed', title: '需介入', dotColor: 'var(--err)', statuses: ['Failed'], columnClass: 'column-urgent' },
-  { key: 'plan_ready', title: '待批方案', dotColor: 'var(--warn)', statuses: ['PlanReady'], columnClass: 'column-plan' },
-  { key: 'active', title: '执行中', dotColor: 'var(--accent)', statuses: ['Planning', 'Running', 'Waiting'] },
-  { key: 'merge', title: '合并队列', dotColor: 'var(--cyan)', statuses: ['MergeQueued'] },
-  { key: 'backlog', title: '待派发', dotColor: '#8c97ad', statuses: ['Queued', 'Blocked', 'Draft'] },
-  { key: 'done', title: '已完成', dotColor: 'var(--ok)', statuses: ['Done', 'Cancelled'], collapsible: true }
-];
-
 export const STATUS_LABELS: Record<string, string> = {
   Draft: '草稿',
   Blocked: '等待前置',

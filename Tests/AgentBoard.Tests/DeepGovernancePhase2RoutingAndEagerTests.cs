@@ -625,10 +625,14 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         Assert.DoesNotContain("board_create_task_batch", returnedWorkerToolNames);
         Assert.DoesNotContain("open_agent_board", returnedWorkerToolNames);
 
-        // 校验 board_submit_for_merge 新增 selfReviewSummary / reviewFindings 且全量工具 schema 总体积仍 <= 28KB
+        // 校验 board_submit_for_merge 新增 selfReviewSummary / reviewFindings 且四层 schema 预算均在护栏内
         IReadOnlyList<object> fullDefs = McpToolCatalog.BuildToolDefinitions();
         using JsonDocument fullDoc = JsonDocument.Parse(JsonSerializer.Serialize(fullDefs));
+        HashSet<string> eagerSet = new(eagerTools, StringComparer.Ordinal);
+        HashSet<string> modelVisibleSet = new(allModelVisible, StringComparer.Ordinal);
         int totalSchemaBytes = 0;
+        int eagerSchemaBytes = 0;
+        int modelVisibleSchemaBytes = 0;
         bool verifiedSubmitProps = false;
         foreach (JsonElement tool in fullDoc.RootElement.EnumerateArray())
         {
@@ -637,6 +641,16 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             JsonElement inputSchema = tool.GetProperty("inputSchema");
             int bytes = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new { name, description, parameters = inputSchema }));
             totalSchemaBytes += bytes;
+            if (modelVisibleSet.Contains(name))
+            {
+                modelVisibleSchemaBytes += bytes;
+            }
+
+            if (eagerSet.Contains(name))
+            {
+                eagerSchemaBytes += bytes;
+            }
+
             Assert.True(bytes <= 2200, $"工具 {name} schema 超过 2200 bytes：{bytes}");
 
             if (name == "board_submit_for_merge")
@@ -649,6 +663,9 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         }
 
         Assert.True(verifiedSubmitProps);
+        Assert.Equal(37, allModelVisible.Count);
+        Assert.True(eagerSchemaBytes <= 15000, $"Eager 20 工具 MCP schema 总体积 {eagerSchemaBytes} bytes 超过 15000 bytes 分层预算防线");
+        Assert.True(modelVisibleSchemaBytes <= 24000, $"模型可见 37 工具 MCP schema 总体积 {modelVisibleSchemaBytes} bytes 超过 24000 bytes 分层预算防线");
         Assert.True(totalSchemaBytes <= 28000, $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线");
     }
 
