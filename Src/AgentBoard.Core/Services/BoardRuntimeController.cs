@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -7,10 +8,22 @@ namespace AgentBoard.Core.Services;
 
 public sealed class BoardRuntimeController
 {
+    public const string RUNTIME_STATE_FILE_NAME = "runtime-state.json";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
     private readonly BoardProjectConfig _config;
     private readonly BoardChangeNotifier _notifier;
+    private readonly string? _stateFilePath;
     private readonly Lock _lock = new();
     private bool _dispatchPaused;
+    private bool _hasPersistedDispatchPaused;
+    private bool _persistedDispatchPaused;
+    private Action<BoardRuntimeController>? _manualRuntimeSettingsReconciler;
     private bool _queuesPaused;
     private long? _activeMergeTaskId;
     private long? _mergeLockTaskId;
@@ -23,16 +36,36 @@ public sealed class BoardRuntimeController
     private readonly HashSet<long> _staleSessionTaskIds = [];
     private readonly Dictionary<long, SessionActivityStatus> _sessionActivities = [];
 
-    public BoardRuntimeController(BoardProjectConfig config, BoardChangeNotifier notifier)
+    public BoardRuntimeController(
+        BoardProjectConfig config,
+        BoardChangeNotifier notifier,
+        string? stateFilePath = null)
     {
         _config = config;
         _notifier = notifier;
+        _stateFilePath = string.IsNullOrWhiteSpace(stateFilePath) ? null : stateFilePath;
         _effectiveMaxConcurrency = Math.Max(1, config.MaxConcurrency);
         _effectiveMaxConcurrentTestRuns = Math.Clamp(
             config.MaxConcurrentTestRuns,
             BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS,
             BoardCoreConsts.MAX_CONCURRENT_TEST_RUNS);
         _effectiveTestMaxCpuCores = NormalizeTestMaxCpuCores(config.TestMaxCpuCores);
+
+        PersistedRuntimeState? persisted = LoadPersistedState(_stateFilePath);
+        if (persisted?.DispatchPaused is bool savedDispatchPaused)
+        {
+            _dispatchPaused = savedDispatchPaused;
+            _hasPersistedDispatchPaused = true;
+            _persistedDispatchPaused = savedDispatchPaused;
+        }
+    }
+
+    public void SetManualRuntimeSettingsReconciler(Action<BoardRuntimeController>? reconciler)
+    {
+        lock (_lock)
+        {
+            _manualRuntimeSettingsReconciler = reconciler;
+        }
     }
 
     public bool DispatchPaused
@@ -259,7 +292,58 @@ public sealed class BoardRuntimeController
         bool? clearMergeLock = null,
         long? mergeLockTaskId = null)
     {
+        ApplyRuntimeSettingsInternal(
+            dispatchPaused,
+            maxConcurrency,
+            maxConcurrentTestRuns,
+            queuesPaused,
+            testMaxCpuCores,
+            clearMergeLock,
+            mergeLockTaskId,
+            persistDispatchPaused: true,
+            reconcileWithPerformancePlan: true);
+    }
+
+    /// <summary>
+    /// 由性能计划应用或静默回放运行期参数：不触发人工修改与性能预设的对账脱钩。
+    /// </summary>
+    public void ApplyPresetRuntimeSettings(
+        bool? dispatchPaused,
+        int? maxConcurrency,
+        int? maxConcurrentTestRuns,
+        int? testMaxCpuCores,
+        bool persistDispatchPaused)
+    {
+        ApplyRuntimeSettingsInternal(
+            dispatchPaused,
+            maxConcurrency,
+            maxConcurrentTestRuns,
+            queuesPaused: null,
+            testMaxCpuCores,
+            clearMergeLock: null,
+            mergeLockTaskId: null,
+            persistDispatchPaused: persistDispatchPaused,
+            reconcileWithPerformancePlan: false);
+    }
+
+    private void ApplyRuntimeSettingsInternal(
+        bool? dispatchPaused,
+        int? maxConcurrency,
+        int? maxConcurrentTestRuns,
+        bool? queuesPaused,
+        int? testMaxCpuCores,
+        bool? clearMergeLock,
+        long? mergeLockTaskId,
+        bool persistDispatchPaused,
+        bool reconcileWithPerformancePlan)
+    {
         bool changed = false;
+        Action<BoardRuntimeController>? reconciler = null;
+        bool touchedPresetControlledField = dispatchPaused.HasValue
+            || maxConcurrency.HasValue
+            || maxConcurrentTestRuns.HasValue
+            || testMaxCpuCores.HasValue;
+
         lock (_lock)
         {
             if (dispatchPaused.HasValue && _dispatchPaused != dispatchPaused.Value)
@@ -321,15 +405,30 @@ public sealed class BoardRuntimeController
                     changed = true;
                 }
             }
+
+            if (persistDispatchPaused &&
+                dispatchPaused.HasValue &&
+                !string.IsNullOrWhiteSpace(_stateFilePath) &&
+                (!_hasPersistedDispatchPaused || _persistedDispatchPaused != _dispatchPaused))
+            {
+                SavePersistedDispatchPausedLocked(_dispatchPaused);
+            }
+
+            if (reconcileWithPerformancePlan && touchedPresetControlledField)
+            {
+                reconciler = _manualRuntimeSettingsReconciler;
+            }
         }
 
         if (changed)
         {
             _notifier.NotifyChanged("runtime_settings_updated");
         }
+
+        reconciler?.Invoke(this);
     }
 
-    private static int NormalizeTestMaxCpuCores(int requested)
+    public static int NormalizeTestMaxCpuCores(int requested)
     {
         int total = Math.Max(1, Environment.ProcessorCount);
         if (requested <= 0 || requested >= total)
@@ -338,6 +437,67 @@ public sealed class BoardRuntimeController
         }
 
         return Math.Clamp(requested, 1, Math.Min(63, total - 1));
+    }
+
+    private static PersistedRuntimeState? LoadPersistedState(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(path);
+            return JsonSerializer.Deserialize<PersistedRuntimeState>(json, JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void SavePersistedDispatchPausedLocked(bool dispatchPaused)
+    {
+        if (string.IsNullOrWhiteSpace(_stateFilePath))
+        {
+            return;
+        }
+
+        string? dir = Path.GetDirectoryName(_stateFilePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        PersistedRuntimeState state = new()
+        {
+            DispatchPaused = dispatchPaused,
+            UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
+        string tmpPath = $"{_stateFilePath}.{Guid.NewGuid():N}.tmp";
+        string json = JsonSerializer.Serialize(state, JsonOptions);
+        try
+        {
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, _stateFilePath, overwrite: true);
+            _hasPersistedDispatchPaused = true;
+            _persistedDispatchPaused = dispatchPaused;
+        }
+        finally
+        {
+            if (File.Exists(tmpPath))
+            {
+                try
+                {
+                    File.Delete(tmpPath);
+                }
+                catch
+                {
+                    // 忽略临时文件清理失败。
+                }
+            }
+        }
     }
 
     public void ReplaceStaleSessionTaskIds(IReadOnlyCollection<long> staleIds)

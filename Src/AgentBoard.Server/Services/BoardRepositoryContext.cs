@@ -49,7 +49,15 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         LogLevel minLogLevel = BoardLogStore.ParseMinLevel(config.LogMinLevel, LogLevel.Information);
         ILoggerFactory scopedLoggerFactory = new RepoScopedLoggerFactory(loggerFactory, LogStore, minLogLevel);
 
-        RuntimeController = new BoardRuntimeController(config, notifier);
+        string runtimeStatePath = Path.Combine(
+            config.ResolveDataDirectoryPath(),
+            BoardRuntimeController.RUNTIME_STATE_FILE_NAME);
+        RuntimeController = new BoardRuntimeController(config, notifier, runtimeStatePath);
+        if (performancePlanService is not null)
+        {
+            performancePlanService.ApplyActivePresetRuntimeTo(RuntimeController);
+            RuntimeController.SetManualRuntimeSettingsReconciler(r => performancePlanService.ReconcileActivePresetWithRuntime(r));
+        }
 
         SqliteTaskRepository taskRepo = new(databasePath);
         taskRepo.Initialize();
@@ -449,6 +457,7 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         }
 
         _disposed = true;
+        RuntimeController.SetManualRuntimeSettingsReconciler(null);
         GovernanceService.ParentEscalationRaised -= ParentEscalationCoordinator.OnParentEscalationRaised;
         MessageService.MessageSent -= ParentEscalationCoordinator.OnTaskMessageSent;
         using CancellationTokenSource stopCts = new(TimeSpan.FromSeconds(10));

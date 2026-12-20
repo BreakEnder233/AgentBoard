@@ -1,11 +1,15 @@
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Services;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Git.Services;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Text.Json;
 using Xunit;
 
@@ -210,6 +214,335 @@ public sealed class PerformancePlanAndManualStartTests : IDisposable
         Assert.Contains("\"board_start_task_now\"", json);
         Assert.Contains("\"board_fast_forward_main\"", json);
         Assert.Contains("\"board_manage_performance_plans\"", json);
+    }
+
+    // 行为: AgentBoard/启用暂停派发预设后服务端重启能静默回放 DispatchPaused 且不自动认领新工单
+    [Fact]
+    public async Task PausePreset_ReplaysOnRestart_SilentlyAndBlocksAutoClaim()
+    {
+        string storePath = Path.Combine(_tempDir, "plans-restart.json");
+        string repoRoot = Path.Combine(_tempDir, "repo-a");
+        string dataDir = Path.Combine(_tempDir, "data-a");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardChangeNotifier notifier1 = new();
+        FakeCpuController fakeCpu1 = new(100);
+        FakeNotificationSender fakeNotify1 = new();
+        BoardRepositoryContext? ctx1 = null;
+
+        PerformancePlanService planService1 = new(
+            storePath,
+            runtime: null,
+            notifier1,
+            fakeCpu1,
+            fakeNotify1,
+            runtimeControllersProvider: () => ctx1 is not null ? [ctx1.RuntimeController] : []);
+        planService1.ApplyRecommendedTemplate(replaceExisting: true);
+
+        ctx1 = CreateTestRepositoryContext("repo-a", repoRoot, dataDir, notifier1, planService1);
+        await using (ctx1)
+        {
+            PerformancePlanEventRecord applied = await planService1.ApplyPresetManuallyAsync(
+                "tpl-pause-ai",
+                sendSystemNotification: false,
+                CancellationToken.None);
+            Assert.True(applied.Succeeded);
+            Assert.True(ctx1.RuntimeController.DispatchPaused);
+            Assert.Equal("tpl-pause-ai", planService1.GetSnapshot().ActivePresetId);
+        }
+
+        string storeJsonBeforeRestart = File.ReadAllText(storePath);
+        DateTime storeMtimeBeforeRestart = File.GetLastWriteTimeUtc(storePath);
+
+        // 模拟服务端进程重启：全新加载 PerformancePlanService 与全新构造 BoardRepositoryContext
+        BoardChangeNotifier notifier2 = new();
+        FakeCpuController fakeCpu2 = new(100);
+        FakeNotificationSender fakeNotify2 = new();
+        PerformancePlanService planService2 = new(
+            storePath,
+            runtime: null,
+            notifier2,
+            fakeCpu2,
+            fakeNotify2);
+
+        await using BoardRepositoryContext ctx2 = CreateTestRepositoryContext("repo-a", repoRoot, dataDir, notifier2, planService2);
+
+        Assert.True(ctx2.RuntimeController.DispatchPaused);
+        Assert.True(ctx2.BoardService.GetBoardSnapshot().DispatchPaused);
+
+        // 静默回放不得新增 RecentEvents、不得发送通知、不得额外改写性能计划磁盘文件
+        PerformancePlanSnapshot snapshotAfterRestart = planService2.GetSnapshot();
+        Assert.Equal("tpl-pause-ai", snapshotAfterRestart.ActivePresetId);
+        Assert.Single(snapshotAfterRestart.RecentEvents);
+        Assert.Empty(fakeNotify2.SentMessages);
+        Assert.Equal(storeJsonBeforeRestart, File.ReadAllText(storePath));
+        Assert.Equal(storeMtimeBeforeRestart, File.GetLastWriteTimeUtc(storePath));
+
+        // 重启后新发布工单应停留在 Queued，自动调度不可认领
+        TaskItem created = ctx2.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "重启后发布的工单",
+            PublishImmediately = true
+        });
+        Assert.Equal(Enum_TaskStatus.Queued, created.Status);
+        Assert.Null(ctx2.BoardService.TryClaimNextQueuedTask());
+
+        // 显式人工点击立即启动仍可绕过 DispatchPaused 正常启动
+        TaskItem manualClaimed = ctx2.BoardService.ClaimSpecificQueuedTask(created.Id);
+        Assert.Equal(Enum_TaskStatus.Running, manualClaimed.Status);
+    }
+
+    // 行为: AgentBoard/启动后动态加载新仓库上下文会自动继承生效性能预设的暂停派发状态且不重复写历史记录
+    [Fact]
+    public async Task DynamicallyLoadedRepository_InheritsActivePausePresetSilently()
+    {
+        string storePath = Path.Combine(_tempDir, "plans-dynamic-repo.json");
+        string repoARoot = Path.Combine(_tempDir, "dyn-repo-a");
+        string repoAData = Path.Combine(_tempDir, "dyn-data-a");
+        string repoBRoot = Path.Combine(_tempDir, "dyn-repo-b");
+        string repoBData = Path.Combine(_tempDir, "dyn-data-b");
+        Directory.CreateDirectory(repoARoot);
+        Directory.CreateDirectory(repoAData);
+        Directory.CreateDirectory(repoBRoot);
+        Directory.CreateDirectory(repoBData);
+
+        BoardChangeNotifier notifier = new();
+        FakeCpuController fakeCpu = new(100);
+        FakeNotificationSender fakeNotify = new();
+        List<BoardRepositoryContext> loadedContexts = [];
+
+        PerformancePlanService planService = new(
+            storePath,
+            runtime: null,
+            notifier,
+            fakeCpu,
+            fakeNotify,
+            runtimeControllersProvider: () => loadedContexts.Select(c => c.RuntimeController));
+        planService.ApplyRecommendedTemplate(replaceExisting: true);
+
+        await using BoardRepositoryContext ctxA = CreateTestRepositoryContext("repo-a", repoARoot, repoAData, notifier, planService);
+        loadedContexts.Add(ctxA);
+
+        await planService.ApplyPresetManuallyAsync("tpl-pause-ai", sendSystemNotification: false, CancellationToken.None);
+        Assert.True(ctxA.RuntimeController.DispatchPaused);
+        Assert.Single(planService.GetSnapshot().RecentEvents);
+
+        // 运行期动态加载新仓库上下文 B
+        await using BoardRepositoryContext ctxB = CreateTestRepositoryContext("repo-b", repoBRoot, repoBData, notifier, planService);
+        loadedContexts.Add(ctxB);
+
+        Assert.True(ctxB.RuntimeController.DispatchPaused);
+        Assert.Single(planService.GetSnapshot().RecentEvents);
+        Assert.Empty(fakeNotify.SentMessages);
+        // 静默回放不得为新仓库凭空落盘 runtime-state.json
+        Assert.False(File.Exists(Path.Combine(repoBData, BoardRuntimeController.RUNTIME_STATE_FILE_NAME)));
+
+        // 新仓库中定时工单触发生成的新工单同样停留在 Queued，不会被自动认领
+        ScheduledTaskItem schedule = ctxB.ScheduledTaskService.CreateSchedule(new CreateScheduledTaskRequest
+        {
+            Name = "暂停期定时工单",
+            ScheduleKind = Enum_ScheduleKind.Interval,
+            IntervalMinutes = 60,
+            TaskTitleTemplate = "定时工单 #{run}",
+            TaskDescription = "测试暂停期不自动拉起",
+            PublishImmediately = true
+        });
+        ScheduleTriggerResult triggered = await ctxB.ScheduledTaskService.TriggerNowAsync(schedule.Id, cancellationToken: CancellationToken.None);
+        Assert.True(triggered.Created);
+        Assert.NotNull(triggered.CreatedTask);
+        Assert.Equal(Enum_TaskStatus.Queued, triggered.CreatedTask!.Status);
+        Assert.Null(ctxB.BoardService.TryClaimNextQueuedTask());
+    }
+
+    // 行为: AgentBoard/手动修改运行态与激活性能预设冲突时自动脱钩 ActivePresetId 并持久化手动暂停态
+    [Fact]
+    public async Task ManualRuntimeUpdate_ReconcilesConflictingPreset_AndPersistsAcrossRestart()
+    {
+        string storePath = Path.Combine(_tempDir, "plans-manual-reconcile.json");
+        string repoRoot = Path.Combine(_tempDir, "repo-manual");
+        string dataDir = Path.Combine(_tempDir, "data-manual");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardChangeNotifier notifier1 = new();
+        FakeCpuController fakeCpu1 = new(100);
+        FakeNotificationSender fakeNotify1 = new();
+        BoardRepositoryContext? ctx1 = null;
+
+        PerformancePlanService planService1 = new(
+            storePath,
+            runtime: null,
+            notifier1,
+            fakeCpu1,
+            fakeNotify1,
+            runtimeControllersProvider: () => ctx1 is not null ? [ctx1.RuntimeController] : []);
+        planService1.ApplyRecommendedTemplate(replaceExisting: true);
+
+        ctx1 = CreateTestRepositoryContext("repo-manual", repoRoot, dataDir, notifier1, planService1);
+        await using (ctx1)
+        {
+            await planService1.ApplyPresetManuallyAsync("tpl-pause-ai", sendSystemNotification: false, CancellationToken.None);
+            Assert.True(ctx1.RuntimeController.DispatchPaused);
+            Assert.Equal("tpl-pause-ai", planService1.GetSnapshot().ActivePresetId);
+
+            // 1) 修改预设未声明的字段（maxConcurrency）不冲突，保持 ActivePresetId
+            ctx1.RuntimeController.UpdateRuntimeSettings(dispatchPaused: null, maxConcurrency: 3);
+            Assert.Equal("tpl-pause-ai", planService1.GetSnapshot().ActivePresetId);
+
+            // 2) 手动恢复派发（dispatchPaused: false）与 tpl-pause-ai 冲突，自动脱钩 ActivePresetId 并持久化
+            ctx1.RuntimeController.UpdateRuntimeSettings(dispatchPaused: false, maxConcurrency: null);
+            Assert.False(ctx1.RuntimeController.DispatchPaused);
+            Assert.Null(planService1.GetSnapshot().ActivePresetId);
+        }
+
+        // 重启后保持未暂停，且 ActivePresetId 仍为空，新工单可被正常认领
+        BoardChangeNotifier notifier2 = new();
+        PerformancePlanService planService2 = new(
+            storePath,
+            runtime: null,
+            notifier2,
+            new FakeCpuController(100),
+            new FakeNotificationSender());
+
+        await using (BoardRepositoryContext ctx2 = CreateTestRepositoryContext("repo-manual", repoRoot, dataDir, notifier2, planService2))
+        {
+            Assert.False(ctx2.RuntimeController.DispatchPaused);
+            Assert.Null(planService2.GetSnapshot().ActivePresetId);
+
+            // 3) 通过 MCP board_update_runtime 手动开启 dispatchPaused: true 并持久化
+            string rpcReq = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 1,
+                method = "tools/call",
+                @params = new
+                {
+                    name = "board_update_runtime",
+                    arguments = new { dispatchPaused = true }
+                }
+            });
+            string? rpcResp = await ctx2.McpDispatcher.HandleJsonRpcAsync(rpcReq, CancellationToken.None);
+            Assert.NotNull(rpcResp);
+            Assert.True(ctx2.RuntimeController.DispatchPaused);
+        }
+
+        // 再次重启：手动设置的 dispatchPaused: true 必须保持生效
+        BoardChangeNotifier notifier3 = new();
+        PerformancePlanService planService3 = new(
+            storePath,
+            runtime: null,
+            notifier3,
+            new FakeCpuController(100),
+            new FakeNotificationSender());
+
+        await using BoardRepositoryContext ctx3 = CreateTestRepositoryContext("repo-manual", repoRoot, dataDir, notifier3, planService3);
+        Assert.True(ctx3.RuntimeController.DispatchPaused);
+        Assert.Null(planService3.GetSnapshot().ActivePresetId);
+        ctx3.BoardService.CreateTask(new CreateTaskRequest { Title = "手动暂停重启验证工单", PublishImmediately = true });
+        Assert.Null(ctx3.BoardService.TryClaimNextQueuedTask());
+    }
+
+    // 行为: AgentBoard/性能预设切换与手动修改遵循最后生效原则且兼容热更新运行态回放
+    [Fact]
+    public async Task LastEffectiveOperationWins_AndHotUpdateRuntimeReplayPreservesActivePreset()
+    {
+        string storePath = Path.Combine(_tempDir, "plans-precedence.json");
+        string repoRoot = Path.Combine(_tempDir, "repo-prec");
+        string dataDir = Path.Combine(_tempDir, "data-prec");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+
+        BoardChangeNotifier notifier1 = new();
+        BoardRepositoryContext? ctx1 = null;
+        PerformancePlanService planService1 = new(
+            storePath,
+            runtime: null,
+            notifier1,
+            new FakeCpuController(100),
+            new FakeNotificationSender(),
+            runtimeControllersProvider: () => ctx1 is not null ? [ctx1.RuntimeController] : []);
+        planService1.ApplyRecommendedTemplate(replaceExisting: true);
+
+        ctx1 = CreateTestRepositoryContext("repo-prec", repoRoot, dataDir, notifier1, planService1);
+        await using (ctx1)
+        {
+            // 先手动暂停
+            ctx1.RuntimeController.UpdateRuntimeSettings(dispatchPaused: true, maxConcurrency: null);
+            Assert.True(ctx1.RuntimeController.DispatchPaused);
+
+            // 再应用 tpl-day-full（DispatchPaused = false, TestMaxCpuCores = 12）：预设为最后一次生效操作，应覆盖手动暂停
+            await planService1.ApplyPresetManuallyAsync("tpl-day-full", sendSystemNotification: false, CancellationToken.None);
+            Assert.False(ctx1.RuntimeController.DispatchPaused);
+            Assert.Equal("tpl-day-full", planService1.GetSnapshot().ActivePresetId);
+
+            // 模拟 UpdateApplier.RestoreSavedRuntimesAsync 回放热更新前保存的运行态（包括归一化后的 TestMaxCpuCores）
+            bool savedDispatchPaused = ctx1.RuntimeController.DispatchPaused;
+            int savedMaxConcurrency = ctx1.RuntimeController.EffectiveMaxConcurrency;
+            int savedMaxTestRuns = ctx1.RuntimeController.EffectiveMaxConcurrentTestRuns;
+            int savedTestCores = ctx1.RuntimeController.EffectiveTestMaxCpuCores;
+
+            ctx1.RuntimeController.UpdateRuntimeSettings(
+                dispatchPaused: savedDispatchPaused,
+                maxConcurrency: savedMaxConcurrency,
+                maxConcurrentTestRuns: savedMaxTestRuns,
+                queuesPaused: false,
+                testMaxCpuCores: savedTestCores);
+
+            // 与 tpl-day-full 声明一致（考虑核数归一化），不得误清除 ActivePresetId
+            Assert.Equal("tpl-day-full", planService1.GetSnapshot().ActivePresetId);
+        }
+
+        // 重启后保持未暂停且激活预设仍为 tpl-day-full
+        BoardChangeNotifier notifier2 = new();
+        PerformancePlanService planService2 = new(
+            storePath,
+            runtime: null,
+            notifier2,
+            new FakeCpuController(100),
+            new FakeNotificationSender());
+        await using BoardRepositoryContext ctx2 = CreateTestRepositoryContext("repo-prec", repoRoot, dataDir, notifier2, planService2);
+
+        Assert.False(ctx2.RuntimeController.DispatchPaused);
+        Assert.Equal("tpl-day-full", planService2.GetSnapshot().ActivePresetId);
+        Assert.Equal(BoardRuntimeController.NormalizeTestMaxCpuCores(12), ctx2.RuntimeController.EffectiveTestMaxCpuCores);
+    }
+
+    private static BoardRepositoryContext CreateTestRepositoryContext(
+        string repoId,
+        string repoRoot,
+        string dataDir,
+        BoardChangeNotifier notifier,
+        PerformancePlanService? performancePlanService)
+    {
+        RegisteredRepositoryEntry entry = new()
+        {
+            Id = repoId,
+            Name = repoId,
+            Path = repoRoot
+        };
+        BoardProjectConfig config = new()
+        {
+            RepositoryId = repoId,
+            RepositoryName = repoId,
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            BaseBranch = "main",
+            VcsKind = Enum_VcsKind.Directory,
+            MaxConcurrency = 4,
+            MaxConcurrentTestRuns = 1,
+            TestMaxCpuCores = 0,
+            DefaultAdapter = "antigravity",
+            DefaultModel = "default"
+        };
+        return new BoardRepositoryContext(
+            entry,
+            config,
+            notifier,
+            new HarnessAdapterRegistry([]),
+            new ProcessRunner(),
+            performancePlanService,
+            NullLoggerFactory.Instance);
     }
 
     private sealed class FakeCpuController : ISystemCpuPerformanceController

@@ -98,7 +98,28 @@ public sealed class BoardRepositoryManager : IHostedService
 
     public void AttachPerformancePlanService(PerformancePlanService performancePlanService)
     {
-        _performancePlanService = performancePlanService;
+        List<BoardRepositoryContext> existingContexts;
+        lock (_syncRoot)
+        {
+            _performancePlanService = performancePlanService;
+            existingContexts = _contexts.Values.ToList();
+        }
+
+        bool appliedAny = false;
+        foreach (BoardRepositoryContext ctx in existingContexts)
+        {
+            if (performancePlanService.ApplyActivePresetRuntimeTo(ctx.RuntimeController))
+            {
+                appliedAny = true;
+            }
+
+            ctx.RuntimeController.SetManualRuntimeSettingsReconciler(r => performancePlanService.ReconcileActivePresetWithRuntime(r));
+        }
+
+        if (appliedAny)
+        {
+            NotifyAllTestQueuesConcurrencyChanged();
+        }
     }
 
     public void AttachSessionLocalWorkflowService(SessionLocalWorkflowService sessionLocalWorkflowService)

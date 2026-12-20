@@ -49,6 +49,100 @@ public sealed class PerformancePlanService
         _localNowProvider = localNowProvider ?? (() => DateTimeOffset.Now);
         _onTestConcurrencyChanged = onTestConcurrencyChanged;
         _data = LoadFromDisk(storePath);
+
+        if (_runtime is not null)
+        {
+            ApplyActivePresetRuntimeTo(_runtime);
+            _runtime.SetManualRuntimeSettingsReconciler(r => ReconcileActivePresetWithRuntime(r));
+        }
+    }
+
+    /// <summary>
+    /// 将当前持久化生效的性能预设运行期参数静默回放到目标仓库运行态控制器：
+    /// 不新增 RecentEvents、不弹系统通知、不触发多余磁盘写入。
+    /// </summary>
+    public bool ApplyActivePresetRuntimeTo(BoardRuntimeController runtime)
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+
+        PerformancePreset? activePreset;
+        lock (_lock)
+        {
+            if (string.IsNullOrWhiteSpace(_data.ActivePresetId))
+            {
+                return false;
+            }
+
+            PerformancePreset? found = _data.Presets.FirstOrDefault(p =>
+                string.Equals(p.Id, _data.ActivePresetId, StringComparison.Ordinal));
+            activePreset = found is not null ? ClonePreset(found) : null;
+        }
+
+        if (activePreset is null)
+        {
+            return false;
+        }
+
+        if (!activePreset.DispatchPaused.HasValue &&
+            !activePreset.MaxConcurrency.HasValue &&
+            !activePreset.MaxConcurrentTestRuns.HasValue &&
+            !activePreset.TestMaxCpuCores.HasValue)
+        {
+            return false;
+        }
+
+        runtime.ApplyPresetRuntimeSettings(
+            dispatchPaused: activePreset.DispatchPaused,
+            maxConcurrency: activePreset.MaxConcurrency,
+            maxConcurrentTestRuns: activePreset.MaxConcurrentTestRuns,
+            testMaxCpuCores: activePreset.TestMaxCpuCores,
+            persistDispatchPaused: false);
+        return true;
+    }
+
+    /// <summary>
+    /// 将当前激活性能预设与目标仓库运行态对账：
+    /// 若手动修改运行态导致实际参数与激活预设声明冲突，则自动清除过期的 ActivePresetId 并持久化。
+    /// </summary>
+    public bool ReconcileActivePresetWithRuntime(BoardRuntimeController runtime)
+    {
+        ArgumentNullException.ThrowIfNull(runtime);
+
+        bool actualDispatchPaused = runtime.DispatchPaused;
+        int actualMaxConcurrency = runtime.EffectiveMaxConcurrency;
+        int actualMaxConcurrentTestRuns = runtime.EffectiveMaxConcurrentTestRuns;
+        int actualTestMaxCpuCores = runtime.EffectiveTestMaxCpuCores;
+
+        bool cleared = false;
+        lock (_lock)
+        {
+            if (string.IsNullOrWhiteSpace(_data.ActivePresetId))
+            {
+                return false;
+            }
+
+            PerformancePreset? activePreset = _data.Presets.FirstOrDefault(p =>
+                string.Equals(p.Id, _data.ActivePresetId, StringComparison.Ordinal));
+            if (activePreset is null ||
+                ConflictsWithPreset(
+                    activePreset,
+                    actualDispatchPaused,
+                    actualMaxConcurrency,
+                    actualMaxConcurrentTestRuns,
+                    actualTestMaxCpuCores))
+            {
+                _data.ActivePresetId = null;
+                SaveToDiskLocked();
+                cleared = true;
+            }
+        }
+
+        if (cleared)
+        {
+            _notifier.NotifyChanged("performance_plan_active_preset_cleared");
+        }
+
+        return cleared;
     }
 
     public PerformancePlanSnapshot GetSnapshot()
@@ -400,6 +494,12 @@ public sealed class PerformancePlanService
             });
 
             _data.Enabled = true;
+            if (!string.IsNullOrWhiteSpace(_data.ActivePresetId) &&
+                !_data.Presets.Any(p => string.Equals(p.Id, _data.ActivePresetId, StringComparison.Ordinal)))
+            {
+                _data.ActivePresetId = null;
+            }
+
             SaveToDiskLocked();
         }
 
@@ -522,6 +622,7 @@ public sealed class PerformancePlanService
 
         List<string> appliedActions = [];
         List<string> errors = [];
+        BoardRuntimeController? primaryRuntime = null;
 
         if (preset.DispatchPaused.HasValue ||
             preset.MaxConcurrency.HasValue ||
@@ -531,14 +632,12 @@ public sealed class PerformancePlanService
             List<BoardRuntimeController> targetRuntimes = ResolveTargetRuntimes();
             foreach (BoardRuntimeController targetRuntime in targetRuntimes)
             {
-                targetRuntime.UpdateRuntimeSettings(
+                targetRuntime.ApplyPresetRuntimeSettings(
                     dispatchPaused: preset.DispatchPaused,
                     maxConcurrency: preset.MaxConcurrency,
                     maxConcurrentTestRuns: preset.MaxConcurrentTestRuns,
-                    queuesPaused: null,
                     testMaxCpuCores: preset.TestMaxCpuCores,
-                    clearMergeLock: null,
-                    mergeLockTaskId: null);
+                    persistDispatchPaused: true);
             }
 
             if (preset.MaxConcurrentTestRuns.HasValue)
@@ -546,7 +645,7 @@ public sealed class PerformancePlanService
                 _onTestConcurrencyChanged?.Invoke();
             }
 
-            BoardRuntimeController? primaryRuntime = targetRuntimes.FirstOrDefault();
+            primaryRuntime = targetRuntimes.FirstOrDefault();
             if (preset.DispatchPaused.HasValue)
             {
                 appliedActions.Add(preset.DispatchPaused.Value ? "停止派发工单" : "恢复派发工单");
@@ -621,11 +720,32 @@ public sealed class PerformancePlanService
             ErrorMessage = errorMessage
         };
 
+        bool hasPrimarySnapshot = primaryRuntime is not null;
+        bool primaryDispatchPaused = primaryRuntime?.DispatchPaused ?? false;
+        int primaryMaxConcurrency = primaryRuntime?.EffectiveMaxConcurrency ?? 0;
+        int primaryMaxTestRuns = primaryRuntime?.EffectiveMaxConcurrentTestRuns ?? 0;
+        int primaryTestCores = primaryRuntime?.EffectiveTestMaxCpuCores ?? 0;
+
         lock (_lock)
         {
             if (succeeded)
             {
                 _data.ActivePresetId = preset.Id;
+            }
+            else if (!string.IsNullOrWhiteSpace(_data.ActivePresetId))
+            {
+                PerformancePreset? currentActive = _data.Presets.FirstOrDefault(p =>
+                    string.Equals(p.Id, _data.ActivePresetId, StringComparison.Ordinal));
+                if (currentActive is null ||
+                    (hasPrimarySnapshot && ConflictsWithPreset(
+                        currentActive,
+                        primaryDispatchPaused,
+                        primaryMaxConcurrency,
+                        primaryMaxTestRuns,
+                        primaryTestCores)))
+                {
+                    _data.ActivePresetId = null;
+                }
             }
 
             _data.RecentEvents.Insert(0, record);
@@ -896,6 +1016,51 @@ public sealed class PerformancePlanService
         Summary = source.Summary,
         ErrorMessage = source.ErrorMessage
     };
+
+    private static bool ConflictsWithPreset(
+        PerformancePreset preset,
+        bool actualDispatchPaused,
+        int actualMaxConcurrency,
+        int actualMaxConcurrentTestRuns,
+        int actualTestMaxCpuCores)
+    {
+        if (preset.DispatchPaused.HasValue && actualDispatchPaused != preset.DispatchPaused.Value)
+        {
+            return true;
+        }
+
+        if (preset.MaxConcurrency.HasValue)
+        {
+            int expectedMaxConcurrency = Math.Clamp(preset.MaxConcurrency.Value, 1, 32);
+            if (actualMaxConcurrency != expectedMaxConcurrency)
+            {
+                return true;
+            }
+        }
+
+        if (preset.MaxConcurrentTestRuns.HasValue)
+        {
+            int expectedMaxTestRuns = Math.Clamp(
+                preset.MaxConcurrentTestRuns.Value,
+                BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS,
+                BoardCoreConsts.MAX_CONCURRENT_TEST_RUNS);
+            if (actualMaxConcurrentTestRuns != expectedMaxTestRuns)
+            {
+                return true;
+            }
+        }
+
+        if (preset.TestMaxCpuCores.HasValue)
+        {
+            int expectedTestCores = BoardRuntimeController.NormalizeTestMaxCpuCores(preset.TestMaxCpuCores.Value);
+            if (actualTestMaxCpuCores != expectedTestCores)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private List<BoardRuntimeController> ResolveTargetRuntimes()
     {
