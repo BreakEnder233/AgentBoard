@@ -262,8 +262,9 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         WorkflowRunRecord run = started.Run!;
         Assert.Equal("review", run.CurrentStepId);
 
-        // 第 1 轮审查写 NEEDS_CHANGES 报告并推进
-        string review1Path = Path.Combine(run.StorageDirPath!, "reviews", "-r1.md");
+        // 第 1 轮审查写 NEEDS_CHANGES 报告并推进（独立子流程 subflow.instanceId 回退为 bareId）
+        Assert.Contains(started.CurrentPrompt!.RenderedOutputs, o => o.Path == "reviews/independent-review-loop-r1.md");
+        string review1Path = Path.Combine(run.StorageDirPath!, "reviews", "independent-review-loop-r1.md");
         Directory.CreateDirectory(Path.GetDirectoryName(review1Path)!);
         File.WriteAllText(review1Path, "Verdict: NEEDS_CHANGES\n- 补充边界条件处理");
 
@@ -300,7 +301,7 @@ public sealed class WorkflowSessionLocalAndMcpTests : IDisposable
         Assert.Equal(2, afterFix.Run.StepGlobalAttempts["review"]);
 
         // 第 2 轮审查写 PASS 报告并推进 -> 自动通过 verdict_gate 并进入 consensus 完结
-        string review2Path = Path.Combine(run.StorageDirPath!, "reviews", "-r2.md");
+        string review2Path = Path.Combine(run.StorageDirPath!, "reviews", "independent-review-loop-r2.md");
         File.WriteAllText(review2Path, "Verdict: PASS\n达成共识");
 
         SessionLocalWorkflowOperationResult afterReview2 = service.AdvanceFromAgent(run.RunId, new SessionLocalWorkflowAdvanceRequest

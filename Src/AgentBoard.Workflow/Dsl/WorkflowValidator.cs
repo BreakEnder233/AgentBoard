@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace AgentBoard.Workflow.Dsl;
 
 /// <summary>
@@ -9,8 +11,23 @@ namespace AgentBoard.Workflow.Dsl;
 ///    剔除显式声明有限 maxIterations(1..50) + onMaxIterations 的循环出边后，剩余无界子图 G_unbounded 经 Kahn 拓扑排序必须严格无环（DAG）；
 /// 5. 验证后结束校验：从 verify.onFail / decision(role: fail) / deliver.onMergeFail 到代码交付型 deliver(auto|merge_queue|branch_only) 必须重经代码验证节点 verify(test_queue|command)。
 /// </summary>
-public static class WorkflowValidator
+public static partial class WorkflowValidator
 {
+    private static readonly HashSet<string> KnownBuiltInAdapters = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "auto",
+        "tier",
+        "antigravity",
+        "paseo",
+        "claude-code",
+        "codex"
+    };
+
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_-]{1,47}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ValidAdapterNameRegex();
+
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ValidModelNameRegex();
     public static IReadOnlyList<WorkflowDiagnostic> Validate(CompiledWorkflowGraph graph)
     {
         ArgumentNullException.ThrowIfNull(graph);
@@ -52,6 +69,7 @@ public static class WorkflowValidator
         }
 
         ValidateStepSemantics(graph, stepMap, diagnostics);
+        ValidateStepRoutingConfigs(graph, diagnostics);
         ValidateCompiledStepTemplateReferences(graph, stepMap, diagnostics);
         ValidateReachabilityAndTermination(graph, stepMap, diagnostics);
         ValidateDecisionIncomingEdges(graph, stepMap, diagnostics);
@@ -670,5 +688,194 @@ public static class WorkflowValidator
                 InspectTemplate(bindingExpr, domain.DomainId);
             }
         }
+    }
+
+    private static void ValidateStepRoutingConfigs(
+        CompiledWorkflowGraph graph,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (step.Adapter is not null)
+            {
+                ValidateRoutingValue(graph, step, step.Adapter, isAdapter: true, diagnostics);
+            }
+
+            if (step.Model is not null)
+            {
+                ValidateRoutingValue(graph, step, step.Model, isAdapter: false, diagnostics);
+            }
+        }
+    }
+
+    private static void ValidateRoutingValue(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string rawValue,
+        bool isAdapter,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        string fieldName = isAdapter ? "adapter" : "model";
+        string invalidCode = isAdapter ? "INVALID_STEP_ADAPTER" : "INVALID_STEP_MODEL";
+
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                invalidCode,
+                $"步骤 '{step.Id}' 的 {fieldName} 不能为空白。",
+                step.Id));
+            return;
+        }
+
+        string trimmed = rawValue.Trim();
+        if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
+        {
+            IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(trimmed);
+            foreach (WorkflowTemplateToken token in tokens)
+            {
+                if (!token.IsClosed)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNCLOSED",
+                        $"步骤 '{step.Id}' 的 {fieldName} 存在未闭合的模板占位符。",
+                        step.Id));
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(token.Expression))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_EMPTY",
+                        $"步骤 '{step.Id}' 的 {fieldName} 存在空的模板占位符。",
+                        step.Id));
+                    continue;
+                }
+
+                if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "ROUTING_STEP_TEMPLATE_FORBIDDEN",
+                        $"步骤 '{step.Id}' 的 {fieldName} 严禁引用 '{{{{{token.Expression}}}}}'。",
+                        step.Id));
+                    continue;
+                }
+
+                if (!token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "ROUTING_TEMPLATE_UNSUPPORTED_VARIABLE",
+                        $"步骤 '{step.Id}' 的 {fieldName} 仅允许使用 '{{{{inputs.*}}}}' 参数化模板，不支持 '{{{{{token.Expression}}}}}'。",
+                        step.Id));
+                    continue;
+                }
+
+                // 跨子流程 with 透传防劫持校验：若上游通过 with 将 {{steps.*}} 传入子流程用于 adapter/model，静态拦截
+                string inputKey = token.Expression["inputs.".Length..];
+                if (HasTransitiveStepReferenceInSubflowInputs(graph, step, inputKey))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "ROUTING_STEP_TEMPLATE_FORBIDDEN",
+                        $"步骤 '{step.Id}' 的 {fieldName} 引用的输入参数 'inputs.{inputKey}' 经子流程 with 间接绑定了 '{{{{steps.*}}}}'，禁止动态输出劫持路由。",
+                        step.Id));
+                }
+            }
+
+            return;
+        }
+
+        if (isAdapter)
+        {
+            if (!ValidAdapterNameRegex().IsMatch(trimmed))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    invalidCode,
+                    $"步骤 '{step.Id}' 的 adapter '{trimmed}' 格式非法（仅允许字母、数字、连字符与下划线，长度 2-48 且须以字母或数字开头）。",
+                    step.Id));
+                return;
+            }
+
+            if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
+                && !KnownBuiltInAdapters.Contains(trimmed))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "UNKNOWN_STEP_ADAPTER",
+                    $"步骤 '{step.Id}' 指定了非内置适配器 '{trimmed}'（若是动态注册的远程插件适配器如 dsh 请忽略，否则请检查名称拼写）。",
+                    step.Id,
+                    IsWarning: true));
+            }
+        }
+        else
+        {
+            if (!ValidModelNameRegex().IsMatch(trimmed)
+                || trimmed.Contains("//", StringComparison.Ordinal)
+                || trimmed.EndsWith('/'))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    invalidCode,
+                    $"步骤 '{step.Id}' 的 model '{trimmed}' 格式非法（禁止空白、控制字符、非法路径或命令行开关前缀）。",
+                    step.Id));
+            }
+        }
+    }
+
+    private static bool HasTransitiveStepReferenceInSubflowInputs(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string inputKey)
+    {
+        if (step.SubflowStack.Count == 0 || string.IsNullOrWhiteSpace(inputKey))
+        {
+            return false;
+        }
+
+        HashSet<string> trackedKeys = new(StringComparer.Ordinal) { inputKey };
+        for (int i = step.SubflowStack.Count - 1; i >= 0; i--)
+        {
+            string domainId = step.SubflowStack[i];
+            if (!graph.SubflowDomains.TryGetValue(domainId, out CompiledSubflowDomain? domain))
+            {
+                break;
+            }
+
+            HashSet<string> nextKeys = new(StringComparer.Ordinal);
+            foreach (string key in trackedKeys)
+            {
+                if (!domain.InputBindings.TryGetValue(key, out string? expr) || string.IsNullOrEmpty(expr))
+                {
+                    continue;
+                }
+
+                foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(expr))
+                {
+                    if (!token.IsClosed)
+                    {
+                        continue;
+                    }
+
+                    if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+
+                    if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+                    {
+                        string parentKey = token.Expression["inputs.".Length..];
+                        if (!string.IsNullOrWhiteSpace(parentKey))
+                        {
+                            nextKeys.Add(parentKey);
+                        }
+                    }
+                }
+            }
+
+            if (nextKeys.Count == 0)
+            {
+                break;
+            }
+
+            trackedKeys = nextKeys;
+        }
+
+        return false;
     }
 }

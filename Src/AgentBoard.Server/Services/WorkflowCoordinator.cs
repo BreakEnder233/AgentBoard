@@ -82,6 +82,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private readonly ILogger<WorkflowCoordinator> _logger;
     private readonly ConcurrentDictionary<string, byte> _attachedTestWatchers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _runAdvanceGates = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SessionUsageWatermark> _sessionUsageWatermarks = new(StringComparer.Ordinal);
+    private static readonly TimeSpan StepUsageQueryTimeout = TimeSpan.FromSeconds(3);
+
+    private sealed record SessionUsageWatermark(
+        long InputTokens,
+        long OutputTokens,
+        long CachedTokens,
+        decimal EstimatedCostUsd);
 
     private TaskExecutionCoordinator? _taskCoordinator;
 
@@ -155,7 +163,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             if (snapshot.CurrentStepKind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
             {
                 requiresAdapter = true;
-                return ResolveStepAdapterAndModel(task, snapshot.CurrentStepAdapter, snapshot.CurrentStepModel).AdapterName;
+                (string? stepAdapter, string? stepModel) = ResolveSnapshotStepRouting(snapshot);
+                return ResolveStepAdapterAndModel(task, stepAdapter, stepModel).AdapterName;
             }
 
             requiresAdapter = false;
@@ -182,7 +191,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             if (entry is not null && entry.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
             {
                 requiresAdapter = true;
-                return ResolveStepAdapterAndModel(task, entry.Adapter, entry.Model).AdapterName;
+                (string? entryAdapter, string? entryModel) =
+                    WorkflowPromptComposer.RenderStepRoutingFromInputs(compiled.Graph, entry, task.WorkflowInputs);
+                return ResolveStepAdapterAndModel(task, entryAdapter, entryModel).AdapterName;
             }
 
             requiresAdapter = false;
@@ -193,6 +204,36 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             requiresAdapter = false;
             return null;
         }
+    }
+
+    private (string? Adapter, string? Model) ResolveSnapshotStepRouting(
+        WorkflowRuntimeStateProbe.TaskWorkflowProbeSnapshot snapshot)
+    {
+        if (!WorkflowTemplateRenderer.ContainsTemplateToken(snapshot.CurrentStepAdapter)
+            && !WorkflowTemplateRenderer.ContainsTemplateToken(snapshot.CurrentStepModel))
+        {
+            return (snapshot.CurrentStepAdapter, snapshot.CurrentStepModel);
+        }
+
+        try
+        {
+            WorkflowRunRecord? activeRun = _workflowRepository.GetRun(snapshot.RunId);
+            if (activeRun is not null && !string.IsNullOrWhiteSpace(snapshot.CurrentStepId))
+            {
+                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(activeRun);
+                CompiledWorkflowStep? step = graph.FindStep(snapshot.CurrentStepId);
+                if (step is not null)
+                {
+                    return WorkflowPromptComposer.RenderStepRouting(activeRun, graph, step);
+                }
+            }
+        }
+        catch
+        {
+            // 模板解析失败时退回原值，避免阻塞调度探测。
+        }
+
+        return (snapshot.CurrentStepAdapter, snapshot.CurrentStepModel);
     }
 
     public bool HasActiveWorkflowRun(long taskId)
@@ -393,6 +434,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             if (afterRun is null || afterRun.IsTerminal)
             {
                 _runAdvanceGates.TryRemove(new KeyValuePair<string, SemaphoreSlim>(runId, advanceGate));
+                ClearRunUsageWatermarks(runId);
             }
         }
     }
@@ -485,6 +527,19 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 }
             }
 
+            string? effectiveSessionId = request.SessionId ?? currentExecSnapshot.SessionId ?? detail.Task.SessionId;
+            string effectiveAdapterName = request.AdapterName
+                ?? currentExecSnapshot.AdapterName
+                ?? TaskBoardService.ResolveCurrentSessionAdapter(detail.Task);
+            string effectiveModelName = request.Model
+                ?? currentExecSnapshot.Model
+                ?? detail.Task.Model;
+
+            // 在进入单事务前限时采集该步骤会话累计 Token 用量，避免持锁执行外部 HTTP/CLI 查询。
+            AdapterSessionUsage? cumulativeUsage = currentStep.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
+                ? await TryQueryStepSessionUsageAsync(effectiveAdapterName, effectiveSessionId, cancellationToken).ConfigureAwait(false)
+                : null;
+
             WorkflowAdvanceRequest enrichedRequest = new()
             {
                 StepToken = request.StepToken,
@@ -501,15 +556,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 Fields = request.Fields,
                 CandidateFingerprint = request.CandidateFingerprint ?? bridgeOutcome.CandidateFingerprint,
                 TestRunId = request.TestRunId,
-                SessionId = request.SessionId ?? detail.Task.SessionId,
-                AdapterName = request.AdapterName ?? TaskBoardService.ResolveCurrentSessionAdapter(detail.Task),
-                Model = request.Model ?? detail.Task.Model,
+                SessionId = effectiveSessionId,
+                AdapterName = effectiveAdapterName,
+                Model = effectiveModelName,
                 Error = request.Error,
                 NowUtc = request.NowUtc ?? DateTimeOffset.UtcNow
             };
 
             string previousExecutionId = initialRun.CurrentExecutionId;
-            (WorkflowAdvanceResult adv, WorkflowRunRecord updatedRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+            (WorkflowAdvanceResult adv, WorkflowRunRecord updatedRun, (string Key, SessionUsageWatermark Watermark)? pendingWatermark) =
+                _boardService.ExecuteWorkflowTaskTransaction(repo =>
             {
                 WorkflowRunRecord run = _workflowRepository.GetRun(runId)
                     ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
@@ -521,11 +577,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 WorkflowAdvanceResult advanceResult = _engine.Advance(run, exec, graph, enrichedRequest);
                 if (!advanceResult.Succeeded)
                 {
-                    return (advanceResult, run);
+                    return (advanceResult, run, ((string Key, SessionUsageWatermark Watermark)?)null);
                 }
 
+                (string Key, SessionUsageWatermark Watermark)? nextWatermark = null;
                 if (advanceResult.CompletedExecution is not null)
                 {
+                    nextWatermark = ApplyStepUsageDeltaInTransaction(
+                        run.RunId,
+                        advanceResult.CompletedExecution,
+                        effectiveSessionId,
+                        effectiveAdapterName,
+                        cumulativeUsage);
                     _workflowRepository.UpdateStepExecution(advanceResult.CompletedExecution);
                 }
 
@@ -536,7 +599,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
                 _workflowRepository.UpdateRun(run);
                 SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, advanceResult.CompletedExecution, enrichedRequest.NowUtc ?? DateTimeOffset.UtcNow);
-                return (advanceResult, run);
+                return (advanceResult, run, nextWatermark);
             }, $"workflow_step_advanced:{taskId}");
 
             if (!adv.Succeeded)
@@ -550,11 +613,17 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("ADVANCE_FAILED", "推进工作流失败。")]);
             }
 
+            if (pendingWatermark.HasValue)
+            {
+                _sessionUsageWatermarks[pendingWatermark.Value.Key] = pendingWatermark.Value.Watermark;
+            }
+
             StateProbe.UpdateFromRun(taskId, updatedRun, graph);
             WaitHub.NotifyExecutionChanged(runId, previousExecutionId, taskId);
 
             if (updatedRun.IsTerminal)
             {
+                ClearRunUsageWatermarks(runId);
                 return BuildOperationSuccess(updatedRun, graph, taskId);
             }
 
@@ -1422,8 +1491,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         try
         {
             // 2) 组装提示词（保留 HadWorktreeBeforeStep 触发首次 null → isolated 非 InPlace 自动升级 fresh，同时渲染新 worktreePath）
+            (string? renderedStepAdapter, string? renderedStepModel) =
+                WorkflowPromptComposer.RenderStepRouting(run, graph, step);
             (string targetAdapterName, string effectiveModel, string? targetModelOverride) =
-                ResolveStepAdapterAndModel(task, step.Adapter, step.Model);
+                ResolveStepAdapterAndModel(task, renderedStepAdapter, renderedStepModel);
 
             HarnessPromptProfile promptProfile = _promptProfileResolver.ResolveForAdapter(targetAdapterName);
             ComposedWorkflowStepPrompt composed = ComposeStepPrompt(
@@ -1433,7 +1504,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 task,
                 hadWorktreeBeforeOverride: hadWorktreeBefore,
                 worktreePathOverride: worktreePath,
-                branchNameOverride: branchName);
+                branchNameOverride: branchName,
+                promptProfileOverride: promptProfile);
 
             string effectiveWorkingDir = step.Workspace switch
             {
@@ -2979,23 +3051,62 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         TaskItem? task,
         bool? hadWorktreeBeforeOverride = null,
         string? worktreePathOverride = null,
-        string? branchNameOverride = null)
+        string? branchNameOverride = null,
+        HarnessPromptProfile? promptProfileOverride = null)
     {
+        HarnessPromptProfile effectiveProfile = promptProfileOverride
+            ?? ResolvePromptProfileForStep(run, graph, step, task);
         return WorkflowPromptComposer.Compose(
             run,
             graph,
             step,
-            BuildComposeOptions(task, hadWorktreeBeforeOverride, worktreePathOverride, branchNameOverride));
+            BuildComposeOptions(
+                task,
+                hadWorktreeBeforeOverride,
+                worktreePathOverride,
+                branchNameOverride,
+                effectiveProfile));
+    }
+
+    private HarnessPromptProfile ResolvePromptProfileForStep(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        TaskItem? task)
+    {
+        string? adapterName;
+        if (task is not null)
+        {
+            (string? renderedAdapter, string? renderedModel) = WorkflowPromptComposer.RenderStepRouting(run, graph, step);
+            adapterName = ResolveStepAdapterAndModel(task, renderedAdapter, renderedModel).AdapterName;
+        }
+        else
+        {
+            (string? renderedAdapter, _) = WorkflowPromptComposer.RenderStepRouting(run, graph, step);
+            adapterName = !string.IsNullOrWhiteSpace(renderedAdapter) ? renderedAdapter : run.AdapterName;
+        }
+
+        return _promptProfileResolver.ResolveForAdapter(adapterName);
     }
 
     private WorkflowPromptComposeOptions BuildComposeOptions(
         TaskItem? task,
         bool? hadWorktreeBeforeOverride = null,
         string? worktreePathOverride = null,
-        string? branchNameOverride = null)
+        string? branchNameOverride = null,
+        HarnessPromptProfile? promptProfile = null)
     {
+        HarnessPromptProfile effectiveProfile = promptProfile
+            ?? (task is not null
+                ? _promptProfileResolver.ResolveForAdapter(TaskBoardService.ResolveCurrentSessionAdapter(task))
+                : HarnessPromptProfile.Generic);
+
         return new WorkflowPromptComposeOptions
         {
+            AuditSubagentGuidance = !string.IsNullOrWhiteSpace(effectiveProfile.AuditSubagentGuidance)
+                ? effectiveProfile.AuditSubagentGuidance
+                : WorkflowPromptComposeOptions.DefaultAuditSubagentGuidance,
+            SubagentGuidance = effectiveProfile.SubagentGuidance ?? string.Empty,
             TaskId = task?.Id,
             TaskTitle = task?.Title,
             TaskDescription = task?.Description,
@@ -3220,12 +3331,157 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             requestedModel: trimmedModel,
             inheritedTagModel: null,
             defaultAdapter: task.AdapterName,
-            defaultModel: task.Model);
+            defaultModel: task.Model,
+            unconfiguredTierFallback: ResolveAdapterTierFallback);
 
         string? modelOverride = trimmedModel is not null || !string.Equals(resolvedModel, task.Model, StringComparison.OrdinalIgnoreCase)
             ? resolvedModel
             : null;
         return (resolvedAdapter, resolvedModel, modelOverride);
+    }
+
+    private string ResolveAdapterTierFallback(string adapterName, string tierKey, string fallbackModel)
+    {
+        if (_adapterRegistry.TryResolve(adapterName, out IHarnessAdapter? adapter) && adapter is not null)
+        {
+            return adapter.ResolveUnconfiguredTierFallback(tierKey, fallbackModel);
+        }
+
+        return fallbackModel;
+    }
+
+    private async Task<AdapterSessionUsage?> TryQueryStepSessionUsageAsync(
+        string? adapterName,
+        string? sessionId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(adapterName) || string.IsNullOrWhiteSpace(sessionId) || cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        if (!_adapterRegistry.TryResolve(adapterName.Trim(), out IHarnessAdapter? adapter) || adapter is null)
+        {
+            return null;
+        }
+
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(StepUsageQueryTimeout);
+        try
+        {
+            return await adapter.GetSessionUsageAsync(sessionId.Trim(), timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "采集工作流步骤会话 {SessionId}（{Adapter}）Token 用量失败（已安全忽略）", sessionId, adapterName);
+            return null;
+        }
+    }
+
+    private (string Key, SessionUsageWatermark Watermark)? ApplyStepUsageDeltaInTransaction(
+        string runId,
+        WorkflowStepExecutionRecord completedExecution,
+        string? sessionId,
+        string? adapterName,
+        AdapterSessionUsage? cumulativeUsage)
+    {
+        if (cumulativeUsage is null)
+        {
+            return null;
+        }
+
+        long cumInput = Math.Max(0L, cumulativeUsage.InputTokens);
+        long cumOutput = Math.Max(0L, cumulativeUsage.OutputTokens);
+        long cumCached = Math.Max(0L, cumulativeUsage.CachedTokens);
+        decimal cumCost = Math.Max(0m, cumulativeUsage.EstimatedCostUsd);
+
+        string effectiveSessionId = !string.IsNullOrWhiteSpace(completedExecution.SessionId)
+            ? completedExecution.SessionId.Trim()
+            : (!string.IsNullOrWhiteSpace(sessionId) ? sessionId.Trim() : string.Empty);
+
+        string watermarkKey = $"{runId}|{effectiveSessionId}";
+        SessionUsageWatermark baseline;
+        if (!string.IsNullOrEmpty(effectiveSessionId)
+            && _sessionUsageWatermarks.TryGetValue(watermarkKey, out SessionUsageWatermark? cached))
+        {
+            baseline = cached;
+        }
+        else if (!string.IsNullOrEmpty(effectiveSessionId))
+        {
+            // 服务重启后从已落盘的同 SessionId 完成步骤重建累计基线，杜绝重复计数。
+            long priorIn = 0L;
+            long priorOut = 0L;
+            long priorCached = 0L;
+            decimal priorCost = 0m;
+            foreach (WorkflowStepExecutionRecord prev in _workflowRepository.GetStepExecutions(runId))
+            {
+                if (string.Equals(prev.ExecutionId, completedExecution.ExecutionId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (prev.Status == WorkflowStepExecutionStatus.Completed
+                    && !string.IsNullOrWhiteSpace(prev.SessionId)
+                    && string.Equals(prev.SessionId.Trim(), effectiveSessionId, StringComparison.Ordinal))
+                {
+                    priorIn += Math.Max(0L, prev.InputTokens);
+                    priorOut += Math.Max(0L, prev.OutputTokens);
+                    priorCached += Math.Max(0L, prev.CachedTokens);
+                    priorCost += Math.Max(0m, prev.EstimatedCostUsd);
+                }
+            }
+
+            baseline = new SessionUsageWatermark(priorIn, priorOut, priorCached, priorCost);
+        }
+        else
+        {
+            baseline = new SessionUsageWatermark(0L, 0L, 0L, 0m);
+        }
+
+        long deltaIn = Math.Max(0L, cumInput - baseline.InputTokens);
+        long deltaOut = Math.Max(0L, cumOutput - baseline.OutputTokens);
+        long deltaCached = Math.Max(0L, cumCached - baseline.CachedTokens);
+        decimal deltaCost = Math.Max(0m, cumCost - baseline.EstimatedCostUsd);
+
+        completedExecution.InputTokens = deltaIn;
+        completedExecution.OutputTokens = deltaOut;
+        completedExecution.CachedTokens = deltaCached;
+        completedExecution.EstimatedCostUsd = deltaCost;
+        completedExecution.UsageSource = !string.IsNullOrWhiteSpace(cumulativeUsage.Source)
+            ? cumulativeUsage.Source.Trim()
+            : (!string.IsNullOrWhiteSpace(cumulativeUsage.AdapterName)
+                ? cumulativeUsage.AdapterName.Trim()
+                : (string.IsNullOrWhiteSpace(adapterName) ? null : adapterName.Trim()));
+
+        if (string.IsNullOrEmpty(effectiveSessionId))
+        {
+            return null;
+        }
+
+        SessionUsageWatermark updatedWatermark = new(
+            InputTokens: Math.Max(baseline.InputTokens, cumInput),
+            OutputTokens: Math.Max(baseline.OutputTokens, cumOutput),
+            CachedTokens: Math.Max(baseline.CachedTokens, cumCached),
+            EstimatedCostUsd: Math.Max(baseline.EstimatedCostUsd, cumCost));
+
+        return (watermarkKey, updatedWatermark);
+    }
+
+    private void ClearRunUsageWatermarks(string runId)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+        {
+            return;
+        }
+
+        string prefix = $"{runId}|";
+        foreach (string key in _sessionUsageWatermarks.Keys)
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                _sessionUsageWatermarks.TryRemove(key, out _);
+            }
+        }
     }
 
     public void Dispose()

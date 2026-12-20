@@ -68,6 +68,9 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
     public IReadOnlyList<AdapterModelOption> GetBuiltInModels() => _modelResolver.GetBuiltInModels();
 
+    public string ResolveUnconfiguredTierFallback(string tierKey, string fallbackModel) =>
+        _modelResolver.ResolveUnconfiguredTierFallback(tierKey, fallbackModel);
+
     public async Task<HarnessProbeResult> ProbeAsync(bool clearOnFailure, CancellationToken cancellationToken)
     {
         if (!_cliRunner.IsCliInstalled)

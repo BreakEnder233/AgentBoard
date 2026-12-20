@@ -47,9 +47,23 @@ export function isSessionNotFoundError(err) {
 }
 
 /**
+ * 规范化可选模型档位字段（pro / flash / lite；兼容 flash_lite / flash-lite）。
+ * @param {unknown} rawTier
+ * @returns {'pro' | 'flash' | 'lite' | undefined}
+ */
+export function normalizeModelTier(rawTier) {
+  if (typeof rawTier !== 'string') return undefined;
+  const normalized = rawTier.trim().toLowerCase();
+  if (normalized === 'pro') return 'pro';
+  if (normalized === 'flash') return 'flash';
+  if (normalized === 'lite' || normalized === 'flash_lite' || normalized === 'flash-lite') return 'lite';
+  return undefined;
+}
+
+/**
  * 将 DSH modelCatalog() 返回值展平为去重后的模型列表。
  * @param {any} catalog
- * @returns {Array<{ modelId: string, displayName: string, description: string, provider: string, model: string }>}
+ * @returns {Array<{ modelId: string, displayName: string, description: string, provider: string, model: string, tier?: 'pro' | 'flash' | 'lite' }>}
  */
 export function flattenModelCatalog(catalog) {
   const results = [];
@@ -81,14 +95,19 @@ export function flattenModelCatalog(catalog) {
       const slashIdx = fullId.indexOf('/');
       const resolvedProvider = providerId || (slashIdx > 0 ? fullId.slice(0, slashIdx) : '');
       const resolvedModel = slashIdx > 0 ? fullId.slice(slashIdx + 1) : rawModelId;
+      const tier = normalizeModelTier(item.tier ?? item.modelTier);
 
-      results.push({
+      const entry = {
         modelId: fullId,
         displayName: String(item.name || item.displayName || rawModelId).trim(),
         description: String(item.description || '').trim(),
         provider: resolvedProvider,
         model: resolvedModel,
-      });
+      };
+      if (tier) {
+        entry.tier = tier;
+      }
+      results.push(entry);
     }
   }
 
@@ -260,11 +279,11 @@ export function createDshBridge(ctx, options = {}) {
     }
     try {
       const catalog = await controller.modelCatalog();
-      return flattenModelCatalog(catalog).map(({ modelId, displayName, description }) => ({
-        modelId,
-        displayName,
-        description,
-      }));
+      return flattenModelCatalog(catalog).map(({ modelId, displayName, description, tier }) => (
+        tier
+          ? { modelId, displayName, description, tier }
+          : { modelId, displayName, description }
+      ));
     } catch (err) {
       logMessage(ctx, 'warn', `[dsh-agent-board] 获取模型目录失败：${err?.message || err}`);
       return [];

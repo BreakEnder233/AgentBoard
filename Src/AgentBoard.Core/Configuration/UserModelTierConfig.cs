@@ -126,6 +126,26 @@ public sealed class UserModelTiersConfig
         string? inheritedTagModel,
         string defaultAdapter,
         string defaultModel)
+        => ResolveAdapterAndModel(
+            requestedAdapter,
+            requestedModel,
+            inheritedTagModel,
+            defaultAdapter,
+            defaultModel,
+            unconfiguredTierFallback: null);
+
+    /// <summary>
+    /// 结合请求指定的 adapter/model、标签继承模型、项目/用户默认配置以及用户级 pro/flash/lite 档位映射，
+    /// 解析最终落盘的 (AdapterName, Model)；当目标档位未配置时，可通过 <paramref name="unconfiguredTierFallback"/>
+    /// 委托目标 Harness 执行安全降级，避免将不支持的档位字面量（如 "lite"）直接透传给运行环境。
+    /// </summary>
+    public (string AdapterName, string Model) ResolveAdapterAndModel(
+        string? requestedAdapter,
+        string? requestedModel,
+        string? inheritedTagModel,
+        string defaultAdapter,
+        string defaultModel,
+        Func<string, string, string, string>? unconfiguredTierFallback)
     {
         bool hasExplicitAdapter = !IsAutoOrTierAdapter(requestedAdapter);
         string fallbackAdapter = !IsAutoOrTierAdapter(defaultAdapter)
@@ -147,13 +167,23 @@ public sealed class UserModelTiersConfig
                     string resolvedAdapter = !IsAutoOrTierAdapter(tier.AdapterName)
                         ? tier.AdapterName.Trim()
                         : fallbackAdapter;
-                    string resolvedModel = !string.IsNullOrWhiteSpace(tier.Model)
-                        ? tier.Model.Trim()
+                    if (!string.IsNullOrWhiteSpace(tier.Model))
+                    {
+                        return (resolvedAdapter, tier.Model.Trim());
+                    }
+
+                    string fallbackForTier = ResolveSafeFallbackModel(resolvedAdapter, fallbackAdapter, defaultModel);
+                    string resolvedModel = unconfiguredTierFallback is not null
+                        ? unconfiguredTierFallback(resolvedAdapter, tierKey, fallbackForTier)
                         : rawModel;
                     return (resolvedAdapter, resolvedModel);
                 }
 
-                return (fallbackAdapter, rawModel);
+                string defaultFallback = ResolveSafeFallbackModel(fallbackAdapter, fallbackAdapter, defaultModel);
+                string unconfiguredModel = unconfiguredTierFallback is not null
+                    ? unconfiguredTierFallback(fallbackAdapter, tierKey, defaultFallback)
+                    : rawModel;
+                return (fallbackAdapter, unconfiguredModel);
             }
 
             string explicitAdapter = requestedAdapter!.Trim();
@@ -165,10 +195,26 @@ public sealed class UserModelTiersConfig
                 return (explicitAdapter, tier.Model.Trim());
             }
 
-            return (explicitAdapter, rawModel);
+            string explicitFallback = ResolveSafeFallbackModel(explicitAdapter, fallbackAdapter, defaultModel);
+            string resolvedExplicitModel = unconfiguredTierFallback is not null
+                ? unconfiguredTierFallback(explicitAdapter, tierKey, explicitFallback)
+                : rawModel;
+            return (explicitAdapter, resolvedExplicitModel);
         }
 
         return (hasExplicitAdapter ? requestedAdapter!.Trim() : fallbackAdapter, rawModel);
+    }
+
+    private static string ResolveSafeFallbackModel(string targetAdapter, string defaultAdapter, string? defaultModel)
+    {
+        if (string.Equals(targetAdapter, defaultAdapter, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(defaultModel)
+            && !TryNormalizeTierKey(defaultModel, out _))
+        {
+            return defaultModel.Trim();
+        }
+
+        return UserConfigConsts.ADAPTER_AUTO;
     }
 }
 

@@ -1032,3 +1032,51 @@ test('createSession honours readOnlyMode safe downgrade prompt banner and return
   assert.equal(calls.prompt[1].content[0].text, '正常开发指令');
 });
 
+test('dsh-bridge: /health 模型列表透传并规范化可选 tier 字段（未标注时安全省略）', async () => {
+  const token = 'tier-test-token';
+  const sessionController = {
+    async modelCatalog() {
+      return {
+        groups: [
+          {
+            id: 'deepseek',
+            models: [
+              { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', description: '高阶推理', tier: 'PRO' },
+              { id: 'deepseek-chat', name: 'DeepSeek Chat', description: '均衡模型', tier: 'flash' },
+              { id: 'deepseek-lite', name: 'DeepSeek Lite', description: '轻量模型', modelTier: 'flash_lite' },
+              { id: 'deepseek-custom', name: 'DeepSeek Custom', description: '未标注档位' },
+            ],
+          },
+        ],
+      };
+    },
+  };
+  const ctx = {
+    get: (k) => (k === 'sessionController' ? sessionController : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const bridge = createDshBridge(ctx);
+  const handler = createBridgeRouteHandler({
+    bridge,
+    authToken: token,
+    getOrigin: () => 'http://127.0.0.1:3081',
+  });
+
+  const server = await startServer(handler);
+  try {
+    const resp = await fetch(`${server.baseUrl}/api/agent-board/bridge/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(resp.status, 200);
+    const body = await resp.json();
+    assert.equal(body.models.length, 4);
+    assert.equal(body.models[0].modelId, 'deepseek/deepseek-reasoner');
+    assert.equal(body.models[0].tier, 'pro');
+    assert.equal(body.models[1].tier, 'flash');
+    assert.equal(body.models[2].tier, 'lite');
+    assert.equal('tier' in body.models[3], false);
+  } finally {
+    await server.close();
+  }
+});
+

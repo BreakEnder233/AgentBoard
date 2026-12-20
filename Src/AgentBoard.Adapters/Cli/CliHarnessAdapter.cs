@@ -45,6 +45,29 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         PromptProfile = _profile.PromptProfile ?? HarnessPromptProfile.Generic
     };
 
+    public string ResolveUnconfiguredTierFallback(string tierKey, string fallbackModel)
+    {
+        if (string.IsNullOrWhiteSpace(tierKey) || _profile.ModelAliasMap is null)
+        {
+            return fallbackModel;
+        }
+
+        string normalized = tierKey.Trim().ToLowerInvariant();
+        if (_profile.ModelAliasMap.TryGetValue(normalized, out string? mapped) && !string.IsNullOrWhiteSpace(mapped))
+        {
+            return mapped.Trim();
+        }
+
+        if (normalized is "flash_lite" or "flash-lite"
+            && _profile.ModelAliasMap.TryGetValue("lite", out string? liteMapped)
+            && !string.IsNullOrWhiteSpace(liteMapped))
+        {
+            return liteMapped.Trim();
+        }
+
+        return fallbackModel;
+    }
+
     public IReadOnlyList<AdapterModelOption> GetBuiltInModels()
     {
         IReadOnlyList<AdapterModelOption> discovered = GetDiscoveredModelsLazy();

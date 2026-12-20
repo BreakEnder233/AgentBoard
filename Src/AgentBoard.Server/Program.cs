@@ -359,7 +359,8 @@ builder.Services.AddSingleton(sp =>
     SessionLocalWorkflowService service = new(
         sp.GetRequiredService<UserBoardConfigStore>(),
         sp.GetRequiredService<BoardChangeNotifier>(),
-        sp.GetRequiredService<ILogger<SessionLocalWorkflowService>>());
+        sp.GetRequiredService<ILogger<SessionLocalWorkflowService>>(),
+        sp.GetRequiredService<HarnessAdapterRegistry>());
     repoManager.AttachSessionLocalWorkflowService(service);
     return service;
 });

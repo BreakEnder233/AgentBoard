@@ -8,8 +8,11 @@ namespace AgentBoard.Workflow.Engine;
 
 public sealed class WorkflowPromptComposeOptions
 {
-    public string AuditSubagentGuidance { get; init; } =
+    public const string DefaultAuditSubagentGuidance =
         "请派遣一个全新的独立子代理（严禁复用上一轮子代理）执行本轮客观审查，并将完整结论写入指定审查产物文件。";
+
+    public string AuditSubagentGuidance { get; init; } = DefaultAuditSubagentGuidance;
+    public string SubagentGuidance { get; init; } = string.Empty;
     public long? TaskId { get; init; }
     public string? TaskTitle { get; init; }
     public string? TaskDescription { get; init; }
@@ -73,6 +76,10 @@ public static class WorkflowPromptComposer
         string loopKey = WorkflowRuntimeEngine.BuildLoopKey(step.SubflowDomainId, step.Id);
         int loopIteration = run.LoopDomainIterations.TryGetValue(loopKey, out int li) ? li : 0;
 
+        string fallbackInstanceId = !string.IsNullOrWhiteSpace(step.SubflowDomainId)
+            ? step.SubflowDomainId
+            : ResolveSafeWorkflowBareId(graph.WorkflowId);
+
         // Evaluate subflow input bindings level-by-level (single-pass at each level, never re-scanning resolved values)
         IReadOnlyDictionary<string, string> effectiveInputs = rootInputs;
         foreach (string domainId in step.SubflowStack)
@@ -90,10 +97,13 @@ public static class WorkflowPromptComposer
                 StorageDir = run.StorageDirPath ?? string.Empty,
                 StepId = step.Id,
                 StepLocalId = step.LocalStepId,
-                SubflowInstanceId = domain.ParentDomainId ?? string.Empty,
+                SubflowInstanceId = !string.IsNullOrWhiteSpace(domain.ParentDomainId)
+                    ? domain.ParentDomainId
+                    : ResolveSafeWorkflowBareId(graph.WorkflowId),
                 StepGlobalAttempt = globalAttempt,
                 StepLoopIteration = loopIteration,
                 AuditSubagentGuidance = options.AuditSubagentGuidance,
+                SubagentGuidance = options.SubagentGuidance,
                 TaskId = options.TaskId ?? run.TaskId,
                 TaskTitle = options.TaskTitle,
                 TaskDescription = options.TaskDescription,
@@ -119,10 +129,13 @@ public static class WorkflowPromptComposer
             StorageDir = run.StorageDirPath ?? string.Empty,
             StepId = step.Id,
             StepLocalId = step.LocalStepId,
-            SubflowInstanceId = step.SubflowInstanceId ?? string.Empty,
+            SubflowInstanceId = !string.IsNullOrWhiteSpace(step.SubflowInstanceId)
+                ? step.SubflowInstanceId
+                : fallbackInstanceId,
             StepGlobalAttempt = globalAttempt,
             StepLoopIteration = loopIteration,
             AuditSubagentGuidance = options.AuditSubagentGuidance,
+            SubagentGuidance = options.SubagentGuidance,
             TaskId = options.TaskId ?? run.TaskId,
             TaskTitle = options.TaskTitle,
             TaskDescription = options.TaskDescription,
@@ -131,6 +144,118 @@ public static class WorkflowPromptComposer
             Inputs = effectiveInputs,
             Steps = run.StepOutputs
         };
+    }
+
+    /// <summary>
+    /// 基于运行态 inputs（含子流程 with 逐层透传）单遍渲染步骤级 adapter / model 模板。
+    /// 渲染结果为空白时返回 null（交由工单默认适配器/模型兜底）。
+    /// </summary>
+    public static (string? Adapter, string? Model) RenderStepRouting(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        Dictionary<string, string> rootInputs = ResolveRootInputs(run, graph);
+        return RenderStepRoutingCore(graph, step, rootInputs);
+    }
+
+    /// <summary>
+    /// 在 WorkflowRun 尚未创建前（如派发门禁预检入口步骤），结合 task.WorkflowInputs 与 graph.Inputs 默认值
+    /// 渲染步骤级 adapter / model 模板（支持入口步骤位于嵌套子流程内）。
+    /// </summary>
+    public static (string? Adapter, string? Model) RenderStepRoutingFromInputs(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        IReadOnlyDictionary<string, string>? providedInputs)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        Dictionary<string, string> rootInputs = ResolveRootInputs(graph, providedInputs);
+        return RenderStepRoutingCore(graph, step, rootInputs);
+    }
+
+    private static (string? Adapter, string? Model) RenderStepRoutingCore(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        Dictionary<string, string> rootInputs)
+    {
+        if (step.Adapter is null && step.Model is null)
+        {
+            return (null, null);
+        }
+
+        IReadOnlyDictionary<string, string> effectiveInputs = rootInputs;
+        foreach (string domainId in step.SubflowStack)
+        {
+            if (!graph.SubflowDomains.TryGetValue(domainId, out CompiledSubflowDomain? domain))
+            {
+                effectiveInputs = new Dictionary<string, string>(StringComparer.Ordinal);
+                continue;
+            }
+
+            WorkflowTemplateContext callerCtx = new()
+            {
+                WorkflowId = graph.WorkflowId,
+                StepId = step.Id,
+                StepLocalId = step.LocalStepId,
+                SubflowInstanceId = !string.IsNullOrWhiteSpace(domain.ParentDomainId)
+                    ? domain.ParentDomainId
+                    : ResolveSafeWorkflowBareId(graph.WorkflowId),
+                Inputs = effectiveInputs
+            };
+
+            Dictionary<string, string> bound = new(StringComparer.Ordinal);
+            foreach ((string key, string expr) in domain.InputBindings)
+            {
+                bound[key] = WorkflowTemplateRenderer.Render(expr, callerCtx);
+            }
+
+            effectiveInputs = bound;
+        }
+
+        WorkflowTemplateContext stepCtx = new()
+        {
+            WorkflowId = graph.WorkflowId,
+            StepId = step.Id,
+            StepLocalId = step.LocalStepId,
+            Inputs = effectiveInputs
+        };
+
+        string? renderedAdapter = RenderOptionalRoutingField(step.Adapter, stepCtx);
+        string? renderedModel = RenderOptionalRoutingField(step.Model, stepCtx);
+        return (renderedAdapter, renderedModel);
+    }
+
+    private static string? RenderOptionalRoutingField(string? template, WorkflowTemplateContext ctx)
+    {
+        if (string.IsNullOrWhiteSpace(template))
+        {
+            return null;
+        }
+
+        string rendered = WorkflowTemplateRenderer.ContainsTemplateToken(template)
+            ? WorkflowTemplateRenderer.Render(template, ctx)
+            : template;
+        string trimmed = rendered.Trim();
+        return string.IsNullOrEmpty(trimmed) ? null : trimmed;
+    }
+
+    private static string ResolveSafeWorkflowBareId(string? workflowId)
+    {
+        if (string.IsNullOrWhiteSpace(workflowId))
+        {
+            return "root";
+        }
+
+        string trimmed = workflowId.Trim();
+        int colon = trimmed.IndexOf(':');
+        string bare = colon >= 0 ? trimmed[(colon + 1)..].Trim() : trimmed;
+        return string.IsNullOrEmpty(bare) ? "root" : bare;
     }
 
     public static ComposedWorkflowStepPrompt Compose(
@@ -276,6 +401,16 @@ public static class WorkflowPromptComposer
 
     public static Dictionary<string, string> ResolveRootInputs(WorkflowRunRecord run, CompiledWorkflowGraph graph)
     {
+        Dictionary<string, string>? provided = !string.IsNullOrWhiteSpace(run.InputsJson)
+            ? JsonSerializer.Deserialize<Dictionary<string, string>>(run.InputsJson, BoardJsonOptions.McpCompact)
+            : null;
+        return ResolveRootInputs(graph, provided);
+    }
+
+    public static Dictionary<string, string> ResolveRootInputs(
+        CompiledWorkflowGraph graph,
+        IReadOnlyDictionary<string, string>? providedInputs)
+    {
         Dictionary<string, string> result = new(StringComparer.Ordinal);
         foreach ((string key, WorkflowInputSpec spec) in graph.Inputs)
         {
@@ -285,17 +420,11 @@ public static class WorkflowPromptComposer
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(run.InputsJson))
+        if (providedInputs is not null)
         {
-            Dictionary<string, string>? provided = JsonSerializer.Deserialize<Dictionary<string, string>>(
-                run.InputsJson,
-                BoardJsonOptions.McpCompact);
-            if (provided is not null)
+            foreach ((string key, string val) in providedInputs)
             {
-                foreach ((string key, string val) in provided)
-                {
-                    result[key] = val;
-                }
+                result[key] = val;
             }
         }
 

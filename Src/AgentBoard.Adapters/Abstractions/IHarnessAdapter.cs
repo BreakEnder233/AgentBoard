@@ -11,6 +11,7 @@ public interface IHarnessAdapter
     HarnessCapabilities Capabilities => HarnessCapabilities.CreateDefault(Name);
 
     IReadOnlyList<AdapterModelOption> GetBuiltInModels() => [];
+    string ResolveUnconfiguredTierFallback(string tierKey, string fallbackModel) => fallbackModel;
     Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken);
     Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken) =>
         Task.FromResult(false);

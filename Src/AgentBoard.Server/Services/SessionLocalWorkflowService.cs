@@ -1,3 +1,6 @@
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Services;
 using AgentBoard.Workflow.Dsl;
@@ -81,6 +84,7 @@ public sealed class SessionLocalWorkflowService
 
     private readonly SqliteWorkflowRunRepository _repository;
     private readonly WorkflowRuntimeEngine _engine = new();
+    private readonly HarnessAdapterRegistry? _adapterRegistry;
     private readonly BoardChangeNotifier? _notifier;
     private readonly ILogger<SessionLocalWorkflowService>? _logger;
     private readonly Lock _syncRoot = new();
@@ -88,11 +92,13 @@ public sealed class SessionLocalWorkflowService
     public SessionLocalWorkflowService(
         UserBoardConfigStore userConfigStore,
         BoardChangeNotifier? notifier = null,
-        ILogger<SessionLocalWorkflowService>? logger = null)
+        ILogger<SessionLocalWorkflowService>? logger = null,
+        HarnessAdapterRegistry? adapterRegistry = null)
         : this(
             (userConfigStore ?? throw new ArgumentNullException(nameof(userConfigStore))).UserHomeDirectory,
             notifier,
-            logger)
+            logger,
+            adapterRegistry: adapterRegistry)
     {
     }
 
@@ -101,7 +107,8 @@ public sealed class SessionLocalWorkflowService
         BoardChangeNotifier? notifier = null,
         ILogger<SessionLocalWorkflowService>? logger = null,
         int maxRetainedTerminalRuns = DefaultMaxRetainedTerminalRuns,
-        TimeSpan? terminalRunRetention = null)
+        TimeSpan? terminalRunRetention = null,
+        HarnessAdapterRegistry? adapterRegistry = null)
     {
         if (string.IsNullOrWhiteSpace(userHomeDirectory))
         {
@@ -114,6 +121,7 @@ public sealed class SessionLocalWorkflowService
         RunsRootDirectory = Path.Combine(UserHomeDirectory, "workflow-runs");
         MaxRetainedTerminalRuns = Math.Max(0, maxRetainedTerminalRuns);
         TerminalRunRetention = terminalRunRetention ?? DefaultTerminalRunRetention;
+        _adapterRegistry = adapterRegistry;
         _notifier = notifier;
         _logger = logger;
 
@@ -458,7 +466,11 @@ public sealed class SessionLocalWorkflowService
 
             CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
             CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
-            ComposedWorkflowStepPrompt composed = WorkflowPromptComposer.Compose(run, graph, step);
+            ComposedWorkflowStepPrompt composed = WorkflowPromptComposer.Compose(
+                run,
+                graph,
+                step,
+                BuildComposeOptions(run, graph, step));
 
             return new SessionLocalPendingApproval(
                 RunId: run.RunId,
@@ -690,7 +702,11 @@ public sealed class SessionLocalWorkflowService
 
             if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.Check)
             {
-                WorkflowTemplateContext tplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, step);
+                WorkflowTemplateContext tplCtx = WorkflowPromptComposer.BuildTemplateContext(
+                    run,
+                    graph,
+                    step,
+                    BuildComposeOptions(run, graph, step));
                 WorkflowCheckEvaluationContext checkCtx = new()
                 {
                     TemplateContext = tplCtx,
@@ -736,7 +752,11 @@ public sealed class SessionLocalWorkflowService
             if (step.Kind == WorkflowStepKind.Deliver
                 && step.DeliverMode is WorkflowDeliverMode.Complete or WorkflowDeliverMode.Auto)
             {
-                ComposedWorkflowStepPrompt composed = WorkflowPromptComposer.Compose(run, graph, step);
+                ComposedWorkflowStepPrompt composed = WorkflowPromptComposer.Compose(
+                run,
+                graph,
+                step,
+                BuildComposeOptions(run, graph, step));
                 string summary = !string.IsNullOrWhiteSpace(composed.RenderedSummary)
                     ? composed.RenderedSummary
                     : $"工作流 '{graph.WorkflowId}' 已完成交付。";
@@ -816,7 +836,7 @@ public sealed class SessionLocalWorkflowService
         }
     }
 
-    private static ComposedWorkflowStepPrompt? TryComposeCurrentStep(WorkflowRunRecord run, CompiledWorkflowGraph graph)
+    private ComposedWorkflowStepPrompt? TryComposeCurrentStep(WorkflowRunRecord run, CompiledWorkflowGraph graph)
     {
         if (run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId))
         {
@@ -824,7 +844,62 @@ public sealed class SessionLocalWorkflowService
         }
 
         CompiledWorkflowStep? step = graph.FindStep(run.CurrentStepId);
-        return step is null ? null : WorkflowPromptComposer.Compose(run, graph, step);
+        return step is null
+            ? null
+            : WorkflowPromptComposer.Compose(run, graph, step, BuildComposeOptions(run, graph, step));
+    }
+
+    private WorkflowPromptComposeOptions BuildComposeOptions(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        (string? stepAdapter, _) = WorkflowPromptComposer.RenderStepRouting(run, graph, step);
+        string? effectiveAdapter = !string.IsNullOrWhiteSpace(stepAdapter) ? stepAdapter : run.AdapterName;
+        HarnessPromptProfile profile = ResolvePromptProfile(effectiveAdapter);
+        return new WorkflowPromptComposeOptions
+        {
+            AuditSubagentGuidance = !string.IsNullOrWhiteSpace(profile.AuditSubagentGuidance)
+                ? profile.AuditSubagentGuidance
+                : WorkflowPromptComposeOptions.DefaultAuditSubagentGuidance,
+            SubagentGuidance = profile.SubagentGuidance ?? string.Empty
+        };
+    }
+
+    private HarnessPromptProfile ResolvePromptProfile(string? adapterName)
+    {
+        if (!string.IsNullOrWhiteSpace(adapterName))
+        {
+            string trimmed = adapterName.Trim();
+            if (_adapterRegistry is not null
+                && _adapterRegistry.TryResolve(trimmed, out IHarnessAdapter? adapter)
+                && adapter is not null)
+            {
+                return adapter.Capabilities.PromptProfile ?? HarnessPromptProfile.Generic;
+            }
+
+            if (string.Equals(trimmed, AdapterConsts.ADAPTER_ANTIGRAVITY, StringComparison.OrdinalIgnoreCase))
+            {
+                return HarnessPromptProfile.Antigravity;
+            }
+
+            if (string.Equals(trimmed, AdapterConsts.ADAPTER_PASEO, StringComparison.OrdinalIgnoreCase))
+            {
+                return HarnessPromptProfile.Paseo;
+            }
+
+            if (string.Equals(trimmed, AdapterConsts.ADAPTER_CLAUDE_CODE, StringComparison.OrdinalIgnoreCase))
+            {
+                return HarnessPromptProfile.ClaudeCode;
+            }
+
+            if (string.Equals(trimmed, AdapterConsts.ADAPTER_CODEX, StringComparison.OrdinalIgnoreCase))
+            {
+                return HarnessPromptProfile.Codex;
+            }
+        }
+
+        return HarnessPromptProfile.Generic;
     }
 
     private static SessionLocalWorkflowOperationResult FailureResult(IReadOnlyList<WorkflowDiagnostic> diagnostics)

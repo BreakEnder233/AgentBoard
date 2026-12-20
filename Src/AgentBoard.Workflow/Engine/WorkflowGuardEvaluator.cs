@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -318,6 +319,8 @@ public static partial class WorkflowGuardEvaluator
             }
         }
 
+        string? verdictSummary = null;
+        string resolvedVerdict = "pass";
         if (!string.IsNullOrWhiteSpace(spec.VerdictField))
         {
             string? extracted = ExtractVerdict(artifactContent, spec.VerdictField)
@@ -338,14 +341,10 @@ public static partial class WorkflowGuardEvaluator
 
             if (passValues.Any(v => string.Equals(v, normalized, StringComparison.OrdinalIgnoreCase)))
             {
-                return new WorkflowCheckResult(
-                    true,
-                    normalized,
-                    $"裁决检查通过：{spec.VerdictField}={extracted}。",
-                    resolvedArtifactPath);
+                resolvedVerdict = normalized;
+                verdictSummary = $"裁决检查通过：{spec.VerdictField}={extracted}";
             }
-
-            if (failValues.Any(v => string.Equals(v, normalized, StringComparison.OrdinalIgnoreCase)))
+            else if (failValues.Any(v => string.Equals(v, normalized, StringComparison.OrdinalIgnoreCase)))
             {
                 return new WorkflowCheckResult(
                     false,
@@ -354,22 +353,38 @@ public static partial class WorkflowGuardEvaluator
                     resolvedArtifactPath,
                     FailureCode: "VERDICT_FAILED");
             }
-
-            return new WorkflowCheckResult(
-                false,
-                normalized,
-                $"裁决字段 '{spec.VerdictField}' 的值 '{extracted}' 不在允许的通过值列表中。",
-                resolvedArtifactPath,
-                FailureCode: "VERDICT_UNRECOGNIZED");
+            else
+            {
+                return new WorkflowCheckResult(
+                    false,
+                    normalized,
+                    $"裁决字段 '{spec.VerdictField}' 的值 '{extracted}' 不在允许的通过值列表中。",
+                    resolvedArtifactPath,
+                    FailureCode: "VERDICT_UNRECOGNIZED");
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(spec.Expression))
         {
             string renderedExpr = WorkflowTemplateRenderer.Render(spec.Expression, context.TemplateContext).Trim();
             bool exprPassed = EvaluateSafeBooleanExpression(renderedExpr);
-            return exprPassed
-                ? new WorkflowCheckResult(true, "pass", $"表达式检查通过：{renderedExpr}", resolvedArtifactPath)
-                : new WorkflowCheckResult(false, "fail", $"表达式检查未通过：{renderedExpr}", resolvedArtifactPath, FailureCode: "EXPRESSION_FALSE");
+            if (!exprPassed)
+            {
+                string failMsg = verdictSummary is not null
+                    ? $"{verdictSummary}，但表达式检查未通过：{renderedExpr}"
+                    : $"表达式检查未通过：{renderedExpr}";
+                return new WorkflowCheckResult(false, "fail", failMsg, resolvedArtifactPath, FailureCode: "EXPRESSION_FALSE");
+            }
+
+            string passMsg = verdictSummary is not null
+                ? $"{verdictSummary}；表达式检查通过：{renderedExpr}"
+                : $"表达式检查通过：{renderedExpr}";
+            return new WorkflowCheckResult(true, resolvedVerdict, passMsg, resolvedArtifactPath);
+        }
+
+        if (verdictSummary is not null)
+        {
+            return new WorkflowCheckResult(true, resolvedVerdict, $"{verdictSummary}。", resolvedArtifactPath);
         }
 
         return new WorkflowCheckResult(true, "pass", "产物存在性检查通过。", resolvedArtifactPath);
@@ -474,31 +489,51 @@ public static partial class WorkflowGuardEvaluator
         return lastOutsideFence ?? lastAny;
     }
 
-    internal static bool EvaluateSafeBooleanExpression(string expression)
+    public static bool EvaluateSafeBooleanExpression(string expression)
     {
-        if (string.IsNullOrWhiteSpace(expression))
+        return EvaluateSafeBooleanExpressionCore(expression, depth: 0);
+    }
+
+    private static bool EvaluateSafeBooleanExpressionCore(string expression, int depth)
+    {
+        const int maxExpressionDepth = 64;
+        if (depth > maxExpressionDepth || string.IsNullOrWhiteSpace(expression))
         {
             return false;
         }
 
+        string trimmed = expression.Trim();
+        if (!HasBalancedParentheses(trimmed))
+        {
+            return false;
+        }
+
+        while (HasEnclosingParentheses(trimmed))
+        {
+            trimmed = trimmed[1..^1].Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                return false;
+            }
+        }
+
         // Handle logical OR
-        string[] orParts = SplitTopLevel(expression, "||");
+        string[] orParts = SplitTopLevel(trimmed, "||");
         if (orParts.Length > 1)
         {
-            return orParts.Any(EvaluateSafeBooleanExpression);
+            return orParts.Any(p => EvaluateSafeBooleanExpressionCore(p, depth + 1));
         }
 
         // Handle logical AND
-        string[] andParts = SplitTopLevel(expression, "&&");
+        string[] andParts = SplitTopLevel(trimmed, "&&");
         if (andParts.Length > 1)
         {
-            return andParts.All(EvaluateSafeBooleanExpression);
+            return andParts.All(p => EvaluateSafeBooleanExpressionCore(p, depth + 1));
         }
 
-        string trimmed = expression.Trim();
-        if (trimmed.StartsWith('!'))
+        if (trimmed.StartsWith('!') && !trimmed.StartsWith("!=", StringComparison.Ordinal))
         {
-            return !EvaluateSafeBooleanExpression(trimmed[1..]);
+            return !EvaluateSafeBooleanExpressionCore(trimmed[1..], depth + 1);
         }
 
         int neqIdx = IndexOfTopLevel(trimmed, "!=");
@@ -517,6 +552,38 @@ public static partial class WorkflowGuardEvaluator
             return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
         }
 
+        int lteIdx = IndexOfTopLevel(trimmed, "<=");
+        if (lteIdx >= 0)
+        {
+            return TryCompareNumbers(trimmed[..lteIdx], trimmed[(lteIdx + 2)..], out int cmp) && cmp <= 0;
+        }
+
+        int gteIdx = IndexOfTopLevel(trimmed, ">=");
+        if (gteIdx >= 0)
+        {
+            return TryCompareNumbers(trimmed[..gteIdx], trimmed[(gteIdx + 2)..], out int cmp) && cmp >= 0;
+        }
+
+        int ltIdx = IndexOfTopLevel(trimmed, "<");
+        if (ltIdx >= 0)
+        {
+            return TryCompareNumbers(trimmed[..ltIdx], trimmed[(ltIdx + 1)..], out int cmp) && cmp < 0;
+        }
+
+        int gtIdx = IndexOfTopLevel(trimmed, ">");
+        if (gtIdx >= 0)
+        {
+            return TryCompareNumbers(trimmed[..gtIdx], trimmed[(gtIdx + 1)..], out int cmp) && cmp > 0;
+        }
+
+        int containsIdx = IndexOfTopLevelKeyword(trimmed, "contains");
+        if (containsIdx >= 0)
+        {
+            string left = Unquote(trimmed[..containsIdx].Trim());
+            string right = Unquote(trimmed[(containsIdx + "contains".Length)..].Trim());
+            return left.Contains(right, StringComparison.OrdinalIgnoreCase);
+        }
+
         string single = Unquote(trimmed);
         if (string.Equals(single, "true", StringComparison.OrdinalIgnoreCase))
         {
@@ -532,10 +599,109 @@ public static partial class WorkflowGuardEvaluator
         return !string.IsNullOrWhiteSpace(single);
     }
 
+    private static bool TryCompareNumbers(string leftRaw, string rightRaw, out int comparison)
+    {
+        string left = Unquote(leftRaw.Trim());
+        string right = Unquote(rightRaw.Trim());
+        if (decimal.TryParse(left, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal lVal)
+            && decimal.TryParse(right, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal rVal))
+        {
+            comparison = lVal.CompareTo(rVal);
+            return true;
+        }
+
+        comparison = 0;
+        return false;
+    }
+
+    private static bool HasBalancedParentheses(string text)
+    {
+        int parenDepth = 0;
+        char quote = '\0';
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (quote != '\0')
+            {
+                if (ch == quote)
+                {
+                    quote = '\0';
+                }
+                continue;
+            }
+
+            if (ch is '\'' or '"')
+            {
+                quote = ch;
+                continue;
+            }
+
+            if (ch == '(')
+            {
+                parenDepth++;
+            }
+            else if (ch == ')')
+            {
+                parenDepth--;
+                if (parenDepth < 0)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return parenDepth == 0 && quote == '\0';
+    }
+
+    private static bool HasEnclosingParentheses(string text)
+    {
+        if (text.Length < 2 || text[0] != '(' || text[^1] != ')')
+        {
+            return false;
+        }
+
+        int parenDepth = 0;
+        char quote = '\0';
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (quote != '\0')
+            {
+                if (ch == quote)
+                {
+                    quote = '\0';
+                }
+                continue;
+            }
+
+            if (ch is '\'' or '"')
+            {
+                quote = ch;
+                continue;
+            }
+
+            if (ch == '(')
+            {
+                parenDepth++;
+            }
+            else if (ch == ')')
+            {
+                parenDepth--;
+                if (parenDepth == 0 && i < text.Length - 1)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return parenDepth == 0;
+    }
+
     private static string[] SplitTopLevel(string text, string op)
     {
         List<string> parts = [];
         int start = 0;
+        int parenDepth = 0;
         char quote = '\0';
         for (int i = 0; i <= text.Length - op.Length; i++)
         {
@@ -555,7 +721,22 @@ public static partial class WorkflowGuardEvaluator
                 continue;
             }
 
-            if (text.AsSpan(i, op.Length).SequenceEqual(op.AsSpan()))
+            if (ch == '(')
+            {
+                parenDepth++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (parenDepth > 0)
+                {
+                    parenDepth--;
+                }
+                continue;
+            }
+
+            if (parenDepth == 0 && text.AsSpan(i, op.Length).SequenceEqual(op.AsSpan()))
             {
                 parts.Add(text[start..i]);
                 i += op.Length - 1;
@@ -569,6 +750,7 @@ public static partial class WorkflowGuardEvaluator
 
     private static int IndexOfTopLevel(string text, string op)
     {
+        int parenDepth = 0;
         char quote = '\0';
         for (int i = 0; i <= text.Length - op.Length; i++)
         {
@@ -588,9 +770,77 @@ public static partial class WorkflowGuardEvaluator
                 continue;
             }
 
-            if (text.AsSpan(i, op.Length).SequenceEqual(op.AsSpan()))
+            if (ch == '(')
+            {
+                parenDepth++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (parenDepth > 0)
+                {
+                    parenDepth--;
+                }
+                continue;
+            }
+
+            if (parenDepth == 0 && text.AsSpan(i, op.Length).SequenceEqual(op.AsSpan()))
             {
                 return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int IndexOfTopLevelKeyword(string text, string keyword)
+    {
+        int parenDepth = 0;
+        char quote = '\0';
+        for (int i = 0; i <= text.Length - keyword.Length; i++)
+        {
+            char ch = text[i];
+            if (quote != '\0')
+            {
+                if (ch == quote)
+                {
+                    quote = '\0';
+                }
+                continue;
+            }
+
+            if (ch is '\'' or '"')
+            {
+                quote = ch;
+                continue;
+            }
+
+            if (ch == '(')
+            {
+                parenDepth++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (parenDepth > 0)
+                {
+                    parenDepth--;
+                }
+                continue;
+            }
+
+            if (parenDepth == 0
+                && text.AsSpan(i, keyword.Length).Equals(keyword.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                bool leftBoundary = i > 0 && char.IsWhiteSpace(text[i - 1]);
+                int after = i + keyword.Length;
+                bool rightBoundary = after < text.Length && char.IsWhiteSpace(text[after]);
+                if (leftBoundary && rightBoundary)
+                {
+                    return i;
+                }
             }
         }
 

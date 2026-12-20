@@ -75,6 +75,83 @@ public sealed class PaseoModelResolver
         return ResolveProviderAndModel(requestedModel);
     }
 
+    /// <summary>
+    /// 当用户未配置 pro/flash/lite 档位映射时，仅在当前有效 Provider 为 antigravity 时映射为
+    /// pro / flash / flash_lite；若当前有效 Provider 为非 Antigravity（如 claude / codex / openai），
+    /// 必须安全回退 fallbackModel，严禁静默跨 Provider 跳回 Antigravity。
+    /// </summary>
+    public string ResolveUnconfiguredTierFallback(string tierKey, string fallbackModel)
+    {
+        if (string.IsNullOrWhiteSpace(tierKey))
+        {
+            return fallbackModel;
+        }
+
+        if (!IsEffectiveProviderAntigravity(fallbackModel))
+        {
+            return fallbackModel;
+        }
+
+        return tierKey.Trim().ToLowerInvariant() switch
+        {
+            "pro" => "pro",
+            "flash" => "flash",
+            "lite" or "flash_lite" or "flash-lite" => "flash_lite",
+            _ => fallbackModel
+        };
+    }
+
+    private bool IsEffectiveProviderAntigravity(string? fallbackModel)
+    {
+        string trimmedFallback = fallbackModel?.Trim() ?? string.Empty;
+        bool hasConcreteFallback = !string.IsNullOrEmpty(trimmedFallback)
+            && !string.Equals(trimmedFallback, "auto", StringComparison.OrdinalIgnoreCase);
+
+        if (hasConcreteFallback)
+        {
+            int slashIndex = trimmedFallback.IndexOf('/');
+            if (slashIndex > 0)
+            {
+                string explicitProvider = trimmedFallback[..slashIndex].Trim();
+                return string.Equals(explicitProvider, AdapterConsts.PASEO_DEFAULT_PROVIDER, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        IReadOnlyList<AdapterModelOption> synced = GetSyncedProviderModels();
+        bool hasAntigravity;
+        lock (_cacheLock)
+        {
+            hasAntigravity = _cachedHasAntigravityProvider;
+        }
+
+        if (synced.Count == 0)
+        {
+            return true;
+        }
+
+        if (hasConcreteFallback)
+        {
+            AdapterModelOption? matched = synced.FirstOrDefault(m =>
+                string.Equals(m.ModelId, trimmedFallback, StringComparison.OrdinalIgnoreCase)
+                || m.ModelId.EndsWith($"/{trimmedFallback}", StringComparison.OrdinalIgnoreCase));
+            if (matched is not null)
+            {
+                string matchedProvider = ResolveProviderAndModel(matched.ModelId).Provider;
+                return string.Equals(matchedProvider, AdapterConsts.PASEO_DEFAULT_PROVIDER, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return hasAntigravity;
+        }
+
+        if (!hasAntigravity)
+        {
+            return false;
+        }
+
+        string defaultSyncedProvider = ResolveProviderAndModel(synced[0].ModelId).Provider;
+        return string.Equals(defaultSyncedProvider, AdapterConsts.PASEO_DEFAULT_PROVIDER, StringComparison.OrdinalIgnoreCase);
+    }
+
     public IReadOnlyList<AdapterModelOption> GetBuiltInModels()
     {
         IReadOnlyList<AdapterModelOption> synced = GetSyncedProviderModels();

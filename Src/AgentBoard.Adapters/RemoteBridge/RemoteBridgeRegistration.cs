@@ -13,6 +13,7 @@ public sealed class RemoteBridgeRegistration
     public string? AuthToken { get; init; }
     public string? OpenHintTemplate { get; init; }
     public List<AdapterModelOption> Models { get; init; } = [];
+    public Dictionary<string, string>? TierModels { get; init; }
     public string? PluginVersion { get; init; }
     public string? PluginCodeHash { get; init; }
     public string? PluginLoadedAt { get; init; }

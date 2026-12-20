@@ -54,6 +54,16 @@ public sealed class HarnessPromptProfile
         AuditSubagentGuidance = "若当前 Codex 会话开放独立子代理工具（如 `spawn_agent`），每轮必须新开只读独立审查子代理（严禁复用上一轮）；否则降级通过看板 `board_create_task(parentTaskId=..., executionMode=\"PlanOnly\")` + `board_wait_tasks` 派发独立只读审计子单。"
     };
 
+    public static HarnessPromptProfile RemoteBridge { get; } = new()
+    {
+        FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
+        SupportsSubagentDelegation = true,
+        SubagentGuidance = "需要摸底多个陌生模块、通读大型源码/配置或排查长日志时，优先使用当前远程宿主运行环境提供的独立子代理工具返回精简结论，避免上下文膨胀。",
+        WaitCommandGuidance = "在后台运行返回的等待命令并结束本轮等待，切勿轮询",
+        IdleNoticeGuidance = string.Empty,
+        AuditSubagentGuidance = "每轮优先使用当前远程宿主运行环境提供的独立子代理工具新开只读独立审查子代理（严禁复用历史轮次子代理）；若当前宿主未开放子代理工具，则降级通过看板 `board_create_task(parentTaskId=..., executionMode=\"PlanOnly\")` + `board_wait_tasks` 派发独立只读审计子单。"
+    };
+
     public static HarnessPromptProfile Generic { get; } = new()
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,

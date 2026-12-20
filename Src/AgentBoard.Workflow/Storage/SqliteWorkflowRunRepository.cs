@@ -104,6 +104,12 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     TransitionEdgeKind TEXT NULL,
                     OutputJson TEXT NULL,
                     Error TEXT NULL,
+                    InputTokens INTEGER NOT NULL DEFAULT 0,
+                    OutputTokens INTEGER NOT NULL DEFAULT 0,
+                    CachedTokens INTEGER NOT NULL DEFAULT 0,
+                    EstimatedCostUsd REAL NOT NULL DEFAULT 0,
+                    UsageSource TEXT NULL,
+                    AdvanceRejectionCount INTEGER NOT NULL DEFAULT 0,
                     StartedAtUtc TEXT NOT NULL,
                     EndedAtUtc TEXT NULL,
                     FOREIGN KEY (RunId) REFERENCES WorkflowRuns(RunId) ON DELETE CASCADE
@@ -113,8 +119,46 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ON WorkflowStepExecutions(RunId, Sequence);
                 """);
             cmd.ExecuteNonQuery();
+            EnsureStepExecutionColumns(conn, tx);
             return 0;
         });
+    }
+
+    private static void EnsureStepExecutionColumns(SqliteConnection conn, SqliteTransaction? tx)
+    {
+        HashSet<string> existing = new(StringComparer.OrdinalIgnoreCase);
+        using (SqliteCommand infoCmd = CreateCommand(conn, tx, "PRAGMA table_info(WorkflowStepExecutions);"))
+        using (SqliteDataReader reader = infoCmd.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                existing.Add(reader.GetString(1));
+            }
+        }
+
+        (string Column, string Definition)[] migrations =
+        [
+            ("InputTokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("OutputTokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("CachedTokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("EstimatedCostUsd", "REAL NOT NULL DEFAULT 0"),
+            ("UsageSource", "TEXT NULL"),
+            ("AdvanceRejectionCount", "INTEGER NOT NULL DEFAULT 0")
+        ];
+
+        foreach ((string column, string definition) in migrations)
+        {
+            if (existing.Contains(column))
+            {
+                continue;
+            }
+
+            using SqliteCommand alterCmd = CreateCommand(
+                conn,
+                tx,
+                $"ALTER TABLE WorkflowStepExecutions ADD COLUMN {column} {definition};");
+            alterCmd.ExecuteNonQuery();
+        }
     }
 
     public T ExecuteInTransaction<T>(Func<T> action)
@@ -357,12 +401,14 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ExecutionId, RunId, Sequence, StepId, StepKind, SubflowInstanceId, SubflowDomainId,
                     GlobalAttempt, LoopIteration, StepToken, Status, SessionId, AdapterName, Model,
                     TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
-                    Error, StartedAtUtc, EndedAtUtc
+                    Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
+                    AdvanceRejectionCount, StartedAtUtc, EndedAtUtc
                 ) VALUES (
                     $executionId, $runId, $sequence, $stepId, $stepKind, $subflowInstanceId, $subflowDomainId,
                     $globalAttempt, $loopIteration, $stepToken, $status, $sessionId, $adapterName, $model,
                     $testRunId, $candidateFingerprint, $verdict, $nextStepId, $transitionEdgeKind, $outputJson,
-                    $error, $startedAtUtc, $endedAtUtc
+                    $error, $inputTokens, $outputTokens, $cachedTokens, $estimatedCostUsd, $usageSource,
+                    $advanceRejectionCount, $startedAtUtc, $endedAtUtc
                 );
                 """);
             BindExecutionParameters(cmd, execution);
@@ -397,6 +443,12 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     TransitionEdgeKind = $transitionEdgeKind,
                     OutputJson = $outputJson,
                     Error = $error,
+                    InputTokens = $inputTokens,
+                    OutputTokens = $outputTokens,
+                    CachedTokens = $cachedTokens,
+                    EstimatedCostUsd = $estimatedCostUsd,
+                    UsageSource = $usageSource,
+                    AdvanceRejectionCount = $advanceRejectionCount,
                     StartedAtUtc = $startedAtUtc,
                     EndedAtUtc = $endedAtUtc
                 WHERE ExecutionId = $executionId;
@@ -514,7 +566,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         ExecutionId, RunId, Sequence, StepId, StepKind, SubflowInstanceId, SubflowDomainId,
         GlobalAttempt, LoopIteration, StepToken, Status, SessionId, AdapterName, Model,
         TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
-        Error, StartedAtUtc, EndedAtUtc
+        Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
+        AdvanceRejectionCount, StartedAtUtc, EndedAtUtc
         """;
 
     private static void BindRunParameters(SqliteCommand cmd, WorkflowRunRecord run)
@@ -615,6 +668,12 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ? JsonSerializer.Serialize(execution.Output, BoardJsonOptions.McpCompact)
             : DBNull.Value);
         cmd.Parameters.AddWithValue("$error", (object?)execution.Error ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$inputTokens", Math.Max(0L, execution.InputTokens));
+        cmd.Parameters.AddWithValue("$outputTokens", Math.Max(0L, execution.OutputTokens));
+        cmd.Parameters.AddWithValue("$cachedTokens", Math.Max(0L, execution.CachedTokens));
+        cmd.Parameters.AddWithValue("$estimatedCostUsd", (double)Math.Max(0m, execution.EstimatedCostUsd));
+        cmd.Parameters.AddWithValue("$usageSource", (object?)execution.UsageSource ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$advanceRejectionCount", Math.Max(0, execution.AdvanceRejectionCount));
         cmd.Parameters.AddWithValue("$startedAtUtc", execution.StartedAtUtc.ToString("O"));
         cmd.Parameters.AddWithValue("$endedAtUtc", execution.EndedAtUtc.HasValue ? execution.EndedAtUtc.Value.ToString("O") : DBNull.Value);
     }
@@ -646,10 +705,16 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                 ? null
                 : JsonSerializer.Deserialize<WorkflowStepOutput>(reader.GetString(19), BoardJsonOptions.McpCompact),
             Error = reader.IsDBNull(20) ? null : reader.GetString(20),
-            StartedAtUtc = DateTimeOffset.Parse(reader.GetString(21), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-            EndedAtUtc = reader.IsDBNull(22)
+            InputTokens = reader.IsDBNull(21) ? 0L : reader.GetInt64(21),
+            OutputTokens = reader.IsDBNull(22) ? 0L : reader.GetInt64(22),
+            CachedTokens = reader.IsDBNull(23) ? 0L : reader.GetInt64(23),
+            EstimatedCostUsd = reader.IsDBNull(24) ? 0m : Convert.ToDecimal(reader.GetDouble(24), CultureInfo.InvariantCulture),
+            UsageSource = reader.IsDBNull(25) ? null : reader.GetString(25),
+            AdvanceRejectionCount = reader.IsDBNull(26) ? 0 : reader.GetInt32(26),
+            StartedAtUtc = DateTimeOffset.Parse(reader.GetString(27), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            EndedAtUtc = reader.IsDBNull(28)
                 ? null
-                : DateTimeOffset.Parse(reader.GetString(22), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                : DateTimeOffset.Parse(reader.GetString(28), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
         };
     }
 

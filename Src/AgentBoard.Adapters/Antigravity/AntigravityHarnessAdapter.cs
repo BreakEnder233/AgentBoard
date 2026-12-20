@@ -40,6 +40,22 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
 
     public bool IsAvailable => _connectionStore.GetSnapshot().IsConfigured;
 
+    public string ResolveUnconfiguredTierFallback(string tierKey, string fallbackModel)
+    {
+        if (string.IsNullOrWhiteSpace(tierKey))
+        {
+            return fallbackModel;
+        }
+
+        return tierKey.Trim().ToLowerInvariant() switch
+        {
+            "pro" => "pro",
+            "flash" => "flash",
+            "lite" or "flash_lite" or "flash-lite" => "flash_lite",
+            _ => fallbackModel
+        };
+    }
+
     public IReadOnlyList<AdapterModelOption> GetBuiltInModels()
     {
         IReadOnlyList<AdapterModelOption> cliModels;

@@ -6,6 +6,7 @@ using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.RemoteBridge;
@@ -25,6 +26,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
     private readonly Lock _stateLock = new();
     private RemoteBridgeRegistration _registration;
     private IReadOnlyList<AdapterModelOption> _cachedModels;
+    private Dictionary<string, string> _cachedTierModels;
     private bool _isAvailable;
     private string _statusSummary;
 
@@ -48,6 +50,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             AuthToken = string.IsNullOrWhiteSpace(registration.AuthToken) ? null : registration.AuthToken.Trim(),
             OpenHintTemplate = string.IsNullOrWhiteSpace(registration.OpenHintTemplate) ? null : registration.OpenHintTemplate.Trim(),
             Models = NormalizeModels(normalizedName, registration.Models),
+            TierModels = NormalizeTierModels(registration.TierModels),
             PluginVersion = NormalizeOptional(registration.PluginVersion),
             PluginCodeHash = NormalizeOptional(registration.PluginCodeHash),
             PluginLoadedAt = NormalizeOptional(registration.PluginLoadedAt),
@@ -56,6 +59,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             LastSeenAtUtc = registration.LastSeenAtUtc == default ? DateTimeOffset.UtcNow : registration.LastSeenAtUtc
         };
         _cachedModels = _registration.Models.ToList();
+        _cachedTierModels = new Dictionary<string, string>(_registration.TierModels ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
         _isAvailable = initiallyAvailable;
         _statusSummary = initiallyAvailable
             ? FormatConnectedStatusSummary(_registration)
@@ -103,7 +107,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 SupportsLiveProbe = true,
                 SupportsConnectionConfig = false,
                 SupportsDynamicModelSync = true,
-                PromptProfile = HarnessPromptProfile.Generic
+                PromptProfile = HarnessPromptProfile.RemoteBridge
             };
         }
     }
@@ -120,6 +124,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 AuthToken = _registration.AuthToken,
                 OpenHintTemplate = _registration.OpenHintTemplate,
                 Models = _cachedModels.ToList(),
+                TierModels = new Dictionary<string, string>(_cachedTierModels, StringComparer.OrdinalIgnoreCase),
                 PluginVersion = _registration.PluginVersion,
                 PluginCodeHash = _registration.PluginCodeHash,
                 PluginLoadedAt = _registration.PluginLoadedAt,
@@ -139,6 +144,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         lock (_stateLock)
         {
             List<AdapterModelOption> normalizedModels = NormalizeModels(_registration.AdapterName, registration.Models);
+            Dictionary<string, string> normalizedTiers = NormalizeTierModels(registration.TierModels);
             _registration = new RemoteBridgeRegistration
             {
                 AdapterName = _registration.AdapterName,
@@ -147,6 +153,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 AuthToken = string.IsNullOrWhiteSpace(registration.AuthToken) ? null : registration.AuthToken.Trim(),
                 OpenHintTemplate = string.IsNullOrWhiteSpace(registration.OpenHintTemplate) ? null : registration.OpenHintTemplate.Trim(),
                 Models = normalizedModels.Count > 0 ? normalizedModels : _cachedModels.ToList(),
+                TierModels = normalizedTiers.Count > 0 ? normalizedTiers : new Dictionary<string, string>(_cachedTierModels, StringComparer.OrdinalIgnoreCase),
                 PluginVersion = NormalizeOptional(registration.PluginVersion) ?? _registration.PluginVersion,
                 PluginCodeHash = NormalizeOptional(registration.PluginCodeHash) ?? _registration.PluginCodeHash,
                 PluginLoadedAt = NormalizeOptional(registration.PluginLoadedAt) ?? _registration.PluginLoadedAt,
@@ -158,6 +165,11 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
             if (normalizedModels.Count > 0)
             {
                 _cachedModels = normalizedModels;
+            }
+
+            if (normalizedTiers.Count > 0)
+            {
+                _cachedTierModels = normalizedTiers;
             }
 
             _isAvailable = markAvailable;
@@ -173,6 +185,24 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         {
             return _cachedModels;
         }
+    }
+
+    public string ResolveUnconfiguredTierFallback(string tierKey, string fallbackModel)
+    {
+        if (!UserModelTiersConfig.TryNormalizeTierKey(tierKey, out string normalizedTier))
+        {
+            return fallbackModel;
+        }
+
+        lock (_stateLock)
+        {
+            if (_cachedTierModels.TryGetValue(normalizedTier, out string? mapped) && !string.IsNullOrWhiteSpace(mapped))
+            {
+                return mapped;
+            }
+        }
+
+        return fallbackModel;
     }
 
     public async Task<HarnessProbeResult> ProbeAsync(bool clearOnFailure, CancellationToken cancellationToken)
@@ -202,7 +232,8 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 };
             }
 
-            List<AdapterModelOption>? parsedModels = TryParseModelsFromJson(Name, body);
+            (List<AdapterModelOption>? parsedModels, Dictionary<string, string>? parsedTierModels) =
+                TryParseModelsAndTiersFromJson(Name, body);
             string? remoteStatus = TryReadStringProperty(body, "statusSummary") ?? TryReadStringProperty(body, "message");
             string? remoteVersion = NormalizeOptional(TryReadStringProperty(body, "pluginVersion"));
             string? remoteCodeHash = NormalizeOptional(TryReadStringProperty(body, "pluginCodeHash"));
@@ -219,6 +250,11 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                     _cachedModels = parsedModels;
                 }
 
+                if (parsedTierModels is not null)
+                {
+                    _cachedTierModels = parsedTierModels;
+                }
+
                 _isAvailable = true;
                 _registration = new RemoteBridgeRegistration
                 {
@@ -228,6 +264,7 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                     AuthToken = _registration.AuthToken,
                     OpenHintTemplate = _registration.OpenHintTemplate,
                     Models = _cachedModels.ToList(),
+                    TierModels = new Dictionary<string, string>(_cachedTierModels, StringComparer.OrdinalIgnoreCase),
                     PluginVersion = remoteVersion ?? _registration.PluginVersion,
                     PluginCodeHash = remoteCodeHash ?? _registration.PluginCodeHash,
                     PluginLoadedAt = remoteLoadedAt ?? _registration.PluginLoadedAt,
@@ -634,76 +671,131 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         return result;
     }
 
-    private static List<AdapterModelOption>? TryParseModelsFromJson(string adapterName, string body)
+    private static Dictionary<string, string> NormalizeTierModels(IReadOnlyDictionary<string, string>? tierModels)
+    {
+        Dictionary<string, string> result = new(StringComparer.OrdinalIgnoreCase);
+        if (tierModels is null)
+        {
+            return result;
+        }
+
+        foreach ((string key, string value) in tierModels)
+        {
+            if (UserModelTiersConfig.TryNormalizeTierKey(key, out string normalizedTier) && !string.IsNullOrWhiteSpace(value))
+            {
+                result[normalizedTier] = value.Trim();
+            }
+        }
+
+        return result;
+    }
+
+    private static (List<AdapterModelOption>? Models, Dictionary<string, string>? TierModels) TryParseModelsAndTiersFromJson(
+        string adapterName,
+        string body)
     {
         if (string.IsNullOrWhiteSpace(body))
         {
-            return null;
+            return (null, null);
         }
 
         try
         {
             using JsonDocument doc = JsonDocument.Parse(body);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
-                !doc.RootElement.TryGetProperty("models", out JsonElement modelsEl) ||
-                modelsEl.ValueKind != JsonValueKind.Array)
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
-                return null;
+                return (null, null);
             }
 
-            List<AdapterModelOption> models = [];
-            int order = 0;
-            foreach (JsonElement item in modelsEl.EnumerateArray())
+            List<AdapterModelOption>? models = null;
+            Dictionary<string, string>? tierModels = null;
+
+            if (doc.RootElement.TryGetProperty("models", out JsonElement modelsEl) &&
+                modelsEl.ValueKind == JsonValueKind.Array)
             {
-                if (item.ValueKind == JsonValueKind.String)
+                models = [];
+                tierModels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                int order = 0;
+                foreach (JsonElement item in modelsEl.EnumerateArray())
                 {
-                    string? rawId = item.GetString();
-                    if (!string.IsNullOrWhiteSpace(rawId))
+                    if (item.ValueKind == JsonValueKind.String)
                     {
-                        string id = rawId.Trim();
-                        models.Add(new AdapterModelOption
+                        string? rawId = item.GetString();
+                        if (!string.IsNullOrWhiteSpace(rawId))
                         {
-                            AdapterName = adapterName,
-                            ModelId = id,
-                            DisplayName = id,
-                            Description = string.Empty,
-                            Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
-                            IsCustom = false,
-                            SortOrder = order++
-                        });
+                            string id = rawId.Trim();
+                            models.Add(new AdapterModelOption
+                            {
+                                AdapterName = adapterName,
+                                ModelId = id,
+                                DisplayName = id,
+                                Description = string.Empty,
+                                Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
+                                IsCustom = false,
+                                SortOrder = order++
+                            });
+                        }
+                        continue;
                     }
-                    continue;
-                }
 
-                if (item.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
 
-                string? modelId = TryGetString(item, "modelId") ?? TryGetString(item, "id");
-                if (string.IsNullOrWhiteSpace(modelId))
-                {
-                    continue;
-                }
+                    string? modelId = TryGetString(item, "modelId") ?? TryGetString(item, "id");
+                    if (string.IsNullOrWhiteSpace(modelId))
+                    {
+                        continue;
+                    }
 
-                string idTrimmed = modelId.Trim();
-                models.Add(new AdapterModelOption
-                {
-                    AdapterName = adapterName,
-                    ModelId = idTrimmed,
-                    DisplayName = TryGetString(item, "displayName") ?? TryGetString(item, "name") ?? idTrimmed,
-                    Description = TryGetString(item, "description") ?? string.Empty,
-                    Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
-                    IsCustom = false,
-                    SortOrder = order++
-                });
+                    string idTrimmed = modelId.Trim();
+                    models.Add(new AdapterModelOption
+                    {
+                        AdapterName = adapterName,
+                        ModelId = idTrimmed,
+                        DisplayName = TryGetString(item, "displayName") ?? TryGetString(item, "name") ?? idTrimmed,
+                        Description = TryGetString(item, "description") ?? string.Empty,
+                        Source = AdapterConsts.REMOTE_BRIDGE_MODEL_SOURCE,
+                        IsCustom = false,
+                        SortOrder = order++
+                    });
+
+                    string? rawTier = TryGetString(item, "tier") ?? TryGetString(item, "modelTier");
+                    if (!string.IsNullOrWhiteSpace(rawTier) &&
+                        UserModelTiersConfig.TryNormalizeTierKey(rawTier, out string normalizedTier) &&
+                        !tierModels.ContainsKey(normalizedTier))
+                    {
+                        tierModels[normalizedTier] = idTrimmed;
+                    }
+                }
             }
 
-            return models;
+            if (doc.RootElement.TryGetProperty("tiers", out JsonElement tiersEl) &&
+                tiersEl.ValueKind == JsonValueKind.Object)
+            {
+                tierModels ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (JsonProperty prop in tiersEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        continue;
+                    }
+
+                    string? mappedModel = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(mappedModel) &&
+                        UserModelTiersConfig.TryNormalizeTierKey(prop.Name, out string normalizedTier))
+                    {
+                        tierModels[normalizedTier] = mappedModel.Trim();
+                    }
+                }
+            }
+
+            return (models, tierModels);
         }
         catch
         {
-            return null;
+            return (null, null);
         }
     }
 

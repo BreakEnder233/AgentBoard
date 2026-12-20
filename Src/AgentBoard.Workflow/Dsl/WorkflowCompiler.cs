@@ -342,6 +342,12 @@ public sealed class WorkflowCompiler
         string? rewrittenDefaultVerifyPreset = def.Defaults?.VerifyPreset is not null
             ? ValidateAndRewriteTemplate(def.Defaults.VerifyPreset, def, instancePrefix, localStepIds, scopeLabel, diagnostics)
             : null;
+        string? validatedDefaultAdapter = def.Defaults?.Adapter is not null
+            ? ValidateRoutingTemplate(def.Defaults.Adapter, def, "defaults.adapter", scopeLabel, diagnostics)
+            : null;
+        string? validatedDefaultModel = def.Defaults?.Model is not null
+            ? ValidateRoutingTemplate(def.Defaults.Model, def, "defaults.model", scopeLabel, diagnostics)
+            : null;
 
         // Now flatten all local concrete steps and child subflows in declaration order
         List<string> domainStepIds = [];
@@ -409,6 +415,8 @@ public sealed class WorkflowCompiler
                     subflowStack,
                     localStepIds,
                     rewrittenDefaultVerifyPreset,
+                    validatedDefaultAdapter,
+                    validatedDefaultModel,
                     ResolveTarget,
                     hashParts,
                     diagnostics);
@@ -662,6 +670,8 @@ public sealed class WorkflowCompiler
         IReadOnlyList<string> subflowStack,
         HashSet<string> localStepIds,
         string? rewrittenDefaultVerifyPreset,
+        string? validatedDefaultAdapter,
+        string? validatedDefaultModel,
         Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
         SortedDictionary<string, string> hashParts,
         List<WorkflowDiagnostic> diagnostics)
@@ -837,6 +847,13 @@ public sealed class WorkflowCompiler
             };
         }
 
+        string? validatedStepAdapter = step.Adapter is not null
+            ? ValidateRoutingTemplate(step.Adapter, def, "adapter", compiledId, diagnostics)
+            : validatedDefaultAdapter;
+        string? validatedStepModel = step.Model is not null
+            ? ValidateRoutingTemplate(step.Model, def, "model", compiledId, diagnostics)
+            : validatedDefaultModel;
+
         CompiledWorkflowStep compiled = new()
         {
             Id = compiledId,
@@ -853,8 +870,8 @@ public sealed class WorkflowCompiler
             Workspace = step.Workspace ?? def.Defaults?.Workspace ?? WorkflowWorkspaceMode.Inherit,
             Session = step.Session ?? def.Defaults?.Session ?? WorkflowSessionMode.Reuse,
             SessionLocalFallback = step.SessionLocalFallback ?? def.Defaults?.SessionLocalFallback ?? WorkflowSessionLocalFallback.SameSession,
-            Adapter = step.Adapter ?? def.Defaults?.Adapter,
-            Model = step.Model ?? def.Defaults?.Model,
+            Adapter = validatedStepAdapter,
+            Model = validatedStepModel,
             Prompt = rewrittenPrompt,
             EvidenceKind = step.EvidenceKind ?? WorkflowEvidenceKind.None,
             GovernanceBridge = step.GovernanceBridge ?? WorkflowGovernanceBridge.None,
@@ -1166,6 +1183,65 @@ public sealed class WorkflowCompiler
         }
 
         return compiled;
+    }
+
+    private static string ValidateRoutingTemplate(
+        string template,
+        WorkflowDefinition definingDoc,
+        string fieldName,
+        string ownerStepId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(template);
+        foreach (WorkflowTemplateToken token in tokens)
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNCLOSED",
+                    $"步骤 '{ownerStepId}' 的 {fieldName} 中存在未闭合的模板占位符 '{{{{{token.Expression}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_EMPTY",
+                    $"步骤 '{ownerStepId}' 的 {fieldName} 中存在空的模板占位符 '{{{{}}}}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "ROUTING_STEP_TEMPLATE_FORBIDDEN",
+                    $"步骤 '{ownerStepId}' 的 {fieldName} 严禁引用 '{{{{{token.Expression}}}}}'（禁止使用 steps.* 动态输出劫持模型或适配器路由）。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                string inputName = token.Expression["inputs.".Length..];
+                if (string.IsNullOrWhiteSpace(inputName) || !definingDoc.Inputs.ContainsKey(inputName))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNDECLARED_INPUT",
+                        $"步骤 '{ownerStepId}' 的 {fieldName} 引用了当前流程未声明的输入变量 '{{{{{token.Expression}}}}}'（子流程禁止读取未通过 with 显式传入的父变量）。",
+                        ownerStepId));
+                }
+                continue;
+            }
+
+            diagnostics.Add(new WorkflowDiagnostic(
+                "ROUTING_TEMPLATE_UNSUPPORTED_VARIABLE",
+                $"步骤 '{ownerStepId}' 的 {fieldName} 仅允许使用 '{{{{inputs.*}}}}' 参数化模板，不支持变量 '{{{{{token.Expression}}}}}'。",
+                ownerStepId));
+        }
+
+        return template;
     }
 
     private static string ValidateAndRewriteTemplate(

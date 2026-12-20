@@ -18,6 +18,7 @@ public static class WorkflowTemplateRenderer
         "run.storageDir",
         "run.workflowId",
         "harness.auditSubagentGuidance",
+        "harness.subagentGuidance",
         "task.id",
         "task.title",
         "task.description",
@@ -190,6 +191,7 @@ public sealed class WorkflowTemplateContext
     public int StepGlobalAttempt { get; init; }
     public int StepLoopIteration { get; init; }
     public string AuditSubagentGuidance { get; init; } = string.Empty;
+    public string SubagentGuidance { get; init; } = string.Empty;
     public long? TaskId { get; init; }
     public string? TaskTitle { get; init; }
     public string? TaskDescription { get; init; }
@@ -229,6 +231,9 @@ public sealed class WorkflowTemplateContext
                 return true;
             case "harness.auditSubagentGuidance":
                 value = AuditSubagentGuidance;
+                return true;
+            case "harness.subagentGuidance":
+                value = SubagentGuidance;
                 return true;
             case "task.id":
                 value = TaskId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;

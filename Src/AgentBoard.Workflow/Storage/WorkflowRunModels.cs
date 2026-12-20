@@ -93,6 +93,12 @@ public sealed class WorkflowStepExecutionRecord
     public string? TransitionEdgeKind { get; set; }
     public WorkflowStepOutput? Output { get; set; }
     public string? Error { get; set; }
+    public long InputTokens { get; set; }
+    public long OutputTokens { get; set; }
+    public long CachedTokens { get; set; }
+    public decimal EstimatedCostUsd { get; set; }
+    public string? UsageSource { get; set; }
+    public int AdvanceRejectionCount { get; set; }
     public DateTimeOffset StartedAtUtc { get; set; }
     public DateTimeOffset? EndedAtUtc { get; set; }
 }
