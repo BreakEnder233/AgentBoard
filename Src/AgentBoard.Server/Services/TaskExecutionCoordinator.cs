@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
@@ -43,6 +44,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly MergeRetryCoordinator _mergeRetryCoordinator;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
     private readonly ConcurrentDictionary<long, DateTimeOffset> _inFlightDispatches = new();
+    private readonly ConcurrentDictionary<long, byte> _resumingUserPausedTaskIds = new();
     private readonly Dictionary<long, int> _inFlightRefCounts = [];
     private readonly Lock _inFlightDrainLock = new();
     private readonly SemaphoreSlim _inPlaceAcquireGate = new(1, 1);
@@ -2518,7 +2520,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
     /// <summary>
     /// 供后台调度器在非休眠且未暂停派发时，按优先级自动恢复因并发槽位限制延后的 UserPaused 工单。
     /// </summary>
-    public async Task<TaskResumeAttemptResult?> TryResumeNextDeferredUserPausedTaskAsync(CancellationToken cancellationToken)
+    public async Task<TaskResumeAttemptResult?> TryResumeNextDeferredUserPausedTaskAsync(
+        CancellationToken cancellationToken,
+        ISet<long>? excludedTaskIds = null)
     {
         if (_boardService.Runtime.HibernateActive || _boardService.Runtime.DispatchPaused)
         {
@@ -2528,7 +2532,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
         IReadOnlyList<TaskItem> pausedTasks = _boardService.ListUserPausedTasks();
         foreach (TaskItem candidate in pausedTasks)
         {
-            if (IsDispatchInFlight(candidate.Id))
+            if (excludedTaskIds is not null && excludedTaskIds.Contains(candidate.Id))
+            {
+                continue;
+            }
+
+            if (IsDispatchInFlight(candidate.Id) || _resumingUserPausedTaskIds.ContainsKey(candidate.Id))
             {
                 continue;
             }
@@ -2566,6 +2575,19 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         string initialAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(initialDetail.Task);
+        if (!_resumingUserPausedTaskIds.TryAdd(taskId, 0))
+        {
+            return new TaskResumeAttemptResult(
+                Resumed: false,
+                InPlace: false,
+                SessionId: initialDetail.Task.SessionId,
+                AdapterName: initialAdapterName,
+                Mode: "already_resuming",
+                Note: "该工单已在其他路径恢复中，已跳过重复恢复",
+                Error: null,
+                TaskId: taskId);
+        }
+
         EnterInFlightDispatch(taskId);
         bool restoredState = false;
         try
@@ -2596,7 +2618,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     AdapterName: initialAdapterName,
                     Mode: wfInPlace ? "in_place" : "fresh_session",
                     Note: wfNote,
-                    Error: null);
+                    Error: null,
+                    TaskId: taskId);
             }
 
             string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(restored);
@@ -2609,6 +2632,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
             // 1) 优先原地续跑原会话
             if (!string.IsNullOrWhiteSpace(restored.SessionId) && adapter.Capabilities.SupportsSessionResume)
             {
+                if (adapter is CliHarnessAdapter cliAdapter)
+                {
+                    string preferredDir = !string.IsNullOrWhiteSpace(restored.WorktreePath)
+                        ? restored.WorktreePath
+                        : _boardService.Config.RepositoryRoot;
+                    cliAdapter.RememberSessionWorkingDirectory(restored.SessionId, preferredDir);
+                }
+
                 string inPlacePrompt = BuildInPlaceResumePrompt(restored, effectiveReason, checkpointSummary);
                 try
                 {
@@ -2632,7 +2663,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             AdapterName: adapter.Name,
                             Mode: "in_place",
                             Note: "已原地追发断点续跑指令",
-                            Error: null);
+                            Error: null,
+                            TaskId: taskId);
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -2761,7 +2793,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 AdapterName: adapter.Name,
                 Mode: "fresh_session",
                 Note: "已在保留工作区拉起续跑新会话并注入断点摘要",
-                Error: null);
+                Error: null,
+                TaskId: taskId);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -2788,11 +2821,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 AdapterName: initialAdapterName,
                 Mode: "failed",
                 Note: null,
-                Error: ex.Message);
+                Error: ex.Message,
+                TaskId: taskId);
         }
         finally
         {
             ExitInFlightDispatch(taskId);
+            _resumingUserPausedTaskIds.TryRemove(taskId, out _);
         }
     }
 
@@ -2891,4 +2926,5 @@ public sealed record TaskResumeAttemptResult(
     string AdapterName,
     string Mode,
     string? Note,
-    string? Error);
+    string? Error,
+    long TaskId = 0);

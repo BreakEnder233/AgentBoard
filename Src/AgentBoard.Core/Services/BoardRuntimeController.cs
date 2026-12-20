@@ -118,9 +118,11 @@ public sealed class BoardRuntimeController
         bool hibernateActive,
         bool? dispatchPaused = null,
         bool? queuesPaused = null,
-        bool persist = true)
+        bool persist = true,
+        bool reconcileWithPerformancePlan = true)
     {
         bool changed = false;
+        Action<BoardRuntimeController>? reconciler = null;
         lock (_lock)
         {
             if (_hibernateActive != hibernateActive)
@@ -154,12 +156,19 @@ public sealed class BoardRuntimeController
                     SavePersistedStateLocked(nextPersistedDispatch, nextPersistedQueues, nextPersistedHibernate);
                 }
             }
+
+            if (reconcileWithPerformancePlan)
+            {
+                reconciler = _manualRuntimeSettingsReconciler;
+            }
         }
 
         if (changed)
         {
             _notifier.NotifyChanged("hibernate_state_updated");
         }
+
+        reconciler?.Invoke(this);
     }
 
     public long? ActiveMergeTaskId

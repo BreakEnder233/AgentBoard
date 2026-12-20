@@ -12,11 +12,14 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
+using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Storage;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -601,8 +604,327 @@ public sealed class SessionHibernateCoordinatorTests : IDisposable
         Assert.True(totalSchemaBytes <= 28000, $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线。");
     }
 
+    // 行为: AgentBoard/Directory InPlaceBackup与SVN(Isolated/InPlaceBackup)休眠保留工作区与备份清单，恢复遵守单占位约束并注入VCS中立断点摘要
+    [Fact]
+    public async Task SuspendAndResume_PreservesDirectoryInPlaceBackup_AndSvnIsolatedAndInPlaceBackup()
+    {
+        StubHarnessAdapter agy = new(AdapterConsts.ADAPTER_ANTIGRAVITY, supportsInterruptWithoutArchive: false, supportsSessionResume: false, sendPromptResult: false);
+        StubSvnProcessRunner svnRunner = new();
+        (BoardRepositoryManager manager, SessionHibernateCoordinator coordinator) = CreateManagerAndCoordinator("home-dir-svn-vcs", svnRunner, agy);
+
+        // 1) Directory InPlaceBackup 仓库
+        string dirInPlaceRoot = CreateDirectoryRepo("dir-inplace-repo", ("src/app.txt", "v0\n"));
+        BoardRepositorySummary dirIpSummary = await manager.AddOrCreateRepositoryAsync(
+            dirInPlaceRoot,
+            name: "DirInPlaceRepo",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.InPlaceBackup,
+            activate: true);
+        BoardRepositoryContext dirIpCtx = manager.ResolveRequiredContext(dirIpSummary.Id);
+        dirIpCtx.RuntimeController.UpdateRuntimeSettings(dispatchPaused: false, maxConcurrency: 4);
+        Assert.Equal(Enum_VcsKind.Directory, dirIpCtx.EffectiveVcsKind);
+        Assert.True(dirIpCtx.VcsProvider.Capabilities.UsesInPlaceWorkspace);
+
+        TaskItem dirIpDeferred = dirIpCtx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "DirInPlace次优单",
+            Priority = 400,
+            AdapterName = AdapterConsts.ADAPTER_ANTIGRAVITY,
+            PublishImmediately = true
+        });
+        dirIpCtx.BoardService.ClaimSpecificQueuedTask(dirIpDeferred.Id);
+        dirIpCtx.BoardService.BindExecutionContext(dirIpDeferred.Id, "agy-dirip-2", "dirip-2", null, null);
+        dirIpCtx.BoardService.MarkTaskUserPaused(dirIpDeferred.Id, "休眠挂起", "test");
+
+        TaskItem dirIpTask = await PrepareRunningIsolatedTaskAsync(dirIpCtx, "DirInPlace高优单", AdapterConsts.ADAPTER_ANTIGRAVITY, "agy-dirip-1", priority: 800);
+        File.WriteAllText(Path.Combine(dirIpTask.WorktreePath!, "src", "app.txt"), "dir-inplace-wip\n", Encoding.UTF8);
+
+        // 2) SVN Isolated 仓库（含 .svn 标记目录）
+        string svnIsoRoot = CreateDirectoryRepo("svn-iso-repo", (".svn/entries", "12\n"), ("src/svn_iso.txt", "svn-v0\n"));
+        BoardRepositorySummary svnIsoSummary = await manager.AddOrCreateRepositoryAsync(
+            svnIsoRoot,
+            name: "SvnIsoRepo",
+            vcsKind: Enum_VcsKind.Svn,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: false);
+        BoardRepositoryContext svnIsoCtx = manager.ResolveRequiredContext(svnIsoSummary.Id);
+        Assert.Equal(Enum_VcsKind.Svn, svnIsoCtx.EffectiveVcsKind);
+        Assert.False(svnIsoCtx.VcsProvider.Capabilities.UsesInPlaceWorkspace);
+        TaskItem svnIsoTask = await PrepareRunningIsolatedTaskAsync(svnIsoCtx, "SVN隔离任务", AdapterConsts.ADAPTER_ANTIGRAVITY, "agy-svn-iso-1");
+        File.WriteAllText(Path.Combine(svnIsoTask.WorktreePath!, "src", "svn_iso.txt"), "svn-iso-wip\n", Encoding.UTF8);
+
+        // 3) SVN InPlaceBackup 仓库（含 .svn 标记目录）
+        string svnIpRoot = CreateDirectoryRepo("svn-inplace-repo", (".svn/entries", "12\n"), ("src/svn_ip.txt", "svn-ip-v0\n"));
+        BoardRepositorySummary svnIpSummary = await manager.AddOrCreateRepositoryAsync(
+            svnIpRoot,
+            name: "SvnInPlaceRepo",
+            vcsKind: Enum_VcsKind.Svn,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.InPlaceBackup,
+            activate: false);
+        BoardRepositoryContext svnIpCtx = manager.ResolveRequiredContext(svnIpSummary.Id);
+        svnIpCtx.RuntimeController.UpdateRuntimeSettings(dispatchPaused: false, maxConcurrency: 4);
+        Assert.Equal(Enum_VcsKind.Svn, svnIpCtx.EffectiveVcsKind);
+        Assert.True(svnIpCtx.VcsProvider.Capabilities.UsesInPlaceWorkspace);
+
+        TaskItem svnIpDeferred = svnIpCtx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "SvnInPlace次优单",
+            Priority = 300,
+            AdapterName = AdapterConsts.ADAPTER_ANTIGRAVITY,
+            PublishImmediately = true
+        });
+        svnIpCtx.BoardService.ClaimSpecificQueuedTask(svnIpDeferred.Id);
+        svnIpCtx.BoardService.BindExecutionContext(svnIpDeferred.Id, "agy-svnip-2", "svnip-2", null, null);
+        svnIpCtx.BoardService.MarkTaskUserPaused(svnIpDeferred.Id, "休眠挂起", "test");
+
+        TaskItem svnIpTask = await PrepareRunningIsolatedTaskAsync(svnIpCtx, "SvnInPlace高优单", AdapterConsts.ADAPTER_ANTIGRAVITY, "agy-svnip-1", priority: 850);
+        File.WriteAllText(Path.Combine(svnIpTask.WorktreePath!, "src", "svn_ip.txt"), "svn-inplace-wip\n", Encoding.UTF8);
+
+        // 全局休眠：三大非 Git 组合的工作区/备份与 WIP 文件均完整保留
+        HibernateOperationReport suspendReport = await coordinator.SuspendAsync(scope: "all", reason: "Directory/SVN全模式休眠");
+        Assert.Equal(3, suspendReport.PausedRepoCount);
+        Assert.Equal(3, suspendReport.SuspendedTaskCount);
+
+        Assert.Equal("dir-inplace-wip\n", File.ReadAllText(Path.Combine(dirInPlaceRoot, "src", "app.txt")));
+        Assert.True(await dirIpCtx.VcsProvider.HasActiveWorkspaceAsync(dirIpCtx.BoardService.GetTaskDetail(dirIpTask.Id)!.Task, CancellationToken.None));
+
+        Assert.Equal("svn-iso-wip\n", File.ReadAllText(Path.Combine(svnIsoTask.WorktreePath!, "src", "svn_iso.txt")));
+        Assert.True(await svnIsoCtx.VcsProvider.HasActiveWorkspaceAsync(svnIsoCtx.BoardService.GetTaskDetail(svnIsoTask.Id)!.Task, CancellationToken.None));
+
+        Assert.Equal("svn-inplace-wip\n", File.ReadAllText(Path.Combine(svnIpRoot, "src", "svn_ip.txt")));
+        Assert.True(await svnIpCtx.VcsProvider.HasActiveWorkspaceAsync(svnIpCtx.BoardService.GetTaskDetail(svnIpTask.Id)!.Task, CancellationToken.None));
+
+        // 全局恢复：高优单注入 VCS 中立断点摘要续跑，InPlaceBackup 次优单严格因单占位约束延后
+        ResumeOperationReport resumeReport = await coordinator.ResumeAsync(scope: "all", reason: "Directory/SVN恢复");
+        Assert.Equal(3, resumeReport.ResumedFreshSessionCount);
+        Assert.Equal(2, resumeReport.DeferredByConcurrencyCount);
+        Assert.Empty(resumeReport.Errors);
+
+        Assert.Equal(Enum_WaitKind.UserPaused, dirIpCtx.BoardService.GetTaskDetail(dirIpDeferred.Id)!.Task.WaitKind);
+        Assert.Equal(Enum_WaitKind.UserPaused, svnIpCtx.BoardService.GetTaskDetail(svnIpDeferred.Id)!.Task.WaitKind);
+
+        Assert.Contains(agy.LaunchedRequests, r => r.Task.Id == dirIpTask.Id && r.Prompt.Contains("src/app.txt"));
+        Assert.Contains(agy.LaunchedRequests, r => r.Task.Id == svnIsoTask.Id && r.Prompt.Contains("src/svn_iso.txt"));
+        Assert.Contains(agy.LaunchedRequests, r => r.Task.Id == svnIpTask.Id && r.Prompt.Contains("src/svn_ip.txt"));
+    }
+
+    // 行为: AgentBoard/ResumeAsync与运行中的TaskScheduler并发无竞态，且手动休眠/恢复对账性能预设避免重启后脑裂
+    [Fact]
+    public async Task Resume_DoesNotRaceWithActiveScheduler_AndManualHibernateReconcilesPerformancePlanAcrossRestart()
+    {
+        StubHarnessAdapter paseo = new(AdapterConsts.ADAPTER_PASEO, supportsInterruptWithoutArchive: true, supportsSessionResume: true, sendPromptResult: true);
+        (BoardRepositoryManager manager, SessionHibernateCoordinator coordinator) = CreateManagerAndCoordinator("home-race-reconcile", paseo);
+
+        string repoRoot = CreateDirectoryRepo("dir-race", ("main.txt", "v0\n"));
+        BoardRepositorySummary summary = await manager.AddOrCreateRepositoryAsync(
+            repoRoot, name: "RaceRepo", vcsKind: Enum_VcsKind.Directory, activate: true);
+        BoardRepositoryContext ctx = manager.ResolveRequiredContext(summary.Id);
+        ctx.RuntimeController.UpdateRuntimeSettings(dispatchPaused: false, maxConcurrency: 2);
+
+        string planStorePath = Path.Combine(_tempDir, "reconcile-perf-plans.json");
+        PerformancePlanService planService = new(
+            planStorePath,
+            runtime: null,
+            manager.Notifier,
+            new FakeCpuController(100),
+            new FakeNotificationSender(),
+            runtimeControllersProvider: () => manager.GetAllRuntimeControllers(),
+            hibernateCoordinator: coordinator);
+        manager.AttachPerformancePlanService(planService);
+        ctx.RuntimeController.SetManualRuntimeSettingsReconciler(r => planService.ReconcileActivePresetWithRuntime(r));
+        planService.ApplyRecommendedTemplate(replaceExisting: true);
+
+        // SavePreset 禁止矛盾组合：SuspendActiveSessions=false 且 DispatchPaused=true
+        Assert.Throws<ArgumentException>(() => planService.SavePreset(new PerformancePreset
+        {
+            Name = "反向矛盾预设",
+            DispatchPaused = true,
+            SuspendActiveSessions = false
+        }));
+
+        // 1) 应用【白天满负荷】-> 手动触发全局休眠 -> ActivePresetId 必须被对账清除且重启后保持 HibernateActive=true & DispatchPaused=true
+        await planService.ApplyPresetManuallyAsync("tpl-day-full", sendSystemNotification: false, CancellationToken.None);
+        Assert.Equal("tpl-day-full", planService.GetSnapshot().ActivePresetId);
+
+        TaskItem t1 = await PrepareRunningIsolatedTaskAsync(ctx, "高优休眠单1", AdapterConsts.ADAPTER_PASEO, "race-s1", priority: 900);
+        TaskItem t2 = await PrepareRunningIsolatedTaskAsync(ctx, "高优休眠单2", AdapterConsts.ADAPTER_PASEO, "race-s2", priority: 800);
+        TaskItem queuedNew = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "低优新排队单",
+            Priority = 100,
+            AdapterName = AdapterConsts.ADAPTER_PASEO,
+            PublishImmediately = true
+        });
+
+        await coordinator.SuspendAsync(scope: "all", reason: "手动休眠对账验证", triggeredBy: "manual");
+        Assert.Null(planService.GetSnapshot().ActivePresetId);
+
+        string runtimeStatePath = Path.Combine(ctx.Config.ResolveDataDirectoryPath(), BoardRuntimeController.RUNTIME_STATE_FILE_NAME);
+        BoardRuntimeController restartedAfterHibernate = new(ctx.Config, new BoardChangeNotifier(), runtimeStatePath);
+        planService.ApplyActivePresetRuntimeTo(restartedAfterHibernate);
+        Assert.True(restartedAfterHibernate.HibernateActive);
+        Assert.True(restartedAfterHibernate.DispatchPaused);
+
+        // 2) 启动真实 TaskSchedulerBackgroundService 并发监听，再触发 ResumeAsync：不得出现同工单竞态报错，且休眠单占满 2 槽优先于低优新单
+        using TaskSchedulerBackgroundService activeScheduler = new(
+            ctx.BoardService,
+            ctx.Coordinator,
+            manager.Notifier,
+            NullLogger<TaskSchedulerBackgroundService>.Instance);
+        using CancellationTokenSource workerCts = new();
+        await activeScheduler.StartAsync(workerCts.Token);
+        try
+        {
+            ResumeOperationReport resumeReport = await coordinator.ResumeAsync(scope: "all", reason: "并发安全恢复", triggeredBy: "manual");
+            Assert.Empty(resumeReport.Errors);
+            Assert.Equal(2, resumeReport.ResumedInPlaceCount);
+            Assert.Equal(Enum_TaskStatus.Running, ctx.BoardService.GetTaskDetail(t1.Id)!.Task.Status);
+            Assert.Equal(Enum_TaskStatus.Running, ctx.BoardService.GetTaskDetail(t2.Id)!.Task.Status);
+            Assert.Equal(Enum_TaskStatus.Queued, ctx.BoardService.GetTaskDetail(queuedNew.Id)!.Task.Status);
+        }
+        finally
+        {
+            workerCts.Cancel();
+            await activeScheduler.StopAsync(CancellationToken.None);
+        }
+
+        // 3) 应用连带休眠预设 -> 手动点击恢复全部 -> 重启后绝不被旧预设静默重暂停
+        PerformancePreset pausePreset = planService.GetSnapshot().Presets.First(p => p.Id == "tpl-pause-ai");
+        pausePreset.SuspendActiveSessions = true;
+        planService.SavePreset(pausePreset);
+        await planService.ApplyPresetManuallyAsync("tpl-pause-ai", sendSystemNotification: false, CancellationToken.None);
+        Assert.Equal("tpl-pause-ai", planService.GetSnapshot().ActivePresetId);
+
+        await coordinator.ResumeAsync(scope: "all", reason: "手动解除预设休眠", triggeredBy: "manual");
+        Assert.Null(planService.GetSnapshot().ActivePresetId);
+
+        BoardRuntimeController restartedAfterResume = new(ctx.Config, new BoardChangeNotifier(), runtimeStatePath);
+        planService.ApplyActivePresetRuntimeTo(restartedAfterResume);
+        Assert.False(restartedAfterResume.HibernateActive);
+        Assert.False(restartedAfterResume.DispatchPaused);
+    }
+
+    // 行为: AgentBoard/WorkflowStartupRecoveryService重启不破坏UserPaused工作流工单，且工作流新会话兜底失败安全回滚至UserPaused
+    [Fact]
+    public async Task WorkflowStartupRecovery_PreservesUserPaused_AndFreshResumeFailureRollsBackToUserPaused()
+    {
+        StubHarnessAdapter claude = new(AdapterConsts.ADAPTER_CLAUDE_CODE, supportsInterruptWithoutArchive: true, supportsSessionResume: true, sendPromptResult: false);
+        (BoardRepositoryManager manager, SessionHibernateCoordinator coordinator) = CreateManagerAndCoordinator("home-wf-audit", claude);
+
+        string repoRoot = CreateDirectoryRepo("dir-wf-audit", ("app.cs", "// init\n"));
+        BoardRepositorySummary summary = await manager.AddOrCreateRepositoryAsync(
+            repoRoot, name: "WfAuditRepo", vcsKind: Enum_VcsKind.Directory, activate: true);
+        BoardRepositoryContext ctx = manager.ResolveRequiredContext(summary.Id);
+
+        TaskItem wfTask = ctx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "工作流重启与回滚验证",
+            ExecutionMode = Enum_ExecutionMode.Workflow,
+            WorkflowId = "builtin:quick-bugfix",
+            AdapterName = AdapterConsts.ADAPTER_CLAUDE_CODE,
+            PublishImmediately = true
+        });
+        TaskItem claimed = ctx.BoardService.ClaimSpecificQueuedTask(wfTask.Id);
+        await ctx.Coordinator.DispatchClaimedTaskAsync(claimed, CancellationToken.None);
+
+        // 1) 休眠后模拟将工作流处于 WaitingVerify（TestRunId 已因休眠清空），运行启动恢复服务：严禁把 UserPaused 重置为 Queued
+        await coordinator.SuspendAsync(scope: "all", reason: "工作流启动恢复验证");
+        WorkflowRunRecord activeRun = ctx.WorkflowRunRepository.GetActiveRunByTaskId(wfTask.Id)!;
+        activeRun.Status = WorkflowRunStatus.WaitingVerify;
+        ctx.WorkflowRunRepository.UpdateRun(activeRun);
+
+        WorkflowStartupRecoveryService recovery = new(
+            ctx.BoardService,
+            ctx.WorkflowRunRepository,
+            ctx.WorkflowCoordinator,
+            NullLogger<WorkflowStartupRecoveryService>.Instance,
+            ctx.TestQueueService);
+        WorkflowStartupRecoveryReport recoveryReport = await recovery.RecoverBeforeWorkersStartAsync(CancellationToken.None);
+        Assert.Equal(0, recoveryReport.ResumedServerSteps);
+        Assert.Equal(0, recoveryReport.RequeuedInterruptedAgentRuns);
+        TaskItem afterRecovery = ctx.BoardService.GetTaskDetail(wfTask.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Waiting, afterRecovery.Status);
+        Assert.Equal(Enum_WaitKind.UserPaused, afterRecovery.WaitKind);
+
+        // 2) 还原为 Running（Agent 步骤），制造新会话兜底 Launch 瞬时失败：工单与工作流运行均不得标为 Failed，须安全回滚至 UserPaused
+        activeRun.Status = WorkflowRunStatus.Running;
+        ctx.WorkflowRunRepository.UpdateRun(activeRun);
+        claude.SendPromptResult = false;
+        claude.ThrowOnLaunch = true;
+
+        ResumeOperationReport failedResume = await coordinator.ResumeAsync(scope: "all", reason: "测试工作流兜底失败回滚");
+        Assert.Single(failedResume.Errors);
+        TaskItem afterFailedResume = ctx.BoardService.GetTaskDetail(wfTask.Id)!.Task;
+        Assert.Equal(Enum_TaskStatus.Waiting, afterFailedResume.Status);
+        Assert.Equal(Enum_WaitKind.UserPaused, afterFailedResume.WaitKind);
+        WorkflowRunRecord? runAfterFailedResume = ctx.WorkflowRunRepository.GetActiveRunByTaskId(wfTask.Id);
+        Assert.NotNull(runAfterFailedResume);
+        Assert.False(runAfterFailedResume!.IsTerminal);
+    }
+
+    // 行为: AgentBoard/GetStatusSnapshot反映实时合并与人工停止安全关机态且Resume清理旧报告，调度器跳过单单恢复失败不饿死后续休眠单
+    [Fact]
+    public async Task GetStatusSnapshot_TracksLivePendingMergesAndManualStop_AndSchedulerSkipsFailedUserPaused()
+    {
+        StubHarnessAdapter agy = new(AdapterConsts.ADAPTER_ANTIGRAVITY, supportsInterruptWithoutArchive: false, supportsSessionResume: false, sendPromptResult: false);
+        StubHarnessAdapter paseo = new(AdapterConsts.ADAPTER_PASEO, supportsInterruptWithoutArchive: true, supportsSessionResume: true, sendPromptResult: true);
+        (BoardRepositoryManager manager, SessionHibernateCoordinator coordinator) = CreateManagerAndCoordinator("home-status-starve", agy, paseo);
+
+        string repoRoot = CreateDirectoryRepo("dir-status", ("a.txt", "1\n"));
+        BoardRepositorySummary summary = await manager.AddOrCreateRepositoryAsync(
+            repoRoot, name: "StatusRepo", vcsKind: Enum_VcsKind.Directory, activate: true);
+        BoardRepositoryContext ctx = manager.ResolveRequiredContext(summary.Id);
+        ctx.RuntimeController.UpdateRuntimeSettings(dispatchPaused: false, maxConcurrency: 2);
+
+        // 1) 在途合并超时 -> PendingMerges 非空且 SafeToShutdown=false；合并结束后刷新状态 -> PendingMerges 立即清零
+        ctx.RuntimeController.SetActiveMergeTaskId(777);
+        HibernateOperationReport timeoutSuspend = await coordinator.SuspendAsync(
+            scope: "all", reason: "实时合并状态验证", drainMergeTimeoutSeconds: 0);
+        Assert.False(timeoutSuspend.SafeToShutdown);
+        HibernateStatusSnapshot statusWhileMerging = coordinator.GetStatusSnapshot("all");
+        Assert.Single(statusWhileMerging.PendingMerges);
+        Assert.False(statusWhileMerging.SafeToShutdown);
+
+        ctx.RuntimeController.SetActiveMergeTaskId(null);
+        HibernateStatusSnapshot statusAfterMergeDone = coordinator.GetStatusSnapshot("all");
+        Assert.Empty(statusAfterMergeDone.PendingMerges);
+        Assert.True(statusAfterMergeDone.SafeToShutdown);
+
+        await coordinator.ResumeAsync(scope: "all", reason: "清理合并测试态");
+        Assert.Null(coordinator.GetStatusSnapshot("all").LastSuspendReport);
+
+        // 2) Antigravity 需人工停止项存在时，GetStatusSnapshot.SafeToShutdown 必须为 false（与横幅一致）
+        TaskItem agyTask = await PrepareRunningIsolatedTaskAsync(ctx, "Agy高优单", AdapterConsts.ADAPTER_ANTIGRAVITY, "agy-live-1", priority: 900);
+        TaskItem paseoTask = await PrepareRunningIsolatedTaskAsync(ctx, "Paseo次优单", AdapterConsts.ADAPTER_PASEO, "paseo-live-2", priority: 500);
+        await coordinator.SuspendAsync(scope: "all", reason: "Agy人工停止一致性");
+
+        HibernateStatusSnapshot agyStatus = coordinator.GetStatusSnapshot("all");
+        Assert.Single(agyStatus.ManualStopRequired);
+        Assert.False(agyStatus.SafeToShutdown);
+
+        // 3) 调度器延后恢复时，若最高优先级 UserPaused 工单（agyTask）恢复失败，不得 break 饿死后续可恢复的 paseoTask
+        agy.ThrowOnLaunch = true;
+        ctx.RuntimeController.SetHibernateState(hibernateActive: false, dispatchPaused: false, queuesPaused: false, persist: false);
+        using TaskSchedulerBackgroundService schedulerBg = new(
+            ctx.BoardService,
+            ctx.Coordinator,
+            manager.Notifier,
+            NullLogger<TaskSchedulerBackgroundService>.Instance);
+        await schedulerBg.DispatchAvailableTasksAsync(CancellationToken.None);
+
+        Assert.Equal(Enum_TaskStatus.Waiting, ctx.BoardService.GetTaskDetail(agyTask.Id)!.Task.Status);
+        Assert.Equal(Enum_WaitKind.UserPaused, ctx.BoardService.GetTaskDetail(agyTask.Id)!.Task.WaitKind);
+        Assert.Equal(Enum_TaskStatus.Running, ctx.BoardService.GetTaskDetail(paseoTask.Id)!.Task.Status);
+    }
+
     private (BoardRepositoryManager Manager, SessionHibernateCoordinator Coordinator) CreateManagerAndCoordinator(
         string userHomeName,
+        params IHarnessAdapter[] adapters)
+        => CreateManagerAndCoordinator(userHomeName, processRunner: null, adapters);
+
+    private (BoardRepositoryManager Manager, SessionHibernateCoordinator Coordinator) CreateManagerAndCoordinator(
+        string userHomeName,
+        IProcessRunner? processRunner,
         params IHarnessAdapter[] adapters)
     {
         string userHome = Path.Combine(_tempDir, userHomeName);
@@ -610,13 +932,13 @@ public sealed class SessionHibernateCoordinatorTests : IDisposable
         UserBoardConfigStore userConfigStore = new(userHome);
         BoardChangeNotifier notifier = new();
         HarnessAdapterRegistry registry = new(adapters);
-        ProcessRunner processRunner = new();
+        IProcessRunner effectiveRunner = processRunner ?? new ProcessRunner();
         BoardLogStore globalLogStore = new(Path.Combine(userHome, "logs"), Path.Combine(userHome, "test-logs"));
         BoardRepositoryManager manager = new(
             userConfigStore,
             notifier,
             registry,
-            processRunner,
+            effectiveRunner,
             globalLogStore,
             NullLoggerFactory.Instance);
         SessionHibernateCoordinator coordinator = new(manager, NullLogger<SessionHibernateCoordinator>.Instance);
@@ -744,12 +1066,18 @@ public sealed class SessionHibernateCoordinatorTests : IDisposable
         public string StatusSummary => "OK";
         public HarnessCapabilities Capabilities { get; }
         public bool SendPromptResult { get; set; }
+        public bool ThrowOnLaunch { get; set; }
         public ConcurrentBag<string> CancelledSessions { get; } = [];
         public ConcurrentBag<(string SessionId, string Prompt)> SentPrompts { get; } = [];
         public ConcurrentBag<AdapterLaunchRequest> LaunchedRequests { get; } = [];
 
         public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
         {
+            if (ThrowOnLaunch)
+            {
+                throw new InvalidOperationException($"Simulated launch failure for {Name}");
+            }
+
             LaunchedRequests.Add(request);
             int seq = Interlocked.Increment(ref _launchCounter);
             return Task.FromResult(new AdapterLaunchResult
@@ -804,6 +1132,40 @@ public sealed class SessionHibernateCoordinatorTests : IDisposable
             SentMessages.Add((title, body));
             return Task.FromResult<(bool, string?)>((true, null));
         }
+    }
+
+    private sealed class StubSvnProcessRunner : IProcessRunner
+    {
+        public Task<CommandExecutionResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            if (arguments.Count >= 2 && arguments[0] == "info" && arguments[1] == "--show-item")
+            {
+                return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = "108\n" });
+            }
+
+            if (arguments.Count >= 1 && arguments[0] == "status")
+            {
+                string targetFile = Path.Combine(workingDirectory, "src", "svn_ip.txt");
+                string statusOutput = File.Exists(targetFile) && File.ReadAllText(targetFile).Contains("svn-inplace-wip", StringComparison.Ordinal)
+                    ? "M       src/svn_ip.txt\n"
+                    : string.Empty;
+                return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = statusOutput });
+            }
+
+            return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" });
+        }
+
+        public Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+            => Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" });
     }
 
     private sealed class AsyncCleanup : IAsyncDisposable

@@ -54,13 +54,15 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             string? resolvedRepoId = normalizedScope == "current" ? targets.FirstOrDefault()?.RepoId : null;
 
             // 1) 持久化冻结目标仓 HibernateActive / DispatchPaused / QueuesPaused（同步阻止定时工单、调度器与新合并/测试）
+            bool reconcileWithPerformancePlan = !effectiveTriggeredBy.StartsWith("performance_plan:", StringComparison.OrdinalIgnoreCase);
             foreach (BoardRepositoryContext ctx in targets)
             {
                 ctx.RuntimeController.SetHibernateState(
                     hibernateActive: true,
                     dispatchPaused: true,
                     queuesPaused: true,
-                    persist: true);
+                    persist: true,
+                    reconcileWithPerformancePlan: reconcileWithPerformancePlan);
             }
 
             // 等待在途派发（瞬时启动动作）收敛，避免刚派发完成尚未落盘 SessionId 的竞态。
@@ -330,82 +332,107 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             int deferredByConcurrencyCount = 0;
             List<ResumeTaskResultItem> resumedTasks = [];
             List<string> errors = [];
+            bool reconcileWithPerformancePlan = !effectiveTriggeredBy.StartsWith("performance_plan:", StringComparison.OrdinalIgnoreCase);
+            HashSet<string> resumedRepoIds = new(StringComparer.OrdinalIgnoreCase);
 
             foreach (BoardRepositoryContext ctx in targets)
             {
-                // 1) 持久化解除冻结并唤醒合并与测试队列
-                ctx.RuntimeController.SetHibernateState(
-                    hibernateActive: false,
-                    dispatchPaused: false,
-                    queuesPaused: false,
-                    persist: true);
-                ctx.TestQueueService.NotifyConcurrencyLimitChanged();
-                resumedRepoCount++;
+                resumedRepoIds.Add(ctx.RepoId);
 
-                // 2) 按优先级分批恢复 UserPaused 工单，严格遵守 EffectiveMaxConcurrency 与 InPlaceBackup 单占位约束
-                IReadOnlyList<TaskItem> pausedTasks = ctx.BoardService.ListUserPausedTasks();
-                foreach (TaskItem pausedTask in pausedTasks)
+                // 先在保持派发/队列冻结的状态下按优先级分批恢复 UserPaused 工单，
+                // 避免解除冻结瞬间唤醒 TaskSchedulerBackgroundService 发生同工单恢复竞态或并发槽/InPlaceBackup 抢占；
+                // 批量恢复完成后在 finally 中统一解除冻结并唤醒调度器、合并与测试队列。
+                try
                 {
-                    if (!ctx.Coordinator.CanResumeUserPausedTask(pausedTask, out string? deferReason))
+                    IReadOnlyList<TaskItem> pausedTasks = ctx.BoardService.ListUserPausedTasks();
+                    foreach (TaskItem pausedTask in pausedTasks)
                     {
-                        deferredByConcurrencyCount++;
-                        resumedTasks.Add(new ResumeTaskResultItem
+                        if (!ctx.Coordinator.CanResumeUserPausedTask(pausedTask, out string? deferReason))
                         {
-                            RepoId = ctx.RepoId,
-                            RepoName = ctx.Config.RepositoryName,
-                            TaskId = pausedTask.Id,
-                            Title = pausedTask.Title,
-                            AdapterName = TaskBoardService.ResolveCurrentSessionAdapter(pausedTask),
-                            SessionId = pausedTask.SessionId,
-                            Mode = "deferred",
-                            Note = deferReason ?? "超出当前并发上限，已保持休眠态待空槽释放后自动按序恢复。"
-                        });
-                        continue;
-                    }
+                            deferredByConcurrencyCount++;
+                            resumedTasks.Add(new ResumeTaskResultItem
+                            {
+                                RepoId = ctx.RepoId,
+                                RepoName = ctx.Config.RepositoryName,
+                                TaskId = pausedTask.Id,
+                                Title = pausedTask.Title,
+                                AdapterName = TaskBoardService.ResolveCurrentSessionAdapter(pausedTask),
+                                SessionId = pausedTask.SessionId,
+                                Mode = "deferred",
+                                Note = deferReason ?? "超出当前并发上限，已保持休眠态待空槽释放后自动按序恢复。"
+                            });
+                            continue;
+                        }
 
-                    TaskResumeAttemptResult attempt = await ctx.Coordinator
-                        .ResumeUserPausedTaskAsync(pausedTask.Id, effectiveReason, cancellationToken)
-                        .ConfigureAwait(false);
+                        TaskResumeAttemptResult attempt = await ctx.Coordinator
+                            .ResumeUserPausedTaskAsync(pausedTask.Id, effectiveReason, cancellationToken)
+                            .ConfigureAwait(false);
 
-                    if (attempt.Resumed)
-                    {
-                        if (attempt.InPlace)
+                        if (attempt.Resumed)
                         {
-                            resumedInPlaceCount++;
+                            if (attempt.InPlace)
+                            {
+                                resumedInPlaceCount++;
+                            }
+                            else
+                            {
+                                resumedFreshSessionCount++;
+                            }
+
+                            resumedTasks.Add(new ResumeTaskResultItem
+                            {
+                                RepoId = ctx.RepoId,
+                                RepoName = ctx.Config.RepositoryName,
+                                TaskId = pausedTask.Id,
+                                Title = pausedTask.Title,
+                                AdapterName = attempt.AdapterName,
+                                SessionId = attempt.SessionId,
+                                Mode = attempt.Mode,
+                                Note = attempt.Note
+                            });
+                        }
+                        else if (string.Equals(attempt.Mode, "already_resuming", StringComparison.Ordinal))
+                        {
+                            resumedTasks.Add(new ResumeTaskResultItem
+                            {
+                                RepoId = ctx.RepoId,
+                                RepoName = ctx.Config.RepositoryName,
+                                TaskId = pausedTask.Id,
+                                Title = pausedTask.Title,
+                                AdapterName = attempt.AdapterName,
+                                SessionId = attempt.SessionId,
+                                Mode = attempt.Mode,
+                                Note = attempt.Note
+                            });
                         }
                         else
                         {
-                            resumedFreshSessionCount++;
+                            string err = $"仓库 {ctx.Config.RepositoryName} 工单 #{pausedTask.Id} 恢复失败：{attempt.Error ?? "未知错误"}";
+                            errors.Add(err);
+                            resumedTasks.Add(new ResumeTaskResultItem
+                            {
+                                RepoId = ctx.RepoId,
+                                RepoName = ctx.Config.RepositoryName,
+                                TaskId = pausedTask.Id,
+                                Title = pausedTask.Title,
+                                AdapterName = attempt.AdapterName,
+                                SessionId = attempt.SessionId,
+                                Mode = "failed",
+                                Note = attempt.Error
+                            });
                         }
-
-                        resumedTasks.Add(new ResumeTaskResultItem
-                        {
-                            RepoId = ctx.RepoId,
-                            RepoName = ctx.Config.RepositoryName,
-                            TaskId = pausedTask.Id,
-                            Title = pausedTask.Title,
-                            AdapterName = attempt.AdapterName,
-                            SessionId = attempt.SessionId,
-                            Mode = attempt.Mode,
-                            Note = attempt.Note
-                        });
                     }
-                    else
-                    {
-                        string err = $"仓库 {ctx.Config.RepositoryName} 工单 #{pausedTask.Id} 恢复失败：{attempt.Error ?? "未知错误"}";
-                        errors.Add(err);
-                        resumedTasks.Add(new ResumeTaskResultItem
-                        {
-                            RepoId = ctx.RepoId,
-                            RepoName = ctx.Config.RepositoryName,
-                            TaskId = pausedTask.Id,
-                            Title = pausedTask.Title,
-                            AdapterName = attempt.AdapterName,
-                            SessionId = attempt.SessionId,
-                            Mode = "failed",
-                            Note = attempt.Error
-                        });
-                    }
+                }
+                finally
+                {
+                    ctx.RuntimeController.SetHibernateState(
+                        hibernateActive: false,
+                        dispatchPaused: false,
+                        queuesPaused: false,
+                        persist: true,
+                        reconcileWithPerformancePlan: reconcileWithPerformancePlan);
+                    ctx.TestQueueService.NotifyConcurrencyLimitChanged();
+                    resumedRepoCount++;
                 }
             }
 
@@ -427,6 +454,29 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             lock (_snapshotLock)
             {
                 _lastResumeReport = report;
+                if (normalizedScope == "all")
+                {
+                    _lastSuspendReport = null;
+                }
+                else if (_lastSuspendReport is not null)
+                {
+                    List<HibernateManualStopItem> remainingManual = _lastSuspendReport.ManualStopRequired
+                        .Where(m => !resumedRepoIds.Contains(m.RepoId))
+                        .ToList();
+                    List<HibernatePendingMergeItem> remainingPending = _lastSuspendReport.PendingMerges
+                        .Where(m => !resumedRepoIds.Contains(m.RepoId))
+                        .ToList();
+                    if (remainingManual.Count == 0 && remainingPending.Count == 0 &&
+                        !_repoManager.GetAllLoadedContexts().Any(c => c.RuntimeController.HibernateActive))
+                    {
+                        _lastSuspendReport = null;
+                    }
+                    else
+                    {
+                        _lastSuspendReport.ManualStopRequired = remainingManual;
+                        _lastSuspendReport.PendingMerges = remainingPending;
+                    }
+                }
             }
 
             _repoManager.Notifier.NotifyChanged("hibernate_resumed");
@@ -457,6 +507,9 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             : _repoManager.GetAllLoadedContexts();
 
         List<HibernateRepoStatusItem> repos = [];
+        List<HibernatePendingMergeItem> livePendingMerges = [];
+        Dictionary<string, HashSet<long>> pausedTaskIdsByRepo = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> hibernatedRepoIds = new(StringComparer.OrdinalIgnoreCase);
         int hibernatedRepoCount = 0;
         int totalUserPaused = 0;
         int totalRunning = 0;
@@ -466,10 +519,15 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
         foreach (BoardRepositoryContext ctx in targets)
         {
             IReadOnlyList<TaskItem> activeTasks = ctx.BoardService.ListTasks(new TaskFilterQuery { IncludeArchived = false });
-            int userPausedCount = activeTasks.Count(t =>
-                t.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
-                t.Status == Enum_TaskStatus.Waiting &&
-                t.WaitKind == Enum_WaitKind.UserPaused);
+            HashSet<long> pausedIds = activeTasks
+                .Where(t => t.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+                            t.Status == Enum_TaskStatus.Waiting &&
+                            t.WaitKind == Enum_WaitKind.UserPaused)
+                .Select(t => t.Id)
+                .ToHashSet();
+            pausedTaskIdsByRepo[ctx.RepoId] = pausedIds;
+
+            int userPausedCount = pausedIds.Count;
             int runningCount = activeTasks.Count(t =>
                 t.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
                 t.Status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning);
@@ -479,6 +537,7 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             if (ctx.RuntimeController.HibernateActive)
             {
                 hibernatedRepoCount++;
+                hibernatedRepoIds.Add(ctx.RepoId);
             }
 
             totalUserPaused += userPausedCount;
@@ -486,6 +545,16 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             if (activeMergeTaskId.HasValue)
             {
                 totalActiveMerges++;
+                string? mergeTitle = activeTasks.FirstOrDefault(t => t.Id == activeMergeTaskId.Value)?.Title
+                    ?? ctx.BoardService.GetTaskDetail(activeMergeTaskId.Value)?.Task.Title;
+                livePendingMerges.Add(new HibernatePendingMergeItem
+                {
+                    RepoId = ctx.RepoId,
+                    RepoName = ctx.Config.RepositoryName,
+                    TaskId = activeMergeTaskId.Value,
+                    Title = mergeTitle,
+                    Message = "在途原子合并/写回主目录仍在进行中，请待其完成后再关机。"
+                });
             }
 
             totalActiveTests += activeTestCount;
@@ -513,6 +582,15 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             lastResume = _lastResumeReport;
         }
 
+        List<HibernateManualStopItem> liveManualStops = hibernatedRepoCount > 0 && lastSuspend?.ManualStopRequired.Count > 0
+            ? lastSuspend.ManualStopRequired
+                .Where(item =>
+                    hibernatedRepoIds.Contains(item.RepoId) &&
+                    pausedTaskIdsByRepo.TryGetValue(item.RepoId, out HashSet<long>? pausedSet) &&
+                    pausedSet.Contains(item.TaskId))
+                .ToList()
+            : [];
+
         return new HibernateStatusSnapshot
         {
             Scope = normalizedScope,
@@ -524,8 +602,10 @@ public sealed class SessionHibernateCoordinator : ISessionHibernateCoordinator
             RunningTaskCount = totalRunning,
             ActiveMergeCount = totalActiveMerges,
             ActiveTestCount = totalActiveTests,
-            SafeToShutdown = totalActiveMerges == 0 && totalRunning == 0 && totalActiveTests == 0,
+            SafeToShutdown = totalActiveMerges == 0 && totalRunning == 0 && totalActiveTests == 0 && liveManualStops.Count == 0,
             Repositories = repos,
+            PendingMerges = livePendingMerges,
+            ManualStopRequired = liveManualStops,
             LastSuspendReport = lastSuspend,
             LastResumeReport = lastResume
         };

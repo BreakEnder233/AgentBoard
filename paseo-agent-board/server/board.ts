@@ -919,6 +919,35 @@ function parseSystemStatus(raw: unknown): SystemStatus | null {
   };
 }
 
+function parseHibernatePendingMerges(raw: unknown): HibernatePendingMergeItem[] {
+  return (Array.isArray(raw) ? raw : [])
+    .map(asRecord)
+    .filter((x): x is Record<string, unknown> => x !== null)
+    .map((item) => ({
+      repoId: asString(item.repoId),
+      repoName: asString(item.repoName),
+      taskId: asNumber(item.taskId, 0),
+      title: asNullableString(item.title),
+      message: asString(item.message),
+    }));
+}
+
+function parseHibernateManualStops(raw: unknown): HibernateManualStopItem[] {
+  return (Array.isArray(raw) ? raw : [])
+    .map(asRecord)
+    .filter((x): x is Record<string, unknown> => x !== null)
+    .map((item) => ({
+      repoId: asString(item.repoId),
+      repoName: asString(item.repoName),
+      taskId: asNumber(item.taskId, 0),
+      title: asString(item.title),
+      adapterName: asString(item.adapterName),
+      sessionId: asString(item.sessionId),
+      sessionOpenHint: asNullableString(item.sessionOpenHint),
+      reason: asString(item.reason),
+    }));
+}
+
 function parseHibernateReport(raw: unknown): HibernateOperationReport | null {
   const obj = asRecord(raw);
   if (!obj) return null;
@@ -942,30 +971,8 @@ function parseHibernateReport(raw: unknown): HibernateOperationReport | null {
       note: asNullableString(item.note),
     }));
 
-  const pendingMerges: HibernatePendingMergeItem[] = (Array.isArray(obj.pendingMerges) ? obj.pendingMerges : [])
-    .map(asRecord)
-    .filter((x): x is Record<string, unknown> => x !== null)
-    .map((item) => ({
-      repoId: asString(item.repoId),
-      repoName: asString(item.repoName),
-      taskId: asNumber(item.taskId, 0),
-      title: asNullableString(item.title),
-      message: asString(item.message),
-    }));
-
-  const manualStopRequired: HibernateManualStopItem[] = (Array.isArray(obj.manualStopRequired) ? obj.manualStopRequired : [])
-    .map(asRecord)
-    .filter((x): x is Record<string, unknown> => x !== null)
-    .map((item) => ({
-      repoId: asString(item.repoId),
-      repoName: asString(item.repoName),
-      taskId: asNumber(item.taskId, 0),
-      title: asString(item.title),
-      adapterName: asString(item.adapterName),
-      sessionId: asString(item.sessionId),
-      sessionOpenHint: asNullableString(item.sessionOpenHint),
-      reason: asString(item.reason),
-    }));
+  const pendingMerges = parseHibernatePendingMerges(obj.pendingMerges);
+  const manualStopRequired = parseHibernateManualStops(obj.manualStopRequired);
 
   return {
     safeToShutdown: asBoolean(obj.safeToShutdown, false),
@@ -1049,6 +1056,8 @@ function parseHibernateStatus(raw: unknown): HibernateStatusSnapshot | null {
     activeTestCount: asNumber(obj.activeTestCount, 0),
     safeToShutdown: asBoolean(obj.safeToShutdown, false),
     repositories,
+    pendingMerges: Array.isArray(obj.pendingMerges) ? parseHibernatePendingMerges(obj.pendingMerges) : undefined,
+    manualStopRequired: Array.isArray(obj.manualStopRequired) ? parseHibernateManualStops(obj.manualStopRequired) : undefined,
     lastSuspendReport: parseHibernateReport(obj.lastSuspendReport),
     lastResumeReport: parseResumeReport(obj.lastResumeReport),
   };
@@ -1993,6 +2002,7 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
       }
 
       case "hibernate": {
+        const drainSeconds = Math.max(0, Math.min(300, Math.round(input.drainMergeTimeoutSeconds ?? 15)));
         url = `${serverUrl}/api/system/hibernate`;
         method = "POST";
         body = JSON.stringify({
@@ -2000,9 +2010,9 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
           repoId: input.repoId,
           reason: input.reason ?? "用户通过 Paseo 看板触发一键休眠",
           triggeredBy: "paseo_ui",
-          drainMergeTimeoutSeconds: input.drainMergeTimeoutSeconds ?? 15,
+          drainMergeTimeoutSeconds: drainSeconds,
         });
-        timeoutMs = 30000;
+        timeoutMs = Math.max(45000, (drainSeconds + 25) * 1000);
         defaultOkMessage = "已执行全局一键休眠。";
         break;
       }
@@ -2016,7 +2026,7 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
           reason: input.reason ?? "用户通过 Paseo 看板触发一键恢复",
           triggeredBy: "paseo_ui",
         });
-        timeoutMs = 30000;
+        timeoutMs = 45000;
         defaultOkMessage = "已恢复全部已休眠会话。";
         break;
       }
@@ -2337,7 +2347,7 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         url = `${serverUrl}/api/performance-plans/presets/${encodeURIComponent(input.presetId)}/apply`;
         method = "POST";
         body = JSON.stringify({ notify: Boolean(input.notify) });
-        timeoutMs = 15000;
+        timeoutMs = 45000;
         defaultOkMessage = "已应用性能预设。";
         break;
 

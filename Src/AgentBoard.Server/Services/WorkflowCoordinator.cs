@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
@@ -1464,6 +1465,14 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 adapter.Capabilities.SupportsSessionResume &&
                 string.Equals(currentSessionAdapter, targetAdapterName, StringComparison.OrdinalIgnoreCase))
             {
+                if (adapter is CliHarnessAdapter cliAdapter)
+                {
+                    string preferredDir = !string.IsNullOrWhiteSpace(restoredTask.WorktreePath)
+                        ? restoredTask.WorktreePath
+                        : _boardService.Config.RepositoryRoot;
+                    cliAdapter.RememberSessionWorkingDirectory(existingSessionId, preferredDir);
+                }
+
                 string stepAdvanceFooter = BuildStepAdvanceInstruction(run, step);
                 string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
                     ? $"[休眠恢复] {reason}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}"
@@ -1483,7 +1492,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         return (true, true, existingSessionId, $"工作流步骤 '{step.Id}' 原地续跑成功");
                     }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogWarning(ex, "工作流工单 #{TaskId} 步骤 '{StepId}' 原地续跑失败，将降级为同工作区新会话续跑", restoredTask.Id, step.Id);
                 }
@@ -1497,7 +1506,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 step,
                 cancellationToken,
                 forceFreshSession: true,
-                resumeContextFooter: checkpointSummary).ConfigureAwait(false);
+                resumeContextFooter: checkpointSummary,
+                markFailedOnError: false).ConfigureAwait(false);
             TaskItem? refreshed = _boardService.GetTaskDetail(restoredTask.Id)?.Task;
             return (true, false, refreshed?.SessionId, $"工作流步骤 '{step.Id}' 已在保留工作区拉起续跑新会话");
         }
@@ -1909,7 +1919,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         CompiledWorkflowStep step,
         CancellationToken cancellationToken,
         bool forceFreshSession = false,
-        string? resumeContextFooter = null)
+        string? resumeContextFooter = null,
+        bool markFailedOnError = true)
     {
         TaskExecutionCoordinator taskCoordinator = _taskCoordinator
             ?? throw new InvalidOperationException("WorkflowCoordinator 尚未绑定 TaskExecutionCoordinator。");
@@ -2219,7 +2230,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         {
             await taskCoordinator.ReleaseInPlaceOnStepFailureAsync(newlyAcquiredLease, acquiredLease, taskId).ConfigureAwait(false);
             _logger.LogError(ex, "派发工作流步骤 '{StepId}'（工单 #{TaskId}）失败", step.Id, taskId);
-            MarkRunAndTaskFailedInTransaction(taskId, run.RunId, exec.ExecutionId, $"派发工作流步骤 '{step.Id}' 失败：{ex.Message}");
+            if (markFailedOnError)
+            {
+                MarkRunAndTaskFailedInTransaction(taskId, run.RunId, exec.ExecutionId, $"派发工作流步骤 '{step.Id}' 失败：{ex.Message}");
+            }
             throw;
         }
     }
@@ -2294,6 +2308,24 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         TaskItem task = detail.Task;
+
+        // 防御性幂等续挂：若当前步骤已绑定仍在排队或执行中的托管测试，直接续挂观察器，严禁重复入队导致同工作区双测。
+        if (!string.IsNullOrWhiteSpace(exec.TestRunId))
+        {
+            TestRunRecord? existingTest = _testQueueService.GetRun(exec.TestRunId);
+            if (existingTest is not null && existingTest.Status is Enum_TestRunStatus.Queued or Enum_TestRunStatus.Running)
+            {
+                await AttachToExistingTestRunAsync(
+                    taskId,
+                    run.RunId,
+                    exec.ExecutionId,
+                    run.CurrentStepToken ?? exec.StepToken,
+                    existingTest.RunId).ConfigureAwait(false);
+                StateProbe.UpdateFromRun(taskId, run, graph);
+                ComposedWorkflowStepPrompt existingComposed = ComposeStepPrompt(run, graph, step, task);
+                return BuildOperationSuccess(run, graph, taskId, existingComposed);
+            }
+        }
 
         bool hasWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
         if (!hasWorkspace)

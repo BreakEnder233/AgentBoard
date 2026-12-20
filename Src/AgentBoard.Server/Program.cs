@@ -234,6 +234,9 @@ string remoteBridgeStorePath = userConfigStore.ResolveGlobalFileWithLegacySeed(
 string codexSessionMapPath = userConfigStore.ResolveGlobalFileWithLegacySeed(
     CliHarnessAdapter.CODEX_SESSION_MAP_FILE_NAME,
     legacyCandidateDirs);
+string claudeSessionMapPath = userConfigStore.ResolveGlobalFileWithLegacySeed(
+    CliHarnessAdapter.CLAUDE_SESSION_MAP_FILE_NAME,
+    legacyCandidateDirs);
 
 string webRootPath = ResolveWebRootPath();
 WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -318,6 +321,7 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverClaudeCodeModelsAsync(cancellationToken: ct),
         UseGuidSessionId = true,
+        SessionIdStorePath = claudeSessionMapPath,
         OpenHintTemplate = "claude --resume {sessionId}",
         PromptProfile = AgentBoard.Adapters.Models.HarnessPromptProfile.ClaudeCode
     }));

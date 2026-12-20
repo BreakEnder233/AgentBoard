@@ -105,6 +105,13 @@ public sealed class WorkflowStartupRecoveryService
                 continue;
             }
 
+            if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused)
+            {
+                // 休眠挂起态（UserPaused）由休眠恢复流程按优先级显式唤醒，启动恢复严禁覆盖为 Queued 或清除 WaitKind。
+                _workflowCoordinator.StateProbe.UpdateFromRun(taskId, run, graph);
+                continue;
+            }
+
             switch (run.Status)
             {
                 case WorkflowRunStatus.WaitingApproval:

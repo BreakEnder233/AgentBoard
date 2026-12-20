@@ -136,6 +136,8 @@ public sealed class HibernateStatusSnapshot
     public int ActiveTestCount { get; set; }
     public bool SafeToShutdown { get; set; }
     public List<HibernateRepoStatusItem> Repositories { get; set; } = [];
+    public List<HibernatePendingMergeItem> PendingMerges { get; set; } = [];
+    public List<HibernateManualStopItem> ManualStopRequired { get; set; } = [];
     public HibernateOperationReport? LastSuspendReport { get; set; }
     public ResumeOperationReport? LastResumeReport { get; set; }
 }

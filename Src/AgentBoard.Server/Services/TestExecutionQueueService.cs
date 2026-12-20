@@ -1080,12 +1080,29 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         CancellationToken cancellationToken = default)
     {
         string effectiveReason = string.IsNullOrWhiteSpace(reason)
-            ? "休眠挂起：已优雅中止运行中的托管测试并释放测试槽。"
+            ? "休眠挂起：已优雅中止运行与排队中的托管测试并释放测试槽。"
             : reason.Trim();
+        List<TestQueueEntry> cancelledQueued = [];
         List<TestQueueEntry> runningToCancel = [];
 
         lock (_syncRoot)
         {
+            for (int i = _queued.Count - 1; i >= 0; i--)
+            {
+                TestQueueEntry queuedEntry = _queued[i];
+                if (queuedEntry.IsExternalSlotLease)
+                {
+                    continue;
+                }
+
+                _queued.RemoveAt(i);
+                TryDeletePersistedQueuedRun(queuedEntry.RunId);
+                queuedEntry.MarkCancelled(effectiveReason);
+                queuedEntry.DisposeCancellation();
+                RecordCompletedUnderLock(queuedEntry);
+                cancelledQueued.Add(queuedEntry);
+            }
+
             foreach (TestQueueEntry runningEntry in _running.Values)
             {
                 if (runningEntry.IsExternalSlotLease)
@@ -1098,39 +1115,61 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             }
         }
 
-        if (runningToCancel.Count == 0)
+        foreach (TestQueueEntry q in cancelledQueued)
+        {
+            TryRecordSpanCompleted(q.SpanRunId, Enum_TestRunStatus.Cancelled, q.CompletedAtUtc ?? DateTimeOffset.UtcNow);
+            q.SlotGrantedTcs?.TrySetCanceled();
+            q.SignalCompleted();
+
+            if (q.IsWorkflowManaged || _boardService.WorkflowStateProbe?.IsWaitingVerify(q.TaskId) == true)
+            {
+                try
+                {
+                    _workflowTestCancelHandler?.Invoke(q.TaskId, q.RunId, effectiveReason);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "休眠取消排队中工作流托管测试回调失败（TaskId={TaskId}, RunId={RunId}）", q.TaskId, q.RunId);
+                }
+            }
+        }
+
+        if (cancelledQueued.Count == 0 && runningToCancel.Count == 0)
         {
             return 0;
         }
 
         _notifier.NotifyChanged("test_queue_suspended_for_hibernate");
 
-        TimeSpan timeout = waitRunningTimeout ?? TimeSpan.FromSeconds(10);
-        Task waitAll = Task.WhenAll(runningToCancel.Select(e => (Task)e.CompletionTcs.Task));
-        try
+        if (runningToCancel.Count > 0)
         {
-            if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            TimeSpan timeout = waitRunningTimeout ?? TimeSpan.FromSeconds(10);
+            Task waitAll = Task.WhenAll(runningToCancel.Select(e => (Task)e.CompletionTcs.Task));
+            try
             {
-                await waitAll.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+                {
+                    await waitAll.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await waitAll.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
-            else
+            catch (TimeoutException)
             {
-                await waitAll.WaitAsync(cancellationToken).ConfigureAwait(false);
+                _logger.LogWarning(
+                    "休眠挂起等待 {Count} 个运行中托管测试中止退出超时（>{TimeoutMs}ms），继续后续休眠流程。",
+                    runningToCancel.Count,
+                    timeout.TotalMilliseconds);
             }
-        }
-        catch (TimeoutException)
-        {
-            _logger.LogWarning(
-                "休眠挂起等待 {Count} 个运行中托管测试中止退出超时（>{TimeoutMs}ms），继续后续休眠流程。",
-                runningToCancel.Count,
-                timeout.TotalMilliseconds);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            // 运行任务以取消状态收尾，属于预期行为。
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // 运行任务以取消状态收尾，属于预期行为。
+            }
         }
 
-        return runningToCancel.Count;
+        return cancelledQueued.Count + runningToCancel.Count;
     }
 
     private int GetEffectiveMaxConcurrentTestRuns()
@@ -1728,6 +1767,17 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             return item.IsExternalSlotLease
                 && activeMergeTaskId.HasValue
                 && item.TaskId == activeMergeTaskId.Value;
+        }
+
+        if (!item.IsExternalSlotLease)
+        {
+            TaskItem? queuedTask = _boardService.GetTask(item.TaskId);
+            if (queuedTask is not null &&
+                queuedTask.Status == Enum_TaskStatus.Waiting &&
+                queuedTask.WaitKind == Enum_WaitKind.UserPaused)
+            {
+                return false;
+            }
         }
 
         if (IsMergeVerifyEntry(item))
@@ -2450,6 +2500,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         if (task.IsArchived || task.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled)
         {
             mismatchReason = $"工单 #{entry.TaskId} 已处于终态（{task.Status}），取消残留托管测试。";
+            return false;
+        }
+
+        if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused)
+        {
+            mismatchReason = $"工单 #{entry.TaskId} 当前处于休眠挂起状态，取消或延后托管测试以避免越权占用工作区。";
             return false;
         }
 

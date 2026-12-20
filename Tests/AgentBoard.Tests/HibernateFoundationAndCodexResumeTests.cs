@@ -338,21 +338,22 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         Assert.Equal(2, queue.ActiveCount);
         Assert.Equal(Enum_TestRunStatus.Queued, queue.GetRun(r3.RunId)!.Status);
 
-        // 进入休眠并中止所有运行中测试
+        // 进入休眠并中止所有运行与排队中测试
         board.Runtime.SetHibernateState(hibernateActive: true, dispatchPaused: true, queuesPaused: true, persist: false);
         int suspendedCount = await queue.SuspendRunningTestsForHibernateAsync(CancellationToken.None);
 
-        Assert.Equal(2, suspendedCount);
+        Assert.Equal(3, suspendedCount);
         Assert.Equal(0, queue.ActiveCount);
 
         TestRunRecord done1 = queue.GetRun(r1.RunId)!;
         TestRunRecord done2 = queue.GetRun(r2.RunId)!;
-        TestRunRecord stillQueued = queue.GetRun(r3.RunId)!;
+        TestRunRecord done3 = queue.GetRun(r3.RunId)!;
         Assert.Equal(Enum_TestRunStatus.Cancelled, done1.Status);
         Assert.Equal(Enum_TestRunStatus.Cancelled, done2.Status);
+        Assert.Equal(Enum_TestRunStatus.Cancelled, done3.Status);
         Assert.Contains("休眠挂起", done1.Summary);
         Assert.Contains("休眠挂起", done2.Summary);
-        Assert.Equal(Enum_TestRunStatus.Queued, stillQueued.Status);
+        Assert.Contains("休眠挂起", done3.Summary);
 
         // 工单保持 Running（绝不被标为 Failed），无失败证据，工作区与备份文件完好无损
         Assert.Equal(Enum_TaskStatus.Running, board.GetTask(t1.Id)!.Status);
@@ -603,6 +604,141 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
         bool silentResumed = await silentAdapter.SendPromptToSessionAsync(silentLaunched.SessionId, "try-resume", CancellationToken.None);
         Assert.False(silentResumed);
         Assert.False(File.Exists(Path.Combine(_tempDir, "should-not-exist.txt")));
+    }
+
+    // 行为: AgentBoard/Claude Code跨重启持久化会话工作目录，原地resume在原始Worktree目录中执行而非服务端当前目录
+    [Fact]
+    public async Task ClaudeCode_PersistsSessionWorkingDirectoryAcrossRestart_AndResumesInOriginalWorktree()
+    {
+        string storePath = Path.Combine(_tempDir, CliHarnessAdapter.CLAUDE_SESSION_MAP_FILE_NAME);
+        string worktreeDir = Path.Combine(_tempDir, "claude-wt-dir");
+        Directory.CreateDirectory(worktreeDir);
+        string resumeCapturePath = Path.Combine(_tempDir, "claude-resume-capture.txt");
+
+        string fakeClaudeExe = CreateFakeClaudeScript("fake-claude-resume", resumeCapturePath);
+        CliHarnessProfile BuildClaudeProfile() => new()
+        {
+            Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
+            Executable = fakeClaudeExe,
+            ArgumentTemplates = ["--session-id", "{sessionId}", "-p", "{prompt}"],
+            ResumeArgumentTemplates = ["--resume", "{sessionId}", "-p", "{prompt}"],
+            StdinArgumentTemplates = ["--session-id", "{sessionId}", "-p"],
+            StdinResumeArgumentTemplates = ["--resume", "{sessionId}", "-p"],
+            UseGuidSessionId = true,
+            SessionIdStorePath = storePath,
+            PromptProfile = HarnessPromptProfile.ClaudeCode
+        };
+
+        CliHarnessAdapter adapterBeforeRestart = new(BuildClaudeProfile(), fallbackWorkingDir: string.Empty);
+        AdapterLaunchResult launched = await adapterBeforeRestart.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = new TaskItem { Id = 135, Title = "Claude跨重启原地续跑", ExecutionMode = Enum_ExecutionMode.AutoImplement },
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            SessionTitle = "Claude跨重启原地续跑",
+            Prompt = "initial-claude",
+            RepositoryRoot = _tempDir,
+            WorktreePath = worktreeDir
+        }, CancellationToken.None);
+
+        Assert.True(File.Exists(storePath));
+
+        // 模拟服务重启：新实例无内存 _sessionWorkingDirs 且无 fallbackWorkingDir，必须从 claude-session-map.json 恢复工作目录
+        CliHarnessAdapter adapterAfterRestart = new(BuildClaudeProfile(), fallbackWorkingDir: string.Empty);
+        bool resumed = await adapterAfterRestart.SendPromptToSessionAsync(
+            launched.SessionId,
+            "resume-claude-in-worktree",
+            CancellationToken.None);
+        Assert.True(resumed);
+
+        string captured = (await WaitAndReadNonEmptyTextAsync(resumeCapturePath, "等待 Claude resume 捕获文件生成")).Trim();
+        Assert.Contains(launched.SessionId, captured);
+        Assert.Contains("resume-claude-in-worktree", captured);
+        Assert.Contains(Path.GetFileName(worktreeDir), captured);
+    }
+
+    // 行为: AgentBoard/休眠挂起托管测试队列同步取消排队中测试，且处于UserPaused态工单禁止在解冻后越权抢跑测试
+    [Fact]
+    public async Task TestExecutionQueue_SuspendForHibernate_CancelsQueuedTests_AndBlocksUserPausedTasksFromRunning()
+    {
+        BoardProjectConfig config = new()
+        {
+            RepositoryRoot = _tempDir,
+            DataDirectory = Path.Combine(_tempDir, "test-queued-hibernate-data"),
+            MaxConcurrentTestRuns = 1,
+            VerifyCommands = ["echo ok"]
+        };
+        SqliteTaskRepository repo = new(config.ResolveDatabasePath());
+        repo.Initialize();
+        BoardChangeNotifier notifier = new();
+        TaskBoardService board = new(repo, config, notifier);
+
+        TaskItem runningTask = CreateRunningTaskWithWorktree(board, "运行测试单", "wt-q-1");
+        TaskItem queuedTask = CreateRunningTaskWithWorktree(board, "排队测试单", "wt-q-2");
+
+        CancellableBlockingProcessRunner blockingRunner = new();
+        TestExecutionQueueService testQueue = new(
+            board,
+            blockingRunner,
+            notifier,
+            NullLogger<TestExecutionQueueService>.Instance);
+
+        TestRunRecord run1 = testQueue.EnqueueTaskTestRun(runningTask.Id);
+        await blockingRunner.WaitUntilStartedCountAsync(1);
+        TestRunRecord run2 = testQueue.EnqueueTaskTestRun(queuedTask.Id);
+        Assert.Equal(Enum_TestRunStatus.Queued, testQueue.GetRun(run2.RunId)?.Status);
+
+        // 休眠：运行中 + 排队中两个测试均须优雅取消且不将工单标为 Failed
+        board.Runtime.SetHibernateState(hibernateActive: true, dispatchPaused: true, queuesPaused: true, persist: false);
+        int suspended = await testQueue.SuspendRunningTestsForHibernateAsync(
+            "休眠测试队列清空",
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None);
+        Assert.Equal(2, suspended);
+        Assert.Equal(Enum_TestRunStatus.Cancelled, testQueue.GetRun(run1.RunId)?.Status);
+        Assert.Equal(Enum_TestRunStatus.Cancelled, testQueue.GetRun(run2.RunId)?.Status);
+        Assert.Equal(Enum_TaskStatus.Running, board.GetTask(runningTask.Id)?.Status);
+        Assert.Equal(Enum_TaskStatus.Running, board.GetTask(queuedTask.Id)?.Status);
+
+        // 模拟延后恢复的 UserPaused 工单在解冻后队列中仍有待跑测试：禁止在 UserPaused 期间启动测试
+        board.MarkTaskUserPaused(queuedTask.Id, "延后恢复", "test");
+        TestRunRecord pausedTaskRun = testQueue.EnqueueTaskTestRun(queuedTask.Id);
+        board.Runtime.SetHibernateState(hibernateActive: false, dispatchPaused: false, queuesPaused: false, persist: false);
+        testQueue.NotifyConcurrencyLimitChanged();
+        await Task.Delay(120);
+
+        Assert.Equal(0, testQueue.ActiveCount);
+        Assert.Equal(Enum_TestRunStatus.Queued, testQueue.GetRun(pausedTaskRun.RunId)?.Status);
+    }
+
+    private string CreateFakeClaudeScript(string baseName, string resumeCapturePath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            string cmdPath = Path.Combine(_tempDir, $"{baseName}.cmd");
+            StringBuilder sb = new();
+            sb.AppendLine("@echo off");
+            sb.AppendLine("if /I \"%1\"==\"--resume\" (");
+            sb.AppendLine($"  > \"{resumeCapturePath}\" echo %2^|%4^|%CD%");
+            sb.AppendLine("  exit /b 0");
+            sb.AppendLine(")");
+            sb.AppendLine("exit /b 0");
+            File.WriteAllText(cmdPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            return cmdPath;
+        }
+        else
+        {
+            string shPath = Path.Combine(_tempDir, $"{baseName}.sh");
+            StringBuilder sb = new();
+            sb.AppendLine("#!/bin/sh");
+            sb.AppendLine("if [ \"$1\" = \"--resume\" ]; then");
+            sb.AppendLine($"  printf '%s|%s|%s\\n' \"$2\" \"$4\" \"$(pwd)\" > \"{resumeCapturePath}\"");
+            sb.AppendLine("  exit 0");
+            sb.AppendLine("fi");
+            sb.AppendLine("exit 0");
+            File.WriteAllText(shPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.SetUnixFileMode(shPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return shPath;
+        }
     }
 
     private string CreateFakeCodexScript(string baseName, string? emitStdout, string? emitStderr, string resumeCapturePath)

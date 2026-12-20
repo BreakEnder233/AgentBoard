@@ -1005,9 +1005,17 @@ export function mountBoardApp(transport: BoardTransport): void {
     const statusUserPaused = hibernateStatus?.userPausedTaskCount ?? 0;
     const isHibernated = snapHibernated || statusHibernated;
     const userPausedCount = Math.max(snapUserPaused, statusUserPaused);
-    const report = getEffectiveHibernateReport();
-    const manualStops = isHibernated && report ? (report.manualStopRequired || []) : [];
-    const pendingMerges = isHibernated && report ? (report.pendingMerges || []) : [];
+    const report = isHibernated ? getEffectiveHibernateReport() : null;
+    const manualStops = isHibernated
+      ? (hibernateStatus?.manualStopRequired !== undefined
+          ? hibernateStatus.manualStopRequired
+          : (report?.manualStopRequired || []))
+      : [];
+    const pendingMerges = isHibernated
+      ? (hibernateStatus?.pendingMerges !== undefined
+          ? hibernateStatus.pendingMerges
+          : (report?.pendingMerges || []))
+      : [];
     const errors = isHibernated && report ? (report.errors || []) : [];
     const activeMerges = hibernateStatus
       ? hibernateStatus.activeMergeCount
@@ -1027,8 +1035,7 @@ export function mountBoardApp(transport: BoardTransport): void {
 
     const safeToShutdown = isHibernated
       && unsafeReasons.length === 0
-      && (hibernateStatus ? hibernateStatus.safeToShutdown : true)
-      && (report ? report.safeToShutdown || (manualStops.length === 0 && pendingMerges.length === 0) : true);
+      && (hibernateStatus ? hibernateStatus.safeToShutdown : true);
 
     return {
       activeRepo,
@@ -1306,16 +1313,15 @@ export function mountBoardApp(transport: BoardTransport): void {
     try {
       const next = await transport.getHibernateStatus({ scope: 'all' });
       hibernateStatus = next;
-      if (next.lastSuspendReport) {
-        lastHibernateReport = next.lastSuspendReport;
-      }
+      lastHibernateReport = next.hibernateActive ? (next.lastSuspendReport ?? null) : null;
       renderHibernateControlsAndBanner();
       if (!silent) {
+        const summary = getEffectiveHibernateSummary();
         showToast(
           next.hibernateActive
-            ? (next.safeToShutdown
+            ? (summary.safeToShutdown
                 ? `休眠状态已刷新：已挂起 ${next.userPausedTaskCount} 个会话，当前可安全关机`
-                : `休眠状态已刷新：仍有在途合并/测试或运行中工单，暂不建议关机`)
+                : `休眠状态已刷新：暂不可关机（${summary.unsafeReasons.join('；') || '仍有待处理事项'}）`)
             : '休眠状态已刷新：当前处于正常运行状态'
         );
       }

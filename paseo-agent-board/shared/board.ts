@@ -1103,6 +1103,8 @@ export const hibernateStatusSnapshotSchema = z.object({
   activeTestCount: z.number(),
   safeToShutdown: z.boolean(),
   repositories: z.array(hibernateRepoStatusItemSchema),
+  pendingMerges: z.array(hibernatePendingMergeItemSchema).optional(),
+  manualStopRequired: z.array(hibernateManualStopItemSchema).optional(),
   lastSuspendReport: hibernateOperationReportSchema.nullable().optional(),
   lastResumeReport: resumeOperationReportSchema.nullable().optional(),
 });

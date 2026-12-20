@@ -89,15 +89,27 @@ public sealed class TaskSchedulerBackgroundService : BackgroundService
         }
 
         // 优先按优先级恢复因并发槽或 InPlaceBackup 限制而延后的 UserPaused 休眠工单，再认领全新排队工单。
+        // 单次调度周期内记录恢复失败的工单 ID，避免单个失败工单饿死其余可恢复的延后休眠工单。
+        HashSet<long> skippedResumeTaskIds = [];
         while (!cancellationToken.IsCancellationRequested &&
                !_boardService.Runtime.HibernateActive &&
                !_boardService.Runtime.DispatchPaused)
         {
             TaskResumeAttemptResult? resumed = await _coordinator
-                .TryResumeNextDeferredUserPausedTaskAsync(cancellationToken)
+                .TryResumeNextDeferredUserPausedTaskAsync(cancellationToken, skippedResumeTaskIds)
                 .ConfigureAwait(false);
-            if (resumed is null || !resumed.Resumed)
+            if (resumed is null)
             {
+                break;
+            }
+
+            if (!resumed.Resumed)
+            {
+                if (resumed.TaskId > 0 && skippedResumeTaskIds.Add(resumed.TaskId))
+                {
+                    continue;
+                }
+
                 break;
             }
         }

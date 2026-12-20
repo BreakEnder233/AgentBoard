@@ -217,12 +217,20 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
   const isHibernated = Boolean(data?.hibernateActive || hibernateStatus?.hibernateActive);
   const totalUserPaused = Math.max(data?.userPausedTaskCount ?? 0, hibernateStatus?.userPausedTaskCount ?? 0);
   const effectiveSuspendReport = isHibernated ? (lastHibernateReport ?? hibernateStatus?.lastSuspendReport ?? null) : null;
-  const hibernateManualStops = effectiveSuspendReport?.manualStopRequired ?? [];
-  const hibernatePendingMerges = effectiveSuspendReport?.pendingMerges ?? [];
+  const hibernateManualStops = isHibernated
+    ? (hibernateStatus?.manualStopRequired ?? effectiveSuspendReport?.manualStopRequired ?? [])
+    : [];
+  const hibernatePendingMerges = isHibernated
+    ? (hibernateStatus?.pendingMerges ?? effectiveSuspendReport?.pendingMerges ?? [])
+    : [];
+  const hibernateActiveTests = hibernateStatus?.activeTestCount ?? 0;
+  const hibernateRunningTasks = hibernateStatus?.runningTaskCount ?? 0;
   const hibernateSafeToShutdown =
     isHibernated &&
     hibernateManualStops.length === 0 &&
     hibernatePendingMerges.length === 0 &&
+    hibernateActiveTests === 0 &&
+    hibernateRunningTasks === 0 &&
     (hibernateStatus ? hibernateStatus.safeToShutdown : true);
   const allTasks = data?.tasks ?? [];
   const taskById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
@@ -634,7 +642,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                 {isHibernated
                   ? hibernateSafeToShutdown
                     ? "✓ 工作区与进度已完整保留，当前可安全关机。"
-                    : `⚠ 暂不可直接关机${hibernateManualStops.length > 0 ? `（${hibernateManualStops.length} 个会话需人工停止）` : ""}${hibernatePendingMerges.length > 0 ? `（${hibernatePendingMerges.length} 个原子合并进行中）` : ""}`
+                    : `⚠ 暂不可直接关机${hibernateManualStops.length > 0 ? `（${hibernateManualStops.length} 个会话需人工停止）` : ""}${hibernatePendingMerges.length > 0 ? `（${hibernatePendingMerges.length} 个原子合并进行中）` : ""}${hibernateActiveTests > 0 ? `（${hibernateActiveTests} 个测试仍在运行）` : ""}${hibernateRunningTasks > 0 ? `（${hibernateRunningTasks} 个运行中工单未挂起）` : ""}`
                   : "恢复后将按并发槽上限自动续跑已休眠工单。"}
               </Text>
             </View>

@@ -71,7 +71,7 @@ public sealed class MergeQueueBackgroundService : BackgroundService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            if (_boardService.Runtime.QueuesPaused)
+            if (_boardService.Runtime.QueuesPaused || _boardService.Runtime.HibernateActive)
             {
                 break;
             }

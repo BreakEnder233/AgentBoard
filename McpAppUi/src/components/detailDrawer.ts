@@ -324,10 +324,13 @@ function updateDynamicSlots(
   if (t.status === 'Queued') {
     const unmetDeps = prerequisites.filter(p => p.status !== 'Done' && p.status !== 'Cancelled');
     const depBlocked = unmetDeps.length > 0;
-    const tip = depBlocked
-      ? `前置依赖 ${unmetDeps.map(d => `#${d.taskId}`).join('、')} 尚未完成`
-      : '忽略暂停派发开关，在槽位不满时立即开始执行此工单';
-    actions.push(`<button type="button" class="btn btn-primary btn-sm" id="actStartNow" ${depBlocked ? 'disabled' : ''} title="${esc(tip)}">▶ 立即开始执行</button>`);
+    const hibernateBlocked = Boolean(snapshot.hibernateActive);
+    const tip = hibernateBlocked
+      ? '当前仓库处于休眠冻结中，请先在顶栏点击「恢复全部」后再启动工单'
+      : depBlocked
+        ? `前置依赖 ${unmetDeps.map(d => `#${d.taskId}`).join('、')} 尚未完成`
+        : '忽略暂停派发开关，在槽位不满时立即开始执行此工单';
+    actions.push(`<button type="button" class="btn btn-primary btn-sm" id="actStartNow" ${(depBlocked || hibernateBlocked) ? 'disabled' : ''} title="${esc(tip)}">▶ 立即开始执行</button>`);
   }
   if (t.status === 'Waiting' && !isWorkflowApproval && !isUserPaused) {
     actions.push('<button type="button" class="btn btn-warn btn-sm" id="actForceWake">⚡ 强制唤醒会话</button>');

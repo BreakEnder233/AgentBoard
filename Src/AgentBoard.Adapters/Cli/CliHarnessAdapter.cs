@@ -14,6 +14,7 @@ namespace AgentBoard.Adapters.Cli;
 public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnessAdapter
 {
     public const string CODEX_SESSION_MAP_FILE_NAME = "codex-session-map.json";
+    public const string CLAUDE_SESSION_MAP_FILE_NAME = "claude-session-map.json";
     private const int MAX_CLI_STDOUT_CAPTURE_BYTES = 32 * 1024;
     private const int MAX_CLI_USAGE_CACHE_ENTRIES = 500;
     private const int MAX_PERSISTED_NATIVE_SESSION_ENTRIES = 500;
@@ -48,9 +49,38 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     {
         _profile = profile;
         _fallbackWorkingDir = fallbackWorkingDir;
-        if (_profile.CaptureNativeSessionIdFromOutput && !string.IsNullOrWhiteSpace(_profile.SessionIdStorePath))
+        if (!string.IsNullOrWhiteSpace(_profile.SessionIdStorePath))
         {
             LoadNativeSessionStore();
+        }
+    }
+
+    public void RememberSessionWorkingDirectory(string sessionId, string? workingDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(workingDirectory))
+        {
+            return;
+        }
+
+        string trimmedId = sessionId.Trim();
+        string trimmedDir = workingDirectory.Trim();
+        _sessionWorkingDirs[trimmedId] = trimmedDir;
+
+        if (_nativeSessionEntries.TryGetValue(trimmedId, out PersistedNativeSessionEntry? existing) &&
+            !string.Equals(existing.WorkingDirectory, trimmedDir, StringComparison.Ordinal))
+        {
+            _nativeSessionEntries[trimmedId] = new PersistedNativeSessionEntry
+            {
+                NativeSessionId = existing.NativeSessionId,
+                WorkingDirectory = trimmedDir,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+            PersistNativeSessionStore();
+        }
+        else if (!_profile.CaptureNativeSessionIdFromOutput &&
+                 !string.IsNullOrWhiteSpace(_profile.SessionIdStorePath))
+        {
+            RecordNativeSessionId(trimmedId, trimmedId);
         }
     }
 
@@ -205,6 +235,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         _runningProcesses[sessionId] = process;
         _sessionWorkingDirs[sessionId] = workingDir;
         _sessionMcpBindings[sessionId] = (request.Task.Id, request.RepositoryId, request.ToolProfile);
+        if (!_profile.CaptureNativeSessionIdFromOutput && !string.IsNullOrWhiteSpace(_profile.SessionIdStorePath))
+        {
+            RecordNativeSessionId(sessionId, sessionId);
+        }
         TrackStdoutDrain(sessionId, process);
 
         if (useStdin)

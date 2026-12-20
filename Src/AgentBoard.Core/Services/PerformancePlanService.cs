@@ -91,8 +91,23 @@ public sealed class PerformancePlanService
             return false;
         }
 
+        bool actualHibernateActive = runtime.HibernateActive;
+        bool hibernateConflict =
+            (actualHibernateActive && (activePreset.SuspendActiveSessions == false ||
+                                       (activePreset.SuspendActiveSessions != true && activePreset.DispatchPaused == false))) ||
+            (!actualHibernateActive && activePreset.SuspendActiveSessions == true);
+        if (hibernateConflict)
+        {
+            ReconcileActivePresetWithRuntime(runtime);
+            return false;
+        }
+
         bool? effectiveDispatchPaused = activePreset.DispatchPaused
             ?? (activePreset.SuspendActiveSessions == true ? true : null);
+        if (actualHibernateActive && effectiveDispatchPaused == false)
+        {
+            effectiveDispatchPaused = null;
+        }
         if (!effectiveDispatchPaused.HasValue &&
             !activePreset.MaxConcurrency.HasValue &&
             !activePreset.MaxConcurrentTestRuns.HasValue &&
@@ -265,6 +280,11 @@ public sealed class PerformancePlanService
         if (input.SuspendActiveSessions == true && input.DispatchPaused == false)
         {
             throw new ArgumentException("启用连带休眠全部运行中会话时，不能同时设置为恢复派发工单。");
+        }
+
+        if (input.SuspendActiveSessions == false && input.DispatchPaused == true)
+        {
+            throw new ArgumentException("启用自动恢复休眠会话时，不能同时设置为停止派发工单。");
         }
 
         bool hasAnyAction = input.DispatchPaused.HasValue
@@ -747,7 +767,8 @@ public sealed class PerformancePlanService
                         hibernateActive: true,
                         dispatchPaused: true,
                         queuesPaused: true,
-                        persist: true);
+                        persist: true,
+                        reconcileWithPerformancePlan: false);
                 }
 
                 appliedActions.Add("连带休眠全局会话（已冻结派发与队列）");
@@ -808,7 +829,8 @@ public sealed class PerformancePlanService
                             hibernateActive: false,
                             dispatchPaused: false,
                             queuesPaused: false,
-                            persist: true);
+                            persist: true,
+                            reconcileWithPerformancePlan: false);
                     }
 
                     appliedActions.Add("恢复休眠会话与队列");
@@ -1178,6 +1200,11 @@ public sealed class PerformancePlanService
         }
 
         if (preset.SuspendActiveSessions.HasValue && actualHibernateActive != preset.SuspendActiveSessions.Value)
+        {
+            return true;
+        }
+
+        if (actualHibernateActive && preset.SuspendActiveSessions != true && preset.DispatchPaused == false)
         {
             return true;
         }

@@ -1146,6 +1146,8 @@ export interface HibernateStatusSnapshot {
   activeTestCount: number;
   safeToShutdown: boolean;
   repositories: HibernateRepoStatusItem[];
+  pendingMerges?: HibernatePendingMergeItem[];
+  manualStopRequired?: HibernateManualStopItem[];
   lastSuspendReport?: HibernateOperationReport | null;
   lastResumeReport?: ResumeOperationReport | null;
 }
