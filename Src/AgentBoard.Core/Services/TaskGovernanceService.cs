@@ -1150,13 +1150,17 @@ public sealed partial class TaskGovernanceService
         if (isCapRound && !isUserRole)
         {
             int p0Count = CountTrueP0Findings(effectiveFindings);
+            if (p0Count == 0 && effectiveFindings.Count == 0 && IsTrueP0Finding(effectiveSummary))
+            {
+                p0Count = 1;
+            }
             if (verdict == Enum_ReviewVerdict.Blocked ||
                 (verdict == Enum_ReviewVerdict.NeedsChanges && p0Count > 0))
             {
                 effectiveVerdict = Enum_ReviewVerdict.Blocked;
                 blockingCount = Math.Max(1, p0Count);
                 escalatedToHuman = true;
-                string escalationNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且仍有 {blockingCount} 项未解真 [P0] 阻塞问题，已自动转 Blocked 升级人工拍板。";
+                string escalationNote = $"已达审计上限（第 {nextRound}/{maxRounds} 轮）且仍有 {blockingCount} 项未解真 [P0] 阻塞问题，已自动暂停（Failed）并升级人工拍板。";
                 effectiveSummary = string.IsNullOrWhiteSpace(effectiveSummary)
                     ? escalationNote
                     : $"{effectiveSummary}（{escalationNote}）";
@@ -1219,7 +1223,7 @@ public sealed partial class TaskGovernanceService
                 reportPatch.AppendLine();
             }
 
-            reportPatch.AppendLine("## 终审上限轮收敛裁决");
+            reportPatch.AppendLine(isCapRound ? "## 终审上限轮收敛裁决" : "## 审计阻塞升级人工裁决");
             reportPatch.AppendLine($"- 最终结论：`{effectiveVerdict}`（原始结论：`{verdict}`，轮次：{nextRound}/{maxRounds}）");
             if (!string.IsNullOrWhiteSpace(effectiveSummary))
             {
@@ -1291,16 +1295,37 @@ public sealed partial class TaskGovernanceService
             persistedTask.UpdatedAtUtc = now;
             if (escalatedToHuman &&
                 !TaskStateMachine.IsTerminal(persistedTask.Status) &&
-                persistedTask.Status != Enum_TaskStatus.Blocked)
+                persistedTask.Status != Enum_TaskStatus.Failed)
             {
-                string blockReason = $"父单独立审计达上限（第 {nextRound}/{maxRounds} 轮）且存在未解 [P0] 阻塞项，已自动转 Blocked 升级人工拍板。";
-                persistedTask.Status = Enum_TaskStatus.Blocked;
+                string blockReason = isCapRound
+                    ? $"父单独立审计达上限（第 {nextRound}/{maxRounds} 轮）且存在未解 [P0] 阻塞项，已自动暂停（Failed）并升级人工拍板。"
+                    : $"父单独立审计（第 {nextRound}/{maxRounds} 轮）被标为 Blocked，已自动暂停（Failed）并升级人工拍板。";
+                persistedTask.Status = Enum_TaskStatus.Failed;
                 persistedTask.LastError = blockReason;
-                task.Status = Enum_TaskStatus.Blocked;
+                persistedTask.WaitingSinceUtc = null;
+                persistedTask.WaitTimeoutAtUtc = null;
+                persistedTask.WaitingForTaskIds = [];
+                persistedTask.WaitKind = Enum_WaitKind.None;
+                persistedTask.WaitResumeStatus = null;
+                persistedTask.WaitReason = null;
+
+                task.Status = Enum_TaskStatus.Failed;
                 task.LastError = blockReason;
+                task.WaitingSinceUtc = null;
+                task.WaitTimeoutAtUtc = null;
+                task.WaitingForTaskIds = [];
+                task.WaitKind = Enum_WaitKind.None;
+                task.WaitResumeStatus = null;
+                task.WaitReason = null;
+
+                _taskRepository.RecordStageTransition(
+                    task.Id,
+                    Enum_TaskStatus.Failed,
+                    now,
+                    isCapRound ? "父单审计上限未解P0升级人工" : "父单审计阻塞升级人工");
                 _taskRepository.AppendEvent(
                     task.Id,
-                    Enum_EventKind.StatusChanged,
+                    Enum_EventKind.BlockedReported,
                     blockReason,
                     effectiveSummary ?? normalizedReportPath);
             }

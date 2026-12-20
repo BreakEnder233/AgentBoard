@@ -346,7 +346,9 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         Assert.True(File.Exists(installReleaseScriptPath), $"缺少发行安装脚本：{installReleaseScriptPath}");
         string installReleaseScript = File.ReadAllText(installReleaseScriptPath, Encoding.UTF8);
         Assert.Contains("plugin\\skills\\agent-board\\references", installReleaseScript);
+        Assert.Contains("plugin\\rules\\AGENTS.md", installReleaseScript);
         Assert.Contains("Join-Path $UserHome 'references'", installReleaseScript);
+        Assert.Contains("Join-Path $UserHome 'AGENTS.md'", installReleaseScript);
 
         HashSet<string> expectedEager = new(McpToolCatalog.GetEagerModelVisibleToolNames(), StringComparer.Ordinal);
         HashSet<string> installEager = ExtractPowerShellFallbackEagerTools(installScript);

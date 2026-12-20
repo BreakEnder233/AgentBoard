@@ -210,7 +210,16 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             task,
             effectiveConfig,
             cancellationToken).ConfigureAwait(false);
-        return new DocsOnlyShortcutResult(isDocsOnly, changedPaths);
+        bool needsManualCommit = false;
+        if (isDocsOnly &&
+            (_vcsProvider is null || _vcsProvider.Capabilities.SupportsLocalCommit) &&
+            !effectiveConfig.AutoStageInScopeChangesOnVerifyOrSubmit)
+        {
+            (bool clean, _, _) = await CaptureWorktreeTreeStateAsync(task.WorktreePath, task).ConfigureAwait(false);
+            needsManualCommit = !clean;
+        }
+
+        return new DocsOnlyShortcutResult(isDocsOnly, changedPaths, needsManualCommit);
     }
 
     private async Task<TestRunRecord> EnqueueTaskTestRunAsyncInternal(
@@ -3177,4 +3186,5 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
 public sealed record DocsOnlyShortcutResult(
     bool IsDocsOnly,
-    IReadOnlyList<string> ChangedPaths);
+    IReadOnlyList<string> ChangedPaths,
+    bool NeedsManualCommit = false);

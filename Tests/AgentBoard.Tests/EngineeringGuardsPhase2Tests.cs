@@ -1073,4 +1073,169 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
             return ValueTask.CompletedTask;
         }
     }
+
+    // 行为: AgentBoard/回归覆盖跨仓taskId隔离防串单、治理approve_expand默认fromTaskId防自批与父单溯源、record_review自动暂存防REVIEW_STALE及关闭自动提交时docs-only提示
+    [Fact]
+    public async Task Round1AuditFixes_CrossRepoTaskIdIsolation_GovernanceFromTaskId_AndRecordReviewAutoCommit()
+    {
+        // 1) 跨仓 taskId 防泄漏：会话绑定 (RepoA, Task 1)，显式指定 repoId=RepoB 且省略 taskId 时绝不命中 RepoB 的 Task 1
+        string userHome = Path.Combine(_rootDir, "user-home-cross-repo");
+        string repoA = Path.Combine(_rootDir, "repo-cross-a");
+        string repoB = Path.Combine(_rootDir, "repo-cross-b");
+        Directory.CreateDirectory(repoA);
+        Directory.CreateDirectory(repoB);
+        File.WriteAllText(Path.Combine(repoA, "a.md"), "a\n");
+        File.WriteAllText(Path.Combine(repoB, "b.md"), "b\n");
+        string dirRepoCfgJson(string name) => JsonSerializer.Serialize(new
+        {
+            RepositoryName = name,
+            VcsKind = "Directory",
+            WorkspaceIsolationMode = "Isolated",
+            ReviewPolicy = "None",
+            RequireTestBeforeSubmit = false
+        });
+        File.WriteAllText(Path.Combine(repoA, ".agentboard.json"), dirRepoCfgJson("RepoA"));
+        File.WriteAllText(Path.Combine(repoB, ".agentboard.json"), dirRepoCfgJson("RepoB"));
+
+        (BoardRepositoryManager mgr, MultiRepoMcpDispatcher disp) = CreateManagerAndDispatcher(userHome);
+        mgr.InitializeFromStartup(repoA);
+        await mgr.AddOrCreateRepositoryAsync(repoB, name: "RepoB", baseBranch: "main", activate: false, vcsKind: Enum_VcsKind.Directory);
+        BoardRepositoryContext ctxA = mgr.TryGetContext(repoA)!;
+        BoardRepositoryContext ctxB = mgr.TryGetContext(repoB)!;
+
+        TaskItem taskA = ctxA.BoardService.CreateTask(new CreateTaskRequest { Title = "RepoA-Task1", PublishImmediately = true });
+        TaskItem taskB = ctxB.BoardService.CreateTask(new CreateTaskRequest { Title = "RepoB-Task1", PublishImmediately = true });
+        Assert.Equal(taskA.Id, taskB.Id);
+
+        McpJsonRpcHttpResult initA = await disp.HandleHttpJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}""",
+            sessionIdHeader: null,
+            new McpRequestContext(RepoId: ctxA.RepoId, TaskId: taskA.Id),
+            CancellationToken.None);
+        string sidA = initA.SessionId!;
+
+        // 显式 args.repoId = ctxB.RepoId 且省略 taskId -> 必须报缺少 taskId，严禁操作 RepoB 的 taskB
+        (bool crossErr1, string crossTxt1) = await CallToolAsync(disp, sidA, null, "board_complete_task", new { repoId = ctxB.RepoId, summary = "should not touch B" });
+        Assert.True(crossErr1, crossTxt1);
+        Assert.Contains("缺少必填整数参数：taskId", crossTxt1);
+        Assert.NotEqual(Enum_TaskStatus.Done, ctxB.BoardService.GetTask(taskB.Id)!.Status);
+
+        // 单次请求头 X-AgentBoard-Repo = ctxB.RepoId（无 TaskId 头）-> 同样严禁泄漏 sessionA.DefaultTaskId 到 RepoB
+        (bool crossErr2, string crossTxt2) = await CallToolAsync(disp, sidA, new McpRequestContext(RepoId: ctxB.RepoId), "board_complete_task", new { summary = "should not touch B either" });
+        Assert.True(crossErr2, crossTxt2);
+        Assert.Contains("缺少必填整数参数：taskId", crossTxt2);
+        Assert.NotEqual(Enum_TaskStatus.Done, ctxB.BoardService.GetTask(taskB.Id)!.Status);
+
+        // 2) approve_expand 缺省 fromTaskId 回退至 defaultTaskId：子单自批被硬阻断；父单会话自动携带父单溯源
+        TaskItem parentT = ctxA.BoardService.CreateTask(new CreateTaskRequest { Title = "Parent", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem childT = ctxA.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "Child",
+            ParentTaskId = parentT.Id,
+            AllowedScopes = ["a.md"],
+            PublishImmediately = true
+        });
+        ctxA.GovernanceService.RequestExpandScope(childT.Id, ["b.md"], "need b.md");
+
+        (bool selfApproveErr, string selfApproveTxt) = await CallToolAsync(
+            disp,
+            null,
+            new McpRequestContext(RepoId: ctxA.RepoId, TaskId: childT.Id),
+            "board_manage_governance",
+            new { action = "approve_expand", approvalText = "self approve attempt" });
+        Assert.True(selfApproveErr, selfApproveTxt);
+
+        (bool parentApproveErr, string parentApproveTxt) = await CallToolAsync(
+            disp,
+            null,
+            new McpRequestContext(RepoId: ctxA.RepoId, TaskId: parentT.Id),
+            "board_manage_governance",
+            new { action = "approve_expand", taskId = childT.Id, approvalText = "parent approved" });
+        Assert.False(parentApproveErr, parentApproveTxt);
+        Assert.Contains($"agent:parent_task:{parentT.Id}", parentApproveTxt);
+
+        // 3) Git 模式下 AutoStage=true 时 record_review 自动提交防 REVIEW_STALE；AutoStage=false 时 docs-only 返回 readyToSubmit=false
+        string gitRepo = Path.Combine(_rootDir, "repo-git-review-prep");
+        Directory.CreateDirectory(Path.Combine(gitRepo, "Docs"));
+        await InitGitRepoAsync(gitRepo);
+        File.WriteAllText(Path.Combine(gitRepo, "Docs", "guide.md"), "v0\n");
+        File.WriteAllText(
+            Path.Combine(gitRepo, ".agentboard.json"),
+            JsonSerializer.Serialize(new
+            {
+                RepositoryName = "GitReviewPrepRepo",
+                VcsKind = "Git",
+                BaseBranch = "main",
+                WorkspaceIsolationMode = "Isolated",
+                ReviewPolicy = "Agent",
+                RequireTestBeforeSubmit = true,
+                EnableAsyncSubmitVerification = false,
+                AutoStageInScopeChangesOnVerifyOrSubmit = true,
+                IndependentDiffReview = new { Enabled = false }
+            }));
+        await RequireGitAsync(gitRepo, ["add", "."]);
+        await RequireGitAsync(gitRepo, ["commit", "-m", "init"]);
+
+        await mgr.AddOrCreateRepositoryAsync(gitRepo, name: "GitReviewPrepRepo", baseBranch: "main", activate: true, vcsKind: Enum_VcsKind.Git);
+        BoardRepositoryContext gitCtx = mgr.TryGetContext(gitRepo)!;
+
+        TaskItem gitTask = gitCtx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "ReviewAutoPrepTask",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AutoMerge = false,
+            AllowedScopes = ["Docs/**"],
+            PublishImmediately = true
+        });
+        gitCtx.BoardService.TryClaimNextQueuedTask(t => t.Id == gitTask.Id);
+        VcsWorkspaceLease gitLease = await gitCtx.VcsProvider.IsolateAsync(gitTask, CancellationToken.None);
+        gitCtx.BoardService.BindWorktreeLocation(gitTask.Id, gitLease.BranchName, gitLease.WorkspacePath, gitLease.BaselineId);
+
+        // 仅修改文件（未手动 commit、未先调 board_run_tests），直接调 record_review 后立刻 submit 不应 REVIEW_STALE
+        File.WriteAllText(Path.Combine(gitLease.WorkspacePath, "Docs", "guide.md"), "v1-direct-review\n");
+        (bool revErr, string revTxt) = await CallToolAsync(
+            disp,
+            null,
+            new McpRequestContext(RepoId: gitCtx.RepoId, TaskId: gitTask.Id),
+            "board_manage_governance",
+            new { action = "record_review", verdict = "Passed" });
+        Assert.False(revErr, revTxt);
+
+        (bool subErr, string subTxt) = await CallToolAsync(
+            disp,
+            null,
+            new McpRequestContext(RepoId: gitCtx.RepoId, TaskId: gitTask.Id),
+            "board_submit_for_merge",
+            new { summary = "docs submit after direct review", acknowledgeMessages = true });
+        Assert.False(subErr, subTxt);
+
+        // 关闭自动提交且工作区有未提交纯文档改动 -> board_run_tests 短路但标记 readyToSubmit=false / needsManualCommit=true
+        gitCtx.Config.AutoStageInScopeChangesOnVerifyOrSubmit = false;
+        TaskItem gitTask2 = gitCtx.BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "DocsManualCommitTask",
+            ExecutionMode = Enum_ExecutionMode.AutoImplement,
+            AutoMerge = false,
+            AllowedScopes = ["Docs/**"],
+            PublishImmediately = true
+        });
+        gitCtx.BoardService.TryClaimNextQueuedTask(t => t.Id == gitTask2.Id);
+        VcsWorkspaceLease gitLease2 = await gitCtx.VcsProvider.IsolateAsync(gitTask2, CancellationToken.None);
+        gitCtx.BoardService.BindWorktreeLocation(gitTask2.Id, gitLease2.BranchName, gitLease2.WorkspacePath, gitLease2.BaselineId);
+        File.WriteAllText(Path.Combine(gitLease2.WorkspacePath, "Docs", "guide.md"), "v2-dirty-doc\n");
+
+        (bool docErr, string docTxt) = await CallToolAsync(
+            disp,
+            null,
+            new McpRequestContext(RepoId: gitCtx.RepoId, TaskId: gitTask2.Id),
+            "board_run_tests",
+            new { });
+        Assert.False(docErr, docTxt);
+        using (JsonDocument doc = JsonDocument.Parse(docTxt))
+        {
+            Assert.True(doc.RootElement.GetProperty("skipped").GetBoolean());
+            Assert.False(doc.RootElement.GetProperty("readyToSubmit").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("needsManualCommit").GetBoolean());
+        }
+    }
 }

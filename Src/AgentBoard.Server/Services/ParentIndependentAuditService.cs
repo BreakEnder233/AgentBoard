@@ -14,6 +14,7 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Vcs;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -146,11 +147,56 @@ public sealed class ParentIndependentAuditService
                 $"适配器 '{targetAdapterName}' 当前不可用；可降级为手工派遣全新独立子代理审查后调用 board_manage_governance(action=\"record_parent_audit\", taskId={parentTaskId}, auditorId=\"<唯一ID>\", verdict=...)。");
         }
 
-        // 2) 采集审前工作区指纹/状态（用于只读防篡改校验）
+        // 2) 采集审前工作区指纹/状态（Git 隔离工作区先按配置自动暂存提交范围内改动，确保 ..HEAD Diff 与指纹一致）
         bool hasParentWorktree = !string.IsNullOrWhiteSpace(parent.WorktreePath) && Directory.Exists(parent.WorktreePath);
+        if (hasParentWorktree &&
+            _vcsProvider.Capabilities.SupportsLocalCommit &&
+            _boardService.Config.AutoStageInScopeChangesOnVerifyOrSubmit &&
+            _vcsProvider.Capabilities.SupportsAutoStageCommit)
+        {
+            IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetEvidenceBackedTestRepairApprovedPaths(parent.Id);
+            string autoCommitSummary = $"chore(task-#{parent.Id}): auto-commit before parent audit round {nextRound}";
+            VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcs && approvedExcludedExemptions.Count > 0
+                ? await gitVcs.PrepareCandidateAsync(
+                    parent,
+                    autoCommitSummary,
+                    parent.AllowedScopes,
+                    parent.ExcludedScopes,
+                    approvedExcludedExemptions,
+                    cancellationToken).ConfigureAwait(false)
+                : await _vcsProvider.PrepareCandidateAsync(
+                    parent,
+                    autoCommitSummary,
+                    parent.AllowedScopes,
+                    parent.ExcludedScopes,
+                    cancellationToken).ConfigureAwait(false);
+            if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
+            {
+                _boardService.AppendTaskNotice(parent.Id, prepResult.Notice);
+            }
+        }
+
         VcsCandidateSnapshot? preWorktree = hasParentWorktree
             ? await _vcsProvider.CaptureCandidateAsync(parent, cancellationToken).ConfigureAwait(false)
             : null;
+        if (hasParentWorktree &&
+            _vcsProvider.Capabilities.SupportsLocalCommit &&
+            preWorktree is not null &&
+            !preWorktree.IsClean)
+        {
+            string dirtyPreview = preWorktree.DirtyFiles.Count > 0
+                ? string.Join("、", preWorktree.DirtyFiles.Take(8))
+                : "未提交改动";
+            return BuildFailureResult(
+                nextRound,
+                maxRounds,
+                "PARENT_AUDIT_DIRTY_WORKTREE",
+                auditorId,
+                sessionId: null,
+                $"父工单 #{parentTaskId} 的隔离工作区存在未提交改动（{dirtyPreview}），无法基于 HEAD 生成准确的增量审计 Diff。",
+                $"请先在父工单隔离工作区提交改动（或启用 AutoStageInScopeChangesOnVerifyOrSubmit）后再重新调用 board_manage_governance(action=\"run_parent_audit\", taskId={parentTaskId})。");
+        }
+
         string? preParentCandidateFp = string.IsNullOrWhiteSpace(preWorktree?.Fingerprint) ? null : preWorktree.Fingerprint;
         string preMainWorkspaceHash = hasParentWorktree
             ? string.Empty
@@ -505,9 +551,13 @@ public sealed class ParentIndependentAuditService
             sb.AppendLine("```");
         }
 
+        string verdictRelativePath = $"audits/{Path.GetFileName(verdictFilePath)}";
         sb.AppendLine();
         sb.AppendLine("## 输出严格 JSON 裁决");
-        sb.AppendLine($"请将严格 JSON 结论写入 `{verdictFilePath}`（不要调用任何审批或修改类工具；如父单 `[收尾]` 后续需要改代码跑全量测试，应提示父单走 `board_run_tests` 托管队列而非终端裸跑）：");
+        sb.AppendLine($"请通过以下任一只读安全通道输出严格 JSON 裁决（严禁修改代码仓库文件，不要调用审批/合入/治理写入工具；如父单 `[收尾]` 后续需要改代码跑全量测试，应提示父单走 `board_run_tests` 托管队列而非终端裸跑）：");
+        sb.AppendLine($"1. 直接写入工单存储路径 `{verdictFilePath}`；");
+        sb.AppendLine($"2. 若当前处于只读文件沙箱（如 Paseo `--mode plan` / Claude Code `--permission-mode plan` / Codex `-s read-only`），调用 `board_manage_attachments(action=\"write_text\", taskId={parent.Id}, relativePath=\"{verdictRelativePath}\", content=\"<下方JSON>\")` 写入工单独立存储区（不触碰代码仓）；");
+        sb.AppendLine("3. 或直接在最终回复正文输出下方严格 JSON 代码块（CLI 会话退出后将自动从输出中解析）。");
         sb.AppendLine("```json");
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges" | "Blocked", "summary": "一句话总结本轮审查结论", "findings": ["[P1] 文件路径:行号 具体缺陷说明", "[Nit] 可选改进建议"]}""");
         sb.AppendLine("```");
@@ -524,21 +574,47 @@ public sealed class ParentIndependentAuditService
             ? reviewCfg.AdapterName.Trim()
             : TaskBoardService.ResolveCurrentSessionAdapter(parent);
 
+        string targetModel;
         if (roundNumber >= 2 && cfg.UserModelTiers.Pro is { IsConfigured: true })
         {
-            (string proAdapter, string proModel) = cfg.UserModelTiers.ResolveAdapterAndModel(
-                requestedAdapter: requestedAdapter,
-                requestedModel: UserConfigConsts.MODEL_TIER_PRO,
-                inheritedTagModel: null,
-                defaultAdapter: cfg.DefaultAdapter,
-                defaultModel: cfg.DefaultModel);
-            return (string.IsNullOrWhiteSpace(proAdapter) ? requestedAdapter : proAdapter, proModel);
+            targetModel = UserConfigConsts.MODEL_TIER_PRO;
+        }
+        else if (!string.IsNullOrWhiteSpace(reviewCfg.Model))
+        {
+            targetModel = reviewCfg.Model.Trim();
+        }
+        else
+        {
+            targetModel = string.IsNullOrWhiteSpace(parent.Model) ? cfg.DefaultModel : parent.Model.Trim();
         }
 
-        string fallbackModel = !string.IsNullOrWhiteSpace(reviewCfg.Model)
-            ? reviewCfg.Model.Trim()
-            : (string.IsNullOrWhiteSpace(parent.Model) ? cfg.DefaultModel : parent.Model.Trim());
-        return (requestedAdapter, fallbackModel);
+        if (UserModelTiersConfig.TryNormalizeTierKey(targetModel, out _))
+        {
+            string safeDefaultModel = UserModelTiersConfig.TryNormalizeTierKey(cfg.DefaultModel, out _)
+                ? string.Empty
+                : cfg.DefaultModel;
+            (string resolvedAdapter, string resolvedModel) = cfg.UserModelTiers.ResolveAdapterAndModel(
+                requestedAdapter: requestedAdapter,
+                requestedModel: targetModel,
+                inheritedTagModel: null,
+                defaultAdapter: cfg.DefaultAdapter,
+                defaultModel: safeDefaultModel,
+                unconfiguredTierFallback: (adapterName, tierKey, fallback) =>
+                {
+                    try
+                    {
+                        IHarnessAdapter resolved = _adapterRegistry.Resolve(adapterName);
+                        return resolved.ResolveUnconfiguredTierFallback(tierKey, fallback);
+                    }
+                    catch
+                    {
+                        return fallback;
+                    }
+                });
+            return (string.IsNullOrWhiteSpace(resolvedAdapter) ? requestedAdapter : resolvedAdapter, resolvedModel);
+        }
+
+        return (requestedAdapter, targetModel);
     }
 
     private async Task<(List<string> AggregatedFiles, string BoundedDiff, Dictionary<string, string?> NonGitSnapshot)>
@@ -1031,7 +1107,9 @@ public sealed class ParentIndependentAuditService
 
         if (escalatedToHuman || round.Verdict == Enum_ReviewVerdict.Blocked)
         {
-            return $"第 {round.RoundNumber}/{maxRounds} 轮独立审计存在未解真 [P0] 阻塞项（{round.BlockingFindingsCount} 项），已自动转 Blocked 升级人工拍板，物理禁止进入第 {round.RoundNumber + 1} 轮无限循环。";
+            return round.RoundNumber >= maxRounds
+                ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且存在未解真 [P0] 阻塞项（{round.BlockingFindingsCount} 项），已自动暂停（Failed）并升级人工拍板，物理禁止进入第 {round.RoundNumber + 1} 轮无限循环。"
+                : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计被标为 Blocked（{round.BlockingFindingsCount} 项），已自动暂停（Failed）并升级人工拍板。";
         }
 
         string diffHint = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(round.AuditedCommitHash)

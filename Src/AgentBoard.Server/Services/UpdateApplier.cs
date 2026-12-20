@@ -1012,8 +1012,8 @@ public static class UpdateApplier
 
             string[] rulesCandidates =
             [
-                Path.Combine(currentLink, "AGENTS.md"),
-                Path.Combine(currentLink, "plugin", "rules", "AGENTS.md")
+                Path.Combine(currentLink, "plugin", "rules", "AGENTS.md"),
+                Path.Combine(currentLink, "AGENTS.md")
             ];
             string? rulesSrc = rulesCandidates.FirstOrDefault(File.Exists);
             if (!string.IsNullOrWhiteSpace(rulesSrc))

@@ -1,6 +1,8 @@
 using System.Text;
 using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Cli;
+using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
 using AgentBoard.Core.Configuration;
@@ -626,7 +628,13 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
             findings: ["[P0-1] 并发写入导致数据损坏", "[P2-1] 命名微调"]);
         Assert.Equal(Enum_ReviewVerdict.Blocked, r3B.Verdict);
         Assert.Equal(1, r3B.BlockingFindingsCount);
-        Assert.Equal(Enum_TaskStatus.Blocked, boardB.GetTaskDetail(parentB.Id)!.Task.Status);
+        Assert.Equal(Enum_TaskStatus.Failed, boardB.GetTaskDetail(parentB.Id)!.Task.Status);
+
+        // 确认升级人工后不会被无关工单完成误唤醒重排（Blocked 用于等待前置，Failed 才用于人工介入暂停）
+        TaskItem unrelated = boardB.CreateTask(new CreateTaskRequest { Title = "无关工单", PublishImmediately = true });
+        boardB.TryClaimNextQueuedTask(t => t.Id == unrelated.Id);
+        boardB.MarkCompletedManually(unrelated.Id, null, "unrelated done");
+        Assert.Equal(Enum_TaskStatus.Failed, boardB.GetTaskDetail(parentB.Id)!.Task.Status);
 
         GovernanceGateException blockedEx = Assert.Throws<GovernanceGateException>(() =>
             govB.ValidateParentAuditForClosure(boardB.GetTaskDetail(parentB.Id)!.Task, subsB));
@@ -635,6 +643,47 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         GovernanceGateException r4Ex = Assert.Throws<GovernanceGateException>(() =>
             govB.RecordParentAuditRound(boardB.GetTaskDetail(parentB.Id)!.Task, subsB, Enum_ReviewVerdict.NeedsChanges, "aud-b-4", findings: ["[P0] 仍未解"]));
         Assert.Equal("PARENT_AUDIT_ROUND_CAP_EXCEEDED", r4Ex.Code);
+
+        // 4) R1 直接标 Blocked 时报告不应误称“终审上限轮收敛裁决”；R3 空 findings 但 summary 含 [P0] 应升级而非自动放行
+        BoardProjectConfig cfgC = new()
+        {
+            RepositoryName = "ConvRepoC",
+            RepositoryRoot = _tempRoot,
+            DataDirectory = Path.Combine(_tempRoot, "conv-c"),
+            RequireParentAuditRound = true,
+            MaxParentAuditRounds = 3
+        };
+        (TaskBoardService boardC, _, TaskGovernanceService govC, _, _, _) = BuildBoardStack(cfgC);
+        TaskItem parentC1 = boardC.CreateTask(new CreateTaskRequest { Title = "R1阻塞父单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem subC1 = boardC.CreateTask(new CreateTaskRequest { Title = "子单C1", ParentTaskId = parentC1.Id, PublishImmediately = true });
+        boardC.TryClaimNextQueuedTask(t => t.Id == subC1.Id);
+        boardC.MarkCompletedManually(subC1.Id, null, "ok");
+        TaskParentAuditRound r1Blocked = govC.RecordParentAuditRound(
+            boardC.GetTaskDetail(parentC1.Id)!.Task,
+            boardC.GetTaskDetail(parentC1.Id)!.Subtasks,
+            Enum_ReviewVerdict.Blocked,
+            "aud-c1-1",
+            summary: "发现致命安全问题");
+        Assert.Equal(Enum_TaskStatus.Failed, boardC.GetTaskDetail(parentC1.Id)!.Task.Status);
+        (_, string r1BlockedReport, _, _, _) = boardC.Storage.ReadTextDocument(parentC1.Id, r1Blocked.ReportPath!);
+        Assert.DoesNotContain("终审上限轮收敛裁决", r1BlockedReport);
+        Assert.DoesNotContain("已达审计上限", r1Blocked.Summary ?? string.Empty);
+
+        TaskItem parentC2 = boardC.CreateTask(new CreateTaskRequest { Title = "R3摘要P0父单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem subC2 = boardC.CreateTask(new CreateTaskRequest { Title = "子单C2", ParentTaskId = parentC2.Id, PublishImmediately = true });
+        boardC.TryClaimNextQueuedTask(t => t.Id == subC2.Id);
+        boardC.MarkCompletedManually(subC2.Id, null, "ok");
+        IReadOnlyList<TaskItem> subsC2 = boardC.GetTaskDetail(parentC2.Id)!.Subtasks;
+        govC.RecordParentAuditRound(parentC2, subsC2, Enum_ReviewVerdict.NeedsChanges, "aud-c2-1", findings: ["[P1] 问题1"]);
+        govC.RecordParentAuditRound(parentC2, subsC2, Enum_ReviewVerdict.NeedsChanges, "aud-c2-2", findings: ["[P1] 问题2"]);
+        TaskParentAuditRound r3SummaryP0 = govC.RecordParentAuditRound(
+            boardC.GetTaskDetail(parentC2.Id)!.Task,
+            subsC2,
+            Enum_ReviewVerdict.NeedsChanges,
+            "aud-c2-3",
+            summary: "[P0] 空 findings 但摘要含严重数据损坏");
+        Assert.Equal(Enum_ReviewVerdict.Blocked, r3SummaryP0.Verdict);
+        Assert.Equal(Enum_TaskStatus.Failed, boardC.GetTaskDetail(parentC2.Id)!.Task.Status);
     }
 
     // 行为: AgentBoard/托管父单独立审计服务在Git与Directory双模式下完成R1->NeedsChanges->R2增量复审->Passed闭环，拦截只读篡改、消除非Git的git diff硬编码并严守28KB Schema预算
@@ -915,9 +964,18 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
 
     private static string ExtractVerdictPathFromPrompt(string prompt)
     {
-        const string marker = "请将严格 JSON 结论写入 `";
+        const string marker = "直接写入工单存储路径 `";
         int start = prompt.IndexOf(marker, StringComparison.Ordinal);
-        Assert.True(start >= 0, "审计 Prompt 未包含 verdict 文件路径指引");
+        if (start < 0)
+        {
+            const string legacyMarker = "请将严格 JSON 结论写入 `";
+            start = prompt.IndexOf(legacyMarker, StringComparison.Ordinal);
+            Assert.True(start >= 0, "审计 Prompt 未包含 verdict 文件路径指引");
+            int legacyStart = start + legacyMarker.Length;
+            int legacyEnd = prompt.IndexOf('`', legacyStart);
+            Assert.True(legacyEnd > legacyStart, "审计 Prompt 未闭合 verdict 文件路径反引号");
+            return prompt[legacyStart..legacyEnd];
+        }
         int pathStart = start + marker.Length;
         int pathEnd = prompt.IndexOf('`', pathStart);
         Assert.True(pathEnd > pathStart);
@@ -1029,5 +1087,215 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> MarkSessionMergedAsync(string sessionId, long taskId, string? originalTitle, string mergedCommitHash, CancellationToken cancellationToken) => Task.FromResult(true);
+    }
+
+    // 行为: AgentBoard/回归覆盖超20冲突文件防崩、删除文件非Git冲突Diff、R1 Flash档位解析、Git父单未提交改动自动暂存/脏拦与CLI只读stdout裁决提取
+    [Fact]
+    public async Task Round1AuditFixes_ConflictOverflow_FlashTier_DirtyParentWorktree_AndCliSummaryVerdict()
+    {
+        // 1) >20 冲突文件 + 删除文件非 Git unified diff 不抛 KeyNotFoundException
+        StringBuilder overflowLog = new();
+        for (int i = 1; i <= 25; i++)
+        {
+            overflowLog.AppendLine($"CONFLICT (content): Merge conflict in Src/File{i:D2}.cs");
+        }
+        overflowLog.AppendLine("--- a/Src/File22.cs");
+        overflowLog.AppendLine("+++ b/Src/File22.cs");
+        overflowLog.AppendLine("@@ -1,1 +1,1 @@");
+        overflowLog.AppendLine("-old");
+        overflowLog.AppendLine("+new");
+        overflowLog.AppendLine("<<<<<<< HEAD");
+        overflowLog.AppendLine("mine");
+        overflowLog.AppendLine("=======");
+        overflowLog.AppendLine("theirs");
+        overflowLog.AppendLine(">>>>>>> main");
+
+        MergeFailureDiagnostics overflowDiag = MergeFailureDiagnosticsExtractor.Extract(
+            Enum_MergeFailureKind.RebaseConflict,
+            "rebase conflict",
+            overflowLog.ToString(),
+            explicitConflicts: null);
+        Assert.Equal(20, overflowDiag.Conflicts.Count);
+
+        string deletedDiffLog = string.Join("\n",
+        [
+            "非 Git 漂移冲突：Src/Removed.cs",
+            "--- a/Src/Removed.cs",
+            "+++ /dev/null",
+            "@@ -1,1 +0,0 @@",
+            "-deleted line"
+        ]);
+        MergeFailureDiagnostics delDiag = MergeFailureDiagnosticsExtractor.Extract(
+            Enum_MergeFailureKind.DeliveryVerificationFailed,
+            "漂移冲突",
+            deletedDiffLog,
+            explicitConflicts: ["Src/Removed.cs (目标目录已修改)"]);
+        Assert.Contains(delDiag.Conflicts, c => c.FilePath == "Src/Removed.cs" && !string.IsNullOrWhiteSpace(c.ConflictBlock) && c.ConflictBlock.Contains("+++ /dev/null"));
+
+        // 2) ParentIndependentAuditService R1 Tier 解析：Codex 未配置 Flash 绝不透传字面 "flash"；已配置 Flash 时命中配置模型
+        string tierRepo = Path.Combine(_tempRoot, "audit-tier-repo");
+        Directory.CreateDirectory(Path.Combine(tierRepo, "Src"));
+        await File.WriteAllTextAsync(Path.Combine(tierRepo, "Src", "A.cs"), "class A {}\n");
+
+        BoardProjectConfig tierCfg = new()
+        {
+            RepositoryId = "repo-tier-audit",
+            RepositoryName = "TierAuditRepo",
+            RepositoryRoot = tierRepo,
+            DataDirectory = Path.Combine(_tempRoot, "audit-tier-data"),
+            WorktreeRoot = Path.Combine(_tempRoot, "audit-tier-wt"),
+            VcsKind = Enum_VcsKind.Directory,
+            DefaultAdapter = AdapterConsts.ADAPTER_CODEX,
+            DefaultModel = "flash",
+            RequireParentAuditRound = true,
+            IndependentDiffReview = new IndependentDiffReviewConfig
+            {
+                AdapterName = AdapterConsts.ADAPTER_CODEX,
+                Model = "flash",
+                TimeoutSeconds = 10,
+                PollIntervalMs = 20
+            }
+        };
+        (TaskBoardService tierBoard, _, TaskGovernanceService tierGov, _, _, _) = BuildBoardStack(tierCfg);
+        DirectorySnapshotWorkspaceProvider tierVcs = new(tierCfg);
+        TaskItem pTier = tierBoard.CreateTask(new CreateTaskRequest { Title = "Tier父单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem sTier = tierBoard.CreateTask(new CreateTaskRequest { Title = "Tier子单", ParentTaskId = pTier.Id, PublishImmediately = true });
+        tierBoard.TryClaimNextQueuedTask(t => t.Id == sTier.Id);
+        tierBoard.MarkCompletedManually(sTier.Id, null, "done");
+
+        List<AdapterLaunchRequest> codexLaunches = [];
+        ScriptedHarnessAdapter codexFake = new(AdapterConsts.ADAPTER_CODEX, sendPromptResult: true, onLaunch: req =>
+        {
+            codexLaunches.Add(req);
+            string verdictPath = ExtractVerdictPathFromPrompt(req.Prompt);
+            File.WriteAllText(verdictPath, """{"verdict":"Passed","summary":"ok","findings":[]}""", Encoding.UTF8);
+        });
+        ParentIndependentAuditService codexAuditSvc = new(tierBoard, new HarnessAdapterRegistry([codexFake]), tierVcs, _runner, tierGov, NullLogger<ParentIndependentAuditService>.Instance);
+        ParentIndependentAuditResult codexRes = await codexAuditSvc.RunAuditRoundAsync(pTier.Id, CancellationToken.None);
+        Assert.True(codexRes.Succeeded, codexRes.Summary);
+        Assert.Single(codexLaunches);
+        Assert.Null(codexLaunches[0].ModelOverride);
+        Assert.Contains("board_manage_attachments(action=\"write_text\"", codexLaunches[0].Prompt);
+
+        // 配置 UserModelTiers.Flash 后 R1 使用配置的 Flash 模型
+        tierCfg.UserModelTiers.Flash = new UserModelTierConfig { AdapterName = AdapterConsts.ADAPTER_CODEX, Model = "gpt-5-codex-mini" };
+        TaskItem pTier2 = tierBoard.CreateTask(new CreateTaskRequest { Title = "Tier父单2", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem sTier2 = tierBoard.CreateTask(new CreateTaskRequest { Title = "Tier子单2", ParentTaskId = pTier2.Id, PublishImmediately = true });
+        tierBoard.TryClaimNextQueuedTask(t => t.Id == sTier2.Id);
+        tierBoard.MarkCompletedManually(sTier2.Id, null, "done");
+        ParentIndependentAuditResult codexRes2 = await codexAuditSvc.RunAuditRoundAsync(pTier2.Id, CancellationToken.None);
+        Assert.True(codexRes2.Succeeded, codexRes2.Summary);
+        Assert.Equal("gpt-5-codex-mini", codexLaunches[1].ModelOverride);
+
+        // 3) Git 父单 worktree 未提交改动：AutoStage=true 自动提交并让审计 Diff 可见；AutoStage=false 明确报 PARENT_AUDIT_DIRTY_WORKTREE
+        string gitRepo = Path.Combine(_tempRoot, "audit-dirty-git-repo");
+        Directory.CreateDirectory(gitRepo);
+        await RunGitOrThrowAsync(["init", "-b", "main"], gitRepo);
+        await RunGitOrThrowAsync(["config", "user.name", "Tester"], gitRepo);
+        await RunGitOrThrowAsync(["config", "user.email", "tester@example.com"], gitRepo);
+        await File.WriteAllTextAsync(Path.Combine(gitRepo, "app.txt"), "v0\n");
+        await RunGitOrThrowAsync(["add", "."], gitRepo);
+        await RunGitOrThrowAsync(["commit", "-m", "init"], gitRepo);
+
+        BoardProjectConfig gitCfg = new()
+        {
+            RepositoryId = "repo-dirty-git",
+            RepositoryName = "DirtyGitRepo",
+            RepositoryRoot = gitRepo,
+            BaseBranch = "main",
+            DataDirectory = Path.Combine(_tempRoot, "audit-dirty-git-data"),
+            WorktreeRoot = Path.Combine(_tempRoot, "audit-dirty-git-wt"),
+            VcsKind = Enum_VcsKind.Git,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.Isolated,
+            AutoStageInScopeChangesOnVerifyOrSubmit = false,
+            RequireParentAuditRound = true,
+            IndependentDiffReview = new IndependentDiffReviewConfig
+            {
+                AdapterName = "fake-git-audit",
+                Model = "concrete-model",
+                TimeoutSeconds = 10,
+                PollIntervalMs = 20
+            }
+        };
+        (TaskBoardService gitBoard, _, TaskGovernanceService gitGov, _, _, _) = BuildBoardStack(gitCfg);
+        GitWorkspaceManager gitMgr = new(gitCfg, _runner, runtimeController: new BoardRuntimeController(gitCfg, new BoardChangeNotifier()), boardService: gitBoard);
+        GitVcsWorkspaceProvider gitVcs = new(gitMgr, gitCfg, _runner);
+
+        TaskItem gitParent = gitBoard.CreateTask(new CreateTaskRequest { Title = "Git父单", ExecutionMode = Enum_ExecutionMode.PlanOnly, PublishImmediately = true });
+        TaskItem gitSub = gitBoard.CreateTask(new CreateTaskRequest { Title = "Git子单", ParentTaskId = gitParent.Id, PublishImmediately = true });
+        gitBoard.TryClaimNextQueuedTask(t => t.Id == gitSub.Id);
+        gitBoard.MarkCompletedManually(gitSub.Id, null, "sub done");
+        gitBoard.TryClaimNextQueuedTask(t => t.Id == gitParent.Id);
+        VcsWorkspaceLease parentLease = await gitVcs.IsolateAsync(gitParent, CancellationToken.None);
+        gitBoard.BindWorktreeLocation(gitParent.Id, parentLease.BranchName, parentLease.WorkspacePath, parentLease.BaselineId);
+        await File.WriteAllTextAsync(Path.Combine(parentLease.WorkspacePath, "app.txt"), "v1-uncommitted-fix\n");
+
+        List<string> gitAuditPrompts = [];
+        ScriptedHarnessAdapter gitAuditFake = new("fake-git-audit", sendPromptResult: true, onLaunch: req =>
+        {
+            gitAuditPrompts.Add(req.Prompt);
+            string verdictPath = ExtractVerdictPathFromPrompt(req.Prompt);
+            File.WriteAllText(verdictPath, """{"verdict":"Passed","summary":"saw fix","findings":[]}""", Encoding.UTF8);
+        });
+        ParentIndependentAuditService gitAuditSvc = new(gitBoard, new HarnessAdapterRegistry([gitAuditFake]), gitVcs, _runner, gitGov, NullLogger<ParentIndependentAuditService>.Instance);
+
+        // AutoStage=false -> 明确拒绝未提交脏工作区
+        ParentIndependentAuditResult dirtyRes = await gitAuditSvc.RunAuditRoundAsync(gitParent.Id, CancellationToken.None);
+        Assert.False(dirtyRes.Succeeded);
+        Assert.Equal("PARENT_AUDIT_DIRTY_WORKTREE", dirtyRes.FailureCode);
+
+        // AutoStage=true -> 自动提交，R1 Diff 包含 v1-uncommitted-fix，且工作区变干净
+        gitCfg.AutoStageInScopeChangesOnVerifyOrSubmit = true;
+        ParentIndependentAuditResult autoRes = await gitAuditSvc.RunAuditRoundAsync(gitParent.Id, CancellationToken.None);
+        Assert.True(autoRes.Succeeded, autoRes.Summary);
+        Assert.Single(gitAuditPrompts);
+        Assert.Contains("v1-uncommitted-fix", gitAuditPrompts[0]);
+
+        // 4) CliHarnessAdapter 退出后通过 Summary 暴露 stdout JSON 裁决（轻量 .cmd / sh 脚本，严禁 powershell.exe）
+        string scriptPath;
+        if (OperatingSystem.IsWindows())
+        {
+            scriptPath = Path.Combine(_tempRoot, "fake-cli-verdict.cmd");
+            await File.WriteAllTextAsync(scriptPath, "@echo off\r\necho {\"verdict\":\"Passed\",\"summary\":\"cli stdout ok\",\"findings\":[]}\r\n");
+        }
+        else
+        {
+            scriptPath = Path.Combine(_tempRoot, "fake-cli-verdict.sh");
+            await File.WriteAllTextAsync(scriptPath, "#!/bin/sh\necho '{\"verdict\":\"Passed\",\"summary\":\"cli stdout ok\",\"findings\":[]}'\n");
+            File.SetUnixFileMode(scriptPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        CliHarnessAdapter cliAdapter = new(new CliHarnessProfile
+        {
+            Name = "fake-cli-ro",
+            Executable = scriptPath,
+            ArgumentTemplates = []
+        }, _tempRoot);
+        AdapterLaunchResult cliLaunch = await cliAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = pTier,
+            SessionTitle = "cli-ro-test",
+            Prompt = "audit",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = _tempRoot,
+            WorktreePath = _tempRoot,
+            ReadOnlyMode = true
+        }, CancellationToken.None);
+
+        AdapterSessionStatus? cliStatus = null;
+        DateTimeOffset cliDeadline = DateTimeOffset.UtcNow.AddSeconds(20);
+        while (DateTimeOffset.UtcNow < cliDeadline)
+        {
+            cliStatus = await cliAdapter.GetSessionStatusAsync(cliLaunch.SessionId, CancellationToken.None);
+            if (cliStatus.RunState == Enum_SessionRunState.Exited)
+            {
+                break;
+            }
+            await Task.Delay(50);
+        }
+
+        Assert.NotNull(cliStatus);
+        Assert.Equal(Enum_SessionRunState.Exited, cliStatus!.RunState);
+        Assert.Contains("\"verdict\":\"Passed\"", cliStatus.Summary ?? string.Empty);
     }
 }

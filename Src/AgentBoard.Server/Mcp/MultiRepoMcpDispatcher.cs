@@ -429,7 +429,7 @@ public sealed class MultiRepoMcpDispatcher
             }
 
             BoardRepositoryContext targetContext = _repoManager.ResolveRequiredContext(strictRepoSelector);
-            long? boundTaskId = ResolveBoundTaskId(targetContext, session, requestContext);
+            long? boundTaskId = ResolveBoundTaskId(args, targetContext, session, requestContext);
             string? delegatedJson = await targetContext.McpDispatcher
                 .HandleJsonRpcAsync(root.GetRawText(), cancellationToken, boundTaskId)
                 .ConfigureAwait(false);
@@ -1141,19 +1141,75 @@ public sealed class MultiRepoMcpDispatcher
         return false;
     }
 
-    private static long? ResolveBoundTaskId(
+    private long? ResolveBoundTaskId(
+        JsonElement args,
         BoardRepositoryContext targetContext,
         McpSessionState? session,
         McpRequestContext? requestContext)
     {
-        long? explicitBound = requestContext?.TaskId ?? session?.DefaultTaskId;
-        if (explicitBound.HasValue && explicitBound.Value > 0)
-        {
-            return explicitBound.Value;
-        }
-
+        string targetRepoId = targetContext.Config.RepositoryId;
+        string? explicitArgRepo = ExtractRepoSelector(args);
         string? boundAdapterSessionId = FirstNonEmpty(requestContext?.AdapterSessionId, session?.BoundAdapterSessionId);
         string? clientCwd = FirstNonEmpty(requestContext?.ClientCwd, session?.ClientCwd);
+
+        string? ResolveRepoIdOrNull(string? repoSelector)
+        {
+            if (string.IsNullOrWhiteSpace(repoSelector))
+            {
+                return null;
+            }
+
+            return _repoManager.TryGetContext(repoSelector)?.Config.RepositoryId ?? repoSelector.Trim();
+        }
+
+        string? requestRepoId = ResolveRepoIdOrNull(requestContext?.RepoId);
+        string? sessionRepoId = ResolveRepoIdOrNull(session?.DefaultRepoId);
+        string? inferredRepoId = !string.IsNullOrWhiteSpace(boundAdapterSessionId)
+            ? _repoManager.TryResolveRepoIdBySessionId(boundAdapterSessionId)
+            : null;
+        if (string.IsNullOrWhiteSpace(inferredRepoId) && !string.IsNullOrWhiteSpace(clientCwd))
+        {
+            inferredRepoId = _repoManager.TryResolveRepoIdByWorkspacePath(clientCwd);
+        }
+
+        // 防跨仓串单：单次请求显式绑定 TaskId 仅当其归属仓库与 targetContext 一致（且显式 args.repoId 覆盖时必须有同仓归属确认）才可采用。
+        if (requestContext?.TaskId is > 0)
+        {
+            string? requestOwnerRepoId = FirstNonEmpty(requestRepoId, sessionRepoId, inferredRepoId);
+            if (!string.IsNullOrWhiteSpace(requestOwnerRepoId))
+            {
+                return string.Equals(requestOwnerRepoId, targetRepoId, StringComparison.OrdinalIgnoreCase)
+                    ? requestContext.TaskId.Value
+                    : null;
+            }
+
+            return string.IsNullOrWhiteSpace(explicitArgRepo) ? requestContext.TaskId.Value : null;
+        }
+
+        // 防跨仓串单：会话级 DefaultTaskId 仅当会话自身归属仓库（不可被单次跨仓 X-AgentBoard-Repo 或 args.repoId 伪装）与 targetContext 一致时才可采用。
+        if (session?.DefaultTaskId is > 0)
+        {
+            string? sessionOwnerRepoId = FirstNonEmpty(sessionRepoId, inferredRepoId);
+            if (!string.IsNullOrWhiteSpace(sessionOwnerRepoId))
+            {
+                return string.Equals(sessionOwnerRepoId, targetRepoId, StringComparison.OrdinalIgnoreCase)
+                    ? session.DefaultTaskId.Value
+                    : null;
+            }
+
+            return string.IsNullOrWhiteSpace(explicitArgRepo) && string.IsNullOrWhiteSpace(requestRepoId)
+                ? session.DefaultTaskId.Value
+                : null;
+        }
+
+        // Antigravity / DeepSeek 回退：仅在会话/cwd 未指向其他仓库时，在目标仓库内反查绑定任务。
+        string? effectiveOwnerRepoId = FirstNonEmpty(requestRepoId, sessionRepoId, inferredRepoId);
+        if (!string.IsNullOrWhiteSpace(effectiveOwnerRepoId) &&
+            !string.Equals(effectiveOwnerRepoId, targetRepoId, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
         return targetContext.TryResolveTaskIdBySessionOrWorkspace(boundAdapterSessionId, clientCwd);
     }
 

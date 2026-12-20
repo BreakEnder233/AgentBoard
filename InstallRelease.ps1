@@ -558,6 +558,11 @@ if (Test-Path -LiteralPath $skillRefsSource -PathType Container)
     New-Item -ItemType Directory -Force -Path $skillRefsDest | Out-Null
     Copy-Item -Path (Join-Path $skillRefsSource '*') -Destination $skillRefsDest -Recurse -Force
 }
+$rulesSource = Join-Path $currentLink 'plugin\rules\AGENTS.md'
+if (Test-Path -LiteralPath $rulesSource -PathType Leaf)
+{
+    Copy-Item -LiteralPath $rulesSource -Destination (Join-Path $UserHome 'AGENTS.md') -Force
+}
 
 $syncScriptCurrent = Join-Path $currentLink 'SyncAntigravity.ps1'
 if (Test-Path -LiteralPath $syncScriptCurrent -PathType Leaf)

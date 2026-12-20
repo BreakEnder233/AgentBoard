@@ -11,6 +11,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
@@ -1260,7 +1261,8 @@ public sealed class BoardMcpToolDispatcher
                     : null;
                 string? reason = McpJsonArgReader.GetString(args, "reason");
                 string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
+                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
                 string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
                 string approvedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
                 var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
@@ -1289,7 +1291,8 @@ public sealed class BoardMcpToolDispatcher
                 string reason = McpJsonArgReader.GetString(args, "reason")
                     ?? McpJsonArgReader.GetString(args, "approvalText")
                     ?? string.Empty;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
+                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
                 string rejectionSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
                 string rejectedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
                 TaskScopeRevision revision = _governanceService.RejectExpandScope(
@@ -1313,6 +1316,32 @@ public sealed class BoardMcpToolDispatcher
                 {
                     TaskItem t = _boardService.GetTaskDetail(taskId)?.Task
                         ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+                    if (_boardService.Config.AutoStageInScopeChangesOnVerifyOrSubmit &&
+                        _vcsProvider.Capabilities.SupportsAutoStageCommit &&
+                        !string.IsNullOrWhiteSpace(t.WorktreePath) &&
+                        Directory.Exists(t.WorktreePath))
+                    {
+                        IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetEvidenceBackedTestRepairApprovedPaths(t.Id);
+                        VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcs && approvedExcludedExemptions.Count > 0
+                            ? await gitVcs.PrepareCandidateAsync(
+                                t,
+                                commitSummary: null,
+                                allowedScopes: t.AllowedScopes,
+                                excludedScopes: t.ExcludedScopes,
+                                approvedExcludedExemptions: approvedExcludedExemptions,
+                                cancellationToken: cancellationToken).ConfigureAwait(false)
+                            : await _vcsProvider.PrepareCandidateAsync(
+                                t,
+                                commitSummary: null,
+                                allowedScopes: t.AllowedScopes,
+                                excludedScopes: t.ExcludedScopes,
+                                cancellationToken: cancellationToken).ConfigureAwait(false);
+                        if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
+                        {
+                            _boardService.AppendTaskNotice(taskId, prepResult.Notice);
+                        }
+                    }
+
                     VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(t, cancellationToken).ConfigureAwait(false);
                     string? snapCommit = snap.CommitOrRevision?.Trim();
                     bool matchesCommitHash = _vcsProvider.Capabilities.SupportsLocalCommit &&
@@ -1436,7 +1465,9 @@ public sealed class BoardMcpToolDispatcher
                         ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入审计报告并自动收敛放行 Passed。现在可进行父单收尾（board_complete_task 或 board_submit_for_merge）。"
                         : "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并调用 board_complete_task 或 board_submit_for_merge 关闭父单）。")
                     : escalatedToHuman
-                        ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计存在未解真 [P0] 阻塞项（阻塞项={round.BlockingFindingsCount}），已自动转 Blocked 升级人工拍板，严禁进入第 {round.RoundNumber + 1} 轮无限循环。"
+                        ? (auditRoundCapReached
+                            ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且存在未解真 [P0] 阻塞项（阻塞项={round.BlockingFindingsCount}），已自动暂停（Failed）并升级人工拍板，物理禁止进入第 {round.RoundNumber + 1} 轮无限循环。"
+                            : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计被标为 Blocked（阻塞项={round.BlockingFindingsCount}），已自动暂停（Failed）并升级人工拍板。")
                         : $"第 {round.RoundNumber}/{maxRounds} 轮审计未达成共识（{round.Verdict}，阻塞项={round.BlockingFindingsCount}）。请由父单修正阻塞问题（[收尾] 改代码跑全量测试请走 board_run_tests 托管队列），修正后调用 board_manage_governance(action=\"run_parent_audit\", taskId={taskId}) 或派遣新的独立子代理仅针对增量改动（{incrementalDiffHint}）复审。";
                 return new
                 {
@@ -1511,7 +1542,8 @@ public sealed class BoardMcpToolDispatcher
                 int? maxAddedTestLines = McpJsonArgReader.GetInt(args, "maxAddedTestLines");
                 int? maxTotalAddedTestFiles = McpJsonArgReader.GetInt(args, "maxTotalAddedTestFiles");
                 bool allowUnbounded = McpJsonArgReader.GetBool(args, "allowUnbounded") ?? false;
-                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId");
+                long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
+                    ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
                 string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
                 string grantedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent:mcp";
                 TaskScaleWaiver waiver = _governanceService.GrantScaleWaiver(

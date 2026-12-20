@@ -18,6 +18,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     private const int MAX_CLI_USAGE_CACHE_ENTRIES = 500;
     private const int MAX_PERSISTED_NATIVE_SESSION_ENTRIES = 500;
     private const int MAX_CAPTURED_LINE_CHARS = 16 * 1024;
+    private const int MAX_CLI_LAST_OUTPUT_CHARS = 16384;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions SessionMapJsonOptions = new()
     {
@@ -34,6 +35,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (long TaskId, string? RepositoryId, string? ToolProfile)> _sessionMcpBindings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AdapterSessionUsage> _sessionUsage = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _sessionLastOutput = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _stdoutDrainTasks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PersistedNativeSessionEntry> _nativeSessionEntries = new(StringComparer.Ordinal);
     private readonly Lock _sessionStoreLock = new();
@@ -325,11 +327,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
     }
 
-    public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
+    public async Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
     {
+        Enum_SessionRunState state = Enum_SessionRunState.Exited;
         if (_runningProcesses.TryGetValue(sessionId, out Process? process))
         {
-            Enum_SessionRunState state;
             try
             {
                 state = process.HasExited ? Enum_SessionRunState.Exited : Enum_SessionRunState.Running;
@@ -338,19 +340,37 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             {
                 state = Enum_SessionRunState.Exited;
             }
-
-            return Task.FromResult(new AdapterSessionStatus
-            {
-                RunState = state,
-                OpenHint = BuildSessionOpenHint(sessionId)
-            });
         }
 
-        return Task.FromResult(new AdapterSessionStatus
+        string? summary = null;
+        if (state == Enum_SessionRunState.Exited && !string.IsNullOrWhiteSpace(sessionId))
         {
-            RunState = Enum_SessionRunState.Exited,
+            string key = sessionId.Trim();
+            if (_stdoutDrainTasks.TryGetValue(key, out Task? drainTask) && !drainTask.IsCompleted)
+            {
+                try
+                {
+                    await drainTask.WaitAsync(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // stdout 尚未完全排空时降级读取当前缓存。
+                }
+            }
+
+            _sessionLastOutput.TryGetValue(key, out summary);
+        }
+
+        return new AdapterSessionStatus
+        {
+            RunState = state,
+            Summary = summary,
             OpenHint = BuildSessionOpenHint(sessionId)
-        });
+        };
     }
 
     public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
@@ -409,6 +429,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             foreach (string staleKey in _sessionUsage.Keys.Take(MAX_CLI_USAGE_CACHE_ENTRIES / 2))
             {
                 _sessionUsage.TryRemove(staleKey, out _);
+                _sessionLastOutput.TryRemove(staleKey, out _);
                 _stdoutDrainTasks.TryRemove(staleKey, out _);
             }
         }
@@ -785,6 +806,31 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
     }
 
+    private void TryRecordSessionLastOutput(string sessionId, string outputText)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(outputText))
+        {
+            return;
+        }
+
+        if (_sessionLastOutput.Count >= MAX_CLI_USAGE_CACHE_ENTRIES && !_sessionLastOutput.ContainsKey(sessionId))
+        {
+            foreach (string staleKey in _sessionLastOutput.Keys.Take(MAX_CLI_USAGE_CACHE_ENTRIES / 2))
+            {
+                _sessionLastOutput.TryRemove(staleKey, out _);
+                _stdoutDrainTasks.TryRemove(staleKey, out _);
+            }
+        }
+
+        string trimmed = outputText.Trim();
+        if (trimmed.Length > MAX_CLI_LAST_OUTPUT_CHARS)
+        {
+            trimmed = trimmed[^MAX_CLI_LAST_OUTPUT_CHARS..];
+        }
+
+        _sessionLastOutput[sessionId] = trimmed;
+    }
+
     private void TrackStdoutDrain(string sessionId, Process process)
     {
         Task drainTask = DrainStdoutForUsageAsync(process, _profile.Name, sessionId);
@@ -801,6 +847,12 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             Task<string?> stdoutTask = ReadTailTextAsync(process.StandardOutput.BaseStream, onLine);
             Task<string?> stderrTask = ReadTailTextAsync(process.StandardError.BaseStream, onLine);
             string?[] texts = await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+
+            string? primaryText = !string.IsNullOrWhiteSpace(texts[0]) ? texts[0] : texts[1];
+            if (!string.IsNullOrWhiteSpace(primaryText))
+            {
+                TryRecordSessionLastOutput(sessionId, primaryText);
+            }
 
             AdapterSessionUsage? parsed = TryParseCliUsageOutput(adapterName, sessionId, texts[0])
                 ?? TryParseCliUsageOutput(adapterName, sessionId, texts[1]);

@@ -226,16 +226,40 @@ public static partial class MergeFailureDiagnosticsExtractor
                 if (line.StartsWith("--- a/", StringComparison.Ordinal) ||
                     line.StartsWith("--- /dev/null", StringComparison.Ordinal))
                 {
-                    if (i + 1 < lines.Length && lines[i + 1].StartsWith("+++ b/", StringComparison.Ordinal))
+                    if (i + 1 < lines.Length)
                     {
-                        string diffPath = NormalizeConflictPath(lines[i + 1]["+++ b/".Length..]);
-                        if (byPath.ContainsKey(diffPath) || failureKind is Enum_MergeFailureKind.RebaseConflict or Enum_MergeFailureKind.DeliveryVerificationFailed)
+                        string nextLine = lines[i + 1];
+                        string? rawDiffPath = null;
+                        if (nextLine.StartsWith("+++ b/", StringComparison.Ordinal))
                         {
-                            AddOrUpdate(diffPath, reason: null);
-                            activeFile = diffPath;
-                            insideUnifiedDiffBlock = true;
-                            byPath[diffPath].Block.AppendLine(line);
-                            continue;
+                            rawDiffPath = nextLine["+++ b/".Length..];
+                        }
+                        else if (nextLine.StartsWith("+++ /dev/null", StringComparison.Ordinal) &&
+                            line.StartsWith("--- a/", StringComparison.Ordinal))
+                        {
+                            rawDiffPath = line["--- a/".Length..];
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(rawDiffPath))
+                        {
+                            string diffPath = NormalizeConflictPath(rawDiffPath);
+                            if (!string.IsNullOrEmpty(diffPath) &&
+                                (byPath.ContainsKey(diffPath) || failureKind is Enum_MergeFailureKind.RebaseConflict or Enum_MergeFailureKind.DeliveryVerificationFailed))
+                            {
+                                AddOrUpdate(diffPath, reason: null);
+                                if (byPath.TryGetValue(diffPath, out var initialDiffEntry))
+                                {
+                                    activeFile = diffPath;
+                                    insideUnifiedDiffBlock = true;
+                                    initialDiffEntry.Block.AppendLine(line);
+                                }
+                                else
+                                {
+                                    activeFile = null;
+                                    insideUnifiedDiffBlock = false;
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
@@ -259,9 +283,19 @@ public static partial class MergeFailureDiagnosticsExtractor
                 {
                     string target = activeFile ?? (pathOrder.Count > 0 ? pathOrder[^1] : "(conflict)");
                     AddOrUpdate(target, reason: null);
-                    activeFile = NormalizeConflictPath(target);
-                    insideConflictBlock = true;
-                    byPath[activeFile].Block.AppendLine(line);
+                    string normalizedTarget = NormalizeConflictPath(target);
+                    if (!string.IsNullOrEmpty(normalizedTarget) &&
+                        byPath.TryGetValue(normalizedTarget, out var initialConflictEntry))
+                    {
+                        activeFile = normalizedTarget;
+                        insideConflictBlock = true;
+                        initialConflictEntry.Block.AppendLine(line);
+                    }
+                    else
+                    {
+                        activeFile = null;
+                        insideConflictBlock = false;
+                    }
                     continue;
                 }
 

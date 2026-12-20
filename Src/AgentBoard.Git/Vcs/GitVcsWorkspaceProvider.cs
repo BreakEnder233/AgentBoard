@@ -276,6 +276,28 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return VcsPrepareCandidateResult.NoOp;
         }
 
+        if (_gitManager is GitWorkspaceManager inPlaceConcrete && inPlaceConcrete.IsInPlaceTaskWorkspace(task.Id))
+        {
+            IReadOnlyCollection<string> protectedUntracked = inPlaceConcrete.GetInPlaceProtectedUntrackedFiles(task.Id);
+            if (protectedUntracked.Count > 0)
+            {
+                HashSet<string> protectedSet = new(protectedUntracked, StringComparer.OrdinalIgnoreCase);
+                List<string> violatedProtected = allDirtyPaths
+                    .Where(p => protectedSet.Contains(p))
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (violatedProtected.Count > 0)
+                {
+                    throw new GovernanceGateException(
+                        "PROTECTED_UNTRACKED_FORBIDDEN",
+                        task.Id,
+                        $"工单 #{task.Id}（InPlaceBackup 模式）自动暂存提交被保护名单拦截：检测到受保护的预存未跟踪文件已被暂存或改动（{string.Join("、", violatedProtected.Take(8))}），禁止提交。",
+                        excludedViolations: violatedProtected,
+                        suggestedActions: ["执行 git reset HEAD -- <受保护文件> 取消暂存并恢复受保护未跟踪文件"]);
+                }
+            }
+        }
+
         IReadOnlyList<string> effectiveAllowed = allowedScopes ?? task.AllowedScopes;
         IReadOnlyList<string> effectiveExcluded = excludedScopes ?? task.ExcludedScopes;
         ScopeEvaluationResult eval = ScopePathMatcher.Evaluate(

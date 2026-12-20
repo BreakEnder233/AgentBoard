@@ -2108,7 +2108,9 @@ public sealed class TaskBoardService
                 continue;
             }
 
-            if (ev.Detail.Contains($"SessionId={task.SessionId}", StringComparison.OrdinalIgnoreCase))
+            string sessionToken = $"SessionId={task.SessionId}";
+            if (ev.Detail.Contains(sessionToken + ";", StringComparison.OrdinalIgnoreCase) ||
+                ev.Detail.EndsWith(sessionToken, StringComparison.OrdinalIgnoreCase))
             {
                 bool isReadOnly = ev.Detail.Contains("ReadOnly=true", StringComparison.OrdinalIgnoreCase);
                 _taskSessionReadOnlyState[task.Id] = isReadOnly;
@@ -3625,6 +3627,8 @@ public sealed class TaskBoardService
             {
                 task.SessionId = null;
                 task.SessionTitle = null;
+                task.SessionLaunchedReadOnly = false;
+                _taskSessionReadOnlyState.TryRemove(task.Id, out _);
             }
 
             task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)

@@ -43,15 +43,21 @@ internal sealed class BoardMcpTestHandler
                 .ConfigureAwait(false);
             if (shortcut.IsDocsOnly)
             {
+                bool readyToSubmit = !shortcut.NeedsManualCommit;
                 return new
                 {
                     skipped = true,
                     reason = "docs-only",
-                    readyToSubmit = true,
+                    readyToSubmit,
+                    needsManualCommit = shortcut.NeedsManualCommit,
                     taskId,
                     changedPaths = shortcut.ChangedPaths,
-                    message = $"工单 #{taskId} 全部改动均为非代码文档路径（共 {shortcut.ChangedPaths.Count} 个文件），已自动短路跳过测试队列。",
-                    instruction = $"全部改动为纯文档/非代码路径（readyToSubmit=true），无需等待测试，请直接调用 board_submit_for_merge(taskId={taskId}, summary=...) 提交交付（如确需强制执行测试可传 forceRun=true）。"
+                    message = shortcut.NeedsManualCommit
+                        ? $"工单 #{taskId} 全部改动均为非代码文档路径（共 {shortcut.ChangedPaths.Count} 个文件），已跳过测试队列；当前仓库关闭了自动提交，请先手动 git commit 后再提交交付。"
+                        : $"工单 #{taskId} 全部改动均为非代码文档路径（共 {shortcut.ChangedPaths.Count} 个文件），已自动短路跳过测试队列。",
+                    instruction = shortcut.NeedsManualCommit
+                        ? $"全部改动为纯文档/非代码路径（已跳过测试），因已关闭自动提交，请先手动提交工作区文档改动后再调用 board_submit_for_merge(taskId={taskId}, summary=...)（如确需强制执行测试可传 forceRun=true）。"
+                        : $"全部改动为纯文档/非代码路径（readyToSubmit=true），无需等待测试，请直接调用 board_submit_for_merge(taskId={taskId}, summary=...) 提交交付（如确需强制执行测试可传 forceRun=true）。"
                 };
             }
         }

@@ -109,6 +109,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     internal string FilterInPlacePorcelainStatus(long taskId, string porcelainOutput) =>
         _inPlaceManager.FilterPorcelainLines(taskId, porcelainOutput);
 
+    internal IReadOnlyCollection<string> GetInPlaceProtectedUntrackedFiles(long taskId) =>
+        _inPlaceManager.TryLoadManifest(taskId)?.PreExistingUntracked.Keys.ToList() ?? [];
+
     public Task<WorktreeLease> CreateInPlaceTaskWorktreeAsync(long taskId, CancellationToken cancellationToken)
     {
         return CreateInPlaceTaskWorktreeAsync(taskId, baseBranchOverride: null, cancellationToken);
