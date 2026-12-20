@@ -107,6 +107,8 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
                 SupportsLiveProbe = true,
                 SupportsConnectionConfig = false,
                 SupportsDynamicModelSync = true,
+                SupportsInterruptWithoutArchive = true,
+                SupportsSessionResume = true,
                 PromptProfile = HarnessPromptProfile.RemoteBridge
             };
         }

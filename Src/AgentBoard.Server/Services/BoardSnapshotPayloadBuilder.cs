@@ -166,7 +166,9 @@ public sealed class BoardSnapshotPayloadBuilder
                 {
                     supportsLiveProbe = caps.SupportsLiveProbe,
                     supportsConnectionConfig = caps.SupportsConnectionConfig,
-                    supportsDynamicModelSync = caps.SupportsDynamicModelSync
+                    supportsDynamicModelSync = caps.SupportsDynamicModelSync,
+                    supportsInterruptWithoutArchive = caps.SupportsInterruptWithoutArchive,
+                    supportsSessionResume = caps.SupportsSessionResume
                 }
             };
         }).ToList();

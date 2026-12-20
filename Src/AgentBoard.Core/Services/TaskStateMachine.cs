@@ -37,6 +37,11 @@ public static class TaskStateMachine
         return status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning or Enum_TaskStatus.Waiting;
     }
 
+    public static bool CanMarkUserPaused(Enum_TaskStatus status)
+    {
+        return status is Enum_TaskStatus.Running or Enum_TaskStatus.Planning;
+    }
+
     public static bool CanCancel(Enum_TaskStatus status)
     {
         return !IsTerminal(status);

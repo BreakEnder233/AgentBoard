@@ -5,11 +5,26 @@ namespace AgentBoard.Adapters.Models;
 /// </summary>
 public sealed class HarnessCapabilities
 {
+    private bool? _supportsInterruptWithoutArchive;
+    private bool? _supportsSessionResume;
+
     public string DisplayName { get; init; } = string.Empty;
     public Enum_HarnessTransportKind TransportKind { get; init; } = Enum_HarnessTransportKind.LocalCli;
     public bool SupportsLiveProbe { get; init; }
     public bool SupportsConnectionConfig { get; init; }
     public bool SupportsDynamicModelSync { get; init; }
+    public bool SupportsInterruptWithoutArchive
+    {
+        get => _supportsInterruptWithoutArchive ?? PromptProfile.SupportsInterruptWithoutArchive;
+        init => _supportsInterruptWithoutArchive = value;
+    }
+
+    public bool SupportsSessionResume
+    {
+        get => _supportsSessionResume ?? PromptProfile.SupportsSessionResume;
+        init => _supportsSessionResume = value;
+    }
+
     public HarnessPromptProfile PromptProfile { get; init; } = HarnessPromptProfile.Generic;
     public bool SupportsPerSessionMcpBinding => PromptProfile.SupportsPerSessionMcpBinding;
     public bool SupportsReadOnlyLaunchMode => PromptProfile.SupportsReadOnlyLaunchMode;
@@ -23,6 +38,8 @@ public sealed class HarnessCapabilities
             SupportsLiveProbe = false,
             SupportsConnectionConfig = false,
             SupportsDynamicModelSync = false,
+            SupportsInterruptWithoutArchive = false,
+            SupportsSessionResume = false,
             PromptProfile = HarnessPromptProfile.Generic
         };
     }

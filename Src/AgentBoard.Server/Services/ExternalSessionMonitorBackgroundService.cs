@@ -167,6 +167,15 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
 
     public async Task PollManagedSessionHealthAsync(DateTimeOffset nowUtc, CancellationToken cancellationToken = default)
     {
+        if (_boardService.Runtime.HibernateActive)
+        {
+            _managedIdleSinceUtc.Clear();
+            _remoteActivityCache.Clear();
+            _missingSessionNotifiedTaskIds.Clear();
+            _boardService.Runtime.ReplaceSessionActivities([]);
+            return;
+        }
+
         IReadOnlyList<TaskItem> activeTasks = _boardService.GetActiveManagedExecutionTasks();
         HashSet<long> activeIds = activeTasks.Select(t => t.Id).ToHashSet();
 
@@ -193,6 +202,14 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
             if (cancellationToken.IsCancellationRequested)
             {
                 break;
+            }
+
+            if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused)
+            {
+                _managedIdleSinceUtc.Remove(task.Id);
+                _missingSessionNotifiedTaskIds.Remove(task.Id);
+                _remoteActivityCache.Remove(task.Id);
+                continue;
             }
 
             // 前置检查：工作流服务端步骤（verify/deliver/步骤流转间隙）不依赖 Agent 会话，严禁误判为孤儿退回排队。
@@ -455,12 +472,12 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
         return first.Value >= second.Value ? first : second;
     }
 
-    private void SweepExpiredWaitingTasks()
+    public void SweepExpiredWaitingTasks()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         foreach (TaskItem waitingTask in _boardService.GetWaitingTasks())
         {
-            if (waitingTask.WaitKind == Enum_WaitKind.WorkflowApproval)
+            if (waitingTask.WaitKind is Enum_WaitKind.WorkflowApproval or Enum_WaitKind.UserPaused)
             {
                 continue;
             }

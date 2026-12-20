@@ -21,10 +21,12 @@ public sealed class BoardRuntimeController
     private readonly string? _stateFilePath;
     private readonly Lock _lock = new();
     private bool _dispatchPaused;
-    private bool _hasPersistedDispatchPaused;
-    private bool _persistedDispatchPaused;
+    private bool? _persistedDispatchPaused;
+    private bool? _persistedQueuesPaused;
+    private bool? _persistedHibernateActive;
     private Action<BoardRuntimeController>? _manualRuntimeSettingsReconciler;
     private bool _queuesPaused;
+    private bool _hibernateActive;
     private long? _activeMergeTaskId;
     private long? _mergeLockTaskId;
     private int _effectiveMaxConcurrency;
@@ -55,8 +57,19 @@ public sealed class BoardRuntimeController
         if (persisted?.DispatchPaused is bool savedDispatchPaused)
         {
             _dispatchPaused = savedDispatchPaused;
-            _hasPersistedDispatchPaused = true;
             _persistedDispatchPaused = savedDispatchPaused;
+        }
+
+        if (persisted?.QueuesPaused is bool savedQueuesPaused)
+        {
+            _queuesPaused = savedQueuesPaused;
+            _persistedQueuesPaused = savedQueuesPaused;
+        }
+
+        if (persisted?.HibernateActive is bool savedHibernateActive)
+        {
+            _hibernateActive = savedHibernateActive;
+            _persistedHibernateActive = savedHibernateActive;
         }
     }
 
@@ -87,6 +100,65 @@ public sealed class BoardRuntimeController
             {
                 return _queuesPaused;
             }
+        }
+    }
+
+    public bool HibernateActive
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _hibernateActive;
+            }
+        }
+    }
+
+    public void SetHibernateState(
+        bool hibernateActive,
+        bool? dispatchPaused = null,
+        bool? queuesPaused = null,
+        bool persist = true)
+    {
+        bool changed = false;
+        lock (_lock)
+        {
+            if (_hibernateActive != hibernateActive)
+            {
+                _hibernateActive = hibernateActive;
+                changed = true;
+            }
+
+            if (dispatchPaused.HasValue && _dispatchPaused != dispatchPaused.Value)
+            {
+                _dispatchPaused = dispatchPaused.Value;
+                changed = true;
+            }
+
+            if (queuesPaused.HasValue && _queuesPaused != queuesPaused.Value)
+            {
+                _queuesPaused = queuesPaused.Value;
+                changed = true;
+            }
+
+            if (persist && !string.IsNullOrWhiteSpace(_stateFilePath))
+            {
+                bool? nextPersistedDispatch = dispatchPaused.HasValue ? _dispatchPaused : _persistedDispatchPaused;
+                bool? nextPersistedQueues = queuesPaused.HasValue ? _queuesPaused : _persistedQueuesPaused;
+                bool? nextPersistedHibernate = _hibernateActive;
+
+                if (nextPersistedDispatch != _persistedDispatchPaused ||
+                    nextPersistedQueues != _persistedQueuesPaused ||
+                    nextPersistedHibernate != _persistedHibernateActive)
+                {
+                    SavePersistedStateLocked(nextPersistedDispatch, nextPersistedQueues, nextPersistedHibernate);
+                }
+            }
+        }
+
+        if (changed)
+        {
+            _notifier.NotifyChanged("hibernate_state_updated");
         }
     }
 
@@ -407,11 +479,16 @@ public sealed class BoardRuntimeController
             }
 
             if (persistDispatchPaused &&
-                dispatchPaused.HasValue &&
-                !string.IsNullOrWhiteSpace(_stateFilePath) &&
-                (!_hasPersistedDispatchPaused || _persistedDispatchPaused != _dispatchPaused))
+                (dispatchPaused.HasValue || queuesPaused.HasValue) &&
+                !string.IsNullOrWhiteSpace(_stateFilePath))
             {
-                SavePersistedDispatchPausedLocked(_dispatchPaused);
+                bool? nextPersistedDispatch = dispatchPaused.HasValue ? _dispatchPaused : _persistedDispatchPaused;
+                bool? nextPersistedQueues = queuesPaused.HasValue ? _queuesPaused : _persistedQueuesPaused;
+                if (nextPersistedDispatch != _persistedDispatchPaused ||
+                    nextPersistedQueues != _persistedQueuesPaused)
+                {
+                    SavePersistedStateLocked(nextPersistedDispatch, nextPersistedQueues, _persistedHibernateActive);
+                }
             }
 
             if (reconcileWithPerformancePlan && touchedPresetControlledField)
@@ -457,7 +534,10 @@ public sealed class BoardRuntimeController
         }
     }
 
-    private void SavePersistedDispatchPausedLocked(bool dispatchPaused)
+    private void SavePersistedStateLocked(
+        bool? dispatchPaused,
+        bool? queuesPaused,
+        bool? hibernateActive)
     {
         if (string.IsNullOrWhiteSpace(_stateFilePath))
         {
@@ -473,6 +553,8 @@ public sealed class BoardRuntimeController
         PersistedRuntimeState state = new()
         {
             DispatchPaused = dispatchPaused,
+            QueuesPaused = queuesPaused,
+            HibernateActive = hibernateActive,
             UpdatedAtUtc = DateTimeOffset.UtcNow
         };
         string tmpPath = $"{_stateFilePath}.{Guid.NewGuid():N}.tmp";
@@ -481,8 +563,9 @@ public sealed class BoardRuntimeController
         {
             File.WriteAllText(tmpPath, json);
             File.Move(tmpPath, _stateFilePath, overwrite: true);
-            _hasPersistedDispatchPaused = true;
             _persistedDispatchPaused = dispatchPaused;
+            _persistedQueuesPaused = queuesPaused;
+            _persistedHibernateActive = hibernateActive;
         }
         finally
         {

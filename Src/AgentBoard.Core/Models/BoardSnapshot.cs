@@ -12,6 +12,8 @@ public sealed class BoardSnapshot
     public required int ActiveSlotCount { get; init; }
     public bool DispatchPaused { get; init; }
     public bool QueuesPaused { get; init; }
+    public bool HibernateActive { get; init; }
+    public int UserPausedTaskCount { get; init; }
     public long? ActiveMergeTaskId { get; init; }
     public long? MergeLockTaskId { get; init; }
     public required int TotalTaskCount { get; init; }

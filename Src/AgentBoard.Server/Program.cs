@@ -231,6 +231,9 @@ string antigravityConnectionPath = userConfigStore.ResolveGlobalFileWithLegacySe
 string remoteBridgeStorePath = userConfigStore.ResolveGlobalFileWithLegacySeed(
     AdapterConsts.REMOTE_BRIDGE_STORE_FILE_NAME,
     legacyCandidateDirs);
+string codexSessionMapPath = userConfigStore.ResolveGlobalFileWithLegacySeed(
+    CliHarnessAdapter.CODEX_SESSION_MAP_FILE_NAME,
+    legacyCandidateDirs);
 
 string webRootPath = ResolveWebRootPath();
 WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -324,9 +327,9 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
     {
         Name = AdapterConsts.ADAPTER_CODEX,
         Executable = "codex",
-        ArgumentTemplates = ["exec", "{prompt}"],
+        ArgumentTemplates = ["exec", "--json", "{prompt}"],
         ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
-        StdinArgumentTemplates = ["exec", "-"],
+        StdinArgumentTemplates = ["exec", "--json", "-"],
         StdinResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "-"],
         ModelArgumentFlag = "-m",
         ModelFlagInsertIndex = 1,
@@ -334,6 +337,8 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
         ReadOnlyFlagInsertIndex = 1,
         BuiltInModels = CliModelDiscovery.BuildCodexBuiltInModels(),
         DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverCodexModelsAsync(cancellationToken: ct),
+        CaptureNativeSessionIdFromOutput = true,
+        SessionIdStorePath = codexSessionMapPath,
         OpenHintTemplate = "codex resume {sessionId}",
         PromptProfile = AgentBoard.Adapters.Models.HarnessPromptProfile.Codex
     }));

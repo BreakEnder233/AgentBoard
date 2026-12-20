@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
@@ -11,15 +13,30 @@ namespace AgentBoard.Adapters.Cli;
 
 public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnessAdapter
 {
+    public const string CODEX_SESSION_MAP_FILE_NAME = "codex-session-map.json";
     private const int MAX_CLI_STDOUT_CAPTURE_BYTES = 32 * 1024;
     private const int MAX_CLI_USAGE_CACHE_ENTRIES = 500;
+    private const int MAX_PERSISTED_NATIVE_SESSION_ENTRIES = 500;
+    private const int MAX_CAPTURED_LINE_CHARS = 16 * 1024;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonSerializerOptions SessionMapJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+    private static readonly Regex NativeSessionIdTextRegex = new(
+        @"(?:^|[\s|\[\(\{,])(?:session\s*id|thread[_\s]*id)\s*[:=]\s*[""']?([A-Za-z0-9._-]{6,128})[""']?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly CliHarnessProfile _profile;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (long TaskId, string? RepositoryId, string? ToolProfile)> _sessionMcpBindings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AdapterSessionUsage> _sessionUsage = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _stdoutDrainTasks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PersistedNativeSessionEntry> _nativeSessionEntries = new(StringComparer.Ordinal);
+    private readonly Lock _sessionStoreLock = new();
     private readonly string _fallbackWorkingDir;
     private readonly Lock _modelsLock = new();
     private IReadOnlyList<AdapterModelOption> _cachedDiscoveredModels = [];
@@ -29,6 +46,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     {
         _profile = profile;
         _fallbackWorkingDir = fallbackWorkingDir;
+        if (_profile.CaptureNativeSessionIdFromOutput && !string.IsNullOrWhiteSpace(_profile.SessionIdStorePath))
+        {
+            LoadNativeSessionStore();
+        }
     }
 
     public string Name => _profile.Name;
@@ -45,6 +66,8 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         SupportsLiveProbe = false,
         SupportsConnectionConfig = false,
         SupportsDynamicModelSync = _profile.DynamicModelDiscoverer is not null,
+        SupportsInterruptWithoutArchive = _profile.PromptProfile?.SupportsInterruptWithoutArchive ?? true,
+        SupportsSessionResume = _profile.SupportsSessionResume,
         PromptProfile = _profile.PromptProfile ?? HarnessPromptProfile.Generic
     };
 
@@ -220,11 +243,19 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         string trimmedId = sessionId.Trim();
-        string workingDir = _sessionWorkingDirs.TryGetValue(trimmedId, out string? knownDir) && Directory.Exists(knownDir)
-            ? knownDir
-            : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) && Directory.Exists(_fallbackWorkingDir)
-                ? _fallbackWorkingDir
-                : Directory.GetCurrentDirectory());
+        string effectiveResumeSessionId = trimmedId;
+        if (_profile.CaptureNativeSessionIdFromOutput && !_profile.UseGuidSessionId)
+        {
+            string? resolvedNativeId = await TryResolveNativeSessionIdAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(resolvedNativeId))
+            {
+                return false;
+            }
+
+            effectiveResumeSessionId = resolvedNativeId;
+        }
+
+        string workingDir = ResolveResumeWorkingDirectory(trimmedId);
 
         bool useStdin = ShouldUseStdin(
             prompt,
@@ -233,7 +264,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             resolvedExe,
             string.Empty,
             workingDir,
-            trimmedId);
+            effectiveResumeSessionId);
         IReadOnlyList<string> templates = useStdin ? _profile.StdinResumeArgumentTemplates : _profile.ResumeArgumentTemplates;
 
         Process? process = null;
@@ -263,7 +294,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
             foreach (string template in templates)
             {
-                startInfo.ArgumentList.Add(ExpandTemplate(template, prompt, string.Empty, workingDir, trimmedId));
+                startInfo.ArgumentList.Add(ExpandTemplate(template, prompt, string.Empty, workingDir, effectiveResumeSessionId));
             }
 
             process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
@@ -404,6 +435,356 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         return AdapterUsageParser.TryParseFromCliOutput(adapterName, sessionId, outputText);
     }
 
+    public bool TryGetNativeSessionId(string sessionId, out string? nativeSessionId)
+    {
+        nativeSessionId = null;
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return false;
+        }
+
+        string trimmed = sessionId.Trim();
+        if (_nativeSessionEntries.TryGetValue(trimmed, out PersistedNativeSessionEntry? entry) &&
+            !string.IsNullOrWhiteSpace(entry.NativeSessionId))
+        {
+            nativeSessionId = entry.NativeSessionId;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool TryExtractNativeSessionIdFromLine(string? line, out string nativeSessionId)
+    {
+        nativeSessionId = string.Empty;
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        string trimmed = line.Trim();
+        if (trimmed.StartsWith('{') && trimmed.EndsWith('}'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (TryReadNonEmptyStringProperty(doc.RootElement, "thread_id", out string threadId) &&
+                        IsPlausibleNativeSessionId(threadId))
+                    {
+                        nativeSessionId = threadId;
+                        return true;
+                    }
+
+                    string? eventType = TryReadNonEmptyStringProperty(doc.RootElement, "type", out string parsedType)
+                        ? parsedType
+                        : null;
+                    bool isSessionStartEvent = string.Equals(eventType, "thread.started", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(eventType, "session.started", StringComparison.OrdinalIgnoreCase);
+                    if (isSessionStartEvent)
+                    {
+                        foreach (string propName in new[] { "threadId", "session_id", "sessionId", "id" })
+                        {
+                            if (TryReadNonEmptyStringProperty(doc.RootElement, propName, out string candidate) &&
+                                IsPlausibleNativeSessionId(candidate))
+                            {
+                                nativeSessionId = candidate;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // 非法或截断 JSON 行继续走纯文本兜底正则匹配。
+            }
+        }
+
+        Match match = NativeSessionIdTextRegex.Match(trimmed);
+        if (match.Success)
+        {
+            string candidate = match.Groups[1].Value.Trim();
+            if (IsPlausibleNativeSessionId(candidate))
+            {
+                nativeSessionId = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryReadNonEmptyStringProperty(JsonElement obj, string propertyName, out string value)
+    {
+        value = string.Empty;
+        if (obj.TryGetProperty(propertyName, out JsonElement prop) && prop.ValueKind == JsonValueKind.String)
+        {
+            string? text = prop.GetString()?.Trim();
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                value = text;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPlausibleNativeSessionId(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length is < 6 or > 128)
+        {
+            return false;
+        }
+
+        foreach (char ch in value)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                return false;
+            }
+        }
+
+        return value.Any(char.IsLetterOrDigit);
+    }
+
+    private string ResolveResumeWorkingDirectory(string sessionId)
+    {
+        if (_sessionWorkingDirs.TryGetValue(sessionId, out string? knownDir) && Directory.Exists(knownDir))
+        {
+            return knownDir;
+        }
+
+        if (_nativeSessionEntries.TryGetValue(sessionId, out PersistedNativeSessionEntry? entry) &&
+            !string.IsNullOrWhiteSpace(entry.WorkingDirectory) &&
+            Directory.Exists(entry.WorkingDirectory))
+        {
+            return entry.WorkingDirectory;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) && Directory.Exists(_fallbackWorkingDir))
+        {
+            return _fallbackWorkingDir;
+        }
+
+        return Directory.GetCurrentDirectory();
+    }
+
+    private async Task<string?> TryResolveNativeSessionIdAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        if (TryGetNativeSessionId(sessionId, out string? mapped) && !string.IsNullOrWhiteSpace(mapped))
+        {
+            return mapped;
+        }
+
+        if (_stdoutDrainTasks.TryGetValue(sessionId, out Task? drainTask) && !drainTask.IsCompleted)
+        {
+            try
+            {
+                await drainTask.WaitAsync(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 流尚未闭合或等待超时，继续读取已捕获映射。
+            }
+        }
+
+        if (TryGetNativeSessionId(sessionId, out mapped) && !string.IsNullOrWhiteSpace(mapped))
+        {
+            return mapped;
+        }
+
+        // 若调用方直接传入已记录的真实原生 thread_id，也允许原地续跑。
+        foreach (PersistedNativeSessionEntry entry in _nativeSessionEntries.Values)
+        {
+            if (string.Equals(entry.NativeSessionId, sessionId, StringComparison.Ordinal))
+            {
+                return entry.NativeSessionId;
+            }
+        }
+
+        return null;
+    }
+
+    private void TryCaptureNativeSessionIdFromOutputLine(string sessionId, string line)
+    {
+        if (TryExtractNativeSessionIdFromLine(line, out string nativeId))
+        {
+            RecordNativeSessionId(sessionId, nativeId);
+        }
+    }
+
+    private void RecordNativeSessionId(string sessionId, string nativeSessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(nativeSessionId))
+        {
+            return;
+        }
+
+        string trimmedKey = sessionId.Trim();
+        string trimmedNative = nativeSessionId.Trim();
+        _sessionWorkingDirs.TryGetValue(trimmedKey, out string? workingDir);
+
+        if (_nativeSessionEntries.TryGetValue(trimmedKey, out PersistedNativeSessionEntry? existing) &&
+            string.Equals(existing.NativeSessionId, trimmedNative, StringComparison.Ordinal) &&
+            (string.IsNullOrWhiteSpace(workingDir) ||
+             string.Equals(existing.WorkingDirectory, workingDir, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        _nativeSessionEntries[trimmedKey] = new PersistedNativeSessionEntry
+        {
+            NativeSessionId = trimmedNative,
+            WorkingDirectory = !string.IsNullOrWhiteSpace(workingDir) ? workingDir : existing?.WorkingDirectory,
+            UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
+
+        PersistNativeSessionStore();
+    }
+
+    private void LoadNativeSessionStore()
+    {
+        string? storePath = _profile.SessionIdStorePath;
+        if (string.IsNullOrWhiteSpace(storePath) || !File.Exists(storePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(storePath);
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            if (doc.RootElement.TryGetProperty("sessions", out JsonElement sessionsProp) &&
+                sessionsProp.ValueKind == JsonValueKind.Object)
+            {
+                PersistedNativeSessionStore? parsed = JsonSerializer.Deserialize<PersistedNativeSessionStore>(json, SessionMapJsonOptions);
+                if (parsed?.Sessions is null)
+                {
+                    return;
+                }
+
+                foreach ((string key, PersistedNativeSessionEntry entry) in parsed.Sessions)
+                {
+                    if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(entry?.NativeSessionId))
+                    {
+                        continue;
+                    }
+
+                    string normalizedKey = key.Trim();
+                    _nativeSessionEntries[normalizedKey] = new PersistedNativeSessionEntry
+                    {
+                        NativeSessionId = entry.NativeSessionId.Trim(),
+                        WorkingDirectory = string.IsNullOrWhiteSpace(entry.WorkingDirectory) ? null : entry.WorkingDirectory.Trim(),
+                        UpdatedAtUtc = entry.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : entry.UpdatedAtUtc
+                    };
+                    if (!string.IsNullOrWhiteSpace(entry.WorkingDirectory))
+                    {
+                        _sessionWorkingDirs.TryAdd(normalizedKey, entry.WorkingDirectory.Trim());
+                    }
+                }
+
+                return;
+            }
+
+            // 兼容扁平格式：{ "pseudo-session-id": "native-thread-id" }
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? nativeVal = prop.Value.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(prop.Name) && !string.IsNullOrWhiteSpace(nativeVal))
+                    {
+                        _nativeSessionEntries[prop.Name.Trim()] = new PersistedNativeSessionEntry
+                        {
+                            NativeSessionId = nativeVal,
+                            UpdatedAtUtc = DateTimeOffset.UtcNow
+                        };
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // 忽略损坏或不可读的持久化映射文件，防止影响服务启动。
+        }
+    }
+
+    private void PersistNativeSessionStore()
+    {
+        string? storePath = _profile.SessionIdStorePath;
+        if (string.IsNullOrWhiteSpace(storePath))
+        {
+            return;
+        }
+
+        lock (_sessionStoreLock)
+        {
+            try
+            {
+                string? dir = Path.GetDirectoryName(storePath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                List<KeyValuePair<string, PersistedNativeSessionEntry>> ordered = _nativeSessionEntries
+                    .OrderByDescending(pair => pair.Value.UpdatedAtUtc)
+                    .Take(MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
+                    .ToList();
+
+                if (_nativeSessionEntries.Count > MAX_PERSISTED_NATIVE_SESSION_ENTRIES)
+                {
+                    HashSet<string> keepKeys = ordered.Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
+                    foreach (string staleKey in _nativeSessionEntries.Keys)
+                    {
+                        if (!keepKeys.Contains(staleKey))
+                        {
+                            _nativeSessionEntries.TryRemove(staleKey, out _);
+                        }
+                    }
+                }
+
+                PersistedNativeSessionStore payload = new()
+                {
+                    Sessions = ordered.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal)
+                };
+                string tmpPath = $"{storePath}.{Guid.NewGuid():N}.tmp";
+                string json = JsonSerializer.Serialize(payload, SessionMapJsonOptions);
+                try
+                {
+                    File.WriteAllText(tmpPath, json, Utf8NoBom);
+                    File.Move(tmpPath, storePath, overwrite: true);
+                }
+                finally
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        try
+                        {
+                            File.Delete(tmpPath);
+                        }
+                        catch
+                        {
+                            // 忽略临时文件清理失败。
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略磁盘写入异常，避免中断运行中输出管道读取。
+            }
+        }
+    }
+
     private void TrackStdoutDrain(string sessionId, Process process)
     {
         Task drainTask = DrainStdoutForUsageAsync(process, _profile.Name, sessionId);
@@ -414,8 +795,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     {
         try
         {
-            Task<string?> stdoutTask = ReadTailTextAsync(process.StandardOutput.BaseStream);
-            Task<string?> stderrTask = ReadTailTextAsync(process.StandardError.BaseStream);
+            Action<string>? onLine = _profile.CaptureNativeSessionIdFromOutput
+                ? line => TryCaptureNativeSessionIdFromOutputLine(sessionId, line)
+                : null;
+            Task<string?> stdoutTask = ReadTailTextAsync(process.StandardOutput.BaseStream, onLine);
+            Task<string?> stderrTask = ReadTailTextAsync(process.StandardError.BaseStream, onLine);
             string?[] texts = await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
 
             AdapterSessionUsage? parsed = TryParseCliUsageOutput(adapterName, sessionId, texts[0])
@@ -452,10 +836,13 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
     }
 
-    private static async Task<string?> ReadTailTextAsync(Stream stream)
+    private static async Task<string?> ReadTailTextAsync(Stream stream, Action<string>? onLine = null)
     {
         byte[] buffer = new byte[4096];
         using MemoryStream tailStream = new();
+        Decoder? decoder = onLine is not null ? Utf8NoBom.GetDecoder() : null;
+        char[]? charBuffer = onLine is not null ? new char[4096] : null;
+        StringBuilder? lineBuilder = onLine is not null ? new StringBuilder() : null;
 
         while (true)
         {
@@ -463,6 +850,28 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             if (read <= 0)
             {
                 break;
+            }
+
+            if (onLine is not null && decoder is not null && charBuffer is not null && lineBuilder is not null)
+            {
+                int decodedCount = decoder.GetChars(buffer, 0, read, charBuffer, 0, flush: false);
+                for (int i = 0; i < decodedCount; i++)
+                {
+                    char ch = charBuffer[i];
+                    if (ch == '\n')
+                    {
+                        string completedLine = lineBuilder.ToString().TrimEnd('\r');
+                        lineBuilder.Clear();
+                        if (!string.IsNullOrWhiteSpace(completedLine))
+                        {
+                            onLine(completedLine);
+                        }
+                    }
+                    else if (lineBuilder.Length < MAX_CAPTURED_LINE_CHARS)
+                    {
+                        lineBuilder.Append(ch);
+                    }
+                }
             }
 
             tailStream.Write(buffer, 0, read);
@@ -475,6 +884,25 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 Buffer.BlockCopy(raw, start, trimmed, 0, trimmed.Length);
                 tailStream.SetLength(0);
                 tailStream.Write(trimmed, 0, trimmed.Length);
+            }
+        }
+
+        if (onLine is not null && decoder is not null && charBuffer is not null && lineBuilder is not null)
+        {
+            int flushCount = decoder.GetChars(buffer, 0, 0, charBuffer, 0, flush: true);
+            for (int i = 0; i < flushCount && lineBuilder.Length < MAX_CAPTURED_LINE_CHARS; i++)
+            {
+                lineBuilder.Append(charBuffer[i]);
+            }
+
+            if (lineBuilder.Length > 0)
+            {
+                string trailingLine = lineBuilder.ToString().TrimEnd('\r');
+                lineBuilder.Clear();
+                if (!string.IsNullOrWhiteSpace(trailingLine))
+                {
+                    onLine(trailingLine);
+                }
             }
         }
 
@@ -492,12 +920,27 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
     public string BuildSessionOpenHint(string sessionId)
     {
+        string displaySessionId = TryGetNativeSessionId(sessionId, out string? nativeId) && !string.IsNullOrWhiteSpace(nativeId)
+            ? nativeId
+            : sessionId;
         if (string.IsNullOrWhiteSpace(_profile.OpenHintTemplate))
         {
-            return $"CLI 会话：{sessionId}";
+            return $"CLI 会话：{displaySessionId}";
         }
 
-        return _profile.OpenHintTemplate.Replace("{sessionId}", sessionId, StringComparison.Ordinal);
+        return _profile.OpenHintTemplate.Replace("{sessionId}", displaySessionId, StringComparison.Ordinal);
+    }
+
+    private sealed class PersistedNativeSessionEntry
+    {
+        public string NativeSessionId { get; set; } = string.Empty;
+        public string? WorkingDirectory { get; set; }
+        public DateTimeOffset UpdatedAtUtc { get; set; }
+    }
+
+    private sealed class PersistedNativeSessionStore
+    {
+        public Dictionary<string, PersistedNativeSessionEntry> Sessions { get; set; } = new(StringComparer.Ordinal);
     }
 
     private static string? ResolveExecutablePath(string executable)

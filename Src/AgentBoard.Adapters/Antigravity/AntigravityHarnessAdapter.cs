@@ -35,6 +35,8 @@ public sealed class AntigravityHarnessAdapter : IHarnessAdapter, IProbeableHarne
         SupportsLiveProbe = true,
         SupportsConnectionConfig = true,
         SupportsDynamicModelSync = true,
+        SupportsInterruptWithoutArchive = false,
+        SupportsSessionResume = false,
         PromptProfile = HarnessPromptProfile.Antigravity
     };
 

@@ -137,6 +137,11 @@ public sealed class TaskBoardService
         int archivedCount = allTasks.Count(task => task.IsArchived);
         int activeTotalCount = allTasks.Count - archivedCount;
         int activeSlots = allTasks.Count(TaskStateMachine.OccupiesExecutionSlot);
+        int userPausedTaskCount = allTasks.Count(task =>
+            !task.IsArchived &&
+            task.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+            task.Status == Enum_TaskStatus.Waiting &&
+            task.WaitKind == Enum_WaitKind.UserPaused);
         IReadOnlyList<TagItem> tags = _tagService?.GetAllTags() ?? [];
         IReadOnlyList<ScheduledTaskItem> schedules = LoadEnrichedSchedules(allTasks);
         IReadOnlyDictionary<long, int> unreadCounts = _messageService?.GetUnreadCountsByTask() ?? new Dictionary<long, int>();
@@ -157,6 +162,8 @@ public sealed class TaskBoardService
             ActiveSlotCount = activeSlots,
             DispatchPaused = _runtimeController.DispatchPaused,
             QueuesPaused = _runtimeController.QueuesPaused,
+            HibernateActive = _runtimeController.HibernateActive,
+            UserPausedTaskCount = userPausedTaskCount,
             ActiveMergeTaskId = _runtimeController.ActiveMergeTaskId,
             MergeLockTaskId = _runtimeController.MergeLockTaskId,
             TotalTaskCount = allTasks.Count,
@@ -3044,6 +3051,10 @@ public sealed class TaskBoardService
             {
                 throw new InvalidOperationException($"工单 #{callerTaskId} 正在等待工作流审批（WorkflowApproval），禁止通过协作等待覆盖。");
             }
+            if (caller.Status == Enum_TaskStatus.Waiting && caller.WaitKind == Enum_WaitKind.UserPaused)
+            {
+                throw new InvalidOperationException($"工单 #{callerTaskId} 当前处于休眠挂起状态（UserPaused），禁止通过协作等待覆盖。");
+            }
             if (!TaskStateMachine.CanEnterWaiting(caller.Status))
             {
                 throw new InvalidOperationException($"工单 #{callerTaskId} 当前状态为 {caller.Status}，不能进入等待状态。");
@@ -3107,6 +3118,11 @@ public sealed class TaskBoardService
             if (task.WaitKind == Enum_WaitKind.WorkflowApproval)
             {
                 throw new InvalidOperationException($"工单 #{taskId} 正在等待工作流审批（WorkflowApproval），禁止通过常规等待唤醒绕过审批门禁。");
+            }
+
+            if (task.WaitKind == Enum_WaitKind.UserPaused)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前处于休眠挂起状态（UserPaused），请通过休眠恢复流程恢复执行。");
             }
 
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -3201,6 +3217,120 @@ public sealed class TaskBoardService
         }
 
         _notifier.NotifyChanged($"task_workflow_approval_resumed:{updated.Id}");
+        return updated;
+    }
+
+    public TaskItem MarkTaskUserPaused(long taskId, string? reason = null, string? suspendedBy = null)
+    {
+        TaskItem updated;
+        bool transitioned;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 是外部追踪工单（ExternalSession），不支持休眠挂起。");
+            }
+
+            if (task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused)
+            {
+                updated = task;
+                transitioned = false;
+            }
+            else
+            {
+                if (!TaskStateMachine.CanMarkUserPaused(task.Status))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {task.Status}，仅 Running 或 Planning 状态支持休眠挂起。");
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                string normalizedReason = string.IsNullOrWhiteSpace(reason) ? "用户或性能计划主动休眠挂起" : reason.Trim();
+                string actorText = string.IsNullOrWhiteSpace(suspendedBy) ? "系统" : suspendedBy.Trim();
+
+                task.WaitResumeStatus = task.Status;
+                task.Status = Enum_TaskStatus.Waiting;
+                task.WaitKind = Enum_WaitKind.UserPaused;
+                task.WaitingSinceUtc = now;
+                task.WaitTimeoutAtUtc = null;
+                task.WaitingForTaskIds = [];
+                task.WaitReason = normalizedReason;
+                task.UpdatedAtUtc = now;
+
+                _repository.ExecuteInTransaction(() =>
+                {
+                    _repository.UpdateTask(task);
+                    _repository.RecordStageTransition(task.Id, Enum_TaskStatus.Waiting, now, $"休眠挂起：{normalizedReason}");
+                    _repository.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.WaitingStarted,
+                        $"已休眠挂起（来源：{actorText}，挂起前状态：{task.WaitResumeStatus}，已保留工作区与会话上下文）：{normalizedReason}",
+                        normalizedReason);
+                });
+
+                updated = task;
+                transitioned = true;
+            }
+        }
+
+        if (transitioned)
+        {
+            _runtimeController.RemoveStaleSessionTaskId(updated.Id);
+            _notifier.NotifyChanged($"task_user_paused:{updated.Id}");
+        }
+
+        return updated;
+    }
+
+    public IReadOnlyList<TaskItem> ListUserPausedTasks()
+    {
+        return _repository.GetAllTasks()
+            .Where(item => !item.IsArchived &&
+                           item.ExecutionMode != Enum_ExecutionMode.ExternalSession &&
+                           item.Status == Enum_TaskStatus.Waiting &&
+                           item.WaitKind == Enum_WaitKind.UserPaused)
+            .OrderByDescending(item => item.Priority)
+            .ThenBy(item => item.WaitingSinceUtc ?? item.UpdatedAtUtc)
+            .ThenBy(item => item.Id)
+            .ToList();
+    }
+
+    public TaskItem RestoreUserPausedTaskForResume(long taskId, string? reason = null)
+    {
+        TaskItem updated;
+        lock (_mutationLock)
+        {
+            TaskItem task = RequireTask(taskId);
+            if (task.Status != Enum_TaskStatus.Waiting || task.WaitKind != Enum_WaitKind.UserPaused)
+            {
+                throw new InvalidOperationException($"工单 #{taskId} 当前未处于休眠挂起状态（Status={task.Status}, WaitKind={task.WaitKind}）。");
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            Enum_TaskStatus restoredStatus = task.WaitResumeStatus is Enum_TaskStatus.Planning or Enum_TaskStatus.Running
+                ? task.WaitResumeStatus.Value
+                : Enum_TaskStatus.Running;
+            string normalizedReason = string.IsNullOrWhiteSpace(reason) ? "休眠恢复继续执行" : reason.Trim();
+
+            task.Status = restoredStatus;
+            ClearWaitingFields(task);
+            task.UpdatedAtUtc = now;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.RecordStageTransition(task.Id, task.Status, now, $"休眠恢复：{normalizedReason}");
+                _repository.AppendEvent(
+                    task.Id,
+                    Enum_EventKind.WaitingResumed,
+                    $"已从休眠挂起恢复为 {task.Status}：{normalizedReason}",
+                    normalizedReason);
+            });
+
+            updated = task;
+        }
+
+        _notifier.NotifyChanged($"task_user_resumed:{updated.Id}");
         return updated;
     }
 

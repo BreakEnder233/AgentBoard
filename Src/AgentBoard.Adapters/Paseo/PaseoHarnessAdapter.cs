@@ -35,6 +35,8 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         SupportsLiveProbe = true,
         SupportsConnectionConfig = false,
         SupportsDynamicModelSync = true,
+        SupportsInterruptWithoutArchive = true,
+        SupportsSessionResume = true,
         PromptProfile = HarnessPromptProfile.Paseo
     };
 

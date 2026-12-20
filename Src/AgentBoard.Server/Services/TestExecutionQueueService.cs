@@ -1057,6 +1057,73 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         return (cancelledQueued.Count + runningToCancel.Count, runningWaitTasks);
     }
 
+    /// <summary>
+    /// 全局/单仓休眠挂起时调用：优雅中止当前正在运行的托管测试进程并释放并发测试槽，
+    /// 标记对应测试运行为 Cancelled（备注“休眠挂起”）；绝不修改工单状态为 Failed，
+    /// 也不触碰工作区或 InPlaceBackup 备份，且绝不强杀正在执行中的合并验证外部租约（MergeVerify）。
+    /// </summary>
+    public Task<int> SuspendRunningTestsForHibernateAsync(CancellationToken cancellationToken = default)
+        => SuspendRunningTestsForHibernateAsync(reason: null, waitRunningTimeout: null, cancellationToken: cancellationToken);
+
+    public async Task<int> SuspendRunningTestsForHibernateAsync(
+        string? reason,
+        TimeSpan? waitRunningTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        string effectiveReason = string.IsNullOrWhiteSpace(reason)
+            ? "休眠挂起：已优雅中止运行中的托管测试并释放测试槽。"
+            : reason.Trim();
+        List<TestQueueEntry> runningToCancel = [];
+
+        lock (_syncRoot)
+        {
+            foreach (TestQueueEntry runningEntry in _running.Values)
+            {
+                if (runningEntry.IsExternalSlotLease)
+                {
+                    continue;
+                }
+
+                runningEntry.RequestCancellation(effectiveReason);
+                runningToCancel.Add(runningEntry);
+            }
+        }
+
+        if (runningToCancel.Count == 0)
+        {
+            return 0;
+        }
+
+        _notifier.NotifyChanged("test_queue_suspended_for_hibernate");
+
+        TimeSpan timeout = waitRunningTimeout ?? TimeSpan.FromSeconds(10);
+        Task waitAll = Task.WhenAll(runningToCancel.Select(e => (Task)e.CompletionTcs.Task));
+        try
+        {
+            if (timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            {
+                await waitAll.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await waitAll.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning(
+                "休眠挂起等待 {Count} 个运行中托管测试中止退出超时（>{TimeoutMs}ms），继续后续休眠流程。",
+                runningToCancel.Count,
+                timeout.TotalMilliseconds);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // 运行任务以取消状态收尾，属于预期行为。
+        }
+
+        return runningToCancel.Count;
+    }
+
     private int GetEffectiveMaxConcurrentTestRuns()
     {
         if ((_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsParallelTest) ||
@@ -1541,7 +1608,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     private bool PumpQueueUnderLock()
     {
         int limit = GetEffectiveMaxConcurrentTestRuns();
-        bool queuesPaused = _boardService.Runtime.QueuesPaused;
+        bool queuesPaused = _boardService.Runtime.QueuesPaused || _boardService.Runtime.HibernateActive;
         long? activeMergeTaskId = _boardService.Runtime.ActiveMergeTaskId;
         long? mergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
         bool hasExecutableMergeWork = _boardService.HasExecutableMergeWork();
@@ -1821,7 +1888,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         lock (_syncRoot)
         {
             int limit = GetEffectiveMaxConcurrentTestRuns();
-            bool queuesPaused = _boardService.Runtime.QueuesPaused;
+            bool queuesPaused = _boardService.Runtime.QueuesPaused || _boardService.Runtime.HibernateActive;
             long? latestMergeLockTaskId = _boardService.Runtime.MergeLockTaskId;
             if (latestMergeLockTaskId.HasValue && entry.TaskId == latestMergeLockTaskId.Value)
             {
@@ -2440,9 +2507,11 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     {
         DateTimeOffset yieldedAtUtc = DateTimeOffset.UtcNow;
         string previousSpanId;
-        string waitReason = _boardService.Runtime.QueuesPaused
-            ? $"热更新局部排空暂停（已完成 {nextStepIndex}/{totalSteps} 步，稍后自动恢复）"
-            : $"已让路给高优先合并队列（已完成 {nextStepIndex}/{totalSteps} 步，排空后自动续跑）";
+        string waitReason = _boardService.Runtime.HibernateActive
+            ? $"休眠挂起暂停（已完成 {nextStepIndex}/{totalSteps} 步，恢复后自动继续）"
+            : _boardService.Runtime.QueuesPaused
+                ? $"热更新局部排空暂停（已完成 {nextStepIndex}/{totalSteps} 步，稍后自动恢复）"
+                : $"已让路给高优先合并队列（已完成 {nextStepIndex}/{totalSteps} 步，排空后自动续跑）";
 
         entry.LogBuffer.AppendLine();
         entry.LogBuffer.AppendLine($"[Yield] {waitReason}");
