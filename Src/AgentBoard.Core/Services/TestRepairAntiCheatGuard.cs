@@ -597,6 +597,22 @@ public static partial class TestRepairAntiCheatGuard
 
                 switch (directive)
                 {
+                    case "ifdef":
+                    case "ifndef":
+                    {
+                        bool parentInactive = stack.Count > 0 && stack.Peek().CurrentInactive;
+                        if (parentInactive)
+                        {
+                            stack.Push(new PreprocessorFrame(ParentInactive: true, BranchAlreadyTaken: true, CurrentInactive: true));
+                            lines[i] = string.Empty;
+                        }
+                        else
+                        {
+                            stack.Push(new PreprocessorFrame(ParentInactive: false, BranchAlreadyTaken: false, CurrentInactive: false));
+                        }
+                        break;
+                    }
+
                     case "if":
                     {
                         bool parentInactive = stack.Count > 0 && stack.Peek().CurrentInactive;
@@ -619,6 +635,25 @@ public static partial class TestRepairAntiCheatGuard
                         else
                         {
                             stack.Push(new PreprocessorFrame(ParentInactive: false, BranchAlreadyTaken: false, CurrentInactive: false));
+                        }
+                        break;
+                    }
+
+                    case "elifdef":
+                    case "elifndef":
+                    {
+                        if (stack.Count > 0)
+                        {
+                            PreprocessorFrame prev = stack.Pop();
+                            if (prev.ParentInactive || prev.BranchAlreadyTaken)
+                            {
+                                stack.Push(new PreprocessorFrame(prev.ParentInactive, BranchAlreadyTaken: true, CurrentInactive: true));
+                                lines[i] = string.Empty;
+                            }
+                            else
+                            {
+                                stack.Push(new PreprocessorFrame(ParentInactive: false, BranchAlreadyTaken: false, CurrentInactive: false));
+                            }
                         }
                         break;
                     }
@@ -764,7 +799,7 @@ public static partial class TestRepairAntiCheatGuard
         return depth == 0;
     }
 
-    [GeneratedRegex(@"^\s*#\s*(if|elif|else|endif)\b(.*)$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^\s*#\s*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b(.*)$", RegexOptions.IgnoreCase)]
     private static partial Regex PreprocessorDirectiveRegex();
 
     private static int ComputeChangedLines(string baselineText, string candidateText)

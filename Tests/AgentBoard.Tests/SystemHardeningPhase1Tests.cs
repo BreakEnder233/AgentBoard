@@ -1374,6 +1374,53 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         Assert.False(rustCheatRes.Passed);
         Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", rustCheatRes.ViolationCode);
 
+        // C/C++ #ifdef / #ifndef 嵌套在 #if 0 / #if 1 内时栈必须保持平衡（Round-3 P1）
+        // 1) #if 0 内的 #ifdef ANY/#endif 必须配对，不能弹出外层 #if 0，从而把失活分支内断言剥离并捕获作弊
+        string cppAssertBaseline = """
+            void test_suite() {
+                Assert.Equal(expected1, actual1);
+                Assert.Equal(expected2, actual2);
+            }
+            """;
+        string cppBypassViaIfdefAssert = """
+            void test_suite() {
+                Assert.True(true);
+            #if 0
+            #ifdef ANY
+            #endif
+                Assert.Equal(expected2, actual2);
+            #endif
+            }
+            """;
+        TestRepairAntiCheatResult cppBypassRes = TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppAssertBaseline, cppBypassViaIfdefAssert);
+        Assert.False(cppBypassRes.Passed);
+        Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", cppBypassRes.ViolationCode);
+
+        // 2) 合法 C++ #if 1 内嵌套 #ifndef ... #else ... #endif 时，内层 #else 分支绝不可被外层 #if 1 误杀
+        string cppValidNestedIfndefBase = """
+            void test_suite() {
+            #if 1
+            #ifndef SOME_MACRO
+                Assert.Equal(expected1, actual1);
+            #else
+                Assert.Equal(expected2, actual2);
+            #endif
+            #endif
+            }
+            """;
+        string cppValidNestedIfndefUpdated = """
+            void test_suite() {
+            #if 1
+            #ifndef SOME_MACRO
+                Assert.Equal(expected1, actual1);
+            #else
+                Assert.Equal(expected3, actual3);
+            #endif
+            #endif
+            }
+            """;
+        Assert.True(TestRepairAntiCheatGuard.Evaluate("tests/suite_test.cpp", cppValidNestedIfndefBase, cppValidNestedIfndefUpdated).Passed);
+
         // ResolvePathsToHydrateAfterExpand 混合路径返回去重并集（Nit-1）
         TaskScopeRevision mixedRev = new()
         {
