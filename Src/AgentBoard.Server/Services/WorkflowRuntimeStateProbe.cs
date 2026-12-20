@@ -119,7 +119,7 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
             return true;
         }
 
-        return snapshot.CurrentStepKind is WorkflowStepKind.Verify or WorkflowStepKind.Deliver;
+        return snapshot.CurrentStepKind is WorkflowStepKind.Verify or WorkflowStepKind.Deliver or WorkflowStepKind.Publish;
     }
 
     public bool RequiresInPlaceWorkspace(TaskItem task)
@@ -230,10 +230,11 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
         return kind switch
         {
             WorkflowStepKind.Agent => workspace == WorkflowWorkspaceMode.Isolated,
-            WorkflowStepKind.Verify => verifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command,
+            WorkflowStepKind.Verify => verifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset,
             WorkflowStepKind.Deliver => deliverMode is WorkflowDeliverMode.Auto
                 or WorkflowDeliverMode.MergeQueue
                 or WorkflowDeliverMode.BranchOnly,
+            WorkflowStepKind.Publish => true,
             _ => false
         };
     }

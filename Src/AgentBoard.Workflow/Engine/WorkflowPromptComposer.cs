@@ -51,7 +51,9 @@ public sealed record ComposedWorkflowStepPrompt(
     string? RenderedSummary,
     string? RenderedWalkthroughPath,
     WorkflowTemplateContext TemplateContext,
-    string? RenderedCheckPreset = null);
+    string? RenderedCheckPreset = null,
+    string? RenderedTargetBranch = null,
+    string? RenderedRemoteBranch = null);
 
 /// <summary>
 /// 工作流步骤提示词与上下文组装器：
@@ -184,6 +186,79 @@ public static class WorkflowPromptComposer
         Dictionary<string, string> rootInputs = ResolveRootInputs(run, graph);
         WorkflowTemplateContext stepCtx = BuildInputsOnlyContext(graph, step, rootInputs);
         return RenderOptionalRoutingField(step.CheckPreset, stepCtx);
+    }
+
+    public static string? RenderTargetBranch(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (string.IsNullOrWhiteSpace(step.TargetBranch))
+        {
+            return null;
+        }
+
+        WorkflowTemplateContext stepCtx = BuildInputsOnlyContext(graph, step, ResolveRootInputs(run, graph));
+        return RenderOptionalRoutingField(step.TargetBranch, stepCtx);
+    }
+
+    public static string? RenderTargetBranchFromInputs(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        IReadOnlyDictionary<string, string>? providedInputs)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (string.IsNullOrWhiteSpace(step.TargetBranch))
+        {
+            return null;
+        }
+
+        WorkflowTemplateContext stepCtx = BuildInputsOnlyContext(graph, step, ResolveRootInputs(graph, providedInputs));
+        return RenderOptionalRoutingField(step.TargetBranch, stepCtx);
+    }
+
+    public static string? RenderRemoteBranch(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string? taskBranch = null,
+        long? taskId = null)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (string.IsNullOrWhiteSpace(step.RemoteBranch))
+        {
+            return string.IsNullOrWhiteSpace(taskBranch) ? null : taskBranch.Trim();
+        }
+
+        WorkflowTemplateContext stepCtx = BuildInputsOnlyContext(graph, step, ResolveRootInputs(run, graph));
+        WorkflowTemplateContext withTask = new()
+        {
+            RunId = run.RunId,
+            WorkflowId = graph.WorkflowId,
+            StepId = step.Id,
+            StepLocalId = step.LocalStepId,
+            TaskId = taskId ?? run.TaskId,
+            TaskBranch = taskBranch,
+            Inputs = stepCtx.Inputs
+        };
+        return RenderOptionalRoutingField(step.RemoteBranch, withTask);
+    }
+
+    public static WorkflowTemplateContext BuildInputsOnlyContextForStep(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        Dictionary<string, string> rootInputs)
+    {
+        return BuildInputsOnlyContext(graph, step, rootInputs);
     }
 
     /// <summary>
@@ -336,6 +411,8 @@ public static class WorkflowPromptComposer
         string? renderedFilter = step.Filter is not null ? WorkflowTemplateRenderer.Render(step.Filter, ctx) : null;
         string? renderedSummary = step.SummaryTemplate is not null ? WorkflowTemplateRenderer.Render(step.SummaryTemplate, ctx) : null;
         string? renderedWalkthroughPath = step.WalkthroughPath is not null ? WorkflowTemplateRenderer.Render(step.WalkthroughPath, ctx) : null;
+        string? renderedTargetBranch = RenderOptionalRoutingField(step.TargetBranch, ctx);
+        string? renderedRemoteBranch = RenderOptionalRoutingField(step.RemoteBranch, ctx);
 
         string title = string.IsNullOrWhiteSpace(step.Title) ? step.LocalStepId : step.Title;
         StringBuilder full = new();
@@ -454,7 +531,9 @@ public static class WorkflowPromptComposer
             renderedSummary,
             renderedWalkthroughPath,
             ctx,
-            renderedCheckPreset);
+            renderedCheckPreset,
+            renderedTargetBranch,
+            renderedRemoteBranch);
     }
 
     private static string FormatCheckItemForPrompt(CompiledWorkflowCheckItem check, WorkflowTemplateContext ctx)

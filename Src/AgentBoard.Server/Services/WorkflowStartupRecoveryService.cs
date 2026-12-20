@@ -166,7 +166,7 @@ public sealed class WorkflowStartupRecoveryService
                         break;
                     }
 
-                    if (currentStep.Kind is WorkflowStepKind.Verify or WorkflowStepKind.Deliver)
+                    if (currentStep.Kind is WorkflowStepKind.Verify or WorkflowStepKind.Deliver or WorkflowStepKind.Publish)
                     {
                         RequeueInterruptedStep(taskId, run, currentExec, graph, rotateToken: true,
                             $"启动恢复发现服务端步骤 '{currentStep.Id}' 因服务重启中断，已无损退回排队等待重入驱动。");

@@ -1,0 +1,123 @@
+schemaVersion: 1
+id: direct-feature
+name: 常规功能直通开发流
+description: 常规功能与玩法直通开发流：轻量只读调研（lite，可按需跳过）→ 隔离实现（flash）→ 托管测试与独立代码审查闭环 → 直接交付，无冗余人工等待节点。
+kind: workflow
+entry: explore
+maxTotalSteps: 50
+inputs:
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 托管测试验证预设（default / affected / fast）
+  exploreModel:
+    type: string
+    required: false
+    default: lite
+    description: 轻量只读调研模型档位（默认 lite）
+  implementModel:
+    type: string
+    required: false
+    default: flash
+    description: 隔离编码与修复模型档位（默认 flash）
+  reviewModel:
+    type: string
+    required: false
+    default: flash
+    description: 独立代码审查模型档位（默认 flash）
+  skipExplore:
+    type: boolean
+    required: false
+    default: "false"
+    description: 若需求与改动锚点已明确，设为 true 可无副作用跳过只读调研直达实现
+  targetBranch:
+    type: string
+    required: false
+    default: ""
+    description: 可选覆盖交付目标分支（留空默认交付到工单/仓库基线分支）
+steps:
+  - id: explore
+    title: 轻量只读调研与锚点定位
+    kind: agent
+    workspace: read_only
+    session: reuse
+    model: "{{inputs.exploreModel}}"
+    when: "{{inputs.skipExplore}} != 'true'"
+    evidenceKind: artifact
+    prompt: |
+      请以只读模式快速定位本功能的涉及文件、接口边界与受影响测试（严禁修改仓库代码文件）。
+      工单：#{{task.id}} {{task.title}}
+      需求说明：
+      {{task.description}}
+
+      请将精简调研笔记与关键代码锚点写入 `research.md`，供下一步隔离实现直接使用。
+    outputs:
+      - path: research.md
+        required: false
+        role: research
+        description: 轻量调研笔记与改动锚点
+    next: implement
+
+  - id: implement
+    title: 隔离工作区功能实现
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.implementModel}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 编码完成后必须执行 git commit 保持工作区干净
+        - kind: has_changes
+          description: 隔离分支相对基线分支必须存在有效代码改动
+    prompt: |
+      已进入隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）。
+      调研摘要：{{steps.explore.summary}}
+      工单：#{{task.id}} {{task.title}}
+      需求说明：
+      {{task.description}}
+
+      请严格遵守批准修改范围完成功能实现与单元测试补充，完成后执行 git add / git commit 保持工作区干净。
+    next: verify_and_review
+
+  - id: verify_and_review
+    title: 托管测试与独立代码审查闭环
+    kind: subflow
+    uses: builtin:code-verify-review-loop
+    with:
+      verifyPreset: "{{inputs.verifyPreset}}"
+      fixModel: "{{inputs.implementModel}}"
+      reviewModel: "{{inputs.reviewModel}}"
+    exits:
+      passed: deliver
+      escalated: $escalate
+
+  - id: deliver
+    title: 直接合入交付
+    kind: deliver
+    mode: auto
+    targetBranch: "{{inputs.targetBranch}}"
+    summaryTemplate: "工作流 {{run.workflowId}} 已完成功能实现、托管测试与独立代码审查并交付。"
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onMergeFail: fix_merge_conflict
+
+  - id: fix_merge_conflict
+    title: 修复合并冲突并重验
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.implementModel}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 解决冲突后必须完成 git commit 保持工作区干净
+    prompt: |
+      合并交付失败（原因：{{steps.deliver.error}} / {{steps.deliver.summary}}）。
+      请在隔离工作区内解决冲突或回归问题并 git commit 保持工作区干净，完成后将强制重新执行托管测试与独立代码审查。
+    next: verify_and_review

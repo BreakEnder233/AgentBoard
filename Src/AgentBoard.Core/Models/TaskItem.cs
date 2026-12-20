@@ -28,6 +28,7 @@ public sealed class TaskItem
     public List<string> SessionIds { get; set; } = [];
     public List<TaskSessionRecord> SessionRecords { get; set; } = [];
     public string? BranchName { get; set; }
+    public string? BaseBranchOverride { get; set; }
     public string? WorktreePath { get; set; }
     public string? PlanSummary { get; set; }
     public string? PlanDocPath { get; set; }

@@ -21,6 +21,11 @@ inputs:
     required: false
     default: ""
     description: 可选 dotnet test 过滤表达式
+  fixModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选修复步骤模型或档位（如 flash / pro；留空继承工单默认模型）
 exits:
   - passed
   - escalated
@@ -43,7 +48,13 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    model: "{{inputs.fixModel}}"
     evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 修复完成后必须执行 git commit 保持隔离工作区干净
     prompt: |
       第 {{steps.run_tests.globalAttempt}} 次托管构建/测试未通过，请分析以下失败摘要并定位根因：
       {{steps.run_tests.summary}}

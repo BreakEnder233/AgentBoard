@@ -126,6 +126,15 @@ public sealed class BoardProjectConfig
     public string DataDirectory { get; set; } = BoardCoreConsts.DEFAULT_DATA_RELATIVE_DIR;
     public string DefaultAdapter { get; set; } = BoardCoreConsts.DEFAULT_ADAPTER_NAME;
     public string DefaultModel { get; set; } = BoardCoreConsts.DEFAULT_MODEL_NAME;
+    public string? DefaultWorkflowId { get; set; }
+    private Dictionary<string, string>? _defaultWorkflowInputs;
+    public Dictionary<string, string>? DefaultWorkflowInputs
+    {
+        get => _defaultWorkflowInputs;
+        set => _defaultWorkflowInputs = value is { Count: > 0 }
+            ? new Dictionary<string, string>(value, StringComparer.Ordinal)
+            : null;
+    }
     [JsonIgnore]
     public UserModelTiersConfig UserModelTiers { get; set; } = new();
     public string DefaultTestTarget { get; set; } = string.Empty;

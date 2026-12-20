@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Workflow.Dsl;
 
@@ -127,17 +128,43 @@ public static partial class WorkflowValidator
                             step.Id));
                     }
 
-                    if (step.OutgoingEdges.Count != 1 || step.OutgoingEdges[0].Kind != WorkflowEdgeKind.Next)
+                    bool hasWhen = !string.IsNullOrWhiteSpace(step.When);
+                    bool validAgentEdges = hasWhen
+                        ? step.OutgoingEdges.Count == 2
+                            && step.OutgoingEdges.Count(e => e.Kind == WorkflowEdgeKind.Next) == 1
+                            && step.OutgoingEdges.Count(e => e.Kind == WorkflowEdgeKind.Skip) == 1
+                            && step.OutgoingEdges.All(e => string.Equals(e.ToStepId, step.Next, StringComparison.Ordinal))
+                        : step.OutgoingEdges.Count == 1
+                            && step.OutgoingEdges[0].Kind == WorkflowEdgeKind.Next;
+                    if (!validAgentEdges)
                     {
                         diagnostics.Add(new WorkflowDiagnostic(
                             "AGENT_SINGLE_NEXT_ONLY",
-                            $"agent 步骤 '{step.Id}' 仅允许单条 next 出边。",
+                            hasWhen
+                                ? $"带 when 条件的 agent 步骤 '{step.Id}' 仅允许单条 next 出边与同目标 skip 出边。"
+                                : $"agent 步骤 '{step.Id}' 仅允许单条 next 出边。",
                             step.Id));
                     }
 
                     if (step.ExitConditions is not null)
                     {
                         ValidateExitConditions(step, step.ExitConditions, stepMap, diagnostics);
+                    }
+                    break;
+
+                case WorkflowStepKind.Approval:
+                    if (!string.IsNullOrWhiteSpace(step.When))
+                    {
+                        bool hasSkipToApprove = step.OutgoingEdges.Any(e =>
+                            e.Kind == WorkflowEdgeKind.Skip
+                            && string.Equals(e.ToStepId, step.OnApprove, StringComparison.Ordinal));
+                        if (!hasSkipToApprove)
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "APPROVAL_SKIP_EDGE_MISSING",
+                                $"带 when 条件的 approval 步骤 '{step.Id}' 缺少指向 onApprove 的显式 skip 出边。",
+                                step.Id));
+                        }
                     }
                     break;
 
@@ -163,7 +190,57 @@ public static partial class WorkflowValidator
                             $"deliver 步骤 '{step.Id}' 必须声明 mode。",
                             step.Id));
                     }
+                    ValidateStepBranchConfig(graph, step, step.TargetBranch, "targetBranch", allowTaskVariables: false, diagnostics);
+                    ValidateStepBranchConfig(graph, step, step.RemoteBranch, "remoteBranch", allowTaskVariables: true, diagnostics);
                     break;
+
+                case WorkflowStepKind.Publish:
+                    if (!step.PublishMode.HasValue)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "PUBLISH_MODE_REQUIRED",
+                            $"publish 步骤 '{step.Id}' 必须声明 mode（push_branch | merge_branch）。",
+                            step.Id));
+                    }
+                    if (step.PublishMode == WorkflowPublishMode.MergeBranch && string.IsNullOrWhiteSpace(step.TargetBranch))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "PUBLISH_TARGET_BRANCH_REQUIRED",
+                            $"publish(mode: merge_branch) 步骤 '{step.Id}' 必须声明 targetBranch。",
+                            step.Id));
+                    }
+                    if (string.IsNullOrWhiteSpace(step.OnPass))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "PUBLISH_ON_PASS_REQUIRED",
+                            $"publish 步骤 '{step.Id}' 必须声明 onPass。",
+                            step.Id));
+                    }
+                    if (string.IsNullOrWhiteSpace(step.OnFail))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "PUBLISH_ON_FAIL_REQUIRED",
+                            $"publish 步骤 '{step.Id}' 必须声明 onFail。",
+                            step.Id));
+                    }
+                    ValidateStepBranchConfig(graph, step, step.TargetBranch, "targetBranch", allowTaskVariables: false, diagnostics);
+                    ValidateStepBranchConfig(graph, step, step.RemoteBranch, "remoteBranch", allowTaskVariables: true, diagnostics);
+                    break;
+            }
+
+            if (step.When is not null)
+            {
+                if (step.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Approval))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "WHEN_STEP_KIND_FORBIDDEN",
+                        $"步骤 '{step.Id}'（类型 {step.Kind}）严禁声明 when 条件跳过（仅允许 agent 与 approval 步骤，严禁绕过 verify/deliver/publish 门禁）。",
+                        step.Id));
+                }
+                else
+                {
+                    ValidateStepWhenConfig(graph, step, diagnostics);
+                }
             }
 
             if (step.Kind != WorkflowStepKind.Agent && step.ExitConditions is not null)
@@ -607,6 +684,13 @@ public static partial class WorkflowValidator
                         $"decision 步骤 '{step.Id}' 存在非法入边：来自步骤 '{source.Id}'（类型 {source.Kind}，evidenceKind={source.EvidenceKind}）。decision 全部入边须来自 verify 或 agent(evidenceKind: review)。",
                         step.Id));
                 }
+                else if (source.OutgoingEdges.Any(e => e.Kind == WorkflowEdgeKind.Skip && string.Equals(e.ToStepId, step.Id, StringComparison.Ordinal)))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "DECISION_SKIPPABLE_PREDECESSOR_FORBIDDEN",
+                        $"decision 步骤 '{step.Id}' 的前驱步骤 '{source.Id}' 配置了 when 条件跳过，跳过后无法提供审查证据，禁止直连 decision。",
+                        step.Id));
+                }
             }
         }
     }
@@ -755,8 +839,9 @@ public static partial class WorkflowValidator
             && s.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset;
 
         static bool IsCodeDeliverStep(CompiledWorkflowStep s) =>
-            s.Kind == WorkflowStepKind.Deliver
-            && s.DeliverMode is WorkflowDeliverMode.Auto or WorkflowDeliverMode.MergeQueue or WorkflowDeliverMode.BranchOnly;
+            (s.Kind == WorkflowStepKind.Deliver
+                && s.DeliverMode is WorkflowDeliverMode.Auto or WorkflowDeliverMode.MergeQueue or WorkflowDeliverMode.BranchOnly)
+            || s.Kind == WorkflowStepKind.Publish;
 
         // If the graph has no code-delivery deliver steps, nothing to violate
         if (!graph.Steps.Any(IsCodeDeliverStep))
@@ -1069,6 +1154,151 @@ public static partial class WorkflowValidator
                     $"步骤 '{step.Id}' 的 model '{trimmed}' 格式非法（禁止空白、控制字符、非法路径或命令行开关前缀）。",
                     step.Id));
             }
+        }
+    }
+
+    private static void ValidateStepWhenConfig(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(step.When))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_WHEN_EXPRESSION",
+                $"步骤 '{step.Id}' 的 when 表达式不能为空白。",
+                step.Id));
+            return;
+        }
+
+        string trimmed = step.When.Trim();
+        foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmed))
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNCLOSED",
+                    $"步骤 '{step.Id}' 的 when 表达式存在未闭合的模板占位符。",
+                    step.Id));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_EMPTY",
+                    $"步骤 '{step.Id}' 的 when 表达式存在空的模板占位符。",
+                    step.Id));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "WHEN_STEP_TEMPLATE_FORBIDDEN",
+                    $"步骤 '{step.Id}' 的 when 表达式严禁引用 '{{{{{token.Expression}}}}}'。",
+                    step.Id));
+                continue;
+            }
+
+            if (!token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "WHEN_TEMPLATE_UNSUPPORTED_VARIABLE",
+                    $"步骤 '{step.Id}' 的 when 表达式仅允许 '{{{{inputs.*}}}}' 变量，不支持 '{{{{{token.Expression}}}}}'。",
+                    step.Id));
+                continue;
+            }
+
+            string inputKey = token.Expression["inputs.".Length..];
+            if (HasTransitiveStepReferenceInSubflowInputs(graph, step, inputKey))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "WHEN_STEP_TEMPLATE_FORBIDDEN",
+                    $"步骤 '{step.Id}' 的 when 表达式引用的输入参数 'inputs.{inputKey}' 经子流程 with 间接绑定了 '{{{{steps.*}}}}'，禁止动态输出绕过条件门禁。",
+                    step.Id));
+            }
+        }
+    }
+
+    private static void ValidateStepBranchConfig(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string? rawBranch,
+        string fieldName,
+        bool allowTaskVariables,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(rawBranch))
+        {
+            return;
+        }
+
+        string trimmed = rawBranch.Trim();
+        if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
+        {
+            foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmed))
+            {
+                if (!token.IsClosed)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNCLOSED",
+                        $"步骤 '{step.Id}' 的 {fieldName} 存在未闭合的模板占位符。",
+                        step.Id));
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(token.Expression))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_EMPTY",
+                        $"步骤 '{step.Id}' 的 {fieldName} 存在空的模板占位符。",
+                        step.Id));
+                    continue;
+                }
+
+                if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "BRANCH_STEP_TEMPLATE_FORBIDDEN",
+                        $"步骤 '{step.Id}' 的 {fieldName} 严禁引用 '{{{{{token.Expression}}}}}'。",
+                        step.Id));
+                    continue;
+                }
+
+                if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+                {
+                    string inputKey = token.Expression["inputs.".Length..];
+                    if (HasTransitiveStepReferenceInSubflowInputs(graph, step, inputKey))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "BRANCH_STEP_TEMPLATE_FORBIDDEN",
+                            $"步骤 '{step.Id}' 的 {fieldName} 引用的输入参数 'inputs.{inputKey}' 经子流程 with 间接绑定了 '{{{{steps.*}}}}'，禁止动态输出劫持分支。",
+                            step.Id));
+                    }
+                    continue;
+                }
+
+                if (allowTaskVariables && token.Expression is "task.branch" or "task.id")
+                {
+                    continue;
+                }
+
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "BRANCH_TEMPLATE_UNSUPPORTED_VARIABLE",
+                    $"步骤 '{step.Id}' 的 {fieldName} 不支持变量 '{{{{{token.Expression}}}}}'。",
+                    step.Id));
+            }
+
+            return;
+        }
+
+        if (!VcsBranchRefValidator.IsValidBranchName(trimmed, out string? refError))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_BRANCH_REF",
+                $"步骤 '{step.Id}' 的 {fieldName} '{trimmed}' 格式非法：{refError}",
+                step.Id));
         }
     }
 

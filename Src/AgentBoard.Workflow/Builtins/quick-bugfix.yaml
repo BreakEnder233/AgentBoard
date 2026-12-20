@@ -21,12 +21,23 @@ inputs:
     required: false
     default: ""
     description: 可选测试过滤表达式
+  fixModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选复现与修复模型或档位（如 flash / lite；留空继承工单默认模型）
+  reviewModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选快速自审模型或档位（如 flash / pro；留空继承工单默认模型）
 steps:
   - id: reproduce
     title: 轻量复现与根因定位
     kind: agent
     workspace: isolated
     session: reuse
+    model: "{{inputs.fixModel}}"
     evidenceKind: artifact
     prompt: |
       你正在执行轻量缺陷修复流程（工单：#{{task.id}} {{task.title}}）。
@@ -46,6 +57,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    model: "{{inputs.fixModel}}"
     evidenceKind: code
     prompt: |
       基于复现与根因结论（{{steps.reproduce.summary}}），请在隔离工作区内完成最小必要修改并补充或更新对应回归测试。
@@ -62,6 +74,7 @@ steps:
       verifyPreset: "{{inputs.verifyPreset}}"
       testTarget: "{{inputs.testTarget}}"
       filter: "{{inputs.filter}}"
+      fixModel: "{{inputs.fixModel}}"
     exits:
       passed: self_review
       escalated: $escalate
@@ -71,6 +84,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    model: "{{inputs.reviewModel}}"
     evidenceKind: review
     governanceBridge: record_review
     prompt: |
@@ -92,6 +106,7 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    model: "{{inputs.fixModel}}"
     evidenceKind: code
     prompt: |
       合并交付失败（原因：{{steps.deliver.error}} / {{steps.deliver.summary}}）。

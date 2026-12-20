@@ -82,7 +82,122 @@ public sealed class TaskDeliveryGateService
     }
 
     /// <summary>
-    /// 启动 task_bound 工作流前的治理策略兼容性预检，提前暴露会导致交付必败的策略冲突。
+    /// 判断指定 approval 节点是否为“交付前人工审批”（位于代码实现/验证之后、直达代码交付且其 onApprove 路径不再经过新的代码编写步骤），
+    /// 以区别于位于实现之前的“方案审批”（如 approve_plan -> implement）。
+    /// </summary>
+    public static bool IsPreDeliveryHumanApprovalStep(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep approvalStep)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(approvalStep);
+
+        if (approvalStep.Kind != WorkflowStepKind.Approval || string.IsNullOrWhiteSpace(approvalStep.OnApprove))
+        {
+            return false;
+        }
+
+        Dictionary<string, CompiledWorkflowStep> stepMap = graph.Steps.ToDictionary(s => s.Id, StringComparer.Ordinal);
+        static bool IsCodeDeliverStep(CompiledWorkflowStep s) =>
+            s.Kind == WorkflowStepKind.Deliver
+            && s.DeliverMode is WorkflowDeliverMode.Auto or WorkflowDeliverMode.MergeQueue or WorkflowDeliverMode.BranchOnly;
+        static bool IsCodeWritingStep(CompiledWorkflowStep s) =>
+            s.Kind == WorkflowStepKind.Agent
+            && (s.Workspace == WorkflowWorkspaceMode.Isolated || s.EvidenceKind == WorkflowEvidenceKind.Code);
+        static bool IsCodeProducingOrVerifyStep(CompiledWorkflowStep s) =>
+            IsCodeWritingStep(s)
+            || (s.Kind == WorkflowStepKind.Verify
+                && s.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset)
+            || s.Kind == WorkflowStepKind.Publish;
+
+        // 1) 从 onApprove 出发，必须存在不经过新代码编写步骤即到达代码交付 deliver 的路径（排除实现前的方案审批）。
+        bool reachesCodeDeliverWithoutCodeWrite = false;
+        HashSet<string> forwardVisited = new(StringComparer.Ordinal);
+        Queue<string> forwardQueue = new();
+        if (stepMap.TryGetValue(approvalStep.OnApprove, out CompiledWorkflowStep? approveStart)
+            && !IsCodeWritingStep(approveStart))
+        {
+            forwardVisited.Add(approveStart.Id);
+            forwardQueue.Enqueue(approveStart.Id);
+        }
+
+        while (forwardQueue.Count > 0)
+        {
+            CompiledWorkflowStep cur = stepMap[forwardQueue.Dequeue()];
+            if (IsCodeDeliverStep(cur))
+            {
+                reachesCodeDeliverWithoutCodeWrite = true;
+                break;
+            }
+
+            foreach (CompiledWorkflowEdge edge in cur.OutgoingEdges)
+            {
+                if (edge.IsLoopEdge || edge.Kind is WorkflowEdgeKind.OnReject or WorkflowEdgeKind.OnFail or WorkflowEdgeKind.OnMergeFail)
+                {
+                    continue;
+                }
+
+                if (!stepMap.TryGetValue(edge.ToStepId, out CompiledWorkflowStep? next))
+                {
+                    continue;
+                }
+
+                if (IsCodeWritingStep(next))
+                {
+                    continue;
+                }
+
+                if (forwardVisited.Add(next.Id))
+                {
+                    forwardQueue.Enqueue(next.Id);
+                }
+            }
+        }
+
+        if (!reachesCodeDeliverWithoutCodeWrite)
+        {
+            return false;
+        }
+
+        // 2) 若工作流包含代码编写/验证/发布节点，该审批节点必须能由其中至少一个节点到达（确保其位于实现/验证之后）。
+        List<CompiledWorkflowStep> codeProducers = graph.Steps.Where(IsCodeProducingOrVerifyStep).ToList();
+        if (codeProducers.Count == 0)
+        {
+            return true;
+        }
+
+        HashSet<string> reachedFromCode = new(StringComparer.Ordinal);
+        Queue<string> q = new();
+        foreach (CompiledWorkflowStep producer in codeProducers)
+        {
+            if (reachedFromCode.Add(producer.Id))
+            {
+                q.Enqueue(producer.Id);
+            }
+        }
+
+        while (q.Count > 0)
+        {
+            CompiledWorkflowStep cur = stepMap[q.Dequeue()];
+            foreach (CompiledWorkflowEdge edge in cur.OutgoingEdges)
+            {
+                if (string.Equals(edge.ToStepId, approvalStep.Id, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                if (stepMap.ContainsKey(edge.ToStepId) && reachedFromCode.Add(edge.ToStepId))
+                {
+                    q.Enqueue(edge.ToStepId);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 启动 task_bound 工作流前的治理策略与 VCS 能力兼容性预检，提前暴露会导致交付必败的策略/分支能力冲突。
     /// </summary>
     public IReadOnlyList<WorkflowDiagnostic> ValidateWorkflowGovernanceCompatibility(
         TaskDetailSnapshot detail,
@@ -93,6 +208,109 @@ public sealed class TaskDeliveryGateService
 
         List<WorkflowDiagnostic> diagnostics = [];
         TaskItem task = detail.Task;
+        VcsCapabilities capabilities = _vcsProvider.Capabilities;
+
+        Dictionary<string, string> effectiveInputs = task.WorkflowInputs is { Count: > 0 }
+            ? new Dictionary<string, string>(task.WorkflowInputs, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        if (graph.Inputs.ContainsKey("verifyPreset")
+            && !effectiveInputs.ContainsKey("verifyPreset")
+            && !string.IsNullOrWhiteSpace(task.VerifyPreset))
+        {
+            effectiveInputs["verifyPreset"] = task.VerifyPreset.Trim();
+        }
+
+        bool IsStepActiveForInputs(CompiledWorkflowStep s) =>
+            WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, s, effectiveInputs);
+
+        // 1) VCS 分支与多分支能力预检
+        if (!string.IsNullOrWhiteSpace(task.BaseBranchOverride) && !capabilities.SupportsBranch)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                $"当前仓库 VCS（{capabilities.VcsKind}）不支持自定义工单基线分支 BaseBranchOverride='{task.BaseBranchOverride}'。"));
+        }
+
+        string taskForkBranch = string.IsNullOrWhiteSpace(task.BaseBranchOverride)
+            ? _boardService.Config.BaseBranch
+            : task.BaseBranchOverride.Trim();
+
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            if (step.Kind == WorkflowStepKind.Publish)
+            {
+                if (step.PublishMode == WorkflowPublishMode.PushBranch)
+                {
+                    if (!capabilities.SupportsRemoteBranchPush)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                            $"当前仓库 VCS（{capabilities.VcsKind} / {capabilities.EffectiveIsolationMode}）不支持 publish(mode: push_branch) 远端分支推送（步骤 '{step.Id}'）。",
+                            step.Id));
+                    }
+                }
+                else if (step.PublishMode == WorkflowPublishMode.MergeBranch)
+                {
+                    if (!capabilities.SupportsMultiBranchMerge)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                            $"当前仓库 VCS（{capabilities.VcsKind} / {capabilities.EffectiveIsolationMode}）不支持 publish(mode: merge_branch) 多分支前向合入（仅 Git Worktree 隔离模式支持，InPlaceBackup/SVN/Directory 不可用，步骤 '{step.Id}'）。",
+                            step.Id));
+                    }
+
+                    string? renderedTarget = WorkflowPromptComposer.RenderTargetBranchFromInputs(graph, step, effectiveInputs);
+                    string? refErr = null;
+                    if (string.IsNullOrWhiteSpace(renderedTarget)
+                        || !VcsBranchRefValidator.IsValidBranchName(renderedTarget, out refErr))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "INVALID_TARGET_BRANCH",
+                            $"publish(mode: merge_branch) 步骤 '{step.Id}' 的 targetBranch '{renderedTarget}' 非法：{refErr ?? "不能为空"}",
+                            step.Id));
+                    }
+                }
+            }
+            else if (step.Kind == WorkflowStepKind.Deliver)
+            {
+                string? renderedTarget = WorkflowPromptComposer.RenderTargetBranchFromInputs(graph, step, effectiveInputs);
+                if (!string.IsNullOrWhiteSpace(renderedTarget))
+                {
+                    if (!VcsBranchRefValidator.IsValidBranchName(renderedTarget, out string? refErr))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "INVALID_TARGET_BRANCH",
+                            $"deliver 步骤 '{step.Id}' 的 targetBranch '{renderedTarget}' 非法：{refErr}",
+                            step.Id));
+                    }
+                    else if (!capabilities.SupportsBranch)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                            $"当前仓库 VCS（{capabilities.VcsKind}）不支持 deliver.targetBranch='{renderedTarget}'（步骤 '{step.Id}'）。",
+                            step.Id));
+                    }
+                    else if (!string.Equals(renderedTarget, taskForkBranch, StringComparison.Ordinal)
+                        && !capabilities.SupportsMultiBranchMerge)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                            $"当前仓库 VCS（{capabilities.VcsKind} / {capabilities.EffectiveIsolationMode}）不支持跨分支交付到 targetBranch='{renderedTarget}'（源基线 '{taskForkBranch}'，步骤 '{step.Id}'）。",
+                            step.Id));
+                    }
+                }
+
+                if (step.PushBranch && !capabilities.SupportsRemoteBranchPush)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                        $"当前仓库 VCS（{capabilities.VcsKind}）不支持 deliver.pushBranch=true 远端分支推送（步骤 '{step.Id}'）。",
+                        step.Id));
+                }
+            }
+        }
+
+        // 2) 治理策略兼容性预检
         bool hasCodeDeliver = graph.Steps.Any(s =>
             s.Kind == WorkflowStepKind.Deliver
             && s.DeliverMode is WorkflowDeliverMode.Auto or WorkflowDeliverMode.MergeQueue or WorkflowDeliverMode.BranchOnly);
@@ -103,22 +321,31 @@ public sealed class TaskDeliveryGateService
             {
                 bool hasReviewBridge = graph.Steps.Any(s =>
                     s.Kind == WorkflowStepKind.Agent
-                    && s.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit);
+                    && s.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit
+                    && IsStepActiveForInputs(s));
                 if (!hasReviewBridge)
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "WORKFLOW_GOVERNANCE_REVIEW_BRIDGE_MISSING",
-                        $"仓库评审策略为 Agent，但工作流 '{graph.WorkflowId}' 包含代码交付节点却缺少 governanceBridge=record_review/record_parent_audit 步骤。"));
+                        $"仓库评审策略为 Agent，但工作流 '{graph.WorkflowId}' 包含代码交付节点却缺少激活的 governanceBridge=record_review/record_parent_audit 步骤。"));
                 }
             }
             else if (_boardService.Config.ReviewPolicy == Enum_ReviewPolicy.RequiredHuman)
             {
-                bool hasHumanApproval = graph.Steps.Any(s => s.Kind == WorkflowStepKind.Approval);
-                if (!hasHumanApproval)
+                bool hasPreDeliveryHumanApproval = graph.Steps.Any(s =>
+                    s.Kind == WorkflowStepKind.Approval
+                    && IsStepActiveForInputs(s)
+                    && IsPreDeliveryHumanApprovalStep(graph, s));
+                if (!hasPreDeliveryHumanApproval)
                 {
+                    bool hasPlanOnlyApproval = graph.Steps.Any(s =>
+                        s.Kind == WorkflowStepKind.Approval && IsStepActiveForInputs(s));
+                    string msg = hasPlanOnlyApproval
+                        ? $"仓库评审策略为 RequiredHuman，工作流 '{graph.WorkflowId}' 虽包含方案审批节点，但缺少位于编码实现与验证之后的交付前人工审批（approval）节点。"
+                        : $"仓库评审策略为 RequiredHuman，但工作流 '{graph.WorkflowId}' 包含代码交付节点却缺少交付前人工审批（approval）节点。";
                     diagnostics.Add(new WorkflowDiagnostic(
                         "WORKFLOW_GOVERNANCE_HUMAN_REVIEW_REQUIRED",
-                        $"仓库评审策略为 RequiredHuman，但工作流 '{graph.WorkflowId}' 包含代码交付节点却缺少人工审批（approval）节点。"));
+                        msg));
                 }
             }
 
@@ -141,13 +368,14 @@ public sealed class TaskDeliveryGateService
             {
                 bool canDeclareAndApproveScopes =
                     graph.Steps.Any(s => s.Kind == WorkflowStepKind.Agent
-                        && s.GovernanceBridge is WorkflowGovernanceBridge.SubmitPlan or WorkflowGovernanceBridge.UpdatePlan)
-                    && graph.Steps.Any(s => s.Kind == WorkflowStepKind.Approval);
+                        && s.GovernanceBridge is WorkflowGovernanceBridge.SubmitPlan or WorkflowGovernanceBridge.UpdatePlan
+                        && IsStepActiveForInputs(s))
+                    && graph.Steps.Any(s => s.Kind == WorkflowStepKind.Approval && IsStepActiveForInputs(s));
                 if (!canDeclareAndApproveScopes)
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "WORKFLOW_GOVERNANCE_SCOPE_REQUIRED",
-                        $"仓库已开启 RequireScope，工单 #{task.Id} 未声明 AllowedScopes 且工作流 '{graph.WorkflowId}' 缺少方案提交与审批授权节点。"));
+                        $"仓库已开启 RequireScope，工单 #{task.Id} 未声明 AllowedScopes 且工作流 '{graph.WorkflowId}' 缺少激活的方案提交与审批授权节点。"));
                 }
             }
         }
@@ -157,12 +385,14 @@ public sealed class TaskDeliveryGateService
             && graph.Steps.Any(s => s.Kind == WorkflowStepKind.Deliver))
         {
             bool hasParentAuditBridge = graph.Steps.Any(s =>
-                s.Kind == WorkflowStepKind.Agent && s.GovernanceBridge == WorkflowGovernanceBridge.RecordParentAudit);
+                s.Kind == WorkflowStepKind.Agent
+                && s.GovernanceBridge == WorkflowGovernanceBridge.RecordParentAudit
+                && IsStepActiveForInputs(s));
             if (!hasParentAuditBridge)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "WORKFLOW_GOVERNANCE_PARENT_AUDIT_MISSING",
-                    $"仓库已开启 RequireParentAuditRound 且工单 #{task.Id} 存在有效子单，但工作流 '{graph.WorkflowId}' 缺少 governanceBridge=record_parent_audit 步骤。"));
+                    $"仓库已开启 RequireParentAuditRound 且工单 #{task.Id} 存在有效子单，但工作流 '{graph.WorkflowId}' 缺少激活的 governanceBridge=record_parent_audit 步骤。"));
             }
         }
 

@@ -754,6 +754,8 @@ public sealed class BoardMcpToolDispatcher
             Model = McpJsonArgReader.GetString(args, "model"),
             UseDefaultModel = McpJsonArgReader.GetBool(args, "useDefaultModel") ?? false,
             VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
+            BaseBranchOverride = McpJsonArgReader.GetString(args, "baseBranchOverride"),
+            ClearBaseBranchOverride = McpJsonArgReader.GetBool(args, "clearBaseBranchOverride") ?? false,
             DependencyIds = McpJsonArgReader.HasProperty(args, "dependencyIds") ? McpJsonArgReader.GetLongList(args, "dependencyIds") : null,
             TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
             AttachmentIds = McpJsonArgReader.HasProperty(args, "attachmentIds") ? McpJsonArgReader.GetStringList(args, "attachmentIds") : null,
@@ -776,6 +778,7 @@ public sealed class BoardMcpToolDispatcher
             updated.WorkflowId,
             updated.WorkflowInputs,
             updated.WorkflowRunId,
+            updated.BaseBranchOverride,
             updated.Priority,
             updated.AdapterName,
             updated.Model,
@@ -815,6 +818,8 @@ public sealed class BoardMcpToolDispatcher
             Model = McpJsonArgReader.GetString(args, "model"),
             UseDefaultModel = McpJsonArgReader.GetBool(args, "useDefaultModel") ?? false,
             VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
+            BaseBranchOverride = McpJsonArgReader.GetString(args, "baseBranchOverride"),
+            ClearBaseBranchOverride = McpJsonArgReader.GetBool(args, "clearBaseBranchOverride") ?? false,
             ParentTaskId = McpJsonArgReader.GetLong(args, "parentTaskId"),
             ClearParentTaskId = McpJsonArgReader.GetBool(args, "clearParentTaskId") ?? false,
             TagIds = McpJsonArgReader.HasProperty(args, "tagIds") ? McpJsonArgReader.GetLongList(args, "tagIds") : null,
@@ -885,7 +890,8 @@ public sealed class BoardMcpToolDispatcher
             PublishImmediately = McpJsonArgReader.GetBool(args, "publishImmediately") ?? false,
             AdapterName = McpJsonArgReader.GetString(args, "adapterName"),
             Model = McpJsonArgReader.GetString(args, "model"),
-            VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset")
+            VerifyPreset = McpJsonArgReader.GetString(args, "verifyPreset"),
+            BaseBranchOverride = McpJsonArgReader.GetString(args, "baseBranchOverride")
         };
 
         TaskItem created = _boardService.CreateTask(request);
@@ -899,6 +905,7 @@ public sealed class BoardMcpToolDispatcher
             created.WorkflowId,
             created.WorkflowInputs,
             created.WorkflowRunId,
+            created.BaseBranchOverride,
             created.AutoMerge,
             created.RequireWalkthrough,
             storageDirPath = _boardService.Storage.GetTaskStorageDir(created.Id, createIfMissing: false),
@@ -951,7 +958,8 @@ public sealed class BoardMcpToolDispatcher
                 PublishImmediately = McpJsonArgReader.GetBool(itemEl, "publishImmediately") ?? false,
                 AdapterName = McpJsonArgReader.GetString(itemEl, "adapterName"),
                 Model = McpJsonArgReader.GetString(itemEl, "model"),
-                VerifyPreset = McpJsonArgReader.GetString(itemEl, "verifyPreset")
+                VerifyPreset = McpJsonArgReader.GetString(itemEl, "verifyPreset"),
+                BaseBranchOverride = McpJsonArgReader.GetString(itemEl, "baseBranchOverride")
             });
         }
 
@@ -971,6 +979,7 @@ public sealed class BoardMcpToolDispatcher
                 item.WorkflowId,
                 item.WorkflowInputs,
                 item.WorkflowRunId,
+                item.BaseBranchOverride,
                 item.AutoMerge,
                 item.RequireWalkthrough,
                 storageDirPath = _boardService.Storage.GetTaskStorageDir(item.Id, createIfMissing: false),

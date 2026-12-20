@@ -1,0 +1,233 @@
+schemaVersion: 1
+id: staged-branch-delivery
+name: 高风险多分支分阶段交付流
+description: 引擎与高风险变更分阶段交付流：深度方案（pro）→ 独立方案审 → 可选方案确认 → 隔离实现（flash）→ 托管测试与独立代码审 → 分阶段前向合入集成分支（publish merge_branch 到 dev；InPlaceBackup/PR 模式可复制改为 push_branch）→ 外部校验与交付前人工放行（驳回自动回流修复重验）→ 串行合并队列交付目标主干。
+kind: workflow
+entry: draft_plan
+maxTotalSteps: 80
+inputs:
+  planPath:
+    type: string
+    required: false
+    default: plan.md
+    description: 工单专属存储空间内的实施方案相对路径
+  verifyPreset:
+    type: string
+    required: false
+    default: default
+    description: 托管测试验证预设（default / affected / fast）
+  stageBranch:
+    type: string
+    required: false
+    default: dev
+    description: 分阶段发布前向合入的集成验证分支（默认 dev）
+  targetBranch:
+    type: string
+    required: false
+    default: main
+    description: 最终串行合并队列交付的主干目标分支（默认 main）
+  skipPlanApproval:
+    type: boolean
+    required: false
+    default: "false"
+    description: 设为 true 时跳过实现前的方案人工确认，仅保留交付前人工放行门禁
+  planModel:
+    type: string
+    required: false
+    default: pro
+    description: 方案起草与修订模型档位（默认 pro）
+  implementModel:
+    type: string
+    required: false
+    default: flash
+    description: 隔离实现与修复模型档位（默认 flash）
+  reviewModel:
+    type: string
+    required: false
+    default: pro
+    description: 独立方案与代码审查模型档位（默认 pro）
+steps:
+  - id: draft_plan
+    title: 起草高风险实施方案
+    kind: agent
+    workspace: read_only
+    session: reuse
+    model: "{{inputs.planModel}}"
+    evidenceKind: plan
+    governanceBridge: submit_plan
+    prompt: |
+      请以只读模式完成高风险需求调研并编写详细实施方案 `{{inputs.planPath}}`（严禁修改仓库代码）。
+      工单：#{{task.id}} {{task.title}}
+      需求说明：
+      {{task.description}}
+
+      方案须明确：
+      1. 核心架构边界、并发安全、向后兼容与回滚方案；
+      2. 精确的建议修改范围（ProposedScopes）；
+      3. 集成分支 `{{inputs.stageBranch}}` 验证项与最终合入 `{{inputs.targetBranch}}` 的放行标准。
+    outputs:
+      - path: "{{inputs.planPath}}"
+        required: true
+        role: plan
+        description: 高风险变更实施方案文档
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: required_outputs
+          description: 实施方案文档必须已落盘且非空
+    next: plan_review
+
+  - id: plan_review
+    title: 独立方案审查循环
+    kind: subflow
+    uses: builtin:independent-review-loop
+    with:
+      artifact: "{{inputs.planPath}}"
+      criteria: 严格审查方案的架构安全边界、破坏性变更风险、回滚策略、ProposedScopes 与测试覆盖
+      updatePlanOnFix: "true"
+      reviewModel: "{{inputs.reviewModel}}"
+      fixModel: "{{inputs.planModel}}"
+    exits:
+      consensus: approve_plan
+      escalated: $escalate
+
+  - id: approve_plan
+    title: 方案人工确认（可选跳过）
+    kind: approval
+    when: "{{inputs.skipPlanApproval}} != 'true'"
+    prompt: 请审阅已通过独立审查的实施方案 `{{inputs.planPath}}`，确认后进入隔离工作区编码实现。
+    artifactPaths:
+      - "{{inputs.planPath}}"
+    requireNoteOnReject: true
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onApprove: implement
+    onReject: revise_plan
+
+  - id: revise_plan
+    title: 按审批意见修订方案
+    kind: agent
+    workspace: read_only
+    session: reuse
+    model: "{{inputs.planModel}}"
+    evidenceKind: plan
+    governanceBridge: update_plan
+    preserveProposedScopes: true
+    prompt: |
+      方案确认未通过，反馈意见：{{steps.approve_plan.summary}}
+      请更新 `{{inputs.planPath}}` 并保留准确完整的 ProposedScopes，完成后重新进入独立方案审查。
+    next: plan_review
+
+  - id: implement
+    title: 隔离工作区编码实现
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.implementModel}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 编码完成后必须执行 git commit 保持隔离工作区干净
+        - kind: has_changes
+          description: 隔离分支相对基线分支必须存在有效改动
+    prompt: |
+      方案 `{{inputs.planPath}}` 已就绪，当前已进入隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）。
+      请严格按方案与批准范围完成实现与单元测试补充，完成后执行 git add / git commit 保持工作区干净。
+    next: verify_and_review
+
+  - id: verify_and_review
+    title: 托管测试与独立代码审查闭环
+    kind: subflow
+    uses: builtin:code-verify-review-loop
+    with:
+      verifyPreset: "{{inputs.verifyPreset}}"
+      fixModel: "{{inputs.implementModel}}"
+      reviewModel: "{{inputs.reviewModel}}"
+    exits:
+      passed: publish_stage
+      escalated: $escalate
+
+  - id: publish_stage
+    title: 分阶段前向合入集成分支
+    kind: publish
+    mode: merge_branch
+    targetBranch: "{{inputs.stageBranch}}"
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onPass: approve_delivery
+    onFail: fix_publish_conflict
+
+  - id: fix_publish_conflict
+    title: 修复分阶段发布冲突并重验
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.implementModel}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 修复后必须执行 git commit 保持工作区干净
+    prompt: |
+      分阶段发布至集成分支 `{{inputs.stageBranch}}` 失败（原因：{{steps.publish_stage.error}} / {{steps.publish_stage.summary}}）。
+      请在隔离工作区内解决冲突或回归问题并 git commit 保持工作区干净，完成后将强制回流托管测试与独立代码审查。
+    next: verify_and_review
+
+  - id: approve_delivery
+    title: 外部校验与交付前人工放行
+    kind: approval
+    prompt: |
+      变更已通过托管测试与独立代码审查，并已分阶段发布至集成分支 `{{inputs.stageBranch}}`（{{steps.publish_stage.summary}}）。
+      请确认外部 CI / 集成环境验收结果：批准后将通过串行合并队列交付至 `{{inputs.targetBranch}}`；驳回将自动回流隔离工作区修复并强制重验。
+    requireNoteOnReject: true
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onApprove: deliver
+    onReject: fix_delivery_feedback
+
+  - id: fix_delivery_feedback
+    title: 按放行反馈修复并重验
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.implementModel}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 修复完成后必须执行 git commit 保持工作区干净
+    prompt: |
+      交付前人工放行未通过，反馈意见：{{steps.approve_delivery.summary}}
+      请在原隔离工作区（`{{task.worktreePath}}`，分支 `{{task.branch}}`）完成修复并 git commit 保持工作区干净；完成后将强制重新通过托管测试、独立审查与分阶段发布。
+    next: verify_and_review
+
+  - id: deliver
+    title: 串行合并队列交付目标主干
+    kind: deliver
+    mode: merge_queue
+    targetBranch: "{{inputs.targetBranch}}"
+    summaryTemplate: "工作流 {{run.workflowId}} 已完成分阶段发布（{{inputs.stageBranch}}）、人工放行与目标主干（{{inputs.targetBranch}}）交付。"
+    maxIterations: 3
+    onMaxIterations: $escalate
+    onMergeFail: fix_merge_conflict
+
+  - id: fix_merge_conflict
+    title: 修复目标主干合并冲突并重验
+    kind: agent
+    workspace: isolated
+    session: reuse
+    model: "{{inputs.implementModel}}"
+    evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 解决冲突后必须执行 git commit 保持工作区干净
+    prompt: |
+      交付至目标主干 `{{inputs.targetBranch}}` 失败（原因：{{steps.deliver.error}} / {{steps.deliver.summary}}）。
+      请在隔离工作区内解决冲突或回归问题并 git commit 保持工作区干净，完成后将强制重新执行托管测试、独立审查与分阶段验证。
+    next: verify_and_review

@@ -23,6 +23,7 @@ public sealed class CompiledWorkflowGraph
 
     public bool HasCommandVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.Command);
     public bool HasCheckPresetVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.CheckPreset);
+    public bool HasPublish => Steps.Any(s => s.Kind == WorkflowStepKind.Publish);
 
     public CompiledWorkflowStep? FindStep(string stepId)
     {
@@ -73,7 +74,9 @@ public sealed class CompiledWorkflowGraph
             EvidenceKind: step.EvidenceKind,
             GovernanceBridge: step.GovernanceBridge,
             InDegree: inDegrees.GetValueOrDefault(step.Id),
-            OutDegree: step.OutgoingEdges.Count)).ToList();
+            OutDegree: step.OutgoingEdges.Count,
+            PublishMode: step.PublishMode,
+            When: step.When)).ToList();
 
         List<WorkflowGraphPreviewEdge> edges = [];
         foreach (CompiledWorkflowStep step in Steps)
@@ -206,6 +209,7 @@ public sealed class CompiledWorkflowGraph
                 WorkflowStepKind.Decision => $"{alias}{{\"{label}\"}}",
                 WorkflowStepKind.Approval => $"{alias}([\"{label}\"])",
                 WorkflowStepKind.Deliver => $"{alias}[[\"{label}\"]]",
+                WorkflowStepKind.Publish => $"{alias}[/\"{label}\"/]",
                 WorkflowStepKind.Verify => $"{alias}{{{{\"{label}\"}}}}",
                 _ => $"{alias}[\"{label}\"]"
             };
@@ -273,6 +277,7 @@ public sealed class CompiledWorkflowGraph
                 {
                     WorkflowEdgeKind.DecisionBranch => edge.BranchName ?? edge.DecisionRole?.ToString() ?? "branch",
                     WorkflowEdgeKind.OnMaxIterations => $"max({step.MaxIterations}) exceeded",
+                    WorkflowEdgeKind.Skip => "skip (when==false)",
                     _ => edge.Kind.ToString()
                 };
                 if (edge.IsBoundedLoopEdge && step.MaxIterations.HasValue)
@@ -284,7 +289,7 @@ public sealed class CompiledWorkflowGraph
                     edgeLabel += $" [exit:{edge.SourceSubflowExit}]";
                 }
 
-                string arrow = edge.IsLoopEdge || edge.Kind == WorkflowEdgeKind.OnMaxIterations
+                string arrow = edge.IsLoopEdge || edge.Kind is WorkflowEdgeKind.OnMaxIterations or WorkflowEdgeKind.Skip
                     ? "-.->"
                     : edge.CrossesSubflowExit
                         ? "==>"
@@ -345,6 +350,7 @@ public sealed class CompiledWorkflowGraph
             WorkflowStepKind.Agent => $"agent/{step.Workspace}/{step.Session}",
             WorkflowStepKind.Verify => $"verify/{step.VerifyMode}",
             WorkflowStepKind.Deliver => $"deliver/{step.DeliverMode}",
+            WorkflowStepKind.Publish => $"publish/{step.PublishMode}",
             _ => step.Kind.ToString().ToLowerInvariant()
         };
 
@@ -469,6 +475,7 @@ public sealed class CompiledWorkflowStep
     public string? Title { get; set; }
     public string? Description { get; set; }
     public WorkflowStepKind Kind { get; set; }
+    public string? When { get; set; }
     public string SourceWorkflowId { get; set; } = string.Empty;
 
     public string? SubflowInstanceId { get; set; }
@@ -521,8 +528,12 @@ public sealed class CompiledWorkflowStep
     // Decision properties
     public List<WorkflowDecisionBranch> Branches { get; set; } = [];
 
-    // Deliver properties
+    // Deliver / Publish properties
     public WorkflowDeliverMode? DeliverMode { get; set; }
+    public WorkflowPublishMode? PublishMode { get; set; }
+    public string? TargetBranch { get; set; }
+    public bool PushBranch { get; set; }
+    public string? RemoteBranch { get; set; }
     public string? SummaryTemplate { get; set; }
     public string? WalkthroughPath { get; set; }
     public string? OnMergeFail { get; set; }
@@ -608,7 +619,9 @@ public sealed record WorkflowGraphPreviewNode(
     WorkflowEvidenceKind EvidenceKind = WorkflowEvidenceKind.None,
     WorkflowGovernanceBridge GovernanceBridge = WorkflowGovernanceBridge.None,
     int InDegree = 0,
-    int OutDegree = 0);
+    int OutDegree = 0,
+    WorkflowPublishMode? PublishMode = null,
+    string? When = null);
 
 public sealed record WorkflowGraphPreviewEdge(
     string FromStepId,

@@ -15,7 +15,8 @@ public enum WorkflowDirectiveKind
     Completed = 5,
     Escalated = 6,
     Failed = 7,
-    Cancelled = 8
+    Cancelled = 8,
+    ExecutePublish = 9
 }
 
 public sealed record WorkflowStepDirective(
@@ -523,6 +524,165 @@ public sealed class WorkflowRuntimeEngine
             ResetDomains: resetDomains);
     }
 
+    /// <summary>
+    /// 当 agent 或 approval 步骤声明的 `when` 条件在运行期评估为 false 时，无副作用跳过当前步骤并沿显式 Skip 边推进。
+    /// 纯内存、零 I/O；不消耗 LoopDomainIterations；当前执行记录标记为 Skipped 并清空 ApprovalNonce。
+    /// </summary>
+    public WorkflowAdvanceResult SkipCurrentStep(
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord currentExecution,
+        CompiledWorkflowGraph graph,
+        string? reason = null,
+        DateTimeOffset? nowUtc = null)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(currentExecution);
+        ArgumentNullException.ThrowIfNull(graph);
+
+        DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
+
+        if (run.IsTerminal)
+        {
+            return FailAdvance(run, "RUN_ALREADY_TERMINAL", $"工作流运行 '{run.RunId}' 已终结（状态：{run.Status}），无法跳过步骤。");
+        }
+
+        if (string.IsNullOrWhiteSpace(run.CurrentStepId))
+        {
+            return FailAdvance(run, "NO_CURRENT_STEP", $"工作流运行 '{run.RunId}' 没有活跃步骤。");
+        }
+
+        CompiledWorkflowStep currentStep = graph.GetStepRequired(run.CurrentStepId);
+        if (currentStep.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Approval)
+            || string.IsNullOrWhiteSpace(currentStep.When))
+        {
+            return FailAdvance(
+                run,
+                "STEP_NOT_SKIPPABLE",
+                $"步骤 '{currentStep.Id}'（类型 {currentStep.Kind}）未声明允许的 when 条件跳过。");
+        }
+
+        CompiledWorkflowEdge? skipEdge = currentStep.OutgoingEdges.FirstOrDefault(e => e.Kind == WorkflowEdgeKind.Skip);
+        if (skipEdge is null)
+        {
+            return FailAdvance(run, "MISSING_SKIP_EDGE", $"步骤 '{currentStep.Id}' 缺少显式 Skip 出边。");
+        }
+
+        string skipSummary = string.IsNullOrWhiteSpace(reason)
+            ? $"条件 when ({currentStep.When}) 评估为 false，已自动无副作用跳过。"
+            : reason.Trim();
+
+        int currentGlobalAttempt = run.StepGlobalAttempts.TryGetValue(currentStep.Id, out int ga) ? ga : currentExecution.GlobalAttempt;
+        string currentLoopKey = BuildLoopKey(currentStep.SubflowDomainId, currentStep.Id);
+        int currentLoopCount = run.LoopDomainIterations.TryGetValue(currentLoopKey, out int lc) ? lc : 0;
+
+        WorkflowStepOutput skippedOutput = new()
+        {
+            StepId = currentStep.Id,
+            GlobalAttempt = currentGlobalAttempt,
+            LoopIteration = currentLoopCount,
+            Summary = skipSummary,
+            Verdict = "skipped"
+        };
+        run.StepOutputs[currentStep.Id] = skippedOutput;
+
+        currentExecution.Status = WorkflowStepExecutionStatus.Skipped;
+        currentExecution.Verdict = "skipped";
+        currentExecution.Output = skippedOutput;
+        currentExecution.NextStepId = skipEdge.ToStepId;
+        currentExecution.TransitionEdgeKind = WorkflowEdgeKind.Skip.ToString();
+        currentExecution.EndedAtUtc = now;
+
+        run.ApprovalNonce = null;
+        run.UpdatedAtUtc = now;
+
+        if (skipEdge.ToStepId.StartsWith("$exit:", StringComparison.Ordinal))
+        {
+            run.Status = WorkflowRunStatus.Completed;
+            run.CurrentStepId = null;
+            run.CurrentExecutionId = null;
+            run.CurrentStepToken = null;
+            run.OutcomeSummary = $"子流程经条件跳过通过出口 '{skipEdge.ToStepId["$exit:".Length..]}' 完成。";
+            run.CompletedAtUtc = now;
+
+            return new WorkflowAdvanceResult(
+                true,
+                run,
+                currentExecution,
+                NextExecution: null,
+                new WorkflowStepDirective(WorkflowDirectiveKind.Completed, run.RunId, run.Status, null, null, null, null, run.OutcomeSummary),
+                TransitionEdge: skipEdge);
+        }
+
+        if (run.TotalStepsExecuted >= graph.MaxTotalSteps)
+        {
+            run.Status = WorkflowRunStatus.Escalated;
+            run.CurrentStepId = null;
+            run.CurrentExecutionId = null;
+            run.CurrentStepToken = null;
+            run.LastError = $"工作流触发全局硬熔断：已执行步数达到上限 maxTotalSteps={graph.MaxTotalSteps}。";
+            run.OutcomeSummary = run.LastError;
+            run.CompletedAtUtc = now;
+
+            return new WorkflowAdvanceResult(
+                true,
+                run,
+                currentExecution,
+                NextExecution: null,
+                new WorkflowStepDirective(WorkflowDirectiveKind.Escalated, run.RunId, run.Status, null, null, null, null, run.LastError),
+                TransitionEdge: skipEdge,
+                MaxTotalStepsTriggered: true);
+        }
+
+        CompiledWorkflowStep nextStep = graph.GetStepRequired(skipEdge.ToStepId);
+        List<string> resetDomains = ResetLoopIterationsForEnteredSubflowDomains(run, currentStep, nextStep);
+
+        int nextGlobalAttempt = run.StepGlobalAttempts.TryGetValue(nextStep.Id, out int prevAttempt) ? prevAttempt + 1 : 1;
+        run.StepGlobalAttempts[nextStep.Id] = nextGlobalAttempt;
+        run.TotalStepsExecuted++;
+
+        string nextLoopKey = BuildLoopKey(nextStep.SubflowDomainId, nextStep.Id);
+        int nextStepLoopIter = run.LoopDomainIterations.TryGetValue(nextLoopKey, out int nl) ? nl : 0;
+
+        string nextExecutionId = WorkflowIdGenerator.NewExecutionId();
+        string nextStepToken = WorkflowIdGenerator.NewStepToken();
+        string? nextApprovalNonce = nextStep.Kind == WorkflowStepKind.Approval ? WorkflowIdGenerator.NewApprovalNonce() : null;
+
+        run.Status = MapStepToRunStatus(nextStep);
+        run.CurrentStepId = nextStep.Id;
+        run.CurrentExecutionId = nextExecutionId;
+        run.ActiveSubflowDomainId = nextStep.SubflowDomainId;
+        run.CurrentStepToken = nextStepToken;
+        run.ApprovalNonce = nextApprovalNonce;
+        run.UpdatedAtUtc = now;
+
+        WorkflowStepExecutionRecord nextExecution = new()
+        {
+            ExecutionId = nextExecutionId,
+            RunId = run.RunId,
+            Sequence = currentExecution.Sequence + 1,
+            StepId = nextStep.Id,
+            StepKind = nextStep.Kind,
+            SubflowInstanceId = nextStep.SubflowInstanceId,
+            SubflowDomainId = nextStep.SubflowDomainId,
+            GlobalAttempt = nextGlobalAttempt,
+            LoopIteration = nextStepLoopIter,
+            StepToken = nextStepToken,
+            Status = MapStepToExecutionStatus(nextStep),
+            AdapterName = nextStep.Adapter ?? run.AdapterName,
+            Model = nextStep.Model ?? run.Model,
+            StartedAtUtc = now
+        };
+
+        return new WorkflowAdvanceResult(
+            true,
+            run,
+            currentExecution,
+            nextExecution,
+            BuildDirective(run, nextExecution, nextStep),
+            TransitionEdge: skipEdge,
+            ResetDomains: resetDomains);
+    }
+
     public string RotateStepToken(WorkflowRunRecord run, WorkflowStepExecutionRecord currentExecution, DateTimeOffset? nowUtc = null)
     {
         ArgumentNullException.ThrowIfNull(run);
@@ -683,6 +843,7 @@ public sealed class WorkflowRuntimeEngine
             WorkflowStepKind.Verify => WorkflowDirectiveKind.RunVerify,
             WorkflowStepKind.Decision => WorkflowDirectiveKind.RequestDecision,
             WorkflowStepKind.Deliver => WorkflowDirectiveKind.ExecuteDeliver,
+            WorkflowStepKind.Publish => WorkflowDirectiveKind.ExecutePublish,
             _ => WorkflowDirectiveKind.Failed
         };
 
@@ -763,6 +924,16 @@ public sealed class WorkflowRuntimeEngine
 
                 CompiledWorkflowEdge? mergeFailEdge = step.OutgoingEdges.FirstOrDefault(e => e.Kind == WorkflowEdgeKind.OnMergeFail);
                 return (true, mergeFailEdge, false, "merge_failed", null);
+
+            case WorkflowStepKind.Publish:
+                WorkflowEdgeKind publishKind = request.Succeeded ? WorkflowEdgeKind.OnPass : WorkflowEdgeKind.OnFail;
+                CompiledWorkflowEdge? publishEdge = step.OutgoingEdges.FirstOrDefault(e => e.Kind == publishKind);
+                if (publishEdge is null)
+                {
+                    return (false, null, false, null, new WorkflowDiagnostic("MISSING_PUBLISH_EDGE", $"publish 步骤 '{step.Id}' 缺少 {publishKind} 出边。", step.Id));
+                }
+
+                return (true, publishEdge, false, request.Verdict ?? (request.Succeeded ? "published" : "publish_failed"), null);
 
             default:
                 return (false, null, false, null, new WorkflowDiagnostic("UNSUPPORTED_STEP_KIND", $"不支持运行时执行步骤类型 {step.Kind}。", step.Id));

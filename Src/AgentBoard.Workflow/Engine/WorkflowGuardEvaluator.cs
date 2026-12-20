@@ -125,6 +125,71 @@ public static partial class WorkflowGuardEvaluator
             && !string.Equals(rendered, "0", StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// 评估步骤的条件跳过表达式 `when`（仅限 agent 与 approval 步骤，仅依赖 inputs.*）。
+    /// 返回 true 表示应当执行该步骤；返回 false 表示满足跳过条件（自动无副作用跳过）。
+    /// </summary>
+    public static bool EvaluateWhenCondition(CompiledWorkflowStep step, WorkflowTemplateContext context)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (string.IsNullOrWhiteSpace(step.When))
+        {
+            return true;
+        }
+
+        string rendered = WorkflowTemplateRenderer.Render(step.When, context).Trim();
+        return EvaluateSafeBooleanExpression(rendered);
+    }
+
+    /// <summary>
+    /// 基于运行态 frozen inputs（含子流程 with 逐层绑定）评估步骤 `when` 条件（纯内存、零 I/O）。
+    /// </summary>
+    public static bool EvaluateWhenCondition(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (string.IsNullOrWhiteSpace(step.When))
+        {
+            return true;
+        }
+
+        WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
+            graph,
+            step,
+            WorkflowPromptComposer.ResolveRootInputs(run, graph));
+        return EvaluateWhenCondition(step, ctx);
+    }
+
+    /// <summary>
+    /// 在启动前预检阶段基于工单输入与工作流默认值评估步骤 `when` 条件（纯内存、零 I/O）。
+    /// </summary>
+    public static bool EvaluateWhenConditionFromInputs(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        IReadOnlyDictionary<string, string>? providedInputs)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (string.IsNullOrWhiteSpace(step.When))
+        {
+            return true;
+        }
+
+        WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(
+            graph,
+            step,
+            WorkflowPromptComposer.ResolveRootInputs(graph, providedInputs));
+        return EvaluateWhenCondition(step, ctx);
+    }
+
     public static IReadOnlyList<WorkflowDiagnostic> ValidateCarrierCompatibility(
         CompiledWorkflowGraph graph,
         WorkflowCarrierKind carrier)
@@ -161,6 +226,14 @@ public static partial class WorkflowGuardEvaluator
                 diagnostics.Add(new WorkflowDiagnostic(
                     "SESSION_LOCAL_DELIVER_MODE_UNSUPPORTED",
                     $"session_local 模式不支持代码交付模式 '{step.DeliverMode}'（步骤 '{step.Id}'），请改用 deliver.mode=complete 或通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Publish)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_PUBLISH_UNSUPPORTED",
+                    $"session_local 模式没有隔离工单工作区与 Git 任务分支，不支持 publish 步骤 '{step.Id}'（mode={step.PublishMode}），请通过 task_bound 工单运行。",
                     step.Id));
             }
 

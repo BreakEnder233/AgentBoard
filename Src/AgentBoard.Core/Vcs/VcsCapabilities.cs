@@ -8,6 +8,8 @@ public sealed class VcsCapabilities
     public bool SupportsBranch { get; init; }
     public bool SupportsLocalCommit { get; init; }
     public bool SupportsMerge { get; init; }
+    public bool SupportsRemoteBranchPush { get; init; }
+    public bool SupportsMultiBranchMerge { get; init; }
     public bool SupportsAtomicDelivery { get; init; }
     public bool RequiresSerializedWrite { get; init; }
     public Enum_WorkspaceIsolationMode EffectiveIsolationMode { get; init; } = Enum_WorkspaceIsolationMode.Isolated;
@@ -25,6 +27,8 @@ public sealed class VcsCapabilities
             SupportsBranch = SupportsBranch,
             SupportsLocalCommit = SupportsLocalCommit,
             SupportsMerge = SupportsMerge,
+            SupportsRemoteBranchPush = SupportsRemoteBranchPush,
+            SupportsMultiBranchMerge = SupportsMultiBranchMerge && !inPlace,
             SupportsAtomicDelivery = SupportsAtomicDelivery,
             RequiresSerializedWrite = RequiresSerializedWrite,
             EffectiveIsolationMode = mode,
@@ -41,6 +45,8 @@ public sealed class VcsCapabilities
         SupportsBranch = true,
         SupportsLocalCommit = true,
         SupportsMerge = true,
+        SupportsRemoteBranchPush = true,
+        SupportsMultiBranchMerge = true,
         SupportsAtomicDelivery = true,
         RequiresSerializedWrite = true
     };
@@ -51,6 +57,8 @@ public sealed class VcsCapabilities
         SupportsBranch = false,
         SupportsLocalCommit = false,
         SupportsMerge = false,
+        SupportsRemoteBranchPush = false,
+        SupportsMultiBranchMerge = false,
         SupportsAtomicDelivery = true,
         RequiresSerializedWrite = true
     };
@@ -61,6 +69,8 @@ public sealed class VcsCapabilities
         SupportsBranch = false,
         SupportsLocalCommit = false,
         SupportsMerge = false,
+        SupportsRemoteBranchPush = false,
+        SupportsMultiBranchMerge = false,
         SupportsAtomicDelivery = true,
         RequiresSerializedWrite = true
     };

@@ -1132,6 +1132,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
             TaskRoundRecord? submittedRound = _governanceService?.GetLatestSubmittedRound(task.Id);
             VcsCandidateSnapshot? expectedSubmitted = BuildExpectedCandidateSnapshot(task, submittedRound);
             Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = BuildPreCommitGuard(task, expectedSubmitted);
+            string? targetBranchOverride = _workflowMergeObserver is WorkflowCoordinator wfCoordinator
+                ? wfCoordinator.ResolveActiveDeliverTargetBranch(task.Id)
+                : null;
 
             TaskDetailSnapshot? taskDetailSnapshot = _boardService.GetTaskDetail(task.Id);
             bool isParentWrapUpWithoutWorktree = taskDetailSnapshot?.Subtasks.Count > 0 &&
@@ -1169,6 +1172,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         task,
                         expectedSubmitted,
                         preCommitGuard,
+                        targetBranchOverride,
                         cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -1200,6 +1204,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         task,
                         expectedSubmitted,
                         effectiveGuard,
+                        targetBranchOverride,
                         cancellationToken).ConfigureAwait(false);
                 }
                 finally
@@ -1249,6 +1254,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     task,
                     expectedSubmitted,
                     preCommitGuard,
+                    targetBranchOverride,
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -1305,7 +1311,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     _boardService.AppendTaskNotice(task.Id, $"交付已完成，但清理隔离工作区失败，请稍后手动清理：{cleanupWarning}");
                 }
 
-                await NotifyOriginalSessionMergedAsync(task, applyResult.DeliveredRef, worktreeCleaned, cancellationToken).ConfigureAwait(false);
+                await NotifyOriginalSessionMergedAsync(task, applyResult.DeliveredRef, worktreeCleaned, targetBranchOverride, cancellationToken).ConfigureAwait(false);
                 await TryRecordTaskLedgerAsync(task, ResolveLedgerPhase(task), cancellationToken).ConfigureAwait(false);
                 _logger.LogInformation("工单 #{TaskId} 已成功交付，Ref={Commit}", task.Id, applyResult.DeliveredRef);
                 return;
@@ -1363,9 +1369,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
         TaskItem task,
         string mergedCommitHash,
         bool worktreeCleaned,
+        string? targetBranchOverride,
         CancellationToken cancellationToken)
     {
-        string baseBranch = _boardService.Config.BaseBranch;
+        string baseBranch = !string.IsNullOrWhiteSpace(targetBranchOverride)
+            ? targetBranchOverride.Trim()
+            : (!string.IsNullOrWhiteSpace(task.BaseBranchOverride) ? task.BaseBranchOverride.Trim() : _boardService.Config.BaseBranch);
         string shortCommit = mergedCommitHash[..Math.Min(12, mergedCommitHash.Length)];
         string cleanupSuffix = worktreeCleaned ? "分支与 Worktree 已自动清理" : "Worktree 清理出现警告，请留意事件日志";
         string mergedMessage = $"工单 #{task.Id} 已正式合入 {baseBranch}（提交：{shortCommit}），{cleanupSuffix}，任务已完成。";
@@ -1461,7 +1470,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
         IReadOnlyList<string>? unresolved = null,
         bool? autoMergeOverride = null,
         bool skipTestCheck = false,
-        bool allowWorkflowEngineCaller = false)
+        bool allowWorkflowEngineCaller = false,
+        bool pushBranchOnBranchOnly = false,
+        string? remoteBranchOnBranchOnly = null)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -1617,6 +1628,21 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     : (candidate?.Fingerprint ?? $"snap-{taskId}");
             }
 
+            VcsBranchPublishResult? pushedBranchResult = null;
+            if (pushBranchOnBranchOnly)
+            {
+                pushedBranchResult = await _vcsProvider.PushBranchAsync(
+                    detail.Task,
+                    remoteBranchOnBranchOnly,
+                    allowForceWithLease: true,
+                    cancellationToken).ConfigureAwait(false);
+                if (!pushedBranchResult.Succeeded)
+                {
+                    throw new InvalidOperationException(
+                        pushedBranchResult.FailureReason ?? $"推送分支到远端 '{remoteBranchOnBranchOnly ?? detail.Task.BranchName}' 失败。");
+                }
+            }
+
             IReadOnlySet<string>? branchChangedPaths = candidate?.ChangedPaths is { Count: > 0 }
                 ? candidate.ChangedPaths
                 : preChangedPaths;
@@ -1640,6 +1666,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 changedFiles: branchChangedPaths,
                 allowWorkflowEngineCaller: allowWorkflowEngineCaller);
 
+            if (pushedBranchResult is { Succeeded: true })
+            {
+                _boardService.AppendTaskNotice(
+                    taskId,
+                    $"分支交付已完成并推送至远端分支 '{pushedBranchResult.RemoteBranch}'（提交：{deliveredRef[..Math.Min(12, deliveredRef.Length)]}）。");
+            }
+
             if (applyCodeGates && _governanceService is not null && candidate is not null)
             {
                 _governanceService.RecordDeliveredChangeSet(
@@ -1652,7 +1685,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         TreeOrManifestHash = candidate.Fingerprint,
                         BaseHeadHash = candidate.BaselineId,
                         DeliveredFiles = candidate.Files,
-                        OutputLog = "已通过范围与审阅门禁（保留隔离分支/目录交付）。"
+                        PushedToRemote = pushedBranchResult?.PushedToRemote ?? false,
+                        OutputLog = pushedBranchResult is { Succeeded: true }
+                            ? $"已通过范围与审阅门禁并推送至远端分支 {pushedBranchResult.RemoteBranch}。"
+                            : "已通过范围与审阅门禁（保留隔离分支/目录交付）。"
                     },
                     candidate);
             }

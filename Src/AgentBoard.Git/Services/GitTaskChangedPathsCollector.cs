@@ -27,7 +27,7 @@ public static class GitTaskChangedPathsCollector
             return null;
         }
 
-        string? baseRef = await ResolveLocalBaseRefAsync(processRunner, config, cancellationToken).ConfigureAwait(false);
+        string? baseRef = await ResolveLocalBaseRefAsync(processRunner, config, task.BaseBranchOverride, cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(baseRef))
         {
             return null;
@@ -65,15 +65,25 @@ public static class GitTaskChangedPathsCollector
         return paths;
     }
 
-    public static async Task<string?> ResolveLocalBaseRefAsync(
+    public static Task<string?> ResolveLocalBaseRefAsync(
         IProcessRunner processRunner,
         BoardProjectConfig config,
         CancellationToken cancellationToken)
     {
+        return ResolveLocalBaseRefAsync(processRunner, config, branchOverride: null, cancellationToken);
+    }
+
+    public static async Task<string?> ResolveLocalBaseRefAsync(
+        IProcessRunner processRunner,
+        BoardProjectConfig config,
+        string? branchOverride,
+        CancellationToken cancellationToken)
+    {
+        string targetBranch = string.IsNullOrWhiteSpace(branchOverride) ? config.BaseBranch : branchOverride.Trim();
         TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(config.GitCommandTimeoutSeconds);
         if (!string.IsNullOrWhiteSpace(config.RemoteName))
         {
-            string remoteRef = $"refs/remotes/{config.RemoteName}/{config.BaseBranch}";
+            string remoteRef = $"refs/remotes/{config.RemoteName}/{targetBranch}";
             CommandExecutionResult remoteCheck = await processRunner.RunAsync(
                 GitConsts.GIT_EXECUTABLE,
                 ["show-ref", "--verify", "--quiet", remoteRef],
@@ -82,18 +92,18 @@ public static class GitTaskChangedPathsCollector
                 cancellationToken).ConfigureAwait(false);
             if (remoteCheck.Succeeded)
             {
-                return $"{config.RemoteName}/{config.BaseBranch}";
+                return $"{config.RemoteName}/{targetBranch}";
             }
         }
 
-        string localRef = $"refs/heads/{config.BaseBranch}";
+        string localRef = $"refs/heads/{targetBranch}";
         CommandExecutionResult localCheck = await processRunner.RunAsync(
             GitConsts.GIT_EXECUTABLE,
             ["show-ref", "--verify", "--quiet", localRef],
             config.RepositoryRoot,
             gitTimeout,
             cancellationToken).ConfigureAwait(false);
-        return localCheck.Succeeded ? config.BaseBranch : null;
+        return localCheck.Succeeded ? targetBranch : null;
     }
 
     private static void AddLines(HashSet<string> paths, string output)

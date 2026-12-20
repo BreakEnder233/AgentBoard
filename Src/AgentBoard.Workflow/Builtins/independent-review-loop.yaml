@@ -25,6 +25,16 @@ inputs:
     required: false
     default: "false"
     description: 审查修订完成后是否同步桥接更新工单方案元数据（PlanDocPath/PlanSummary）
+  reviewModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选独立审查模型或档位（如 pro / flash；留空继承工单默认模型）
+  fixModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选修订步骤模型或档位（如 pro / flash；留空继承工单默认模型）
 exits:
   - consensus
   - escalated
@@ -35,6 +45,7 @@ steps:
     workspace: inherit
     session: fresh
     sessionLocalFallback: subagent
+    model: "{{inputs.reviewModel}}"
     evidenceKind: review
     prompt: |
       你正在执行独立审查循环的第 {{step.globalAttempt}} 轮客观审查（子流程实例：`{{subflow.instanceId}}`）。
@@ -52,6 +63,11 @@ steps:
         required: true
         role: review
         description: "本轮独立审查报告（须包含 Verdict: PASS 或 Verdict: NEEDS_CHANGES）"
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: required_outputs
+          description: 本轮独立审查报告必须已落盘且非空
     next: verdict_gate
 
   - id: verdict_gate
@@ -81,6 +97,7 @@ steps:
     kind: agent
     workspace: inherit
     session: reuse
+    model: "{{inputs.fixModel}}"
     evidenceKind: plan
     governanceBridge: update_plan
     governanceBridgeEnabled: "{{inputs.updatePlanOnFix}}"

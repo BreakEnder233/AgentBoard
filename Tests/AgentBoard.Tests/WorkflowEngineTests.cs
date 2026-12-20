@@ -30,6 +30,11 @@ public sealed class WorkflowEngineTests : IDisposable
     [InlineData("builtin:test-verify-loop", WorkflowKind.Subflow)]
     [InlineData("builtin:code-verify-review-loop", WorkflowKind.Subflow)]
     [InlineData("builtin:plan-review-implement", WorkflowKind.Workflow)]
+    [InlineData("builtin:quick-bugfix", WorkflowKind.Workflow)]
+    [InlineData("builtin:parent-wrapup-audit", WorkflowKind.Workflow)]
+    [InlineData("builtin:parent-wrapup-audit-codefix", WorkflowKind.Workflow)]
+    [InlineData("builtin:direct-feature", WorkflowKind.Workflow)]
+    [InlineData("builtin:staged-branch-delivery", WorkflowKind.Workflow)]
     public void BuiltinTemplates_AllCompileAndPassValidator(string workflowRef, WorkflowKind expectedKind)
     {
         WorkflowLibraryStore store = new(Path.Combine(_tempRoot, "global-wf"));
@@ -79,8 +84,9 @@ public sealed class WorkflowEngineTests : IDisposable
         CompiledWorkflowStep codeVerdictGate = graph.GetStepRequired("verify_and_review/verdict_gate");
         Assert.Equal("deliver", codeVerdictGate.OnPass);
         Assert.Equal("verify_and_review/fix_review", codeVerdictGate.OnFail);
-        Assert.True(codeVerdictGate.Check?.RequireCleanCandidate);
-        Assert.True(codeVerdictGate.Check?.RequireCandidateMatch);
+        Assert.Contains(codeVerdictGate.Checks, c => c.Kind == WorkflowCheckKind.Verdict);
+        Assert.Contains(codeVerdictGate.Checks, c => c.Kind == WorkflowCheckKind.WorkspaceClean);
+        Assert.Contains(codeVerdictGate.Checks, c => c.Kind == WorkflowCheckKind.ReviewerIndependent && c.RequireCandidateMatch);
     }
 
     [Fact]
@@ -1061,12 +1067,31 @@ public sealed class WorkflowEngineTests : IDisposable
             TemplateContext = tplCtx,
             StorageDirPath = storageDir,
             CandidateIsClean = true,
+            CurrentSessionId = "sess-reviewer",
+            ImplementationSessionId = "sess-impl",
             CurrentCandidateFingerprint = "abc123",
             VerifiedCandidateFingerprint = "abc123",
-            ReviewedCandidateFingerprint = "abc123"
+            ReviewedCandidateFingerprint = "abc123",
+            ReviewerCandidateFingerprint = "abc123"
         });
         Assert.True(passCheck.Passed, passCheck.Summary);
         Assert.Equal("pass", passCheck.Verdict);
+
+        // Same session fails reviewer_independent check
+        WorkflowCheckResult sameSessionCheck = WorkflowGuardEvaluator.EvaluateCheckStep(verdictGate, new WorkflowCheckEvaluationContext
+        {
+            TemplateContext = tplCtx,
+            StorageDirPath = storageDir,
+            CandidateIsClean = true,
+            CurrentSessionId = "sess-impl",
+            ImplementationSessionId = "sess-impl",
+            CurrentCandidateFingerprint = "abc123",
+            VerifiedCandidateFingerprint = "abc123",
+            ReviewedCandidateFingerprint = "abc123",
+            ReviewerCandidateFingerprint = "abc123"
+        });
+        Assert.False(sameSessionCheck.Passed);
+        Assert.Equal("REVIEWER_NOT_INDEPENDENT", sameSessionCheck.FailureCode);
 
         // Candidate mismatch fails check
         WorkflowCheckResult mismatchCheck = WorkflowGuardEvaluator.EvaluateCheckStep(verdictGate, new WorkflowCheckEvaluationContext
@@ -1074,12 +1099,15 @@ public sealed class WorkflowEngineTests : IDisposable
             TemplateContext = tplCtx,
             StorageDirPath = storageDir,
             CandidateIsClean = true,
+            CurrentSessionId = "sess-reviewer",
+            ImplementationSessionId = "sess-impl",
             CurrentCandidateFingerprint = "abc999",
             VerifiedCandidateFingerprint = "abc123",
-            ReviewedCandidateFingerprint = "abc123"
+            ReviewedCandidateFingerprint = "abc123",
+            ReviewerCandidateFingerprint = "abc123"
         });
         Assert.False(mismatchCheck.Passed);
-        Assert.Equal("CANDIDATE_FINGERPRINT_MISMATCH", mismatchCheck.FailureCode);
+        Assert.Equal("REVIEW_FINGERPRINT_MISMATCH", mismatchCheck.FailureCode);
     }
 
     [Fact]

@@ -88,7 +88,14 @@ public enum WorkflowStepKind
     Verify = 2,
     Decision = 3,
     Deliver = 4,
-    Subflow = 5
+    Subflow = 5,
+    Publish = 6
+}
+
+public enum WorkflowPublishMode
+{
+    PushBranch = 0,
+    MergeBranch = 1
 }
 
 public enum WorkflowWorkspaceMode
@@ -181,7 +188,8 @@ public enum WorkflowEdgeKind
     OnFail = 4,
     DecisionBranch = 5,
     OnMergeFail = 6,
-    OnMaxIterations = 7
+    OnMaxIterations = 7,
+    Skip = 8
 }
 
 public sealed class WorkflowDefinition
@@ -299,6 +307,7 @@ public sealed class WorkflowStepDefinition
     public string? Title { get; set; }
     public WorkflowStepKind Kind { get; set; } = WorkflowStepKind.Agent;
     public string? Description { get; set; }
+    public string? When { get; set; }
 
     // Loop bounds
     public int? MaxIterations { get; set; }
@@ -350,8 +359,12 @@ public sealed class WorkflowStepDefinition
     // Decision fields
     public List<WorkflowDecisionBranch> Branches { get; set; } = [];
 
-    // Deliver fields
+    // Deliver / Publish fields
     public WorkflowDeliverMode? DeliverMode { get; set; }
+    public WorkflowPublishMode? PublishMode { get; set; }
+    public string? TargetBranch { get; set; }
+    public bool? PushBranch { get; set; }
+    public string? RemoteBranch { get; set; }
     public string? SummaryTemplate { get; set; }
     public string? WalkthroughPath { get; set; }
     public string? OnMergeFail { get; set; }

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Workflow.Dsl;
 
@@ -606,6 +607,14 @@ public sealed class WorkflowCompiler
                 childInstanceId));
         }
 
+        if (!string.IsNullOrWhiteSpace(subflowStep.When))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "WHEN_STEP_KIND_FORBIDDEN",
+                $"subflow 步骤 '{childInstanceId}' 不允许声明 when 条件跳过（仅 agent 与 approval 步骤支持 when）。",
+                childInstanceId));
+        }
+
         return new PendingSubflowInvocation(childInstanceId, subflowDoc, subDef, rewrittenWith);
     }
 
@@ -750,9 +759,10 @@ public sealed class WorkflowCompiler
                 compiledId));
         }
 
-        // Parse VerifyMode / DeliverMode
+        // Parse VerifyMode / DeliverMode / PublishMode
         WorkflowVerifyMode? verifyMode = step.VerifyMode;
         WorkflowDeliverMode? deliverMode = step.DeliverMode;
+        WorkflowPublishMode? publishMode = step.PublishMode;
         if (!string.IsNullOrWhiteSpace(step.Mode))
         {
             if (step.Kind == WorkflowStepKind.Verify)
@@ -783,6 +793,20 @@ public sealed class WorkflowCompiler
                         compiledId));
                 }
             }
+            else if (step.Kind == WorkflowStepKind.Publish)
+            {
+                if (TryParsePublishMode(step.Mode, out WorkflowPublishMode parsedPublish))
+                {
+                    publishMode = parsedPublish;
+                }
+                else
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_PUBLISH_MODE",
+                        $"publish 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：push_branch, merge_branch。",
+                        compiledId));
+                }
+            }
             else
             {
                 diagnostics.Add(new WorkflowDiagnostic(
@@ -790,6 +814,71 @@ public sealed class WorkflowCompiler
                     $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 mode 字段。",
                     compiledId));
             }
+        }
+
+        // Validate conditional skip `when` (strictly restricted to agent & approval; forbidden on verify/deliver/publish/decision)
+        string? validatedWhen = null;
+        if (step.When is not null)
+        {
+            if (step.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Approval))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "WHEN_STEP_KIND_FORBIDDEN",
+                    $"步骤 '{compiledId}'（类型 {step.Kind}）严禁声明 when 条件跳过（仅允许 agent 与 approval 步骤，严禁绕过 verify/deliver/publish 门禁）。",
+                    compiledId));
+            }
+            else if (string.IsNullOrWhiteSpace(step.When))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_WHEN_EXPRESSION",
+                    $"步骤 '{compiledId}' 的 when 条件表达式不能为空白。",
+                    compiledId));
+            }
+            else
+            {
+                validatedWhen = ValidateWhenTemplate(step.When.Trim(), def, compiledId, diagnostics);
+            }
+        }
+
+        // Validate deliver / publish branch fields
+        string? validatedTargetBranch = null;
+        if (step.TargetBranch is not null)
+        {
+            if (step.Kind is not (WorkflowStepKind.Deliver or WorkflowStepKind.Publish))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "UNEXPECTED_TARGET_BRANCH_FIELD",
+                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 targetBranch 字段（仅 deliver 与 publish 支持）。",
+                    compiledId));
+            }
+            else
+            {
+                validatedTargetBranch = ValidateBranchTemplate(step.TargetBranch, def, "targetBranch", allowTaskVariables: false, compiledId, diagnostics);
+            }
+        }
+
+        string? validatedRemoteBranch = null;
+        if (step.RemoteBranch is not null)
+        {
+            if (step.Kind is not (WorkflowStepKind.Deliver or WorkflowStepKind.Publish))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "UNEXPECTED_REMOTE_BRANCH_FIELD",
+                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 remoteBranch 字段（仅 deliver 与 publish 支持）。",
+                    compiledId));
+            }
+            else
+            {
+                validatedRemoteBranch = ValidateBranchTemplate(step.RemoteBranch, def, "remoteBranch", allowTaskVariables: true, compiledId, diagnostics);
+            }
+        }
+
+        if (step.PushBranch.HasValue && step.Kind != WorkflowStepKind.Deliver)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "UNEXPECTED_PUSH_BRANCH_FIELD",
+                $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 pushBranch 字段（仅 deliver 支持）。",
+                compiledId));
         }
 
         // Rewrite templates (except verify(command) which forbids templates completely and is checked directly)
@@ -933,6 +1022,7 @@ public sealed class WorkflowCompiler
             Title = step.Title,
             Description = step.Description,
             Kind = step.Kind,
+            When = validatedWhen,
             SourceWorkflowId = document.CanonicalRef,
             SubflowInstanceId = instancePrefix,
             SubflowDomainId = domainId,
@@ -968,6 +1058,10 @@ public sealed class WorkflowCompiler
             CheckMatch = compiledCheckMatch,
             Checks = compiledChecks,
             DeliverMode = deliverMode,
+            PublishMode = publishMode,
+            TargetBranch = validatedTargetBranch,
+            PushBranch = step.PushBranch ?? false,
+            RemoteBranch = validatedRemoteBranch,
             SummaryTemplate = rewrittenSummaryTemplate,
             WalkthroughPath = rewrittenWalkthroughPath
         };
@@ -1009,6 +1103,20 @@ public sealed class WorkflowCompiler
                             CrossesSubflowExit = crossesExit,
                             SourceSubflowExit = exitName
                         });
+
+                        if (!string.IsNullOrWhiteSpace(validatedWhen))
+                        {
+                            compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                            {
+                                FromStepId = compiledId,
+                                ToStepId = nextTarget,
+                                Kind = WorkflowEdgeKind.Skip,
+                                IsLoopEdge = false,
+                                IsBoundedLoopEdge = false,
+                                CrossesSubflowExit = crossesExit,
+                                SourceSubflowExit = exitName
+                            });
+                        }
                     }
                 }
                 break;
@@ -1037,6 +1145,20 @@ public sealed class WorkflowCompiler
                             CrossesSubflowExit = crossesExit,
                             SourceSubflowExit = exitName
                         });
+
+                        if (!string.IsNullOrWhiteSpace(validatedWhen))
+                        {
+                            compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                            {
+                                FromStepId = compiledId,
+                                ToStepId = approveTarget,
+                                Kind = WorkflowEdgeKind.Skip,
+                                IsLoopEdge = false,
+                                IsBoundedLoopEdge = false,
+                                CrossesSubflowExit = crossesExit,
+                                SourceSubflowExit = exitName
+                            });
+                        }
                     }
                 }
 
@@ -1239,6 +1361,84 @@ public sealed class WorkflowCompiler
                                 SourceSubflowExit = exitName
                             });
                         }
+                    }
+                }
+                break;
+
+            case WorkflowStepKind.Publish:
+                if (!publishMode.HasValue)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "PUBLISH_MODE_REQUIRED",
+                        $"publish 步骤 '{compiledId}' 必须声明 mode（push_branch | merge_branch）。",
+                        compiledId));
+                }
+
+                if (publishMode == WorkflowPublishMode.MergeBranch && string.IsNullOrWhiteSpace(validatedTargetBranch))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "PUBLISH_TARGET_BRANCH_REQUIRED",
+                        $"publish(mode: merge_branch) 步骤 '{compiledId}' 必须声明 targetBranch（如 dev 或 '{{{{inputs.stageBranch}}}}'）。",
+                        compiledId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(step.Next))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "PUBLISH_NEXT_NOT_ALLOWED",
+                        $"publish 步骤 '{compiledId}' 应通过 onPass / onFail 流转，不允许声明 next。",
+                        compiledId));
+                }
+
+                if (string.IsNullOrWhiteSpace(step.OnPass))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "PUBLISH_ON_PASS_REQUIRED",
+                        $"publish 步骤 '{compiledId}' 必须声明 onPass。",
+                        compiledId));
+                }
+                else
+                {
+                    (string? passTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnPass, compiledId);
+                    if (!string.IsNullOrWhiteSpace(passTarget))
+                    {
+                        compiled.OnPass = passTarget;
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = passTarget,
+                            Kind = WorkflowEdgeKind.OnPass,
+                            IsLoopEdge = false,
+                            IsBoundedLoopEdge = false,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(step.OnFail))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "PUBLISH_ON_FAIL_REQUIRED",
+                        $"publish 步骤 '{compiledId}' 必须声明 onFail。",
+                        compiledId));
+                }
+                else
+                {
+                    (string? failTarget, bool crossesExit, string? exitName) = resolveTarget(step.OnFail, compiledId);
+                    if (!string.IsNullOrWhiteSpace(failTarget))
+                    {
+                        compiled.OnFail = failTarget;
+                        compiled.OutgoingEdges.Add(new CompiledWorkflowEdge
+                        {
+                            FromStepId = compiledId,
+                            ToStepId = failTarget,
+                            Kind = WorkflowEdgeKind.OnFail,
+                            IsLoopEdge = true,
+                            IsBoundedLoopEdge = hasBoundedLoopConfig,
+                            CrossesSubflowExit = crossesExit,
+                            SourceSubflowExit = exitName
+                        });
                     }
                 }
                 break;
@@ -1626,6 +1826,165 @@ public sealed class WorkflowCompiler
 
             return expr;
         });
+    }
+
+    private static string ValidateWhenTemplate(
+        string expression,
+        WorkflowDefinition definingDoc,
+        string ownerStepId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(expression);
+        foreach (WorkflowTemplateToken token in tokens)
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNCLOSED",
+                    $"步骤 '{ownerStepId}' 的 when 表达式存在未闭合的模板占位符 '{{{{{token.Expression}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_EMPTY",
+                    $"步骤 '{ownerStepId}' 的 when 表达式存在空的模板占位符 '{{{{}}}}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "WHEN_STEP_TEMPLATE_FORBIDDEN",
+                    $"步骤 '{ownerStepId}' 的 when 表达式严禁引用 '{{{{{token.Expression}}}}}'（仅允许基于 inputs.* 的静态安全布尔条件）。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                string inputName = token.Expression["inputs.".Length..];
+                if (string.IsNullOrWhiteSpace(inputName) || !definingDoc.Inputs.ContainsKey(inputName))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNDECLARED_INPUT",
+                        $"步骤 '{ownerStepId}' 的 when 表达式引用了当前流程未声明的输入变量 '{{{{{token.Expression}}}}}'。",
+                        ownerStepId));
+                }
+                continue;
+            }
+
+            diagnostics.Add(new WorkflowDiagnostic(
+                "WHEN_TEMPLATE_UNSUPPORTED_VARIABLE",
+                $"步骤 '{ownerStepId}' 的 when 表达式仅允许使用 '{{{{inputs.*}}}}' 变量，不支持 '{{{{{token.Expression}}}}}'。",
+                ownerStepId));
+        }
+
+        return expression;
+    }
+
+    private static string? ValidateBranchTemplate(
+        string rawTemplate,
+        WorkflowDefinition definingDoc,
+        string fieldName,
+        bool allowTaskVariables,
+        string ownerStepId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(rawTemplate))
+        {
+            return null;
+        }
+
+        string trimmed = rawTemplate.Trim();
+        if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
+        {
+            foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmed))
+            {
+                if (!token.IsClosed)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNCLOSED",
+                        $"步骤 '{ownerStepId}' 的 {fieldName} 存在未闭合的模板占位符 '{{{{{token.Expression}'。",
+                        ownerStepId));
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(token.Expression))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_EMPTY",
+                        $"步骤 '{ownerStepId}' 的 {fieldName} 存在空的模板占位符 '{{{{}}}}'。",
+                        ownerStepId));
+                    continue;
+                }
+
+                if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "BRANCH_STEP_TEMPLATE_FORBIDDEN",
+                        $"步骤 '{ownerStepId}' 的 {fieldName} 严禁引用 '{{{{{token.Expression}}}}}'（禁止 AI 步骤输出劫持目标分支）。",
+                        ownerStepId));
+                    continue;
+                }
+
+                if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+                {
+                    string inputName = token.Expression["inputs.".Length..];
+                    if (string.IsNullOrWhiteSpace(inputName) || !definingDoc.Inputs.ContainsKey(inputName))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "TEMPLATE_UNDECLARED_INPUT",
+                            $"步骤 '{ownerStepId}' 的 {fieldName} 引用了当前流程未声明的输入变量 '{{{{{token.Expression}}}}}'。",
+                            ownerStepId));
+                    }
+                    continue;
+                }
+
+                if (allowTaskVariables && token.Expression is "task.branch" or "task.id")
+                {
+                    continue;
+                }
+
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "BRANCH_TEMPLATE_UNSUPPORTED_VARIABLE",
+                    $"步骤 '{ownerStepId}' 的 {fieldName} 不支持变量 '{{{{{token.Expression}}}}}'（仅允许静态分支名或 '{{{{inputs.*}}}}'{(allowTaskVariables ? " / '{{task.branch}}' / '{{task.id}}'" : string.Empty)}）。",
+                    ownerStepId));
+            }
+
+            return trimmed;
+        }
+
+        if (!VcsBranchRefValidator.IsValidBranchName(trimmed, out string? refError))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_BRANCH_REF",
+                $"步骤 '{ownerStepId}' 的 {fieldName} '{trimmed}' 格式非法：{refError}",
+                ownerStepId));
+        }
+
+        return trimmed;
+    }
+
+    private static bool TryParsePublishMode(string value, out WorkflowPublishMode mode)
+    {
+        switch (value.Trim().ToLowerInvariant().Replace('-', '_'))
+        {
+            case "push_branch":
+            case "pushbranch":
+                mode = WorkflowPublishMode.PushBranch;
+                return true;
+            case "merge_branch":
+            case "mergebranch":
+                mode = WorkflowPublishMode.MergeBranch;
+                return true;
+            default:
+                mode = default;
+                return false;
+        }
     }
 
     private static bool TryParseVerifyMode(string value, out WorkflowVerifyMode mode)

@@ -3,6 +3,7 @@ using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Core.Services;
 
@@ -401,6 +402,7 @@ public sealed class TaskBoardService
                         AdapterName = spec.AdapterName,
                         Model = spec.Model,
                         VerifyPreset = spec.VerifyPreset,
+                        BaseBranchOverride = spec.BaseBranchOverride,
                         DependencyIds = resolvedDeps,
                         TagIds = [.. spec.TagIds],
                         ContextRefs = [.. spec.ContextRefs],
@@ -518,6 +520,19 @@ public sealed class TaskBoardService
             if (request.ClearWorkflowInputs || request.WorkflowInputs is not null || task.ExecutionMode != Enum_ExecutionMode.Workflow)
             {
                 task.WorkflowInputs = ResolveUpdatedWorkflowInputs(task, task.ExecutionMode, request.WorkflowInputs, request.ClearWorkflowInputs);
+            }
+
+            if (request.ClearBaseBranchOverride || request.BaseBranchOverride is not null)
+            {
+                string? nextBaseBranch = request.ClearBaseBranchOverride
+                    ? null
+                    : VcsBranchRefValidator.NormalizeOptionalBranchName(request.BaseBranchOverride, nameof(request.BaseBranchOverride));
+                bool baseBranchChanged = !string.Equals(nextBaseBranch, task.BaseBranchOverride, StringComparison.Ordinal);
+                if (baseBranchChanged && (!string.IsNullOrWhiteSpace(task.WorktreePath) || !string.IsNullOrWhiteSpace(task.BranchName)))
+                {
+                    throw new InvalidOperationException($"工单 #{taskId} 已创建隔离工作区或分支，禁止修改 BaseBranchOverride。");
+                }
+                task.BaseBranchOverride = nextBaseBranch;
             }
 
             if (request.AutoMerge.HasValue)
@@ -776,6 +791,8 @@ public sealed class TaskBoardService
             || !string.IsNullOrWhiteSpace(request.AdapterName)
             || !string.IsNullOrWhiteSpace(request.Model)
             || !string.IsNullOrWhiteSpace(request.VerifyPreset)
+            || request.ClearBaseBranchOverride
+            || request.BaseBranchOverride is not null
             || request.ParentTaskId.HasValue
             || request.ClearParentTaskId
             || request.TagIds is not null
@@ -969,6 +986,18 @@ public sealed class TaskBoardService
                     if (workflowInputsTouched)
                     {
                         task.WorkflowInputs = nextWorkflowInputs;
+                    }
+                    if (request.ClearBaseBranchOverride || request.BaseBranchOverride is not null)
+                    {
+                        string? nextBaseBranch = request.ClearBaseBranchOverride
+                            ? null
+                            : VcsBranchRefValidator.NormalizeOptionalBranchName(request.BaseBranchOverride, nameof(request.BaseBranchOverride));
+                        bool baseBranchChanged = !string.Equals(nextBaseBranch, task.BaseBranchOverride, StringComparison.Ordinal);
+                        if (baseBranchChanged && (!string.IsNullOrWhiteSpace(task.WorktreePath) || !string.IsNullOrWhiteSpace(task.BranchName)))
+                        {
+                            throw new InvalidOperationException($"工单 #{taskId} 已创建隔离工作区或分支，禁止修改 BaseBranchOverride。");
+                        }
+                        task.BaseBranchOverride = nextBaseBranch;
                     }
                     if (request.AutoMerge.HasValue)
                     {
@@ -3444,11 +3473,21 @@ public sealed class TaskBoardService
             ? _tagService.ResolveInheritedDefaults(distinctTags)
             : (null, null, null, null);
 
+        string? effectiveInheritedWorkflowId = !string.IsNullOrWhiteSpace(inheritedWorkflowId)
+            ? inheritedWorkflowId
+            : _config.DefaultWorkflowId;
+        Dictionary<string, string>? effectiveInheritedWorkflowInputs = MergeWorkflowInputs(
+            _config.DefaultWorkflowInputs,
+            inheritedWorkflowInputs);
+
         (Enum_ExecutionMode resolvedExecutionMode, string? resolvedWorkflowId) =
-            ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, inheritedWorkflowId);
+            ResolveExecutionModeAndWorkflowId(request.ExecutionMode, request.WorkflowId, effectiveInheritedWorkflowId);
         Dictionary<string, string>? resolvedWorkflowInputs = resolvedExecutionMode == Enum_ExecutionMode.Workflow
-            ? MergeWorkflowInputs(inheritedWorkflowInputs, request.WorkflowInputs)
+            ? MergeWorkflowInputs(effectiveInheritedWorkflowInputs, request.WorkflowInputs)
             : null;
+        string? normalizedBaseBranchOverride = VcsBranchRefValidator.NormalizeOptionalBranchName(
+            request.BaseBranchOverride,
+            nameof(request.BaseBranchOverride));
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         Enum_TaskStatus initialStatus = request.PublishImmediately
@@ -3506,6 +3545,7 @@ public sealed class TaskBoardService
             Model = resolvedModel,
             ModelSource = resolvedModelSource,
             VerifyPreset = resolvedPreset,
+            BaseBranchOverride = normalizedBaseBranchOverride,
             DependencyIds = distinctDeps,
             TagIds = distinctTags,
             ContextRefs = NormalizeStringList(request.ContextRefs),

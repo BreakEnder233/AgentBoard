@@ -806,6 +806,25 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         StateProbe.EnterServerSideTransition(taskId);
         try
         {
+            // 若当前审批步骤属于“交付前人工审批”，预先采集干净候选指纹，审批通过后同步签发 user 评审记录以满足 RequiredHuman。
+            VcsCandidateSnapshot? humanReviewSnapshot = null;
+            bool isPreDeliveryApproval = approved
+                && _governanceService is not null
+                && TaskDeliveryGateService.IsPreDeliveryHumanApprovalStep(graph, approvalStep);
+            if (isPreDeliveryApproval)
+            {
+                TaskItem? preApprovalTask = _boardService.GetTaskDetail(taskId)?.Task;
+                if (preApprovalTask is not null
+                    && await _vcsProvider.HasActiveWorkspaceAsync(preApprovalTask, cancellationToken).ConfigureAwait(false))
+                {
+                    VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(preApprovalTask, cancellationToken).ConfigureAwait(false);
+                    if (snap.IsClean && !string.IsNullOrWhiteSpace(snap.Fingerprint))
+                    {
+                        humanReviewSnapshot = snap;
+                    }
+                }
+            }
+
             string previousExecutionId = initialRun.CurrentExecutionId;
             DateTimeOffset now = DateTimeOffset.UtcNow;
 
@@ -944,6 +963,23 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     _workflowRepository.GetStepExecutions(runId),
                     TryComposeCurrentStep(updatedRun, graph, _boardService.GetTaskDetail(taskId)?.Task),
                     adv.Error is not null ? [adv.Error] : [new WorkflowDiagnostic("APPROVAL_FAILED", "审批推进失败。")]);
+            }
+
+            if (isPreDeliveryApproval && humanReviewSnapshot is not null && _governanceService is not null)
+            {
+                _governanceService.RecordReview(
+                    taskId,
+                    Enum_ReviewVerdict.Passed,
+                    baseRef: humanReviewSnapshot.BaselineId,
+                    candidateFingerprint: humanReviewSnapshot.Fingerprint,
+                    candidateFiles: humanReviewSnapshot.Files,
+                    reportPath: null,
+                    reportContent: string.IsNullOrWhiteSpace(note)
+                        ? $"工作流交付前人工审批（步骤：{approvalStep.Id}）已通过放行。"
+                        : note.Trim(),
+                    findings: null,
+                    reviewer: string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim(),
+                    reviewerRole: "user");
             }
 
             StateProbe.UpdateFromRun(taskId, updatedRun, graph);
@@ -1494,6 +1530,20 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             StateProbe.UpdateFromRun(taskId, run, graph);
 
+            // 条件跳过 `when`（仅 agent 与 approval 允许声明）：条件为 false 时自动无副作用跳过，不创建工作区、不拉起会话、不阻塞审批。
+            if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Approval
+                && !string.IsNullOrWhiteSpace(step.When)
+                && !WorkflowGuardEvaluator.EvaluateWhenCondition(run, graph, step))
+            {
+                bool skipped = SkipConditionalStepAndNotify(taskId, run.RunId, exec.ExecutionId, graph, step);
+                if (!skipped)
+                {
+                    WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                    return BuildOperationSuccess(latest, graph, taskId);
+                }
+                continue;
+            }
+
             switch (step.Kind)
             {
                 case WorkflowStepKind.Agent:
@@ -1554,6 +1604,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 case WorkflowStepKind.Deliver:
                 {
                     bool shouldContinue = await ExecuteDeliverStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!shouldContinue)
+                    {
+                        WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                        return BuildOperationSuccess(latest, graph, taskId);
+                    }
+                    continue;
+                }
+
+                case WorkflowStepKind.Publish:
+                {
+                    bool shouldContinue = await ExecutePublishStepAsync(taskId, run, exec, graph, step, cancellationToken)
                         .ConfigureAwait(false);
                     if (!shouldContinue)
                     {
@@ -2772,6 +2834,333 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         };
     }
 
+    /// <summary>
+    /// 查询当前工单活跃工作流中正在执行的 deliver 步骤的目标分支覆盖（deliver.targetBranch），供合并队列使用。
+    /// </summary>
+    public string? ResolveActiveDeliverTargetBranch(long taskId)
+    {
+        WorkflowRunRecord? activeRun = _workflowRepository.GetActiveRunByTaskId(taskId);
+        if (activeRun is null || activeRun.IsTerminal || string.IsNullOrWhiteSpace(activeRun.CurrentStepId))
+        {
+            return null;
+        }
+
+        CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(activeRun);
+        CompiledWorkflowStep? step = graph.FindStep(activeRun.CurrentStepId);
+        if (step is null || step.Kind != WorkflowStepKind.Deliver || string.IsNullOrWhiteSpace(step.TargetBranch))
+        {
+            return null;
+        }
+
+        return WorkflowPromptComposer.RenderTargetBranch(activeRun, graph, step);
+    }
+
+    private bool SkipConditionalStepAndNotify(
+        long taskId,
+        string runId,
+        string executionId,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string reason = $"条件 when ({step.When}) 评估为 false，已自动无副作用跳过步骤 '{step.Id}'。";
+        (bool skipped, WorkflowRunRecord? updatedRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        {
+            WorkflowRunRecord? currentRun = _workflowRepository.GetRun(runId);
+            if (currentRun is null || currentRun.IsTerminal || !string.Equals(currentRun.CurrentExecutionId, executionId, StringComparison.Ordinal))
+            {
+                return (false, currentRun);
+            }
+
+            WorkflowStepExecutionRecord? currentExec = _workflowRepository.GetStepExecution(executionId);
+            if (currentExec is null)
+            {
+                return (false, currentRun);
+            }
+
+            WorkflowAdvanceResult adv = _engine.SkipCurrentStep(currentRun, currentExec, graph, reason, now);
+            if (!adv.Succeeded)
+            {
+                return (false, currentRun);
+            }
+
+            if (adv.CompletedExecution is not null)
+            {
+                _workflowRepository.UpdateStepExecution(adv.CompletedExecution);
+            }
+
+            if (adv.NextExecution is not null)
+            {
+                _workflowRepository.InsertStepExecution(adv.NextExecution);
+            }
+
+            _workflowRepository.UpdateRun(currentRun);
+            repo.AppendEvent(
+                taskId,
+                Enum_EventKind.SystemNotice,
+                $"工作流步骤 '{step.Id}' 已按 when 条件自动跳过 -> {(currentRun.CurrentStepId ?? currentRun.Status.ToString())}。",
+                reason);
+            SyncTaskAfterRunTransitionInTransaction(repo, taskId, currentRun, adv.CompletedExecution, now);
+            return (true, currentRun);
+        }, $"workflow_step_skipped:{taskId}");
+
+        if (skipped && updatedRun is not null)
+        {
+            StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
+        }
+
+        return skipped && updatedRun is not null && !updatedRun.IsTerminal;
+    }
+
+    private async Task<bool> ExecutePublishStepAsync(
+        long taskId,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        CancellationToken cancellationToken)
+    {
+        TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+        TaskItem task = detail.Task;
+
+        if (!await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
+        {
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "publish_failed",
+                summary: "当前工单缺少活跃隔离工作区，无法执行 publish 分阶段发布。",
+                error: "NO_ACTIVE_WORKSPACE",
+                candidateFingerprint: null,
+                testRunId: null,
+                artifactPath: null).ConfigureAwait(false);
+        }
+
+        VcsCandidateSnapshot candidate = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+        if (!candidate.IsClean)
+        {
+            string dirtyList = string.Join(", ", candidate.DirtyFiles.Take(10));
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "publish_failed",
+                summary: $"执行 publish 前工作区存在未提交改动：{dirtyList}，请先 git commit 后再试。",
+                error: "WORKSPACE_DIRTY_BEFORE_PUBLISH",
+                candidateFingerprint: candidate.Fingerprint,
+                testRunId: null,
+                artifactPath: null).ConfigureAwait(false);
+        }
+
+        if (_governanceService is not null)
+        {
+            try
+            {
+                _governanceService.EnsureScopeAllowedForDelivery(task, candidate.ChangedPaths, candidate.Fingerprint, notifyParentOnBlock: false);
+            }
+            catch (Exception ex)
+            {
+                return await AdvanceServerStepAndNotifyAsync(
+                    taskId,
+                    run.RunId,
+                    exec.ExecutionId,
+                    run.CurrentStepToken!,
+                    graph,
+                    succeeded: false,
+                    verdict: "publish_failed",
+                    summary: $"publish 前修改范围校验未通过：{ex.Message}",
+                    error: ex.Message,
+                    candidateFingerprint: candidate.Fingerprint,
+                    testRunId: null,
+                    artifactPath: null).ConfigureAwait(false);
+            }
+        }
+
+        WorkflowPublishMode mode = step.PublishMode ?? WorkflowPublishMode.PushBranch;
+        VcsBranchPublishResult publishResult;
+
+        try
+        {
+            if (mode == WorkflowPublishMode.PushBranch)
+            {
+                if (!_vcsProvider.Capabilities.SupportsRemoteBranchPush)
+                {
+                    publishResult = new VcsBranchPublishResult
+                    {
+                        Succeeded = false,
+                        FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                        FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前仓库 VCS（{_vcsProvider.Capabilities.VcsKind}）不支持 publish(mode: push_branch)。"
+                    };
+                }
+                else
+                {
+                    string? remoteBranch = WorkflowPromptComposer.RenderRemoteBranch(run, graph, step, task.BranchName, task.Id);
+                    string? refErr = null;
+                    if (string.IsNullOrWhiteSpace(remoteBranch)
+                        || !VcsBranchRefValidator.IsValidBranchName(remoteBranch, out refErr))
+                    {
+                        publishResult = new VcsBranchPublishResult
+                        {
+                            Succeeded = false,
+                            RemoteBranch = remoteBranch,
+                            FailureCode = "INVALID_REMOTE_BRANCH",
+                            FailureReason = $"publish(mode: push_branch) 的远端分支名 '{remoteBranch}' 非法：{refErr ?? "不能为空"}"
+                        };
+                    }
+                    else
+                    {
+                        publishResult = await _vcsProvider.PushBranchAsync(
+                            task,
+                            remoteBranch,
+                            allowForceWithLease: true,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                }
+            }
+            else if (mode == WorkflowPublishMode.MergeBranch)
+            {
+                if (!_vcsProvider.Capabilities.SupportsMultiBranchMerge)
+                {
+                    publishResult = new VcsBranchPublishResult
+                    {
+                        Succeeded = false,
+                        FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                        FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前仓库 VCS（{_vcsProvider.Capabilities.VcsKind} / {_vcsProvider.Capabilities.EffectiveIsolationMode}）不支持 publish(mode: merge_branch)（仅 Git Worktree 隔离模式可用）。"
+                    };
+                }
+                else
+                {
+                    string? targetBranch = WorkflowPromptComposer.RenderTargetBranch(run, graph, step);
+                    string? refErr = null;
+                    if (string.IsNullOrWhiteSpace(targetBranch)
+                        || !VcsBranchRefValidator.IsValidBranchName(targetBranch, out refErr))
+                    {
+                        publishResult = new VcsBranchPublishResult
+                        {
+                            Succeeded = false,
+                            TargetBranch = targetBranch,
+                            FailureCode = "INVALID_TARGET_BRANCH",
+                            FailureReason = $"publish(mode: merge_branch) 的目标分支 '{targetBranch}' 非法：{refErr ?? "不能为空"}"
+                        };
+                    }
+                    else
+                    {
+                        Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = _governanceService is not null
+                            ? ctx =>
+                            {
+                                try
+                                {
+                                    HashSet<string> paths = ctx.CandidateFiles.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                                    _governanceService.EnsureScopeAllowedForDelivery(task, paths, candidate.Fingerprint, notifyParentOnBlock: false);
+                                    return Task.FromResult<string?>(null);
+                                }
+                                catch (Exception ex)
+                                {
+                                    return Task.FromResult<string?>(ex.Message);
+                                }
+                            }
+                            : null;
+
+                        publishResult = await _vcsProvider.MergeBranchForwardOnlyAsync(
+                            task,
+                            targetBranch,
+                            candidate,
+                            preCommitGuard,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                }
+            }
+            else
+            {
+                publishResult = new VcsBranchPublishResult
+                {
+                    Succeeded = false,
+                    FailureCode = "UNSUPPORTED_PUBLISH_MODE",
+                    FailureReason = $"不支持的 publish 模式：{mode}。"
+                };
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "工作流 publish 步骤 '{StepId}'（工单 #{TaskId}）执行异常", step.Id, taskId);
+            publishResult = new VcsBranchPublishResult
+            {
+                Succeeded = false,
+                FailureCode = "PUBLISH_EXCEPTION",
+                FailureReason = ex.Message
+            };
+        }
+
+        if (publishResult.Succeeded)
+        {
+            string shortCommit = !string.IsNullOrWhiteSpace(publishResult.CommitHash)
+                ? publishResult.CommitHash[..Math.Min(12, publishResult.CommitHash.Length)]
+                : string.Empty;
+            string okSummary = mode == WorkflowPublishMode.PushBranch
+                ? $"已推送任务分支至远端 '{publishResult.RemoteBranch}'（提交：{shortCommit}，任务分支与工作区保持完好）。"
+                : $"已前向合入目标分支 '{publishResult.TargetBranch}'（提交：{shortCommit}，{(publishResult.PushedToRemote ? "已推送远端" : "本地快进完成")}，任务分支与工作区保持完好）。";
+
+            Dictionary<string, string> fields = new(StringComparer.Ordinal)
+            {
+                ["mode"] = mode.ToString(),
+                ["pushedToRemote"] = publishResult.PushedToRemote ? "true" : "false"
+            };
+            if (!string.IsNullOrWhiteSpace(publishResult.TargetBranch))
+            {
+                fields["targetBranch"] = publishResult.TargetBranch;
+            }
+            if (!string.IsNullOrWhiteSpace(publishResult.RemoteBranch))
+            {
+                fields["remoteBranch"] = publishResult.RemoteBranch;
+            }
+            if (!string.IsNullOrWhiteSpace(publishResult.CommitHash))
+            {
+                fields["commitHash"] = publishResult.CommitHash;
+            }
+
+            _boardService.AppendTaskNotice(taskId, $"[Workflow Publish:{step.Id}] {okSummary}");
+
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: true,
+                verdict: "published",
+                summary: okSummary,
+                error: null,
+                candidateFingerprint: candidate.Fingerprint,
+                testRunId: null,
+                artifactPath: null,
+                fields: fields).ConfigureAwait(false);
+        }
+
+        string errMsg = publishResult.FailureReason ?? $"分阶段发布步骤 '{step.Id}' 失败。";
+        return await AdvanceServerStepAndNotifyAsync(
+            taskId,
+            run.RunId,
+            exec.ExecutionId,
+            run.CurrentStepToken!,
+            graph,
+            succeeded: false,
+            verdict: "publish_failed",
+            summary: $"分阶段发布失败：{errMsg}",
+            error: errMsg,
+            candidateFingerprint: candidate.Fingerprint,
+            testRunId: null,
+            artifactPath: null).ConfigureAwait(false);
+    }
+
     private async Task<bool> ExecuteDeliverStepAsync(
         long taskId,
         WorkflowRunRecord run,
@@ -2833,6 +3222,29 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return false;
             }
 
+            string? renderedTargetBranch = WorkflowPromptComposer.RenderTargetBranch(run, graph, step);
+            if (!string.IsNullOrWhiteSpace(renderedTargetBranch))
+            {
+                if (!VcsBranchRefValidator.IsValidBranchName(renderedTargetBranch, out string? refErr))
+                {
+                    throw new InvalidOperationException($"deliver.targetBranch '{renderedTargetBranch}' 非法：{refErr}");
+                }
+                if (!_vcsProvider.Capabilities.SupportsBranch)
+                {
+                    throw new InvalidOperationException(
+                        $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前仓库 VCS（{_vcsProvider.Capabilities.VcsKind}）不支持 deliver.targetBranch='{renderedTargetBranch}'。");
+                }
+            }
+
+            string? renderedRemoteBranch = step.PushBranch
+                ? WorkflowPromptComposer.RenderRemoteBranch(run, graph, step, task.BranchName, task.Id)
+                : null;
+            if (step.PushBranch && !string.IsNullOrWhiteSpace(renderedRemoteBranch)
+                && !VcsBranchRefValidator.IsValidBranchName(renderedRemoteBranch, out string? remoteRefErr))
+            {
+                throw new InvalidOperationException($"deliver.remoteBranch '{renderedRemoteBranch}' 非法：{remoteRefErr}");
+            }
+
             TaskItem submitted = await taskCoordinator.SubmitTaskDeliverableAsync(
                 taskId,
                 summary,
@@ -2842,7 +3254,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 unresolved: null,
                 autoMergeOverride: autoMergeOverride,
                 skipTestCheck: false,
-                allowWorkflowEngineCaller: true).ConfigureAwait(false);
+                allowWorkflowEngineCaller: true,
+                pushBranchOnBranchOnly: step.PushBranch,
+                remoteBranchOnBranchOnly: renderedRemoteBranch).ConfigureAwait(false);
 
             if (submitted.Status == Enum_TaskStatus.MergeQueued)
             {
@@ -3057,7 +3471,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         string? error,
         string? candidateFingerprint,
         string? testRunId,
-        string? artifactPath)
+        string? artifactPath,
+        IReadOnlyDictionary<string, string>? fields = null)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         (bool advanced, WorkflowRunRecord? updatedRun) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
@@ -3084,6 +3499,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 CandidateFingerprint = candidateFingerprint,
                 TestRunId = testRunId,
                 ArtifactPath = artifactPath,
+                Fields = fields,
                 NowUtc = now
             });
 

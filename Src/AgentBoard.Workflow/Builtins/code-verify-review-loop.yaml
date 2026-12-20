@@ -1,7 +1,7 @@
 schemaVersion: 1
 id: code-verify-review-loop
 name: 代码验证与独立审查闭环
-description: 先通过托管测试队列验证干净候选版本，再由独立新会话审查同一候选版本并桥接 record_review；若审查要求修改则修复后强制回流 run_tests，保证 verifiedFingerprint == reviewedFingerprint == currentFingerprint 且工作区干净。
+description: 先通过托管测试队列验证干净候选版本，再由独立新会话审查同一候选版本并桥接 record_review；若审查要求修改则修复后强制回流 run_tests，保证 verifiedFingerprint == reviewedFingerprint == currentFingerprint 且审查会话独立、工作区干净。
 kind: subflow
 entry: run_tests
 maxTotalSteps: 40
@@ -16,6 +16,16 @@ inputs:
     required: false
     default: 审查代码改动正确性、边界条件、并发锁序、测试覆盖、作用域合规与技术债
     description: 代码审查准则
+  fixModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选修复步骤模型或档位（如 flash / pro；留空继承工单默认模型）
+  reviewModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选独立代码审查模型或档位（如 pro / flash；留空继承工单默认模型）
 exits:
   - passed
   - escalated
@@ -36,7 +46,13 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    model: "{{inputs.fixModel}}"
     evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 修复完成后必须执行 git commit 保持工作区干净
     prompt: |
       托管构建/测试未通过（第 {{steps.run_tests.globalAttempt}} 次）：
       {{steps.run_tests.summary}}
@@ -50,6 +66,7 @@ steps:
     workspace: isolated
     session: fresh
     sessionLocalFallback: subagent
+    model: "{{inputs.reviewModel}}"
     evidenceKind: review
     governanceBridge: record_review
     prompt: |
@@ -67,27 +84,37 @@ steps:
         required: true
         role: review
         description: 针对当前已验证 Candidate 的独立代码审查报告
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: required_outputs
+          description: 独立代码审查报告必须已落盘且非空
+        - kind: workspace_clean
+          description: 审查阶段严禁产生未提交改动
     next: verdict_gate
 
   - id: verdict_gate
     title: 审查与候选指纹一致性门禁
     kind: verify
     mode: check
-    check:
-      artifactPath: reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md
-      verdictField: verdict
-      passValues:
-        - pass
-        - passed
-        - consensus
-        - approved
-      failValues:
-        - fail
-        - failed
-        - needs_changes
-        - rejected
-      requireCleanCandidate: true
-      requireCandidateMatch: true
+    match: all
+    checks:
+      - kind: verdict
+        artifactPath: reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md
+        verdictField: verdict
+        passValues:
+          - pass
+          - passed
+          - consensus
+          - approved
+        failValues:
+          - fail
+          - failed
+          - needs_changes
+          - rejected
+      - kind: workspace_clean
+      - kind: reviewer_independent
+        requireCandidateMatch: true
     maxIterations: 3
     onMaxIterations: escalated
     onPass: passed
@@ -98,7 +125,13 @@ steps:
     kind: agent
     workspace: isolated
     session: reuse
+    model: "{{inputs.fixModel}}"
     evidenceKind: code
+    exitConditions:
+      maxRejections: 3
+      checks:
+        - kind: workspace_clean
+          description: 修复完成后必须执行 git commit 保持工作区干净
     prompt: |
       独立代码审查未通过或候选指纹失效（裁决摘要：{{steps.verdict_gate.summary}}）。
       请阅读审查报告 `reviews/{{subflow.instanceId}}-r{{steps.review.globalAttempt}}.md`，在隔离工作区内完成修复并 git commit 保持工作区干净。

@@ -25,6 +25,52 @@ public interface IVcsWorkspaceProvider
         VcsCandidateSnapshot? expectedSubmittedCandidate,
         Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
         CancellationToken cancellationToken);
+    Task<VcsApplyResult> ApplyToBaselineAsync(
+        TaskItem task,
+        VcsCandidateSnapshot? expectedSubmittedCandidate,
+        Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+        string? targetBranchOverride,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(targetBranchOverride))
+        {
+            return ApplyToBaselineAsync(task, expectedSubmittedCandidate, preCommitGuard, cancellationToken);
+        }
+
+        return Task.FromResult(new VcsApplyResult
+        {
+            Succeeded = false,
+            FailureKind = Enums.Enum_MergeFailureKind.WorkspaceInvalid,
+            FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）不支持自定义目标分支合入（targetBranch={targetBranchOverride}）。"
+        });
+    }
+    Task<VcsBranchPublishResult> PushBranchAsync(
+        TaskItem task,
+        string? remoteBranchName,
+        bool allowForceWithLease,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new VcsBranchPublishResult
+        {
+            Succeeded = false,
+            RemoteBranch = remoteBranchName,
+            FailureKind = Enums.Enum_MergeFailureKind.WorkspaceInvalid,
+            FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+            FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）不支持远端分支推送。"
+        });
+    Task<VcsBranchPublishResult> MergeBranchForwardOnlyAsync(
+        TaskItem task,
+        string targetBranch,
+        VcsCandidateSnapshot? expectedSubmittedCandidate,
+        Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new VcsBranchPublishResult
+        {
+            Succeeded = false,
+            TargetBranch = targetBranch,
+            FailureKind = Enums.Enum_MergeFailureKind.WorkspaceInvalid,
+            FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+            FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前 VCS（{Capabilities.VcsKind}）不支持多分支前向合入（targetBranch={targetBranch}）。"
+        });
     Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken);
     Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken);
     Task HydrateExpandedScopesAsync(TaskItem task, IReadOnlyList<string> addedPaths, CancellationToken cancellationToken)

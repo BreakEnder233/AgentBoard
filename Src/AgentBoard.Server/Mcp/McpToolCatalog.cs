@@ -475,7 +475,8 @@ public static class McpToolCatalog
                         publishImmediately = new { type = "boolean" },
                         adapterName = new { type = "string" },
                         model = new { type = "string" },
-                        verifyPreset = new { type = "string" }
+                        verifyPreset = new { type = "string" },
+                        baseBranchOverride = new { type = "string", description = "可选覆盖本工单的基线分支（如 dev）" }
                     }
                 }
             },
@@ -521,7 +522,8 @@ public static class McpToolCatalog
                                     publishImmediately = new { type = "boolean" },
                                     adapterName = new { type = "string" },
                                     model = new { type = "string" },
-                                    verifyPreset = new { type = "string" }
+                                    verifyPreset = new { type = "string" },
+                                    baseBranchOverride = new { type = "string" }
                                 }
                             }
                         }
@@ -577,6 +579,8 @@ public static class McpToolCatalog
                         model = new { type = "string" },
                         useDefaultModel = new { type = "boolean" },
                         verifyPreset = new { type = "string" },
+                        baseBranchOverride = new { type = "string" },
+                        clearBaseBranchOverride = new { type = "boolean" },
                         dependencyIds = new { type = "array", items = new { type = "integer" } },
                         addDependencyIds = new { type = "array", items = new { type = "integer" } },
                         removeDependencyIds = new { type = "array", items = new { type = "integer" } },

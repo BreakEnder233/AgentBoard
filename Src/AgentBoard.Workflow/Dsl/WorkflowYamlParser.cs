@@ -20,6 +20,7 @@ public static class WorkflowYamlParser
         .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowSessionLocalFallback>())
         .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowVerifyMode>())
         .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowDeliverMode>())
+        .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowPublishMode>())
         .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowDecisionRole>())
         .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowEvidenceKind>())
         .WithTypeConverter(new SnakeCaseEnumYamlConverter<WorkflowGovernanceBridge>())

@@ -191,6 +191,13 @@ public sealed class SessionLocalWorkflowService
                 "session_local 模式没有隔离工单工作区与主仓受信任环境，不支持 verify(mode: check_preset) 步骤，请通过 task_bound 工单运行。")]);
         }
 
+        if (graph.HasPublish)
+        {
+            return FailureResult([new WorkflowDiagnostic(
+                "SESSION_LOCAL_PUBLISH_UNSUPPORTED",
+                "session_local 模式没有隔离工单工作区与 Git 任务分支，不支持 kind: publish 步骤，请通过 task_bound 工单运行。")]);
+        }
+
         DateTimeOffset now = request.NowUtc ?? DateTimeOffset.UtcNow;
         WorkflowStartResult startResult = _engine.StartRun(graph, new WorkflowStartOptions
         {
@@ -820,6 +827,38 @@ public sealed class SessionLocalWorkflowService
         while (!run.IsTerminal && currentExec is not null && !string.IsNullOrWhiteSpace(run.CurrentStepId) && guard++ < maxGuard)
         {
             CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+
+            if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Approval
+                && !string.IsNullOrWhiteSpace(step.When)
+                && !WorkflowGuardEvaluator.EvaluateWhenCondition(run, graph, step))
+            {
+                WorkflowAdvanceResult skipAdv = _engine.SkipCurrentStep(
+                    run,
+                    currentExec,
+                    graph,
+                    reason: $"条件 when ({step.When}) 为 false，自动跳过步骤 '{step.Id}'。",
+                    nowUtc: now);
+                if (!skipAdv.Succeeded)
+                {
+                    _logger?.LogWarning("自动跳过步骤 {StepId} 失败：{Error}", step.Id, skipAdv.Error?.Message);
+                    break;
+                }
+
+                if (skipAdv.CompletedExecution is not null)
+                {
+                    _repository.UpdateStepExecution(skipAdv.CompletedExecution);
+                    driven.Add(skipAdv.CompletedExecution);
+                }
+
+                if (skipAdv.NextExecution is not null)
+                {
+                    _repository.InsertStepExecution(skipAdv.NextExecution);
+                }
+
+                _repository.UpdateRun(run);
+                currentExec = skipAdv.NextExecution;
+                continue;
+            }
 
             if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.Check)
             {

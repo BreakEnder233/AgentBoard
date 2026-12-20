@@ -18,7 +18,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         RequireWalkthrough, WalkthroughDocPath,
         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson
+        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride
         """;
 
     private readonly string _connectionString;
@@ -487,6 +487,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WaitKind", "INTEGER NOT NULL DEFAULT 0");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "SessionRecordsJson", "TEXT NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "WorkflowInputsJson", "TEXT NULL");
+            SqliteConnectionHelper.EnsureColumnExists(connection, "Tasks", "BaseBranchOverride", "TEXT NULL");
 
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultRequireWalkthrough", "INTEGER NULL");
             SqliteConnectionHelper.EnsureColumnExists(connection, "Tags", "DefaultWorkflowId", "TEXT NULL");
@@ -660,7 +661,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         RequireWalkthrough, WalkthroughDocPath,
                         ContextRefsJson, ExcludedScopesJson, ChangedFilesJson,
                         AllowedScopesJson, CurrentPlanVersion, CurrentPlanSha256, CurrentScopeRevision, LatestReviewVerdict, LatestReviewCandidateHash, ModelSource,
-                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson
+                        WorkflowId, WorkflowRunId, WaitKind, SessionRecordsJson, WorkflowInputsJson, BaseBranchOverride
                     ) VALUES (
                         $parentTaskId, $title, $description, $priority, $executionMode, $dispatchMode, $status, $autoMerge,
                         $adapterName, $model, $verifyPreset, $sessionId, $sessionTitle, $branchName,
@@ -672,7 +673,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         $requireWalkthrough, $walkthroughDocPath,
                         $contextRefsJson, $excludedScopesJson, $changedFilesJson,
                         $allowedScopesJson, $currentPlanVersion, $currentPlanSha256, $currentScopeRevision, $latestReviewVerdict, $latestReviewCandidateHash, $modelSource,
-                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson
+                        $workflowId, $workflowRunId, $waitKind, $sessionRecordsJson, $workflowInputsJson, $baseBranchOverride
                     );
                     SELECT last_insert_rowid();
                     """);
@@ -751,7 +752,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                         WorkflowRunId = $workflowRunId,
                         WaitKind = $waitKind,
                         SessionRecordsJson = $sessionRecordsJson,
-                        WorkflowInputsJson = $workflowInputsJson
+                        WorkflowInputsJson = $workflowInputsJson,
+                        BaseBranchOverride = $baseBranchOverride
                     WHERE Id = $id;
                     """);
                 command.Parameters.AddWithValue("$id", item.Id);
@@ -1155,6 +1157,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
         command.Parameters.AddWithValue("$sessionRecordsJson", (object?)sessionRecordsJson ?? DBNull.Value);
         string? workflowInputsJson = item.WorkflowInputs is { Count: > 0 } ? JsonSerializer.Serialize(item.WorkflowInputs) : null;
         command.Parameters.AddWithValue("$workflowInputsJson", (object?)workflowInputsJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("$baseBranchOverride", (object?)item.BaseBranchOverride ?? DBNull.Value);
     }
 
     private static TaskItem ReadTaskItem(SqliteDataReader reader)
@@ -1263,7 +1266,8 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
             WorkflowRunId = reader.IsDBNull(54) ? null : reader.GetString(54),
             WaitKind = reader.IsDBNull(55) ? Enum_WaitKind.None : (Enum_WaitKind)reader.GetInt32(55),
             SessionRecords = ReadSessionRecordsJson(reader, 56),
-            WorkflowInputs = ReadStringDictionaryJson(reader, 57)
+            WorkflowInputs = ReadStringDictionaryJson(reader, 57),
+            BaseBranchOverride = reader.IsDBNull(58) ? null : reader.GetString(58)
         };
     }
 

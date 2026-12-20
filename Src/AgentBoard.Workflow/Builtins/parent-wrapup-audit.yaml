@@ -16,12 +16,23 @@ inputs:
     required: false
     default: 独立核查全量子单交付成果、跨模块接口边界、技术债残留、测试覆盖与潜在回归风险
     description: 父单独立审计重点准则
+  summaryModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选父单汇总与总结模型或档位（如 flash / pro；留空继承工单默认模型）
+  auditModel:
+    type: string
+    required: false
+    default: ""
+    description: 可选独立审计模型或档位（如 pro；留空继承工单默认模型）
 steps:
   - id: summarize_subtasks
     title: 汇总子单交付与边界检查
     kind: agent
     workspace: read_only
     session: reuse
+    model: "{{inputs.summaryModel}}"
     evidenceKind: artifact
     prompt: |
       你正在执行父工单收尾工作流（父工单：#{{task.id}} {{task.title}}）。
@@ -44,6 +55,8 @@ steps:
       artifact: wrapup-summary.md
       criteria: "{{inputs.criteria}}"
       fixPrompt: 独立审计发现汇总或跨模块边界存在遗留问题。请核查并修正问题后更新 `wrapup-summary.md`，再重新进入独立审计复核。
+      reviewModel: "{{inputs.auditModel}}"
+      fixModel: "{{inputs.summaryModel}}"
     exits:
       consensus: record_audit_consensus
       escalated: $escalate
@@ -53,6 +66,7 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    model: "{{inputs.summaryModel}}"
     evidenceKind: review
     governanceBridge: record_parent_audit
     prompt: |
@@ -65,6 +79,7 @@ steps:
     kind: agent
     workspace: read_only
     session: reuse
+    model: "{{inputs.summaryModel}}"
     evidenceKind: walkthrough
     prompt: |
       父单独立审计已通过共识。

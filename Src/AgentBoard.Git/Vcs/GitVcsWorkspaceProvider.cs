@@ -64,7 +64,10 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         if (probe.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup &&
             _gitManager is GitWorkspaceManager concreteManager)
         {
-            WorktreeLease inPlaceLease = await concreteManager.CreateInPlaceTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
+            WorktreeLease inPlaceLease = await concreteManager.CreateInPlaceTaskWorktreeAsync(
+                task.Id,
+                task.BaseBranchOverride,
+                cancellationToken).ConfigureAwait(false);
             return new VcsWorkspaceLease
             {
                 WorkspacePath = inPlaceLease.WorktreePath,
@@ -76,7 +79,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             };
         }
 
-        WorktreeLease lease = await _gitManager.CreateTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
+        WorktreeLease lease = _gitManager is GitWorkspaceManager worktreeManager
+            ? await worktreeManager.CreateTaskWorktreeAsync(task.Id, task.BaseBranchOverride, cancellationToken).ConfigureAwait(false)
+            : await _gitManager.CreateTaskWorktreeAsync(task.Id, cancellationToken).ConfigureAwait(false);
         return new VcsWorkspaceLease
         {
             WorkspacePath = lease.WorktreePath,
@@ -110,7 +115,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return null;
         }
 
-        string? baseRef = await GitTaskChangedPathsCollector.ResolveLocalBaseRefAsync(_processRunner, _config, cancellationToken).ConfigureAwait(false);
+        string? baseRef = await GitTaskChangedPathsCollector
+            .ResolveLocalBaseRefAsync(_processRunner, _config, task.BaseBranchOverride, cancellationToken)
+            .ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(baseRef))
         {
             return null;
@@ -188,7 +195,9 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         string commitHash = commitRes.Succeeded ? commitRes.StandardOutput.Trim() : string.Empty;
         string treeHash = treeRes.Succeeded ? treeRes.StandardOutput.Trim() : commitHash;
 
-        string? localBaseRef = await GitTaskChangedPathsCollector.ResolveLocalBaseRefAsync(_processRunner, _config, cancellationToken).ConfigureAwait(false);
+        string? localBaseRef = await GitTaskChangedPathsCollector
+            .ResolveLocalBaseRefAsync(_processRunner, _config, task.BaseBranchOverride, cancellationToken)
+            .ConfigureAwait(false);
         string? baseRef = !string.IsNullOrWhiteSpace(localBaseRef)
             ? localBaseRef
             : task.BaselineCommitHash;
@@ -319,10 +328,25 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         return null;
     }
 
+    public Task<VcsApplyResult> ApplyToBaselineAsync(
+        TaskItem task,
+        VcsCandidateSnapshot? expectedSubmittedCandidate,
+        Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+        CancellationToken cancellationToken)
+    {
+        return ApplyToBaselineAsync(
+            task,
+            expectedSubmittedCandidate,
+            preCommitGuard,
+            targetBranchOverride: null,
+            cancellationToken);
+    }
+
     public async Task<VcsApplyResult> ApplyToBaselineAsync(
         TaskItem task,
         VcsCandidateSnapshot? expectedSubmittedCandidate,
         Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+        string? targetBranchOverride,
         CancellationToken cancellationToken)
     {
         MergeExecutionResult mergeResult = _gitManager is GitWorkspaceManager concreteManager
@@ -330,6 +354,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
                 task,
                 expectedSubmittedCandidate?.Fingerprint,
                 preCommitGuard,
+                targetBranchOverride,
                 cancellationToken).ConfigureAwait(false)
             : await _gitManager.RebaseVerifyAndMergeAsync(task, cancellationToken).ConfigureAwait(false);
 
@@ -348,6 +373,53 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             LocalBaseBranchUpdated = mergeResult.LocalBaseBranchUpdated,
             LocalBaseBranchSyncMessage = mergeResult.LocalBaseBranchSyncMessage
         };
+    }
+
+    public async Task<VcsBranchPublishResult> PushBranchAsync(
+        TaskItem task,
+        string? remoteBranchName,
+        bool allowForceWithLease,
+        CancellationToken cancellationToken)
+    {
+        if (_gitManager is not GitWorkspaceManager concreteManager)
+        {
+            return new VcsBranchPublishResult
+            {
+                Succeeded = false,
+                RemoteBranch = remoteBranchName ?? task.BranchName,
+                FailureKind = Enum_MergeFailureKind.WorkspaceInvalid,
+                FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                FailureReason = "[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前 Git 管理器不支持远端分支推送。"
+            };
+        }
+
+        return await concreteManager
+            .PushBranchAsync(task, remoteBranchName, allowForceWithLease, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<VcsBranchPublishResult> MergeBranchForwardOnlyAsync(
+        TaskItem task,
+        string targetBranch,
+        VcsCandidateSnapshot? expectedSubmittedCandidate,
+        Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+        CancellationToken cancellationToken)
+    {
+        if (!Capabilities.SupportsMultiBranchMerge || _gitManager is not GitWorkspaceManager concreteManager)
+        {
+            return new VcsBranchPublishResult
+            {
+                Succeeded = false,
+                TargetBranch = targetBranch,
+                FailureKind = Enum_MergeFailureKind.WorkspaceInvalid,
+                FailureCode = "WORKFLOW_VCS_BRANCH_UNSUPPORTED",
+                FailureReason = $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前 Git 隔离模式（{Capabilities.EffectiveIsolationMode}）不支持多分支前向合入（targetBranch={targetBranch}），请切换为 Git Worktree 隔离模式或改用 push_branch。"
+            };
+        }
+
+        return await concreteManager
+            .MergeBranchForwardOnlyAsync(task, targetBranch, expectedSubmittedCandidate, preCommitGuard, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken)
