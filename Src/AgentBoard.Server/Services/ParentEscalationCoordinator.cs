@@ -266,7 +266,7 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
-        string prompt = BuildOfflineSessionWakePrompt(task, reason);
+        string prompt = BuildOfflineSessionWakePrompt(task, reason, adapter.Capabilities.PromptProfile);
         bool sent = await adapter.SendPromptToSessionAsync(sessionId, prompt, cancellationToken).ConfigureAwait(false);
         if (sent)
         {
@@ -332,7 +332,6 @@ public sealed class ParentEscalationCoordinator
             return false;
         }
 
-        string prompt = BuildDesignerArbitrationPrompt(parent, escalation);
         string? existingDesignerSessionId = ResolveDesignerSessionId(parent);
         if (!string.IsNullOrWhiteSpace(existingDesignerSessionId))
         {
@@ -352,8 +351,9 @@ public sealed class ParentEscalationCoordinator
 
             if (sessionAdapter is not null && sessionAdapter.IsAvailable)
             {
+                string sessionPrompt = BuildDesignerArbitrationPrompt(parent, escalation, sessionAdapter.Capabilities.PromptProfile);
                 bool sent = await sessionAdapter
-                    .SendPromptToSessionAsync(existingDesignerSessionId, prompt, cancellationToken)
+                    .SendPromptToSessionAsync(existingDesignerSessionId, sessionPrompt, cancellationToken)
                     .ConfigureAwait(false);
                 if (sent)
                 {
@@ -374,6 +374,7 @@ public sealed class ParentEscalationCoordinator
             }
         }
 
+        string prompt = BuildDesignerArbitrationPrompt(parent, escalation, adapter.Capabilities.PromptProfile);
         string arbitrationTitle = $"[#{parent.Id}][仲裁 #{escalation.ChildTaskId}] {parent.Title}";
         AdapterLaunchRequest launchRequest = new()
         {
@@ -766,81 +767,80 @@ public sealed class ParentEscalationCoordinator
         return null;
     }
 
-    internal string BuildDesignerArbitrationPrompt(TaskItem parent, ParentEscalationEvent escalation)
+    internal string BuildDesignerArbitrationPrompt(
+        TaskItem parent,
+        ParentEscalationEvent escalation,
+        HarnessPromptProfile? promptProfile = null)
     {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         string repoId = _boardService.Config.RepositoryId;
-        string repoArg = string.IsNullOrWhiteSpace(repoId) ? string.Empty : $", repoId=\"{repoId}\"";
+        string repoArg = profile.SupportsPerSessionMcpBinding || string.IsNullOrWhiteSpace(repoId)
+            ? string.Empty
+            : $", repoId=\"{repoId}\"";
         StringBuilder sb = new();
-        sb.AppendLine($"[AgentBoard 父单设计师仲裁通知] 父工单 #{parent.Id}《{parent.Title}》");
-        sb.AppendLine();
-        sb.AppendLine($"子工单 #{escalation.ChildTaskId}《{escalation.ChildTaskTitle}》触发了**{FormatKindLabel(escalation.EscalationKind)}**，请你作为统筹设计师先行评估并给出裁决（避免直接打扰人工）：");
-        sb.AppendLine();
-        sb.AppendLine($"- 事件摘要：{escalation.Summary}");
+        sb.AppendLine($"[父单设计师仲裁] 父单 #{parent.Id}《{parent.Title}》← 子单 #{escalation.ChildTaskId}《{escalation.ChildTaskTitle}》（{FormatKindLabel(escalation.EscalationKind)}）");
+        sb.AppendLine($"- 摘要：{escalation.Summary}");
         if (escalation.PendingScopeRevisionId.HasValue)
         {
-            sb.AppendLine($"- 待审批申请 ID：`{escalation.PendingScopeRevisionId.Value}`");
+            sb.AppendLine($"- 待审批 ID：`{escalation.PendingScopeRevisionId.Value}`");
         }
         if (escalation.RequestedPaths.Count > 0)
         {
-            sb.AppendLine($"- 申请扩大范围路径：{string.Join("、", escalation.RequestedPaths.Select(p => $"`{p}`"))}");
+            sb.AppendLine($"- 申请路径：{string.Join("、", escalation.RequestedPaths.Select(p => $"`{p}`"))}");
         }
         if (!string.IsNullOrWhiteSpace(escalation.Reason))
         {
-            sb.AppendLine($"- 子工单说明：{escalation.Reason}");
+            sb.AppendLine($"- 说明：{escalation.Reason}");
         }
 
         sb.AppendLine();
-        sb.AppendLine("## 你的评估与裁决步骤");
-        sb.AppendLine($"1. 请先调用 `board_get_progress(taskId={escalation.ChildTaskId}{repoArg})`、`board_list_messages(taskId={parent.Id}, unreadOnly=true{repoArg})`、`board_manage_governance(action=\"get\", taskId={escalation.ChildTaskId}{repoArg})` 与 `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})` 核对子工单请示与提交差异（如需完整事件流再调用紧凑默认 `board_get_task(taskId={escalation.ChildTaskId}{repoArg})`）。");
+        sb.AppendLine("## 裁决步骤");
+        sb.AppendLine($"1. 核查现状：调 `board_get_progress(taskId={escalation.ChildTaskId}{repoArg})`、`board_list_messages(taskId={parent.Id}, unreadOnly=true{repoArg})`、`board_manage_governance(action=\"get\", taskId={escalation.ChildTaskId}{repoArg})` 与 `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})`。");
         if (escalation.PendingScopeRevisionId.HasValue)
         {
-            sb.AppendLine("2. **独立审慎评价，不要盲目批准范围扩张**：若子工单是因为测试体量/预算超标、单文件过大或局部规范检查失败而想修改基线/配置/预算文件，应优先要求子工单合并重复用例、精简冗余断言或拆分至更细的分片，而不是放开配置修改权限。");
+            sb.AppendLine("2. 审慎评估：勿盲目放开配置/预算/基线权限，优先指导子单合并用例、精简改动或拆分任务。");
+            sb.AppendLine($"3. 执行裁决（子单若已 Failed 裁决后补调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`）：");
+            sb.AppendLine($"   - 同意：`board_manage_governance(action=\"approve_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, approvalText=\"...\"{repoArg})`");
+            sb.AppendLine($"   - 驳回并给替代方案：`board_manage_governance(action=\"reject_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, reason=\"...\"{repoArg})`");
         }
         else if (string.Equals(escalation.EscalationKind, "ChildQuestion", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("2. **独立评估子工单请示并尽快回复（避免子工单等待超时）**：若涉及 `ExcludedScopes` 黑名单文件（执行阶段不允许直接移除黑名单），请结合整体依赖决定：指导子工单采用兼容过渡方案（把跨模块清理留待后续拥有该目录权限的子单或新拆子单处理），或给出明确接口边界裁决。");
+            sb.AppendLine("2. 尽快评估回复：若涉 `ExcludedScopes` 黑名单（不可直接移除），指导兼容过渡方案或明确边界。");
+            sb.AppendLine($"3. 裁决回复：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Reply\", content=\"...\"{repoArg})`（按需配合 `approve_expand`/`reject_expand` 或 `board_create_task`）。");
         }
         else if (string.Equals(escalation.EscalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase))
         {
-            sb.AppendLine("2. **重点核查交付校验失败原因**：确认是否存在交卷后未评审改动、范围越界/黑名单违规，或分支提交与期望快照不一致；切勿盲目重试，须先判定风险并明确修复动作。");
+            sb.AppendLine("2. 核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
+            sb.AppendLine($"3. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，必要时调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
         }
         else
         {
-            sb.AppendLine("2. **重点核查失败根因**：结合事件日志与测试输出判定属于可修复的代码/冲突/环境问题，还是需要调整任务拆分或需求边界。");
+            sb.AppendLine("2. 核查失败根因，区分可修复问题与任务拆分边界调整。");
+            sb.AppendLine($"3. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，若已 Failed 则调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
         }
-        sb.AppendLine("3. 根据评估结果执行以下裁决之一：");
-        if (escalation.PendingScopeRevisionId.HasValue)
-        {
-            sb.AppendLine($"   - **同意扩范围**：调用 `board_manage_governance(action=\"approve_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, approvalText=\"你的审批依据\"{repoArg})`（服务端会自动通过信箱实时唤醒子工单继续施工；若子工单已处于 Failed 状态，请再调用 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})` 恢复施工）。");
-            sb.AppendLine($"   - **驳回并给出替代方案（推荐用于不合理扩范围）**：调用 `board_manage_governance(action=\"reject_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, reason=\"驳回理由及具体替代修改方案\"{repoArg})`（服务端会自动通过信箱把替代方案发给子工单并唤醒它继续修改；若子工单已处于 Failed 状态，随后调用 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`）。");
-        }
-        else if (string.Equals(escalation.EscalationKind, "ChildQuestion", StringComparison.OrdinalIgnoreCase))
-        {
-            sb.AppendLine($"   - **直接回复裁决方案（实时唤醒等待中的子工单）**：调用 `board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Reply\", content=\"你的裁决结论与具体执行方案\"{repoArg})`（若子工单有待审批扩范围申请也可同步用 `approve_expand`/`reject_expand` 处理；若需新拆后续跟进子单可调用 `board_create_task`）。");
-        }
-        else
-        {
-            sb.AppendLine($"   - **给出修复指导并恢复子工单**：调用 `board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"具体修复方案或处理指导\"{repoArg})`，若子工单处于 Failed 状态请调用 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})` 恢复施工或重新交卷。");
-        }
-        sb.AppendLine("   - **确需人工拍板**：仅当你作为设计师也无法决断（如涉及重大需求变更、恶意篡改或外部授权）时，在回复中明确列出权衡与建议交由人工介入。");
-        sb.AppendLine("4. 本次仲裁仅做评估与工单调度，**禁止直接修改主仓库代码**；完成裁决工具调用后简明总结并结束本轮即可。");
+        sb.AppendLine("4. 仅做评估调度，**禁止修改主仓库代码**；确需人工拍板时在回复中列明权衡后结束本轮。");
         return sb.ToString();
     }
 
-    private string BuildOfflineSessionWakePrompt(TaskItem task, string reason)
+    private string BuildOfflineSessionWakePrompt(
+        TaskItem task,
+        string reason,
+        HarnessPromptProfile? promptProfile = null)
     {
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         string repoId = _boardService.Config.RepositoryId;
-        string repoArg = string.IsNullOrWhiteSpace(repoId) ? string.Empty : $", repoId=\"{repoId}\"";
+        string repoArg = profile.SupportsPerSessionMcpBinding || string.IsNullOrWhiteSpace(repoId)
+            ? string.Empty
+            : $", repoId=\"{repoId}\"";
         StringBuilder sb = new();
-        sb.AppendLine($"[AgentBoard 会话唤醒通知] 工单 #{task.Id}《{task.Title}》");
-        sb.AppendLine();
-        sb.AppendLine($"- 触发原因：{reason}");
+        sb.AppendLine($"[AgentBoard 会话唤醒] 工单 #{task.Id}《{task.Title}》");
+        sb.AppendLine($"- 原因：{reason}");
         if (_messageService is not null)
         {
             IReadOnlyList<TaskMessage> unread = _messageService.GetMessages(task.Id, unreadOnly: true);
             if (unread.Count > 0)
             {
-                sb.AppendLine($"- 当前未读信箱消息（共 {unread.Count} 条）：");
+                sb.AppendLine($"- 未读消息（{unread.Count} 条）：");
                 foreach (TaskMessage msg in unread.Take(5))
                 {
                     string sender = msg.SenderRole == Enum_MessageSenderRole.User
@@ -851,8 +851,7 @@ public sealed class ParentEscalationCoordinator
             }
         }
 
-        sb.AppendLine();
-        sb.AppendLine($"请立即调用 `board_list_messages(taskId={task.Id}, unreadOnly=true{repoArg})` 读取完整未读消息并继续推进工单 #{task.Id}。");
+        sb.AppendLine($"请调 `board_list_messages(taskId={task.Id}, unreadOnly=true{repoArg})` 查看完整消息并继续推进。");
         return sb.ToString();
     }
 

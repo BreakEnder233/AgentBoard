@@ -7,12 +7,13 @@ using AgentBoard.Adapters.Prompts;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Server.Services;
 
 namespace AgentBoard.Tests;
 
 public sealed class HarnessCapabilitiesAndPromptTests
 {
-    // 行为: AgentBoard/不同PromptProfile生成的初始与重试提示词解耦
+    // 行为: AgentBoard/不同PromptProfile生成的初始与重试提示词解耦并支持按需JIT下发等待指令
     [Fact]
     public void TaskPromptBuilder_RespectsPromptProfile_ForAntigravityPaseoAndGeneric()
     {
@@ -26,28 +27,32 @@ public sealed class HarnessCapabilitiesAndPromptTests
             RemoteName = "upstream"
         };
 
-        // 默认不传 PromptProfile 时应回退到通用 Profile（不再绑定 Antigravity），并注入多仓库 repoId。
+        // 默认不传 PromptProfile 时应回退到通用 Profile（SupportsPerSessionMcpBinding=false），头部紧凑保留 repoId 且不输出多行加粗警告。
         string defaultPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1");
         Assert.DoesNotContain("invoke_subagent", defaultPrompt);
         Assert.DoesNotContain("read_file", defaultPrompt);
+        Assert.DoesNotContain("多仓库精准定位", defaultPrompt);
+        Assert.DoesNotContain("WaitMsBeforeAsync", defaultPrompt);
         Assert.Contains("repoId=\"sample-repo-12345678\"", defaultPrompt);
         Assert.Contains("文件读取工具", defaultPrompt);
 
+        // Antigravity：文件读取工具提示为 read_file，SupportsPerSessionMcpBinding=false 保留紧凑 repoId，首轮不再重复 WaitMsBeforeAsync/NotificationTimeoutSeconds 说教。
         string antigravityPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Antigravity);
         Assert.Contains("read_file", antigravityPrompt);
-        Assert.Contains("WaitMsBeforeAsync=500", antigravityPrompt);
-        Assert.Contains("NotificationTimeoutSeconds", antigravityPrompt);
-        Assert.Contains("invoke_subagent", antigravityPrompt);
-        Assert.Contains("flash_lite", antigravityPrompt);
+        Assert.Contains("repoId=\"sample-repo-12345678\"", antigravityPrompt);
+        Assert.DoesNotContain("WaitMsBeforeAsync=500", antigravityPrompt);
+        Assert.DoesNotContain("NotificationTimeoutSeconds", antigravityPrompt);
+        Assert.DoesNotContain("多仓库精准定位", antigravityPrompt);
 
+        // Paseo：SupportsPerSessionMcpBinding=true 完全省略 repoId，且不泄漏 Antigravity 工具名。
         string paseoPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Paseo);
         Assert.DoesNotContain("invoke_subagent", paseoPrompt);
         Assert.DoesNotContain("read_file", paseoPrompt);
         Assert.DoesNotContain("NotificationTimeoutSeconds", paseoPrompt);
+        Assert.DoesNotContain("repoId", paseoPrompt);
         Assert.True(HarnessPromptProfile.Paseo.SupportsSubagentDelegation);
-        Assert.Contains("create_agent", paseoPrompt);
-        Assert.Contains("若当前运行环境支持 `WaitMsBeforeAsync=500, IsDaemon=false`", paseoPrompt);
 
+        // Generic：不泄漏特定宿主工具与等待参数。
         string genericPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Generic);
         Assert.DoesNotContain("WaitMsBeforeAsync", genericPrompt);
         Assert.DoesNotContain("IsDaemon", genericPrompt);
@@ -56,6 +61,20 @@ public sealed class HarnessCapabilitiesAndPromptTests
         Assert.DoesNotContain("read_file", genericPrompt);
         Assert.DoesNotContain("flash_lite", genericPrompt);
         Assert.Contains("文件读取工具", genericPrompt);
+
+        // 等待参数与闲置提醒通过 AdapterPromptProfileResolver.BuildWaitCommandInstruction 在工具返回时按 Harness JIT 下发。
+        string agWaitJit = AdapterPromptProfileResolver.BuildWaitCommandInstruction(HarnessPromptProfile.Antigravity, "waitTestCommand", "等待结束。");
+        Assert.Contains("WaitMsBeforeAsync=500", agWaitJit);
+        Assert.Contains("NotificationTimeoutSeconds", agWaitJit);
+        Assert.Contains("30 分钟", agWaitJit);
+
+        string paseoWaitJit = AdapterPromptProfileResolver.BuildWaitCommandInstruction(HarnessPromptProfile.Paseo, "waitTestCommand", "等待结束。");
+        Assert.Contains("WaitMsBeforeAsync=500, IsDaemon=false", paseoWaitJit);
+        Assert.DoesNotContain("NotificationTimeoutSeconds", paseoWaitJit);
+
+        string genericWaitJit = AdapterPromptProfileResolver.BuildWaitCommandInstruction(HarnessPromptProfile.Generic, "waitTestCommand", "等待结束。");
+        Assert.DoesNotContain("WaitMsBeforeAsync", genericWaitJit);
+        Assert.DoesNotContain("NotificationTimeoutSeconds", genericWaitJit);
 
         string genericRetry = TaskPromptBuilder.BuildMergeRetryPrompt(
             detail.Task,
@@ -77,7 +96,9 @@ public sealed class HarnessCapabilitiesAndPromptTests
             Enum_MergeFailureKind.RebaseConflict,
             HarnessPromptProfile.Paseo,
             config);
-        Assert.Contains("若当前运行环境支持 `WaitMsBeforeAsync=500, IsDaemon=false`", paseoRetry);
+        Assert.DoesNotContain("repoId", paseoRetry);
+        Assert.DoesNotContain("WaitMsBeforeAsync", paseoRetry);
+        Assert.Contains("git rebase upstream/develop", paseoRetry);
     }
 
     // 行为: AgentBoard/内置适配器能力声明与扩展接口隔离

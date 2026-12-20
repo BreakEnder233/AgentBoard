@@ -825,25 +825,8 @@ public static class UpdateApplier
             log($"[WARN] 生成 mcp-snippet.json 失败：{ex.Message}");
         }
 
-        // 2. 复制 SKILL.md 到 <UserHome>/SKILL.md
-        try
-        {
-            string[] skillCandidates =
-            [
-                Path.Combine(currentLink, "SKILL.md"),
-                Path.Combine(currentLink, "plugin", "skills", "agent-board", "SKILL.md")
-            ];
-            string? skillSrc = skillCandidates.FirstOrDefault(File.Exists);
-            if (!string.IsNullOrWhiteSpace(skillSrc))
-            {
-                File.Copy(skillSrc, Path.Combine(userHome, "SKILL.md"), overwrite: true);
-                log("已同步 SKILL.md 至用户目录。");
-            }
-        }
-        catch (Exception ex)
-        {
-            log($"[WARN] 同步 SKILL.md 失败：{ex.Message}");
-        }
+        // 2. 复制 SKILL.md 与 references/ 到 <UserHome>/
+        SyncUserHomeSkillFiles(userHome, currentLink, log);
 
         string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
@@ -985,6 +968,52 @@ public static class UpdateApplier
         }
 
         return McpToolCatalog.GetEagerModelVisibleToolNames();
+    }
+
+    public static void SyncUserHomeSkillFiles(string userHome, string currentLink, Action<string> log)
+    {
+        try
+        {
+            Directory.CreateDirectory(userHome);
+            string[] skillCandidates =
+            [
+                Path.Combine(currentLink, "SKILL.md"),
+                Path.Combine(currentLink, "plugin", "skills", "agent-board", "SKILL.md")
+            ];
+            string? skillSrc = skillCandidates.FirstOrDefault(File.Exists);
+            if (!string.IsNullOrWhiteSpace(skillSrc))
+            {
+                File.Copy(skillSrc, Path.Combine(userHome, "SKILL.md"), overwrite: true);
+                log("已同步 SKILL.md 至用户目录。");
+            }
+
+            List<string> refsCandidates = [];
+            if (!string.IsNullOrWhiteSpace(skillSrc))
+            {
+                string? skillDir = Path.GetDirectoryName(skillSrc);
+                if (!string.IsNullOrWhiteSpace(skillDir))
+                {
+                    refsCandidates.Add(Path.Combine(skillDir, "references"));
+                }
+            }
+            refsCandidates.Add(Path.Combine(currentLink, "references"));
+            refsCandidates.Add(Path.Combine(currentLink, "plugin", "skills", "agent-board", "references"));
+
+            string? refsSrc = refsCandidates
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault(Directory.Exists);
+            if (!string.IsNullOrWhiteSpace(refsSrc))
+            {
+                string refsDest = Path.Combine(userHome, "references");
+                TryDeleteDirectoryQuietly(refsDest);
+                CopyDirectoryRecursive(refsSrc, refsDest);
+                log("已同步 SKILL references/ 至用户目录。");
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"[WARN] 同步 SKILL.md / references 失败：{ex.Message}");
+        }
     }
 
     private static Process? LaunchDaemonServer(
