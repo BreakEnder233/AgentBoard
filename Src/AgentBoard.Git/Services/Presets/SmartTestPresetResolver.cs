@@ -134,8 +134,8 @@ public static class SmartTestPresetResolver
     /// 自动探测仓库内明确识别为非测试项目的根目录列表（如非测试 .NET .csproj 目录），
     /// 供测试资产分类器拦截生产目录中命中默认命名模式（如 ConnectionTest.cs）的误判。
     /// </summary>
-    public static IReadOnlyList<string> DiscoverNonTestProjectRoots(string repoRoot)
-        => DiscoverProjectRootsInternal(repoRoot, configuredSmartTest: null).NonTestRoots;
+    public static IReadOnlyList<string> DiscoverNonTestProjectRoots(string repoRoot, SmartTestConfig? configuredSmartTest = null)
+        => DiscoverProjectRootsInternal(repoRoot, configuredSmartTest).NonTestRoots;
 
     private static (IReadOnlyList<string> Roots, IReadOnlyList<string> NonTestRoots) DiscoverProjectRootsInternal(
         string repoRoot,

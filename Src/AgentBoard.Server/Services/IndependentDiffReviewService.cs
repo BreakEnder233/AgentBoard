@@ -464,9 +464,20 @@ public sealed class IndependentDiffReviewService
 
             inspected++;
 
-            byte[]? baselineBytes = entry.ChangeKind == VcsFileChangeKind.Added
-                ? null
-                : await _vcsProvider.ExportBaselineBytesAsync(task, entry.RelativePath, cancellationToken).ConfigureAwait(false);
+            byte[]? baselineBytes = null;
+            if (entry.ChangeKind != VcsFileChangeKind.Added)
+            {
+                try
+                {
+                    baselineBytes = await _vcsProvider
+                        .ExportBaselineBytesAsync(task, entry.RelativePath, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (InvalidOperationException)
+                {
+                    baselineBytes = null;
+                }
+            }
             byte[]? candidateBytes = entry.ChangeKind == VcsFileChangeKind.Deleted
                 ? null
                 : await _vcsProvider.ExportBytesAsync(task, entry.RelativePath, cancellationToken).ConfigureAwait(false);

@@ -26,7 +26,7 @@ public sealed class TaskGovernanceService
     private volatile RepoKnowledgeService? _knowledgeService;
     private volatile ITestFailureEvidenceProvider? _testFailureEvidenceProvider;
     private volatile Func<string, SmartTestConfig?, IReadOnlyList<string>>? _testProjectRootsResolver;
-    private volatile Func<string, IReadOnlyList<string>>? _nonTestProjectRootsResolver;
+    private volatile Func<string, SmartTestConfig?, IReadOnlyList<string>>? _nonTestProjectRootsResolver;
 
     /// <summary>当子工单向父单上报需要裁决的升级事件（如扩范围申请、阻塞上报）时触发。</summary>
     public event Action<ParentEscalationEvent>? ParentEscalationRaised;
@@ -59,7 +59,7 @@ public sealed class TaskGovernanceService
     public void AttachTestFailureEvidenceProvider(
         ITestFailureEvidenceProvider? provider,
         Func<string, SmartTestConfig?, IReadOnlyList<string>>? testProjectRootsResolver = null,
-        Func<string, IReadOnlyList<string>>? nonTestProjectRootsResolver = null)
+        Func<string, SmartTestConfig?, IReadOnlyList<string>>? nonTestProjectRootsResolver = null)
     {
         _testFailureEvidenceProvider = provider;
         if (testProjectRootsResolver is not null)
@@ -75,8 +75,8 @@ public sealed class TaskGovernanceService
     /// <summary>
     /// 统一解析扩范围自动批准后需传给 VCS 水合（补拷/预备份）的路径集合（供 MCP 与 HTTP 入口共用）：
     /// 常规扩范围使用新增到 AllowedScopes 的路径；
-    /// 证据驱动测试自愈若路径此前已涵盖在 AllowedScopes 中但被粗粒度 ExcludedScopes 拦截，
-    /// 仍需把本次豁免的精确路径传给 VCS 执行非 Git Scoped Snapshot / InPlaceBackup 水合。
+    /// 证据驱动测试自愈对混合申请（部分新增 AllowedScopes + 部分仅豁免粗粒度 ExcludedScopes）返回两者的去重并集，
+    /// 确保非 Git Scoped Snapshot / InPlaceBackup 完整水合全部受影响测试文件。
     /// </summary>
     public static IReadOnlyList<string> ResolvePathsToHydrateAfterExpand(
         TaskScopeRevision revision,
@@ -88,18 +88,29 @@ public sealed class TaskGovernanceService
             return [];
         }
 
-        if (newlyAdded.Count > 0)
+        if (!string.Equals(revision.ApprovalSource, EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase))
         {
             return newlyAdded;
         }
 
-        if (string.Equals(revision.ApprovalSource, EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase) &&
-            revision.AddedPaths.Count > 0)
+        List<string> merged = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string p in newlyAdded)
         {
-            return revision.AddedPaths;
+            if (!string.IsNullOrWhiteSpace(p) && seen.Add(p))
+            {
+                merged.Add(p);
+            }
+        }
+        foreach (string p in revision.AddedPaths)
+        {
+            if (!string.IsNullOrWhiteSpace(p) && seen.Add(p))
+            {
+                merged.Add(p);
+            }
         }
 
-        return [];
+        return merged;
     }
 
     public static string ComputeBytesSha256(ReadOnlySpan<byte> bytes)
@@ -1740,12 +1751,16 @@ public sealed class TaskGovernanceService
             task.UpdatedAtUtc = now;
             _taskRepository.UpdateTask(task);
 
+            bool isEvidenceRepair = string.Equals(
+                approvalSource,
+                EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE,
+                StringComparison.OrdinalIgnoreCase);
             approved = new TaskScopeRevision
             {
                 TaskId = task.Id,
                 Revision = nextRev,
                 PlanVersionId = _govRepository.GetLatestPlanVersion(task.Id)?.Id,
-                AddedPaths = addedPaths.Count > 0 ? addedPaths : normalizedNew,
+                AddedPaths = isEvidenceRepair || addedPaths.Count == 0 ? normalizedNew : addedPaths,
                 CumulativePaths = cumulative,
                 ApprovedBy = approvedBy,
                 ApprovalSource = approvalSource,
@@ -2004,7 +2019,7 @@ public sealed class TaskGovernanceService
 
     private IReadOnlyList<string> ResolveNonTestProjectRoots(TaskItem task)
     {
-        Func<string, IReadOnlyList<string>>? resolver = _nonTestProjectRootsResolver;
+        Func<string, SmartTestConfig?, IReadOnlyList<string>>? resolver = _nonTestProjectRootsResolver;
         if (resolver is null)
         {
             return [];
@@ -2029,7 +2044,7 @@ public sealed class TaskGovernanceService
 
         if (!string.IsNullOrWhiteSpace(_config.RepositoryRoot) && Directory.Exists(_config.RepositoryRoot))
         {
-            foreach (string r in resolver(_config.RepositoryRoot))
+            foreach (string r in resolver(_config.RepositoryRoot, _config.SmartTest))
             {
                 AddRoot(r);
             }
@@ -2039,7 +2054,7 @@ public sealed class TaskGovernanceService
             Directory.Exists(task.WorktreePath) &&
             !AreSameDirectoryPath(task.WorktreePath, _config.RepositoryRoot))
         {
-            foreach (string r in resolver(task.WorktreePath))
+            foreach (string r in resolver(task.WorktreePath, _config.SmartTest))
             {
                 AddRoot(r);
             }

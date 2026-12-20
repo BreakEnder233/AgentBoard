@@ -274,9 +274,18 @@ public static partial class TestDiffGuardEvaluator
                 string? baselineText = null;
                 if (entry.ChangeKind != VcsFileChangeKind.Added)
                 {
-                    byte[]? baselineBytes = await vcsProvider
-                        .ExportBaselineBytesAsync(task, entry.RelativePath, cancellationToken)
-                        .ConfigureAwait(false);
+                    byte[]? baselineBytes;
+                    try
+                    {
+                        baselineBytes = await vcsProvider
+                            .ExportBaselineBytesAsync(task, entry.RelativePath, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        baselineBytes = null;
+                    }
+
                     if (baselineBytes is not null &&
                         baselineBytes.Length <= maxFileBytes &&
                         VcsTextDiffBuilder.TryDecodeUtf8Text(baselineBytes, out string? decodedBaseline))

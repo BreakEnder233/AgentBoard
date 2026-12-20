@@ -385,8 +385,8 @@ public static partial class TestRepairAntiCheatGuard
                 continue;
             }
 
-            // 普通双引号 / 单引号 / 反引号字符串字面量（将内部替换为空格以防止在字符串中伪造 [Fact]/Assert.）
-            if (c is '"' or '\'' or '`')
+            // 普通双引号 / 反引号字符串字面量，以及按语言区分的单引号（JS/TS 多字符字符串 vs C#/Rust/C/C++/Go/Java 单字符字面量，避免误吞 Rust &'static/'a 生命周期）
+            if (c is '"' or '`')
             {
                 bool allowMultiline = c == '`';
                 sb.Append(c);
@@ -412,6 +412,46 @@ public static partial class TestRepairAntiCheatGuard
                     sb.Append(normalized[i] == '\n' ? '\n' : ' ');
                     i++;
                 }
+                continue;
+            }
+
+            if (c == '\'')
+            {
+                bool supportsSingleQuotedStrings = ext is ".ts" or ".tsx" or ".js" or ".jsx" or ".mjs" or ".cjs";
+                if (supportsSingleQuotedStrings)
+                {
+                    sb.Append('\'');
+                    i++;
+                    while (i < n && normalized[i] != '\n')
+                    {
+                        if (normalized[i] == '\\' && i + 1 < n && normalized[i + 1] != '\n')
+                        {
+                            sb.Append(' ');
+                            i += 2;
+                            continue;
+                        }
+                        if (normalized[i] == '\'')
+                        {
+                            sb.Append('\'');
+                            i++;
+                            break;
+                        }
+                        sb.Append(' ');
+                        i++;
+                    }
+                    continue;
+                }
+
+                // 仅消费合法短字符字面量（'x'、'\x'、'\xNN'、'\uNNNN'、'\u{...}'），放过 Rust 'a / 'static 等生命周期标注
+                if (TryConsumeShortCharLiteral(normalized, i, out int nextIndex))
+                {
+                    sb.Append("' '");
+                    i = nextIndex;
+                    continue;
+                }
+
+                sb.Append(c);
+                i++;
                 continue;
             }
 
@@ -486,55 +526,246 @@ public static partial class TestRepairAntiCheatGuard
         return StripInactivePreprocessorIfFalseBlocks(stripped);
     }
 
+    private static bool TryConsumeShortCharLiteral(string text, int startIndex, out int nextIndex)
+    {
+        nextIndex = startIndex;
+        int n = text.Length;
+        if (startIndex + 2 >= n || text[startIndex] != '\'')
+        {
+            return false;
+        }
+
+        char next = text[startIndex + 1];
+        if (next == '\n' || next == '\'')
+        {
+            return false;
+        }
+
+        // 单字符字面量 'x'
+        if (next != '\\')
+        {
+            if (text[startIndex + 2] == '\'')
+            {
+                nextIndex = startIndex + 3;
+                return true;
+            }
+            return false;
+        }
+
+        // 转义字符字面量 '\n' / '\'' / '\x41' / '\u0041' / '\u{1F600}'（最长不超过 16 字符）
+        int limit = Math.Min(n, startIndex + 16);
+        int j = startIndex + 2;
+        if (j >= limit || text[j] == '\n')
+        {
+            return false;
+        }
+
+        // 跳过反斜杠后的首字符（含 \'）
+        j++;
+        while (j < limit)
+        {
+            char ch = text[j];
+            if (ch == '\'')
+            {
+                nextIndex = j + 1;
+                return true;
+            }
+            if (ch == '\n' || char.IsWhiteSpace(ch))
+            {
+                return false;
+            }
+            j++;
+        }
+
+        return false;
+    }
+
+    private readonly record struct PreprocessorFrame(bool ParentInactive, bool BranchAlreadyTaken, bool CurrentInactive);
+
     private static string StripInactivePreprocessorIfFalseBlocks(string code)
     {
         string[] lines = code.Split('\n');
-        int inactiveDepth = 0;
-        int activeNestedDepth = 0;
+        Stack<PreprocessorFrame> stack = new();
+
         for (int i = 0; i < lines.Length; i++)
         {
-            string trimmed = lines[i].Trim();
-            if (inactiveDepth > 0)
+            Match m = PreprocessorDirectiveRegex().Match(lines[i]);
+            if (m.Success)
             {
-                if (trimmed.StartsWith("#if", StringComparison.Ordinal))
+                string directive = m.Groups[1].Value.ToLowerInvariant();
+                string expr = m.Groups[2].Value.Trim();
+
+                switch (directive)
                 {
-                    inactiveDepth++;
+                    case "if":
+                    {
+                        bool parentInactive = stack.Count > 0 && stack.Peek().CurrentInactive;
+                        if (parentInactive)
+                        {
+                            stack.Push(new PreprocessorFrame(ParentInactive: true, BranchAlreadyTaken: true, CurrentInactive: true));
+                            lines[i] = string.Empty;
+                        }
+                        else if (TryEvaluateConstantPreprocessorCondition(expr, out bool constVal))
+                        {
+                            stack.Push(new PreprocessorFrame(
+                                ParentInactive: false,
+                                BranchAlreadyTaken: constVal,
+                                CurrentInactive: !constVal));
+                            if (!constVal)
+                            {
+                                lines[i] = string.Empty;
+                            }
+                        }
+                        else
+                        {
+                            stack.Push(new PreprocessorFrame(ParentInactive: false, BranchAlreadyTaken: false, CurrentInactive: false));
+                        }
+                        break;
+                    }
+
+                    case "elif":
+                    {
+                        if (stack.Count > 0)
+                        {
+                            PreprocessorFrame prev = stack.Pop();
+                            if (prev.ParentInactive || prev.BranchAlreadyTaken)
+                            {
+                                stack.Push(new PreprocessorFrame(prev.ParentInactive, BranchAlreadyTaken: true, CurrentInactive: true));
+                                lines[i] = string.Empty;
+                            }
+                            else if (TryEvaluateConstantPreprocessorCondition(expr, out bool constVal))
+                            {
+                                stack.Push(new PreprocessorFrame(
+                                    ParentInactive: false,
+                                    BranchAlreadyTaken: constVal,
+                                    CurrentInactive: !constVal));
+                                if (!constVal)
+                                {
+                                    lines[i] = string.Empty;
+                                }
+                            }
+                            else
+                            {
+                                stack.Push(new PreprocessorFrame(ParentInactive: false, BranchAlreadyTaken: false, CurrentInactive: false));
+                            }
+                        }
+                        break;
+                    }
+
+                    case "else":
+                    {
+                        if (stack.Count > 0)
+                        {
+                            PreprocessorFrame prev = stack.Pop();
+                            bool nextInactive = prev.ParentInactive || prev.BranchAlreadyTaken;
+                            stack.Push(new PreprocessorFrame(prev.ParentInactive, BranchAlreadyTaken: true, CurrentInactive: nextInactive));
+                            if (nextInactive)
+                            {
+                                lines[i] = string.Empty;
+                            }
+                        }
+                        break;
+                    }
+
+                    case "endif":
+                    {
+                        if (stack.Count > 0)
+                        {
+                            PreprocessorFrame prev = stack.Pop();
+                            if (prev.ParentInactive || prev.CurrentInactive)
+                            {
+                                lines[i] = string.Empty;
+                            }
+                        }
+                        break;
+                    }
                 }
-                else if (trimmed.StartsWith("#endif", StringComparison.Ordinal))
-                {
-                    inactiveDepth--;
-                }
-                else if (inactiveDepth == 1 && (trimmed.StartsWith("#else", StringComparison.Ordinal) || trimmed.StartsWith("#elif", StringComparison.Ordinal)))
-                {
-                    inactiveDepth = 0;
-                    activeNestedDepth++;
-                }
-                lines[i] = string.Empty;
+
                 continue;
             }
 
-            if (trimmed.StartsWith("#if", StringComparison.Ordinal))
+            if (stack.Count > 0 && stack.Peek().CurrentInactive)
             {
-                string cond = trimmed[3..].Trim();
-                if (string.Equals(cond, "false", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cond, "0", StringComparison.Ordinal))
-                {
-                    inactiveDepth = 1;
-                    lines[i] = string.Empty;
-                }
-                else if (activeNestedDepth > 0)
-                {
-                    activeNestedDepth++;
-                }
-            }
-            else if (activeNestedDepth > 0 && trimmed.StartsWith("#endif", StringComparison.Ordinal))
-            {
-                activeNestedDepth--;
+                lines[i] = string.Empty;
             }
         }
 
         return string.Join('\n', lines);
     }
+
+    private static bool TryEvaluateConstantPreprocessorCondition(string rawExpr, out bool value)
+    {
+        value = false;
+        string expr = rawExpr.Trim();
+        if (string.IsNullOrEmpty(expr))
+        {
+            return false;
+        }
+
+        bool negated = false;
+        for (int guard = 0; guard < 16; guard++)
+        {
+            expr = expr.Trim();
+            while (expr.Length >= 2 && expr[0] == '(' && expr[^1] == ')' && AreOuterParensBalanced(expr))
+            {
+                expr = expr[1..^1].Trim();
+            }
+
+            if (expr.StartsWith('!'))
+            {
+                negated = !negated;
+                expr = expr[1..].Trim();
+                continue;
+            }
+
+            break;
+        }
+
+        if (string.Equals(expr, "false", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(expr, "0", StringComparison.Ordinal))
+        {
+            value = negated;
+            return true;
+        }
+
+        if (string.Equals(expr, "true", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(expr, "1", StringComparison.Ordinal))
+        {
+            value = !negated;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool AreOuterParensBalanced(string expr)
+    {
+        int depth = 0;
+        for (int i = 0; i < expr.Length; i++)
+        {
+            if (expr[i] == '(')
+            {
+                depth++;
+            }
+            else if (expr[i] == ')')
+            {
+                depth--;
+                if (depth == 0 && i < expr.Length - 1)
+                {
+                    return false;
+                }
+                if (depth < 0)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return depth == 0;
+    }
+
+    [GeneratedRegex(@"^\s*#\s*(if|elif|else|endif)\b(.*)$", RegexOptions.IgnoreCase)]
+    private static partial Regex PreprocessorDirectiveRegex();
 
     private static int ComputeChangedLines(string baselineText, string candidateText)
     {

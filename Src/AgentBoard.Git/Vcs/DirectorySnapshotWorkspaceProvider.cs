@@ -642,6 +642,29 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
                     $"原地备份模式下文件 {normalized} 在建立基线备份前已被提前修改或删除，无法读取可信基线内容。");
             }
 
+            if (manifest.StatIndexTruncated)
+            {
+                bool watchedDirty = _watchedDirtyPaths.TryGetValue(task.Id, out ConcurrentDictionary<string, byte>? dirtySet) &&
+                    dirtySet.ContainsKey(normalized);
+                bool existsOnDisk = false;
+                try
+                {
+                    string repoFull = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
+                    existsOnDisk = File.Exists(repoFull);
+                }
+                catch
+                {
+                    // 忽略非法路径
+                }
+
+                if (watchedDirty || existsOnDisk)
+                {
+                    // 截断模式下该路径既不在 Entries 干净备份中，也不在完整 StatIndex 中，无法证明其为未修改基线或新建文件，严禁返回 null 伪装新建绕过防作弊。
+                    throw new InvalidOperationException(
+                        $"原地备份截断模式下文件 {normalized} 缺少可信基线备份记录，无法读取可信基线内容。");
+                }
+            }
+
             return null;
         }
 
@@ -1155,6 +1178,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         EnsureAndAcquireInPlaceLock(task.Id);
         try
         {
+            DateTimeOffset isolationStartedAtUtc = DateTimeOffset.UtcNow;
             string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
             string backupRoot = GetInPlaceBackupPath(task.Id);
             CleanDirectoryIfExists(backupRoot);
@@ -1205,7 +1229,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             BaselineManifest manifest = new()
             {
                 BaselineId = baselineId,
-                CreatedAtUtc = DateTimeOffset.UtcNow,
+                CreatedAtUtc = isolationStartedAtUtc,
                 IsInPlaceBackup = true,
                 BackupRootPath = backupRoot,
                 ScopedRoots = preBackupPatterns,
@@ -1259,6 +1283,9 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             throwOnLimit: false,
             cancellationToken);
 
+        _watchedDirtyPaths.TryGetValue(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
+        long isolationBaselineTicksUtc = manifest.CreatedAtUtc.UtcDateTime.Ticks;
+
         List<ProbedFileInfo> toBackup = [];
         foreach (ProbedFileInfo f in extraFiles)
         {
@@ -1277,7 +1304,13 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             }
             else if (manifest.StatIndexTruncated)
             {
-                toBackup.Add(f);
+                bool touchedAfterIsolate = (watchedDirty is not null && watchedDirty.ContainsKey(f.RelativePath)) ||
+                    (isolationBaselineTicksUtc > 0 && f.LastWriteTicksUtc > isolationBaselineTicksUtc);
+                if (!touchedAfterIsolate)
+                {
+                    toBackup.Add(f);
+                }
+                // 截断模式下若文件在隔离后已被 FileSystemWatcher 捕获修改或写入时间晚于隔离起点，严禁将其拷贝进基线备份。
             }
             // 非截断模式且不在 StatIndex 中：属于隔离后新建的文件，无原始基线，不写入 manifest.Entries。
         }

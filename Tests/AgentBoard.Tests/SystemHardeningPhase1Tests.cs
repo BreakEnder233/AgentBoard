@@ -1140,9 +1140,10 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         VcsWorkspaceLease svnLease = await svnProvider.IsolateAsync(svnTask, CancellationToken.None);
         svnTask.WorktreePath = svnLease.WorkspacePath;
 
-        // 先改脏测试文件再水合：严禁误收入 PreExistingDirty/ScopeBackups，须暴露改动并由 svn cat -r BASE 返回真实基线
+        // 先改脏测试文件再水合（不手工调 mtime，由 FileSystemWatcher + 隔离起点时钟双重兜底）：
+        // 严禁误收入 PreExistingDirty/ScopeBackups，须暴露改动并由 svn cat -r BASE 返回真实基线
         File.WriteAllText(svnTestPath, "using Xunit;\npublic class LockedTests { [Fact] public void A() { Assert.Equal(1, 1); } }\n", Encoding.UTF8);
-        File.SetLastWriteTimeUtc(svnTestPath, DateTime.UtcNow.AddSeconds(5));
+        await Task.Delay(50);
         testMarkedDirtyInSvn = true;
 
         await svnProvider.HydrateExpandedScopesAsync(svnTask, ["Tests/LockedTests.cs"], CancellationToken.None);
@@ -1160,6 +1161,232 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         Assert.Equal("TEST_METHODS_REDUCED", svnCheat.ViolationCode);
 
         await svnProvider.ReleaseIsolationAsync(svnTask, deleteBranch: false, CancellationToken.None);
+
+        // C. Directory InPlaceBackup 大仓截断模式（StatIndexTruncated=true）：先改后扩严禁入备份且 ExportBaselineBytesAsync 拒绝伪装新建（Round-2 P1-1）
+        string truncRepo = Path.Combine(_tempRoot, "p11-dir-truncated");
+        string truncData = Path.Combine(_tempRoot, "p11-dir-truncated-data");
+        Directory.CreateDirectory(Path.Combine(truncRepo, "Src"));
+        Directory.CreateDirectory(Path.Combine(truncRepo, "Tests"));
+        File.WriteAllText(Path.Combine(truncRepo, "Src", "App.cs"), "public class App {}\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(truncRepo, "Tests", "AAA_Filler.cs"), "// filler\n", Encoding.UTF8);
+        string truncLockedPath = Path.Combine(truncRepo, "Tests", "LockedTests.cs");
+        string truncCleanPath = Path.Combine(truncRepo, "Tests", "CleanTests.cs");
+        string truncDropPath = Path.Combine(truncRepo, "Tests", "DropTargetTests.cs");
+        string bigTest = string.Join("\n", Enumerable.Range(1, 70).Select(i => $"// line {i}")) + "\n";
+        File.WriteAllText(truncLockedPath, originalTest, Encoding.UTF8);
+        File.WriteAllText(truncCleanPath, originalTest, Encoding.UTF8);
+        File.WriteAllText(truncDropPath, bigTest, Encoding.UTF8);
+        // 让隔离前文件的 mtime 明确早于隔离起点，避免同 tick 误判
+        DateTime beforeIso = DateTime.UtcNow.AddSeconds(-2);
+        File.SetLastWriteTimeUtc(truncLockedPath, beforeIso);
+        File.SetLastWriteTimeUtc(truncCleanPath, beforeIso);
+        File.SetLastWriteTimeUtc(truncDropPath, beforeIso);
+
+        BoardProjectConfig truncCfg = new()
+        {
+            RepositoryName = "P11TruncDir",
+            RepositoryRoot = truncRepo,
+            DataDirectory = truncData,
+            VcsKind = Enum_VcsKind.Directory,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup,
+            InPlaceStatIndexMaxFiles = 1
+        };
+        DirectorySnapshotWorkspaceProvider truncProvider = new(truncCfg);
+        TaskItem truncTask = new()
+        {
+            Id = 903,
+            Title = "dir-truncated-p11",
+            AllowedScopes = ["Src/**"]
+        };
+        VcsWorkspaceLease truncLease = await truncProvider.IsolateAsync(truncTask, CancellationToken.None);
+        truncTask.WorktreePath = truncLease.WorkspacePath;
+
+        // 1) 未修改的 CleanTests.cs 先扩范围 -> 正常建立基线备份
+        await truncProvider.HydrateExpandedScopesAsync(truncTask, ["Tests/CleanTests.cs"], CancellationToken.None);
+        Assert.True(File.Exists(Path.Combine(truncLease.BackupPath!, "Tests", "CleanTests.cs")));
+        byte[]? cleanBase = await truncProvider.ExportBaselineBytesAsync(truncTask, "Tests/CleanTests.cs", CancellationToken.None);
+        Assert.Equal(originalTest, Encoding.UTF8.GetString(cleanBase!).TrimStart('\uFEFF'));
+
+        // 2) LockedTests.cs 先篡改再扩范围 -> 严禁写入备份，ExportBaselineBytesAsync 抛出异常拦截
+        File.WriteAllText(truncLockedPath, "using Xunit;\npublic class LockedTests { [Fact] public void A() { Assert.Equal(1, 1); } }\n", Encoding.UTF8);
+        await Task.Delay(50);
+        await truncProvider.HydrateExpandedScopesAsync(truncTask, ["Tests/LockedTests.cs"], CancellationToken.None);
+        Assert.False(File.Exists(Path.Combine(truncLease.BackupPath!, "Tests", "LockedTests.cs")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            truncProvider.ExportBaselineBytesAsync(truncTask, "Tests/LockedTests.cs", CancellationToken.None));
+
+        // 3) 非严格调用方 TestCoverageDropGuard / TestDiffGuardEvaluator 面对 ExportBaselineBytesAsync 抛异常时逐文件安全降级，不中断其余测试检查（Round-2 P1-2）
+        await truncProvider.HydrateExpandedScopesAsync(truncTask, ["Tests/DropTargetTests.cs"], CancellationToken.None);
+        Assert.True(File.Exists(Path.Combine(truncLease.BackupPath!, "Tests", "DropTargetTests.cs")));
+        File.WriteAllText(truncDropPath, "// deleted almost all lines\n", Encoding.UTF8);
+
+        CoverageDropEvaluation dropAfterThrow = await TestCoverageDropGuard.EvaluateAsync(
+            new StubProcessRunner(),
+            truncCfg,
+            [new ExpandedVerifyStep { DisplayCommand = "dotnet test", ShellCommand = "dotnet test" }],
+            [new TestRunStepResult
+            {
+                Command = "dotnet test",
+                ExitCode = 0,
+                Succeeded = true,
+                DurationMs = 100,
+                CollectedReport = new ParsedTestReport
+                {
+                    Format = "trx",
+                    Cases = Enumerable.Range(1, 15).Select(i => new ParsedTestCaseResult
+                    {
+                        SuiteKey = "DropTargetTests",
+                        CaseName = $"M{i}",
+                        Outcome = "Passed",
+                        DurationMs = 1
+                    }).ToList()
+                }
+            }],
+            isFullSuiteRun: true,
+            profilingEnabled: true,
+            allSucceeded: true,
+            preRunFullBaselineCases: 30,
+            workingDirectory: truncRepo,
+            task: truncTask,
+            vcsProvider: truncProvider,
+            cancellationToken: CancellationToken.None);
+        Assert.False(dropAfterThrow.Tripped); // 确认没有被 LockedTests 的异常中断，正常统计到 DropTargetTests.cs 的大段删测
+
+        VcsCandidateSnapshot truncSnap = await truncProvider.CaptureCandidateAsync(truncTask, CancellationToken.None);
+        TestDiffGuardResult scaleRes = await TestDiffGuardEvaluator.EvaluateAsync(
+            truncRepo,
+            truncSnap.BaselineId,
+            truncSnap.Files,
+            new VerifyScalePolicyConfig { Enabled = true },
+            activeWaiver: null,
+            new StubProcessRunner(),
+            supportsGitDiff: false,
+            vcsProvider: truncProvider,
+            task: truncTask,
+            cancellationToken: CancellationToken.None);
+        Assert.NotNull(scaleRes);
+
+        await truncProvider.ReleaseIsolationAsync(truncTask, deleteBranch: false, CancellationToken.None);
+    }
+
+    // 行为: TestRepairAntiCheatGuard 精确拦截 #elif false / #if true..#else / #  if (false) / #if !true 绕过，且不误吞 Rust 生命周期单引号（Round-2 P1-4）
+    [Fact]
+    public void TestRepairAntiCheatGuard_HandlesAdvancedPreprocessorDirectivesAndRustLifetimes()
+    {
+        string baseline = """
+            using Xunit;
+            public class PreprocTests
+            {
+                [Fact]
+                public void CaseA() { Assert.Equal(1, 1); }
+
+                [Fact]
+                public void CaseB() { Assert.Equal(2, 2); }
+            }
+            """;
+
+        string elifFalse = """
+            using Xunit;
+            public class PreprocTests
+            {
+                [Fact]
+                public void CaseA() { Assert.Equal(1, 1); }
+            #if false
+                // dead 1
+            #elif false
+                [Fact]
+                public void CaseB() { Assert.Equal(2, 2); }
+            #endif
+            }
+            """;
+        Assert.Equal("TEST_METHODS_REDUCED", TestRepairAntiCheatGuard.Evaluate("Tests/P.cs", baseline, elifFalse).ViolationCode);
+
+        string ifTrueElse = """
+            using Xunit;
+            public class PreprocTests
+            {
+                [Fact]
+                public void CaseA() { Assert.Equal(1, 1); }
+            #if true
+                // active
+            #else
+                [Fact]
+                public void CaseB() { Assert.Equal(2, 2); }
+            #endif
+            }
+            """;
+        Assert.Equal("TEST_METHODS_REDUCED", TestRepairAntiCheatGuard.Evaluate("Tests/P.cs", baseline, ifTrueElse).ViolationCode);
+
+        string spacedParensAndNegated = """
+            using Xunit;
+            public class PreprocTests
+            {
+                [Fact]
+                public void CaseA() { Assert.Equal(1, 1); }
+            #  if (false)
+                [Fact]
+                public void CaseB() { Assert.Equal(2, 2); }
+            #endif
+            }
+            """;
+        Assert.Equal("TEST_METHODS_REDUCED", TestRepairAntiCheatGuard.Evaluate("Tests/P.cs", baseline, spacedParensAndNegated).ViolationCode);
+
+        string negatedTrue = """
+            using Xunit;
+            public class PreprocTests
+            {
+                [Fact]
+                public void CaseA() { Assert.Equal(1, 1); }
+            #if !true
+                [Fact]
+                public void CaseB() { Assert.Equal(2, 2); }
+            #endif
+            }
+            """;
+        Assert.Equal("TEST_METHODS_REDUCED", TestRepairAntiCheatGuard.Evaluate("Tests/P.cs", baseline, negatedTrue).ViolationCode);
+
+        // Rust 生命周期 &'static str / 'a 单引号严禁误吞同行 assert_eq!
+        string rustBaseline = """
+            fn pick<'a>(s: &'a str) -> &'static str { "v1" }
+            #[test]
+            fn test_lifetime() {
+                let s: &'static str = "abc"; assert_eq!(pick(s), "v1");
+            }
+            """;
+        string rustValidUpdate = """
+            fn pick<'a>(s: &'a str) -> &'static str { "v2" }
+            #[test]
+            fn test_lifetime() {
+                let s: &'static str = "abc"; assert_eq!(pick(s), "v2");
+            }
+            """;
+        Assert.True(TestRepairAntiCheatGuard.Evaluate("tests/lifetime_test.rs", rustBaseline, rustValidUpdate).Passed);
+
+        // Rust 同行把有效 assert_eq! 替换为恒真 assert!(true) 仍须被拦截
+        string rustCheat = """
+            fn pick<'a>(s: &'a str) -> &'static str { "v2" }
+            #[test]
+            fn test_lifetime() {
+                let s: &'static str = "abc"; assert!(true);
+            }
+            """;
+        TestRepairAntiCheatResult rustCheatRes = TestRepairAntiCheatGuard.Evaluate("tests/lifetime_test.rs", rustBaseline, rustCheat);
+        Assert.False(rustCheatRes.Passed);
+        Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", rustCheatRes.ViolationCode);
+
+        // ResolvePathsToHydrateAfterExpand 混合路径返回去重并集（Nit-1）
+        TaskScopeRevision mixedRev = new()
+        {
+            ApprovalSource = TaskGovernanceService.EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE,
+            AddedPaths = ["Tests/A.cs", "Engine/tests/B.cs"]
+        };
+        IReadOnlyList<string> toHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
+            mixedRev,
+            autoApproved: true,
+            newlyAdded: ["Tests/A.cs"]);
+        Assert.Equal(2, toHydrate.Count);
+        Assert.Contains("Tests/A.cs", toHydrate);
+        Assert.Contains("Engine/tests/B.cs", toHydrate);
     }
 
     private sealed class PostCaptureCancelRunner : IProcessRunner

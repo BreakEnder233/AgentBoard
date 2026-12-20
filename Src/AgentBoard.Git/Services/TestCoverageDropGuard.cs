@@ -205,9 +205,18 @@ public static class TestCoverageDropGuard
                     continue;
                 }
 
-                byte[]? baselineBytes = await vcsProvider
-                    .ExportBaselineBytesAsync(task, path, cancellationToken)
-                    .ConfigureAwait(false);
+                byte[]? baselineBytes;
+                try
+                {
+                    baselineBytes = await vcsProvider
+                        .ExportBaselineBytesAsync(task, path, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (InvalidOperationException)
+                {
+                    // 原地备份缺失可信基线时跳过单文件，避免中断其余测试文件的删测统计
+                    continue;
+                }
                 if (baselineBytes is null || baselineBytes.Length == 0 || LooksLikeBinary(baselineBytes))
                 {
                     continue;

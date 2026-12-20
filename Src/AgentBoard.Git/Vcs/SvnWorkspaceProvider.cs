@@ -32,6 +32,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
     private readonly ILogger<SvnWorkspaceProvider> _logger;
     private readonly Lock _probeLock = new();
     private readonly Lock _inPlaceLock = new();
+    private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _watchedDirtyPaths = new();
+    private readonly ConcurrentDictionary<long, FileSystemWatcher> _watchers = new();
     private WorkspaceSizeProbeResult? _cachedProbe;
     private DateTimeOffset _cachedProbeAtUtc;
     private long? _activeInPlaceTaskId;
@@ -181,6 +183,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is not null)
         {
+            StopInPlaceFileSystemWatcher(task.Id);
             if (!inPlaceManifest.IsDelivered && !inPlaceManifest.IsRolledBack && task.Status != Enum_TaskStatus.Done)
             {
                 await RollbackInPlaceAsync(task, inPlaceManifest, cancellationToken).ConfigureAwait(false);
@@ -188,6 +191,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
                 SaveInPlaceManifest(task.Id, inPlaceManifest);
             }
 
+            _watchedDirtyPaths.TryRemove(task.Id, out _);
             CleanBackupFoldersSafe(inPlaceManifest);
             ReleaseInPlaceLock(task.Id);
             return;
@@ -396,6 +400,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         EnsureAndAcquireInPlaceLock(task.Id);
         try
         {
+            DateTimeOffset isolationStartedAtUtc = DateTimeOffset.UtcNow;
             long totalStart = Stopwatch.GetTimestamp();
             string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
             string taskSnapshotDir = GetInPlaceTaskDir(task.Id);
@@ -502,7 +507,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
             {
                 BaselineId = baselineId,
                 SvnRevision = svnRev,
-                CreatedAtUtc = DateTimeOffset.UtcNow,
+                CreatedAtUtc = isolationStartedAtUtc,
                 PreExistingBackupRootPath = preExistingBackupDir,
                 ScopeBackupRootPath = scopeBackupDir,
                 ScopedRoots = preBackupPatterns,
@@ -513,6 +518,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
                 FullStatIndexBuilt = fullStatIndexBuilt
             };
             SaveInPlaceManifest(task.Id, manifest);
+            StartInPlaceFileSystemWatcher(task.Id, repoRoot, ignoreRules);
 
             double totalMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
             _logger.LogInformation(
@@ -543,6 +549,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         }
         catch
         {
+            StopInPlaceFileSystemWatcher(task.Id);
+            _watchedDirtyPaths.TryRemove(task.Id, out _);
             ReleaseInPlaceLock(task.Id);
             throw;
         }
@@ -571,8 +579,16 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         ScopePathMatcher.ScopeRuleSet existingScopeRules = ScopePathMatcher.Compile(manifest.ScopedRoots);
         bool modified = false;
 
+        _watchedDirtyPaths.TryGetValue(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
+
         bool IsUnchangedSinceIsolationStart(string relPath)
         {
+            // 隔离后由 FileSystemWatcher 实时捕获发生写入/重命名/删除的文件，必为本工单所改（不受 Windows 15.6ms NTFS 粗时钟影响）。
+            if (watchedDirty is not null && watchedDirty.ContainsKey(relPath))
+            {
+                return false;
+            }
+
             string full;
             try
             {
@@ -600,8 +616,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
                 return false;
             }
 
-            // 未构建全仓 StatIndex（例如按 AllowedScopes 精准隔离的大仓模式）时，以隔离起点时间 CreatedAtUtc 兜底判定：
-            // 凡写入时间晚于隔离起点的文件均视为本工单在隔离后修改，严禁收入 PreExistingDirty 或 ScopeBackups。
+            // 未构建全仓 StatIndex（例如按 AllowedScopes 精准隔离的大仓模式）时，以隔离开始前采集的 CreatedAtUtc 作为第二层兜底。
             return fi.LastWriteTimeUtc <= manifest.CreatedAtUtc.UtcDateTime;
         }
 
@@ -1024,6 +1039,8 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         VcsApplyResult finalResult = await ApplySvnMetadataAndOptionalCommitAsync(task, preSvnResult, cancellationToken).ConfigureAwait(false);
         if (finalResult.Succeeded)
         {
+            StopInPlaceFileSystemWatcher(task.Id);
+            _watchedDirtyPaths.TryRemove(task.Id, out _);
             manifest.IsDelivered = true;
             SaveInPlaceManifest(task.Id, manifest);
             CleanBackupFoldersSafe(manifest);
@@ -1031,6 +1048,74 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         return finalResult;
+    }
+
+    private void StartInPlaceFileSystemWatcher(long taskId, string repoRoot, ScopePathMatcher.ScopeRuleSet ignoreRules)
+    {
+        StopInPlaceFileSystemWatcher(taskId);
+        ConcurrentDictionary<string, byte> dirtySet = _watchedDirtyPaths.GetOrAdd(
+            taskId,
+            _ => new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
+        dirtySet.Clear();
+
+        try
+        {
+            FileSystemWatcher watcher = new(repoRoot)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
+            };
+
+            void RecordPath(string fullPath)
+            {
+                try
+                {
+                    if (Directory.Exists(fullPath))
+                    {
+                        return;
+                    }
+
+                    string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(repoRoot, fullPath), allowTrailingSlash: false);
+                    if (!string.IsNullOrWhiteSpace(rel) &&
+                        !string.Equals(rel, ".", StringComparison.Ordinal) &&
+                        !string.Equals(rel, "..", StringComparison.Ordinal) &&
+                        !rel.StartsWith("../", StringComparison.Ordinal) &&
+                        !ignoreRules.IsMatch(rel))
+                    {
+                        dirtySet[rel] = 0;
+                    }
+                }
+                catch { }
+            }
+
+            watcher.Created += (_, e) => RecordPath(e.FullPath);
+            watcher.Changed += (_, e) => RecordPath(e.FullPath);
+            watcher.Deleted += (_, e) => RecordPath(e.FullPath);
+            watcher.Renamed += (_, e) =>
+            {
+                RecordPath(e.OldFullPath);
+                RecordPath(e.FullPath);
+            };
+            watcher.EnableRaisingEvents = true;
+            _watchers[taskId] = watcher;
+        }
+        catch
+        {
+            // 某些虚拟文件系统/句柄上限不支持 FileSystemWatcher 时安全降级至时间戳兜底。
+        }
+    }
+
+    private void StopInPlaceFileSystemWatcher(long taskId)
+    {
+        if (_watchers.TryRemove(taskId, out FileSystemWatcher? watcher))
+        {
+            try
+            {
+                watcher.EnableRaisingEvents = false;
+                watcher.Dispose();
+            }
+            catch { }
+        }
     }
 
     private async Task<VcsApplyResult> ApplySvnMetadataAndOptionalCommitAsync(
