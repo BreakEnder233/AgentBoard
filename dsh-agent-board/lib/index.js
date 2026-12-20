@@ -43,6 +43,7 @@ export function apply(ctx) {
 
   const bridge = createDshBridge(ctx, {
     openHintTemplate: config.openHintTemplate,
+    stateDir: config.stateDir,
   });
 
   const registrar = createBoardRegistrar({

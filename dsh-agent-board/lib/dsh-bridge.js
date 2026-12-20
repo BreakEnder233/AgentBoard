@@ -1,5 +1,43 @@
 import crypto from 'node:crypto';
-import { DEFAULT_OPEN_HINT_TEMPLATE, MERGED_TITLE_PREFIX } from './config.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEFAULT_OPEN_HINT_TEMPLATE,
+  DEFAULT_STATE_FILE_NAME,
+  MERGED_TITLE_PREFIX,
+  resolveDefaultStateDir,
+} from './config.js';
+
+const MAX_PERSISTED_SESSIONS = 1000;
+const EXITED_STATUS_SET = new Set([
+  'archived',
+  'closed',
+  'exited',
+  'stopped',
+  'completed',
+  'terminated',
+  'failed',
+  'error',
+  'disposed',
+]);
+const CANCELLING_STATUS_SET = new Set([
+  'cancelling',
+  'canceling',
+  'stopping',
+  'aborting',
+  'interrupting',
+]);
+const RUNNING_STATUS_SET = new Set([
+  'running',
+  'working',
+  'busy',
+  'starting',
+  'pending',
+  'initializing',
+  'active',
+  'streaming',
+  'thinking',
+]);
 
 /**
  * 安全获取 DSH 运行时服务（避免顶层 inject 强依赖导致插件启动阻塞）。
@@ -215,6 +253,11 @@ async function readSessionState(controller, sessionId) {
     if (!row) return null;
     return {
       running: Boolean(row.running),
+      status: row.runState ?? row.status ?? row.state,
+      cancelling: Boolean(row.cancelling ?? row.stopping ?? row.aborting),
+      archived: Boolean(row.archived || row.archivedAt),
+      archivedAt: row.archivedAt,
+      closed: Boolean(row.closed || row.exited || row.disposed),
       title: row.projections?.values?.title || row.title,
       updatedAt: normalizeTimestamp(row.updatedAt),
       summary: row.summary,
@@ -226,16 +269,215 @@ async function readSessionState(controller, sessionId) {
 }
 
 /**
+ * 结合 DSH 原始会话态与桥接生命周期缓存，准确映射为 Running / Idle / Cancelling / Exited。
+ * @param {any} state
+ * @param {any} [cached]
+ * @returns {'Running' | 'Idle' | 'Cancelling' | 'Exited'}
+ */
+export function resolveSessionRunState(state, cached = null) {
+  const rawStatus = String(state?.runState ?? state?.status ?? state?.state ?? '').trim().toLowerCase();
+  const explicitlyUnarchived = state?.archived === false;
+
+  if (
+    state?.archived === true
+    || Boolean(state?.archivedAt)
+    || state?.closed === true
+    || state?.exited === true
+    || state?.disposed === true
+    || EXITED_STATUS_SET.has(rawStatus)
+    || (cached?.archived === true && !explicitlyUnarchived && !state?.running)
+  ) {
+    return 'Exited';
+  }
+
+  if (
+    state?.cancelling === true
+    || state?.stopping === true
+    || state?.aborting === true
+    || CANCELLING_STATUS_SET.has(rawStatus)
+    || (cached?.cancelling === true && Boolean(state?.running))
+  ) {
+    return 'Cancelling';
+  }
+
+  if (RUNNING_STATUS_SET.has(rawStatus) || state?.running === true) {
+    return 'Running';
+  }
+
+  return 'Idle';
+}
+
+function defaultSummaryForRunState(runState) {
+  switch (runState) {
+    case 'Running':
+      return 'DeepSeek Harness 正在执行中';
+    case 'Cancelling':
+      return 'DeepSeek Harness 正在取消中';
+    case 'Exited':
+      return 'DeepSeek Harness 会话已退出或已归档';
+    default:
+      return 'DeepSeek Harness 空闲';
+  }
+}
+
+function resolveStateFilePath(options) {
+  if (options?.persist === false || options?.stateFilePath === null || options?.stateDir === null) {
+    return null;
+  }
+  if (typeof options?.stateFilePath === 'string' && options.stateFilePath.trim()) {
+    return path.resolve(options.stateFilePath.trim());
+  }
+  if (typeof options?.stateDir === 'string' && options.stateDir.trim()) {
+    return path.join(path.resolve(options.stateDir.trim()), DEFAULT_STATE_FILE_NAME);
+  }
+  return path.join(path.resolve(resolveDefaultStateDir()), DEFAULT_STATE_FILE_NAME);
+}
+
+/**
  * 创建 DeepSeek Harness 运行时桥接服务。
  * @param {any} ctx
- * @param {{ openHintTemplate?: string }} [options]
+ * @param {{ openHintTemplate?: string, stateDir?: string | null, stateFilePath?: string | null, persist?: boolean }} [options]
  */
 export function createDshBridge(ctx, options = {}) {
   const openHintTemplate = options.openHintTemplate || DEFAULT_OPEN_HINT_TEMPLATE;
+  const stateFilePath = resolveStateFilePath(options);
   /** @type {Map<string, Set<string>>} */
   const taskSessions = new Map();
-  /** @type {Map<string, { taskId?: string, title?: string, updatedAt: string }>} */
+  /** @type {Map<string, { taskId?: string, title?: string, updatedAt: string, readOnlyMode?: boolean, archived?: boolean, cancelling?: boolean }>} */
   const sessionMeta = new Map();
+
+  function addTaskSessionLink(taskKey, sessionId) {
+    if (!taskKey || !sessionId) return;
+    let bucket = taskSessions.get(taskKey);
+    if (!bucket) {
+      bucket = new Set();
+      taskSessions.set(taskKey, bucket);
+    }
+    bucket.add(sessionId);
+  }
+
+  function loadPersistedState() {
+    if (!stateFilePath || !fs.existsSync(stateFilePath)) {
+      return;
+    }
+
+    try {
+      const rawText = fs.readFileSync(stateFilePath, 'utf8');
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return;
+      }
+
+      if (parsed.taskSessions && typeof parsed.taskSessions === 'object' && !Array.isArray(parsed.taskSessions)) {
+        for (const [taskKey, sids] of Object.entries(parsed.taskSessions)) {
+          const normalizedTaskKey = String(taskKey || '').trim();
+          if (!normalizedTaskKey || !Array.isArray(sids)) continue;
+          for (const rawSid of sids) {
+            if (typeof rawSid !== 'string' || !rawSid.trim()) continue;
+            addTaskSessionLink(normalizedTaskKey, rawSid.trim());
+          }
+        }
+      }
+
+      if (parsed.sessionMeta && typeof parsed.sessionMeta === 'object' && !Array.isArray(parsed.sessionMeta)) {
+        for (const [sid, meta] of Object.entries(parsed.sessionMeta)) {
+          const normalizedSid = String(sid || '').trim();
+          if (!normalizedSid || !meta || typeof meta !== 'object' || Array.isArray(meta)) continue;
+          const taskKey = meta.taskId !== undefined && meta.taskId !== null && String(meta.taskId).trim() !== ''
+            ? String(meta.taskId).trim()
+            : undefined;
+          const normalizedMeta = {
+            taskId: taskKey,
+            title: typeof meta.title === 'string' ? meta.title : '',
+            updatedAt: normalizeTimestamp(meta.updatedAt) || new Date().toISOString(),
+            readOnlyMode: Boolean(meta.readOnlyMode),
+            archived: Boolean(meta.archived),
+            cancelling: Boolean(meta.cancelling),
+          };
+          sessionMeta.set(normalizedSid, normalizedMeta);
+          if (taskKey) {
+            addTaskSessionLink(taskKey, normalizedSid);
+          }
+        }
+      }
+    } catch (err) {
+      taskSessions.clear();
+      sessionMeta.clear();
+      logMessage(ctx, 'warn', `[dsh-agent-board] 读取持久化会话状态失败，已降级为空映射：${err?.message || err}`);
+    }
+  }
+
+  function persistState() {
+    if (!stateFilePath) {
+      return;
+    }
+
+    let tmpPath = null;
+    try {
+      if (sessionMeta.size > MAX_PERSISTED_SESSIONS) {
+        const sortedEntries = Array.from(sessionMeta.entries())
+          .sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')));
+        const keepIds = new Set(sortedEntries.slice(0, MAX_PERSISTED_SESSIONS).map(([sid]) => sid));
+        for (const sid of Array.from(sessionMeta.keys())) {
+          if (!keepIds.has(sid)) {
+            sessionMeta.delete(sid);
+          }
+        }
+        for (const [taskKey, bucket] of Array.from(taskSessions.entries())) {
+          for (const sid of Array.from(bucket)) {
+            if (!keepIds.has(sid)) {
+              bucket.delete(sid);
+            }
+          }
+          if (bucket.size === 0) {
+            taskSessions.delete(taskKey);
+          }
+        }
+      }
+
+      const serializedTaskSessions = {};
+      for (const [taskKey, bucket] of taskSessions.entries()) {
+        if (bucket.size > 0) {
+          serializedTaskSessions[taskKey] = Array.from(bucket);
+        }
+      }
+
+      const serializedSessionMeta = {};
+      for (const [sid, meta] of sessionMeta.entries()) {
+        serializedSessionMeta[sid] = meta;
+      }
+
+      fs.mkdirSync(path.dirname(stateFilePath), { recursive: true });
+      tmpPath = `${stateFilePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+      const payload = JSON.stringify(
+        {
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          taskSessions: serializedTaskSessions,
+          sessionMeta: serializedSessionMeta,
+        },
+        null,
+        2,
+      );
+      fs.writeFileSync(tmpPath, payload, 'utf8');
+      fs.renameSync(tmpPath, stateFilePath);
+      tmpPath = null;
+    } catch (err) {
+      logMessage(ctx, 'warn', `[dsh-agent-board] 写入持久化会话状态失败：${err?.message || err}`);
+    } finally {
+      if (tmpPath) {
+        try {
+          if (fs.existsSync(tmpPath)) {
+            fs.unlinkSync(tmpPath);
+          }
+        } catch {
+          // 忽略临时文件清理失败
+        }
+      }
+    }
+  }
+
+  loadPersistedState();
 
   function requireSessionController() {
     const controller = getService(ctx, 'sessionController');
@@ -248,25 +490,23 @@ export function createDshBridge(ctx, options = {}) {
   }
 
   function recordTaskSession(taskId, sessionId, title, extraMeta = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return;
     const key = taskId !== undefined && taskId !== null && String(taskId).trim() !== ''
       ? String(taskId).trim()
       : null;
     if (key) {
-      let bucket = taskSessions.get(key);
-      if (!bucket) {
-        bucket = new Set();
-        taskSessions.set(key, bucket);
-      }
-      bucket.add(sessionId);
+      addTaskSessionLink(key, sid);
     }
-    const prev = sessionMeta.get(sessionId);
-    sessionMeta.set(sessionId, {
+    const prev = sessionMeta.get(sid);
+    sessionMeta.set(sid, {
       ...prev,
       ...extraMeta,
       taskId: key ?? prev?.taskId,
       title: title || prev?.title || '',
       updatedAt: new Date().toISOString(),
     });
+    persistState();
   }
 
   /**
@@ -357,7 +597,11 @@ export function createDshBridge(ctx, options = {}) {
     }
 
     const finalTitle = typeof sessionTitle === 'string' ? sessionTitle.trim() : '';
-    recordTaskSession(taskId, sessionId, finalTitle, { readOnlyMode: isReadOnly });
+    recordTaskSession(taskId, sessionId, finalTitle, {
+      readOnlyMode: isReadOnly,
+      archived: false,
+      cancelling: false,
+    });
 
     await trySelectSessionModel(controller, sessionId, model);
 
@@ -422,13 +666,19 @@ export function createDshBridge(ctx, options = {}) {
     }
 
     const cached = sessionMeta.get(id);
-    const runState = state.running ? 'Running' : 'Idle';
+    const runState = resolveSessionRunState(state, cached);
+    if (cached && cached.cancelling && runState !== 'Cancelling') {
+      recordTaskSession(cached.taskId, id, cached.title, { cancelling: false });
+    }
+    if (cached && runState === 'Exited' && !cached.archived && (state.archived === true || Boolean(state.archivedAt))) {
+      recordTaskSession(cached.taskId, id, cached.title, { archived: true, cancelling: false });
+    }
+
     const title = state.title
       || state.projections?.values?.title
       || cached?.title
       || id;
-    const summary = state.summary
-      || (state.running ? 'DeepSeek Harness 正在执行中' : 'DeepSeek Harness 空闲');
+    const summary = state.summary || defaultSummaryForRunState(runState);
     const updateTimeUtc = normalizeTimestamp(state.updatedAt)
       || normalizeTimestamp(state.updateTimeUtc)
       || cached?.updatedAt
@@ -450,7 +700,19 @@ export function createDshBridge(ctx, options = {}) {
   async function cancelSession(sessionId) {
     const controller = requireSessionController();
     const id = String(sessionId || '').trim();
-    await controller.cancel({ sessionId: id });
+    const prev = sessionMeta.get(id);
+    const prevCancelling = Boolean(prev?.cancelling);
+    if (id) {
+      recordTaskSession(prev?.taskId, id, prev?.title, { cancelling: true });
+    }
+    try {
+      await controller.cancel({ sessionId: id });
+    } catch (err) {
+      if (id) {
+        recordTaskSession(prev?.taskId, id, prev?.title, { cancelling: prevCancelling });
+      }
+      throw err;
+    }
     return { cancelled: true };
   }
 
@@ -472,6 +734,13 @@ export function createDshBridge(ctx, options = {}) {
       await registry.archiveSession(id, { stopActivity: true });
     } else {
       await registry.unarchiveSession(id);
+    }
+    if (id) {
+      const prev = sessionMeta.get(id);
+      recordTaskSession(prev?.taskId, id, prev?.title, {
+        archived: shouldArchive,
+        cancelling: false,
+      });
     }
     return { archived: shouldArchive };
   }
@@ -591,7 +860,10 @@ export function createDshBridge(ctx, options = {}) {
       throw err;
     }
 
-    recordTaskSession(sessionMeta.get(id)?.taskId, id, sessionMeta.get(id)?.title);
+    recordTaskSession(sessionMeta.get(id)?.taskId, id, sessionMeta.get(id)?.title, {
+      archived: false,
+      cancelling: false,
+    });
     return { accepted: true, sessionId: id };
   }
 

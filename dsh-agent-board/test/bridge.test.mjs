@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { createDshBridge } from '../lib/dsh-bridge.js';
+import { createDshBridge, resolveSessionRunState } from '../lib/dsh-bridge.js';
 import { createBridgeRouteHandler, createControlRouteHandlers } from '../lib/bridge-routes.js';
 import { createBoardRegistrar } from '../lib/board-registrar.js';
 import { createMcpStatusTracker } from '../lib/mcp-status.js';
@@ -153,7 +154,7 @@ function createMockDshContext() {
 test('bridge-routes: 鉴权拦截与全部 7 个桥接端点行为正确', async () => {
   const token = 'test-secret-token-123';
   const { ctx, sessions, calls } = createMockDshContext();
-  const bridge = createDshBridge(ctx);
+  const bridge = createDshBridge(ctx, { persist: false });
   const handler = createBridgeRouteHandler({
     bridge,
     authToken: token,
@@ -959,7 +960,7 @@ test('dsh-bridge: 严格契约（prompt/list 强校验 signal.throwIfAborted 且
     get: (k) => (k === 'sessionController' ? strictController : null),
     logger: { info() {}, warn() {}, error() {} },
   };
-  const bridge = createDshBridge(ctx);
+  const bridge = createDshBridge(ctx, { persist: false });
 
   // 1. 开工创建会话并发送 prompt
   const created = await bridge.createSession({
@@ -1008,7 +1009,7 @@ test('dsh-bridge: 严格契约（prompt/list 强校验 signal.throwIfAborted 且
 
 test('createSession honours readOnlyMode safe downgrade prompt banner and returns flag', async () => {
   const { ctx, calls } = createMockDshContext();
-  const bridge = createDshBridge(ctx);
+  const bridge = createDshBridge(ctx, { persist: false });
 
   const ro = await bridge.createSession({
     taskId: 101,
@@ -1055,7 +1056,7 @@ test('dsh-bridge: /health 模型列表透传并规范化可选 tier 字段（未
     get: (k) => (k === 'sessionController' ? sessionController : null),
     logger: { info() {}, warn() {}, error() {} },
   };
-  const bridge = createDshBridge(ctx);
+  const bridge = createDshBridge(ctx, { persist: false });
   const handler = createBridgeRouteHandler({
     bridge,
     authToken: token,
@@ -1077,6 +1078,198 @@ test('dsh-bridge: /health 模型列表透传并规范化可选 tier 字段（未
     assert.equal('tier' in body.models[3], false);
   } finally {
     await server.close();
+  }
+});
+
+test('dsh-bridge: taskSessions 与 sessionMeta 原子持久化跨重载恢复，损坏/缺失文件安全降级', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-state-'));
+  try {
+    const stateFilePath = path.join(tempDir, 'session-state.json');
+
+    // 1. 首次创建会话并标记合入与归档，应原子落盘
+    const { ctx: ctx1, sessions } = createMockDshContext();
+    const bridge1 = createDshBridge(ctx1, { stateDir: tempDir });
+    const created = await bridge1.createSession({
+      taskId: 401,
+      sessionTitle: '[#401][Dev] 持久化追踪',
+      prompt: '开始执行',
+      readOnlyMode: true,
+    });
+    assert.equal(created.sessionId, 'sess-1');
+    assert.equal(fs.existsSync(stateFilePath), true);
+
+    await bridge1.markSessionMerged('sess-1', {
+      taskId: 401,
+      currentTitle: '[#401][Dev] 持久化追踪',
+    });
+
+    // 2. 模拟插件重载：构造全新的 bridge2 实例，且 DSH list() 返回空列表时仍能从磁盘恢复 taskSessions 与标题元数据
+    const emptyListCtx = {
+      get: (k) => {
+        if (k === 'sessionController') {
+          return {
+            async list() { return { items: [] }; },
+            async state({ sessionId }) {
+              const row = sessions.get(sessionId);
+              if (!row) {
+                const err = new Error('session/not-found');
+                err.code = 'session/not-found';
+                throw err;
+              }
+              return { running: false, updatedAt: row.updatedAt };
+            },
+          };
+        }
+        return null;
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    };
+
+    const bridge2 = createDshBridge(emptyListCtx, { stateDir: tempDir });
+    const listed = await bridge2.listTaskSessions(401);
+    assert.deepEqual(listed.sessionIds, ['sess-1']);
+
+    const status = await bridge2.getSessionStatus('sess-1');
+    assert.equal(status.title, '[已合入] [#401][Dev] 持久化追踪');
+    assert.equal(status.runState, 'Idle');
+
+    // 3. 损坏 JSON 文件时安全降级为空映射且不抛异常
+    const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-corrupt-'));
+    try {
+      fs.writeFileSync(path.join(corruptDir, 'session-state.json'), '{not-valid-json!!!', 'utf8');
+      const warnings = [];
+      const warnCtx = {
+        get: () => null,
+        logger: { info() {}, warn(msg) { warnings.push(msg); }, error() {} },
+      };
+      const corruptBridge = createDshBridge(warnCtx, { stateDir: corruptDir });
+      const emptyListed = await corruptBridge.listTaskSessions(401);
+      assert.deepEqual(emptyListed.sessionIds, []);
+      assert.ok(warnings.length >= 1, '损坏持久化文件应记录告警日志并安全降级');
+    } finally {
+      fs.rmSync(corruptDir, { recursive: true, force: true });
+    }
+
+    // 4. 缺失状态目录时安全降级为空映射
+    const missingDir = path.join(tempDir, 'non-existent-sub');
+    const missingBridge = createDshBridge(emptyListCtx, { stateDir: missingDir });
+    assert.deepEqual((await missingBridge.listTaskSessions(401)).sessionIds, []);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('dsh-bridge: getSessionStatus 准确区分 Running / Idle / Cancelling / Exited 全生命周期状态', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-status-'));
+  try {
+    // 1. 纯函数状态映射矩阵检查
+    assert.equal(resolveSessionRunState({ running: true }), 'Running');
+    assert.equal(resolveSessionRunState({ running: false }), 'Idle');
+    assert.equal(resolveSessionRunState({ running: true, cancelling: true }), 'Cancelling');
+    assert.equal(resolveSessionRunState({ running: false, status: 'stopping' }), 'Cancelling');
+    assert.equal(resolveSessionRunState({ running: true }, { cancelling: true }), 'Cancelling');
+    assert.equal(resolveSessionRunState({ running: false }, { cancelling: true }), 'Idle');
+    assert.equal(resolveSessionRunState({ running: false, archived: true }), 'Exited');
+    assert.equal(resolveSessionRunState({ running: false, archivedAt: '2026-01-01T00:00:00Z' }), 'Exited');
+    assert.equal(resolveSessionRunState({ running: false, status: 'closed' }), 'Exited');
+    assert.equal(resolveSessionRunState({ running: false, status: 'exited' }), 'Exited');
+    assert.equal(resolveSessionRunState({ running: false, status: 'failed' }), 'Exited');
+    assert.equal(resolveSessionRunState({ running: false }, { archived: true }), 'Exited');
+    assert.equal(resolveSessionRunState({ running: false, archived: false }, { archived: true }), 'Idle');
+
+    // 2. 端到端生命周期转换（Running -> Cancelling -> Idle -> Exited(archived) -> Idle(unarchived) -> Exited(closed)）
+    const sessions = new Map();
+    const sessionController = {
+      async create() {
+        const sessionId = 'life-1';
+        sessions.set(sessionId, {
+          sessionId,
+          title: '[#501][Dev] 状态机验证',
+          running: true,
+          archived: false,
+          status: undefined,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        });
+        return { sessionId };
+      },
+      async rename({ sessionId, title }) {
+        const item = sessions.get(sessionId);
+        if (item) item.title = title;
+      },
+      async prompt() {},
+      async state({ sessionId }) {
+        const item = sessions.get(sessionId);
+        if (!item) {
+          const err = new Error('session/not-found');
+          err.code = 'session/not-found';
+          throw err;
+        }
+        return {
+          running: item.running,
+          status: item.status,
+          archived: item.archived,
+          title: item.title,
+          updatedAt: item.updatedAt,
+        };
+      },
+      // 模拟 DSH cancel 为异步排空：cancel 调用瞬间 running 仍为 true
+      async cancel() {},
+    };
+    const workspaceRegistry = {
+      async archiveSession(sessionId) {
+        const item = sessions.get(sessionId);
+        if (item) {
+          item.running = false;
+          item.archived = true;
+        }
+      },
+      async unarchiveSession(sessionId) {
+        const item = sessions.get(sessionId);
+        if (item) {
+          item.archived = false;
+        }
+      },
+    };
+    const ctx = {
+      get: (k) => (k === 'sessionController' ? sessionController : k === 'workspaceRegistry' ? workspaceRegistry : null),
+      logger: { info() {}, warn() {}, error() {} },
+    };
+
+    const bridge = createDshBridge(ctx, { stateDir: tempDir });
+    await bridge.createSession({ taskId: 501, sessionTitle: '[#501][Dev] 状态机验证', prompt: 'run' });
+
+    assert.equal((await bridge.getSessionStatus('life-1')).runState, 'Running');
+
+    // 发起 cancel 但底层仍未停稳（running 仍为 true）=> Cancelling
+    await bridge.cancelSession('life-1');
+    const cancellingStatus = await bridge.getSessionStatus('life-1');
+    assert.equal(cancellingStatus.runState, 'Cancelling');
+    assert.match(cancellingStatus.summary, /取消/);
+
+    // 底层停稳后 running 变 false => 自动收敛为 Idle 并清除 cancelling 标记
+    sessions.get('life-1').running = false;
+    assert.equal((await bridge.getSessionStatus('life-1')).runState, 'Idle');
+
+    // 归档后 => Exited（且持久化到磁盘，重载后仍为 Exited）
+    await bridge.archiveSession('life-1', true);
+    const archivedStatus = await bridge.getSessionStatus('life-1');
+    assert.equal(archivedStatus.runState, 'Exited');
+    assert.match(archivedStatus.summary, /退出|归档/);
+
+    const reloadedBridge = createDshBridge(ctx, { stateDir: tempDir });
+    // 即使底层 state() 未显式回传 archived 字段，仅凭持久化 cached.archived 也能准确返回 Exited
+    sessions.get('life-1').archived = undefined;
+    assert.equal((await reloadedBridge.getSessionStatus('life-1')).runState, 'Exited');
+
+    // 取消归档后恢复为 Idle
+    await reloadedBridge.archiveSession('life-1', false);
+    assert.equal((await reloadedBridge.getSessionStatus('life-1')).runState, 'Idle');
+
+    // 底层显式回报 closed / exited 状态 => Exited
+    sessions.get('life-1').status = 'exited';
+    assert.equal((await reloadedBridge.getSessionStatus('life-1')).runState, 'Exited');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
 

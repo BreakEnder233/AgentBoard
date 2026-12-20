@@ -197,18 +197,53 @@ public sealed class PaseoHarnessAdapterTests
         Assert.Contains(runner.Invocations, inv => inv.SequenceEqual(["workspace", "archive", "wks_task_11", "--json"]));
     }
 
-    // 行为: AgentBoard/Paseo守护进程探活与动态模型同步解析
+    // 行为: AgentBoard/Paseo守护进程探活与动态模型同步解析（同步属性零阻塞，异步探活/刷新后反映最新CLI状态）
     [Fact]
-    public void DaemonProbeAndModelCatalog_ReflectCliState()
+    public async Task DaemonProbeAndModelCatalog_ReflectCliState()
     {
-        FakePaseoCliRunner runner = new(supportsDirectMultiLine: true);
-        runner.Enqueue(new PaseoCliResult(0, """{"localDaemon":"ready","listen":"127.0.0.1:6767"}""", string.Empty));
-        runner.Enqueue(new PaseoCliResult(0, """[{"id":"antigravity","available":true}]""", string.Empty));
-        runner.Enqueue(new PaseoCliResult(0, """[{"id":"gemini-4-neon","name":"Gemini 4 Neon"}]""", string.Empty));
-        PaseoHarnessAdapter adapter = new(runner, Path.GetTempPath());
+        // 1) 首次冷态同步访问必须零阻塞返回安全默认值（未就绪 + 内置档位）
+        TaskCompletionSource<PaseoCliResult> holdGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        PaseoHarnessAdapter coldAdapter = new(
+            new DelegatingPaseoCliRunner((_, _) => holdGate.Task),
+            Path.GetTempPath());
+        Assert.False(coldAdapter.IsAvailable);
+        Assert.Contains("检测", coldAdapter.StatusSummary);
+        IReadOnlyList<AdapterModelOption> coldModels = coldAdapter.GetBuiltInModels();
+        Assert.Contains(coldModels, m => m.ModelId == "pro");
+        holdGate.TrySetResult(new PaseoCliResult(0, """{"localDaemon":"ready","listen":"127.0.0.1:6767"}""", string.Empty));
 
+        // 2) 显式异步探活与模型刷新后，同步属性立即可见最新探活与动态模型结果
+        PaseoHarnessAdapter adapter = new(
+            new DelegatingPaseoCliRunner((args, _) =>
+            {
+                if (args.SequenceEqual(["daemon", "status", "--json"]))
+                {
+                    return Task.FromResult(new PaseoCliResult(0, """{"localDaemon":"ready","listen":"127.0.0.1:6767"}""", string.Empty));
+                }
+
+                if (args.SequenceEqual(["provider", "ls", "--json"]))
+                {
+                    return Task.FromResult(new PaseoCliResult(0, """[{"id":"antigravity","available":true}]""", string.Empty));
+                }
+
+                if (args.Count >= 4 && args[0] == "provider" && args[1] == "models" && args[2] == "antigravity")
+                {
+                    return Task.FromResult(new PaseoCliResult(0, """[{"id":"gemini-4-neon","name":"Gemini 4 Neon"}]""", string.Empty));
+                }
+
+                return Task.FromResult(new PaseoCliResult(1, string.Empty, "unexpected"));
+            }),
+            Path.GetTempPath());
+
+        HarnessProbeResult probe = await adapter.ProbeAsync(clearOnFailure: false, CancellationToken.None);
+        Assert.True(probe.Connected);
         Assert.True(adapter.IsAvailable);
         Assert.Contains("127.0.0.1:6767", adapter.StatusSummary);
+
+        IReadOnlyList<AdapterModelOption> refreshed = await adapter.RefreshModelsAsync(CancellationToken.None);
+        Assert.Contains(refreshed, m => m.ModelId == "pro");
+        Assert.Contains(refreshed, m => m.ModelId == "gemini-4-neon" && m.Source == "paseo");
+
         IReadOnlyList<AdapterModelOption> models = adapter.GetBuiltInModels();
         Assert.Contains(models, m => m.ModelId == "pro");
         Assert.Contains(models, m => m.ModelId == "gemini-4-neon" && m.Source == "paseo");
@@ -422,6 +457,21 @@ public sealed class PaseoHarnessAdapterTests
             }
 
             return Task.FromResult(new PaseoCliResult(0, "{}", string.Empty));
+        }
+    }
+
+    private sealed class DelegatingPaseoCliRunner(Func<IReadOnlyList<string>, CancellationToken, Task<PaseoCliResult>> handler) : IPaseoCliRunner
+    {
+        public bool IsCliInstalled => true;
+        public bool SupportsDirectMultiLineArgs => true;
+        public string? ResolvedCliPath => "paseo";
+
+        public Task<PaseoCliResult> RunAsync(
+            IReadOnlyList<string> arguments,
+            string? workingDirectory,
+            CancellationToken cancellationToken)
+        {
+            return handler(arguments, cancellationToken);
         }
     }
 }

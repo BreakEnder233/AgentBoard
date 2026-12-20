@@ -1,3 +1,6 @@
+import os from 'node:os';
+import path from 'node:path';
+
 export const PLUGIN_NAME = 'dsh-agent-board';
 export const DEFAULT_SERVER_URL = 'http://127.0.0.1:18490';
 export const DEFAULT_ADAPTER_NAME = 'deepseek-harness';
@@ -15,6 +18,20 @@ export const MCP_CLIENT_PACKAGE_NAME = '@deepseek-ai/dsh-mcp-client';
 export const DEFAULT_REGISTER_INTERVAL_MS = 30_000;
 export const DEFAULT_HTTP_TIMEOUT_MS = 8_000;
 export const MERGED_TITLE_PREFIX = '[已合入] ';
+export const DEFAULT_STATE_FILE_NAME = 'session-state.json';
+
+/**
+ * 解析默认插件状态数据目录。
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string}
+ */
+export function resolveDefaultStateDir(env = process.env) {
+  const custom = typeof env?.AGENTBOARD_DSH_STATE_DIR === 'string' ? env.AGENTBOARD_DSH_STATE_DIR.trim() : '';
+  if (custom) {
+    return custom;
+  }
+  return path.join(os.homedir(), '.agentboard', PLUGIN_NAME);
+}
 
 /**
  * 去掉 URL 末尾斜杠，保证路径拼接一致。
@@ -43,5 +60,6 @@ export function resolveConfig(env = process.env) {
     displayName: (env?.AGENTBOARD_DISPLAY_NAME || DEFAULT_DISPLAY_NAME).trim() || DEFAULT_DISPLAY_NAME,
     openHintTemplate: DEFAULT_OPEN_HINT_TEMPLATE,
     registerIntervalMs,
+    stateDir: resolveDefaultStateDir(env),
   };
 }

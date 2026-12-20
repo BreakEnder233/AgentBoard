@@ -11,6 +11,7 @@ public sealed class PaseoModelResolver
     private IReadOnlyList<AdapterModelOption> _cachedSyncedModels = [];
     private bool _cachedHasAntigravityProvider;
     private DateTimeOffset _lastSyncUtc = DateTimeOffset.MinValue;
+    private bool _syncInFlight;
 
     public PaseoModelResolver(IPaseoCliRunner cliRunner)
     {
@@ -242,31 +243,49 @@ public sealed class PaseoModelResolver
         return GetBuiltInModels();
     }
 
-    private IReadOnlyList<AdapterModelOption> GetSyncedProviderModels()
+    internal IReadOnlyList<AdapterModelOption> GetSyncedProviderModels()
     {
         if (!_cliRunner.IsCliInstalled)
         {
             return [];
         }
 
+        IReadOnlyList<AdapterModelOption> snapshot;
+        bool shouldStartRefresh = false;
         lock (_cacheLock)
         {
-            if ((DateTimeOffset.UtcNow - _lastSyncUtc).TotalSeconds < AdapterConsts.PASEO_MODEL_CACHE_SECONDS)
+            snapshot = _cachedSyncedModels;
+            bool isFresh = (DateTimeOffset.UtcNow - _lastSyncUtc).TotalSeconds < AdapterConsts.PASEO_MODEL_CACHE_SECONDS;
+            if (!isFresh && !_syncInFlight)
             {
-                return _cachedSyncedModels;
+                _syncInFlight = true;
+                shouldStartRefresh = true;
             }
         }
 
+        if (shouldStartRefresh)
+        {
+            _ = Task.Run(RefreshProviderModelsInBackgroundAsync);
+        }
+
+        return snapshot;
+    }
+
+    private async Task RefreshProviderModelsInBackgroundAsync()
+    {
         try
         {
-            (List<AdapterModelOption> parsed, bool hasAntigravity) = SyncAllProvidersAsync(CancellationToken.None).GetAwaiter().GetResult();
+            (List<AdapterModelOption> parsed, bool hasAntigravity) = await SyncAllProvidersAsync(CancellationToken.None)
+                .ConfigureAwait(false);
             lock (_cacheLock)
             {
-                _cachedSyncedModels = parsed;
-                _cachedHasAntigravityProvider = hasAntigravity;
+                if (parsed.Count > 0 || _cachedSyncedModels.Count == 0)
+                {
+                    _cachedSyncedModels = parsed;
+                    _cachedHasAntigravityProvider = hasAntigravity;
+                }
                 _lastSyncUtc = DateTimeOffset.UtcNow;
             }
-            return parsed;
         }
         catch
         {
@@ -274,7 +293,13 @@ public sealed class PaseoModelResolver
             {
                 _lastSyncUtc = DateTimeOffset.UtcNow;
             }
-            return [];
+        }
+        finally
+        {
+            lock (_cacheLock)
+            {
+                _syncInFlight = false;
+            }
         }
     }
 

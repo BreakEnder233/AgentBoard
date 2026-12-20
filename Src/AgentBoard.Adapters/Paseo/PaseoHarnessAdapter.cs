@@ -17,6 +17,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
     private readonly string _fallbackWorkingDir;
     private readonly object _probeLock = new();
     private DaemonProbeSnapshot? _cachedProbe;
+    private bool _probeInFlight;
 
     public PaseoHarnessAdapter(IPaseoCliRunner cliRunner, string fallbackWorkingDir = "")
     {
@@ -568,26 +569,53 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
     private DaemonProbeSnapshot ProbeDaemon()
     {
+        DaemonProbeSnapshot snapshot;
+        bool shouldStartRefresh = false;
         lock (_probeLock)
         {
-            if (_cachedProbe is not null &&
-                (DateTimeOffset.UtcNow - _cachedProbe.CheckedAtUtc).TotalSeconds < AdapterConsts.PASEO_DAEMON_PROBE_CACHE_SECONDS)
+            bool isFresh = _cachedProbe is not null &&
+                (DateTimeOffset.UtcNow - _cachedProbe.CheckedAtUtc).TotalSeconds < AdapterConsts.PASEO_DAEMON_PROBE_CACHE_SECONDS;
+            if (!isFresh && !_probeInFlight)
             {
-                return _cachedProbe;
+                _probeInFlight = true;
+                shouldStartRefresh = true;
             }
+
+            snapshot = _cachedProbe ?? new DaemonProbeSnapshot(
+                false,
+                "正在后台检测 Paseo 守护进程状态...",
+                DateTimeOffset.MinValue);
         }
 
-        DaemonProbeSnapshot snapshot = ExecuteDaemonProbe();
-        lock (_probeLock)
+        if (shouldStartRefresh)
         {
-            _cachedProbe = snapshot;
+            _ = Task.Run(RefreshDaemonProbeInBackgroundAsync);
         }
+
         return snapshot;
     }
 
-    private DaemonProbeSnapshot ExecuteDaemonProbe()
+    private async Task RefreshDaemonProbeInBackgroundAsync()
     {
-        return ExecuteDaemonProbeAsync(CancellationToken.None).GetAwaiter().GetResult();
+        try
+        {
+            DaemonProbeSnapshot snapshot = await ExecuteDaemonProbeAsync(CancellationToken.None).ConfigureAwait(false);
+            lock (_probeLock)
+            {
+                _cachedProbe = snapshot;
+            }
+        }
+        catch
+        {
+            // ExecuteDaemonProbeAsync 内部已兜底捕获异常并生成失败快照。
+        }
+        finally
+        {
+            lock (_probeLock)
+            {
+                _probeInFlight = false;
+            }
+        }
     }
 
     private async Task<DaemonProbeSnapshot> ExecuteDaemonProbeAsync(CancellationToken cancellationToken)
