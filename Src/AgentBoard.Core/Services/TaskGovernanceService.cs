@@ -835,6 +835,54 @@ public sealed class TaskGovernanceService
         return record;
     }
 
+    public TaskReviewRecord? TryRecordInlineSelfReviewForSubmit(
+        TaskItem task,
+        string? baseRef,
+        string candidateFingerprint,
+        IReadOnlyDictionary<string, VcsFileEntry>? candidateFiles,
+        string? selfReviewSummary,
+        string? completionSummary,
+        IReadOnlyList<string>? reviewFindings)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        if (_config.ReviewPolicy != Enum_ReviewPolicy.Agent || string.IsNullOrWhiteSpace(candidateFingerprint))
+        {
+            return null;
+        }
+
+        string normalizedFingerprint = candidateFingerprint.Trim();
+        TaskParentAuditRound? latestAudit = _govRepository.GetLatestParentAuditRound(task.Id);
+        if (latestAudit is { Verdict: Enum_ReviewVerdict.Passed } &&
+            string.Equals(latestAudit.ParentCandidateFingerprint, normalizedFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        IReadOnlyList<TaskReviewRecord> reviews = _govRepository.GetReviews(task.Id);
+        // 安全底线：当前候选指纹若已有任何审阅记录（包括 Passed 或 NeedsChanges/Blocked），
+        // 绝不自动覆盖——Passed 保持原记录，NeedsChanges/Blocked 留给 ValidateReviewForSubmit 严格拦截。
+        if (reviews.Any(r => string.Equals(r.CandidateFingerprint, normalizedFingerprint, StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        string? effectiveSummary = !string.IsNullOrWhiteSpace(selfReviewSummary)
+            ? selfReviewSummary.Trim()
+            : (!string.IsNullOrWhiteSpace(completionSummary) ? completionSummary.Trim() : null);
+
+        return RecordReview(
+            taskId: task.Id,
+            verdict: Enum_ReviewVerdict.Passed,
+            baseRef: baseRef,
+            candidateFingerprint: normalizedFingerprint,
+            candidateFiles: candidateFiles,
+            reportPath: null,
+            reportContent: effectiveSummary,
+            findings: reviewFindings,
+            reviewer: "agent-submit-inline",
+            reviewerRole: "agent");
+    }
+
     public void ValidateReviewForSubmit(TaskItem task, string currentCandidateFingerprint)
     {
         if (_config.ReviewPolicy == Enum_ReviewPolicy.None)

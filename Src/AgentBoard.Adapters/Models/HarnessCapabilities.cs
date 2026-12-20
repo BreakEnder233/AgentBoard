@@ -11,6 +11,7 @@ public sealed class HarnessCapabilities
     public bool SupportsConnectionConfig { get; init; }
     public bool SupportsDynamicModelSync { get; init; }
     public HarnessPromptProfile PromptProfile { get; init; } = HarnessPromptProfile.Generic;
+    public bool SupportsPerSessionMcpBinding => PromptProfile.SupportsPerSessionMcpBinding;
 
     public static HarnessCapabilities CreateDefault(string adapterName)
     {

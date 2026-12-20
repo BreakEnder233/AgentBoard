@@ -154,7 +154,7 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.True(capsEl.GetProperty("supportsDynamicModelSync").GetBoolean());
     }
 
-    // 行为: AgentBoard/Antigravity MCP 插件配置应为所有对模型可见的工具显式开启 eager 直载，避免懒加载导致 AI 漏感知
+    // 行为: AgentBoard/Antigravity MCP 插件配置应为高频核心 Eager 工具显式开启 eager 直载，其余低频工具转为按需 Lazy 且始终排除 app-only 工具
     [Fact]
     public void AntigravityMcpConfig_MarksAllModelVisibleToolsEager_AndExcludesAppOnlyTools()
     {
@@ -171,6 +171,19 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.DoesNotContain("board_approve_plan", modelVisibleTools);
         Assert.DoesNotContain(McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME, modelVisibleTools);
 
+        IReadOnlyList<string> eagerTools = McpToolCatalog.GetEagerModelVisibleToolNames();
+        Assert.InRange(eagerTools.Count, 18, 20);
+        Assert.All(eagerTools, name => Assert.Contains(name, modelVisibleTools));
+        Assert.Contains("open_agent_board", eagerTools);
+        Assert.Contains("board_list_tasks", eagerTools);
+        Assert.Contains("board_submit_for_merge", eagerTools);
+        Assert.Contains("board_workflow_run", eagerTools);
+        Assert.DoesNotContain("board_manage_adapter", eagerTools);
+        Assert.DoesNotContain("board_manage_schedules", eagerTools);
+        Assert.DoesNotContain("board_manage_repositories", eagerTools);
+        Assert.DoesNotContain("board_get_snapshot", eagerTools);
+        Assert.DoesNotContain(McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME, eagerTools);
+
         string repoRoot = ResolveRepoRoot();
         string templatePath = Path.Combine(repoRoot, "plugin", "mcp_config.template.json");
         Assert.True(File.Exists(templatePath), $"找不到模板文件：{templatePath}");
@@ -181,7 +194,9 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
             .GetProperty("agent-board")
             .GetProperty("tools");
 
-        foreach (string toolName in modelVisibleTools)
+        List<string> templateToolNames = toolsObj.EnumerateObject().Select(p => p.Name).ToList();
+        Assert.Equal(eagerTools.Count, templateToolNames.Count);
+        foreach (string toolName in eagerTools)
         {
             Assert.True(toolsObj.TryGetProperty(toolName, out JsonElement toolCfg), $"mcp_config.template.json 缺少 tools.{toolName}");
             Assert.True(toolCfg.TryGetProperty("eager", out JsonElement eagerEl) && eagerEl.GetBoolean(), $"mcp_config.template.json 中 tools.{toolName}.eager 必须为 true");

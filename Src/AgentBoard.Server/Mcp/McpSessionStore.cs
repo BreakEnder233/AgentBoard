@@ -10,7 +10,17 @@ public sealed record McpSessionState(
     string? ClientName,
     string? ClientVersion,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset LastAccessedAtUtc);
+    DateTimeOffset LastAccessedAtUtc,
+    string? DefaultRepoId = null,
+    string? BoundAdapterSessionId = null,
+    string? ClientCwd = null,
+    string? ToolProfile = null);
+
+public sealed record McpRequestContext(
+    string? RepoId = null,
+    string? AdapterSessionId = null,
+    string? ClientCwd = null,
+    string? ToolProfile = null);
 
 public sealed record McpJsonRpcHttpResult(
     int StatusCode,
@@ -26,7 +36,12 @@ public sealed record McpJsonRpcHttpResult(
 public sealed class McpSessionStore
 {
     public const string SESSION_HEADER_NAME = "Mcp-Session-Id";
+    public const string REPO_HEADER_NAME = "X-AgentBoard-Repo";
+    public const string ADAPTER_SESSION_HEADER_NAME = "X-AgentBoard-Session";
+    public const string CWD_HEADER_NAME = "X-AgentBoard-Cwd";
+    public const string TOOL_PROFILE_HEADER_NAME = "X-AgentBoard-Tool-Profile";
     public const string SESSION_EXPIRED_CODE = "SESSION_EXPIRED";
+    public const string UNREGISTERED_WORKSPACE_REPO_CODE = "UNREGISTERED_WORKSPACE_REPO";
     public static readonly TimeSpan DefaultSlidingExpiration = TimeSpan.FromHours(24);
 
     private readonly ConcurrentDictionary<string, McpSessionEntry> _sessions = new(StringComparer.Ordinal);
@@ -61,7 +76,11 @@ public sealed class McpSessionStore
         bool supportsMcpAppUi,
         string protocolVersion,
         string? clientName = null,
-        string? clientVersion = null)
+        string? clientVersion = null,
+        string? defaultRepoId = null,
+        string? boundAdapterSessionId = null,
+        string? clientCwd = null,
+        string? toolProfile = null)
     {
         DateTimeOffset now = _clock();
         PruneExpired(now);
@@ -74,7 +93,11 @@ public sealed class McpSessionStore
             string.IsNullOrWhiteSpace(clientName) ? null : clientName.Trim(),
             string.IsNullOrWhiteSpace(clientVersion) ? null : clientVersion.Trim(),
             now,
-            now);
+            now,
+            string.IsNullOrWhiteSpace(defaultRepoId) ? null : defaultRepoId.Trim(),
+            string.IsNullOrWhiteSpace(boundAdapterSessionId) ? null : boundAdapterSessionId.Trim(),
+            string.IsNullOrWhiteSpace(clientCwd) ? null : clientCwd.Trim(),
+            string.IsNullOrWhiteSpace(toolProfile) ? null : toolProfile.Trim());
 
         _sessions[sessionId] = entry;
         return entry.ToSnapshot();
@@ -254,6 +277,10 @@ public sealed class McpSessionStore
         private readonly string? _clientName;
         private readonly string? _clientVersion;
         private readonly DateTimeOffset _createdAtUtc;
+        private readonly string? _defaultRepoId;
+        private readonly string? _boundAdapterSessionId;
+        private readonly string? _clientCwd;
+        private readonly string? _toolProfile;
         private DateTimeOffset _lastAccessedAtUtc;
 
         public McpSessionEntry(
@@ -263,7 +290,11 @@ public sealed class McpSessionStore
             string? clientName,
             string? clientVersion,
             DateTimeOffset createdAtUtc,
-            DateTimeOffset lastAccessedAtUtc)
+            DateTimeOffset lastAccessedAtUtc,
+            string? defaultRepoId,
+            string? boundAdapterSessionId,
+            string? clientCwd,
+            string? toolProfile)
         {
             _sessionId = sessionId;
             _supportsMcpAppUi = supportsMcpAppUi;
@@ -272,6 +303,10 @@ public sealed class McpSessionStore
             _clientVersion = clientVersion;
             _createdAtUtc = createdAtUtc;
             _lastAccessedAtUtc = lastAccessedAtUtc;
+            _defaultRepoId = defaultRepoId;
+            _boundAdapterSessionId = boundAdapterSessionId;
+            _clientCwd = clientCwd;
+            _toolProfile = toolProfile;
         }
 
         public bool IsExpired(DateTimeOffset now, TimeSpan slidingExpiration)
@@ -300,7 +335,11 @@ public sealed class McpSessionStore
                     _clientName,
                     _clientVersion,
                     _createdAtUtc,
-                    _lastAccessedAtUtc);
+                    _lastAccessedAtUtc,
+                    _defaultRepoId,
+                    _boundAdapterSessionId,
+                    _clientCwd,
+                    _toolProfile);
                 return true;
             }
         }
@@ -316,7 +355,11 @@ public sealed class McpSessionStore
                     _clientName,
                     _clientVersion,
                     _createdAtUtc,
-                    _lastAccessedAtUtc);
+                    _lastAccessedAtUtc,
+                    _defaultRepoId,
+                    _boundAdapterSessionId,
+                    _clientCwd,
+                    _toolProfile);
             }
         }
     }

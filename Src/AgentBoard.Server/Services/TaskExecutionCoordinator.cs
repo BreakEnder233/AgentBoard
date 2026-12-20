@@ -486,6 +486,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = worktreePath,
                 PromptTempDirectory = detail.StorageDirPath,
+                RepositoryId = _boardService.Config.RepositoryId,
+                ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0),
                 Tags = tags
             };
             if (launchTimeoutSeconds > 0)
@@ -995,6 +997,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = lease.WorkspacePath,
                 PromptTempDirectory = latestDetail.StorageDirPath,
+                RepositoryId = _boardService.Config.RepositoryId,
+                ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0),
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
             }, cancellationToken).ConfigureAwait(false);
 
@@ -1515,7 +1519,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
         bool skipTestCheck = false,
         bool allowWorkflowEngineCaller = false,
         bool pushBranchOnBranchOnly = false,
-        string? remoteBranchOnBranchOnly = null)
+        string? remoteBranchOnBranchOnly = null,
+        string? selfReviewSummary = null,
+        IReadOnlyList<string>? reviewFindings = null)
     {
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -1614,10 +1620,6 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 {
                     _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
                 }
-                if (!asyncIndependentReviewEnabled)
-                {
-                    _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
-                }
 
                 BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
                 VerifyScalePolicyConfig scalePolicy = _boardService.Config.VerifyScalePolicy ?? new VerifyScalePolicyConfig();
@@ -1657,6 +1659,25 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             _boardService.AppendTaskNotice(detail.Task.Id, $"[ScalePolicyWarning] {summaryText}");
                         }
                     }
+                }
+
+                if (!asyncIndependentReviewEnabled)
+                {
+                    bool allowInlineSelfReview = _boardService.Config.ReviewPolicy == Enum_ReviewPolicy.Agent &&
+                        !_boardService.Config.IndependentDiffReview.Enabled;
+                    if (allowInlineSelfReview)
+                    {
+                        _governanceService.TryRecordInlineSelfReviewForSubmit(
+                            detail.Task,
+                            candidate.BaselineId,
+                            candidate.Fingerprint,
+                            candidate.Files,
+                            selfReviewSummary,
+                            completionSummary,
+                            reviewFindings);
+                    }
+
+                    _governanceService.ValidateReviewForSubmit(detail.Task, candidate.Fingerprint);
                 }
 
                 _governanceService.RecordSubmittedCandidate(detail.Task, candidate, unresolved);
@@ -2242,6 +2263,16 @@ public sealed class TaskExecutionCoordinator : IDisposable
             phase,
             durationMs,
             cancellationToken);
+    }
+
+    private static string? ResolveLaunchToolProfile(Enum_ExecutionMode executionMode, bool hasSubtasks)
+    {
+        if (executionMode == Enum_ExecutionMode.PlanOnly || hasSubtasks)
+        {
+            return null;
+        }
+
+        return AdapterConsts.TOOL_PROFILE_WORKER;
     }
 
     private static string ResolveLedgerPhase(TaskItem task)

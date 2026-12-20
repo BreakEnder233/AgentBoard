@@ -226,6 +226,8 @@ public sealed class MergeRetryCoordinator
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = updated.WorktreePath,
                 PromptTempDirectory = _boardService.Storage.GetTaskStorageDir(updated.Id, createIfMissing: true),
+                RepositoryId = _boardService.Config.RepositoryId,
+                ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
             }, cancellationToken).ConfigureAwait(false);
 

@@ -984,7 +984,7 @@ public static class UpdateApplier
             }
         }
 
-        return McpToolCatalog.GetModelVisibleToolNames();
+        return McpToolCatalog.GetEagerModelVisibleToolNames();
     }
 
     private static Process? LaunchDaemonServer(

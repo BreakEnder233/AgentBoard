@@ -1094,6 +1094,10 @@ public sealed class BoardMcpToolDispatcher
         bool skipTestCheck = McpJsonArgReader.GetBool(args, "skipTestCheck") ?? false;
         string? walkthroughDocPath = McpJsonArgReader.GetString(args, "walkthroughDocPath");
         string? walkthroughContent = McpJsonArgReader.GetString(args, "walkthroughContent");
+        string? selfReviewSummary = McpJsonArgReader.GetString(args, "selfReviewSummary");
+        IReadOnlyList<string>? reviewFindings = McpJsonArgReader.HasProperty(args, "reviewFindings")
+            ? McpJsonArgReader.GetStringList(args, "reviewFindings")
+            : null;
         IReadOnlyList<string>? unresolved = McpJsonArgReader.HasProperty(args, "unresolved")
             ? McpJsonArgReader.GetStringList(args, "unresolved")
             : null;
@@ -1132,7 +1136,9 @@ public sealed class BoardMcpToolDispatcher
             walkthroughDocPath,
             walkthroughContent,
             unresolved,
-            skipTestCheck: skipTestCheck).ConfigureAwait(false);
+            skipTestCheck: skipTestCheck,
+            selfReviewSummary: selfReviewSummary,
+            reviewFindings: reviewFindings).ConfigureAwait(false);
         bool asyncVerificationQueued = asyncSubmitEligible && updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued;
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
         bool usesInPlaceWorkspace = _vcsProvider?.Capabilities.UsesInPlaceWorkspace ?? false;

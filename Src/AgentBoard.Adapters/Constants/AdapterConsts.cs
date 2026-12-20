@@ -17,6 +17,12 @@ public static class AdapterConsts
     public const string PASEO_SOURCE_LABEL_KEY = "agentboard_source";
     public const string PASEO_SOURCE_LABEL_VALUE = "agentboard";
     public const string PASEO_MERGED_LABEL_KEY = "agentboard_merged";
+    public const string PASEO_REPO_LABEL_KEY = "agentboard_repo";
+    public const string PASEO_PROFILE_LABEL_KEY = "agentboard_profile";
+    public const string ENV_AGENTBOARD_REPO_ID = "AGENTBOARD_REPO_ID";
+    public const string ENV_AGENTBOARD_TASK_ID = "AGENTBOARD_TASK_ID";
+    public const string ENV_AGENTBOARD_TOOL_PROFILE = "AGENTBOARD_TOOL_PROFILE";
+    public const string TOOL_PROFILE_WORKER = "worker";
     public const int PASEO_COMMAND_TIMEOUT_SECONDS = 30;
     public const int PASEO_DAEMON_PROBE_CACHE_SECONDS = 5;
     public const int PASEO_MODEL_CACHE_SECONDS = 60;

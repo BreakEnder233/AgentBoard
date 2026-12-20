@@ -266,13 +266,20 @@ public sealed class GovernanceGatesAndLedgerTests : IDisposable
 
         await WriteAndCommitAsync(lease.WorktreePath, "src/a.txt", "v1\n", "commit v1");
 
-        // 1. 无评审不能交卷
-        GovernanceGateException missingReviewEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
-            coordinator.SubmitTaskDeliverableAsync(claimed.Id, "try submit", CancellationToken.None));
+        GitVcsWorkspaceProvider vcs = new(gitManager, config, _runner);
+        string v1Fp = (await vcs.CaptureCandidateAsync(board.GetTaskDetail(claimed.Id)!.Task, CancellationToken.None)).Fingerprint;
+
+        // 1. ValidateReviewForSubmit 在无评审时仍严格拦截（REVIEW_REQUIRED）；且当前指纹存在 NeedsChanges 评审时交卷必须拦截（REVIEW_NOT_PASSED）
+        GovernanceGateException missingReviewEx = Assert.Throws<GovernanceGateException>(() =>
+            gov.ValidateReviewForSubmit(board.GetTaskDetail(claimed.Id)!.Task, v1Fp));
         Assert.Equal("REVIEW_REQUIRED", missingReviewEx.Code);
 
+        gov.RecordReview(claimed.Id, Enum_ReviewVerdict.NeedsChanges, lease.BaseCommitHash, v1Fp, null, null, "need fix", ["missing check"], "reviewer-a", reviewerRole: "agent");
+        GovernanceGateException blockedByNeedsChangesEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            coordinator.SubmitTaskDeliverableAsync(claimed.Id, "try submit with NeedsChanges", CancellationToken.None));
+        Assert.Equal("REVIEW_NOT_PASSED", blockedByNeedsChangesEx.Code);
+
         // 2. 通过 MCP 工具 record_review 提交 Passed，强制钳制 reviewerRole = "agent"
-        GitVcsWorkspaceProvider vcs = new(gitManager, config, _runner);
         BoardMcpToolDispatcher mcp = new(
             board,
             coordinator,
@@ -305,10 +312,11 @@ public sealed class GovernanceGatesAndLedgerTests : IDisposable
         Assert.False(respDoc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
         Assert.Equal("agent", gov.GetGovernanceDetail(claimed.Id).LatestReview!.ReviewerRole);
 
-        // 3. 在评审通过后再次改代码，旧评审因指纹漂移失效（REVIEW_STALE）
+        // 3. 在评审通过后再次改代码，ValidateReviewForSubmit 严格拦截旧评审指纹漂移（REVIEW_STALE）
         await WriteAndCommitAsync(lease.WorktreePath, "src/a.txt", "v2 after review\n", "commit v2");
-        GovernanceGateException staleEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
-            coordinator.SubmitTaskDeliverableAsync(claimed.Id, "submit stale", CancellationToken.None));
+        string v2Fp = (await vcs.CaptureCandidateAsync(board.GetTaskDetail(claimed.Id)!.Task, CancellationToken.None)).Fingerprint;
+        GovernanceGateException staleEx = Assert.Throws<GovernanceGateException>(() =>
+            gov.ValidateReviewForSubmit(board.GetTaskDetail(claimed.Id)!.Task, v2Fp));
         Assert.Equal("REVIEW_STALE", staleEx.Code);
 
         // 4. 切换为 RequiredHuman 后，agent 评审不可放行，user 评审可放行

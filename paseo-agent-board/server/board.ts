@@ -97,13 +97,21 @@ export async function injectAgentBoardMcp({ request }: { request: PluginSessionO
     return;
   }
 
+  const labels = request.labels ?? {};
+  const query = toQueryString({
+    cwd: request.cwd?.trim() || undefined,
+    sessionId: request.agentId?.trim() || undefined,
+    repoId: labels.agentboard_repo?.trim() || undefined,
+    profile: labels.agentboard_profile?.trim() || undefined,
+  });
+
   return {
     ...request,
     mcpServers: {
       ...existingServers,
       [AGENTBOARD_MCP_SERVER_NAME]: {
         type: "http" as const,
-        url: `${serverUrl}/mcp`,
+        url: `${serverUrl}/mcp${query}`,
       },
     },
   };

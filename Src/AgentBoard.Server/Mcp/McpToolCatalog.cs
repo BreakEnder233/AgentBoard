@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBoard.Adapters.Constants;
 using AgentBoard.Server.Constants;
 
 namespace AgentBoard.Server.Mcp;
@@ -18,12 +19,59 @@ public static class McpToolCatalog
         "board_manage_system"
     };
 
-    public static IReadOnlyList<object> BuildToolDefinitions(bool includeMcpAppOnlyApproval = true)
+    private static readonly HashSet<string> EagerModelVisibleTools = new(StringComparer.Ordinal)
+    {
+        "open_agent_board",
+        "board_list_tasks",
+        "board_get_task",
+        "board_get_progress",
+        "board_create_task",
+        "board_create_task_batch",
+        "board_update_task",
+        "board_publish_task",
+        "board_submit_plan",
+        "board_start_implementation",
+        "board_run_tests",
+        "board_manage_governance",
+        "board_submit_for_merge",
+        "board_complete_task",
+        "board_wait_tasks",
+        "board_send_message",
+        "board_list_messages",
+        "board_manage_attachments",
+        "board_report_blocked",
+        "board_workflow_run"
+    };
+
+    private static readonly HashSet<string> WorkerProfileTools = new(StringComparer.Ordinal)
+    {
+        "board_get_task",
+        "board_get_progress",
+        "board_run_tests",
+        "board_manage_governance",
+        "board_submit_for_merge",
+        "board_complete_task",
+        "board_wait_tasks",
+        "board_send_message",
+        "board_list_messages",
+        "board_manage_attachments",
+        "board_report_blocked",
+        "board_workflow_run"
+    };
+
+    public static IReadOnlyList<object> BuildToolDefinitions(
+        bool includeMcpAppOnlyApproval = true,
+        string? toolProfile = null)
     {
         IReadOnlyList<object> raw = BuildRawToolDefinitions();
         if (!includeMcpAppOnlyApproval)
         {
             raw = FilterOutWorkflowApproval(raw);
+        }
+
+        if (string.Equals(toolProfile?.Trim(), AdapterConsts.TOOL_PROFILE_WORKER, StringComparison.OrdinalIgnoreCase))
+        {
+            raw = FilterToolsByAllowedSet(raw, WorkerProfileTools);
         }
 
         return AttachRepoIdSchemaProperty(raw);
@@ -47,8 +95,26 @@ public static class McpToolCatalog
         return filtered;
     }
 
+    private static IReadOnlyList<object> FilterToolsByAllowedSet(
+        IReadOnlyList<object> rawTools,
+        HashSet<string> allowedNames)
+    {
+        List<object> filtered = new(Math.Min(rawTools.Count, allowedNames.Count));
+        foreach (object tool in rawTools)
+        {
+            JsonNode? node = JsonSerializer.SerializeToNode(tool);
+            string? name = (node as JsonObject)?["name"]?.GetValue<string>();
+            if (!string.IsNullOrWhiteSpace(name) && allowedNames.Contains(name))
+            {
+                filtered.Add(tool);
+            }
+        }
+
+        return filtered;
+    }
+
     /// <summary>
-    /// 返回所有对 AI 模型可见（非 app-only）的 MCP 工具名称列表，供 Antigravity mcp_config.json 配置 eager=true 使用。
+    /// 返回所有对 AI 模型可见（非 app-only）的 MCP 工具名称列表。
     /// </summary>
     public static IReadOnlyList<string> GetModelVisibleToolNames()
     {
@@ -72,6 +138,27 @@ public static class McpToolCatalog
         }
 
         return names;
+    }
+
+    /// <summary>
+    /// 返回高频核心 Eager 直载 MCP 工具名称列表（~20 个），供 Antigravity mcp_config.json 配置 eager=true 使用；
+    /// 其余低频运维/管理工具继续在 tools/list 完整暴露，按需 Lazy 加载。
+    /// </summary>
+    public static IReadOnlyList<string> GetEagerModelVisibleToolNames()
+    {
+        return GetModelVisibleToolNames()
+            .Where(EagerModelVisibleTools.Contains)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 返回纯施工/复审子会话（toolProfile="worker"）暴露的精简核心工具名称列表（~12 个）。
+    /// </summary>
+    public static IReadOnlyList<string> GetWorkerProfileToolNames()
+    {
+        return GetModelVisibleToolNames()
+            .Where(WorkerProfileTools.Contains)
+            .ToList();
     }
 
     private static bool IsAppOnlyTool(JsonObject toolObject)
@@ -723,6 +810,8 @@ public static class McpToolCatalog
                         skipTestCheck = new { type = "boolean" },
                         walkthroughDocPath = new { type = "string" },
                         walkthroughContent = new { type = "string" },
+                        selfReviewSummary = new { type = "string" },
+                        reviewFindings = new { type = "array", items = new { type = "string" } },
                         unresolved = new { type = "array", items = new { type = "string" } }
                     }
                 }

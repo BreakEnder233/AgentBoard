@@ -121,6 +121,8 @@ public sealed class IndependentDiffReviewService
                 ModelOverride = resolvedModel,
                 ReadOnlyMode = true,
                 PromptTempDirectory = storageDir,
+                RepositoryId = _boardService.Config.RepositoryId,
+                ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{task.Id}", "diff-review"]
             }, cancellationToken).ConfigureAwait(false);
 

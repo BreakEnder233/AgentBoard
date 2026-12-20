@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Models;
 
@@ -15,6 +17,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     private readonly CliHarnessProfile _profile;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (long TaskId, string? RepositoryId, string? ToolProfile)> _sessionMcpBindings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AdapterSessionUsage> _sessionUsage = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _stdoutDrainTasks = new(StringComparer.Ordinal);
     private readonly string _fallbackWorkingDir;
@@ -164,6 +167,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        ApplyAgentBoardMcpEnvironment(startInfo, request.Task.Id, request.RepositoryId, request.ToolProfile);
 
         foreach (string template in templates)
         {
@@ -175,6 +179,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         process.Start();
         _runningProcesses[sessionId] = process;
         _sessionWorkingDirs[sessionId] = workingDir;
+        _sessionMcpBindings[sessionId] = (request.Task.Id, request.RepositoryId, request.ToolProfile);
         TrackStdoutDrain(sessionId, process);
 
         if (useStdin)
@@ -244,6 +249,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            if (_sessionMcpBindings.TryGetValue(trimmedId, out (long TaskId, string? RepositoryId, string? ToolProfile) binding))
+            {
+                ApplyAgentBoardMcpEnvironment(startInfo, binding.TaskId, binding.RepositoryId, binding.ToolProfile);
+            }
 
             foreach (string template in templates)
             {
@@ -681,6 +690,33 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             {
                 // 忽略子进程提前退出导致的标准输入关闭异常。
             }
+        }
+    }
+
+    private static void ApplyAgentBoardMcpEnvironment(
+        ProcessStartInfo startInfo,
+        long taskId,
+        string? repositoryId,
+        string? toolProfile)
+    {
+        startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_TASK_ID] = taskId.ToString(CultureInfo.InvariantCulture);
+
+        if (!string.IsNullOrWhiteSpace(repositoryId))
+        {
+            startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_REPO_ID] = repositoryId.Trim();
+        }
+        else
+        {
+            startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_REPO_ID);
+        }
+
+        if (!string.IsNullOrWhiteSpace(toolProfile))
+        {
+            startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE] = toolProfile.Trim();
+        }
+        else
+        {
+            startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE);
         }
     }
 

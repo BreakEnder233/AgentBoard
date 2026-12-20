@@ -381,6 +381,8 @@ public sealed class ParentEscalationCoordinator
             ExecutionMode = Enum_ExecutionMode.PlanOnly,
             RepositoryRoot = _boardService.Config.RepositoryRoot,
             WorktreePath = _boardService.Config.RepositoryRoot,
+            RepositoryId = _boardService.Config.RepositoryId,
+            ToolProfile = null,
             SessionTitle = arbitrationTitle,
             Prompt = prompt,
             Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", "parent-arbitration"]
@@ -486,6 +488,8 @@ public sealed class ParentEscalationCoordinator
                 ModelOverride = string.IsNullOrWhiteSpace(arbiterModel) ? null : arbiterModel,
                 ReadOnlyMode = true,
                 PromptTempDirectory = storageDir,
+                RepositoryId = _boardService.Config.RepositoryId,
+                ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{parent.Id}", "fast-scope-arbiter"]
             }, timeoutCts.Token).ConfigureAwait(false);
             launchedSessionId = launched.SessionId;

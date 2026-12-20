@@ -20,8 +20,9 @@ public static class McpHttpEndpoints
             }
 
             string? sessionIdHeader = httpContext.Request.Headers[McpSessionStore.SESSION_HEADER_NAME].FirstOrDefault();
+            McpRequestContext requestContext = ExtractRequestContext(httpContext.Request);
             McpJsonRpcHttpResult result = await dispatcher
-                .HandleHttpJsonRpcAsync(body, sessionIdHeader, cancellationToken)
+                .HandleHttpJsonRpcAsync(body, sessionIdHeader, requestContext, cancellationToken)
                 .ConfigureAwait(false);
 
             if (!string.IsNullOrWhiteSpace(result.SessionId))
@@ -64,5 +65,40 @@ public static class McpHttpEndpoints
 
             return Results.NoContent();
         });
+    }
+
+    internal static McpRequestContext ExtractRequestContext(HttpRequest request)
+    {
+        string? repoId = FirstNonEmpty(
+            request.Query["repoId"].FirstOrDefault(),
+            request.Query["repo"].FirstOrDefault(),
+            request.Headers[McpSessionStore.REPO_HEADER_NAME].FirstOrDefault());
+
+        string? adapterSessionId = FirstNonEmpty(
+            request.Query["sessionId"].FirstOrDefault(),
+            request.Headers[McpSessionStore.ADAPTER_SESSION_HEADER_NAME].FirstOrDefault());
+
+        string? clientCwd = FirstNonEmpty(
+            request.Query["cwd"].FirstOrDefault(),
+            request.Headers[McpSessionStore.CWD_HEADER_NAME].FirstOrDefault());
+
+        string? toolProfile = FirstNonEmpty(
+            request.Query["profile"].FirstOrDefault(),
+            request.Headers[McpSessionStore.TOOL_PROFILE_HEADER_NAME].FirstOrDefault());
+
+        return new McpRequestContext(repoId, adapterSessionId, clientCwd, toolProfile);
+    }
+
+    private static string? FirstNonEmpty(params string?[] candidates)
+    {
+        foreach (string? value in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
     }
 }

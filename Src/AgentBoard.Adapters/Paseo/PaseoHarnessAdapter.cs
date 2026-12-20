@@ -162,6 +162,16 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             args.Add($"{AdapterConsts.PASEO_SOURCE_LABEL_KEY}={AdapterConsts.PASEO_SOURCE_LABEL_VALUE}");
             args.Add("--label");
             args.Add($"{AdapterConsts.PASEO_TASK_LABEL_KEY}={request.Task.Id}");
+            if (!string.IsNullOrWhiteSpace(request.RepositoryId))
+            {
+                args.Add("--label");
+                args.Add($"{AdapterConsts.PASEO_REPO_LABEL_KEY}={request.RepositoryId.Trim()}");
+            }
+            if (!string.IsNullOrWhiteSpace(request.ToolProfile))
+            {
+                args.Add("--label");
+                args.Add($"{AdapterConsts.PASEO_PROFILE_LABEL_KEY}={request.ToolProfile.Trim()}");
+            }
             if (request.ReadOnlyMode)
             {
                 args.Add("--label");

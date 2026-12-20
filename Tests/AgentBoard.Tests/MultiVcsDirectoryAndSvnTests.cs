@@ -147,12 +147,27 @@ public sealed class MultiVcsDirectoryAndSvnTests : IDisposable
         MergeConflictPrecheckResult precheck = await testQueue.CheckMergeConflictsBeforeTestAsync(claimed.Id, "default", null, CancellationToken.None);
         Assert.False(precheck.HasConflicts);
 
-        // 5. 测试默认 ReviewPolicy.Agent 门禁与主目录基线漂移预检拦截 + 无损保护
-        GovernanceGateException missingReviewEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
-            coordinator.SubmitTaskDeliverableAsync(claimed.Id, "submit before review", CancellationToken.None));
+        // 5. 测试默认 ReviewPolicy.Agent 审阅门禁（直接校验无评审拦截 + 当前指纹 NeedsChanges 拦截交卷）与主目录基线漂移预检拦截 + 无损保护
+        VcsCandidateSnapshot snapshot = await dirProvider.CaptureCandidateAsync(board.GetTaskDetail(claimed.Id)!.Task, CancellationToken.None);
+        GovernanceGateException missingReviewEx = Assert.Throws<GovernanceGateException>(() =>
+            govSvc.ValidateReviewForSubmit(board.GetTaskDetail(claimed.Id)!.Task, snapshot.Fingerprint));
         Assert.Equal("REVIEW_REQUIRED", missingReviewEx.Code);
 
-        VcsCandidateSnapshot snapshot = await dirProvider.CaptureCandidateAsync(board.GetTaskDetail(claimed.Id)!.Task, CancellationToken.None);
+        govSvc.RecordReview(
+            claimed.Id,
+            Enum_ReviewVerdict.NeedsChanges,
+            snapshot.BaselineId,
+            snapshot.Fingerprint,
+            snapshot.Files,
+            reportPath: null,
+            reportContent: "directory snapshot review needs fix",
+            findings: ["needs fix"],
+            reviewer: "agent-reviewer",
+            reviewerRole: "agent");
+        GovernanceGateException blockedSubmitEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            coordinator.SubmitTaskDeliverableAsync(claimed.Id, "submit while NeedsChanges", CancellationToken.None));
+        Assert.Equal("REVIEW_NOT_PASSED", blockedSubmitEx.Code);
+
         govSvc.RecordReview(
             claimed.Id,
             Enum_ReviewVerdict.Passed,

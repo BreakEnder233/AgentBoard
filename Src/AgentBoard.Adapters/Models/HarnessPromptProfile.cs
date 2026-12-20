@@ -9,6 +9,7 @@ public sealed class HarnessPromptProfile
 {
     public string FileReadToolHint { get; init; } = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC;
     public bool SupportsSubagentDelegation { get; init; }
+    public bool SupportsPerSessionMcpBinding { get; init; }
     public string SubagentGuidance { get; init; } = string.Empty;
     public string WaitCommandGuidance { get; init; } = string.Empty;
     public string IdleNoticeGuidance { get; init; } = string.Empty;
@@ -18,6 +19,7 @@ public sealed class HarnessPromptProfile
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_ANTIGRAVITY,
         SupportsSubagentDelegation = true,
+        SupportsPerSessionMcpBinding = false,
         SubagentGuidance = "需要摸底多个陌生模块、通读大型配置/源码文件或排查长日志时，优先委派 `invoke_subagent(TypeName=\"research\", ...)` 返回精简结论，并按调研复杂度显式选用合适的轻量模型档位（如 `flash` / `flash_lite`），避免把整篇大文件塞进主开发会话。",
         WaitCommandGuidance = "立即以非守护后台命令运行返回的等待命令（`WaitMsBeforeAsync=500`, `IsDaemon=false`，**严禁设置 `NotificationTimeoutSeconds`**）并结束本轮等待",
         IdleNoticeGuidance = "等待期间若收到系统 30 分钟自动闲置提醒且命令未退出，请勿调用任何工具轮询，直接简短回复继续等待并结束本轮。",
@@ -28,6 +30,7 @@ public sealed class HarnessPromptProfile
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
+        SupportsPerSessionMcpBinding = true,
         SubagentGuidance = "需要摸底多个陌生模块、通读大型源码/配置或排查长日志时，优先使用当前宿主/Provider 提供的独立子代理或 Paseo `create_agent` 返回精简结论，避免把整篇大文件塞进主开发会话。",
         WaitCommandGuidance = "以非守护后台命令运行该命令并结束本轮等待；若当前运行环境支持 `WaitMsBeforeAsync=500, IsDaemon=false`，请使用该参数且勿设置超时提醒",
         IdleNoticeGuidance = "等待期间若收到系统闲置提醒且后台等待命令尚未退出，严禁轮询，直接简短回复继续等待并结束本轮。",
@@ -38,6 +41,7 @@ public sealed class HarnessPromptProfile
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
+        SupportsPerSessionMcpBinding = true,
         SubagentGuidance = "需要大范围摸底或阅读大型源码文件时，优先使用独立子代理返回精简结论，避免上下文膨胀。",
         WaitCommandGuidance = "在后台运行返回的等待命令并结束本轮等待，切勿轮询",
         IdleNoticeGuidance = string.Empty,
@@ -48,6 +52,7 @@ public sealed class HarnessPromptProfile
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
+        SupportsPerSessionMcpBinding = true,
         SubagentGuidance = "若当前环境提供子代理工具，大范围只读摸底可委派独立子代理返回精简结论。",
         WaitCommandGuidance = "在后台运行返回的等待命令并结束本轮等待，切勿轮询",
         IdleNoticeGuidance = string.Empty,
@@ -58,6 +63,7 @@ public sealed class HarnessPromptProfile
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
+        SupportsPerSessionMcpBinding = false,
         SubagentGuidance = "需要摸底多个陌生模块、通读大型源码/配置或排查长日志时，优先使用当前远程宿主运行环境提供的独立子代理工具返回精简结论，避免上下文膨胀。",
         WaitCommandGuidance = "在后台运行返回的等待命令并结束本轮等待，切勿轮询",
         IdleNoticeGuidance = string.Empty,
@@ -68,6 +74,7 @@ public sealed class HarnessPromptProfile
     {
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = false,
+        SupportsPerSessionMcpBinding = false,
         SubagentGuidance = string.Empty,
         WaitCommandGuidance = "在后台运行返回的等待命令并结束本轮等待，切勿轮询",
         IdleNoticeGuidance = string.Empty,

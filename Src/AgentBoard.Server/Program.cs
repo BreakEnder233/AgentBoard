@@ -46,7 +46,15 @@ if (args.Contains("--restart-server", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
-if (args.Contains("--print-mcp-tools", StringComparer.OrdinalIgnoreCase))
+if (args.Contains("--print-eager-mcp-tools", StringComparer.OrdinalIgnoreCase) ||
+    args.Contains("--print-mcp-tools", StringComparer.OrdinalIgnoreCase))
+{
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(McpToolCatalog.GetEagerModelVisibleToolNames()));
+    Environment.Exit(0);
+    return;
+}
+
+if (args.Contains("--print-all-mcp-tools", StringComparer.OrdinalIgnoreCase))
 {
     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(McpToolCatalog.GetModelVisibleToolNames()));
     Environment.Exit(0);

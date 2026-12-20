@@ -254,41 +254,167 @@ public sealed class BoardRepositoryManager : IHostedService
                 return byId;
             }
 
-            // 尝试按路径匹配（支持仓库根目录、仓库内子目录或仓库所属 Worktree 目录）。
-            string? normalizedPath = TryNormalizePath(trimmed);
-            if (!string.IsNullOrWhiteSpace(normalizedPath))
+            string? matchedRepoId = TryResolveRepoIdByWorkspacePathLocked(trimmed);
+            if (!string.IsNullOrWhiteSpace(matchedRepoId) &&
+                _contexts.TryGetValue(matchedRepoId, out BoardRepositoryContext? byPath))
             {
-                StringComparison comparison = OperatingSystem.IsWindows()
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
-
-                foreach (BoardRepositoryContext ctx in _contexts.Values)
-                {
-                    if (UserBoardConfigStore.PathsEqual(ctx.Config.RepositoryRoot, normalizedPath))
-                    {
-                        return ctx;
-                    }
-
-                    string repoPrefix = ctx.Config.RepositoryRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                        + Path.DirectorySeparatorChar;
-                    if (normalizedPath.StartsWith(repoPrefix, comparison))
-                    {
-                        return ctx;
-                    }
-
-                    string wtRoot = ctx.Config.ResolveWorktreeRootPath();
-                    string wtPrefix = wtRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                        + Path.DirectorySeparatorChar;
-                    if (UserBoardConfigStore.PathsEqual(wtRoot, normalizedPath) ||
-                        normalizedPath.StartsWith(wtPrefix, comparison))
-                    {
-                        return ctx;
-                    }
-                }
+                return byPath;
             }
 
             return null;
         }
+    }
+
+    /// <summary>
+    /// 按绑定会话 ID 在已登记仓库中精确反查所属仓库 ID（优先命中当前活跃会话，再回退历史关联会话）。
+    /// </summary>
+    public string? TryResolveRepoIdBySessionId(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        string trimmed = sessionId.Trim();
+        List<BoardRepositoryContext> snapshot;
+        lock (_syncRoot)
+        {
+            snapshot = _contexts.Values.ToList();
+        }
+
+        string? archivedPrimaryMatch = null;
+        string? associatedActiveMatch = null;
+        string? associatedArchivedMatch = null;
+
+        foreach (BoardRepositoryContext ctx in snapshot)
+        {
+            try
+            {
+                IReadOnlyList<TaskItem> tasks = ctx.BoardService.ListTasks(new TaskFilterQuery
+                {
+                    IncludeArchived = true,
+                    FilterTerminalOnly = false
+                });
+                foreach (TaskItem task in tasks)
+                {
+                    bool isPrimaryMatch = string.Equals(task.SessionId, trimmed, StringComparison.OrdinalIgnoreCase);
+                    if (isPrimaryMatch)
+                    {
+                        if (!task.IsArchived)
+                        {
+                            return ctx.Config.RepositoryId;
+                        }
+
+                        archivedPrimaryMatch ??= ctx.Config.RepositoryId;
+                        continue;
+                    }
+
+                    bool isAssociatedMatch =
+                        task.SessionIds.Any(id => string.Equals(id, trimmed, StringComparison.OrdinalIgnoreCase)) ||
+                        task.SessionRecords.Any(r => string.Equals(r.SessionId, trimmed, StringComparison.OrdinalIgnoreCase));
+                    if (isAssociatedMatch)
+                    {
+                        if (!task.IsArchived)
+                        {
+                            associatedActiveMatch ??= ctx.Config.RepositoryId;
+                        }
+                        else
+                        {
+                            associatedArchivedMatch ??= ctx.Config.RepositoryId;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略单仓只读探查异常，继续排查其余已加载仓库。
+            }
+        }
+
+        return archivedPrimaryMatch ?? associatedActiveMatch ?? associatedArchivedMatch;
+    }
+
+    /// <summary>
+    /// 按工作区路径（仓库根目录、子目录、Git Worktree 或 SVN/Directory 隔离目录）进行严格分隔符边界的最长前缀匹配，反查所属仓库 ID。
+    /// </summary>
+    public string? TryResolveRepoIdByWorkspacePath(string? workspacePath)
+    {
+        if (string.IsNullOrWhiteSpace(workspacePath))
+        {
+            return null;
+        }
+
+        lock (_syncRoot)
+        {
+            return TryResolveRepoIdByWorkspacePathLocked(workspacePath.Trim());
+        }
+    }
+
+    private string? TryResolveRepoIdByWorkspacePathLocked(string rawPath)
+    {
+        string? normalizedPath = TryNormalizePath(rawPath);
+        if (string.IsNullOrWhiteSpace(normalizedPath))
+        {
+            return null;
+        }
+
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        string? bestRepoId = null;
+        int bestMatchLength = -1;
+
+        foreach (BoardRepositoryContext ctx in _contexts.Values)
+        {
+            int repoMatch = GetPathPrefixMatchLength(normalizedPath, ctx.Config.RepositoryRoot, comparison);
+            if (repoMatch > bestMatchLength)
+            {
+                bestMatchLength = repoMatch;
+                bestRepoId = ctx.Config.RepositoryId;
+            }
+
+            string wtRoot = ctx.Config.ResolveWorktreeRootPath();
+            int wtMatch = GetPathPrefixMatchLength(normalizedPath, wtRoot, comparison);
+            if (wtMatch > bestMatchLength)
+            {
+                bestMatchLength = wtMatch;
+                bestRepoId = ctx.Config.RepositoryId;
+            }
+        }
+
+        return bestRepoId;
+    }
+
+    private static int GetPathPrefixMatchLength(string normalizedCandidate, string? rawRoot, StringComparison comparison)
+    {
+        if (string.IsNullOrWhiteSpace(rawRoot))
+        {
+            return -1;
+        }
+
+        string normalizedRoot;
+        try
+        {
+            normalizedRoot = UserBoardConfigStore.NormalizeRepositoryPath(rawRoot);
+        }
+        catch
+        {
+            return -1;
+        }
+
+        if (UserBoardConfigStore.PathsEqual(normalizedRoot, normalizedCandidate))
+        {
+            return normalizedRoot.Length;
+        }
+
+        string rootPrefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar) || normalizedRoot.EndsWith(Path.AltDirectorySeparatorChar)
+            ? normalizedRoot
+            : normalizedRoot + Path.DirectorySeparatorChar;
+
+        return normalizedCandidate.StartsWith(rootPrefix, comparison)
+            ? normalizedRoot.Length
+            : -1;
     }
 
     public BoardRepositoryContext ResolveRequiredContext(string? repoSelector = null)
