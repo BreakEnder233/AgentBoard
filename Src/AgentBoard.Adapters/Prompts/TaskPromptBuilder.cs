@@ -278,7 +278,7 @@ public static class TaskPromptBuilder
 
         if (failureKind == Enum_MergeFailureKind.PushRejected)
         {
-            sb.AppendLine($"2. 远端推进导致推送被拒（非代码失败）：无代码改动时直接调 `board_submit_for_merge({submitArgs})` 重新入队复用测试；若已改代码则先调 `board_run_tests({runTestsArgs})` 通过后再交卷。");
+            sb.AppendLine($"2. 远端推进导致推送被拒（非代码失败）：无代码改动时**无需重跑 `board_run_tests`**，直接调 `board_submit_for_merge({submitArgs})` 重新入队复用测试；若已改代码则先调 `board_run_tests({runTestsArgs})` 通过后再交卷。");
         }
         else if (!vcs.SupportsLocalCommit)
         {
@@ -608,7 +608,7 @@ public static class TaskPromptBuilder
 
         if (asyncSubmitEligible)
         {
-            sb.AppendLine($"3. **异步交付**：改完直接调 `board_submit_for_merge({submitArgs})`（服务端自动按范围提交并后台验证交付），提交成功即汇报结束本轮。");
+            sb.AppendLine($"3. **Submit-and-Exit 异步交付**：改完直接调 `board_submit_for_merge({submitArgs})`（服务端自动按范围提交并后台验证交付），提交成功即汇报结束本轮。");
         }
         else if (task.AutoMerge)
         {
@@ -638,7 +638,7 @@ public static class TaskPromptBuilder
 
         if (hasPreloadedContext)
         {
-            sb.AppendLine("5. **上下文复用**：基于预加载底稿/切片施工，勿重复全仓探索或翻查已排除区域。");
+            sb.AppendLine("5. **上下文复用**：基于预加载底稿/切片施工，严禁重复全仓探索或翻查已排除区域。");
         }
     }
 

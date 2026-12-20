@@ -650,12 +650,13 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         Assert.Equal("commit-r1-999999", r1.GetProperty("auditedCommitHash").GetString());
         Assert.False(r1.GetProperty("auditRoundCapReached").GetBoolean());
 
-        // 验证 R2+ 收尾提示词自动注入上一轮 commit 增量 Diff 与 pro 模型指引
+        // 验证 R2+ 收尾提示词零 git diff 硬编码并引导调用托管 run_parent_audit 增量复审
         TaskDetailSnapshot afterR1 = board.GetTaskDetail(parent.Id)!;
         string r2Prompt = TaskPromptBuilder.BuildInitialPrompt(afterR1, config, null, null);
-        Assert.Contains("git diff commit-r1-99", r2Prompt);
-        Assert.Contains("R2+ 增量 Diff 复审", r2Prompt);
-        Assert.Contains("直接使用 `pro` 档位模型", r2Prompt);
+        Assert.DoesNotContain("git diff", r2Prompt);
+        Assert.Contains("run_parent_audit", r2Prompt);
+        Assert.Contains("已完成第 1/2 轮", r2Prompt);
+        Assert.Contains("[P1] 边界缺少校验", r2Prompt);
         Assert.Contains("MaxParentAuditRounds=2", r2Prompt);
 
         // 第 2 轮仍 NeedsChanges 触及上限 -> auditRoundCapReached = true
