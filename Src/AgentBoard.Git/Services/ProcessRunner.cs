@@ -98,6 +98,116 @@ public sealed class ProcessRunner : IProcessRunner
         };
     }
 
+    public Task<RawCommandExecutionResult> RunRawBytesAsync(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        TimeSpan timeout,
+        CancellationToken cancellationToken) =>
+        RunRawBytesAsync(fileName, arguments, workingDirectory, timeout, options: null, cancellationToken);
+
+    public async Task<RawCommandExecutionResult> RunRawBytesAsync(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        TimeSpan timeout,
+        ProcessExecutionOptions? options,
+        CancellationToken cancellationToken)
+    {
+        ProcessStartInfo startInfo = new()
+        {
+            FileName = fileName,
+            WorkingDirectory = workingDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        IReadOnlyList<string> effectiveArguments = ProcessExecutionPolicyHelper.ApplyCommandPoliciesToArguments(
+            fileName,
+            arguments,
+            options);
+        foreach (string argument in effectiveArguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        ProcessExecutionPolicyHelper.ApplyStartInfoOptions(startInfo, options);
+
+        using Process process = new() { StartInfo = startInfo };
+        process.Start();
+        ProcessExecutionPolicyHelper.ApplyRunningProcessOptions(process, options);
+
+        Task<byte[]> stdoutTask = ReadAllBytesAsync(process.StandardOutput.BaseStream, cancellationToken);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+
+        bool timedOut = false;
+        if (ProcessTimeoutHelper.IsFinite(timeout))
+        {
+            using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(timeout);
+
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                timedOut = true;
+                TryKillProcessTree(process);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKillProcessTree(process);
+                throw;
+            }
+        }
+        else
+        {
+            try
+            {
+                await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKillProcessTree(process);
+                throw;
+            }
+        }
+
+        byte[] stdoutBytes = await SafeAwaitBytesAsync(stdoutTask).ConfigureAwait(false);
+        string stderr = await SafeAwaitOutputAsync(stderrTask).ConfigureAwait(false);
+
+        return new RawCommandExecutionResult
+        {
+            ExitCode = timedOut ? -1 : process.ExitCode,
+            StandardOutputBytes = stdoutBytes,
+            StandardError = timedOut ? $"{stderr}\n命令执行超时（超过 {timeout.TotalSeconds:F0} 秒）。".Trim() : stderr,
+            TimedOut = timedOut
+        };
+    }
+
+    private static async Task<byte[]> ReadAllBytesAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using MemoryStream ms = new();
+        await stream.CopyToAsync(ms, cancellationToken).ConfigureAwait(false);
+        return ms.ToArray();
+    }
+
+    private static async Task<byte[]> SafeAwaitBytesAsync(Task<byte[]> outputTask)
+    {
+        try
+        {
+            return await outputTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
     public Task<CommandExecutionResult> RunShellCommandAsync(
         string shellCommand,
         string workingDirectory,

@@ -19,13 +19,13 @@ internal sealed class GitInPlaceWorkspaceManager
 {
     private readonly BoardProjectConfig _config;
     private readonly IProcessRunner _processRunner;
-    private readonly Lock _lock = new();
-    private long? _activeTaskId;
+    private readonly InPlaceLeaseLockStore _leaseLockStore;
 
     public GitInPlaceWorkspaceManager(BoardProjectConfig config, IProcessRunner processRunner)
     {
         _config = config;
         _processRunner = processRunner;
+        _leaseLockStore = new InPlaceLeaseLockStore(config, "active-git-inplace.json");
     }
 
     public string GetTaskDir(long taskId)
@@ -55,57 +55,12 @@ internal sealed class GitInPlaceWorkspaceManager
 
     public bool HasActiveLease(long taskId)
     {
-        lock (_lock)
-        {
-            GitInPlaceManifest? manifest = TryLoadManifest(taskId);
-            if (manifest is not { IsDelivered: false, IsRolledBack: false })
-            {
-                return false;
-            }
-
-            if (_activeTaskId == taskId)
-            {
-                return true;
-            }
-
-            if (TryReadActiveMarker(out long diskId) && diskId == taskId)
-            {
-                _activeTaskId = diskId;
-                return true;
-            }
-
-            return false;
-        }
+        return _leaseLockStore.HasActiveLease(taskId, ResolveManifestState);
     }
 
     public bool HasActiveInPlaceHolder(out long holderTaskId)
     {
-        lock (_lock)
-        {
-            if (_activeTaskId.HasValue)
-            {
-                GitInPlaceManifest? memManifest = TryLoadManifest(_activeTaskId.Value);
-                if (memManifest is { IsDelivered: false, IsRolledBack: false })
-                {
-                    holderTaskId = _activeTaskId.Value;
-                    return true;
-                }
-            }
-
-            if (TryReadActiveMarker(out long diskId))
-            {
-                GitInPlaceManifest? diskManifest = TryLoadManifest(diskId);
-                if (diskManifest is { IsDelivered: false, IsRolledBack: false })
-                {
-                    _activeTaskId = diskId;
-                    holderTaskId = diskId;
-                    return true;
-                }
-            }
-        }
-
-        holderTaskId = 0;
-        return false;
+        return _leaseLockStore.TryGetActiveHolder(ResolveManifestState, out holderTaskId);
     }
 
     public GitInPlaceManifest? TryLoadManifest(long taskId)
@@ -370,7 +325,7 @@ internal sealed class GitInPlaceWorkspaceManager
         {
             await RunGitAsync(["reset", "--hard"], repoRoot, cancellationToken).ConfigureAwait(false);
             await RemoveTaskCreatedUntrackedFilesAsync(repoRoot, manifest, cancellationToken).ConfigureAwait(false);
-            await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, manifest.OriginalBranch, manifest.OriginalHeadHash, cancellationToken).ConfigureAwait(false);
+            await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, manifest.OriginalBranch, manifest.OriginalHeadHash, allowForce: true, cancellationToken).ConfigureAwait(false);
 
             if (deleteBranch && !string.IsNullOrWhiteSpace(effectiveBranch))
             {
@@ -406,7 +361,16 @@ internal sealed class GitInPlaceWorkspaceManager
             return;
         }
 
-        // 已交付收尾：切离任务分支（若当前仍在任务分支，如 AutoMerge=false），按需删分支，还原非冲突的既有脏文件。
+        // 防御性兜底：严禁对已标记完成或 treatAsDelivered=true 的工单执行破坏性 git reset --hard；
+        // 并持久化 IsDelivered=true，防止后续重复清理触发回滚。
+        bool manifestDirty = false;
+        if (treatAsDelivered && !manifest.IsDelivered)
+        {
+            manifest.IsDelivered = true;
+            manifestDirty = true;
+        }
+
+        // 已交付收尾：切离任务分支（若当前仍在任务分支，如 AutoMerge=false），使用非强制切分支保护工作区未提交/已交付改动。
         string? currentBranch = await TryGetCurrentBranchAsync(repoRoot, cancellationToken).ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(effectiveBranch) &&
             string.Equals(currentBranch, effectiveBranch, StringComparison.Ordinal))
@@ -415,7 +379,7 @@ internal sealed class GitInPlaceWorkspaceManager
                                     !string.Equals(manifest.OriginalBranch, effectiveBranch, StringComparison.Ordinal)
                 ? manifest.OriginalBranch
                 : _config.BaseBranch;
-            await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, fallbackBranch, manifest.OriginalHeadHash, cancellationToken).ConfigureAwait(false);
+            await SwitchAwayFromTaskBranchAsync(repoRoot, effectiveBranch, fallbackBranch, manifest.OriginalHeadHash, allowForce: false, cancellationToken).ConfigureAwait(false);
         }
 
         if (deleteBranch && !string.IsNullOrWhiteSpace(effectiveBranch))
@@ -450,6 +414,11 @@ internal sealed class GitInPlaceWorkspaceManager
                 manifest.HookGuardDirectory,
                 cancellationToken).ConfigureAwait(false);
             manifest.HookGuardInstalled = false;
+            manifestDirty = true;
+        }
+
+        if (manifestDirty)
+        {
             SaveManifest(taskId, manifest);
         }
 
@@ -461,6 +430,7 @@ internal sealed class GitInPlaceWorkspaceManager
         string taskBranch,
         string? preferredBranch,
         string? fallbackHash,
+        bool allowForce,
         CancellationToken cancellationToken)
     {
         string? candidateBranch = !string.IsNullOrWhiteSpace(preferredBranch) &&
@@ -478,8 +448,11 @@ internal sealed class GitInPlaceWorkspaceManager
                 cancellationToken).ConfigureAwait(false);
             if (verifyRef.Succeeded)
             {
-                CommandExecutionResult co = await RunGitAsync(["checkout", "--force", candidateBranch], repoRoot, cancellationToken).ConfigureAwait(false);
-                if (co.Succeeded)
+                IReadOnlyList<string> checkoutArgs = allowForce
+                    ? ["checkout", "--force", candidateBranch]
+                    : ["checkout", candidateBranch];
+                CommandExecutionResult co = await RunGitAsync(checkoutArgs, repoRoot, cancellationToken).ConfigureAwait(false);
+                if (co.Succeeded || !allowForce)
                 {
                     return;
                 }
@@ -488,7 +461,10 @@ internal sealed class GitInPlaceWorkspaceManager
 
         if (!string.IsNullOrWhiteSpace(fallbackHash))
         {
-            await RunGitAsync(["checkout", "--detach", "--force", fallbackHash], repoRoot, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<string> detachArgs = allowForce
+                ? ["checkout", "--detach", "--force", fallbackHash]
+                : ["checkout", "--detach", fallbackHash];
+            await RunGitAsync(detachArgs, repoRoot, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -716,109 +692,36 @@ internal sealed class GitInPlaceWorkspaceManager
         return entries;
     }
 
-    private string GetActiveMarkerPath()
+    private InPlaceManifestState ResolveManifestState(long taskId)
     {
-        string dir = Path.Combine(_config.ResolveDataDirectoryPath(), "vcs-snapshots");
-        Directory.CreateDirectory(dir);
-        return Path.Combine(dir, "active-git-inplace.json");
-    }
-
-    private bool TryReadActiveMarker(out long taskId)
-    {
-        taskId = 0;
-        string markerPath = GetActiveMarkerPath();
-        if (!File.Exists(markerPath))
+        GitInPlaceManifest? manifest = TryLoadManifest(taskId);
+        if (manifest is null)
         {
-            return false;
+            return InPlaceManifestState.Missing;
         }
 
-        try
-        {
-            ActiveGitMarker? marker = JsonSerializer.Deserialize<ActiveGitMarker>(
-                File.ReadAllText(markerPath),
-                BoardJsonOptions.McpCompact);
-            if (marker is not null && marker.TaskId > 0)
-            {
-                taskId = marker.TaskId;
-                return true;
-            }
-        }
-        catch { }
-
-        return false;
+        return manifest is { IsDelivered: false, IsRolledBack: false }
+            ? InPlaceManifestState.Active
+            : InPlaceManifestState.Released;
     }
 
     private void EnsureAndAcquireLock(long taskId)
     {
-        lock (_lock)
-        {
-            if (_activeTaskId.HasValue && _activeTaskId.Value != taskId)
-            {
-                throw new InvalidOperationException(
-                    $"当前 Git 仓库处于原地局部备份模式（串行执行），工单 #{_activeTaskId.Value} 正在占用主工作区。");
-            }
-
-            if (TryReadActiveMarker(out long diskHolderId) && diskHolderId != taskId)
-            {
-                GitInPlaceManifest? holder = TryLoadManifest(diskHolderId);
-                if (holder is { IsDelivered: false, IsRolledBack: false })
-                {
-                    throw new InvalidOperationException(
-                        $"当前 Git 仓库处于原地局部备份模式（串行执行），工单 #{diskHolderId} 正在占用主工作区。");
-                }
-            }
-
-            _activeTaskId = taskId;
-            string markerPath = GetActiveMarkerPath();
-            string tmp = $"{markerPath}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(new ActiveGitMarker(taskId, DateTimeOffset.UtcNow), BoardJsonOptions.McpCompact));
-            File.Move(tmp, markerPath, overwrite: true);
-        }
+        _leaseLockStore.Acquire(
+            taskId,
+            ResolveManifestState,
+            holderId => $"当前 Git 仓库处于原地局部备份模式（串行执行），工单 #{holderId} 正在占用主工作区。");
     }
 
-    private void ReleaseLock(long taskId)
-    {
-        lock (_lock)
-        {
-            if (_activeTaskId == taskId)
-            {
-                _activeTaskId = null;
-            }
+    private void ReleaseLock(long taskId) => _leaseLockStore.Release(taskId);
 
-            if (TryReadActiveMarker(out long diskHolderId) && diskHolderId == taskId)
-            {
-                try
-                {
-                    File.Delete(GetActiveMarkerPath());
-                }
-                catch { }
-            }
-        }
-    }
-
-    private void ReleaseLockIfOwned(long taskId)
-    {
-        lock (_lock)
-        {
-            if (_activeTaskId == taskId || (TryReadActiveMarker(out long diskHolderId) && diskHolderId == taskId))
-            {
-                _activeTaskId = null;
-                try
-                {
-                    string markerPath = GetActiveMarkerPath();
-                    if (File.Exists(markerPath)) File.Delete(markerPath);
-                }
-                catch { }
-            }
-        }
-    }
+    private void ReleaseLockIfOwned(long taskId) => _leaseLockStore.ReleaseIfOwned(taskId);
 
     private void SaveManifest(long taskId, GitInPlaceManifest manifest)
     {
-        string path = GetManifestPath(taskId);
-        string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
-        File.Move(tmp, path, overwrite: true);
+        InPlaceLeaseLockStore.WriteTextAtomic(
+            GetManifestPath(taskId),
+            JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
     }
 
     private void DeleteManifestSafe(long taskId)
@@ -940,7 +843,6 @@ internal sealed class GitInPlaceWorkspaceManager
     }
 
     private sealed record ParsedPorcelainEntry(string StatusCode, bool IsUntracked, string Path, string? OldPath);
-    private sealed record ActiveGitMarker(long TaskId, DateTimeOffset CreatedAtUtc);
 
     public sealed class GitInPlaceManifest
     {

@@ -839,18 +839,27 @@ public static class SmartTestStepExpander
         IVcsWorkspaceProvider? vcsProvider = null,
         Core.Models.TaskItem? task = null)
     {
-        if (vcsProvider is not null &&
-            (!vcsProvider.Capabilities.SupportsMerge || vcsProvider.Capabilities.UsesInPlaceWorkspace) &&
-            task is not null)
+        if (vcsProvider is not null && task is not null)
         {
             IReadOnlySet<string>? vcsPaths = await vcsProvider.ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
-            return vcsPaths is null ? [] : vcsPaths.ToList();
+            if (vcsPaths is not null)
+            {
+                return vcsPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
+            if (!vcsProvider.Capabilities.SupportsMerge || vcsProvider.Capabilities.UsesInPlaceWorkspace)
+            {
+                return [];
+            }
         }
 
         HashSet<string> paths = new(StringComparer.OrdinalIgnoreCase);
+        string effectiveBaseBranch = !string.IsNullOrWhiteSpace(task?.BaseBranchOverride)
+            ? task.BaseBranchOverride.Trim()
+            : config.BaseBranch;
         string baseRef = string.IsNullOrWhiteSpace(config.RemoteName)
-            ? config.BaseBranch
-            : $"{config.RemoteName}/{config.BaseBranch}";
+            ? effectiveBaseBranch
+            : $"{config.RemoteName}/{effectiveBaseBranch}";
 
         TimeSpan gitTimeout = ProcessTimeoutHelper.Resolve(config.GitCommandTimeoutSeconds);
         CommandExecutionResult diffRes = await processRunner.RunAsync(
@@ -864,7 +873,7 @@ public static class SmartTestStepExpander
         {
             diffRes = await processRunner.RunAsync(
                 GitConsts.GIT_EXECUTABLE,
-                ["-c", "core.quotepath=false", "diff", "--name-only", $"{config.BaseBranch}...HEAD"],
+                ["-c", "core.quotepath=false", "diff", "--name-only", $"{effectiveBaseBranch}...HEAD"],
                 workingDirectory,
                 gitTimeout,
                 cancellationToken).ConfigureAwait(false);

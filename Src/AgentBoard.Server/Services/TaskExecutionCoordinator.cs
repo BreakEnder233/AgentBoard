@@ -1655,20 +1655,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
             _vcsProvider.Capabilities.SupportsAutoStageCommit)
         {
             IReadOnlyList<string> approvedExcludedExemptions = _governanceService?.GetEvidenceBackedTestRepairApprovedPaths(detail.Task.Id) ?? [];
-            VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcsProvider && approvedExcludedExemptions.Count > 0
-                ? await gitVcsProvider.PrepareCandidateAsync(
-                    detail.Task,
-                    completionSummary,
-                    detail.Task.AllowedScopes,
-                    detail.Task.ExcludedScopes,
-                    approvedExcludedExemptions,
-                    cancellationToken).ConfigureAwait(false)
-                : await _vcsProvider.PrepareCandidateAsync(
-                    detail.Task,
-                    completionSummary,
-                    detail.Task.AllowedScopes,
-                    detail.Task.ExcludedScopes,
-                    cancellationToken).ConfigureAwait(false);
+            VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
+                detail.Task,
+                completionSummary,
+                detail.Task.AllowedScopes,
+                detail.Task.ExcludedScopes,
+                approvedExcludedExemptions,
+                cancellationToken).ConfigureAwait(false);
             if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
             {
                 _boardService.AppendTaskNotice(taskId, prepResult.Notice);

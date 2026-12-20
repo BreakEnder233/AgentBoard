@@ -429,9 +429,19 @@ public sealed partial class TaskSessionArchiveService
                         .ConfigureAwait(false);
                 }
 
-                if (_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsLocalCommit)
+                if (_vcsProvider is not null)
                 {
                     await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, cancellationToken).ConfigureAwait(false);
+                }
+                else if (_gitManager is GitWorkspaceManager concreteGitManager)
+                {
+                    await concreteGitManager.RemoveTaskWorktreeAsync(
+                        task.Id,
+                        task.BranchName,
+                        task.WorktreePath,
+                        deleteBranch: false,
+                        treatAsDelivered: task.Status == Enum_TaskStatus.Done,
+                        cancellationToken).ConfigureAwait(false);
                 }
                 else if (_gitManager is not null)
                 {
@@ -441,10 +451,6 @@ public sealed partial class TaskSessionArchiveService
                         task.WorktreePath,
                         deleteBranch: false,
                         cancellationToken).ConfigureAwait(false);
-                }
-                else if (_vcsProvider is not null)
-                {
-                    await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, cancellationToken).ConfigureAwait(false);
                 }
                 _boardService.ClearWorktreeLocation(task.Id);
             }

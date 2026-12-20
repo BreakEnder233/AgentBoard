@@ -52,6 +52,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     private readonly ITestSlotCoordinator? _testSlotCoordinator;
     private readonly BoardRuntimeController? _runtimeController;
     private readonly IMergeProgressObserver? _mergeProgressObserver;
+    private readonly TaskBoardService? _boardService;
     private readonly TestProfilerService? _testProfiler;
     private readonly WorktreeArtifactSanitizer _sanitizer;
     private readonly WorktreePoolManager _poolManager;
@@ -74,6 +75,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         _testSlotCoordinator = testSlotCoordinator;
         _runtimeController = runtimeController;
         _mergeProgressObserver = mergeProgressObserver;
+        _boardService = boardService;
         _testProfiler = testProfiler;
         _commitInspector = new GitCommitInspector(config, processRunner);
         _sanitizer = new WorktreeArtifactSanitizer(processRunner, config);
@@ -366,11 +368,13 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             if (_inPlaceManager.HasManifest(taskId) ||
                 RepositorySizeProber.IsSameOrAncestorPath(worktreePath, _config.RepositoryRoot))
             {
+                bool effectiveTreatAsDelivered = treatAsDelivered ||
+                    _boardService?.GetTaskDetail(taskId)?.Task.Status == Enum_TaskStatus.Done;
                 await _inPlaceManager.ReleaseAsync(
                     taskId,
                     branchName,
                     deleteBranch,
-                    treatAsDelivered,
+                    effectiveTreatAsDelivered,
                     cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -550,164 +554,52 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             }
 
             // 在独立常驻 _merge 工作树内基于不可变 baseHeadHash 执行变基、验证与远端推送，全程不占用全局 Git 锁。
-            bool pushedToRemote = false;
-            for (int autoRebaseAttempt = 0; ; autoRebaseAttempt++)
+            RebasePushPipelineOutcome pipelineOutcome = await ExecuteRebaseVerifyPushPipelineAsync(
+                new RebasePushPipelineOptions
+                {
+                    Task = task,
+                    WorkingDirectory = mergeWorktreePath,
+                    UpstreamDiffDirectory = _config.RepositoryRoot,
+                    TargetBranch = targetBranch,
+                    BaseRef = baseRef,
+                    HasRemote = hasRemote,
+                    IsCrossBranch = isCrossBranch,
+                    TaskHeadHash = taskHeadHash,
+                    TaskTreeHash = taskTreeHash,
+                    InitialBaseHeadHash = baseHeadHash,
+                    ForkPointHash = forkPointHash,
+                    RunVerifyStep = true,
+                    CollectDeliveredFilesAlways = true,
+                    ReportProgressStages = true,
+                    ResetWorkingDirectoryOnFailure = false,
+                    UseInPlaceMode = false,
+                    MarkInPlaceDeliveredOnSuccess = false,
+                    RebaseLogLabel = "Rebase",
+                    PushLogLabel = "Push",
+                    GuardLogLabel = "PrePushGuard",
+                    RebaseConflictVerb = "变基到",
+                    RetryRebaseActionLabel = "自动拉取并重变基",
+                    PushFailureVerb = "推送到远端",
+                    PushRejectedExhaustedSuffix = "失败。",
+                    LocalFastForwardFailureVerb = "本地",
+                    PreCommitGuard = prePushGuard,
+                    LogBuilder = logBuilder
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            mergedCommitHash = pipelineOutcome.MergedCommitHash;
+            mergedTreeHash = pipelineOutcome.MergedTreeHash;
+            deliveredFiles = pipelineOutcome.DeliveredFiles;
+            autoMergedFiles = pipelineOutcome.AutoMergedFiles;
+
+            if (!pipelineOutcome.Succeeded)
             {
-                IReadOnlyList<string> rebaseArgs = isCrossBranch && !string.IsNullOrWhiteSpace(forkPointHash)
-                    ? ["rebase", "--onto", baseHeadHash, forkPointHash]
-                    : ["rebase", baseHeadHash];
-                CommandExecutionResult rebaseResult = await RunGitAsync(
-                    rebaseArgs,
-                    mergeWorktreePath,
-                    cancellationToken).ConfigureAwait(false);
-                logBuilder.AppendLine($"[Rebase{(isCrossBranch ? " --onto" : string.Empty)}] exit={rebaseResult.ExitCode}");
-                if (!string.IsNullOrWhiteSpace(rebaseResult.CombinedOutput))
-                {
-                    logBuilder.AppendLine(rebaseResult.CombinedOutput);
-                }
-
-                if (!rebaseResult.Succeeded)
-                {
-                    await CaptureGitRebaseConflictDiagnosticsAsync(mergeWorktreePath, logBuilder, cancellationToken).ConfigureAwait(false);
-                    await RunGitAsync(["rebase", "--abort"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                    return Fail(Enum_MergeFailureKind.RebaseConflict, $"将分支 {task.BranchName} 变基到 {baseRef} 时发生冲突。", logBuilder.ToString(), baseHeadHash);
-                }
-
-                MergeExecutionResult? verifyFailure = await VerifyOrReuseMergedResultAsync(
-                    task,
-                    mergeWorktreePath,
-                    baseRef,
-                    taskTreeHash,
-                    baseHeadHash,
-                    logBuilder,
-                    cancellationToken).ConfigureAwait(false);
-                if (verifyFailure is not null)
-                {
-                    return verifyFailure;
-                }
-
-                mergedCommitHash = await RequireGitOutputAsync(["rev-parse", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                deliveredFiles = await CollectDiffFileEntriesAsync(mergeWorktreePath, baseHeadHash, "HEAD", cancellationToken).ConfigureAwait(false);
-
-                if (prePushGuard is not null)
-                {
-                    IReadOnlySet<string> upstreamChanged = await CollectChangedPathSetAsync(
-                        _config.RepositoryRoot,
-                        forkPointHash,
-                        baseHeadHash,
-                        cancellationToken).ConfigureAwait(false);
-                    VcsPreCommitGuardContext guardCtx = new()
-                    {
-                        TaskId = task.Id,
-                        CandidateFiles = deliveredFiles,
-                        UpstreamChangedPaths = upstreamChanged,
-                        IsGitRebase = true,
-                        CandidateWorkspacePath = mergeWorktreePath,
-                        BaselineRefOverride = baseHeadHash
-                    };
-                    string? guardError = await prePushGuard(guardCtx).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(guardError))
-                    {
-                        logBuilder.AppendLine($"[PrePushGuard] 拦截：{guardError}");
-                        return Fail(Enum_MergeFailureKind.DeliveryVerificationFailed, guardError, logBuilder.ToString(), baseHeadHash);
-                    }
-                    autoMergedFiles = [.. guardCtx.AutoMergedFiles];
-                }
-
-                _mergeProgressObserver?.ReportStage(task.Id, Enum_MergeStage.PushingAndFastForwarding, hasRemote && _config.AutoPush ? $"推送到 {_config.RemoteName}/{targetBranch}" : $"快进本地 {targetBranch}");
-
-                if (!(hasRemote && _config.AutoPush))
-                {
-                    break;
-                }
-
-                CommandExecutionResult pushResult = await RunGitAsync(
-                    ["push", _config.RemoteName, $"HEAD:refs/heads/{targetBranch}"],
-                    mergeWorktreePath,
-                    cancellationToken).ConfigureAwait(false);
-
-                logBuilder.AppendLine($"[Push] exit={pushResult.ExitCode}");
-                if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
-                {
-                    logBuilder.AppendLine(pushResult.CombinedOutput);
-                }
-
-                if (pushResult.Succeeded)
-                {
-                    pushedToRemote = true;
-                    break;
-                }
-
-                bool isNonFastForward = IsNonFastForwardPushFailure(pushResult.CombinedOutput);
-                if (!isNonFastForward)
-                {
-                    return Fail(Enum_MergeFailureKind.InternalError, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
-                }
-
-                int maxPushRetries = ResolveMaxAutoRebaseOnPushRejected();
-                if (autoRebaseAttempt >= maxPushRetries)
-                {
-                    return Fail(Enum_MergeFailureKind.PushRejected, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
-                }
-
-                int nextAttempt = autoRebaseAttempt + 1;
-                TimeSpan backoffDelay = ComputePushRejectedBackoffDelay(nextAttempt);
-                logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端拒绝推送，退避 {(int)backoffDelay.TotalMilliseconds}ms 后执行第 {nextAttempt}/{maxPushRetries} 次自动拉取并重变基。");
-                await PushRejectedDelayAsync(backoffDelay, cancellationToken).ConfigureAwait(false);
-
-                string? refreshedBaseHead = await TryRefreshRemoteBaseAndPrepareWorktreeAsync(
-                    task,
-                    targetBranch,
-                    taskHeadHash,
-                    baseHeadHash,
-                    nextAttempt,
-                    maxPushRetries,
-                    logBuilder,
-                    cancellationToken).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(refreshedBaseHead))
-                {
-                    return Fail(Enum_MergeFailureKind.PushRejected, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
-                }
-
-                baseHeadHash = refreshedBaseHead;
-            }
-
-            bool localBaseBranchUpdated;
-            string localSyncMessage;
-            await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                if (pushedToRemote)
-                {
-                    string remoteTrackingRef = $"refs/remotes/{_config.RemoteName}/{targetBranch}";
-                    CommandExecutionResult casResult = await RunGitAsync(
-                        ["update-ref", remoteTrackingRef, mergedCommitHash, baseHeadHash],
-                        _config.RepositoryRoot,
-                        cancellationToken).ConfigureAwait(false);
-                    if (!casResult.Succeeded)
-                    {
-                        await RunGitAsync(["fetch", _config.RemoteName, targetBranch], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-
-                (localBaseBranchUpdated, localSyncMessage) = await TryFastForwardLocalBaseBranchAsync(
-                    targetBranch,
-                    mergedCommitHash,
-                    logBuilder,
-                    cancellationToken).ConfigureAwait(false);
-                if (!pushedToRemote && !localBaseBranchUpdated)
-                {
-                    return Fail(
-                        Enum_MergeFailureKind.InternalError,
-                        $"当前为本地合入模式，未能将本地 {targetBranch} 快进更新：{localSyncMessage}",
+                return pipelineOutcome.DirectVerifyFailure
+                    ?? Fail(
+                        pipelineOutcome.FailureKind,
+                        pipelineOutcome.FailureReason ?? "合并流程失败。",
                         logBuilder.ToString(),
-                        baseHeadHash);
-                }
-            }
-            finally
-            {
-                _gitMutationLock.Release();
+                        pipelineOutcome.BaseHeadHash);
             }
 
             mergeSucceeded = true;
@@ -716,11 +608,11 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 Succeeded = true,
                 MergedCommitHash = mergedCommitHash,
                 MergedTreeHash = mergedTreeHash,
-                BaseHeadHash = baseHeadHash,
+                BaseHeadHash = pipelineOutcome.BaseHeadHash,
                 OutputLog = TrimSnippet(logBuilder.ToString()),
-                PushedToRemote = pushedToRemote,
-                LocalBaseBranchUpdated = localBaseBranchUpdated,
-                LocalBaseBranchSyncMessage = localSyncMessage,
+                PushedToRemote = pipelineOutcome.PushedToRemote,
+                LocalBaseBranchUpdated = pipelineOutcome.LocalBaseBranchUpdated,
+                LocalBaseBranchSyncMessage = pipelineOutcome.LocalBaseBranchSyncMessage,
                 DeliveredFiles = deliveredFiles,
                 AutoMergedFiles = autoMergedFiles
             };
@@ -1060,195 +952,54 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 _gitMutationLock.Release();
             }
 
-            bool pushedToRemote = false;
-            for (int autoRebaseAttempt = 0; ; autoRebaseAttempt++)
+            RebasePushPipelineOutcome pipelineOutcome = await ExecuteRebaseVerifyPushPipelineAsync(
+                new RebasePushPipelineOptions
+                {
+                    Task = task,
+                    WorkingDirectory = mergeWorktreePath,
+                    UpstreamDiffDirectory = _config.RepositoryRoot,
+                    TargetBranch = validatedTargetBranch,
+                    BaseRef = baseRef,
+                    HasRemote = hasRemote,
+                    IsCrossBranch = isCrossBranch,
+                    TaskHeadHash = taskHeadHash,
+                    TaskTreeHash = taskTreeHash,
+                    InitialBaseHeadHash = baseHeadHash,
+                    ForkPointHash = forkPointHash,
+                    RunVerifyStep = false,
+                    CollectDeliveredFilesAlways = false,
+                    ReportProgressStages = false,
+                    ResetWorkingDirectoryOnFailure = false,
+                    UseInPlaceMode = false,
+                    MarkInPlaceDeliveredOnSuccess = false,
+                    RebaseLogLabel = "MergeBranch Rebase",
+                    PushLogLabel = "MergeBranch Push",
+                    GuardLogLabel = "PreCommitGuard",
+                    RebaseConflictVerb = "前向合入",
+                    RetryRebaseActionLabel = "自动拉取并重变基",
+                    PushFailureVerb = "推送前向合入提交到远端",
+                    PushRejectedExhaustedSuffix = "被拒绝（非快进）。",
+                    LocalFastForwardFailureVerb = "本地分支",
+                    PreCommitGuard = preCommitGuard,
+                    LogBuilder = logBuilder
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            mergedCommitHash = pipelineOutcome.MergedCommitHash;
+            mergedTreeHash = pipelineOutcome.MergedTreeHash;
+
+            if (!pipelineOutcome.Succeeded)
             {
-                IReadOnlyList<string> rebaseArgs = isCrossBranch && !string.IsNullOrWhiteSpace(forkPointHash)
-                    ? ["rebase", "--onto", baseHeadHash, forkPointHash]
-                    : ["rebase", baseHeadHash];
-                CommandExecutionResult rebaseResult = await RunGitAsync(rebaseArgs, mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                logBuilder.AppendLine($"[MergeBranch Rebase{(isCrossBranch ? " --onto" : string.Empty)}] exit={rebaseResult.ExitCode}");
-                if (!string.IsNullOrWhiteSpace(rebaseResult.CombinedOutput))
+                return new VcsBranchPublishResult
                 {
-                    logBuilder.AppendLine(rebaseResult.CombinedOutput);
-                }
-
-                if (!rebaseResult.Succeeded)
-                {
-                    await CaptureGitRebaseConflictDiagnosticsAsync(mergeWorktreePath, logBuilder, cancellationToken).ConfigureAwait(false);
-                    await RunGitAsync(["rebase", "--abort"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                    return new VcsBranchPublishResult
-                    {
-                        Succeeded = false,
-                        TargetBranch = validatedTargetBranch,
-                        BaseHeadHash = baseHeadHash,
-                        FailureKind = Enum_MergeFailureKind.RebaseConflict,
-                        FailureCode = "REBASE_CONFLICT",
-                        FailureReason = $"将分支 {task.BranchName} 前向合入 {baseRef} 时发生冲突。",
-                        OutputLog = TrimSnippet(logBuilder.ToString())
-                    };
-                }
-
-                mergedCommitHash = await RequireGitOutputAsync(["rev-parse", WorktreePoolConsts.DETACHED_HEAD_MARKER], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-                mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], mergeWorktreePath, cancellationToken).ConfigureAwait(false);
-
-                if (preCommitGuard is not null)
-                {
-                    Dictionary<string, VcsFileEntry> deliveredFiles = await CollectDiffFileEntriesAsync(mergeWorktreePath, baseHeadHash, "HEAD", cancellationToken).ConfigureAwait(false);
-                    IReadOnlySet<string> upstreamChanged = await CollectChangedPathSetAsync(
-                        _config.RepositoryRoot,
-                        forkPointHash,
-                        baseHeadHash,
-                        cancellationToken).ConfigureAwait(false);
-                    VcsPreCommitGuardContext guardCtx = new()
-                    {
-                        TaskId = task.Id,
-                        CandidateFiles = deliveredFiles,
-                        UpstreamChangedPaths = upstreamChanged,
-                        IsGitRebase = true,
-                        CandidateWorkspacePath = mergeWorktreePath,
-                        BaselineRefOverride = baseHeadHash
-                    };
-                    string? guardError = await preCommitGuard(guardCtx).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(guardError))
-                    {
-                        logBuilder.AppendLine($"[PreCommitGuard] 拦截：{guardError}");
-                        return new VcsBranchPublishResult
-                        {
-                            Succeeded = false,
-                            TargetBranch = validatedTargetBranch,
-                            BaseHeadHash = baseHeadHash,
-                            FailureKind = Enum_MergeFailureKind.DeliveryVerificationFailed,
-                            FailureCode = "PRE_COMMIT_GUARD_REJECTED",
-                            FailureReason = guardError,
-                            OutputLog = TrimSnippet(logBuilder.ToString())
-                        };
-                    }
-                }
-
-                if (!(hasRemote && _config.AutoPush))
-                {
-                    break;
-                }
-
-                // 严格前向推送（严禁 --force / --force-with-lease 强推共享目标分支）
-                CommandExecutionResult pushResult = await RunGitAsync(
-                    ["push", _config.RemoteName, $"HEAD:refs/heads/{validatedTargetBranch}"],
-                    mergeWorktreePath,
-                    cancellationToken).ConfigureAwait(false);
-                logBuilder.AppendLine($"[MergeBranch Push] exit={pushResult.ExitCode}");
-                if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
-                {
-                    logBuilder.AppendLine(pushResult.CombinedOutput);
-                }
-
-                if (pushResult.Succeeded)
-                {
-                    pushedToRemote = true;
-                    break;
-                }
-
-                bool isNonFf = IsNonFastForwardPushFailure(pushResult.CombinedOutput);
-                if (!isNonFf)
-                {
-                    return new VcsBranchPublishResult
-                    {
-                        Succeeded = false,
-                        TargetBranch = validatedTargetBranch,
-                        BaseHeadHash = baseHeadHash,
-                        FailureKind = Enum_MergeFailureKind.InternalError,
-                        FailureCode = "PUSH_FAILED",
-                        FailureReason = $"推送前向合入提交到远端 {_config.RemoteName}/{validatedTargetBranch} 失败。",
-                        OutputLog = TrimSnippet(logBuilder.ToString())
-                    };
-                }
-
-                int maxPushRetries = ResolveMaxAutoRebaseOnPushRejected();
-                if (autoRebaseAttempt >= maxPushRetries)
-                {
-                    return new VcsBranchPublishResult
-                    {
-                        Succeeded = false,
-                        TargetBranch = validatedTargetBranch,
-                        BaseHeadHash = baseHeadHash,
-                        FailureKind = Enum_MergeFailureKind.PushRejected,
-                        FailureCode = "PUSH_REJECTED",
-                        FailureReason = $"推送前向合入提交到远端 {_config.RemoteName}/{validatedTargetBranch} 被拒绝（非快进）。",
-                        OutputLog = TrimSnippet(logBuilder.ToString())
-                    };
-                }
-
-                int nextAttempt = autoRebaseAttempt + 1;
-                TimeSpan backoffDelay = ComputePushRejectedBackoffDelay(nextAttempt);
-                logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端拒绝推送，退避 {(int)backoffDelay.TotalMilliseconds}ms 后执行第 {nextAttempt}/{maxPushRetries} 次自动拉取并重变基。");
-                await PushRejectedDelayAsync(backoffDelay, cancellationToken).ConfigureAwait(false);
-
-                string? refreshedBaseHead = await TryRefreshRemoteBaseAndPrepareWorktreeAsync(
-                    task,
-                    validatedTargetBranch,
-                    taskHeadHash,
-                    baseHeadHash,
-                    nextAttempt,
-                    maxPushRetries,
-                    logBuilder,
-                    cancellationToken).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(refreshedBaseHead))
-                {
-                    return new VcsBranchPublishResult
-                    {
-                        Succeeded = false,
-                        TargetBranch = validatedTargetBranch,
-                        BaseHeadHash = baseHeadHash,
-                        FailureKind = Enum_MergeFailureKind.PushRejected,
-                        FailureCode = "PUSH_REJECTED",
-                        FailureReason = $"推送前向合入提交到远端 {_config.RemoteName}/{validatedTargetBranch} 失败。",
-                        OutputLog = TrimSnippet(logBuilder.ToString())
-                    };
-                }
-
-                baseHeadHash = refreshedBaseHead;
-            }
-
-            bool localTargetUpdated;
-            string localSyncMessage;
-            await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                if (pushedToRemote)
-                {
-                    string remoteTrackingRef = $"refs/remotes/{_config.RemoteName}/{validatedTargetBranch}";
-                    CommandExecutionResult casResult = await RunGitAsync(
-                        ["update-ref", remoteTrackingRef, mergedCommitHash, baseHeadHash],
-                        _config.RepositoryRoot,
-                        cancellationToken).ConfigureAwait(false);
-                    if (!casResult.Succeeded)
-                    {
-                        await RunGitAsync(["fetch", _config.RemoteName, validatedTargetBranch], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-
-                (localTargetUpdated, localSyncMessage) = await TryFastForwardLocalBaseBranchAsync(
-                    validatedTargetBranch,
-                    mergedCommitHash,
-                    logBuilder,
-                    cancellationToken).ConfigureAwait(false);
-                if (!pushedToRemote && !localTargetUpdated)
-                {
-                    return new VcsBranchPublishResult
-                    {
-                        Succeeded = false,
-                        TargetBranch = validatedTargetBranch,
-                        BaseHeadHash = baseHeadHash,
-                        FailureKind = Enum_MergeFailureKind.InternalError,
-                        FailureCode = "LOCAL_FAST_FORWARD_FAILED",
-                        FailureReason = $"当前为本地合入模式，未能将本地分支 {validatedTargetBranch} 快进更新：{localSyncMessage}",
-                        OutputLog = TrimSnippet(logBuilder.ToString())
-                    };
-                }
-            }
-            finally
-            {
-                _gitMutationLock.Release();
+                    Succeeded = false,
+                    TargetBranch = validatedTargetBranch,
+                    BaseHeadHash = pipelineOutcome.BaseHeadHash,
+                    FailureKind = pipelineOutcome.FailureKind,
+                    FailureCode = pipelineOutcome.FailureCode,
+                    FailureReason = pipelineOutcome.FailureReason,
+                    OutputLog = TrimSnippet(logBuilder.ToString())
+                };
             }
 
             mergeSucceeded = true;
@@ -1256,13 +1007,13 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             {
                 Succeeded = true,
                 TargetBranch = validatedTargetBranch,
-                RemoteBranch = pushedToRemote ? validatedTargetBranch : null,
+                RemoteBranch = pipelineOutcome.PushedToRemote ? validatedTargetBranch : null,
                 CommitHash = mergedCommitHash,
                 TreeHash = mergedTreeHash,
-                BaseHeadHash = baseHeadHash,
-                PushedToRemote = pushedToRemote,
-                LocalTargetBranchUpdated = localTargetUpdated,
-                LocalTargetBranchSyncMessage = localSyncMessage,
+                BaseHeadHash = pipelineOutcome.BaseHeadHash,
+                PushedToRemote = pipelineOutcome.PushedToRemote,
+                LocalTargetBranchUpdated = pipelineOutcome.LocalBaseBranchUpdated,
+                LocalTargetBranchSyncMessage = pipelineOutcome.LocalBaseBranchSyncMessage,
                 OutputLog = TrimSnippet(logBuilder.ToString())
             };
         }
@@ -2086,210 +1837,61 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             _gitMutationLock.Release();
         }
 
-        string mergedCommitHash = taskHeadHash;
-        string mergedTreeHash = taskTreeHash;
-        Dictionary<string, VcsFileEntry> deliveredFiles = new(StringComparer.OrdinalIgnoreCase);
-        List<string> autoMergedFiles = [];
-        bool pushedToRemote = false;
+        RebasePushPipelineOutcome pipelineOutcome = await ExecuteRebaseVerifyPushPipelineAsync(
+            new RebasePushPipelineOptions
+            {
+                Task = task,
+                WorkingDirectory = repoRoot,
+                UpstreamDiffDirectory = repoRoot,
+                TargetBranch = targetBranch,
+                BaseRef = baseRef,
+                HasRemote = hasRemote,
+                IsCrossBranch = false,
+                TaskHeadHash = taskHeadHash,
+                TaskTreeHash = taskTreeHash,
+                InitialBaseHeadHash = baseHeadHash,
+                ForkPointHash = forkPointHash,
+                RunVerifyStep = true,
+                CollectDeliveredFilesAlways = true,
+                ReportProgressStages = true,
+                ResetWorkingDirectoryOnFailure = true,
+                UseInPlaceMode = true,
+                MarkInPlaceDeliveredOnSuccess = true,
+                RebaseLogLabel = "InPlace Rebase",
+                PushLogLabel = "Push",
+                GuardLogLabel = "PrePushGuard",
+                RebaseConflictVerb = "原地变基到",
+                RetryRebaseActionLabel = "自动拉取并原地重变基",
+                PushFailureVerb = "推送到远端",
+                PushRejectedExhaustedSuffix = "失败。",
+                LocalFastForwardFailureVerb = "本地",
+                PreCommitGuard = prePushGuard,
+                LogBuilder = logBuilder
+            },
+            cancellationToken).ConfigureAwait(false);
 
-        for (int autoRebaseAttempt = 0; ; autoRebaseAttempt++)
+        if (!pipelineOutcome.Succeeded)
         {
-            CommandExecutionResult rebaseResult = await RunGitAsync(
-                ["rebase", baseHeadHash],
-                repoRoot,
-                cancellationToken).ConfigureAwait(false);
-            logBuilder.AppendLine($"[InPlace Rebase] exit={rebaseResult.ExitCode}");
-            if (!string.IsNullOrWhiteSpace(rebaseResult.CombinedOutput))
-            {
-                logBuilder.AppendLine(rebaseResult.CombinedOutput);
-            }
-
-            if (!rebaseResult.Succeeded)
-            {
-                await CaptureGitRebaseConflictDiagnosticsAsync(repoRoot, logBuilder, cancellationToken).ConfigureAwait(false);
-                await RunGitAsync(["rebase", "--abort"], repoRoot, CancellationToken.None).ConfigureAwait(false);
-                return Fail(Enum_MergeFailureKind.RebaseConflict, $"将分支 {task.BranchName} 原地变基到 {baseRef} 时发生冲突。", logBuilder.ToString(), baseHeadHash);
-            }
-
-            MergeExecutionResult? verifyFailure = await VerifyOrReuseMergedResultAsync(
-                task,
-                repoRoot,
-                baseRef,
-                taskTreeHash,
-                baseHeadHash,
-                logBuilder,
-                cancellationToken).ConfigureAwait(false);
-            if (verifyFailure is not null)
-            {
-                await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, CancellationToken.None).ConfigureAwait(false);
-                return verifyFailure;
-            }
-
-            mergedCommitHash = await RequireGitOutputAsync(["rev-parse", WorktreePoolConsts.DETACHED_HEAD_MARKER], repoRoot, cancellationToken).ConfigureAwait(false);
-            mergedTreeHash = await RequireGitOutputAsync(["rev-parse", "HEAD^{tree}"], repoRoot, cancellationToken).ConfigureAwait(false);
-            deliveredFiles = await CollectDiffFileEntriesAsync(repoRoot, baseHeadHash, "HEAD", cancellationToken).ConfigureAwait(false);
-
-            if (prePushGuard is not null)
-            {
-                IReadOnlySet<string> upstreamChanged = await CollectChangedPathSetAsync(
-                    repoRoot,
-                    forkPointHash,
-                    baseHeadHash,
-                    cancellationToken).ConfigureAwait(false);
-                VcsPreCommitGuardContext guardCtx = new()
-                {
-                    TaskId = task.Id,
-                    CandidateFiles = deliveredFiles,
-                    UpstreamChangedPaths = upstreamChanged,
-                    IsGitRebase = true,
-                    CandidateWorkspacePath = repoRoot,
-                    BaselineRefOverride = baseHeadHash
-                };
-                string? guardError = await prePushGuard(guardCtx).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(guardError))
-                {
-                    logBuilder.AppendLine($"[PrePushGuard] 拦截：{guardError}");
-                    await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, CancellationToken.None).ConfigureAwait(false);
-                    return Fail(Enum_MergeFailureKind.DeliveryVerificationFailed, guardError, logBuilder.ToString(), baseHeadHash);
-                }
-                autoMergedFiles = [.. guardCtx.AutoMergedFiles];
-            }
-
-            _mergeProgressObserver?.ReportStage(
-                task.Id,
-                Enum_MergeStage.PushingAndFastForwarding,
-                hasRemote && _config.AutoPush ? $"推送到 {_config.RemoteName}/{targetBranch}" : $"快进本地 {targetBranch}");
-
-            if (!(hasRemote && _config.AutoPush))
-            {
-                break;
-            }
-
-            CommandExecutionResult pushResult = await RunGitAsync(
-                ["push", _config.RemoteName, $"HEAD:refs/heads/{targetBranch}"],
-                repoRoot,
-                cancellationToken).ConfigureAwait(false);
-            logBuilder.AppendLine($"[Push] exit={pushResult.ExitCode}");
-            if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
-            {
-                logBuilder.AppendLine(pushResult.CombinedOutput);
-            }
-
-            if (pushResult.Succeeded)
-            {
-                pushedToRemote = true;
-                break;
-            }
-
-            bool isNonFastForward = IsNonFastForwardPushFailure(pushResult.CombinedOutput);
-            if (!isNonFastForward)
-            {
-                await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, CancellationToken.None).ConfigureAwait(false);
-                return Fail(Enum_MergeFailureKind.InternalError, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
-            }
-
-            int maxPushRetries = ResolveMaxAutoRebaseOnPushRejected();
-            if (autoRebaseAttempt >= maxPushRetries)
-            {
-                await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, CancellationToken.None).ConfigureAwait(false);
-                return Fail(Enum_MergeFailureKind.PushRejected, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
-            }
-
-            int nextAttempt = autoRebaseAttempt + 1;
-            TimeSpan backoffDelay = ComputePushRejectedBackoffDelay(nextAttempt);
-            logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端拒绝推送，退避 {(int)backoffDelay.TotalMilliseconds}ms 后执行第 {nextAttempt}/{maxPushRetries} 次自动拉取并原地重变基。");
-            await PushRejectedDelayAsync(backoffDelay, cancellationToken).ConfigureAwait(false);
-
-            await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            string? refreshedBaseHead = null;
-            try
-            {
-                _mergeProgressObserver?.ReportStage(
-                    task.Id,
-                    Enum_MergeStage.FetchingBase,
-                    $"远端目标分支 {targetBranch} 已推进，自动拉取并原地重变基（第 {nextAttempt}/{maxPushRetries} 次）");
-                BaseRefResolution refreshedResolution = await ResolveBaseRefAsync(targetBranch, cancellationToken).ConfigureAwait(false);
-                if (!refreshedResolution.Succeeded)
-                {
-                    logBuilder.AppendLine($"[AutoRebaseOnPushRejected] {refreshedResolution.FailureReason}");
-                }
-                else
-                {
-                    string latestBaseHeadHash = await RequireGitOutputAsync(["rev-parse", refreshedResolution.BaseRef], repoRoot, cancellationToken).ConfigureAwait(false);
-                    if (!string.Equals(latestBaseHeadHash, baseHeadHash, StringComparison.OrdinalIgnoreCase))
-                    {
-                        await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, cancellationToken).ConfigureAwait(false);
-                        refreshedBaseHead = latestBaseHeadHash;
-                        logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端基线推进至 {ShortHash(latestBaseHeadHash)}，原地重变基。");
-                    }
-                }
-            }
-            finally
-            {
-                _gitMutationLock.Release();
-            }
-
-            if (string.IsNullOrWhiteSpace(refreshedBaseHead))
-            {
-                await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, CancellationToken.None).ConfigureAwait(false);
-                return Fail(Enum_MergeFailureKind.PushRejected, $"推送到远端 {_config.RemoteName}/{targetBranch} 失败。", logBuilder.ToString(), baseHeadHash);
-            }
-
-            baseHeadHash = refreshedBaseHead;
-        }
-
-        bool localBaseBranchUpdated;
-        string localSyncMessage;
-        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (pushedToRemote)
-            {
-                string remoteTrackingRef = $"refs/remotes/{_config.RemoteName}/{targetBranch}";
-                CommandExecutionResult casResult = await RunGitAsync(
-                    ["update-ref", remoteTrackingRef, mergedCommitHash, baseHeadHash],
-                    repoRoot,
-                    cancellationToken).ConfigureAwait(false);
-                if (!casResult.Succeeded)
-                {
-                    await RunGitAsync(["fetch", _config.RemoteName, targetBranch], repoRoot, cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            (localBaseBranchUpdated, localSyncMessage) = await TryFastForwardLocalBaseBranchInPlaceAsync(
-                targetBranch,
-                mergedCommitHash,
-                logBuilder,
-                cancellationToken).ConfigureAwait(false);
-            if (!pushedToRemote && !localBaseBranchUpdated)
-            {
-                await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, CancellationToken.None).ConfigureAwait(false);
-                return Fail(
-                    Enum_MergeFailureKind.InternalError,
-                    $"当前为本地合入模式，未能将本地 {targetBranch} 快进更新：{localSyncMessage}",
+            return pipelineOutcome.DirectVerifyFailure
+                ?? Fail(
+                    pipelineOutcome.FailureKind,
+                    pipelineOutcome.FailureReason ?? "原地合并流程失败。",
                     logBuilder.ToString(),
-                    baseHeadHash);
-            }
-
-            _inPlaceManager.MarkDelivered(task.Id, deliveredFiles.Keys);
-        }
-        finally
-        {
-            _gitMutationLock.Release();
+                    pipelineOutcome.BaseHeadHash);
         }
 
         return new MergeExecutionResult
         {
             Succeeded = true,
-            MergedCommitHash = mergedCommitHash,
-            MergedTreeHash = mergedTreeHash,
-            BaseHeadHash = baseHeadHash,
+            MergedCommitHash = pipelineOutcome.MergedCommitHash,
+            MergedTreeHash = pipelineOutcome.MergedTreeHash,
+            BaseHeadHash = pipelineOutcome.BaseHeadHash,
             OutputLog = TrimSnippet(logBuilder.ToString()),
-            PushedToRemote = pushedToRemote,
-            LocalBaseBranchUpdated = localBaseBranchUpdated,
-            LocalBaseBranchSyncMessage = localSyncMessage,
-            DeliveredFiles = deliveredFiles,
-            AutoMergedFiles = autoMergedFiles
+            PushedToRemote = pipelineOutcome.PushedToRemote,
+            LocalBaseBranchUpdated = pipelineOutcome.LocalBaseBranchUpdated,
+            LocalBaseBranchSyncMessage = pipelineOutcome.LocalBaseBranchSyncMessage,
+            DeliveredFiles = pipelineOutcome.DeliveredFiles,
+            AutoMergedFiles = pipelineOutcome.AutoMergedFiles
         };
     }
 
@@ -2628,6 +2230,407 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             BaseHeadHash = baseHeadHash,
             FailureReason = reason,
             OutputLog = TrimSnippet(outputLog)
+        };
+    }
+
+    private async Task<RebasePushPipelineOutcome> ExecuteRebaseVerifyPushPipelineAsync(
+        RebasePushPipelineOptions options,
+        CancellationToken cancellationToken)
+    {
+        string baseHeadHash = options.InitialBaseHeadHash;
+        string mergedCommitHash = options.TaskHeadHash;
+        string mergedTreeHash = options.TaskTreeHash;
+        Dictionary<string, VcsFileEntry> deliveredFiles = new(StringComparer.OrdinalIgnoreCase);
+        List<string> autoMergedFiles = [];
+        bool pushedToRemote = false;
+
+        async Task ResetWorkingDirectoryIfNeededAsync()
+        {
+            if (options.ResetWorkingDirectoryOnFailure)
+            {
+                await RunGitAsync(["reset", "--hard", options.TaskHeadHash], options.WorkingDirectory, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+
+        for (int autoRebaseAttempt = 0; ; autoRebaseAttempt++)
+        {
+            IReadOnlyList<string> rebaseArgs = options.IsCrossBranch && !string.IsNullOrWhiteSpace(options.ForkPointHash)
+                ? ["rebase", "--onto", baseHeadHash, options.ForkPointHash]
+                : ["rebase", baseHeadHash];
+            CommandExecutionResult rebaseResult = await RunGitAsync(
+                rebaseArgs,
+                options.WorkingDirectory,
+                cancellationToken).ConfigureAwait(false);
+            options.LogBuilder.AppendLine($"[{options.RebaseLogLabel}{(options.IsCrossBranch ? " --onto" : string.Empty)}] exit={rebaseResult.ExitCode}");
+            if (!string.IsNullOrWhiteSpace(rebaseResult.CombinedOutput))
+            {
+                options.LogBuilder.AppendLine(rebaseResult.CombinedOutput);
+            }
+
+            if (!rebaseResult.Succeeded)
+            {
+                await CaptureGitRebaseConflictDiagnosticsAsync(options.WorkingDirectory, options.LogBuilder, cancellationToken).ConfigureAwait(false);
+                CancellationToken abortCt = options.UseInPlaceMode ? CancellationToken.None : cancellationToken;
+                await RunGitAsync(["rebase", "--abort"], options.WorkingDirectory, abortCt).ConfigureAwait(false);
+                return RebasePushPipelineOutcome.Failed(
+                    Enum_MergeFailureKind.RebaseConflict,
+                    "REBASE_CONFLICT",
+                    $"将分支 {options.Task.BranchName} {options.RebaseConflictVerb} {options.BaseRef} 时发生冲突。",
+                    baseHeadHash);
+            }
+
+            if (options.RunVerifyStep)
+            {
+                MergeExecutionResult? verifyFailure = await VerifyOrReuseMergedResultAsync(
+                    options.Task,
+                    options.WorkingDirectory,
+                    options.BaseRef,
+                    options.TaskTreeHash,
+                    baseHeadHash,
+                    options.LogBuilder,
+                    cancellationToken).ConfigureAwait(false);
+                if (verifyFailure is not null)
+                {
+                    await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
+                    return RebasePushPipelineOutcome.FromDirectVerifyFailure(verifyFailure, baseHeadHash);
+                }
+            }
+
+            mergedCommitHash = await RequireGitOutputAsync(
+                ["rev-parse", WorktreePoolConsts.DETACHED_HEAD_MARKER],
+                options.WorkingDirectory,
+                cancellationToken).ConfigureAwait(false);
+            mergedTreeHash = await RequireGitOutputAsync(
+                ["rev-parse", "HEAD^{tree}"],
+                options.WorkingDirectory,
+                cancellationToken).ConfigureAwait(false);
+
+            if (options.CollectDeliveredFilesAlways || options.PreCommitGuard is not null)
+            {
+                deliveredFiles = await CollectDiffFileEntriesAsync(
+                    options.WorkingDirectory,
+                    baseHeadHash,
+                    "HEAD",
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            if (options.PreCommitGuard is not null)
+            {
+                IReadOnlySet<string> upstreamChanged = await CollectChangedPathSetAsync(
+                    options.UpstreamDiffDirectory,
+                    options.ForkPointHash,
+                    baseHeadHash,
+                    cancellationToken).ConfigureAwait(false);
+                VcsPreCommitGuardContext guardCtx = new()
+                {
+                    TaskId = options.Task.Id,
+                    CandidateFiles = deliveredFiles,
+                    UpstreamChangedPaths = upstreamChanged,
+                    IsGitRebase = true,
+                    CandidateWorkspacePath = options.WorkingDirectory,
+                    BaselineRefOverride = baseHeadHash
+                };
+                string? guardError = await options.PreCommitGuard(guardCtx).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(guardError))
+                {
+                    options.LogBuilder.AppendLine($"[{options.GuardLogLabel}] 拦截：{guardError}");
+                    await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
+                    return RebasePushPipelineOutcome.Failed(
+                        Enum_MergeFailureKind.DeliveryVerificationFailed,
+                        "PRE_COMMIT_GUARD_REJECTED",
+                        guardError,
+                        baseHeadHash,
+                        mergedCommitHash,
+                        mergedTreeHash);
+                }
+
+                autoMergedFiles = [.. guardCtx.AutoMergedFiles];
+            }
+
+            if (options.ReportProgressStages)
+            {
+                _mergeProgressObserver?.ReportStage(
+                    options.Task.Id,
+                    Enum_MergeStage.PushingAndFastForwarding,
+                    options.HasRemote && _config.AutoPush
+                        ? $"推送到 {_config.RemoteName}/{options.TargetBranch}"
+                        : $"快进本地 {options.TargetBranch}");
+            }
+
+            if (!(options.HasRemote && _config.AutoPush))
+            {
+                break;
+            }
+
+            // 严格前向推送（严禁 --force / --force-with-lease 强推共享目标分支）
+            CommandExecutionResult pushResult = await RunGitAsync(
+                ["push", _config.RemoteName, $"HEAD:refs/heads/{options.TargetBranch}"],
+                options.WorkingDirectory,
+                cancellationToken).ConfigureAwait(false);
+            options.LogBuilder.AppendLine($"[{options.PushLogLabel}] exit={pushResult.ExitCode}");
+            if (!string.IsNullOrWhiteSpace(pushResult.CombinedOutput))
+            {
+                options.LogBuilder.AppendLine(pushResult.CombinedOutput);
+            }
+
+            if (pushResult.Succeeded)
+            {
+                pushedToRemote = true;
+                break;
+            }
+
+            bool isNonFastForward = IsNonFastForwardPushFailure(pushResult.CombinedOutput);
+            if (!isNonFastForward)
+            {
+                await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
+                return RebasePushPipelineOutcome.Failed(
+                    Enum_MergeFailureKind.InternalError,
+                    "PUSH_FAILED",
+                    $"{options.PushFailureVerb} {_config.RemoteName}/{options.TargetBranch} 失败。",
+                    baseHeadHash,
+                    mergedCommitHash,
+                    mergedTreeHash);
+            }
+
+            int maxPushRetries = ResolveMaxAutoRebaseOnPushRejected();
+            if (autoRebaseAttempt >= maxPushRetries)
+            {
+                await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
+                return RebasePushPipelineOutcome.Failed(
+                    Enum_MergeFailureKind.PushRejected,
+                    "PUSH_REJECTED",
+                    $"{options.PushFailureVerb} {_config.RemoteName}/{options.TargetBranch} {options.PushRejectedExhaustedSuffix}",
+                    baseHeadHash,
+                    mergedCommitHash,
+                    mergedTreeHash);
+            }
+
+            int nextAttempt = autoRebaseAttempt + 1;
+            TimeSpan backoffDelay = ComputePushRejectedBackoffDelay(nextAttempt);
+            options.LogBuilder.AppendLine(
+                $"[AutoRebaseOnPushRejected] 远端拒绝推送，退避 {(int)backoffDelay.TotalMilliseconds}ms 后执行第 {nextAttempt}/{maxPushRetries} 次{options.RetryRebaseActionLabel}。");
+            await PushRejectedDelayAsync(backoffDelay, cancellationToken).ConfigureAwait(false);
+
+            string? refreshedBaseHead = options.UseInPlaceMode
+                ? await TryRefreshRemoteBaseInPlaceAsync(
+                    options.Task,
+                    options.WorkingDirectory,
+                    options.TargetBranch,
+                    options.TaskHeadHash,
+                    baseHeadHash,
+                    nextAttempt,
+                    maxPushRetries,
+                    options.LogBuilder,
+                    cancellationToken).ConfigureAwait(false)
+                : await TryRefreshRemoteBaseAndPrepareWorktreeAsync(
+                    options.Task,
+                    options.TargetBranch,
+                    options.TaskHeadHash,
+                    baseHeadHash,
+                    nextAttempt,
+                    maxPushRetries,
+                    options.LogBuilder,
+                    cancellationToken).ConfigureAwait(false);
+
+            if (string.IsNullOrWhiteSpace(refreshedBaseHead))
+            {
+                await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
+                return RebasePushPipelineOutcome.Failed(
+                    Enum_MergeFailureKind.PushRejected,
+                    "PUSH_REJECTED",
+                    $"{options.PushFailureVerb} {_config.RemoteName}/{options.TargetBranch} 失败。",
+                    baseHeadHash,
+                    mergedCommitHash,
+                    mergedTreeHash);
+            }
+
+            baseHeadHash = refreshedBaseHead;
+        }
+
+        bool localBaseBranchUpdated;
+        string localSyncMessage;
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (pushedToRemote)
+            {
+                string remoteTrackingRef = $"refs/remotes/{_config.RemoteName}/{options.TargetBranch}";
+                CommandExecutionResult casResult = await RunGitAsync(
+                    ["update-ref", remoteTrackingRef, mergedCommitHash, baseHeadHash],
+                    options.UpstreamDiffDirectory,
+                    cancellationToken).ConfigureAwait(false);
+                if (!casResult.Succeeded)
+                {
+                    await RunGitAsync(
+                        ["fetch", _config.RemoteName, options.TargetBranch],
+                        options.UpstreamDiffDirectory,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            (localBaseBranchUpdated, localSyncMessage) = options.UseInPlaceMode
+                ? await TryFastForwardLocalBaseBranchInPlaceAsync(
+                    options.TargetBranch,
+                    mergedCommitHash,
+                    options.LogBuilder,
+                    cancellationToken).ConfigureAwait(false)
+                : await TryFastForwardLocalBaseBranchAsync(
+                    options.TargetBranch,
+                    mergedCommitHash,
+                    options.LogBuilder,
+                    cancellationToken).ConfigureAwait(false);
+
+            if (!pushedToRemote && !localBaseBranchUpdated)
+            {
+                await ResetWorkingDirectoryIfNeededAsync().ConfigureAwait(false);
+                return RebasePushPipelineOutcome.Failed(
+                    Enum_MergeFailureKind.InternalError,
+                    "LOCAL_FAST_FORWARD_FAILED",
+                    $"当前为本地合入模式，未能将{options.LocalFastForwardFailureVerb} {options.TargetBranch} 快进更新：{localSyncMessage}",
+                    baseHeadHash,
+                    mergedCommitHash,
+                    mergedTreeHash);
+            }
+
+            if (options.MarkInPlaceDeliveredOnSuccess)
+            {
+                _inPlaceManager.MarkDelivered(options.Task.Id, deliveredFiles.Keys);
+            }
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+
+        return new RebasePushPipelineOutcome
+        {
+            Succeeded = true,
+            MergedCommitHash = mergedCommitHash,
+            MergedTreeHash = mergedTreeHash,
+            BaseHeadHash = baseHeadHash,
+            PushedToRemote = pushedToRemote,
+            LocalBaseBranchUpdated = localBaseBranchUpdated,
+            LocalBaseBranchSyncMessage = localSyncMessage,
+            DeliveredFiles = deliveredFiles,
+            AutoMergedFiles = autoMergedFiles
+        };
+    }
+
+    private async Task<string?> TryRefreshRemoteBaseInPlaceAsync(
+        TaskItem task,
+        string repoRoot,
+        string targetBranch,
+        string taskHeadHash,
+        string previousBaseHeadHash,
+        int nextAttempt,
+        int maxPushRetries,
+        StringBuilder logBuilder,
+        CancellationToken cancellationToken)
+    {
+        await _gitMutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _mergeProgressObserver?.ReportStage(
+                task.Id,
+                Enum_MergeStage.FetchingBase,
+                $"远端目标分支 {targetBranch} 已推进，自动拉取并原地重变基（第 {nextAttempt}/{maxPushRetries} 次）");
+            BaseRefResolution refreshedResolution = await ResolveBaseRefAsync(targetBranch, cancellationToken).ConfigureAwait(false);
+            if (!refreshedResolution.Succeeded)
+            {
+                logBuilder.AppendLine($"[AutoRebaseOnPushRejected] {refreshedResolution.FailureReason}");
+                return null;
+            }
+
+            string latestBaseHeadHash = await RequireGitOutputAsync(["rev-parse", refreshedResolution.BaseRef], repoRoot, cancellationToken).ConfigureAwait(false);
+            if (string.Equals(latestBaseHeadHash, previousBaseHeadHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            await RunGitAsync(["reset", "--hard", taskHeadHash], repoRoot, cancellationToken).ConfigureAwait(false);
+            logBuilder.AppendLine($"[AutoRebaseOnPushRejected] 远端基线推进至 {ShortHash(latestBaseHeadHash)}，原地重变基。");
+            return latestBaseHeadHash;
+        }
+        finally
+        {
+            _gitMutationLock.Release();
+        }
+    }
+
+    private sealed class RebasePushPipelineOptions
+    {
+        public required TaskItem Task { get; init; }
+        public required string WorkingDirectory { get; init; }
+        public required string UpstreamDiffDirectory { get; init; }
+        public required string TargetBranch { get; init; }
+        public required string BaseRef { get; init; }
+        public required bool HasRemote { get; init; }
+        public required bool IsCrossBranch { get; init; }
+        public required string TaskHeadHash { get; init; }
+        public required string TaskTreeHash { get; init; }
+        public required string InitialBaseHeadHash { get; init; }
+        public string? ForkPointHash { get; init; }
+        public required bool RunVerifyStep { get; init; }
+        public required bool CollectDeliveredFilesAlways { get; init; }
+        public required bool ReportProgressStages { get; init; }
+        public required bool ResetWorkingDirectoryOnFailure { get; init; }
+        public required bool UseInPlaceMode { get; init; }
+        public required bool MarkInPlaceDeliveredOnSuccess { get; init; }
+        public required string RebaseLogLabel { get; init; }
+        public required string PushLogLabel { get; init; }
+        public required string GuardLogLabel { get; init; }
+        public required string RebaseConflictVerb { get; init; }
+        public required string RetryRebaseActionLabel { get; init; }
+        public required string PushFailureVerb { get; init; }
+        public required string PushRejectedExhaustedSuffix { get; init; }
+        public required string LocalFastForwardFailureVerb { get; init; }
+        public Func<VcsPreCommitGuardContext, Task<string?>>? PreCommitGuard { get; init; }
+        public required StringBuilder LogBuilder { get; init; }
+    }
+
+    private sealed class RebasePushPipelineOutcome
+    {
+        public bool Succeeded { get; init; }
+        public Enum_MergeFailureKind FailureKind { get; init; }
+        public string FailureCode { get; init; } = string.Empty;
+        public string? FailureReason { get; init; }
+        public MergeExecutionResult? DirectVerifyFailure { get; init; }
+        public string? MergedCommitHash { get; init; }
+        public string? MergedTreeHash { get; init; }
+        public string BaseHeadHash { get; init; } = string.Empty;
+        public bool PushedToRemote { get; init; }
+        public bool LocalBaseBranchUpdated { get; init; }
+        public string LocalBaseBranchSyncMessage { get; init; } = string.Empty;
+        public Dictionary<string, VcsFileEntry> DeliveredFiles { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> AutoMergedFiles { get; init; } = [];
+
+        public static RebasePushPipelineOutcome Failed(
+            Enum_MergeFailureKind kind,
+            string failureCode,
+            string reason,
+            string baseHeadHash,
+            string? mergedCommitHash = null,
+            string? mergedTreeHash = null) => new()
+        {
+            Succeeded = false,
+            FailureKind = kind,
+            FailureCode = failureCode,
+            FailureReason = reason,
+            BaseHeadHash = baseHeadHash,
+            MergedCommitHash = mergedCommitHash,
+            MergedTreeHash = mergedTreeHash
+        };
+
+        public static RebasePushPipelineOutcome FromDirectVerifyFailure(
+            MergeExecutionResult verifyFailure,
+            string baseHeadHash) => new()
+        {
+            Succeeded = false,
+            FailureKind = verifyFailure.FailureKind,
+            FailureCode = "VERIFY_FAILED",
+            FailureReason = verifyFailure.FailureReason,
+            DirectVerifyFailure = verifyFailure,
+            BaseHeadHash = baseHeadHash
         };
     }
 

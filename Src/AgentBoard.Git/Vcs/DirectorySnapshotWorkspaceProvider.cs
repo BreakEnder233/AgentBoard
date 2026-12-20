@@ -14,19 +14,17 @@ namespace AgentBoard.Git.Vcs;
 /// 无 VCS 目录快照与字节原子写回提供者：支持小仓库全量隔离快照，以及超大仓库自动切换为
 /// 「原地受影响文件备份」模式（串行执行、范围/参考文件预先备份、stat+SHA256 增量检测、取消自动回滚与字节校验）。
 /// </summary>
-public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
+public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider, IDisposable
 {
     private static readonly TimeSpan ProbeCacheTtl = TimeSpan.FromSeconds(30);
 
     private readonly BoardProjectConfig _config;
     private readonly VcsCapabilities _capabilities;
     private readonly Lock _probeLock = new();
-    private readonly Lock _inPlaceLock = new();
+    private readonly InPlaceLeaseLockStore _leaseLockStore;
+    private readonly InPlaceFileWatcherRegistry _watcherRegistry = new();
     private WorkspaceSizeProbeResult? _cachedProbe;
     private DateTimeOffset _cachedProbeAtUtc;
-    private long? _activeInPlaceTaskId;
-    private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _watchedDirtyPaths = new();
-    private readonly ConcurrentDictionary<long, FileSystemWatcher> _watchers = new();
 
     public DirectorySnapshotWorkspaceProvider(
         BoardProjectConfig config,
@@ -34,6 +32,12 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
     {
         _config = config;
         _capabilities = capabilitiesOverride ?? VcsCapabilities.DirectoryDefault;
+        _leaseLockStore = new InPlaceLeaseLockStore(config, "active-inplace.json");
+    }
+
+    public void Dispose()
+    {
+        _watcherRegistry.Dispose();
     }
 
     public VcsCapabilities Capabilities
@@ -88,18 +92,12 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
 
         if (manifest.IsInPlaceBackup)
         {
-            lock (_inPlaceLock)
+            if (!_leaseLockStore.HasActiveLease(task.Id, ResolveInPlaceManifestState))
             {
-                bool holdsLock = _activeInPlaceTaskId == task.Id ||
-                    (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId == task.Id);
-                if (!holdsLock)
-                {
-                    return Task.FromResult(false);
-                }
-
-                _activeInPlaceTaskId = task.Id;
-                return Task.FromResult(RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
+                return Task.FromResult(false);
             }
+
+            return Task.FromResult(RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
         }
 
         return Task.FromResult(!RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
@@ -151,7 +149,41 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         IReadOnlyList<string>? allowedScopes,
         IReadOnlyList<string>? excludedScopes,
         CancellationToken cancellationToken)
-        => Task.FromResult(VcsPrepareCandidateResult.NoOp);
+        => PrepareCandidateAsync(task, commitSummary, allowedScopes, excludedScopes, approvedExcludedExemptions: null, cancellationToken);
+
+    public async Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        IReadOnlyList<string>? approvedExcludedExemptions,
+        CancellationToken cancellationToken)
+    {
+        if (!_config.AutoStageInScopeChangesOnVerifyOrSubmit ||
+            task is null ||
+            string.IsNullOrWhiteSpace(task.WorktreePath) ||
+            !Directory.Exists(task.WorktreePath) ||
+            LoadManifestOrNull(task.Id) is null)
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        IReadOnlySet<string>? changedPaths = await ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
+        if (changedPaths is null || changedPaths.Count == 0)
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        VcsPrepareCandidateScopeValidator.ThrowIfBlocked(
+            task,
+            changedPaths,
+            allowedScopes,
+            excludedScopes,
+            approvedExcludedExemptions,
+            _config,
+            "候选预处理");
+        return VcsPrepareCandidateResult.NoOp;
+    }
 
     public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
     {
@@ -304,7 +336,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
 
     public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
     {
-        StopFileSystemWatcher(task.Id);
+        _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
         BaselineManifest? manifest = LoadManifestOrNull(task.Id);
 
         if (manifest is { IsInPlaceBackup: true })
@@ -322,7 +354,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
                 CleanDirectoryIfExists(manifest.BackupRootPath);
             }
 
-            _watchedDirtyPaths.TryRemove(task.Id, out _);
+            _watcherRegistry.ClearDirtyPaths(task.Id);
             ReleaseInPlaceLock(task.Id);
             return Task.CompletedTask;
         }
@@ -668,7 +700,8 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
 
             if (manifest.StatIndexTruncated)
             {
-                bool watchedDirty = _watchedDirtyPaths.TryGetValue(task.Id, out ConcurrentDictionary<string, byte>? dirtySet) &&
+                bool watchedDirty = _watcherRegistry.TryGetDirtyPaths(task.Id, out ConcurrentDictionary<string, byte>? dirtySet) &&
+                    dirtySet is not null &&
                     dirtySet.ContainsKey(normalized);
                 bool existsOnDisk = false;
                 try
@@ -1042,14 +1075,13 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
 
         lock (_probeLock)
         {
-            if (_activeInPlaceTaskId.HasValue && _cachedProbe?.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+            if (_leaseLockStore.HasInMemoryActiveTask && _cachedProbe?.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
             {
                 return _cachedProbe;
             }
 
-            if (TryReadActiveInPlaceHolder(out long diskHolderId) && LoadManifestOrNull(diskHolderId) is { IsInPlaceBackup: true, IsDelivered: false, IsRolledBack: false })
+            if (_leaseLockStore.TryGetActiveHolder(ResolveInPlaceManifestState, out long diskHolderId))
             {
-                _activeInPlaceTaskId = diskHolderId;
                 _cachedProbe ??= new WorkspaceSizeProbeResult(
                     Enum_WorkspaceIsolationMode.InPlaceBackup,
                     ExceededLimit: true,
@@ -1096,109 +1128,30 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         return $"dir-inplace-{digest[..12]}";
     }
 
-    private string GetActiveInPlaceMarkerPath()
+    private InPlaceManifestState ResolveInPlaceManifestState(long taskId)
     {
-        string dir = Path.Combine(_config.ResolveDataDirectoryPath(), "vcs-snapshots");
-        Directory.CreateDirectory(dir);
-        return Path.Combine(dir, "active-inplace.json");
-    }
-
-    private bool TryReadActiveInPlaceHolder(out long taskId)
-    {
-        taskId = 0;
-        string markerPath = GetActiveInPlaceMarkerPath();
-        if (!File.Exists(markerPath))
+        BaselineManifest? manifest = LoadManifestOrNull(taskId);
+        if (manifest is null)
         {
-            return false;
+            return InPlaceManifestState.Missing;
         }
 
-        try
-        {
-            ActiveInPlaceMarker? marker = JsonSerializer.Deserialize<ActiveInPlaceMarker>(
-                File.ReadAllText(markerPath),
-                BoardJsonOptions.McpCompact);
-            if (marker is not null && marker.TaskId > 0)
-            {
-                taskId = marker.TaskId;
-                return true;
-            }
-        }
-        catch
-        {
-            // 忽略损坏的占位文件。
-        }
-
-        return false;
+        return manifest is { IsInPlaceBackup: true, IsDelivered: false, IsRolledBack: false }
+            ? InPlaceManifestState.Active
+            : InPlaceManifestState.Released;
     }
 
     private void EnsureAndAcquireInPlaceLock(long taskId)
     {
-        lock (_inPlaceLock)
-        {
-            if (_activeInPlaceTaskId.HasValue && _activeInPlaceTaskId.Value != taskId)
-            {
-                BaselineManifest? holderManifest = LoadManifestOrNull(_activeInPlaceTaskId.Value);
-                if (holderManifest is { IsInPlaceBackup: true, IsDelivered: false, IsRolledBack: false })
-                {
-                    throw new InvalidOperationException(
-                        $"当前目录处于原地受影响文件备份模式（串行执行），工单 #{_activeInPlaceTaskId.Value} 正在占用主工作区。");
-                }
-            }
-
-            if (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId != taskId)
-            {
-                BaselineManifest? holderManifest = LoadManifestOrNull(diskHolderId);
-                if (holderManifest is { IsInPlaceBackup: true, IsDelivered: false, IsRolledBack: false })
-                {
-                    throw new InvalidOperationException(
-                        $"当前目录处于原地受影响文件备份模式（串行执行），工单 #{diskHolderId} 正在占用主工作区。");
-                }
-            }
-
-            _activeInPlaceTaskId = taskId;
-            string markerPath = GetActiveInPlaceMarkerPath();
-            string tmp = $"{markerPath}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(new ActiveInPlaceMarker(taskId, DateTimeOffset.UtcNow), BoardJsonOptions.McpCompact));
-            File.Move(tmp, markerPath, overwrite: true);
-        }
+        _leaseLockStore.Acquire(
+            taskId,
+            ResolveInPlaceManifestState,
+            holderId => $"当前目录处于原地受影响文件备份模式（串行执行），工单 #{holderId} 正在占用主工作区。");
     }
 
-    private void ReleaseInPlaceLock(long taskId)
-    {
-        lock (_inPlaceLock)
-        {
-            if (_activeInPlaceTaskId == taskId)
-            {
-                _activeInPlaceTaskId = null;
-            }
+    private void ReleaseInPlaceLock(long taskId) => _leaseLockStore.Release(taskId);
 
-            if (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId == taskId)
-            {
-                try
-                {
-                    File.Delete(GetActiveInPlaceMarkerPath());
-                }
-                catch { }
-            }
-        }
-    }
-
-    private void ReleaseInPlaceLockIfOwned(long taskId)
-    {
-        lock (_inPlaceLock)
-        {
-            if (_activeInPlaceTaskId == taskId || (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId == taskId))
-            {
-                _activeInPlaceTaskId = null;
-                try
-                {
-                    string markerPath = GetActiveInPlaceMarkerPath();
-                    if (File.Exists(markerPath)) File.Delete(markerPath);
-                }
-                catch { }
-            }
-        }
-    }
+    private void ReleaseInPlaceLockIfOwned(long taskId) => _leaseLockStore.ReleaseIfOwned(taskId);
 
     private VcsWorkspaceLease IsolateInPlaceBackup(
         TaskItem task,
@@ -1269,7 +1222,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             };
             SaveManifest(task.Id, manifest);
 
-            StartFileSystemWatcher(task.Id, repoRoot, ignoreRules);
+            _watcherRegistry.Start(task.Id, repoRoot, ignoreRules);
 
             return new VcsWorkspaceLease
             {
@@ -1283,7 +1236,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         }
         catch
         {
-            StopFileSystemWatcher(task.Id);
+            _watcherRegistry.Stop(task.Id, clearDirtyPaths: true);
             ReleaseInPlaceLockIfOwned(task.Id);
             throw;
         }
@@ -1313,7 +1266,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             throwOnLimit: false,
             cancellationToken);
 
-        _watchedDirtyPaths.TryGetValue(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
+        _watcherRegistry.TryGetDirtyPaths(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
         long isolationBaselineTicksUtc = manifest.CreatedAtUtc.UtcDateTime.Ticks;
 
         List<ProbedFileInfo> toBackup = [];
@@ -1512,7 +1465,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
                 }
             }
 
-            if (_watchedDirtyPaths.TryGetValue(taskId, out ConcurrentDictionary<string, byte>? watched))
+            if (_watcherRegistry.TryGetDirtyPaths(taskId, out ConcurrentDictionary<string, byte>? watched) && watched is not null)
             {
                 foreach (string watchedRel in watched.Keys)
                 {
@@ -1609,7 +1562,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             }
         }
 
-        StopFileSystemWatcher(task.Id);
+        _watcherRegistry.Stop(task.Id, clearDirtyPaths: true);
         manifest.IsDelivered = true;
         SaveManifest(task.Id, manifest);
         if (!string.IsNullOrWhiteSpace(manifest.BackupRootPath) &&
@@ -1617,7 +1570,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         {
             CleanDirectoryIfExists(manifest.BackupRootPath);
         }
-        _watchedDirtyPaths.TryRemove(task.Id, out _);
         ReleaseInPlaceLock(task.Id);
 
         string deliveredRef = $"inplace-{candidate.Fingerprint[..Math.Min(12, candidate.Fingerprint.Length)]}";
@@ -1793,74 +1745,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
                 diffFiles[entry.RelativePath] = entry;
                 changedPaths.Add(entry.RelativePath);
             }
-        }
-    }
-
-    private void StartFileSystemWatcher(long taskId, string repoRoot, ScopePathMatcher.ScopeRuleSet ignoreRules)
-    {
-        StopFileSystemWatcher(taskId);
-        ConcurrentDictionary<string, byte> dirtySet = _watchedDirtyPaths.GetOrAdd(
-            taskId,
-            _ => new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
-        dirtySet.Clear();
-
-        try
-        {
-            FileSystemWatcher watcher = new(repoRoot)
-            {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
-            };
-
-            void RecordPath(string fullPath)
-            {
-                try
-                {
-                    if (Directory.Exists(fullPath))
-                    {
-                        return;
-                    }
-
-                    string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(repoRoot, fullPath), allowTrailingSlash: false);
-                    if (!string.IsNullOrWhiteSpace(rel) &&
-                        !string.Equals(rel, ".", StringComparison.Ordinal) &&
-                        !string.Equals(rel, "..", StringComparison.Ordinal) &&
-                        !rel.StartsWith("../", StringComparison.Ordinal) &&
-                        !ignoreRules.IsMatch(rel))
-                    {
-                        dirtySet[rel] = 0;
-                    }
-                }
-                catch { }
-            }
-
-            watcher.Created += (_, e) => RecordPath(e.FullPath);
-            watcher.Changed += (_, e) => RecordPath(e.FullPath);
-            watcher.Deleted += (_, e) => RecordPath(e.FullPath);
-            watcher.Renamed += (_, e) =>
-            {
-                RecordPath(e.OldFullPath);
-                RecordPath(e.FullPath);
-            };
-            watcher.EnableRaisingEvents = true;
-            _watchers[taskId] = watcher;
-        }
-        catch
-        {
-            // 某些虚拟文件系统/句柄上限不支持 FileSystemWatcher 时安全降级。
-        }
-    }
-
-    private void StopFileSystemWatcher(long taskId)
-    {
-        if (_watchers.TryRemove(taskId, out FileSystemWatcher? watcher))
-        {
-            try
-            {
-                watcher.EnableRaisingEvents = false;
-                watcher.Dispose();
-            }
-            catch { }
         }
     }
 
@@ -2128,6 +2012,4 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         public long SizeBytes { get; set; }
         public long LastWriteTicksUtc { get; set; }
     }
-
-    private sealed record ActiveInPlaceMarker(long TaskId, DateTimeOffset CreatedAtUtc);
 }

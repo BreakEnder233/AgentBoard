@@ -298,47 +298,14 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             }
         }
 
-        IReadOnlyList<string> effectiveAllowed = allowedScopes ?? task.AllowedScopes;
-        IReadOnlyList<string> effectiveExcluded = excludedScopes ?? task.ExcludedScopes;
-        ScopeEvaluationResult eval = ScopePathMatcher.Evaluate(
+        VcsPrepareCandidateScopeValidator.ThrowIfBlocked(
+            task,
             allDirtyPaths,
-            effectiveAllowed,
-            effectiveExcluded,
-            _config.ScopeExemptPatterns,
-            _config.ScopeEnforcement,
-            approvedExcludedExemptions);
-        if (eval.ShouldBlock)
-        {
-            StringBuilder msg = new();
-            msg.Append($"工单 #{task.Id} 自动暂存提交被范围门禁拦截（未执行提交）：");
-            if (eval.MissingRequiredScope)
-            {
-                msg.Append("未设置批准范围（仓库已启用 RequireScope）。");
-            }
-            if (eval.ExcludedViolations.Count > 0)
-            {
-                msg.Append($"触犯已排除黑名单文件（{eval.ExcludedViolations.Count} 个）：{string.Join("、", eval.ExcludedViolations.Take(8))}。");
-            }
-            if (eval.OutOfScopeFiles.Count > 0)
-            {
-                msg.Append($"存在超出批准范围的脏文件（{eval.OutOfScopeFiles.Count} 个）：{string.Join("、", eval.OutOfScopeFiles.Take(8))}。");
-            }
-
-            string code = eval.ExcludedViolations.Count > 0
-                ? "EXCLUDED_SCOPE_FORBIDDEN"
-                : (eval.MissingRequiredScope ? "SCOPE_REQUIRED" : "SCOPE_VIOLATION");
-            List<string> actions = eval.ExcludedViolations.Count > 0
-                ? ["回退黑名单文件改动（ExcludedScopes 不可申请扩大）"]
-                : ["回退越界文件改动", $"board_manage_governance(action=\"request_expand\", taskId={task.Id}, paths=[...], reason=\"...\")"];
-
-            throw new GovernanceGateException(
-                code,
-                task.Id,
-                msg.ToString(),
-                outOfScopeFiles: eval.OutOfScopeFiles,
-                excludedViolations: eval.ExcludedViolations,
-                suggestedActions: actions);
-        }
+            allowedScopes,
+            excludedScopes,
+            approvedExcludedExemptions,
+            _config,
+            "自动暂存提交（未执行提交）");
 
         // 严格按精确路径分批暂存（严禁 git add -A / git add .）。
         const int chunkSize = 100;
@@ -645,7 +612,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return null;
         }
 
-        CommandExecutionResult showRes = await RunGitAsync(
+        RawCommandExecutionResult showRes = await RunGitRawBytesAsync(
             ["-c", "core.quotepath=false", "show", $"{baseRef}:{normalized}"],
             workDir,
             cancellationToken).ConfigureAwait(false);
@@ -654,7 +621,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return null;
         }
 
-        return Encoding.UTF8.GetBytes(showRes.StandardOutput);
+        return showRes.StandardOutputBytes;
     }
 
     public Task<VcsApplyResult> ApplyToBaselineAsync(
@@ -900,6 +867,17 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     private Task<CommandExecutionResult> RunGitAsync(IReadOnlyList<string> args, string workingDir, CancellationToken cancellationToken)
     {
         return _processRunner.RunAsync(
+            GitConsts.GIT_EXECUTABLE,
+            args,
+            workingDir,
+            ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
+            GitWorkspaceHookGuard.InternalGitExecutionOptions,
+            cancellationToken);
+    }
+
+    private Task<RawCommandExecutionResult> RunGitRawBytesAsync(IReadOnlyList<string> args, string workingDir, CancellationToken cancellationToken)
+    {
+        return _processRunner.RunRawBytesAsync(
             GitConsts.GIT_EXECUTABLE,
             args,
             workingDir,

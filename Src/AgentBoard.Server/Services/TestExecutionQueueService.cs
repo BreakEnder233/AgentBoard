@@ -37,7 +37,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     private readonly ITestQueueStateRepository? _stateRepository;
     private readonly TestDurationStatsService? _durationStats;
     private readonly TestProfilerService? _testProfiler;
-    private IVcsWorkspaceProvider? _vcsProvider;
+    private volatile IVcsWorkspaceProvider? _vcsProvider;
     private volatile Action<long, string, string>? _workflowTestCancelHandler;
     private readonly Lock _syncRoot = new();
     private readonly List<TestQueueEntry> _queued = [];
@@ -2670,20 +2670,13 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         }
 
         IReadOnlyList<string> approvedExcludedExemptions = _boardService.Governance?.GetEvidenceBackedTestRepairApprovedPaths(task.Id) ?? [];
-        VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcsProvider && approvedExcludedExemptions.Count > 0
-            ? await gitVcsProvider.PrepareCandidateAsync(
-                task,
-                commitSummary: null,
-                task.AllowedScopes,
-                task.ExcludedScopes,
-                approvedExcludedExemptions,
-                cancellationToken).ConfigureAwait(false)
-            : await _vcsProvider.PrepareCandidateAsync(
-                task,
-                commitSummary: null,
-                task.AllowedScopes,
-                task.ExcludedScopes,
-                cancellationToken).ConfigureAwait(false);
+        VcsPrepareCandidateResult prepResult = await _vcsProvider.PrepareCandidateAsync(
+            task,
+            commitSummary: null,
+            task.AllowedScopes,
+            task.ExcludedScopes,
+            approvedExcludedExemptions,
+            cancellationToken).ConfigureAwait(false);
         if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
         {
             _boardService.AppendTaskNotice(task.Id, prepResult.Notice);

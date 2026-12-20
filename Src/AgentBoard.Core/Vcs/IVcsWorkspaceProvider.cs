@@ -27,6 +27,14 @@ public interface IVcsWorkspaceProvider
         IReadOnlyList<string>? excludedScopes,
         CancellationToken cancellationToken)
         => Task.FromResult(VcsPrepareCandidateResult.NoOp);
+    Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        IReadOnlyList<string>? approvedExcludedExemptions,
+        CancellationToken cancellationToken)
+        => PrepareCandidateAsync(task, commitSummary, allowedScopes, excludedScopes, cancellationToken);
     Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken);
     Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken);
     Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)

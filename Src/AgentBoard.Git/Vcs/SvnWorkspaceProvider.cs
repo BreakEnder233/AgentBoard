@@ -22,7 +22,7 @@ namespace AgentBoard.Git.Vcs;
 /// 小/中仓库沿用 <see cref="DirectorySnapshotWorkspaceProvider"/> + `svn export` 全量隔离；
 /// 超大仓库自动切换为「原地受影响文件备份」模式（跳过 `svn export`，串行执行与测试，预备份既改脏文件与批准范围文件，取消时自动还原/`svn revert`）。
 /// </summary>
-public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
+public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider, IDisposable
 {
     private static readonly TimeSpan ProbeCacheTtl = TimeSpan.FromSeconds(30);
 
@@ -31,12 +31,10 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
     private readonly DirectorySnapshotWorkspaceProvider _snapshotEngine;
     private readonly ILogger<SvnWorkspaceProvider> _logger;
     private readonly Lock _probeLock = new();
-    private readonly Lock _inPlaceLock = new();
-    private readonly ConcurrentDictionary<long, ConcurrentDictionary<string, byte>> _watchedDirtyPaths = new();
-    private readonly ConcurrentDictionary<long, FileSystemWatcher> _watchers = new();
+    private readonly InPlaceLeaseLockStore _leaseLockStore;
+    private readonly InPlaceFileWatcherRegistry _watcherRegistry = new();
     private WorkspaceSizeProbeResult? _cachedProbe;
     private DateTimeOffset _cachedProbeAtUtc;
-    private long? _activeInPlaceTaskId;
 
     public SvnWorkspaceProvider(
         BoardProjectConfig config,
@@ -47,6 +45,13 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         _processRunner = processRunner;
         _logger = logger ?? NullLogger<SvnWorkspaceProvider>.Instance;
         _snapshotEngine = new DirectorySnapshotWorkspaceProvider(config, VcsCapabilities.SvnDefault);
+        _leaseLockStore = new InPlaceLeaseLockStore(config, "active-svn-inplace.json");
+    }
+
+    public void Dispose()
+    {
+        _watcherRegistry.Dispose();
+        _snapshotEngine.Dispose();
     }
 
     public VcsCapabilities Capabilities
@@ -189,7 +194,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is not null)
         {
-            StopInPlaceFileSystemWatcher(task.Id);
+            _watcherRegistry.Stop(task.Id, clearDirtyPaths: false);
             if (!inPlaceManifest.IsDelivered && !inPlaceManifest.IsRolledBack && task.Status != Enum_TaskStatus.Done)
             {
                 await RollbackInPlaceAsync(task, inPlaceManifest, cancellationToken).ConfigureAwait(false);
@@ -197,7 +202,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
                 SaveInPlaceManifest(task.Id, inPlaceManifest);
             }
 
-            _watchedDirtyPaths.TryRemove(task.Id, out _);
+            _watcherRegistry.ClearDirtyPaths(task.Id);
             CleanBackupFoldersSafe(inPlaceManifest);
             ReleaseInPlaceLock(task.Id);
             return;
@@ -224,7 +229,52 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         IReadOnlyList<string>? allowedScopes,
         IReadOnlyList<string>? excludedScopes,
         CancellationToken cancellationToken)
-        => Task.FromResult(VcsPrepareCandidateResult.NoOp);
+        => PrepareCandidateAsync(task, commitSummary, allowedScopes, excludedScopes, approvedExcludedExemptions: null, cancellationToken);
+
+    public async Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        IReadOnlyList<string>? approvedExcludedExemptions,
+        CancellationToken cancellationToken)
+    {
+        if (!_config.AutoStageInScopeChangesOnVerifyOrSubmit ||
+            task is null ||
+            string.IsNullOrWhiteSpace(task.WorktreePath) ||
+            !Directory.Exists(task.WorktreePath))
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is null)
+        {
+            return await _snapshotEngine.PrepareCandidateAsync(
+                task,
+                commitSummary,
+                allowedScopes,
+                excludedScopes,
+                approvedExcludedExemptions,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        IReadOnlySet<string>? changedPaths = await ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
+        if (changedPaths is null || changedPaths.Count == 0)
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        VcsPrepareCandidateScopeValidator.ThrowIfBlocked(
+            task,
+            changedPaths,
+            allowedScopes,
+            excludedScopes,
+            approvedExcludedExemptions,
+            _config,
+            "候选预处理");
+        return VcsPrepareCandidateResult.NoOp;
+    }
 
     public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken)
     {
@@ -308,10 +358,10 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         string svnTarget = normalized.Contains('@') ? $"{normalized}@" : normalized;
-        CommandExecutionResult? catRes = await RunSvnSafeAsync(["cat", "-r", "BASE", svnTarget], cancellationToken).ConfigureAwait(false);
+        RawCommandExecutionResult? catRes = await RunSvnRawBytesSafeAsync(["cat", "-r", "BASE", svnTarget], cancellationToken).ConfigureAwait(false);
         if (catRes is { Succeeded: true })
         {
-            return Encoding.UTF8.GetBytes(catRes.StandardOutput);
+            return catRes.StandardOutputBytes;
         }
 
         return null;
@@ -328,23 +378,12 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
         if (inPlaceManifest is not null)
         {
-            if (inPlaceManifest.IsDelivered || inPlaceManifest.IsRolledBack)
+            if (!_leaseLockStore.HasActiveLease(task.Id, ResolveInPlaceManifestState))
             {
                 return Task.FromResult(false);
             }
 
-            lock (_inPlaceLock)
-            {
-                bool holdsLock = _activeInPlaceTaskId == task.Id ||
-                    (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId == task.Id);
-                if (!holdsLock)
-                {
-                    return Task.FromResult(false);
-                }
-
-                _activeInPlaceTaskId = task.Id;
-                return Task.FromResult(RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
-            }
+            return Task.FromResult(RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
         }
 
         if (RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot))
@@ -413,8 +452,33 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         return await ApplySvnMetadataAndOptionalCommitAsync(task, applyResult, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken)
-        => _snapshotEngine.VerifyCleanAsync(task, cancellationToken);
+    public async Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        bool isInPlace = inPlaceManifest is not null ||
+            Capabilities.EffectiveIsolationMode == Enum_WorkspaceIsolationMode.InPlaceBackup ||
+            (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
+             RepositorySizeProber.IsSameOrAncestorPath(task.WorktreePath, _config.RepositoryRoot));
+        if (!isInPlace)
+        {
+            return await _snapshotEngine.VerifyCleanAsync(task, cancellationToken).ConfigureAwait(false);
+        }
+
+        CommandExecutionResult? statusRes = await RunSvnSafeAsync(["status"], cancellationToken).ConfigureAwait(false);
+        if (statusRes is null || !statusRes.Succeeded)
+        {
+            return false;
+        }
+
+        string repoRoot = Path.GetFullPath(_config.RepositoryRoot);
+        ScopePathMatcher.ScopeRuleSet ignoreRules = RepositorySizeProber.BuildEffectiveIgnoreRules(_config);
+        if (!TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> entries))
+        {
+            return false;
+        }
+
+        return entries.Count == 0;
+    }
 
     private async Task<VcsWorkspaceLease> IsolateInPlaceBackupAsync(
         TaskItem task,
@@ -542,7 +606,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
                 FullStatIndexBuilt = fullStatIndexBuilt
             };
             SaveInPlaceManifest(task.Id, manifest);
-            StartInPlaceFileSystemWatcher(task.Id, repoRoot, ignoreRules);
+            _watcherRegistry.Start(task.Id, repoRoot, ignoreRules);
 
             double totalMs = Stopwatch.GetElapsedTime(totalStart).TotalMilliseconds;
             _logger.LogInformation(
@@ -573,8 +637,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         }
         catch
         {
-            StopInPlaceFileSystemWatcher(task.Id);
-            _watchedDirtyPaths.TryRemove(task.Id, out _);
+            _watcherRegistry.Stop(task.Id, clearDirtyPaths: true);
             ReleaseInPlaceLock(task.Id);
             throw;
         }
@@ -603,7 +666,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         ScopePathMatcher.ScopeRuleSet existingScopeRules = ScopePathMatcher.Compile(manifest.ScopedRoots);
         bool modified = false;
 
-        _watchedDirtyPaths.TryGetValue(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
+        _watcherRegistry.TryGetDirtyPaths(taskId, out ConcurrentDictionary<string, byte>? watchedDirty);
 
         bool IsUnchangedSinceIsolationStart(string relPath)
         {
@@ -1063,8 +1126,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         VcsApplyResult finalResult = await ApplySvnMetadataAndOptionalCommitAsync(task, preSvnResult, cancellationToken).ConfigureAwait(false);
         if (finalResult.Succeeded)
         {
-            StopInPlaceFileSystemWatcher(task.Id);
-            _watchedDirtyPaths.TryRemove(task.Id, out _);
+            _watcherRegistry.Stop(task.Id, clearDirtyPaths: true);
             manifest.IsDelivered = true;
             SaveInPlaceManifest(task.Id, manifest);
             CleanBackupFoldersSafe(manifest);
@@ -1072,74 +1134,6 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         return finalResult;
-    }
-
-    private void StartInPlaceFileSystemWatcher(long taskId, string repoRoot, ScopePathMatcher.ScopeRuleSet ignoreRules)
-    {
-        StopInPlaceFileSystemWatcher(taskId);
-        ConcurrentDictionary<string, byte> dirtySet = _watchedDirtyPaths.GetOrAdd(
-            taskId,
-            _ => new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
-        dirtySet.Clear();
-
-        try
-        {
-            FileSystemWatcher watcher = new(repoRoot)
-            {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
-            };
-
-            void RecordPath(string fullPath)
-            {
-                try
-                {
-                    if (Directory.Exists(fullPath))
-                    {
-                        return;
-                    }
-
-                    string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(repoRoot, fullPath), allowTrailingSlash: false);
-                    if (!string.IsNullOrWhiteSpace(rel) &&
-                        !string.Equals(rel, ".", StringComparison.Ordinal) &&
-                        !string.Equals(rel, "..", StringComparison.Ordinal) &&
-                        !rel.StartsWith("../", StringComparison.Ordinal) &&
-                        !ignoreRules.IsMatch(rel))
-                    {
-                        dirtySet[rel] = 0;
-                    }
-                }
-                catch { }
-            }
-
-            watcher.Created += (_, e) => RecordPath(e.FullPath);
-            watcher.Changed += (_, e) => RecordPath(e.FullPath);
-            watcher.Deleted += (_, e) => RecordPath(e.FullPath);
-            watcher.Renamed += (_, e) =>
-            {
-                RecordPath(e.OldFullPath);
-                RecordPath(e.FullPath);
-            };
-            watcher.EnableRaisingEvents = true;
-            _watchers[taskId] = watcher;
-        }
-        catch
-        {
-            // 某些虚拟文件系统/句柄上限不支持 FileSystemWatcher 时安全降级至时间戳兜底。
-        }
-    }
-
-    private void StopInPlaceFileSystemWatcher(long taskId)
-    {
-        if (_watchers.TryRemove(taskId, out FileSystemWatcher? watcher))
-        {
-            try
-            {
-                watcher.EnableRaisingEvents = false;
-                watcher.Dispose();
-            }
-            catch { }
-        }
     }
 
     private async Task<VcsApplyResult> ApplySvnMetadataAndOptionalCommitAsync(
@@ -1456,15 +1450,13 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
 
         lock (_probeLock)
         {
-            if (_activeInPlaceTaskId.HasValue && _cachedProbe?.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
+            if (_leaseLockStore.HasInMemoryActiveTask && _cachedProbe?.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
             {
                 return _cachedProbe;
             }
 
-            if (TryReadActiveInPlaceHolder(out long diskHolderId) &&
-                TryLoadInPlaceManifest(diskHolderId) is { IsDelivered: false, IsRolledBack: false })
+            if (_leaseLockStore.TryGetActiveHolder(ResolveInPlaceManifestState, out long diskHolderId))
             {
-                _activeInPlaceTaskId = diskHolderId;
                 _cachedProbe ??= new WorkspaceSizeProbeResult(
                     Enum_WorkspaceIsolationMode.InPlaceBackup,
                     ExceededLimit: true,
@@ -1512,89 +1504,28 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         return Path.Combine(GetInPlaceTaskDir(taskId), "svn-inplace.json");
     }
 
-    private string GetActiveInPlaceMarkerPath()
+    private InPlaceManifestState ResolveInPlaceManifestState(long taskId)
     {
-        string dir = Path.Combine(_config.ResolveDataDirectoryPath(), "vcs-snapshots");
-        Directory.CreateDirectory(dir);
-        return Path.Combine(dir, "active-svn-inplace.json");
-    }
-
-    private bool TryReadActiveInPlaceHolder(out long taskId)
-    {
-        taskId = 0;
-        string markerPath = GetActiveInPlaceMarkerPath();
-        if (!File.Exists(markerPath))
+        SvnInPlaceManifest? manifest = TryLoadInPlaceManifest(taskId);
+        if (manifest is null)
         {
-            return false;
+            return InPlaceManifestState.Missing;
         }
 
-        try
-        {
-            ActiveSvnMarker? marker = JsonSerializer.Deserialize<ActiveSvnMarker>(
-                File.ReadAllText(markerPath),
-                BoardJsonOptions.McpCompact);
-            if (marker is not null && marker.TaskId > 0)
-            {
-                taskId = marker.TaskId;
-                return true;
-            }
-        }
-        catch { }
-
-        return false;
+        return manifest is { IsDelivered: false, IsRolledBack: false }
+            ? InPlaceManifestState.Active
+            : InPlaceManifestState.Released;
     }
 
     private void EnsureAndAcquireInPlaceLock(long taskId)
     {
-        lock (_inPlaceLock)
-        {
-            if (_activeInPlaceTaskId.HasValue && _activeInPlaceTaskId.Value != taskId)
-            {
-                SvnInPlaceManifest? holder = TryLoadInPlaceManifest(_activeInPlaceTaskId.Value);
-                if (holder is { IsDelivered: false, IsRolledBack: false })
-                {
-                    throw new InvalidOperationException(
-                        $"当前 SVN 仓库处于原地受影响文件备份模式（串行执行），工单 #{_activeInPlaceTaskId.Value} 正在占用主工作区。");
-                }
-            }
-
-            if (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId != taskId)
-            {
-                SvnInPlaceManifest? holder = TryLoadInPlaceManifest(diskHolderId);
-                if (holder is { IsDelivered: false, IsRolledBack: false })
-                {
-                    throw new InvalidOperationException(
-                        $"当前 SVN 仓库处于原地受影响文件备份模式（串行执行），工单 #{diskHolderId} 正在占用主工作区。");
-                }
-            }
-
-            _activeInPlaceTaskId = taskId;
-            string markerPath = GetActiveInPlaceMarkerPath();
-            string tmp = $"{markerPath}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(new ActiveSvnMarker(taskId, DateTimeOffset.UtcNow), BoardJsonOptions.McpCompact));
-            File.Move(tmp, markerPath, overwrite: true);
-        }
+        _leaseLockStore.Acquire(
+            taskId,
+            ResolveInPlaceManifestState,
+            holderId => $"当前 SVN 仓库处于原地受影响文件备份模式（串行执行），工单 #{holderId} 正在占用主工作区。");
     }
 
-    private void ReleaseInPlaceLock(long taskId)
-    {
-        lock (_inPlaceLock)
-        {
-            if (_activeInPlaceTaskId == taskId)
-            {
-                _activeInPlaceTaskId = null;
-            }
-
-            if (TryReadActiveInPlaceHolder(out long diskHolderId) && diskHolderId == taskId)
-            {
-                try
-                {
-                    File.Delete(GetActiveInPlaceMarkerPath());
-                }
-                catch { }
-            }
-        }
-    }
+    private void ReleaseInPlaceLock(long taskId) => _leaseLockStore.Release(taskId);
 
     private SvnInPlaceManifest? TryLoadInPlaceManifest(long taskId)
     {
@@ -1625,10 +1556,9 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
 
     private void SaveInPlaceManifest(long taskId, SvnInPlaceManifest manifest)
     {
-        string path = GetInPlaceManifestPath(taskId);
-        string tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
-        File.Move(tmp, path, overwrite: true);
+        InPlaceLeaseLockStore.WriteTextAtomic(
+            GetInPlaceManifestPath(taskId),
+            JsonSerializer.Serialize(manifest, BoardJsonOptions.McpCompact));
     }
 
     private static bool TryParseSvnStatusOutput(
@@ -2260,11 +2190,66 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         }
     }
 
+    private async Task<RawCommandExecutionResult?> RunSvnRawBytesSafeAsync(IReadOnlyList<string> args, CancellationToken cancellationToken)
+    {
+        TimeSpan timeout = ResolveSvnCommandTimeout();
+        long startTimestamp = Stopwatch.GetTimestamp();
+        try
+        {
+            RawCommandExecutionResult result = await _processRunner.RunRawBytesAsync(
+                GitConsts.SVN_EXECUTABLE,
+                args,
+                _config.RepositoryRoot,
+                timeout,
+                cancellationToken).ConfigureAwait(false);
+
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            if (result.TimedOut)
+            {
+                _logger.LogWarning(
+                    "SVN 原始字节命令执行超时（>{TimeoutSeconds:F0}s，耗时 {ElapsedMs:F0}ms）：svn {Args}；stderr={StdErr}",
+                    timeout.TotalSeconds,
+                    elapsedMs,
+                    FormatSvnArgsForLog(args),
+                    TruncateForLog(result.StandardError));
+            }
+            else if (!result.Succeeded)
+            {
+                _logger.LogWarning(
+                    "SVN 原始字节命令执行失败（exit={ExitCode}，耗时 {ElapsedMs:F0}ms）：svn {Args}；stderr={StdErr}",
+                    result.ExitCode,
+                    elapsedMs,
+                    FormatSvnArgsForLog(args),
+                    TruncateForLog(result.StandardError));
+            }
+
+            return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            _logger.LogWarning(
+                "SVN 原始字节命令被取消（耗时 {ElapsedMs:F0}ms）：svn {Args}",
+                elapsedMs,
+                FormatSvnArgsForLog(args));
+            throw;
+        }
+        catch (Exception ex)
+        {
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            _logger.LogWarning(
+                ex,
+                "SVN 原始字节命令执行异常（耗时 {ElapsedMs:F0}ms）：svn {Args}",
+                elapsedMs,
+                FormatSvnArgsForLog(args));
+            return null;
+        }
+    }
+
     [GeneratedRegex(@"^(?:Revision|版本):\s*(?<rev>\d+)", RegexOptions.Multiline | RegexOptions.IgnoreCase)]
     private static partial Regex RevisionRegex();
 
     private sealed record SvnStatusEntry(char StatusChar, string RelativePath);
-    private sealed record ActiveSvnMarker(long TaskId, DateTimeOffset CreatedAtUtc);
 
     public sealed class SvnInPlaceManifest
     {
