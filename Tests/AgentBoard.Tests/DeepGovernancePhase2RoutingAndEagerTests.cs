@@ -717,14 +717,25 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         Assert.Equal("worker", queryDict["profile"]);
         Assert.Equal(chineseWorkspace, queryDict["cwd"]);
 
-        // 2) RFC 8089 file://localhost/... 归一化不得误解析为 UNC \\localhost\...
+        // 2) RFC 8089 file://localhost/... 归一化不得误解析为 UNC \\localhost\...，同时保留 127.0.0.1 UNC 语义
         if (OperatingSystem.IsWindows())
         {
             string? normalizedLocalhost = McpStdioBridge.TryNormalizeFileRootUri("file://localhost/D:/My%20Repo/Sub");
             Assert.NotNull(normalizedLocalhost);
             Assert.False(normalizedLocalhost!.StartsWith(@"\\localhost", StringComparison.OrdinalIgnoreCase));
             Assert.Equal(Path.GetFullPath(@"D:\My Repo\Sub"), normalizedLocalhost);
+
+            string? normalizedLoopbackUnc = McpStdioBridge.TryNormalizeFileRootUri("file://127.0.0.1/share/Repo");
+            Assert.Equal(@"\\127.0.0.1\share\Repo", normalizedLoopbackUnc);
         }
+
+        // 2.5) 验证 roots/list 单锁状态机绝不丢通知（无 lost-wakeup）
+        McpBridgeSessionState lockState = new();
+        Assert.True(lockState.TryBeginOrQueueRootsDiscovery());
+        Assert.False(lockState.TryBeginOrQueueRootsDiscovery()); // in-flight 期间收到刷新 -> 登记 pending
+        Assert.False(lockState.TryFinishOrContinueRootsDiscovery(cancelled: false)); // 消费 pending 继续下一轮，仍保持 in-flight
+        Assert.True(lockState.TryFinishOrContinueRootsDiscovery(cancelled: false)); // 无 pending 才原子退出 in-flight
+        Assert.True(lockState.TryBeginOrQueueRootsDiscovery()); // 退出后可再次进入
 
         // 3) 超时后的迟到 roots/list 响应直接吸收并更新 ResolvedRootCwd（绝不转发到后端 /mcp），且支持 notifications/roots/list_changed 刷新
         string lateWorkspace = Path.Combine(_tempRoot, "late-ws");
@@ -824,6 +835,7 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             """{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"board_workflow_run","arguments":{"action":"start","workflowId":"repo:foo"}}}""",
             """{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"get","workflowId":"repo:foo"}}}""",
             """{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"simulate","carrier":"task_bound","workflowId":"builtin:feature"}}}""",
+            """{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"simulate","workflowId":"builtin:feature"}}}""",
             """{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"analytics"}}}"""
         ];
         foreach (string req in blockedCalls)
@@ -832,11 +844,12 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             Assert.Contains(McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE, res.ResponseJson ?? string.Empty);
         }
 
-        // 全局无仓工作流列表与 session_local 统计仍放行
+        // 全局无仓工作流列表与 session_local 统计/演练仍放行
         string[] allowedGlobalCalls =
         [
             """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"list","layer":"global"}}}""",
-            """{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"analytics","carrier":"session_local"}}}"""
+            """{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"analytics","carrier":"session_local"}}}""",
+            """{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"simulate","carrier":"session_local","workflowId":"builtin:feature"}}}"""
         ];
         foreach (string req in allowedGlobalCalls)
         {

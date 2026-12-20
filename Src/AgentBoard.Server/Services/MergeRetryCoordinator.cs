@@ -288,9 +288,11 @@ public sealed class MergeRetryCoordinator
                 !string.Equals(postLaunchDetail.Task.SessionId, updated.SessionId, StringComparison.Ordinal))
             {
                 _logger.LogWarning(
-                    "工单 #{TaskId} 在拉起修复会话期间状态或绑定会话已变化（Status={Status}），正在尝试中止孤儿修复会话 {SessionId}",
+                    "工单 #{TaskId} 在拉起修复会话期间状态或绑定会话已变化（Status={Status}, ExpectedSessionId={ExpectedSessionId}, CurrentSessionId={CurrentSessionId}），正在尝试中止孤儿修复会话 {SessionId}",
                     updated.Id,
                     postLaunchDetail?.Task.Status.ToString() ?? "Missing",
+                    updated.SessionId ?? "<none>",
+                    postLaunchDetail?.Task.SessionId ?? "<none>",
                     launch.SessionId);
                 try
                 {

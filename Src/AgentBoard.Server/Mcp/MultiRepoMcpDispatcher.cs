@@ -1093,9 +1093,14 @@ public sealed class MultiRepoMcpDispatcher
             return true;
         }
 
-        // analytics 省略 carrier 或传 "all" 时会读取当前激活仓库的 task_bound 运行记录，未登记 cwd 下必须拦截防跨仓漂移。
+        // analytics 省略 carrier 或传 "all"，以及 simulate 省略 carrier 时，若存在激活仓库都会默认绑定激活仓库，未登记 cwd 下必须拦截防跨仓漂移。
         if (action == "analytics" &&
             (string.IsNullOrWhiteSpace(carrier) || carrier == "all"))
+        {
+            return true;
+        }
+
+        if (action == "simulate" && string.IsNullOrWhiteSpace(carrier))
         {
             return true;
         }

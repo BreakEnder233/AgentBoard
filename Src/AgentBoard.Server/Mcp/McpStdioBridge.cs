@@ -26,8 +26,8 @@ public sealed class McpBridgeSessionState
     private Task? _pendingRootsDiscoveryTask;
     private int _clientSupportsRoots;
     private int _rootsDiscoveryAttempted;
-    private int _rootsDiscoveryInFlight;
-    private int _rootsRefreshPending;
+    private bool _rootsDiscoveryInFlight;
+    private bool _rootsRefreshPending;
     private long _rootsRequestSeq;
     private long _latestAppliedRootsSeq;
     private readonly object _rootsSync = new();
@@ -72,24 +72,42 @@ public sealed class McpBridgeSessionState
         return Interlocked.CompareExchange(ref _rootsDiscoveryAttempted, 1, 0) == 0;
     }
 
-    public bool TryEnterRootsDiscoveryInFlight()
+    /// <summary>
+    /// 原子进入 roots/list 探查或在已有探查进行中时登记待补发标志（同锁保护，消除 lost-wakeup 竞态）。
+    /// </summary>
+    public bool TryBeginOrQueueRootsDiscovery()
     {
-        return Interlocked.CompareExchange(ref _rootsDiscoveryInFlight, 1, 0) == 0;
+        lock (_rootsSync)
+        {
+            if (_rootsDiscoveryInFlight)
+            {
+                _rootsRefreshPending = true;
+                return false;
+            }
+
+            _rootsDiscoveryInFlight = true;
+            _rootsRefreshPending = false;
+            return true;
+        }
     }
 
-    public void ExitRootsDiscoveryInFlight()
+    /// <summary>
+    /// 原子检查是否需要继续补发一轮 roots/list；若无需补发则在同一锁内退出 in-flight 状态，返回 true 表示可安全退出循环。
+    /// </summary>
+    public bool TryFinishOrContinueRootsDiscovery(bool cancelled)
     {
-        Volatile.Write(ref _rootsDiscoveryInFlight, 0);
-    }
+        lock (_rootsSync)
+        {
+            if (!cancelled && _rootsRefreshPending)
+            {
+                _rootsRefreshPending = false;
+                return false;
+            }
 
-    public void RequestRootsRefreshPending()
-    {
-        Volatile.Write(ref _rootsRefreshPending, 1);
-    }
-
-    public bool TryConsumeRootsRefreshPending()
-    {
-        return Interlocked.Exchange(ref _rootsRefreshPending, 0) == 1;
+            _rootsDiscoveryInFlight = false;
+            _rootsRefreshPending = false;
+            return true;
+        }
     }
 
     public long NextRootsRequestSeq()
@@ -102,7 +120,7 @@ public sealed class McpBridgeSessionState
         Volatile.Write(ref _pendingRootsDiscoveryTask, task);
     }
 
-    public void SetResolvedRootCwd(string? rootCwd, long requestSeq = long.MaxValue)
+    public void SetResolvedRootCwd(string? rootCwd, long requestSeq)
     {
         if (string.IsNullOrWhiteSpace(rootCwd))
         {
@@ -589,17 +607,9 @@ public static class McpStdioBridge
         ref int taskSeq,
         CancellationToken cancellationToken)
     {
-        if (!sessionState.TryEnterRootsDiscoveryInFlight())
+        if (!sessionState.TryBeginOrQueueRootsDiscovery())
         {
-            // 若上一轮 roots/list 正在进行中，记下待刷新标志，待本轮结束后自动补发一轮，杜绝丢通知竞态。
-            sessionState.RequestRootsRefreshPending();
-            if (!sessionState.TryEnterRootsDiscoveryInFlight())
-            {
-                return;
-            }
-
-            // 刚好在 RequestRootsRefreshPending 之后抢到锁，消耗掉刚才的待刷新标记避免冗余双发。
-            sessionState.TryConsumeRootsRefreshPending();
+            return;
         }
 
         Task discoveryTask = DiscoverPrimaryRootAsync(
@@ -746,15 +756,15 @@ public static class McpStdioBridge
                     pendingClientRequests.TryRemove(requestId, out _);
                 }
 
-                if (!sessionState.TryConsumeRootsRefreshPending())
+                if (sessionState.TryFinishOrContinueRootsDiscovery(cancellationToken.IsCancellationRequested))
                 {
-                    break;
+                    return;
                 }
             }
         }
         finally
         {
-            sessionState.ExitRootsDiscoveryInFlight();
+            sessionState.TryFinishOrContinueRootsDiscovery(cancelled: true);
         }
     }
 
