@@ -25,12 +25,23 @@ internal static class McpJsonArgReader
 
     public static long RequireLong(JsonElement element, string propertyName)
     {
+        return RequireLong(element, propertyName, fallbackValue: null);
+    }
+
+    public static long RequireLong(JsonElement element, string propertyName, long? fallbackValue)
+    {
         long? value = GetLong(element, propertyName);
-        if (!value.HasValue)
+        if (value.HasValue)
         {
-            throw new ArgumentException($"缺少必填整数参数：{propertyName}");
+            return value.Value;
         }
-        return value.Value;
+
+        if (fallbackValue.HasValue && fallbackValue.Value > 0)
+        {
+            return fallbackValue.Value;
+        }
+
+        throw new ArgumentException($"缺少必填整数参数：{propertyName}（当前会话未自动绑定工单，请显式传入 {propertyName}）。");
     }
 
     public static long? GetLong(JsonElement element, string propertyName)

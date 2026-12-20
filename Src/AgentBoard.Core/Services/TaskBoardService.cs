@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
@@ -22,6 +23,7 @@ public sealed class TaskBoardService
     private readonly TaskGovernanceService? _governanceService;
     private volatile IWorkflowRuntimeStateProbe? _workflowStateProbe;
     private volatile RepoKnowledgeService? _knowledgeService;
+    private readonly ConcurrentDictionary<long, bool> _taskSessionReadOnlyState = new();
     private readonly Lock _mutationLock = new();
 
     public TaskBoardService(
@@ -206,7 +208,12 @@ public sealed class TaskBoardService
     {
         if (!statusFilter.HasValue)
         {
-            return _repository.GetAllTasks();
+            IReadOnlyList<TaskItem> all = _repository.GetAllTasks();
+            foreach (TaskItem item in all)
+            {
+                HydrateSessionReadOnlyFlag(item, events: null);
+            }
+            return all;
         }
 
         return ListTasks(new TaskFilterQuery { Status = statusFilter.Value });
@@ -215,10 +222,22 @@ public sealed class TaskBoardService
     public IReadOnlyList<TaskItem> ListTasks(TaskFilterQuery? filter)
     {
         IReadOnlyList<TaskItem> tasks = _repository.GetAllTasks();
+        foreach (TaskItem item in tasks)
+        {
+            HydrateSessionReadOnlyFlag(item, events: null);
+        }
         return TaskFilterMatcher.Apply(tasks, filter, _tagService);
     }
 
-    public TaskItem? GetTask(long taskId) => _repository.GetTask(taskId);
+    public TaskItem? GetTask(long taskId)
+    {
+        TaskItem? task = _repository.GetTask(taskId);
+        if (task is not null)
+        {
+            HydrateSessionReadOnlyFlag(task, events: null, allowEventFallback: true);
+        }
+        return task;
+    }
 
     public TaskDetailSnapshot? GetTaskDetail(long taskId)
     {
@@ -291,6 +310,7 @@ public sealed class TaskBoardService
         string storageDirPath = _storageService.GetTaskStorageDir(taskId, createIfMissing: false);
         IReadOnlyList<TaskStorageFileInfo> workspaceFiles = _storageService.ListTaskFiles(taskId, target);
         int unreadCount = messages.Count(m => m.ReadAtUtc is null);
+        HydrateSessionReadOnlyFlag(target, events, allowEventFallback: true);
 
         return new TaskDetailSnapshot
         {
@@ -1978,7 +1998,8 @@ public sealed class TaskBoardService
         string? worktreePath,
         string? adapterName = null,
         string? model = null,
-        string? stepId = null)
+        string? stepId = null,
+        bool sessionLaunchedReadOnly = false)
     {
         TaskItem updated;
         lock (_mutationLock)
@@ -1997,8 +2018,10 @@ public sealed class TaskBoardService
                     adapterName,
                     model,
                     stepId,
-                    now);
+                    now,
+                    sessionLaunchedReadOnly);
             });
+            _taskSessionReadOnlyState[task.Id] = sessionLaunchedReadOnly;
             updated = task;
         }
 
@@ -2016,7 +2039,8 @@ public sealed class TaskBoardService
         string? adapterName = null,
         string? model = null,
         string? stepId = null,
-        DateTimeOffset? nowUtc = null)
+        DateTimeOffset? nowUtc = null,
+        bool sessionLaunchedReadOnly = false)
     {
         DateTimeOffset now = nowUtc ?? DateTimeOffset.UtcNow;
         RecordAssociatedSession(task, task.SessionId);
@@ -2027,6 +2051,7 @@ public sealed class TaskBoardService
 
         task.SessionId = sessionId;
         task.SessionTitle = sessionTitle;
+        task.SessionLaunchedReadOnly = sessionLaunchedReadOnly;
         RecordAssociatedSession(task, sessionId);
         UpsertSessionRecord(
             task,
@@ -2051,7 +2076,39 @@ public sealed class TaskBoardService
             task.Id,
             Enum_EventKind.SessionStarted,
             $"已拉起会话：{sessionTitle}",
-            $"SessionId={sessionId}; Worktree={worktreePath ?? "(未分配)"}");
+            $"SessionId={sessionId}; Worktree={worktreePath ?? "(未分配)"}; ReadOnly={(sessionLaunchedReadOnly ? "true" : "false")}");
+    }
+
+    private void HydrateSessionReadOnlyFlag(TaskItem task, IReadOnlyList<TaskEvent>? events, bool allowEventFallback = false)
+    {
+        if (_taskSessionReadOnlyState.TryGetValue(task.Id, out bool cached))
+        {
+            task.SessionLaunchedReadOnly = cached;
+            return;
+        }
+
+        if (!allowEventFallback || string.IsNullOrWhiteSpace(task.SessionId))
+        {
+            return;
+        }
+
+        IReadOnlyList<TaskEvent> candidateEvents = events ?? _repository.GetTaskEvents(task.Id, BoardCoreConsts.DEFAULT_EVENT_LIMIT);
+        for (int i = candidateEvents.Count - 1; i >= 0; i--)
+        {
+            TaskEvent ev = candidateEvents[i];
+            if (ev.Kind != Enum_EventKind.SessionStarted || string.IsNullOrWhiteSpace(ev.Detail))
+            {
+                continue;
+            }
+
+            if (ev.Detail.Contains($"SessionId={task.SessionId}", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isReadOnly = ev.Detail.Contains("ReadOnly=true", StringComparison.OrdinalIgnoreCase);
+                _taskSessionReadOnlyState[task.Id] = isReadOnly;
+                task.SessionLaunchedReadOnly = isReadOnly;
+                return;
+            }
+        }
     }
 
     public TaskItem MarkPlanSubmitted(

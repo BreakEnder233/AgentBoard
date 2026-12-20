@@ -14,13 +14,15 @@ public sealed record McpSessionState(
     string? DefaultRepoId = null,
     string? BoundAdapterSessionId = null,
     string? ClientCwd = null,
-    string? ToolProfile = null);
+    string? ToolProfile = null,
+    long? DefaultTaskId = null);
 
 public sealed record McpRequestContext(
     string? RepoId = null,
     string? AdapterSessionId = null,
     string? ClientCwd = null,
-    string? ToolProfile = null);
+    string? ToolProfile = null,
+    long? TaskId = null);
 
 public sealed record McpJsonRpcHttpResult(
     int StatusCode,
@@ -37,6 +39,7 @@ public sealed class McpSessionStore
 {
     public const string SESSION_HEADER_NAME = "Mcp-Session-Id";
     public const string REPO_HEADER_NAME = "X-AgentBoard-Repo";
+    public const string TASK_HEADER_NAME = "X-AgentBoard-Task";
     public const string ADAPTER_SESSION_HEADER_NAME = "X-AgentBoard-Session";
     public const string CWD_HEADER_NAME = "X-AgentBoard-Cwd";
     public const string TOOL_PROFILE_HEADER_NAME = "X-AgentBoard-Tool-Profile";
@@ -80,12 +83,14 @@ public sealed class McpSessionStore
         string? defaultRepoId = null,
         string? boundAdapterSessionId = null,
         string? clientCwd = null,
-        string? toolProfile = null)
+        string? toolProfile = null,
+        long? defaultTaskId = null)
     {
         DateTimeOffset now = _clock();
         PruneExpired(now);
 
         string sessionId = $"mcp_{Guid.NewGuid():N}";
+        long? normalizedTaskId = defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null;
         McpSessionEntry entry = new(
             sessionId,
             supportsMcpAppUi,
@@ -97,7 +102,8 @@ public sealed class McpSessionStore
             string.IsNullOrWhiteSpace(defaultRepoId) ? null : defaultRepoId.Trim(),
             string.IsNullOrWhiteSpace(boundAdapterSessionId) ? null : boundAdapterSessionId.Trim(),
             string.IsNullOrWhiteSpace(clientCwd) ? null : clientCwd.Trim(),
-            string.IsNullOrWhiteSpace(toolProfile) ? null : toolProfile.Trim());
+            string.IsNullOrWhiteSpace(toolProfile) ? null : toolProfile.Trim(),
+            normalizedTaskId);
 
         _sessions[sessionId] = entry;
         return entry.ToSnapshot();
@@ -281,6 +287,7 @@ public sealed class McpSessionStore
         private readonly string? _boundAdapterSessionId;
         private readonly string? _clientCwd;
         private readonly string? _toolProfile;
+        private readonly long? _defaultTaskId;
         private DateTimeOffset _lastAccessedAtUtc;
 
         public McpSessionEntry(
@@ -294,7 +301,8 @@ public sealed class McpSessionStore
             string? defaultRepoId,
             string? boundAdapterSessionId,
             string? clientCwd,
-            string? toolProfile)
+            string? toolProfile,
+            long? defaultTaskId)
         {
             _sessionId = sessionId;
             _supportsMcpAppUi = supportsMcpAppUi;
@@ -307,6 +315,7 @@ public sealed class McpSessionStore
             _boundAdapterSessionId = boundAdapterSessionId;
             _clientCwd = clientCwd;
             _toolProfile = toolProfile;
+            _defaultTaskId = defaultTaskId;
         }
 
         public bool IsExpired(DateTimeOffset now, TimeSpan slidingExpiration)
@@ -339,7 +348,8 @@ public sealed class McpSessionStore
                     _defaultRepoId,
                     _boundAdapterSessionId,
                     _clientCwd,
-                    _toolProfile);
+                    _toolProfile,
+                    _defaultTaskId);
                 return true;
             }
         }
@@ -359,7 +369,8 @@ public sealed class McpSessionStore
                     _defaultRepoId,
                     _boundAdapterSessionId,
                     _clientCwd,
-                    _toolProfile);
+                    _toolProfile,
+                    _defaultTaskId);
             }
         }
     }

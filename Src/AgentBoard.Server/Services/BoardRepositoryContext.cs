@@ -405,6 +405,177 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 按绑定会话 ID 或当前工作目录反查本仓库唯一命中的非终态工单 ID：
+    /// 1) 优先按 sessionId 精确匹配非终态工单（主会话优先，其次关联会话；多工单歧义时不误绑）；
+    /// 2) 其次按 cwd 精确/子路径最长前缀匹配单个非终态工单的独立隔离 WorktreePath
+    ///    （非 InPlaceBackup 或存在多个活跃非终态工单时，主目录 RepositoryRoot 严禁绑定，防止串单）。
+    /// </summary>
+    public long? TryResolveTaskIdBySessionOrWorkspace(string? sessionId, string? cwd)
+    {
+        IReadOnlyList<Core.Models.TaskItem> activeTasks;
+        try
+        {
+            activeTasks = BoardService.ListTasks(new Core.Models.TaskFilterQuery
+            {
+                IncludeArchived = false,
+                FilterTerminalOnly = false
+            });
+        }
+        catch
+        {
+            return null;
+        }
+
+        List<Core.Models.TaskItem> nonTerminalTasks = activeTasks
+            .Where(t => !TaskStateMachine.IsTerminal(t.Status))
+            .ToList();
+        if (nonTerminalTasks.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            string trimmedSession = sessionId.Trim();
+            List<long> primaryMatches = [];
+            List<long> associatedMatches = [];
+
+            foreach (Core.Models.TaskItem task in nonTerminalTasks)
+            {
+                if (string.Equals(task.SessionId, trimmedSession, StringComparison.OrdinalIgnoreCase))
+                {
+                    primaryMatches.Add(task.Id);
+                    continue;
+                }
+
+                bool isAssociated =
+                    task.SessionIds.Any(id => string.Equals(id, trimmedSession, StringComparison.OrdinalIgnoreCase)) ||
+                    task.SessionRecords.Any(r => string.Equals(r.SessionId, trimmedSession, StringComparison.OrdinalIgnoreCase));
+                if (isAssociated)
+                {
+                    associatedMatches.Add(task.Id);
+                }
+            }
+
+            if (primaryMatches.Count == 1)
+            {
+                return primaryMatches[0];
+            }
+
+            if (primaryMatches.Count > 1)
+            {
+                return null;
+            }
+
+            if (associatedMatches.Count == 1)
+            {
+                return associatedMatches[0];
+            }
+
+            if (associatedMatches.Count > 1)
+            {
+                return null;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(cwd))
+        {
+            return null;
+        }
+
+        string normalizedCwd;
+        try
+        {
+            normalizedCwd = UserBoardConfigStore.NormalizeRepositoryPath(cwd.Trim());
+        }
+        catch
+        {
+            return null;
+        }
+
+        string? normalizedRepoRoot = null;
+        if (!string.IsNullOrWhiteSpace(Config.RepositoryRoot))
+        {
+            try
+            {
+                normalizedRepoRoot = UserBoardConfigStore.NormalizeRepositoryPath(Config.RepositoryRoot);
+            }
+            catch
+            {
+                normalizedRepoRoot = null;
+            }
+        }
+
+        bool allowRepoRootInPlaceBinding = VcsProvider.Capabilities.UsesInPlaceWorkspace && nonTerminalTasks.Count == 1;
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        int bestMatchLength = -1;
+        List<long> bestMatchTaskIds = [];
+
+        foreach (Core.Models.TaskItem task in nonTerminalTasks)
+        {
+            if (string.IsNullOrWhiteSpace(task.WorktreePath))
+            {
+                continue;
+            }
+
+            string normalizedWorktree;
+            try
+            {
+                normalizedWorktree = UserBoardConfigStore.NormalizeRepositoryPath(task.WorktreePath.Trim());
+            }
+            catch
+            {
+                continue;
+            }
+
+            bool isMainRepoRoot = !string.IsNullOrWhiteSpace(normalizedRepoRoot) &&
+                UserBoardConfigStore.PathsEqual(normalizedWorktree, normalizedRepoRoot);
+            if (isMainRepoRoot && !allowRepoRootInPlaceBinding)
+            {
+                continue;
+            }
+
+            int matchLength = GetPathPrefixMatchLength(normalizedCwd, normalizedWorktree, comparison);
+            if (matchLength < 0)
+            {
+                continue;
+            }
+
+            if (matchLength > bestMatchLength)
+            {
+                bestMatchLength = matchLength;
+                bestMatchTaskIds.Clear();
+                bestMatchTaskIds.Add(task.Id);
+            }
+            else if (matchLength == bestMatchLength)
+            {
+                bestMatchTaskIds.Add(task.Id);
+            }
+        }
+
+        return bestMatchTaskIds.Count == 1 ? bestMatchTaskIds[0] : null;
+    }
+
+    private static int GetPathPrefixMatchLength(string normalizedCandidate, string normalizedRoot, StringComparison comparison)
+    {
+        if (UserBoardConfigStore.PathsEqual(normalizedRoot, normalizedCandidate))
+        {
+            return normalizedRoot.Length;
+        }
+
+        string rootPrefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar) || normalizedRoot.EndsWith(Path.AltDirectorySeparatorChar)
+            ? normalizedRoot
+            : normalizedRoot + Path.DirectorySeparatorChar;
+
+        return normalizedCandidate.StartsWith(rootPrefix, comparison)
+            ? normalizedRoot.Length
+            : -1;
+    }
+
     public async Task StartWorkersAsync(CancellationToken cancellationToken)
     {
         lock (_workerLifecycleLock)

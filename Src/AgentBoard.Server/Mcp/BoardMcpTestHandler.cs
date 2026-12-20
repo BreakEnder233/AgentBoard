@@ -23,15 +23,38 @@ internal sealed class BoardMcpTestHandler
         _repoId = repoId;
     }
 
-    public async Task<object> HandleRunTestsAsync(JsonElement args, CancellationToken cancellationToken)
+    public async Task<object> HandleRunTestsAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
         TestExecutionQueueService queue = _testQueueService ?? throw new InvalidOperationException("托管测试队列服务未启用。");
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         string? preset = McpJsonArgReader.GetString(args, "verifyPreset") ?? McpJsonArgReader.GetString(args, "preset");
         string? filter = McpJsonArgReader.GetString(args, "filter");
         string? testTarget = McpJsonArgReader.GetString(args, "testTarget");
         bool skipConflictPrecheck = McpJsonArgReader.GetBool(args, "skipConflictPrecheck") ?? false;
         bool fastSlot = McpJsonArgReader.GetBool(args, "fastSlot") ?? false;
+        bool forceRun = McpJsonArgReader.GetBool(args, "forceRun") ?? false;
+
+        if (!forceRun &&
+            string.IsNullOrWhiteSpace(filter) &&
+            string.IsNullOrWhiteSpace(testTarget))
+        {
+            DocsOnlyShortcutResult shortcut = await queue
+                .TryCheckDocsOnlyShortcutAsync(taskId, filter, testTarget, cancellationToken)
+                .ConfigureAwait(false);
+            if (shortcut.IsDocsOnly)
+            {
+                return new
+                {
+                    skipped = true,
+                    reason = "docs-only",
+                    readyToSubmit = true,
+                    taskId,
+                    changedPaths = shortcut.ChangedPaths,
+                    message = $"工单 #{taskId} 全部改动均为非代码文档路径（共 {shortcut.ChangedPaths.Count} 个文件），已自动短路跳过测试队列。",
+                    instruction = $"全部改动为纯文档/非代码路径（readyToSubmit=true），无需等待测试，请直接调用 board_submit_for_merge(taskId={taskId}, summary=...) 提交交付（如确需强制执行测试可传 forceRun=true）。"
+                };
+            }
+        }
 
         if (!skipConflictPrecheck)
         {

@@ -19,27 +19,27 @@ internal sealed class BoardMcpAttachmentHandler
         _boardService = boardService;
     }
 
-    public object HandleManageAttachments(JsonElement args)
+    public object HandleManageAttachments(JsonElement args, long? defaultTaskId = null)
     {
         string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
         return action switch
         {
-            "list" => HandleList(args),
-            "import_path" => HandleImportPath(args),
-            "upload_base64" => HandleUploadBase64(args),
-            "write_text" => HandleWriteText(args),
-            "edit_text" => HandleEditText(args),
-            "read_text" => HandleReadText(args),
-            "read_content" => HandleReadContent(args),
-            "delete" => HandleDelete(args),
-            "open_folder" => HandleOpenFolder(args),
+            "list" => HandleList(args, defaultTaskId),
+            "import_path" => HandleImportPath(args, defaultTaskId),
+            "upload_base64" => HandleUploadBase64(args, defaultTaskId),
+            "write_text" => HandleWriteText(args, defaultTaskId),
+            "edit_text" => HandleEditText(args, defaultTaskId),
+            "read_text" => HandleReadText(args, defaultTaskId),
+            "read_content" => HandleReadContent(args, defaultTaskId),
+            "delete" => HandleDelete(args, defaultTaskId),
+            "open_folder" => HandleOpenFolder(args, defaultTaskId),
             _ => throw new ArgumentException($"不支持的附件与文档操作：{action}")
         };
     }
 
-    private object HandleList(JsonElement args)
+    private object HandleList(JsonElement args, long? defaultTaskId)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         bool includeMessages = McpJsonArgReader.GetBool(args, "includeMessages") ?? true;
 
         IReadOnlyList<TaskAttachment> taskAttachments = _attachmentService?.GetTaskAttachments(taskId) ?? [];
@@ -60,12 +60,12 @@ internal sealed class BoardMcpAttachmentHandler
         };
     }
 
-    private object HandleImportPath(JsonElement args)
+    private object HandleImportPath(JsonElement args, long? defaultTaskId)
     {
         TaskAttachmentService service = RequireAttachmentService();
         string localPath = McpJsonArgReader.RequireString(args, "localPath");
-        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
         long? messageId = McpJsonArgReader.GetLong(args, "messageId");
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId") ?? (messageId.HasValue ? null : NormalizeDefaultTaskId(defaultTaskId));
         string? caption = McpJsonArgReader.GetString(args, "caption");
         string? relativePath = McpJsonArgReader.GetString(args, "relativePath");
         bool overwrite = McpJsonArgReader.GetBool(args, "overwrite") ?? false;
@@ -79,14 +79,14 @@ internal sealed class BoardMcpAttachmentHandler
         };
     }
 
-    private object HandleUploadBase64(JsonElement args)
+    private object HandleUploadBase64(JsonElement args, long? defaultTaskId)
     {
         TaskAttachmentService service = RequireAttachmentService();
         string fileName = McpJsonArgReader.RequireString(args, "fileName");
         string contentBase64 = McpJsonArgReader.RequireString(args, "contentBase64");
         string? mimeType = McpJsonArgReader.GetString(args, "mimeType");
-        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
         long? messageId = McpJsonArgReader.GetLong(args, "messageId");
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId") ?? (messageId.HasValue ? null : NormalizeDefaultTaskId(defaultTaskId));
         string? caption = McpJsonArgReader.GetString(args, "caption");
         string? relativePath = McpJsonArgReader.GetString(args, "relativePath");
         bool overwrite = McpJsonArgReader.GetBool(args, "overwrite") ?? false;
@@ -99,10 +99,10 @@ internal sealed class BoardMcpAttachmentHandler
         };
     }
 
-    private object HandleWriteText(JsonElement args)
+    private object HandleWriteText(JsonElement args, long? defaultTaskId)
     {
         TaskBoardService board = RequireBoardService();
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         string relativePath = McpJsonArgReader.RequireString(args, "relativePath");
         string content = McpJsonArgReader.GetString(args, "content") ?? string.Empty;
         string? caption = McpJsonArgReader.GetString(args, "caption");
@@ -127,10 +127,10 @@ internal sealed class BoardMcpAttachmentHandler
         };
     }
 
-    private object HandleEditText(JsonElement args)
+    private object HandleEditText(JsonElement args, long? defaultTaskId)
     {
         TaskBoardService board = RequireBoardService();
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         string relativePath = McpJsonArgReader.RequireString(args, "relativePath");
         string? oldText = McpJsonArgReader.GetString(args, "oldText");
         string? newText = McpJsonArgReader.GetString(args, "newText");
@@ -156,11 +156,12 @@ internal sealed class BoardMcpAttachmentHandler
         };
     }
 
-    private object HandleReadText(JsonElement args)
+    private object HandleReadText(JsonElement args, long? defaultTaskId)
     {
-        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
         string? relativePath = McpJsonArgReader.GetString(args, "relativePath");
         string? attachmentId = McpJsonArgReader.GetString(args, "attachmentId");
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId")
+            ?? (!string.IsNullOrWhiteSpace(relativePath) ? NormalizeDefaultTaskId(defaultTaskId) : null);
         int? startLine = McpJsonArgReader.GetInt(args, "startLine");
         int? endLine = McpJsonArgReader.GetInt(args, "endLine");
 
@@ -217,11 +218,12 @@ internal sealed class BoardMcpAttachmentHandler
         throw new ArgumentException("read_text 必须提供 taskId + relativePath 或 attachmentId。");
     }
 
-    private object HandleReadContent(JsonElement args)
+    private object HandleReadContent(JsonElement args, long? defaultTaskId)
     {
-        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
         string? relativePath = McpJsonArgReader.GetString(args, "relativePath");
         string? attachmentId = McpJsonArgReader.GetString(args, "attachmentId");
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId")
+            ?? (!string.IsNullOrWhiteSpace(relativePath) ? NormalizeDefaultTaskId(defaultTaskId) : null);
 
         if (taskId.HasValue && !string.IsNullOrWhiteSpace(relativePath))
         {
@@ -259,11 +261,12 @@ internal sealed class BoardMcpAttachmentHandler
         };
     }
 
-    private object HandleDelete(JsonElement args)
+    private object HandleDelete(JsonElement args, long? defaultTaskId)
     {
-        long? taskId = McpJsonArgReader.GetLong(args, "taskId");
         string? relativePath = McpJsonArgReader.GetString(args, "relativePath");
         string? attachmentId = McpJsonArgReader.GetString(args, "attachmentId");
+        long? taskId = McpJsonArgReader.GetLong(args, "taskId")
+            ?? (!string.IsNullOrWhiteSpace(relativePath) ? NormalizeDefaultTaskId(defaultTaskId) : null);
 
         if (taskId.HasValue && !string.IsNullOrWhiteSpace(relativePath))
         {
@@ -289,10 +292,10 @@ internal sealed class BoardMcpAttachmentHandler
         return new { attachmentId = resolvedId, deleted = true };
     }
 
-    private object HandleOpenFolder(JsonElement args)
+    private object HandleOpenFolder(JsonElement args, long? defaultTaskId)
     {
         TaskBoardService board = RequireBoardService();
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         _ = board.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
         string storageDir = board.Storage.GetTaskStorageDir(taskId, createIfMissing: true);
@@ -304,6 +307,11 @@ internal sealed class BoardMcpAttachmentHandler
             opened = true,
             message = $"已在文件管理器中打开工单 #{taskId} 文件空间：{openedPath}"
         };
+    }
+
+    private static long? NormalizeDefaultTaskId(long? defaultTaskId)
+    {
+        return defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null;
     }
 
     private TaskAttachmentService RequireAttachmentService()

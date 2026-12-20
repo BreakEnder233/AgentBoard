@@ -468,6 +468,11 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
 
             IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
+            bool launchReadOnly =
+                task.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
+                detail.Subtasks.Count == 0 &&
+                _boardService.Config.EnforceReadOnlyInPlanOnly &&
+                adapter.Capabilities.SupportsReadOnlyLaunchMode;
 
             List<string> tags =
             [
@@ -488,6 +493,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = worktreePath,
                 ModelOverride = effectiveLaunchModel,
+                ReadOnlyMode = launchReadOnly,
                 PromptTempDirectory = detail.StorageDirPath,
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0, task.ParentTaskId.HasValue),
@@ -511,8 +517,19 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 launchResult = await adapter.LaunchSessionAsync(launchRequest, cancellationToken).ConfigureAwait(false);
             }
 
-            _boardService.BindExecutionContext(task.Id, launchResult.SessionId, launchResult.SessionTitle, branchName, worktreePath);
-            _logger.LogInformation("工单 #{TaskId} 已派发至 {Adapter}，会话 {SessionId}", task.Id, adapter.Name, launchResult.SessionId);
+            _boardService.BindExecutionContext(
+                task.Id,
+                launchResult.SessionId,
+                launchResult.SessionTitle,
+                branchName,
+                worktreePath,
+                sessionLaunchedReadOnly: launchReadOnly);
+            _logger.LogInformation(
+                "工单 #{TaskId} 已派发至 {Adapter}，会话 {SessionId}（ReadOnly={ReadOnly}）",
+                task.Id,
+                adapter.Name,
+                launchResult.SessionId,
+                launchReadOnly);
         }
         catch (GovernanceGateException gex)
         {
@@ -942,8 +959,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 $"当前仓库处于原地受影响文件备份模式（串行执行），工单 #{holderTaskId} 正在占用主工作区，请待其完成或撤销后再启动工单 #{taskId}。");
         }
 
+        // 防只读沙箱死锁：若原 PlanOnly 会话以原生只读模式启动且无法原地切写，自动升级为新开可写 [Dev] 会话。
+        bool effectiveLaunchNewSession = launchNewSession || detail.Task.SessionLaunchedReadOnly;
         TaskItem isolationTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
-        if (launchNewSession)
+        if (effectiveLaunchNewSession)
         {
             EnterInFlightDispatch(taskId);
         }
@@ -963,7 +982,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 approvedBy,
                 approvalSource);
 
-            if (launchNewSession)
+            if (effectiveLaunchNewSession)
             {
                 IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
                 if (!adapter.IsAvailable)
@@ -1022,20 +1041,27 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     RepositoryRoot = _boardService.Config.RepositoryRoot,
                     WorktreePath = lease.WorkspacePath,
                     ModelOverride = ResolveEffectiveLaunchModel(updated, adapter),
+                    ReadOnlyMode = false,
                     PromptTempDirectory = latestDetail.StorageDirPath,
                     RepositoryId = _boardService.Config.RepositoryId,
                     ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0, updated.ParentTaskId.HasValue),
                     Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
                 }, cancellationToken).ConfigureAwait(false);
 
-                updated = _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, lease.BranchName, lease.WorkspacePath);
+                updated = _boardService.BindExecutionContext(
+                    updated.Id,
+                    launch.SessionId,
+                    launch.SessionTitle,
+                    lease.BranchName,
+                    lease.WorkspacePath,
+                    sessionLaunchedReadOnly: false);
             }
 
             return updated;
         }
         finally
         {
-            if (launchNewSession)
+            if (effectiveLaunchNewSession)
             {
                 ExitInFlightDispatch(taskId);
             }

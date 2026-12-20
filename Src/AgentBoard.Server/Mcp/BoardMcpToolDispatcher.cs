@@ -133,7 +133,10 @@ public sealed class BoardMcpToolDispatcher
         _logger = logger ?? NullLogger<BoardMcpToolDispatcher>.Instance;
     }
 
-    public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
+    public Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken)
+        => HandleJsonRpcAsync(requestBody, cancellationToken, defaultTaskId: null);
+
+    public async Task<string?> HandleJsonRpcAsync(string requestBody, CancellationToken cancellationToken, long? defaultTaskId)
     {
         using JsonDocument doc = JsonDocument.Parse(requestBody);
         JsonElement root = doc.RootElement;
@@ -169,7 +172,7 @@ public sealed class BoardMcpToolDispatcher
                 "tools/list" => new { tools = McpToolCatalog.BuildToolDefinitions(includeMcpAppOnlyApproval: false) },
                 "resources/list" => new { resources = McpToolCatalog.BuildResourceDefinitions() },
                 "resources/read" => HandleResourceRead(paramsEl),
-                "tools/call" => await DispatchToolCallAsync(paramsEl, cancellationToken).ConfigureAwait(false),
+                "tools/call" => await DispatchToolCallAsync(paramsEl, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 _ => throw new NotSupportedException($"不支持的 MCP 方法：{method}")
             };
 
@@ -259,7 +262,7 @@ public sealed class BoardMcpToolDispatcher
         throw new FileNotFoundException($"未找到 MCP App 前端单文件：{outputPath}");
     }
 
-    private async Task<object> DispatchToolCallAsync(JsonElement paramsEl, CancellationToken cancellationToken)
+    private async Task<object> DispatchToolCallAsync(JsonElement paramsEl, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
         string toolName = McpJsonArgReader.GetString(paramsEl, "name") ?? throw new ArgumentException("缺少工具名 name。");
         JsonElement args = paramsEl.TryGetProperty("arguments", out JsonElement a) ? a : default;
@@ -282,37 +285,37 @@ public sealed class BoardMcpToolDispatcher
                 "board_manage_adapter" => await _adapterHandler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_manage_antigravity" => await _adapterHandler.HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_list_tasks" => HandleListTasks(args),
-                "board_get_task" => await HandleGetTaskAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_get_task" => await HandleGetTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_create_task" => HandleCreateTask(args),
                 "board_create_task_batch" => HandleCreateTaskBatch(args),
                 "board_attach_session" => await HandleAttachSessionAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_update_task" => HandleUpdateTask(args),
                 "board_update_task_batch" => HandleUpdateTaskBatch(args),
-                "board_complete_task" => await HandleCompleteTaskAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_complete_task" => await HandleCompleteTaskAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_bind_wait_session" => HandleBindWaitSession(args),
                 "board_switch_to_new_session" => HandleSwitchToNewSession(args),
                 "board_publish_task" => HandlePublishTask(args),
                 "board_cancel_task" => await HandleCancelTaskAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_submit_plan" => HandleSubmitPlan(args),
-                "board_start_implementation" => await HandleStartImplementationAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_submit_for_merge" => await HandleSubmitForMergeAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_submit_plan" => HandleSubmitPlan(args, defaultTaskId),
+                "board_start_implementation" => await HandleStartImplementationAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
+                "board_submit_for_merge" => await HandleSubmitForMergeAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_archive_task" => await HandleArchiveTaskAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_report_blocked" => HandleReportBlocked(args),
+                "board_report_blocked" => HandleReportBlocked(args, defaultTaskId),
                 "board_manage_tags" => _collabHandler.HandleManageTags(args),
                 "board_list_models" => _collabHandler.HandleListModels(args),
-                "board_wait_tasks" => _collabHandler.HandleWaitTasks(args),
+                "board_wait_tasks" => _collabHandler.HandleWaitTasks(args, defaultTaskId),
                 "board_inspect_task_commits" => await _collabHandler.HandleInspectTaskCommitsAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_send_message" => _collabHandler.HandleSendMessage(args),
-                "board_list_messages" => _collabHandler.HandleListMessages(args),
-                "board_manage_attachments" => _attachmentHandler.HandleManageAttachments(args),
+                "board_send_message" => _collabHandler.HandleSendMessage(args, defaultTaskId),
+                "board_list_messages" => _collabHandler.HandleListMessages(args, defaultTaskId),
+                "board_manage_attachments" => _attachmentHandler.HandleManageAttachments(args, defaultTaskId),
                 "board_force_wake" => await _collabHandler.HandleForceWakeAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_timeline" => _collabHandler.HandleGetTimeline(args),
                 "board_manage_schedules" => await _collabHandler.HandleManageSchedulesAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_get_test_queue" => await _testHandler.HandleGetTestQueueAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_logs" => HandleGetLogs(args),
-                "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken).ConfigureAwait(false),
-                "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken).ConfigureAwait(false),
+                "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
+                "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_search_knowledge" => HandleSearchKnowledge(args),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
@@ -532,9 +535,9 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private async Task<object> HandleGetTaskAsync(JsonElement args, CancellationToken cancellationToken)
+    private async Task<object> HandleGetTaskAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         bool includeFull = McpJsonArgReader.GetBool(args, "includeFull") ?? false;
         TaskDetailSnapshot detail = _boardService.GetTaskDetail(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
@@ -836,9 +839,9 @@ public sealed class BoardMcpToolDispatcher
         return _boardService.BatchUpdateTasks(request);
     }
 
-    private async Task<object> HandleCompleteTaskAsync(JsonElement args, CancellationToken cancellationToken)
+    private async Task<object> HandleCompleteTaskAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_complete_task");
         string? commitHash = McpJsonArgReader.GetString(args, "commitHash");
         string? summary = McpJsonArgReader.GetString(args, "summary");
@@ -1012,9 +1015,9 @@ public sealed class BoardMcpToolDispatcher
         return new { cancelledIds = cancelled.Select(item => item.Id).ToList() };
     }
 
-    private object HandleSubmitPlan(JsonElement args)
+    private object HandleSubmitPlan(JsonElement args, long? defaultTaskId = null)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_submit_plan");
         string summary = McpJsonArgReader.RequireString(args, "summary");
         string? planDocPath = McpJsonArgReader.GetString(args, "planDocPath");
@@ -1035,10 +1038,11 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private async Task<object> HandleStartImplementationAsync(JsonElement args, CancellationToken cancellationToken)
+    private async Task<object> HandleStartImplementationAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_start_implementation");
+        bool wasSessionReadOnly = _boardService.GetTaskDetail(taskId)?.Task.SessionLaunchedReadOnly == true;
         IReadOnlyList<string>? approvedScopes = McpJsonArgReader.HasProperty(args, "approvedScopes")
             ? McpJsonArgReader.GetStringList(args, "approvedScopes")
             : null;
@@ -1053,6 +1057,7 @@ public sealed class BoardMcpToolDispatcher
             expectedPlanSha256,
             approvedBy: "agent",
             approvalSource: "agent:mcp").ConfigureAwait(false);
+        bool switchedToWritableSession = wasSessionReadOnly && !updated.SessionLaunchedReadOnly;
         IReadOnlyList<TaskMessage> unread = _messageService?.GetMessages(taskId, unreadOnly: true) ?? [];
         HarnessPromptProfile implProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
@@ -1067,9 +1072,11 @@ public sealed class BoardMcpToolDispatcher
             : (usesInPlaceWorkspace
                 ? $"在原地受影响文件备份目录 {updated.WorktreePath}（VCS={_boardService.Config.VcsKind}）内完成修改（无需 git 命令）"
                 : $"在隔离目录 {updated.WorktreePath}（VCS={_boardService.Config.VcsKind}）内完成修改（无需 git 命令）");
-        string implInstruction = _boardService.Config.RequireWaitMergeAfterSubmit
-            ? $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}。{walkthroughNote}"
-            : $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入交付队列即可结束本轮（如遇问题看板会自动拉起修复会话）。{walkthroughNote}";
+        string implInstruction = switchedToWritableSession
+            ? $"方案已获批，因当前会话运行在只读方案模式（PlanOnly ReadOnly），服务端已自动拉起全新的可写开发会话（{updated.SessionTitle ?? $"[#{updated.Id}][Dev]"}，SessionId={updated.SessionId}，工作区 {updated.WorktreePath}）。请勿在当前只读会话继续写代码，直接向用户简明汇报并结束本轮即可。"
+            : _boardService.Config.RequireWaitMergeAfterSubmit
+                ? $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}。{walkthroughNote}"
+                : $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入交付队列即可结束本轮（如遇问题看板会自动拉起修复会话）。{walkthroughNote}";
 
         return new
         {
@@ -1080,14 +1087,16 @@ public sealed class BoardMcpToolDispatcher
             updated.BaselineCommitHash,
             updated.CurrentScopeRevision,
             updated.AllowedScopes,
+            switchedToWritableSession,
+            sessionId = updated.SessionId,
             unreadMessages = unread,
             instruction = implInstruction
         };
     }
 
-    private async Task<object> HandleSubmitForMergeAsync(JsonElement args, CancellationToken cancellationToken)
+    private async Task<object> HandleSubmitForMergeAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_submit_for_merge");
         string summary = McpJsonArgReader.GetString(args, "summary") ?? string.Empty;
         bool ackMessages = McpJsonArgReader.GetBool(args, "acknowledgeMessages") ?? false;
@@ -1195,14 +1204,14 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private async Task<object> HandleManageGovernanceAsync(JsonElement args, CancellationToken cancellationToken)
+    private async Task<object> HandleManageGovernanceAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
         if (_governanceService is null)
         {
             throw new InvalidOperationException("当前仓库未启用治理账本服务。");
         }
 
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         string action = (McpJsonArgReader.GetString(args, "action") ?? "get").Trim().ToLowerInvariant();
         switch (action)
         {
@@ -1469,14 +1478,14 @@ public sealed class BoardMcpToolDispatcher
         }
     }
 
-    private async Task<object> HandleGetProgressAsync(JsonElement args, CancellationToken cancellationToken)
+    private async Task<object> HandleGetProgressAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
     {
         if (_progressService is null)
         {
             throw new InvalidOperationException("进度摘要服务未启用。");
         }
 
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         int budgetBytes = McpJsonArgReader.GetInt(args, "budgetBytes") ?? ProgressSummaryService.DEFAULT_BUDGET_BYTES;
 
         IReadOnlySet<string>? liveChangedPaths = null;
@@ -1592,9 +1601,9 @@ public sealed class BoardMcpToolDispatcher
         };
     }
 
-    private object HandleReportBlocked(JsonElement args)
+    private object HandleReportBlocked(JsonElement args, long? defaultTaskId = null)
     {
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         EnsureNotWorkflowManagedForMcp(taskId, "board_report_blocked");
         string reason = McpJsonArgReader.RequireString(args, "reason");
         TaskItem updated = _boardService.MarkBlockedOrFailed(taskId, reason, isBlockedReport: true);

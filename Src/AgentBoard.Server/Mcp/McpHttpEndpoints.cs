@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using AgentBoard.Server.Constants;
 
@@ -67,7 +68,7 @@ public static class McpHttpEndpoints
         });
     }
 
-    internal static McpRequestContext ExtractRequestContext(HttpRequest request)
+    public static McpRequestContext ExtractRequestContext(HttpRequest request)
     {
         string? repoId = FirstNonEmpty(
             request.Query["repoId"].FirstOrDefault(),
@@ -86,7 +87,22 @@ public static class McpHttpEndpoints
             request.Query["profile"].FirstOrDefault(),
             request.Headers[McpSessionStore.TOOL_PROFILE_HEADER_NAME].FirstOrDefault());
 
-        return new McpRequestContext(repoId, adapterSessionId, clientCwd, toolProfile);
+        long? taskId = TryParsePositiveLong(request.Query["taskId"].FirstOrDefault())
+            ?? TryParsePositiveLong(request.Headers[McpSessionStore.TASK_HEADER_NAME].FirstOrDefault());
+
+        return new McpRequestContext(repoId, adapterSessionId, clientCwd, toolProfile, taskId);
+    }
+
+    private static long? TryParsePositiveLong(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        return long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) && parsed > 0
+            ? parsed
+            : null;
     }
 
     private static string? FirstNonEmpty(params string?[] candidates)

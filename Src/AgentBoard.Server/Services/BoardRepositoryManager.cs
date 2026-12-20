@@ -444,6 +444,20 @@ public sealed class BoardRepositoryManager : IHostedService
             : -1;
     }
 
+    /// <summary>
+    /// 按仓库选择器（可选）、绑定会话 ID 与当前工作目录反查唯一命中的非终态工单 ID。
+    /// </summary>
+    public long? TryResolveTaskIdBySessionOrWorkspace(string? sessionId, string? cwd, string? repoSelector = null)
+    {
+        string? effectiveRepoSelector = !string.IsNullOrWhiteSpace(repoSelector)
+            ? repoSelector
+            : (!string.IsNullOrWhiteSpace(sessionId) ? TryResolveRepoIdBySessionId(sessionId) : null)
+              ?? (!string.IsNullOrWhiteSpace(cwd) ? TryResolveRepoIdByWorkspacePath(cwd) : null);
+
+        BoardRepositoryContext? context = TryGetContext(effectiveRepoSelector);
+        return context?.TryResolveTaskIdBySessionOrWorkspace(sessionId, cwd);
+    }
+
     public BoardRepositoryContext ResolveRequiredContext(string? repoSelector = null)
     {
         BoardRepositoryContext? context = TryGetContext(repoSelector);

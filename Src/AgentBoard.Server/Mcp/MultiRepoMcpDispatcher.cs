@@ -429,8 +429,9 @@ public sealed class MultiRepoMcpDispatcher
             }
 
             BoardRepositoryContext targetContext = _repoManager.ResolveRequiredContext(strictRepoSelector);
+            long? boundTaskId = ResolveBoundTaskId(targetContext, session, requestContext);
             string? delegatedJson = await targetContext.McpDispatcher
-                .HandleJsonRpcAsync(root.GetRawText(), cancellationToken)
+                .HandleJsonRpcAsync(root.GetRawText(), cancellationToken, boundTaskId)
                 .ConfigureAwait(false);
 
             if (string.IsNullOrWhiteSpace(delegatedJson))
@@ -799,7 +800,8 @@ public sealed class MultiRepoMcpDispatcher
             defaultRepoId: requestContext?.RepoId,
             boundAdapterSessionId: requestContext?.AdapterSessionId,
             clientCwd: requestContext?.ClientCwd,
-            toolProfile: requestContext?.ToolProfile);
+            toolProfile: requestContext?.ToolProfile,
+            defaultTaskId: requestContext?.TaskId);
 
         object result = new
         {
@@ -1137,6 +1139,22 @@ public sealed class MultiRepoMcpDispatcher
         }
 
         return false;
+    }
+
+    private static long? ResolveBoundTaskId(
+        BoardRepositoryContext targetContext,
+        McpSessionState? session,
+        McpRequestContext? requestContext)
+    {
+        long? explicitBound = requestContext?.TaskId ?? session?.DefaultTaskId;
+        if (explicitBound.HasValue && explicitBound.Value > 0)
+        {
+            return explicitBound.Value;
+        }
+
+        string? boundAdapterSessionId = FirstNonEmpty(requestContext?.AdapterSessionId, session?.BoundAdapterSessionId);
+        string? clientCwd = FirstNonEmpty(requestContext?.ClientCwd, session?.ClientCwd);
+        return targetContext.TryResolveTaskIdBySessionOrWorkspace(boundAdapterSessionId, clientCwd);
     }
 
     public static bool IsGenericNonProjectCwd(string? rawCwd, string? userHomeDirectory = null)

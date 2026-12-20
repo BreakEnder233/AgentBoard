@@ -524,7 +524,6 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -692,7 +691,6 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -766,7 +764,7 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId", "summary" },
+                    required = new[] { "summary" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -784,7 +782,6 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -801,7 +798,7 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId", "summary" },
+                    required = new[] { "summary" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -841,7 +838,7 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId", "reason" },
+                    required = new[] { "reason" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -906,7 +903,6 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "callerTaskId" },
                     properties = new
                     {
                         callerTaskId = new { type = "integer" },
@@ -998,7 +994,6 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -1087,7 +1082,6 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -1095,7 +1089,8 @@ public static class McpToolCatalog
                         filter = new { type = "string" },
                         testTarget = new { type = "string" },
                         skipConflictPrecheck = new { type = "boolean" },
-                        fastSlot = new { type = "boolean" }
+                        fastSlot = new { type = "boolean" },
+                        forceRun = new { type = "boolean" }
                     }
                 }
             },
@@ -1148,7 +1143,7 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId", "action" },
+                    required = new[] { "action" },
                     properties = new
                     {
                         taskId = new { type = "integer" },
@@ -1185,7 +1180,6 @@ public static class McpToolCatalog
                 inputSchema = new
                 {
                     type = "object",
-                    required = new[] { "taskId" },
                     properties = new
                     {
                         taskId = new { type = "integer" },

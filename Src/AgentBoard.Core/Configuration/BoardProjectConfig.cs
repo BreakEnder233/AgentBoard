@@ -80,6 +80,7 @@ public sealed class BoardProjectConfig
     public bool SvnAutoCommit { get; set; } = false;
     public bool AutoStageInScopeChangesOnVerifyOrSubmit { get; set; } = true;
     public bool EnableWorkspaceGitHookGuards { get; set; } = true;
+    public bool EnforceReadOnlyInPlanOnly { get; set; } = true;
     public bool EnableTestProfiling { get; set; } = true;
     public bool AutoDetectSmartTestWhenUnconfigured { get; set; } = true;
     public bool VerifyFailFastInBatch { get; set; } = true;

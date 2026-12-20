@@ -140,9 +140,9 @@ internal sealed class BoardMcpCollaborationHandler
         };
     }
 
-    public object HandleWaitTasks(JsonElement args)
+    public object HandleWaitTasks(JsonElement args, long? defaultTaskId = null)
     {
-        long callerTaskId = McpJsonArgReader.RequireLong(args, "callerTaskId");
+        long callerTaskId = McpJsonArgReader.RequireLong(args, "callerTaskId", defaultTaskId);
         List<long> targetTaskIds = McpJsonArgReader.GetLongList(args, "targetTaskIds");
         Enum_WaitMode mode = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "mode"), Enum_WaitMode.All);
         int? timeoutSeconds = McpJsonArgReader.GetInt(args, "timeoutSeconds");
@@ -186,13 +186,15 @@ internal sealed class BoardMcpCollaborationHandler
         return inspection;
     }
 
-    public object HandleSendMessage(JsonElement args)
+    public object HandleSendMessage(JsonElement args, long? defaultTaskId = null)
     {
         TaskMessageService messageService = _messageService ?? throw new InvalidOperationException("工单消息服务未启用。");
         long targetTaskId = McpJsonArgReader.RequireLong(args, "targetTaskId");
+        long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
+            ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
         SendTaskMessageRequest request = new()
         {
-            FromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId"),
+            FromTaskId = fromTaskId,
             FromSessionId = McpJsonArgReader.GetString(args, "fromSessionId"),
             SenderRole = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "senderRole"), Enum_MessageSenderRole.Agent),
             Kind = McpJsonArgReader.ParseEnum(McpJsonArgReader.GetString(args, "kind"), Enum_MessageKind.Instruction),
@@ -235,10 +237,10 @@ internal sealed class BoardMcpCollaborationHandler
         };
     }
 
-    public object HandleListMessages(JsonElement args)
+    public object HandleListMessages(JsonElement args, long? defaultTaskId = null)
     {
         TaskMessageService messageService = _messageService ?? throw new InvalidOperationException("工单消息服务未启用。");
-        long taskId = McpJsonArgReader.RequireLong(args, "taskId");
+        long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         bool unreadOnly = McpJsonArgReader.GetBool(args, "unreadOnly") ?? false;
         bool markRead = McpJsonArgReader.GetBool(args, "markRead") ?? true;
         bool ackAll = McpJsonArgReader.GetBool(args, "ackAll") ?? false;

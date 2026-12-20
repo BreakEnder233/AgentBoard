@@ -42,6 +42,7 @@ public sealed class McpBridgeSessionState
     public bool HasCachedInitialize => !string.IsNullOrWhiteSpace(CachedInitializeRequestJson);
 
     public string? ExplicitRepoIdOverride { get; init; }
+    public string? ExplicitTaskIdOverride { get; init; }
     public string? ExplicitToolProfileOverride { get; init; }
     public string? FallbackCwdOverride { get; init; }
     public TimeSpan RootsRequestTimeout { get; init; } = DefaultRootsRequestTimeout;
@@ -146,6 +147,21 @@ public sealed class McpBridgeSessionState
             ? ExplicitRepoIdOverride
             : Environment.GetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_REPO_ID);
         return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+    }
+
+    public long? GetEffectiveTaskId()
+    {
+        string? raw = !string.IsNullOrWhiteSpace(ExplicitTaskIdOverride)
+            ? ExplicitTaskIdOverride
+            : Environment.GetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_TASK_ID);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        return long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) && parsed > 0
+            ? parsed
+            : null;
     }
 
     public string? GetEffectiveToolProfile()
@@ -631,6 +647,7 @@ public static class McpStdioBridge
         McpBridgeSessionState? sessionState)
     {
         string? repoId = sessionState?.GetEffectiveRepoId();
+        long? taskId = sessionState?.GetEffectiveTaskId();
         string? toolProfile = sessionState?.GetEffectiveToolProfile();
         string? effectiveCwd = sessionState?.GetEffectiveCwd();
 
@@ -638,6 +655,11 @@ public static class McpStdioBridge
         if (!string.IsNullOrWhiteSpace(repoId))
         {
             queryParts.Add($"repoId={Uri.EscapeDataString(repoId)}");
+        }
+
+        if (taskId.HasValue && taskId.Value > 0)
+        {
+            queryParts.Add($"taskId={taskId.Value.ToString(CultureInfo.InvariantCulture)}");
         }
 
         if (!string.IsNullOrWhiteSpace(toolProfile))
@@ -670,6 +692,11 @@ public static class McpStdioBridge
         if (!string.IsNullOrWhiteSpace(repoId) && IsSafeAsciiHeaderValue(repoId))
         {
             req.Headers.TryAddWithoutValidation(McpSessionStore.REPO_HEADER_NAME, repoId);
+        }
+
+        if (taskId.HasValue && taskId.Value > 0)
+        {
+            req.Headers.TryAddWithoutValidation(McpSessionStore.TASK_HEADER_NAME, taskId.Value.ToString(CultureInfo.InvariantCulture));
         }
 
         if (!string.IsNullOrWhiteSpace(toolProfile) && IsSafeAsciiHeaderValue(toolProfile))

@@ -98,10 +98,12 @@ export async function injectAgentBoardMcp({ request }: { request: PluginSessionO
   }
 
   const labels = request.labels ?? {};
+  const taskId = extractTaskIdFromLabels(labels);
   const query = toQueryString({
     cwd: request.cwd?.trim() || undefined,
     sessionId: request.agentId?.trim() || undefined,
     repoId: labels.agentboard_repo?.trim() || undefined,
+    taskId,
     profile: labels.agentboard_profile?.trim() || undefined,
   });
 
@@ -115,6 +117,33 @@ export async function injectAgentBoardMcp({ request }: { request: PluginSessionO
       },
     },
   };
+}
+
+function extractTaskIdFromLabels(labels: Record<string, string>): string | undefined {
+  const direct = labels.agentboard_task?.trim();
+  if (direct && /^[1-9]\d*$/.test(direct)) {
+    return direct;
+  }
+
+  for (const [key, rawValue] of Object.entries(labels)) {
+    const keyMatch = /^task-([1-9]\d*)$/i.exec(key.trim());
+    if (keyMatch) {
+      return keyMatch[1];
+    }
+
+    if (typeof rawValue !== "string") {
+      continue;
+    }
+
+    for (const part of rawValue.split(",")) {
+      const valMatch = /^task-([1-9]\d*)$/i.exec(part.trim());
+      if (valMatch) {
+        return valMatch[1];
+      }
+    }
+  }
+
+  return undefined;
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {

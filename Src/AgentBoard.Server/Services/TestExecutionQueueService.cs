@@ -178,6 +178,41 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         return EnqueuePreparedTestRun(task, effectiveConfig, resolvedPreset, normalizedFilter, normalizedTarget, kind, steps, stepsExpanded: false, initialDiagnostics: reloadDiagnostics, isWorkflowManaged: isWorkflowManaged, fastSlot: fastSlot);
     }
 
+    public async Task<DocsOnlyShortcutResult> TryCheckDocsOnlyShortcutAsync(
+        long taskId,
+        string? filter,
+        string? testTarget,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(filter) || !string.IsNullOrWhiteSpace(testTarget))
+        {
+            return new DocsOnlyShortcutResult(IsDocsOnly: false, ChangedPaths: []);
+        }
+
+        TaskItem? task = _boardService.GetTask(taskId);
+        if (task is null ||
+            task.IsArchived ||
+            task.Status is Enum_TaskStatus.Done or Enum_TaskStatus.Cancelled ||
+            _boardService.WorkflowStateProbe?.IsWaitingVerify(task.Id) == true ||
+            string.IsNullOrWhiteSpace(task.WorktreePath) ||
+            !Directory.Exists(task.WorktreePath))
+        {
+            return new DocsOnlyShortcutResult(IsDocsOnly: false, ChangedPaths: []);
+        }
+
+        BoardProjectConfig effectiveConfig = BoardConfigHotReloader
+            .ResolveEffectiveVerifyConfig(_boardService.Config, task.WorktreePath)
+            .EffectiveConfig;
+
+        await PrepareCandidateIfEnabledAsync(task, effectiveConfig, cancellationToken).ConfigureAwait(false);
+
+        (bool isDocsOnly, IReadOnlyList<string> changedPaths) = await EvaluateDocsOnlyChangedPathsAsync(
+            task,
+            effectiveConfig,
+            cancellationToken).ConfigureAwait(false);
+        return new DocsOnlyShortcutResult(isDocsOnly, changedPaths);
+    }
+
     private async Task<TestRunRecord> EnqueueTaskTestRunAsyncInternal(
         long taskId,
         string? verifyPreset,
@@ -190,30 +225,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
             PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget, isWorkflowManaged);
 
-        if (_vcsProvider is not null &&
-            effectiveConfig.AutoStageInScopeChangesOnVerifyOrSubmit &&
-            _vcsProvider.Capabilities.SupportsAutoStageCommit)
-        {
-            IReadOnlyList<string> approvedExcludedExemptions = _boardService.Governance?.GetEvidenceBackedTestRepairApprovedPaths(task.Id) ?? [];
-            VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcsProvider && approvedExcludedExemptions.Count > 0
-                ? await gitVcsProvider.PrepareCandidateAsync(
-                    task,
-                    commitSummary: null,
-                    task.AllowedScopes,
-                    task.ExcludedScopes,
-                    approvedExcludedExemptions,
-                    cancellationToken).ConfigureAwait(false)
-                : await _vcsProvider.PrepareCandidateAsync(
-                    task,
-                    commitSummary: null,
-                    task.AllowedScopes,
-                    task.ExcludedScopes,
-                    cancellationToken).ConfigureAwait(false);
-            if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
-            {
-                _boardService.AppendTaskNotice(task.Id, prepResult.Notice);
-            }
-        }
+        await PrepareCandidateIfEnabledAsync(task, effectiveConfig, cancellationToken).ConfigureAwait(false);
 
         bool stepsExpanded = false;
         bool isFullSuiteRun = false;
@@ -664,10 +676,12 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             }
         }
 
-        IReadOnlyList<string> changedPaths = await SmartTestStepExpander
-            .CollectChangedPathsAsync(task.WorktreePath, _boardService.Config, _processRunner, cancellationToken, _vcsProvider, task)
+        BoardProjectConfig effectiveConfig = BoardConfigHotReloader
+            .ResolveEffectiveVerifyConfig(_boardService.Config, task.WorktreePath)
+            .EffectiveConfig;
+        (bool isDocsOnly, _) = await EvaluateDocsOnlyChangedPathsAsync(task, effectiveConfig, cancellationToken)
             .ConfigureAwait(false);
-        if (changedPaths.Count > 0 && NonCodePathClassifier.AreAllNonCodeDocPaths(changedPaths, _boardService.Config.NonCodeDocPatterns))
+        if (isDocsOnly)
         {
             return new SubmitTestVerificationCheckResult(IsAllowed: true, HeadTreeHash: treeHash);
         }
@@ -2509,6 +2523,52 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
         }
     }
 
+    private async Task PrepareCandidateIfEnabledAsync(
+        TaskItem task,
+        BoardProjectConfig effectiveConfig,
+        CancellationToken cancellationToken)
+    {
+        if (_vcsProvider is null ||
+            !effectiveConfig.AutoStageInScopeChangesOnVerifyOrSubmit ||
+            !_vcsProvider.Capabilities.SupportsAutoStageCommit)
+        {
+            return;
+        }
+
+        IReadOnlyList<string> approvedExcludedExemptions = _boardService.Governance?.GetEvidenceBackedTestRepairApprovedPaths(task.Id) ?? [];
+        VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcsProvider && approvedExcludedExemptions.Count > 0
+            ? await gitVcsProvider.PrepareCandidateAsync(
+                task,
+                commitSummary: null,
+                task.AllowedScopes,
+                task.ExcludedScopes,
+                approvedExcludedExemptions,
+                cancellationToken).ConfigureAwait(false)
+            : await _vcsProvider.PrepareCandidateAsync(
+                task,
+                commitSummary: null,
+                task.AllowedScopes,
+                task.ExcludedScopes,
+                cancellationToken).ConfigureAwait(false);
+        if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
+        {
+            _boardService.AppendTaskNotice(task.Id, prepResult.Notice);
+        }
+    }
+
+    private async Task<(bool IsDocsOnly, IReadOnlyList<string> ChangedPaths)> EvaluateDocsOnlyChangedPathsAsync(
+        TaskItem task,
+        BoardProjectConfig effectiveConfig,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<string> changedPaths = await SmartTestStepExpander
+            .CollectChangedPathsAsync(task.WorktreePath!, effectiveConfig, _processRunner, cancellationToken, _vcsProvider, task)
+            .ConfigureAwait(false);
+        bool isDocsOnly = changedPaths.Count > 0 &&
+            NonCodePathClassifier.AreAllNonCodeDocPaths(changedPaths, effectiveConfig.NonCodeDocPatterns);
+        return (isDocsOnly, changedPaths);
+    }
+
     private async Task<(bool IsClean, string? CommitHash, string? TreeHash)> CaptureWorktreeTreeStateAsync(
         string worktreePath,
         TaskItem? task = null,
@@ -3045,3 +3105,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
 
     private sealed record VerifiedTreeRecord(string TreeHash, string? CommitHash, string RunId, DateTimeOffset VerifiedAtUtc);
 }
+
+public sealed record DocsOnlyShortcutResult(
+    bool IsDocsOnly,
+    IReadOnlyList<string> ChangedPaths);
