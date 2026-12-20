@@ -28,6 +28,9 @@ public static partial class WorkflowValidator
 
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$", RegexOptions.CultureInvariant)]
     private static partial Regex ValidModelNameRegex();
+
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ValidCheckPresetNameRegex();
     public static IReadOnlyList<WorkflowDiagnostic> Validate(CompiledWorkflowGraph graph)
     {
         ArgumentNullException.ThrowIfNull(graph);
@@ -131,10 +134,15 @@ public static partial class WorkflowValidator
                             $"agent 步骤 '{step.Id}' 仅允许单条 next 出边。",
                             step.Id));
                     }
+
+                    if (step.ExitConditions is not null)
+                    {
+                        ValidateExitConditions(step, step.ExitConditions, stepMap, diagnostics);
+                    }
                     break;
 
                 case WorkflowStepKind.Verify:
-                    ValidateVerifyStep(step, diagnostics);
+                    ValidateVerifyStep(graph, step, stepMap, diagnostics);
                     break;
 
                 case WorkflowStepKind.Decision:
@@ -158,6 +166,14 @@ public static partial class WorkflowValidator
                     break;
             }
 
+            if (step.Kind != WorkflowStepKind.Agent && step.ExitConditions is not null)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "EXIT_CONDITIONS_ONLY_FOR_AGENT",
+                    $"步骤 '{step.Id}'（类型 {step.Kind}）不支持 exitConditions（仅 agent 步骤支持退出门禁条件）。",
+                    step.Id));
+            }
+
             // Validate every outgoing edge target exists
             foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
             {
@@ -172,7 +188,138 @@ public static partial class WorkflowValidator
         }
     }
 
-    private static void ValidateVerifyStep(CompiledWorkflowStep step, List<WorkflowDiagnostic> diagnostics)
+    private static void ValidateExitConditions(
+        CompiledWorkflowStep step,
+        CompiledWorkflowExitConditions exitConditions,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (exitConditions.MaxRejections < WorkflowLimits.MinMaxExitConditionRejections
+            || exitConditions.MaxRejections > WorkflowLimits.MaxMaxExitConditionRejections)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_MAX_REJECTIONS",
+                $"步骤 '{step.Id}' 的 exitConditions.maxRejections 必须在 {WorkflowLimits.MinMaxExitConditionRejections}..{WorkflowLimits.MaxMaxExitConditionRejections} 之间。",
+                step.Id));
+        }
+
+        if (exitConditions.Checks.Count == 0)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "EXIT_CONDITIONS_EMPTY_CHECKS",
+                $"步骤 '{step.Id}' 的 exitConditions 必须至少包含一条 check 规则。",
+                step.Id));
+            return;
+        }
+
+        ValidateCheckItems(step, exitConditions.Checks, stepMap, diagnostics, "exitConditions.checks");
+    }
+
+    private static void ValidateCheckItems(
+        CompiledWorkflowStep step,
+        IReadOnlyList<CompiledWorkflowCheckItem> checks,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics,
+        string fieldLabel)
+    {
+        for (int i = 0; i < checks.Count; i++)
+        {
+            CompiledWorkflowCheckItem item = checks[i];
+            if (!string.IsNullOrWhiteSpace(item.PathScope)
+                && item.PathScope is not ("storage" or "workspace" or "auto"))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_PATH_SCOPE",
+                    $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].pathScope '{item.PathScope}' 无效，允许值：storage, workspace, auto。",
+                    step.Id));
+            }
+
+            if (item.MinBytes.HasValue && item.MinBytes.Value < 0)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_MIN_BYTES",
+                    $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].minBytes 不能为负数。",
+                    step.Id));
+            }
+
+            if (item.MaxBlockingFindings.HasValue && item.MaxBlockingFindings.Value < 0)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_MAX_BLOCKING_FINDINGS",
+                    $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].maxBlockingFindings 不能为负数。",
+                    step.Id));
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.ContainsRegex))
+            {
+                try
+                {
+                    _ = new Regex(item.ContainsRegex, RegexOptions.CultureInvariant | RegexOptions.Multiline, TimeSpan.FromMilliseconds(250));
+                }
+                catch (ArgumentException ex)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_CHECK_REGEX",
+                        $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].containsRegex 正则表达式非法：{ex.Message}",
+                        step.Id));
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.NotContainsRegex))
+            {
+                try
+                {
+                    _ = new Regex(item.NotContainsRegex, RegexOptions.CultureInvariant | RegexOptions.Multiline, TimeSpan.FromMilliseconds(250));
+                }
+                catch (ArgumentException ex)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_CHECK_REGEX",
+                        $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].notContainsRegex 正则表达式非法：{ex.Message}",
+                        step.Id));
+                }
+            }
+
+            switch (item.Kind)
+            {
+                case WorkflowCheckKind.ArtifactExists:
+                    if (string.IsNullOrWhiteSpace(item.ArtifactPath))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "CHECK_ARTIFACT_PATH_REQUIRED",
+                            $"步骤 '{step.Id}' 的 {fieldLabel}[{i}]（artifact_exists）必须提供 artifactPath。",
+                            step.Id));
+                    }
+                    break;
+
+                case WorkflowCheckKind.Expression:
+                    if (string.IsNullOrWhiteSpace(item.Expression))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "CHECK_EXPRESSION_REQUIRED",
+                            $"步骤 '{step.Id}' 的 {fieldLabel}[{i}]（expression）必须提供 expression。",
+                            step.Id));
+                    }
+                    break;
+
+                case WorkflowCheckKind.ReviewerIndependent:
+                    if (!string.IsNullOrWhiteSpace(item.AgainstStepId) && !stepMap.ContainsKey(item.AgainstStepId))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "CHECK_UNKNOWN_AGAINST_STEP",
+                            $"步骤 '{step.Id}' 的 {fieldLabel}[{i}]（reviewer_independent）引用的 againstStepId '{item.AgainstStepId}' 不存在。",
+                            step.Id));
+                    }
+                    break;
+            }
+        }
+    }
+
+    private static void ValidateVerifyStep(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
     {
         if (!step.VerifyMode.HasValue)
         {
@@ -245,14 +392,106 @@ public static partial class WorkflowValidator
         }
         else if (step.VerifyMode == WorkflowVerifyMode.Check)
         {
-            if (step.Check is null
-                || (string.IsNullOrWhiteSpace(step.Check.ArtifactPath)
-                    && string.IsNullOrWhiteSpace(step.Check.Expression)
-                    && string.IsNullOrWhiteSpace(step.Check.VerdictField)))
+            bool hasLegacyCheck = step.Check is not null
+                && (!string.IsNullOrWhiteSpace(step.Check.ArtifactPath)
+                    || !string.IsNullOrWhiteSpace(step.Check.Expression)
+                    || !string.IsNullOrWhiteSpace(step.Check.VerdictField)
+                    || step.Check.RequireCleanCandidate
+                    || step.Check.RequireCandidateMatch);
+            bool hasComposableChecks = step.Checks.Count > 0;
+
+            if (!hasLegacyCheck && !hasComposableChecks)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "VERIFY_CHECK_SPEC_REQUIRED",
-                    $"verify(mode: check) 步骤 '{step.Id}' 必须配置 check 规则（artifactPath / verdictField / expression 至少一项）。",
+                    $"verify(mode: check) 步骤 '{step.Id}' 必须配置 check 规则或 checks[] 列表（至少一项）。",
+                    step.Id));
+            }
+
+            if (hasComposableChecks)
+            {
+                ValidateCheckItems(step, step.Checks, stepMap, diagnostics, "checks");
+            }
+        }
+        else if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
+        {
+            if (string.IsNullOrWhiteSpace(step.CheckPreset))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_CHECK_PRESET_REQUIRED",
+                    $"verify(mode: check_preset) 步骤 '{step.Id}' 必须提供 checkPreset 预设名（静态名或 '{{{{inputs.*}}}}'）。",
+                    step.Id));
+            }
+            else
+            {
+                string trimmedPreset = step.CheckPreset.Trim();
+                if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmedPreset))
+                {
+                    foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmedPreset))
+                    {
+                        if (!token.IsClosed)
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "TEMPLATE_UNCLOSED",
+                                $"步骤 '{step.Id}' 的 checkPreset 存在未闭合的模板占位符。",
+                                step.Id));
+                            continue;
+                        }
+
+                        if (string.IsNullOrWhiteSpace(token.Expression))
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "TEMPLATE_EMPTY",
+                                $"步骤 '{step.Id}' 的 checkPreset 存在空的模板占位符。",
+                                step.Id));
+                            continue;
+                        }
+
+                        if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "CHECK_PRESET_STEP_TEMPLATE_FORBIDDEN",
+                                $"步骤 '{step.Id}' 的 checkPreset 严禁引用 '{{{{{token.Expression}}}}}'。",
+                                step.Id));
+                            continue;
+                        }
+
+                        if (!token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "CHECK_PRESET_TEMPLATE_UNSUPPORTED_VARIABLE",
+                                $"步骤 '{step.Id}' 的 checkPreset 仅允许静态预设名或 '{{{{inputs.*}}}}'，不支持 '{{{{{token.Expression}}}}}'。",
+                                step.Id));
+                            continue;
+                        }
+
+                        string inputKey = token.Expression["inputs.".Length..];
+                        if (HasTransitiveStepReferenceInSubflowInputs(graph, step, inputKey))
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "CHECK_PRESET_STEP_TEMPLATE_FORBIDDEN",
+                                $"步骤 '{step.Id}' 的 checkPreset 引用的输入参数 'inputs.{inputKey}' 经子流程 with 间接绑定了 '{{{{steps.*}}}}'，禁止动态输出切换校验预设。",
+                                step.Id));
+                        }
+                    }
+                }
+                else if (!ValidCheckPresetNameRegex().IsMatch(trimmedPreset))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_CHECK_PRESET_NAME",
+                        $"步骤 '{step.Id}' 的 checkPreset '{trimmedPreset}' 格式非法（仅允许字母、数字、连字符、下划线、点号与冒号，长度 1-64）。",
+                        step.Id));
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(step.Command)
+                || !string.IsNullOrWhiteSpace(step.Executable)
+                || step.Args.Count > 0
+                || !string.IsNullOrWhiteSpace(step.WorkingDirectory))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "VERIFY_CHECK_PRESET_INLINE_COMMAND_FORBIDDEN",
+                    $"verify(mode: check_preset) 步骤 '{step.Id}' 严禁内联声明 command / executable / args / workingDirectory（必须引用主仓管理员白名单 CheckPresets）。",
                     step.Id));
             }
         }
@@ -513,7 +752,7 @@ public static partial class WorkflowValidator
     {
         static bool IsCodeVerifyStep(CompiledWorkflowStep s) =>
             s.Kind == WorkflowStepKind.Verify
-            && (s.VerifyMode == WorkflowVerifyMode.TestQueue || s.VerifyMode == WorkflowVerifyMode.Command);
+            && s.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset;
 
         static bool IsCodeDeliverStep(CompiledWorkflowStep s) =>
             s.Kind == WorkflowStepKind.Deliver
@@ -568,7 +807,7 @@ public static partial class WorkflowValidator
                     {
                         diagnostics.Add(new WorkflowDiagnostic(
                             "DELIVER_WITHOUT_REVERIFICATION",
-                            $"失败恢复边 '{sourceStep.Id} --({edge.Kind})--> {startNode.Id}' 存在未重新经过代码验证节点 verify(test_queue|command) 即直达代码交付节点 '{current.Id}' 的路径。",
+                            $"失败恢复边 '{sourceStep.Id} --({edge.Kind})--> {startNode.Id}' 存在未重新经过代码验证节点 verify(test_queue|command|check_preset) 即直达代码交付节点 '{current.Id}' 的路径。",
                             sourceStep.Id));
                         break;
                     }
@@ -678,6 +917,21 @@ public static partial class WorkflowValidator
             {
                 InspectTemplate(step.Check.ArtifactPath, step.Id);
                 InspectTemplate(step.Check.Expression, step.Id);
+            }
+            foreach (CompiledWorkflowCheckItem checkItem in step.Checks)
+            {
+                InspectTemplate(checkItem.ArtifactPath, step.Id);
+                InspectTemplate(checkItem.Expression, step.Id);
+                InspectTemplate(checkItem.VerifyPreset, step.Id);
+            }
+            if (step.ExitConditions is not null)
+            {
+                foreach (CompiledWorkflowCheckItem exitItem in step.ExitConditions.Checks)
+                {
+                    InspectTemplate(exitItem.ArtifactPath, step.Id);
+                    InspectTemplate(exitItem.Expression, step.Id);
+                    InspectTemplate(exitItem.VerifyPreset, step.Id);
+                }
             }
         }
 

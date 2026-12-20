@@ -5,6 +5,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -509,6 +510,138 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             WorkflowStepExecutionRecord currentExecSnapshot = _workflowRepository.GetStepExecution(initialRun.CurrentExecutionId)
                 ?? throw new InvalidOperationException($"找不到步骤执行记录 '{initialRun.CurrentExecutionId}'。");
 
+            string? effectiveSessionId = request.SessionId ?? currentExecSnapshot.SessionId ?? detail.Task.SessionId;
+            string effectiveAdapterName = request.AdapterName
+                ?? currentExecSnapshot.AdapterName
+                ?? TaskBoardService.ResolveCurrentSessionAdapter(detail.Task);
+            string effectiveModelName = request.Model
+                ?? currentExecSnapshot.Model
+                ?? detail.Task.Model;
+
+            // 若当前 agent 步骤配置了退出门禁（exitConditions），在执行 governanceBridge 与状态机推进前先做确定性拦截。
+            if (currentStep.Kind == WorkflowStepKind.Agent && currentStep.ExitConditions is { Checks.Count: > 0 } exitConds)
+            {
+                ComposedWorkflowStepPrompt composedForExit = ComposeStepPrompt(initialRun, graph, currentStep, detail.Task);
+                WorkflowCheckEvaluationContext exitCheckCtx = await BuildCheckEvaluationContextAsync(
+                    detail.Task,
+                    initialRun,
+                    graph,
+                    currentStep,
+                    currentExecSnapshot,
+                    composedForExit,
+                    request,
+                    effectiveSessionId,
+                    cancellationToken).ConfigureAwait(false);
+                WorkflowCheckResult exitCheckResult = WorkflowGuardEvaluator.EvaluateExitConditions(currentStep, exitCheckCtx);
+                if (!exitCheckResult.Passed)
+                {
+                    DateTimeOffset rejectNow = request.NowUtc ?? DateTimeOffset.UtcNow;
+                    int maxRejections = exitConds.MaxRejections;
+                    string previousExecIdForReject = initialRun.CurrentExecutionId;
+
+                    (WorkflowRunRecord rejectedRun, int rejectionCount, bool escalated, string? escalationMessage) =
+                        _boardService.ExecuteWorkflowTaskTransaction(repo =>
+                        {
+                            WorkflowRunRecord run = _workflowRepository.GetRun(runId)
+                                ?? throw new KeyNotFoundException($"找不到工作流运行 '{runId}'。");
+                            if (run.IsTerminal
+                                || string.IsNullOrWhiteSpace(run.CurrentExecutionId)
+                                || !string.Equals(run.CurrentStepToken, request.StepToken, StringComparison.Ordinal))
+                            {
+                                return (run, 0, false, (string?)null);
+                            }
+
+                            WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
+                                ?? throw new InvalidOperationException($"找不到步骤执行记录 '{run.CurrentExecutionId}'。");
+
+                            exec.AdvanceRejectionCount++;
+                            int currentRejections = exec.AdvanceRejectionCount;
+
+                            if (currentRejections >= maxRejections)
+                            {
+                                string escMsg = $"步骤 '{currentStep.Id}' 退出门禁连续未通过达到上限（{currentRejections}/{maxRejections}），已自动升级人工处理：{exitCheckResult.Summary}";
+                                exec.Status = WorkflowStepExecutionStatus.Failed;
+                                exec.Verdict = "escalated";
+                                exec.NextStepId = WorkflowTargets.Escalate;
+                                exec.TransitionEdgeKind = "ExitConditionEscalated";
+                                exec.Error = escMsg;
+                                exec.EndedAtUtc = rejectNow;
+
+                                run.Status = WorkflowRunStatus.Escalated;
+                                run.CurrentStepId = null;
+                                run.CurrentExecutionId = null;
+                                run.CurrentStepToken = null;
+                                run.ApprovalNonce = null;
+                                run.LastError = escMsg;
+                                run.OutcomeSummary = escMsg;
+                                run.CompletedAtUtc = rejectNow;
+                                run.UpdatedAtUtc = rejectNow;
+
+                                _workflowRepository.UpdateStepExecution(exec);
+                                _workflowRepository.UpdateRun(run);
+                                SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, exec, rejectNow);
+                                return (run, currentRejections, true, escMsg);
+                            }
+
+                            exec.Error = exitCheckResult.Summary;
+                            run.LastError = exitCheckResult.Summary;
+                            run.UpdatedAtUtc = rejectNow;
+
+                            _workflowRepository.UpdateStepExecution(exec);
+                            _workflowRepository.UpdateRun(run);
+                            repo.AppendEvent(
+                                taskId,
+                                Enum_EventKind.SystemNotice,
+                                $"步骤 '{currentStep.Id}' 退出门禁未通过（第 {currentRejections}/{maxRejections} 次原地拒绝，StepToken 保持不变）：{exitCheckResult.Summary}",
+                                $"RunId={run.RunId}; StepId={currentStep.Id}; Rejections={currentRejections}/{maxRejections}");
+                            return (run, currentRejections, false, (string?)null);
+                        }, $"workflow_exit_condition_rejected:{taskId}");
+
+                    if (rejectionCount == 0)
+                    {
+                        return BuildOperationFailure(
+                            rejectedRun,
+                            graph,
+                            "STALE_STEP_TOKEN",
+                            "StepToken 不匹配或运行状态已变更，已拒绝过时回调。",
+                            currentStep.Id);
+                    }
+
+                    StateProbe.UpdateFromRun(taskId, rejectedRun, graph);
+                    if (escalated)
+                    {
+                        ClearRunUsageWatermarks(runId);
+                        WaitHub.NotifyExecutionChanged(runId, previousExecIdForReject, taskId);
+                        return new WorkflowTaskOperationResult(
+                            false,
+                            rejectedRun,
+                            graph,
+                            _workflowRepository.GetStepExecutions(runId),
+                            CurrentPrompt: null,
+                            Diagnostics:
+                            [
+                                new WorkflowDiagnostic("EXIT_CONDITION_ESCALATED", escalationMessage!, currentStep.Id),
+                                new WorkflowDiagnostic("EXIT_CONDITION_FAILED", exitCheckResult.Summary, currentStep.Id)
+                            ]);
+                    }
+
+                    int remaining = Math.Max(0, maxRejections - rejectionCount);
+                    return new WorkflowTaskOperationResult(
+                        false,
+                        rejectedRun,
+                        graph,
+                        _workflowRepository.GetStepExecutions(runId),
+                        TryComposeCurrentStep(rejectedRun, graph, detail.Task),
+                        Diagnostics:
+                        [
+                            new WorkflowDiagnostic(
+                                "EXIT_CONDITION_FAILED",
+                                $"步骤 '{currentStep.Id}' 退出门禁未通过（第 {rejectionCount}/{maxRejections} 次拒绝，剩余 {remaining} 次机会；当前 StepToken 保持不变，请补齐后重新 advance）：{exitCheckResult.Summary}",
+                                currentStep.Id)
+                        ]);
+                }
+            }
+
             // 若当前步骤配置且启用了 governanceBridge，先同步方案/评审/父单审计治理记录，再进入单事务推进。
             WorkflowGovernanceBridgeOutcome bridgeOutcome = new();
             if (currentStep.GovernanceBridge != WorkflowGovernanceBridge.None)
@@ -526,14 +659,6 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         cancellationToken).ConfigureAwait(false);
                 }
             }
-
-            string? effectiveSessionId = request.SessionId ?? currentExecSnapshot.SessionId ?? detail.Task.SessionId;
-            string effectiveAdapterName = request.AdapterName
-                ?? currentExecSnapshot.AdapterName
-                ?? TaskBoardService.ResolveCurrentSessionAdapter(detail.Task);
-            string effectiveModelName = request.Model
-                ?? currentExecSnapshot.Model
-                ?? detail.Task.Model;
 
             // 在进入单事务前限时采集该步骤会话累计 Token 用量，避免持锁执行外部 HTTP/CLI 查询。
             AdapterSessionUsage? cumulativeUsage = currentStep.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision
@@ -1411,6 +1536,18 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         continue;
                     }
 
+                    if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
+                    {
+                        bool shouldContinue = await ExecuteCheckPresetVerifyStepAsync(taskId, run, exec, graph, step, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (!shouldContinue)
+                        {
+                            WorkflowRunRecord latest = _workflowRepository.GetRun(runId) ?? run;
+                            return BuildOperationSuccess(latest, graph, taskId);
+                        }
+                        continue;
+                    }
+
                     throw new InvalidOperationException($"不支持的 verify 模式：{step.VerifyMode}。");
                 }
 
@@ -2209,6 +2346,184 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             artifactPath: null).ConfigureAwait(false);
     }
 
+    private async Task<bool> ExecuteCheckPresetVerifyStepAsync(
+        long taskId,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord exec,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        CancellationToken cancellationToken)
+    {
+        string? resolvedPresetName = WorkflowPromptComposer.RenderCheckPreset(run, graph, step);
+        if (string.IsNullOrWhiteSpace(resolvedPresetName))
+        {
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "fail",
+                summary: $"verify(mode: check_preset) 步骤 '{step.Id}' 的 checkPreset 渲染结果为空。",
+                error: "CHECK_PRESET_EMPTY",
+                candidateFingerprint: null,
+                testRunId: null,
+                artifactPath: null).ConfigureAwait(false);
+        }
+
+        // 安全红线：严禁读取任务 Worktree 内的 .agentboard.json，必须且仅能从主仓库受信任的 _boardService.Config.CheckPresets 读取。
+        if (!_boardService.Config.TryGetCheckPreset(resolvedPresetName, out WorkflowCheckPresetConfig? preset) || preset is null)
+        {
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "fail",
+                summary: $"主仓库受信任配置（CheckPresets）中未找到校验预设 '{resolvedPresetName}'。",
+                error: "CHECK_PRESET_NOT_FOUND",
+                candidateFingerprint: null,
+                testRunId: null,
+                artifactPath: null).ConfigureAwait(false);
+        }
+
+        IReadOnlyList<WorkflowDiagnostic> presetSafetyErrors = WorkflowGuardEvaluator.ValidateCheckPresetConfigSafety(
+            step.Id,
+            resolvedPresetName,
+            preset);
+        if (presetSafetyErrors.Any(d => !d.IsWarning))
+        {
+            string err = FormatDiagnostics(presetSafetyErrors);
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "fail",
+                summary: $"verify(mode: check_preset '{resolvedPresetName}') 安全校验失败：{err}",
+                error: err,
+                candidateFingerprint: null,
+                testRunId: null,
+                artifactPath: null).ConfigureAwait(false);
+        }
+
+        TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
+            ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
+
+        bool hasActiveWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
+        VcsCandidateSnapshot? before = hasActiveWorkspace
+            ? await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (!hasActiveWorkspace || before is null || !before.IsClean || string.IsNullOrWhiteSpace(before.Fingerprint))
+        {
+            WorkflowCandidateIntegrityResult preIntegrity = WorkflowGuardEvaluator.VerifyCommandCandidateIntegrity(
+                hasActiveWorkspace,
+                before?.IsClean ?? false,
+                before?.Fingerprint,
+                before?.IsClean ?? false,
+                before?.Fingerprint);
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "fail",
+                summary: $"verify(mode: check_preset '{resolvedPresetName}') 执行前候选完整性校验失败：{preIntegrity.Summary}",
+                error: preIntegrity.FailureCode ?? preIntegrity.Summary,
+                candidateFingerprint: null,
+                testRunId: null,
+                artifactPath: null).ConfigureAwait(false);
+        }
+
+        string workingDir = task.WorktreePath!;
+        if (!string.IsNullOrWhiteSpace(preset.WorkingDirectory))
+        {
+            if (!WorkflowLibraryStore.TryResolveSandboxedPath(workingDir, preset.WorkingDirectory, out string? resolvedWorkDir, out string? dirErr)
+                || resolvedWorkDir is null
+                || !WorkflowLibraryStore.EnsureNoSymlinkEscape(workingDir, resolvedWorkDir, out dirErr))
+            {
+                return await AdvanceServerStepAndNotifyAsync(
+                    taskId,
+                    run.RunId,
+                    exec.ExecutionId,
+                    run.CurrentStepToken!,
+                    graph,
+                    succeeded: false,
+                    verdict: "fail",
+                    summary: dirErr ?? $"verify(mode: check_preset '{resolvedPresetName}') workingDirectory 越出隔离工作区。",
+                    error: "WORKING_DIR_SANDBOX_VIOLATION",
+                    candidateFingerprint: null,
+                    testRunId: null,
+                    artifactPath: null).ConfigureAwait(false);
+            }
+
+            workingDir = resolvedWorkDir;
+        }
+
+        TimeSpan timeout = TimeSpan.FromSeconds(Math.Clamp(step.TimeoutSeconds ?? preset.TimeoutSeconds ?? 300, 1, 3600));
+        CommandExecutionResult cmdResult;
+        try
+        {
+            cmdResult = !string.IsNullOrWhiteSpace(preset.Executable)
+                ? await _processRunner.RunAsync(preset.Executable, preset.Args ?? [], workingDir, timeout, cancellationToken).ConfigureAwait(false)
+                : await _processRunner.RunShellCommandAsync(preset.Command!, workingDir, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            return await AdvanceServerStepAndNotifyAsync(
+                taskId,
+                run.RunId,
+                exec.ExecutionId,
+                run.CurrentStepToken!,
+                graph,
+                succeeded: false,
+                verdict: "fail",
+                summary: $"verify(mode: check_preset '{resolvedPresetName}') 执行异常：{ex.Message}",
+                error: ex.Message,
+                candidateFingerprint: null,
+                testRunId: null,
+                artifactPath: null).ConfigureAwait(false);
+        }
+
+        VcsCandidateSnapshot after = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+        WorkflowCandidateIntegrityResult integrity = WorkflowGuardEvaluator.VerifyCommandCandidateIntegrity(
+            hasActiveWorkspace,
+            before.IsClean,
+            before.Fingerprint,
+            after.IsClean,
+            after.Fingerprint);
+
+        bool passed = cmdResult.Succeeded && integrity.Valid;
+        string outputTail = TrimOutputSnippet(cmdResult.CombinedOutput);
+        string summary = passed
+            ? $"verify(mode: check_preset '{resolvedPresetName}') 通过（exit=0, fingerprint={after.Fingerprint[..Math.Min(12, after.Fingerprint.Length)]}）。"
+            : !integrity.Valid
+                ? $"verify(mode: check_preset '{resolvedPresetName}') 候选完整性失败：{integrity.Summary}"
+                : $"verify(mode: check_preset '{resolvedPresetName}') 失败（exit={cmdResult.ExitCode}）：{outputTail}";
+
+        return await AdvanceServerStepAndNotifyAsync(
+            taskId,
+            run.RunId,
+            exec.ExecutionId,
+            run.CurrentStepToken!,
+            graph,
+            succeeded: passed,
+            verdict: passed ? "pass" : "fail",
+            summary: summary,
+            error: passed ? null : (!integrity.Valid ? integrity.FailureCode : summary),
+            candidateFingerprint: passed ? after.Fingerprint : null,
+            testRunId: null,
+            artifactPath: null).ConfigureAwait(false);
+    }
+
     private async Task<bool> ExecuteCheckVerifyStepAsync(
         long taskId,
         WorkflowRunRecord run,
@@ -2220,36 +2535,17 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         TaskItem task = _boardService.GetTaskDetail(taskId)?.Task
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
-        bool candidateIsClean = true;
-        string? currentFingerprint = null;
-        if (await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false))
-        {
-            VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
-            candidateIsClean = snap.IsClean;
-            currentFingerprint = snap.Fingerprint;
-        }
-
-        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
-        (string? verifiedFingerprint, string? reviewedFingerprint, string? latestExplicitVerdict) =
-            ResolveCandidateFingerprintsForCheck(executions, graph, task);
-
-        WorkflowTemplateContext tplCtx = WorkflowPromptComposer.BuildTemplateContext(
+        WorkflowCheckEvaluationContext checkCtx = await BuildCheckEvaluationContextAsync(
+            task,
             run,
             graph,
             step,
-            BuildComposeOptions(task));
-        WorkflowCheckResult checkResult = WorkflowGuardEvaluator.EvaluateCheckStep(
-            step,
-            new WorkflowCheckEvaluationContext
-            {
-                TemplateContext = tplCtx,
-                StorageDirPath = run.StorageDirPath,
-                ExplicitVerdict = latestExplicitVerdict,
-                CandidateIsClean = candidateIsClean,
-                CurrentCandidateFingerprint = currentFingerprint,
-                VerifiedCandidateFingerprint = verifiedFingerprint,
-                ReviewedCandidateFingerprint = reviewedFingerprint
-            });
+            exec,
+            composedForExit: null,
+            advanceRequest: null,
+            effectiveSessionId: null,
+            cancellationToken).ConfigureAwait(false);
+        WorkflowCheckResult checkResult = WorkflowGuardEvaluator.EvaluateCheckStep(step, checkCtx);
 
         return await AdvanceServerStepAndNotifyAsync(
             taskId,
@@ -2261,9 +2557,219 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             verdict: checkResult.Verdict,
             summary: checkResult.Summary,
             error: checkResult.Passed ? null : (checkResult.FailureCode ?? checkResult.Summary),
-            candidateFingerprint: checkResult.Passed ? currentFingerprint : null,
+            candidateFingerprint: checkResult.Passed ? checkCtx.CurrentCandidateFingerprint : null,
             testRunId: null,
             artifactPath: checkResult.ResolvedArtifactPath).ConfigureAwait(false);
+    }
+
+    private async Task<WorkflowCheckEvaluationContext> BuildCheckEvaluationContextAsync(
+        TaskItem task,
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        WorkflowStepExecutionRecord currentExec,
+        ComposedWorkflowStepPrompt? composedForExit,
+        WorkflowAdvanceRequest? advanceRequest,
+        string? effectiveSessionId,
+        CancellationToken cancellationToken)
+    {
+        bool hasActiveWorkspace = await _vcsProvider.HasActiveWorkspaceAsync(task, cancellationToken).ConfigureAwait(false);
+        bool candidateIsClean = true;
+        string? currentFingerprint = null;
+        IReadOnlyList<string>? dirtyFiles = null;
+        bool? hasChanges = null;
+        int? changedPathsCount = null;
+        bool? scopeIsCompliant = null;
+        string? scopeFailureSummary = null;
+
+        if (hasActiveWorkspace)
+        {
+            VcsCandidateSnapshot snap = await _vcsProvider.CaptureCandidateAsync(task, cancellationToken).ConfigureAwait(false);
+            candidateIsClean = snap.IsClean;
+            currentFingerprint = snap.Fingerprint;
+            dirtyFiles = snap.DirtyFiles;
+            changedPathsCount = snap.ChangedPaths.Count;
+            hasChanges = snap.ChangedPaths.Count > 0 || snap.Files.Count > 0 || !snap.IsClean;
+
+            ScopeEvaluationResult scopeEval = _governanceService is not null
+                ? _governanceService.EvaluateChangedPaths(task, snap.ChangedPaths)
+                : ScopePathMatcher.Evaluate(
+                    snap.ChangedPaths,
+                    task.AllowedScopes,
+                    task.ExcludedScopes,
+                    _boardService.Config.ScopeExemptPatterns,
+                    _boardService.Config.ScopeEnforcement);
+            scopeIsCompliant = !scopeEval.IsViolation;
+            if (scopeEval.IsViolation)
+            {
+                StringBuilder sb = new();
+                if (scopeEval.MissingRequiredScope)
+                {
+                    sb.Append($"工单 #{task.Id} 未声明 AllowedScopes（RequireScope）。");
+                }
+                if (scopeEval.ExcludedViolations.Count > 0)
+                {
+                    sb.Append($"触犯黑名单文件（{scopeEval.ExcludedViolations.Count} 个）：{string.Join("、", scopeEval.ExcludedViolations.Take(8))}。");
+                }
+                if (scopeEval.OutOfScopeFiles.Count > 0)
+                {
+                    sb.Append($"超出批准范围文件（{scopeEval.OutOfScopeFiles.Count} 个）：{string.Join("、", scopeEval.OutOfScopeFiles.Take(8))}。");
+                }
+                scopeFailureSummary = sb.ToString();
+            }
+        }
+
+        IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
+        (string? verifiedFingerprint, string? reviewedFingerprint, string? latestExplicitVerdict) =
+            ResolveCandidateFingerprintsForCheck(executions, graph, task);
+
+        Dictionary<string, string?> stepSessionIds = new(StringComparer.Ordinal);
+        List<WorkflowVerifiedTestEvidence> testEvidences = [];
+        WorkflowStepExecutionRecord? latestCompletedExec = null;
+        WorkflowStepExecutionRecord? latestCompletedReviewExec = null;
+        WorkflowStepExecutionRecord? latestCompletedImplExec = null;
+
+        for (int i = 0; i < executions.Count; i++)
+        {
+            WorkflowStepExecutionRecord ex = executions[i];
+            if (ex.Status != WorkflowStepExecutionStatus.Completed
+                || string.Equals(ex.ExecutionId, currentExec.ExecutionId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            latestCompletedExec = ex;
+            if (!string.IsNullOrWhiteSpace(ex.SessionId))
+            {
+                stepSessionIds[ex.StepId] = ex.SessionId;
+            }
+
+            CompiledWorkflowStep? exStep = graph.FindStep(ex.StepId);
+            if (exStep is null)
+            {
+                continue;
+            }
+
+            if (exStep.Kind == WorkflowStepKind.Verify
+                && exStep.VerifyMode == WorkflowVerifyMode.TestQueue
+                && string.Equals(ex.Verdict, "pass", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(ex.CandidateFingerprint))
+            {
+                WorkflowTemplateContext exTplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, exStep, BuildComposeOptions(task));
+                string? renderedStepPreset = exStep.VerifyPreset is not null
+                    ? WorkflowTemplateRenderer.Render(exStep.VerifyPreset, exTplCtx).Trim()
+                    : null;
+                string effectiveVerifiedPreset = !string.IsNullOrWhiteSpace(renderedStepPreset)
+                    ? renderedStepPreset
+                    : (!string.IsNullOrWhiteSpace(task.VerifyPreset) ? task.VerifyPreset.Trim() : BoardCoreConsts.VERIFY_PRESET_DEFAULT);
+                testEvidences.Add(new WorkflowVerifiedTestEvidence(effectiveVerifiedPreset, ex.CandidateFingerprint, ex.TestRunId));
+            }
+
+            if (exStep.Kind == WorkflowStepKind.Agent)
+            {
+                bool isReviewStep = exStep.EvidenceKind == WorkflowEvidenceKind.Review
+                    || exStep.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit;
+                if (isReviewStep)
+                {
+                    latestCompletedReviewExec = ex;
+                }
+                else if (exStep.EvidenceKind == WorkflowEvidenceKind.Code
+                    || exStep.Workspace == WorkflowWorkspaceMode.Isolated
+                    || !string.Equals(exStep.Id, step.Id, StringComparison.Ordinal))
+                {
+                    latestCompletedImplExec = ex;
+                }
+            }
+        }
+
+        WorkflowTemplateContext tplCtx = composedForExit?.TemplateContext
+            ?? WorkflowPromptComposer.BuildTemplateContext(run, graph, step, BuildComposeOptions(task));
+
+        IReadOnlyList<string> requiredOutputs;
+        if (composedForExit is not null)
+        {
+            requiredOutputs = composedForExit.RenderedOutputs
+                .Where(o => o.Required)
+                .Select(o => o.Path)
+                .ToList();
+        }
+        else if (latestCompletedExec is not null && graph.FindStep(latestCompletedExec.StepId) is { Outputs.Count: > 0 } prevStep)
+        {
+            WorkflowTemplateContext prevTplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, prevStep, BuildComposeOptions(task));
+            requiredOutputs = prevStep.Outputs
+                .Where(o => o.Required)
+                .Select(o => WorkflowTemplateRenderer.Render(o.Path, prevTplCtx))
+                .ToList();
+        }
+        else
+        {
+            requiredOutputs = [];
+        }
+
+        bool isExitConditionMode = advanceRequest is not null;
+        string? reviewerSessionId = isExitConditionMode
+            ? effectiveSessionId
+            : (latestCompletedReviewExec?.SessionId ?? latestCompletedExec?.SessionId);
+        string? reviewerFp = isExitConditionMode
+            ? (advanceRequest!.CandidateFingerprint ?? (candidateIsClean ? currentFingerprint : null))
+            : (latestCompletedReviewExec?.CandidateFingerprint ?? reviewedFingerprint);
+        string? explicitVerdict = isExitConditionMode
+            ? advanceRequest!.Verdict
+            : latestExplicitVerdict;
+        IReadOnlyDictionary<string, string>? stepFields = isExitConditionMode
+            ? advanceRequest!.Fields
+            : latestCompletedExec?.Output?.Fields;
+        string? stepOutputText = isExitConditionMode
+            ? (advanceRequest!.Output ?? advanceRequest.Summary)
+            : (latestCompletedExec?.Output?.Output ?? latestCompletedExec?.Output?.Summary);
+        string? defaultArtifactPath = isExitConditionMode
+            ? (advanceRequest!.ArtifactPath ?? composedForExit?.RenderedOutputs.FirstOrDefault()?.Path)
+            : latestCompletedExec?.Output?.ArtifactPath;
+
+        return new WorkflowCheckEvaluationContext
+        {
+            TemplateContext = tplCtx,
+            CarrierKind = WorkflowCarrierKind.TaskBound,
+            StorageDirPath = run.StorageDirPath,
+            WorkspaceDirPath = hasActiveWorkspace ? task.WorktreePath : null,
+            HasActiveWorkspace = hasActiveWorkspace,
+            ExplicitVerdict = explicitVerdict,
+            CandidateIsClean = candidateIsClean,
+            DirtyFiles = dirtyFiles,
+            HasChanges = hasChanges,
+            ChangedPathsCount = changedPathsCount,
+            ScopeIsCompliant = scopeIsCompliant,
+            ScopeFailureSummary = scopeFailureSummary,
+            CurrentCandidateFingerprint = currentFingerprint,
+            VerifiedCandidateFingerprint = verifiedFingerprint,
+            ReviewedCandidateFingerprint = reviewedFingerprint,
+            RequiredOutputPaths = requiredOutputs,
+            StepFields = stepFields,
+            StepOutputText = stepOutputText,
+            DefaultArtifactPath = defaultArtifactPath,
+            CurrentSessionId = reviewerSessionId,
+            ImplementationSessionId = latestCompletedImplExec?.SessionId,
+            ImplementationStepId = latestCompletedImplExec?.StepId,
+            StepSessionIds = stepSessionIds,
+            ReviewerCandidateFingerprint = reviewerFp,
+            DefaultVerifyPreset = task.VerifyPreset,
+            VerifiedTestEvidences = testEvidences,
+            DoesVerifyPresetCover = _boardService.Config.DoesVerifyPresetCover,
+            TestPassedChecker = requiredPreset =>
+            {
+                if (_testQueueService is not null
+                    && !string.IsNullOrWhiteSpace(currentFingerprint)
+                    && _testQueueService.TryGetVerifiedTreeRecord(task.Id, requiredPreset, _boardService.Config, out PersistedVerifiedTree? verifiedRecord)
+                    && string.Equals(verifiedRecord.TreeHash, currentFingerprint, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (true, verifiedRecord.PresetKey, null,
+                        $"当前候选指纹（{currentFingerprint[..Math.Min(12, currentFingerprint.Length)]}）已通过托管测试队列验证（verifiedPreset={verifiedRecord.PresetKey}，覆盖 {requiredPreset}，runId={verifiedRecord.RunId}）。");
+                }
+
+                return (false, null, "TEST_NOT_PASSED",
+                    $"当前候选指纹（{(string.IsNullOrWhiteSpace(currentFingerprint) ? "-" : currentFingerprint[..Math.Min(12, currentFingerprint.Length)])}）尚未通过覆盖 '{requiredPreset}' 的托管测试。");
+            }
+        };
     }
 
     private async Task<bool> ExecuteDeliverStepAsync(
@@ -2994,7 +3500,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             if (verifiedFp is null
                 && step.Kind == WorkflowStepKind.Verify
-                && step.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command
+                && step.VerifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset
                 && string.Equals(exec.Verdict, "pass", StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(exec.CandidateFingerprint))
             {

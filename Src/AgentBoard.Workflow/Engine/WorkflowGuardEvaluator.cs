@@ -2,20 +2,58 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Workflow.Engine;
 
+public sealed record WorkflowVerifiedTestEvidence(
+    string VerifyPreset,
+    string CandidateFingerprint,
+    string? TestRunId = null);
+
+public sealed record WorkflowCheckItemOutcome(
+    WorkflowCheckKind Kind,
+    bool Passed,
+    string Summary,
+    string? FailureCode = null,
+    string? ResolvedArtifactPath = null,
+    string? DiagnosticNote = null);
+
 public sealed class WorkflowCheckEvaluationContext
 {
     public required WorkflowTemplateContext TemplateContext { get; init; }
+    public WorkflowCarrierKind CarrierKind { get; init; } = WorkflowCarrierKind.TaskBound;
     public string? StorageDirPath { get; init; }
+    public string? WorkspaceDirPath { get; init; }
+    public bool HasActiveWorkspace { get; init; }
     public string? ExplicitVerdict { get; init; }
     public bool CandidateIsClean { get; init; } = true;
+    public IReadOnlyList<string>? DirtyFiles { get; init; }
+    public bool? HasChanges { get; init; }
+    public int? ChangedPathsCount { get; init; }
+    public bool? ScopeIsCompliant { get; init; }
+    public string? ScopeFailureSummary { get; init; }
     public string? CurrentCandidateFingerprint { get; init; }
     public string? VerifiedCandidateFingerprint { get; init; }
     public string? ReviewedCandidateFingerprint { get; init; }
+    public IReadOnlyList<string>? RequiredOutputPaths { get; init; }
+    public IReadOnlyDictionary<string, string>? StepFields { get; init; }
+    public string? StepOutputText { get; init; }
+    public string? DefaultArtifactPath { get; init; }
+    public string? CurrentSessionId { get; init; }
+    public string? ImplementationSessionId { get; init; }
+    public string? ImplementationStepId { get; init; }
+    public IReadOnlyDictionary<string, string?>? StepSessionIds { get; init; }
+    public string? ReviewerCandidateFingerprint { get; init; }
+    public string? ReviewerAuditorId { get; init; }
+    public IReadOnlySet<string>? PreviousAuditorIds { get; init; }
+    public string? DefaultVerifyPreset { get; init; }
+    public IReadOnlyList<WorkflowVerifiedTestEvidence>? VerifiedTestEvidences { get; init; }
+    public Func<string?, string?, bool>? DoesVerifyPresetCover { get; init; }
+    public Func<string, (bool Passed, string? VerifiedPreset, string? FailureCode, string Detail)>? TestPassedChecker { get; init; }
 }
 
 public sealed record WorkflowCheckResult(
@@ -23,7 +61,8 @@ public sealed record WorkflowCheckResult(
     string Verdict,
     string Summary,
     string? ResolvedArtifactPath = null,
-    string? FailureCode = null);
+    string? FailureCode = null,
+    IReadOnlyList<WorkflowCheckItemOutcome>? ItemResults = null);
 
 public sealed record WorkflowCandidateIntegrityResult(
     bool Valid,
@@ -40,6 +79,27 @@ public static partial class WorkflowGuardEvaluator
 {
     private static readonly string[] DefaultPassValues = ["pass", "passed", "consensus", "approved", "ok", "true"];
     private static readonly string[] DefaultFailValues = ["fail", "failed", "needs_changes", "rejected", "error", "false"];
+    private static readonly string[] BlockingCountKeys =
+    [
+        "blockingFindingsCount",
+        "blocking_findings_count",
+        "blockingFindings",
+        "blocking_findings",
+        "blockingCount",
+        "blocking_count"
+    ];
+    private static readonly HashSet<string> BlockingSeverities = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "blocking",
+        "blocker",
+        "critical",
+        "high",
+        "error",
+        "p0",
+        "sev0",
+        "sev1"
+    };
+    private static readonly TimeSpan CheckRegexTimeout = TimeSpan.FromMilliseconds(250);
 
     [GeneratedRegex(@"^\s*(?:<!--\s*)?(?:[-*+]\s+|>\s+|#{1,6}\s+)?(?:\*{1,2}|_{1,2}|`)?(?<key>[A-Za-z0-9_-]+)(?:\*{1,2}|_{1,2}|`)?\s*[:=]\s*(?:\*{1,2}|_{1,2})?\s*(?:\*{1,2}|_{1,2}|`|""|')?(?<val>[A-Za-z0-9_-]+)(?:\*{1,2}|_{1,2}|`|""|')?(?:\s*-->)?\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
     private static partial Regex VerdictLineRegex();
@@ -84,6 +144,14 @@ public static partial class WorkflowGuardEvaluator
                 diagnostics.Add(new WorkflowDiagnostic(
                     "SESSION_LOCAL_TEST_QUEUE_UNSUPPORTED",
                     $"session_local 模式不支持托管测试队列步骤 '{step.Id}'（verify.mode=test_queue），请通过 task_bound 工单运行。",
+                    step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.CheckPreset)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_CHECK_PRESET_UNSUPPORTED",
+                    $"session_local 模式没有隔离工单工作区与主仓受信任环境，不支持 verify(mode: check_preset) 步骤 '{step.Id}'，请通过 task_bound 工单运行。",
                     step.Id));
             }
 
@@ -155,6 +223,53 @@ public static partial class WorkflowGuardEvaluator
         return diagnostics;
     }
 
+    public static IReadOnlyList<WorkflowDiagnostic> ValidateCheckPresetConfigSafety(
+        string stepId,
+        string presetName,
+        WorkflowCheckPresetConfig preset)
+    {
+        ArgumentNullException.ThrowIfNull(preset);
+        List<WorkflowDiagnostic> diagnostics = [];
+
+        bool hasCommand = !string.IsNullOrWhiteSpace(preset.Command);
+        bool hasExecutable = !string.IsNullOrWhiteSpace(preset.Executable);
+        if (!hasCommand && !hasExecutable)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "CHECK_PRESET_INVALID_CONFIG",
+                $"主仓校验预设 '{presetName}' 缺少静态 command 或 executable。",
+                stepId));
+        }
+        else if (hasCommand && hasExecutable)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "CHECK_PRESET_INVALID_CONFIG",
+                $"主仓校验预设 '{presetName}' 不能同时设置 command 与 executable。",
+                stepId));
+        }
+
+        if (hasCommand && preset.Args is { Count: > 0 })
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "CHECK_PRESET_INVALID_CONFIG",
+                $"主仓校验预设 '{presetName}' 使用 command 时不应同时声明 args。",
+                stepId));
+        }
+
+        if (WorkflowTemplateRenderer.ContainsTemplateToken(preset.Command)
+            || WorkflowTemplateRenderer.ContainsTemplateToken(preset.Executable)
+            || WorkflowTemplateRenderer.ContainsTemplateToken(preset.WorkingDirectory)
+            || (preset.Args is not null && preset.Args.Any(WorkflowTemplateRenderer.ContainsTemplateToken)))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "CHECK_PRESET_INTERPOLATION_FORBIDDEN",
+                $"主仓校验预设 '{presetName}' 包含禁止的模板插值标记。",
+                stepId));
+        }
+
+        return diagnostics;
+    }
+
     /// <summary>
     /// 校验 verify(mode: command) 执行前后的 Candidate 双采一致性：
     /// 强制 HasActiveWorkspaceAsync &amp;&amp; before.IsClean &amp;&amp; after.IsClean &amp;&amp; before.Fingerprint == after.Fingerprint。
@@ -204,12 +319,1181 @@ public static partial class WorkflowGuardEvaluator
         ArgumentNullException.ThrowIfNull(step);
         ArgumentNullException.ThrowIfNull(context);
 
-        if (step.Kind != WorkflowStepKind.Verify || step.VerifyMode != WorkflowVerifyMode.Check || step.Check is null)
+        if (step.Kind != WorkflowStepKind.Verify || step.VerifyMode != WorkflowVerifyMode.Check)
         {
             return new WorkflowCheckResult(false, "fail", $"步骤 '{step.Id}' 未配置有效的 verify(mode: check) 规则。", FailureCode: "INVALID_CHECK_STEP");
         }
 
-        WorkflowCheckSpec spec = step.Check;
+        bool hasLegacyCheck = step.Check is not null
+            && (!string.IsNullOrWhiteSpace(step.Check.ArtifactPath)
+                || !string.IsNullOrWhiteSpace(step.Check.Expression)
+                || !string.IsNullOrWhiteSpace(step.Check.VerdictField)
+                || step.Check.RequireCleanCandidate
+                || step.Check.RequireCandidateMatch);
+        bool hasComposableChecks = step.Checks.Count > 0;
+
+        if (!hasLegacyCheck && !hasComposableChecks)
+        {
+            return new WorkflowCheckResult(false, "fail", $"步骤 '{step.Id}' 未配置有效的 verify(mode: check) 规则。", FailureCode: "INVALID_CHECK_STEP");
+        }
+
+        if (hasLegacyCheck && !hasComposableChecks)
+        {
+            return EvaluateLegacyCheckSpec(step.Check!, context);
+        }
+
+        if (!hasLegacyCheck && hasComposableChecks)
+        {
+            return EvaluateCheckItems(step.Checks, step.CheckMatch, context);
+        }
+
+        // Both legacy `check:` and composable `checks[]` present: evaluate legacy + composable items together under CheckMatch
+        WorkflowCheckResult legacyRes = EvaluateLegacyCheckSpec(step.Check!, context);
+        List<WorkflowCheckItemOutcome> outcomes =
+        [
+            new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.Verdict,
+                legacyRes.Passed,
+                legacyRes.Summary,
+                legacyRes.FailureCode,
+                legacyRes.ResolvedArtifactPath)
+        ];
+
+        foreach (CompiledWorkflowCheckItem item in step.Checks)
+        {
+            outcomes.Add(EvaluateSingleCheckItem(item, context));
+        }
+
+        return CombineCheckOutcomes(outcomes, step.CheckMatch, legacyRes.Passed ? legacyRes.Verdict : null);
+    }
+
+    public static WorkflowCheckResult EvaluateExitConditions(
+        CompiledWorkflowStep step,
+        WorkflowCheckEvaluationContext context)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (step.ExitConditions is null || step.ExitConditions.Checks.Count == 0)
+        {
+            return new WorkflowCheckResult(true, "pass", "未配置步骤退出门禁条件。");
+        }
+
+        return EvaluateCheckItems(step.ExitConditions.Checks, step.ExitConditions.Match, context);
+    }
+
+    public static WorkflowCheckResult EvaluateCheckItems(
+        IReadOnlyList<CompiledWorkflowCheckItem> checks,
+        WorkflowCheckMatchMode matchMode,
+        WorkflowCheckEvaluationContext context)
+    {
+        ArgumentNullException.ThrowIfNull(checks);
+        ArgumentNullException.ThrowIfNull(context);
+
+        if (checks.Count == 0)
+        {
+            return new WorkflowCheckResult(false, "fail", "未配置任何检查项。", FailureCode: "EMPTY_CHECKS");
+        }
+
+        List<WorkflowCheckItemOutcome> outcomes = new(checks.Count);
+        foreach (CompiledWorkflowCheckItem item in checks)
+        {
+            outcomes.Add(EvaluateSingleCheckItem(item, context));
+        }
+
+        return CombineCheckOutcomes(outcomes, matchMode, preferredVerdict: null);
+    }
+
+    private static WorkflowCheckResult CombineCheckOutcomes(
+        List<WorkflowCheckItemOutcome> outcomes,
+        WorkflowCheckMatchMode matchMode,
+        string? preferredVerdict)
+    {
+        bool passed = matchMode == WorkflowCheckMatchMode.Any
+            ? outcomes.Any(o => o.Passed)
+            : outcomes.All(o => o.Passed);
+
+        string? resolvedArtifact = outcomes.FirstOrDefault(o => !string.IsNullOrWhiteSpace(o.ResolvedArtifactPath))?.ResolvedArtifactPath;
+        int passCount = outcomes.Count(o => o.Passed);
+
+        if (passed)
+        {
+            List<string> notes = outcomes
+                .Where(o => !string.IsNullOrWhiteSpace(o.DiagnosticNote))
+                .Select(o => o.DiagnosticNote!)
+                .ToList();
+            string modeLabel = matchMode == WorkflowCheckMatchMode.Any ? "any" : "all";
+            string baseMsg = $"确定性检查通过（match={modeLabel}，{passCount}/{outcomes.Count} 项满足）。";
+            if (notes.Count > 0)
+            {
+                baseMsg += " 诊断：" + string.Join("；", notes);
+            }
+
+            return new WorkflowCheckResult(
+                true,
+                preferredVerdict ?? "pass",
+                baseMsg,
+                resolvedArtifact,
+                FailureCode: null,
+                ItemResults: outcomes);
+        }
+
+        List<WorkflowCheckItemOutcome> failedItems = outcomes.Where(o => !o.Passed).ToList();
+        string? primaryCode = failedItems.FirstOrDefault(o => !string.IsNullOrWhiteSpace(o.FailureCode))?.FailureCode ?? "CHECK_FAILED";
+        string details = string.Join("；", failedItems.Select(o => $"[{o.Kind}:{o.FailureCode ?? "FAIL"}] {o.Summary}"));
+        string modeDesc = matchMode == WorkflowCheckMatchMode.Any ? "any（无一满足）" : "all";
+        return new WorkflowCheckResult(
+            false,
+            "fail",
+            $"确定性检查未通过（match={modeDesc}，{passCount}/{outcomes.Count} 项满足）：{details}",
+            resolvedArtifact,
+            FailureCode: primaryCode,
+            ItemResults: outcomes);
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateSingleCheckItem(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context)
+    {
+        return item.Kind switch
+        {
+            WorkflowCheckKind.ArtifactExists => EvaluateArtifactExistsCheck(item, context),
+            WorkflowCheckKind.RequiredOutputs => EvaluateRequiredOutputsCheck(context),
+            WorkflowCheckKind.Verdict => EvaluateVerdictCheck(item, context),
+            WorkflowCheckKind.ReviewerIndependent => EvaluateReviewerIndependentCheck(item, context),
+            WorkflowCheckKind.TestPassed => EvaluateTestPassedCheck(item, context),
+            WorkflowCheckKind.WorkspaceClean => EvaluateWorkspaceCleanCheck(context),
+            WorkflowCheckKind.HasChanges => EvaluateHasChangesCheck(context),
+            WorkflowCheckKind.ScopeCompliant => EvaluateScopeCompliantCheck(context),
+            WorkflowCheckKind.Expression => EvaluateExpressionCheck(item, context),
+            _ => new WorkflowCheckItemOutcome(item.Kind, false, $"不支持的检查原语 '{item.Kind}'。", "UNSUPPORTED_CHECK_KIND")
+        };
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateArtifactExistsCheck(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context)
+    {
+        if (string.IsNullOrWhiteSpace(item.ArtifactPath))
+        {
+            return new WorkflowCheckItemOutcome(WorkflowCheckKind.ArtifactExists, false, "artifact_exists 缺少 artifactPath。", "ARTIFACT_PATH_EMPTY");
+        }
+
+        string renderedRelPath = WorkflowTemplateRenderer.Render(item.ArtifactPath, context.TemplateContext).Trim();
+        if (string.IsNullOrWhiteSpace(renderedRelPath))
+        {
+            return new WorkflowCheckItemOutcome(WorkflowCheckKind.ArtifactExists, false, $"artifactPath '{item.ArtifactPath}' 渲染结果为空。", "ARTIFACT_PATH_EMPTY");
+        }
+
+        if (!TryResolveCheckArtifactPath(renderedRelPath, item.PathScope, context, out string? resolvedPath, out string? failureCode, out string? errorMsg)
+            || resolvedPath is null)
+        {
+            return new WorkflowCheckItemOutcome(WorkflowCheckKind.ArtifactExists, false, errorMsg ?? $"产物 '{renderedRelPath}' 校验失败。", failureCode ?? "ARTIFACT_NOT_FOUND");
+        }
+
+        FileInfo fileInfo = new(resolvedPath);
+        if (fileInfo.Length > WorkflowLimits.MaxCheckArtifactBytes)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ArtifactExists,
+                false,
+                $"产物文件 '{renderedRelPath}' 体积（{fileInfo.Length} 字节）超过 {WorkflowLimits.MaxCheckArtifactBytes} 字节上限。",
+                "ARTIFACT_TOO_LARGE",
+                resolvedPath);
+        }
+
+        if (item.MinBytes.HasValue && fileInfo.Length < item.MinBytes.Value)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ArtifactExists,
+                false,
+                $"产物文件 '{renderedRelPath}' 体积（{fileInfo.Length} 字节）小于最小要求 {item.MinBytes.Value} 字节。",
+                "ARTIFACT_TOO_SMALL",
+                resolvedPath);
+        }
+
+        string content = File.ReadAllText(resolvedPath, Encoding.UTF8);
+        if (item.NonEmpty && string.IsNullOrWhiteSpace(content))
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ArtifactExists,
+                false,
+                $"产物文件 '{renderedRelPath}' 内容为空。",
+                "ARTIFACT_EMPTY",
+                resolvedPath);
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.ContainsRegex))
+        {
+            try
+            {
+                Regex regex = new(item.ContainsRegex, RegexOptions.CultureInvariant | RegexOptions.Multiline, CheckRegexTimeout);
+                if (!regex.IsMatch(content))
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ArtifactExists,
+                        false,
+                        $"产物文件 '{renderedRelPath}' 未匹配必需正则 `{item.ContainsRegex}`。",
+                        "ARTIFACT_REGEX_NOT_MATCHED",
+                        resolvedPath);
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ArtifactExists,
+                    false,
+                    $"产物文件 '{renderedRelPath}' 匹配 containsRegex 超时。",
+                    "ARTIFACT_REGEX_TIMEOUT",
+                    resolvedPath);
+            }
+            catch (ArgumentException ex)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ArtifactExists,
+                    false,
+                    $"containsRegex 正则非法：{ex.Message}",
+                    "INVALID_CHECK_REGEX",
+                    resolvedPath);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.NotContainsRegex))
+        {
+            try
+            {
+                Regex regex = new(item.NotContainsRegex, RegexOptions.CultureInvariant | RegexOptions.Multiline, CheckRegexTimeout);
+                if (regex.IsMatch(content))
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ArtifactExists,
+                        false,
+                        $"产物文件 '{renderedRelPath}' 命中禁止正则 `{item.NotContainsRegex}`。",
+                        "ARTIFACT_FORBIDDEN_REGEX_MATCHED",
+                        resolvedPath);
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ArtifactExists,
+                    false,
+                    $"产物文件 '{renderedRelPath}' 匹配 notContainsRegex 超时。",
+                    "ARTIFACT_REGEX_TIMEOUT",
+                    resolvedPath);
+            }
+            catch (ArgumentException ex)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ArtifactExists,
+                    false,
+                    $"notContainsRegex 正则非法：{ex.Message}",
+                    "INVALID_CHECK_REGEX",
+                    resolvedPath);
+            }
+        }
+
+        return new WorkflowCheckItemOutcome(
+            WorkflowCheckKind.ArtifactExists,
+            true,
+            $"产物文件 '{renderedRelPath}' 存在且满足校验要求（{fileInfo.Length} 字节）。",
+            ResolvedArtifactPath: resolvedPath);
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateRequiredOutputsCheck(WorkflowCheckEvaluationContext context)
+    {
+        IReadOnlyList<string> requiredPaths = context.RequiredOutputPaths ?? [];
+        if (requiredPaths.Count == 0)
+        {
+            return new WorkflowCheckItemOutcome(WorkflowCheckKind.RequiredOutputs, true, "当前步骤未声明必填 outputs，检查通过。");
+        }
+
+        List<string> missingOrInvalid = [];
+        string? firstResolved = null;
+        string? firstFailureCode = null;
+
+        foreach (string rawPath in requiredPaths)
+        {
+            string trimmed = rawPath.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                continue;
+            }
+
+            if (!TryResolveCheckArtifactPath(trimmed, pathScope: "auto", context, out string? resolvedPath, out string? code, out string? err)
+                || resolvedPath is null)
+            {
+                firstFailureCode ??= code ?? "REQUIRED_OUTPUTS_MISSING";
+                missingOrInvalid.Add($"'{trimmed}'（{err ?? "不存在"}）");
+                continue;
+            }
+
+            FileInfo info = new(resolvedPath);
+            if (info.Length > WorkflowLimits.MaxCheckArtifactBytes)
+            {
+                firstFailureCode ??= "ARTIFACT_TOO_LARGE";
+                missingOrInvalid.Add($"'{trimmed}'（体积超限）");
+                continue;
+            }
+
+            string content = File.ReadAllText(resolvedPath, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                firstFailureCode ??= "ARTIFACT_EMPTY";
+                missingOrInvalid.Add($"'{trimmed}'（内容为空）");
+                continue;
+            }
+
+            firstResolved ??= resolvedPath;
+        }
+
+        if (missingOrInvalid.Count > 0)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.RequiredOutputs,
+                false,
+                $"必填 outputs 缺失或为空：{string.Join("，", missingOrInvalid)}。",
+                firstFailureCode == "ARTIFACT_SANDBOX_VIOLATION" ? "ARTIFACT_SANDBOX_VIOLATION" : "REQUIRED_OUTPUTS_MISSING",
+                firstResolved);
+        }
+
+        return new WorkflowCheckItemOutcome(
+            WorkflowCheckKind.RequiredOutputs,
+            true,
+            $"全部 {requiredPaths.Count} 个必填 outputs 均已落盘且非空。",
+            ResolvedArtifactPath: firstResolved);
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateVerdictCheck(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context)
+    {
+        string fieldName = string.IsNullOrWhiteSpace(item.VerdictField) ? "verdict" : item.VerdictField.Trim();
+        string? resolvedArtifactPath = null;
+        string? artifactContent = null;
+
+        string? rawArtifactPath = !string.IsNullOrWhiteSpace(item.ArtifactPath)
+            ? WorkflowTemplateRenderer.Render(item.ArtifactPath, context.TemplateContext).Trim()
+            : context.DefaultArtifactPath;
+
+        if (!string.IsNullOrWhiteSpace(rawArtifactPath))
+        {
+            if (TryResolveCheckArtifactPath(rawArtifactPath, item.PathScope, context, out string? fullPath, out string? code, out string? err)
+                && fullPath is not null)
+            {
+                FileInfo info = new(fullPath);
+                if (info.Length > WorkflowLimits.MaxCheckArtifactBytes)
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.Verdict,
+                        false,
+                        $"裁决产物文件 '{rawArtifactPath}' 超过大小上限。",
+                        "ARTIFACT_TOO_LARGE",
+                        fullPath);
+                }
+
+                resolvedArtifactPath = fullPath;
+                artifactContent = File.ReadAllText(fullPath, Encoding.UTF8);
+            }
+            else if (!string.IsNullOrWhiteSpace(item.ArtifactPath))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.Verdict,
+                    false,
+                    err ?? $"裁决产物文件 '{rawArtifactPath}' 不存在或越界。",
+                    code ?? "ARTIFACT_NOT_FOUND");
+            }
+        }
+
+        string? fieldFromStepFields = TryGetDictionaryValueIgnoreCase(context.StepFields, fieldName);
+        string? extracted = ExtractVerdict(artifactContent, fieldName)
+            ?? fieldFromStepFields
+            ?? ExtractVerdict(context.StepOutputText, fieldName)
+            ?? context.ExplicitVerdict;
+
+        if (string.IsNullOrWhiteSpace(extracted))
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.Verdict,
+                false,
+                $"未能从产物或步骤输出中提取裁决字段 '{fieldName}'。",
+                "VERDICT_NOT_FOUND",
+                resolvedArtifactPath);
+        }
+
+        string normalized = extracted.Trim().ToLowerInvariant();
+        IReadOnlyList<string> passValues = item.PassValues.Count > 0 ? item.PassValues : DefaultPassValues;
+        IReadOnlyList<string> failValues = item.FailValues.Count > 0 ? item.FailValues : DefaultFailValues;
+
+        if (!passValues.Any(v => string.Equals(v, normalized, StringComparison.OrdinalIgnoreCase)))
+        {
+            bool isExplicitFail = failValues.Any(v => string.Equals(v, normalized, StringComparison.OrdinalIgnoreCase));
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.Verdict,
+                false,
+                isExplicitFail
+                    ? $"裁决检查未通过：{fieldName}={extracted}。"
+                    : $"裁决字段 '{fieldName}' 的值 '{extracted}' 不在允许的通过值列表中。",
+                isExplicitFail ? "VERDICT_FAILED" : "VERDICT_UNRECOGNIZED",
+                resolvedArtifactPath);
+        }
+
+        if (item.MaxBlockingFindings.HasValue)
+        {
+            int? blockingCount = ExtractBlockingFindingsCount(artifactContent ?? context.StepOutputText, context.StepFields);
+            if (!blockingCount.HasValue)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.Verdict,
+                    false,
+                    $"配置了 maxBlockingFindings={item.MaxBlockingFindings.Value}，但未在产物或 fields 中找到结构化 blockingFindings / blockingFindingsCount / findings 字段。",
+                    "BLOCKING_FINDINGS_MISSING",
+                    resolvedArtifactPath);
+            }
+
+            if (blockingCount.Value > item.MaxBlockingFindings.Value)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.Verdict,
+                    false,
+                    $"阻塞级问题数（{blockingCount.Value}）超过允许上限 maxBlockingFindings={item.MaxBlockingFindings.Value}。",
+                    "BLOCKING_FINDINGS_EXCEEDED",
+                    resolvedArtifactPath);
+            }
+
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.Verdict,
+                true,
+                $"裁决检查通过：{fieldName}={extracted}，blockingFindings={blockingCount.Value} <= {item.MaxBlockingFindings.Value}。",
+                ResolvedArtifactPath: resolvedArtifactPath);
+        }
+
+        return new WorkflowCheckItemOutcome(
+            WorkflowCheckKind.Verdict,
+            true,
+            $"裁决检查通过：{fieldName}={extracted}。",
+            ResolvedArtifactPath: resolvedArtifactPath);
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateReviewerIndependentCheck(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context)
+    {
+        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
+        {
+            string? auditorId = context.ReviewerAuditorId;
+            if (string.IsNullOrWhiteSpace(auditorId))
+            {
+                auditorId = TryGetDictionaryValueIgnoreCase(context.StepFields, "auditorId")
+                    ?? TryGetDictionaryValueIgnoreCase(context.StepFields, "auditor_id")
+                    ?? ExtractVerdict(context.StepOutputText, "auditorId")
+                    ?? ExtractVerdict(context.StepOutputText, "auditor_id");
+            }
+
+            if (string.IsNullOrWhiteSpace(auditorId))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    "session_local 单会话降级模式下，reviewer_independent 要求在 fields 或输出中声明独立 auditorId。",
+                    "AUDITOR_ID_REQUIRED");
+            }
+
+            string trimmedAuditor = auditorId.Trim();
+            if (string.Equals(trimmedAuditor, "self", StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(context.CurrentSessionId)
+                    && string.Equals(trimmedAuditor, context.CurrentSessionId, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(context.ImplementationSessionId)
+                    && string.Equals(trimmedAuditor, context.ImplementationSessionId, StringComparison.OrdinalIgnoreCase)))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"session_local 降级校验失败：auditorId '{trimmedAuditor}' 不得复用当前会话 ID 或使用 'self'。",
+                    "AUDITOR_ID_NOT_INDEPENDENT");
+            }
+
+            if (context.PreviousAuditorIds is not null && context.PreviousAuditorIds.Contains(trimmedAuditor))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"session_local 降级校验失败：auditorId '{trimmedAuditor}' 已在前序轮次中使用，请派遣全新独立子代理并提供新 auditorId。",
+                    "AUDITOR_ID_REUSED");
+            }
+
+            string diagNote = $"session_local 单会话降级：已通过独立 auditorId='{trimmedAuditor}' 校验（非跨会话物理隔离，请确保由独立子代理执行）。";
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ReviewerIndependent,
+                true,
+                diagNote,
+                DiagnosticNote: diagNote);
+        }
+
+        // TaskBound mode: enforce distinct SessionId from upstream implementation step + candidate fingerprint consistency
+        if (string.IsNullOrWhiteSpace(context.CurrentSessionId))
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ReviewerIndependent,
+                false,
+                "无法获取审查步骤的 SessionId，无法证明审查会话独立性。",
+                "REVIEWER_SESSION_MISSING");
+        }
+
+        string? implSessionId = context.ImplementationSessionId;
+        string? implStepLabel = context.ImplementationStepId;
+        if (!string.IsNullOrWhiteSpace(item.AgainstStepId))
+        {
+            implStepLabel = item.AgainstStepId;
+            if (context.StepSessionIds is null
+                || !context.StepSessionIds.TryGetValue(item.AgainstStepId, out implSessionId)
+                || string.IsNullOrWhiteSpace(implSessionId))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"未找到指定上游实现步骤 '{item.AgainstStepId}' 的已完成会话 SessionId，无法验证审查独立性。",
+                    "IMPLEMENTATION_SESSION_MISSING");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(implSessionId)
+            && string.Equals(context.CurrentSessionId.Trim(), implSessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ReviewerIndependent,
+                false,
+                $"审查会话（{context.CurrentSessionId}）与上游实现步骤 '{implStepLabel ?? "implementation"}' 复用了同一 SessionId，违反独立审查要求。",
+                "REVIEWER_NOT_INDEPENDENT");
+        }
+
+        if (item.RequireCandidateMatch)
+        {
+            string? reviewerFp = context.ReviewerCandidateFingerprint ?? context.ReviewedCandidateFingerprint;
+            if (string.IsNullOrWhiteSpace(context.CurrentCandidateFingerprint))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    "当前工作区缺少有效候选指纹（candidateFingerprint），无法校验审查指纹一致性。",
+                    "CANDIDATE_FINGERPRINT_MISSING");
+            }
+
+            if (string.IsNullOrWhiteSpace(reviewerFp))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    "缺少审查步骤对应的候选指纹（candidateFingerprint），无法证明审查的是当前工作区代码。",
+                    "REVIEW_FINGERPRINT_MISSING");
+            }
+
+            if (!string.Equals(reviewerFp.Trim(), context.CurrentCandidateFingerprint.Trim(), StringComparison.Ordinal))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"审查指纹（{reviewerFp}）与当前工作区候选指纹（{context.CurrentCandidateFingerprint}）不一致。",
+                    "REVIEW_FINGERPRINT_MISMATCH");
+            }
+        }
+
+        return new WorkflowCheckItemOutcome(
+            WorkflowCheckKind.ReviewerIndependent,
+            true,
+            $"独立审查校验通过（reviewerSession={context.CurrentSessionId} != implSession={implSessionId ?? "-"}，candidateFingerprint 一致）。");
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateTestPassedCheck(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context)
+    {
+        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.TestPassed,
+                false,
+                "session_local 模式不支持托管测试校验（test_passed），请通过 task_bound 工单运行。",
+                "TEST_PASSED_UNSUPPORTED_IN_SESSION_LOCAL");
+        }
+
+        if (!context.HasActiveWorkspace)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.TestPassed,
+                false,
+                "当前工单没有活跃隔离工作区，无法验证托管测试通过记录。",
+                "NO_ACTIVE_WORKSPACE");
+        }
+
+        if (!context.CandidateIsClean)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.TestPassed,
+                false,
+                "当前工作区存在未提交脏改动，托管测试通过状态已失效。",
+                "CANDIDATE_DIRTY");
+        }
+
+        if (string.IsNullOrWhiteSpace(context.CurrentCandidateFingerprint))
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.TestPassed,
+                false,
+                "未能采集到当前工作区精确候选指纹，无法校验托管测试通过状态。",
+                "CANDIDATE_FINGERPRINT_MISSING");
+        }
+
+        string renderedPreset = !string.IsNullOrWhiteSpace(item.VerifyPreset)
+            ? WorkflowTemplateRenderer.Render(item.VerifyPreset, context.TemplateContext).Trim()
+            : string.Empty;
+        string requiredPreset = !string.IsNullOrWhiteSpace(renderedPreset)
+            ? renderedPreset
+            : (!string.IsNullOrWhiteSpace(context.DefaultVerifyPreset)
+                ? context.DefaultVerifyPreset.Trim()
+                : BoardCoreConsts.VERIFY_PRESET_DEFAULT);
+
+        if (context.TestPassedChecker is not null)
+        {
+            (bool passed, string? verifiedPreset, string? failCode, string detail) = context.TestPassedChecker(requiredPreset);
+            if (passed)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.TestPassed,
+                    true,
+                    string.IsNullOrWhiteSpace(detail)
+                        ? $"当前候选指纹已通过覆盖 '{requiredPreset}' 的托管测试（verifiedPreset={verifiedPreset ?? requiredPreset}）。"
+                        : detail);
+            }
+
+            // Fallback to explicit VerifiedTestEvidences if supplied
+            if (TryMatchVerifiedTestEvidences(context, requiredPreset, out WorkflowVerifiedTestEvidence? fallbackMatch)
+                && fallbackMatch is not null)
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.TestPassed,
+                    true,
+                    $"当前候选指纹（{context.CurrentCandidateFingerprint[..Math.Min(12, context.CurrentCandidateFingerprint.Length)]}）已通过覆盖 '{requiredPreset}' 的托管测试（verifiedPreset={fallbackMatch.VerifyPreset}）。");
+            }
+
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.TestPassed,
+                false,
+                string.IsNullOrWhiteSpace(detail)
+                    ? $"当前候选指纹尚未通过覆盖 '{requiredPreset}' 的托管测试。"
+                    : detail,
+                failCode ?? "TEST_NOT_PASSED");
+        }
+
+        if (TryMatchVerifiedTestEvidences(context, requiredPreset, out WorkflowVerifiedTestEvidence? matched)
+            && matched is not null)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.TestPassed,
+                true,
+                $"当前候选指纹（{context.CurrentCandidateFingerprint[..Math.Min(12, context.CurrentCandidateFingerprint.Length)]}）已通过覆盖 '{requiredPreset}' 的托管测试（verifiedPreset={matched.VerifyPreset}）。");
+        }
+
+        return new WorkflowCheckItemOutcome(
+            WorkflowCheckKind.TestPassed,
+            false,
+            $"当前候选指纹（{context.CurrentCandidateFingerprint[..Math.Min(12, context.CurrentCandidateFingerprint.Length)]}）尚未通过覆盖 '{requiredPreset}' 的托管测试。",
+            "TEST_NOT_PASSED");
+    }
+
+    private static bool TryMatchVerifiedTestEvidences(
+        WorkflowCheckEvaluationContext context,
+        string requiredPreset,
+        out WorkflowVerifiedTestEvidence? matched)
+    {
+        if (context.VerifiedTestEvidences is null || string.IsNullOrWhiteSpace(context.CurrentCandidateFingerprint))
+        {
+            matched = null;
+            return false;
+        }
+
+        Func<string?, string?, bool> covers = context.DoesVerifyPresetCover
+            ?? ((verified, required) => string.Equals(
+                string.IsNullOrWhiteSpace(verified) ? BoardCoreConsts.VERIFY_PRESET_DEFAULT : verified.Trim(),
+                string.IsNullOrWhiteSpace(required) ? BoardCoreConsts.VERIFY_PRESET_DEFAULT : required.Trim(),
+                StringComparison.OrdinalIgnoreCase));
+
+        foreach (WorkflowVerifiedTestEvidence ev in context.VerifiedTestEvidences)
+        {
+            if (string.Equals(ev.CandidateFingerprint, context.CurrentCandidateFingerprint, StringComparison.OrdinalIgnoreCase)
+                && covers(ev.VerifyPreset, requiredPreset))
+            {
+                matched = ev;
+                return true;
+            }
+        }
+
+        matched = null;
+        return false;
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateWorkspaceCleanCheck(WorkflowCheckEvaluationContext context)
+    {
+        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.WorkspaceClean,
+                false,
+                "session_local 模式未绑定工单工作区，无法执行 workspace_clean 检查。",
+                "NO_ACTIVE_WORKSPACE");
+        }
+
+        if (!context.CandidateIsClean)
+        {
+            string dirtyHint = context.DirtyFiles is { Count: > 0 }
+                ? $"（未提交文件：{string.Join("、", context.DirtyFiles.Take(8))}）"
+                : string.Empty;
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.WorkspaceClean,
+                false,
+                $"工作区存在未提交脏改动{dirtyHint}。",
+                "WORKSPACE_DIRTY");
+        }
+
+        return new WorkflowCheckItemOutcome(WorkflowCheckKind.WorkspaceClean, true, "工作区干净，无未提交脏改动。");
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateHasChangesCheck(WorkflowCheckEvaluationContext context)
+    {
+        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal || !context.HasActiveWorkspace)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.HasChanges,
+                false,
+                "当前没有活跃隔离工作区，无法校验相对基线的改动（has_changes）。",
+                "NO_ACTIVE_WORKSPACE");
+        }
+
+        bool hasChanges = context.HasChanges ?? ((context.ChangedPathsCount ?? 0) > 0 || !context.CandidateIsClean);
+        if (!hasChanges)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.HasChanges,
+                false,
+                "相对基线不存在任何有效提交或文件改动。",
+                "NO_CHANGES_DETECTED");
+        }
+
+        string countHint = context.ChangedPathsCount.HasValue ? $"（共 {context.ChangedPathsCount.Value} 个改动路径）" : string.Empty;
+        return new WorkflowCheckItemOutcome(WorkflowCheckKind.HasChanges, true, $"相对基线存在有效改动{countHint}。");
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateScopeCompliantCheck(WorkflowCheckEvaluationContext context)
+    {
+        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ScopeCompliant,
+                false,
+                "session_local 模式不支持工单修改范围校验（scope_compliant）。",
+                "SCOPE_CHECK_UNSUPPORTED_IN_SESSION_LOCAL");
+        }
+
+        if (!context.HasActiveWorkspace)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ScopeCompliant,
+                false,
+                "当前工单没有活跃隔离工作区，无法执行 scope_compliant 检查。",
+                "NO_ACTIVE_WORKSPACE");
+        }
+
+        if (!context.ScopeIsCompliant.HasValue)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ScopeCompliant,
+                false,
+                "缺少范围治理评估结果，无法确认改动文件是否合规。",
+                "SCOPE_EVALUATION_UNAVAILABLE");
+        }
+
+        if (!context.ScopeIsCompliant.Value)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ScopeCompliant,
+                false,
+                string.IsNullOrWhiteSpace(context.ScopeFailureSummary)
+                    ? "改动文件超出工单 AllowedScopes 或触犯 ExcludedScopes。"
+                    : context.ScopeFailureSummary,
+                "SCOPE_VIOLATION");
+        }
+
+        return new WorkflowCheckItemOutcome(WorkflowCheckKind.ScopeCompliant, true, "改动文件严格满足工单 AllowedScopes 与 ExcludedScopes 约束。");
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateExpressionCheck(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context)
+    {
+        if (string.IsNullOrWhiteSpace(item.Expression))
+        {
+            return new WorkflowCheckItemOutcome(WorkflowCheckKind.Expression, false, "expression 检查缺少表达式内容。", "EXPRESSION_EMPTY");
+        }
+
+        string renderedExpr = WorkflowTemplateRenderer.Render(item.Expression, context.TemplateContext).Trim();
+        bool passed = EvaluateSafeBooleanExpression(renderedExpr);
+        return passed
+            ? new WorkflowCheckItemOutcome(WorkflowCheckKind.Expression, true, $"表达式检查通过：{renderedExpr}")
+            : new WorkflowCheckItemOutcome(WorkflowCheckKind.Expression, false, $"表达式检查未通过：{renderedExpr}", "EXPRESSION_FALSE");
+    }
+
+    private static bool TryResolveCheckArtifactPath(
+        string rawRelPath,
+        string? pathScope,
+        WorkflowCheckEvaluationContext context,
+        out string? resolvedFullPath,
+        out string? failureCode,
+        out string? errorMessage)
+    {
+        resolvedFullPath = null;
+        failureCode = null;
+        errorMessage = null;
+
+        string relPath = rawRelPath.Trim();
+        string effectiveScope = string.IsNullOrWhiteSpace(pathScope) ? "auto" : pathScope.Trim().ToLowerInvariant();
+        if (relPath.StartsWith("workspace:", StringComparison.OrdinalIgnoreCase))
+        {
+            effectiveScope = "workspace";
+            relPath = relPath["workspace:".Length..].Trim();
+        }
+        else if (relPath.StartsWith("storage:", StringComparison.OrdinalIgnoreCase))
+        {
+            effectiveScope = "storage";
+            relPath = relPath["storage:".Length..].Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(relPath))
+        {
+            failureCode = "ARTIFACT_PATH_EMPTY";
+            errorMessage = "产物相对路径不能为空。";
+            return false;
+        }
+
+        static bool TryCheckUnderRoot(
+            string rootDir,
+            string relativePath,
+            out string? candidatePath,
+            out bool sandboxViolation,
+            out string? err)
+        {
+            candidatePath = null;
+            sandboxViolation = false;
+            err = null;
+
+            if (!WorkflowLibraryStore.TryResolveSandboxedPath(rootDir, relativePath, out string? fullPath, out string? pathErr)
+                || fullPath is null)
+            {
+                sandboxViolation = true;
+                err = pathErr ?? $"产物路径 '{relativePath}' 越出允许沙箱目录。";
+                return false;
+            }
+
+            if (!WorkflowLibraryStore.EnsureNoSymlinkEscape(rootDir, fullPath, out string? symlinkErr))
+            {
+                sandboxViolation = true;
+                err = symlinkErr ?? $"产物路径 '{relativePath}' 包含越出沙箱目录的符号链接或目录联接。";
+                return false;
+            }
+
+            candidatePath = fullPath;
+            return File.Exists(fullPath);
+        }
+
+        if (effectiveScope == "storage")
+        {
+            if (string.IsNullOrWhiteSpace(context.StorageDirPath))
+            {
+                failureCode = "STORAGE_DIR_MISSING";
+                errorMessage = $"未配置运行存储目录，无法读取产物 '{relPath}'。";
+                return false;
+            }
+
+            if (TryCheckUnderRoot(context.StorageDirPath, relPath, out string? path, out bool violation, out string? err))
+            {
+                resolvedFullPath = path;
+                return true;
+            }
+
+            failureCode = violation ? "ARTIFACT_SANDBOX_VIOLATION" : "ARTIFACT_NOT_FOUND";
+            errorMessage = violation ? err : $"必需产物文件不存在（storage）：'{relPath}'。";
+            return false;
+        }
+
+        if (effectiveScope == "workspace")
+        {
+            if (string.IsNullOrWhiteSpace(context.WorkspaceDirPath))
+            {
+                failureCode = "WORKSPACE_DIR_MISSING";
+                errorMessage = $"当前运行没有活跃工作区，无法读取工作区文件 '{relPath}'。";
+                return false;
+            }
+
+            if (TryCheckUnderRoot(context.WorkspaceDirPath, relPath, out string? path, out bool violation, out string? err))
+            {
+                resolvedFullPath = path;
+                return true;
+            }
+
+            failureCode = violation ? "ARTIFACT_SANDBOX_VIOLATION" : "ARTIFACT_NOT_FOUND";
+            errorMessage = violation ? err : $"必需工作区文件不存在（workspace）：'{relPath}'。";
+            return false;
+        }
+
+        // auto: check storage first, then workspace (reject sandbox violation immediately on either root)
+        bool hasAnyRoot = false;
+        if (!string.IsNullOrWhiteSpace(context.StorageDirPath))
+        {
+            hasAnyRoot = true;
+            if (TryCheckUnderRoot(context.StorageDirPath, relPath, out string? storagePath, out bool storageViolation, out string? storageErr))
+            {
+                resolvedFullPath = storagePath;
+                return true;
+            }
+
+            if (storageViolation)
+            {
+                failureCode = "ARTIFACT_SANDBOX_VIOLATION";
+                errorMessage = storageErr;
+                return false;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(context.WorkspaceDirPath))
+        {
+            hasAnyRoot = true;
+            if (TryCheckUnderRoot(context.WorkspaceDirPath, relPath, out string? wsPath, out bool wsViolation, out string? wsErr))
+            {
+                resolvedFullPath = wsPath;
+                return true;
+            }
+
+            if (wsViolation)
+            {
+                failureCode = "ARTIFACT_SANDBOX_VIOLATION";
+                errorMessage = wsErr;
+                return false;
+            }
+        }
+
+        if (!hasAnyRoot)
+        {
+            failureCode = "STORAGE_DIR_MISSING";
+            errorMessage = $"未配置运行存储目录或工作区，无法读取产物 '{relPath}'。";
+            return false;
+        }
+
+        failureCode = "ARTIFACT_NOT_FOUND";
+        errorMessage = $"必需产物文件不存在：'{relPath}'。";
+        return false;
+    }
+
+    public static int? ExtractBlockingFindingsCount(
+        string? content,
+        IReadOnlyDictionary<string, string>? fields = null)
+    {
+        if (!string.IsNullOrWhiteSpace(content))
+        {
+            string trimmed = content.Trim();
+            if (trimmed.StartsWith('{') && trimmed.EndsWith('}'))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(trimmed);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        int? fromJson = TryExtractBlockingCountFromJsonObject(doc.RootElement);
+                        if (fromJson.HasValue)
+                        {
+                            return fromJson.Value;
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Fall through to frontmatter / line-based parsing
+                }
+            }
+
+            foreach (string key in BlockingCountKeys)
+            {
+                string? rawVal = ExtractVerdict(content, key);
+                if (!string.IsNullOrWhiteSpace(rawVal)
+                    && int.TryParse(rawVal.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                    && parsed >= 0)
+                {
+                    return parsed;
+                }
+            }
+        }
+
+        if (fields is not null)
+        {
+            foreach (string key in BlockingCountKeys)
+            {
+                string? rawField = TryGetDictionaryValueIgnoreCase(fields, key);
+                if (string.IsNullOrWhiteSpace(rawField))
+                {
+                    continue;
+                }
+
+                string trimmedField = rawField.Trim();
+                if (int.TryParse(trimmedField, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) && parsed >= 0)
+                {
+                    return parsed;
+                }
+
+                if (trimmedField.StartsWith('['))
+                {
+                    try
+                    {
+                        using JsonDocument arrDoc = JsonDocument.Parse(trimmedField);
+                        if (arrDoc.RootElement.ValueKind == JsonValueKind.Array)
+                        {
+                            return arrDoc.RootElement.GetArrayLength();
+                        }
+                    }
+                    catch (JsonException)
+                    {
+                    }
+                }
+            }
+
+            string? findingsField = TryGetDictionaryValueIgnoreCase(fields, "findings");
+            if (!string.IsNullOrWhiteSpace(findingsField) && findingsField.TrimStart().StartsWith('['))
+            {
+                try
+                {
+                    using JsonDocument arrDoc = JsonDocument.Parse(findingsField.Trim());
+                    if (arrDoc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        return CountBlockingItemsInFindingsArray(arrDoc.RootElement);
+                    }
+                }
+                catch (JsonException)
+                {
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static int? TryExtractBlockingCountFromJsonObject(JsonElement obj)
+    {
+        foreach (string key in BlockingCountKeys)
+        {
+            foreach (JsonProperty prop in obj.EnumerateObject())
+            {
+                if (!string.Equals(prop.Name, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out int num) && num >= 0)
+                {
+                    return num;
+                }
+
+                if (prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    return prop.Value.GetArrayLength();
+                }
+
+                if (prop.Value.ValueKind == JsonValueKind.String
+                    && int.TryParse(prop.Value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                    && parsed >= 0)
+                {
+                    return parsed;
+                }
+            }
+        }
+
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, "findings", StringComparison.OrdinalIgnoreCase)
+                && prop.Value.ValueKind == JsonValueKind.Array)
+            {
+                return CountBlockingItemsInFindingsArray(prop.Value);
+            }
+        }
+
+        return null;
+    }
+
+    private static int CountBlockingItemsInFindingsArray(JsonElement arrayElement)
+    {
+        int count = 0;
+        foreach (JsonElement elem in arrayElement.EnumerateArray())
+        {
+            if (elem.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            bool isBlocking = false;
+            foreach (JsonProperty prop in elem.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "blocking", StringComparison.OrdinalIgnoreCase)
+                    && prop.Value.ValueKind == JsonValueKind.True)
+                {
+                    isBlocking = true;
+                    break;
+                }
+
+                if ((string.Equals(prop.Name, "severity", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(prop.Name, "level", StringComparison.OrdinalIgnoreCase))
+                    && prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? sev = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(sev) && BlockingSeverities.Contains(sev.Trim()))
+                    {
+                        isBlocking = true;
+                        break;
+                    }
+                }
+            }
+
+            if (isBlocking)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static string? TryGetDictionaryValueIgnoreCase(IReadOnlyDictionary<string, string>? dict, string key)
+    {
+        if (dict is null)
+        {
+            return null;
+        }
+
+        if (dict.TryGetValue(key, out string? exact) && !string.IsNullOrWhiteSpace(exact))
+        {
+            return exact;
+        }
+
+        foreach ((string k, string v) in dict)
+        {
+            if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(v))
+            {
+                return v;
+            }
+        }
+
+        return null;
+    }
+
+    private static WorkflowCheckResult EvaluateLegacyCheckSpec(
+        WorkflowCheckSpec spec,
+        WorkflowCheckEvaluationContext context)
+    {
 
         if (spec.RequireCleanCandidate && !context.CandidateIsClean)
         {

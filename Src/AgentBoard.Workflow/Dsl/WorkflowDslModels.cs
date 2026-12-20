@@ -13,6 +13,9 @@ public static partial class WorkflowLimits
     public const int MaxSubflowDepth = 5;
     public const int MinMaxIterations = 1;
     public const int MaxMaxIterations = 50;
+    public const int DefaultMaxExitConditionRejections = 3;
+    public const int MinMaxExitConditionRejections = 1;
+    public const int MaxMaxExitConditionRejections = 10;
 
     [GeneratedRegex("^[a-z0-9][a-z0-9/_-]{0,95}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
     public static partial Regex BareWorkflowIdRegex();
@@ -112,7 +115,27 @@ public enum WorkflowVerifyMode
 {
     TestQueue = 0,
     Command = 1,
-    Check = 2
+    Check = 2,
+    CheckPreset = 3
+}
+
+public enum WorkflowCheckMatchMode
+{
+    All = 0,
+    Any = 1
+}
+
+public enum WorkflowCheckKind
+{
+    ArtifactExists = 0,
+    RequiredOutputs = 1,
+    Verdict = 2,
+    ReviewerIndependent = 3,
+    TestPassed = 4,
+    WorkspaceClean = 5,
+    HasChanges = 6,
+    ScopeCompliant = 7,
+    Expression = 8
 }
 
 public enum WorkflowDeliverMode
@@ -211,6 +234,52 @@ public sealed class WorkflowCheckSpec
     public string? Expression { get; set; }
     public bool RequireCleanCandidate { get; set; }
     public bool RequireCandidateMatch { get; set; }
+    public string? Match { get; set; }
+    public List<WorkflowCheckItemSpec> Checks { get; set; } = [];
+}
+
+public sealed class WorkflowCheckItemSpec
+{
+    /// <summary>
+    /// 纯只读确定性检查原语：artifact_exists | required_outputs | verdict | reviewer_independent |
+    /// test_passed | workspace_clean | has_changes | scope_compliant | expression
+    /// </summary>
+    public string Kind { get; set; } = string.Empty;
+    public string? Description { get; set; }
+
+    // artifact_exists & verdict
+    public string? ArtifactPath { get; set; }
+    /// <summary>
+    /// 沙箱根目录范围：storage（默认）| workspace | auto（先 storage，再 workspace）。
+    /// </summary>
+    public string? PathScope { get; set; }
+    public bool? NonEmpty { get; set; }
+    public long? MinBytes { get; set; }
+    public string? ContainsRegex { get; set; }
+    public string? NotContainsRegex { get; set; }
+
+    // verdict
+    public string? VerdictField { get; set; }
+    public List<string> PassValues { get; set; } = [];
+    public List<string> FailValues { get; set; } = [];
+    public int? MaxBlockingFindings { get; set; }
+
+    // reviewer_independent
+    public string? AgainstStepId { get; set; }
+    public bool? RequireCandidateMatch { get; set; }
+
+    // test_passed
+    public string? VerifyPreset { get; set; }
+
+    // expression
+    public string? Expression { get; set; }
+}
+
+public sealed class WorkflowExitConditionsSpec
+{
+    public string? Match { get; set; }
+    public int? MaxRejections { get; set; }
+    public List<WorkflowCheckItemSpec> Checks { get; set; } = [];
 }
 
 public sealed class WorkflowDecisionBranch
@@ -248,6 +317,7 @@ public sealed class WorkflowStepDefinition
     public string? GovernanceBridgeEnabled { get; set; }
     public bool PreserveProposedScopes { get; set; }
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
+    public WorkflowExitConditionsSpec? ExitConditions { get; set; }
     public string? Next { get; set; }
 
     // Approval fields
@@ -270,7 +340,10 @@ public sealed class WorkflowStepDefinition
     public string? WorkingDirectory { get; set; }
     public int? TimeoutSeconds { get; set; }
     public bool? RequireCleanCandidate { get; set; }
+    public string? CheckPreset { get; set; }
     public WorkflowCheckSpec? Check { get; set; }
+    public string? Match { get; set; }
+    public List<WorkflowCheckItemSpec> Checks { get; set; } = [];
     public string? OnPass { get; set; }
     public string? OnFail { get; set; }
 

@@ -22,6 +22,7 @@ public sealed class CompiledWorkflowGraph
     public Dictionary<string, CompiledSubflowDomain> SubflowDomains { get; set; } = new(StringComparer.Ordinal);
 
     public bool HasCommandVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.Command);
+    public bool HasCheckPresetVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.CheckPreset);
 
     public CompiledWorkflowStep? FindStep(string stepId)
     {
@@ -490,6 +491,7 @@ public sealed class CompiledWorkflowStep
     public string? GovernanceBridgeEnabled { get; set; }
     public bool PreserveProposedScopes { get; set; }
     public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
+    public CompiledWorkflowExitConditions? ExitConditions { get; set; }
     public string? Next { get; set; }
 
     // Approval properties
@@ -509,7 +511,10 @@ public sealed class CompiledWorkflowStep
     public string? WorkingDirectory { get; set; }
     public int? TimeoutSeconds { get; set; }
     public bool RequireCleanCandidate { get; set; }
+    public string? CheckPreset { get; set; }
     public WorkflowCheckSpec? Check { get; set; }
+    public WorkflowCheckMatchMode CheckMatch { get; set; } = WorkflowCheckMatchMode.All;
+    public List<CompiledWorkflowCheckItem> Checks { get; set; } = [];
     public string? OnPass { get; set; }
     public string? OnFail { get; set; }
 
@@ -523,6 +528,33 @@ public sealed class CompiledWorkflowStep
     public string? OnMergeFail { get; set; }
 
     public List<CompiledWorkflowEdge> OutgoingEdges { get; set; } = [];
+}
+
+public sealed class CompiledWorkflowCheckItem
+{
+    public WorkflowCheckKind Kind { get; set; }
+    public string? Description { get; set; }
+    public string? ArtifactPath { get; set; }
+    public string? PathScope { get; set; }
+    public bool NonEmpty { get; set; } = true;
+    public long? MinBytes { get; set; }
+    public string? ContainsRegex { get; set; }
+    public string? NotContainsRegex { get; set; }
+    public string? VerdictField { get; set; }
+    public List<string> PassValues { get; set; } = [];
+    public List<string> FailValues { get; set; } = [];
+    public int? MaxBlockingFindings { get; set; }
+    public string? AgainstStepId { get; set; }
+    public bool RequireCandidateMatch { get; set; } = true;
+    public string? VerifyPreset { get; set; }
+    public string? Expression { get; set; }
+}
+
+public sealed class CompiledWorkflowExitConditions
+{
+    public WorkflowCheckMatchMode Match { get; set; } = WorkflowCheckMatchMode.All;
+    public int MaxRejections { get; set; } = WorkflowLimits.DefaultMaxExitConditionRejections;
+    public List<CompiledWorkflowCheckItem> Checks { get; set; } = [];
 }
 
 public sealed class CompiledWorkflowEdge

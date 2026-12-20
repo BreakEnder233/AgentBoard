@@ -133,6 +133,14 @@ public sealed class BoardProjectConfig
     public List<string> VerifyCommands { get; set; } = [];
     public Dictionary<string, List<string>> VerifyPresets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, List<string>> VerifyPresetCovers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, WorkflowCheckPresetConfig> _checkPresets = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, WorkflowCheckPresetConfig> CheckPresets
+    {
+        get => _checkPresets;
+        set => _checkPresets = value is null
+            ? new Dictionary<string, WorkflowCheckPresetConfig>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, WorkflowCheckPresetConfig>(value, StringComparer.OrdinalIgnoreCase);
+    }
     public Dictionary<string, List<ConfiguredModelOption>> AdapterModels { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public string ResolveWorktreeRootPath()
@@ -214,6 +222,17 @@ public sealed class BoardProjectConfig
     }
 
     public BoardProjectConfig CloneShallow() => (BoardProjectConfig)MemberwiseClone();
+
+    public bool TryGetCheckPreset(string? presetName, out WorkflowCheckPresetConfig? preset)
+    {
+        if (string.IsNullOrWhiteSpace(presetName))
+        {
+            preset = null;
+            return false;
+        }
+
+        return _checkPresets.TryGetValue(presetName.Trim(), out preset) && preset is not null;
+    }
 
     public IReadOnlyList<string> ResolveVerifyCommands(string? verifyPreset)
     {
@@ -353,4 +372,17 @@ public sealed class VerifyScalePolicyConfig
     public List<string> DisallowedPatterns { get; set; } = [];
     public bool BlockOnViolation { get; set; } = true;
     public bool AllowAgentSelfWaiver { get; set; } = false;
+}
+
+/// <summary>
+/// 主仓库管理员白名单校验预设（供 verify(mode: check_preset) 安全引用，严禁从任务 Worktree 的 .agentboard.json 读取）。
+/// </summary>
+public sealed class WorkflowCheckPresetConfig
+{
+    public string? Executable { get; set; }
+    public List<string> Args { get; set; } = [];
+    public string? Command { get; set; }
+    public string? WorkingDirectory { get; set; }
+    public int? TimeoutSeconds { get; set; }
+    public string? Description { get; set; }
 }

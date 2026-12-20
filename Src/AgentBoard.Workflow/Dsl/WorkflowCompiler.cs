@@ -765,7 +765,7 @@ public sealed class WorkflowCompiler
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "INVALID_VERIFY_MODE",
-                        $"verify 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：test_queue, command, check。",
+                        $"verify 步骤 '{compiledId}' 的 mode '{step.Mode}' 无效，允许值：test_queue, command, check, check_preset。",
                         compiledId));
                 }
             }
@@ -837,8 +837,8 @@ public sealed class WorkflowCompiler
                     ? ValidateAndRewriteTemplate(step.Check.ArtifactPath, def, instancePrefix, localStepIds, compiledId, diagnostics)
                     : null,
                 VerdictField = step.Check.VerdictField,
-                PassValues = [.. step.Check.PassValues],
-                FailValues = [.. step.Check.FailValues],
+                PassValues = [.. (step.Check.PassValues ?? [])],
+                FailValues = [.. (step.Check.FailValues ?? [])],
                 Expression = step.Check.Expression is not null
                     ? ValidateAndRewriteTemplate(step.Check.Expression, def, instancePrefix, localStepIds, compiledId, diagnostics)
                     : null,
@@ -846,6 +846,78 @@ public sealed class WorkflowCompiler
                 RequireCandidateMatch = step.Check.RequireCandidateMatch
             };
         }
+
+        string? rawCheckMatch = !string.IsNullOrWhiteSpace(step.Match) ? step.Match : step.Check?.Match;
+        WorkflowCheckMatchMode compiledCheckMatch = ParseCheckMatchMode(rawCheckMatch, compiledId, "match", diagnostics);
+        List<WorkflowCheckItemSpec> combinedRawChecks = [];
+        if (step.Checks is { Count: > 0 })
+        {
+            combinedRawChecks.AddRange(step.Checks);
+        }
+        if (step.Check?.Checks is { Count: > 0 })
+        {
+            combinedRawChecks.AddRange(step.Check.Checks);
+        }
+        List<CompiledWorkflowCheckItem> compiledChecks = CompileCheckItems(
+            combinedRawChecks,
+            def,
+            instancePrefix,
+            localStepIds,
+            compiledId,
+            "checks",
+            diagnostics);
+
+        CompiledWorkflowExitConditions? compiledExitConditions = null;
+        if (step.ExitConditions is not null)
+        {
+            if (step.Kind != WorkflowStepKind.Agent)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "EXIT_CONDITIONS_ONLY_FOR_AGENT",
+                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 exitConditions（仅 agent 步骤支持退出门禁条件）。",
+                    compiledId));
+            }
+            else
+            {
+                WorkflowCheckMatchMode exitMatch = ParseCheckMatchMode(step.ExitConditions.Match, compiledId, "exitConditions.match", diagnostics);
+                int maxRejections = step.ExitConditions.MaxRejections ?? WorkflowLimits.DefaultMaxExitConditionRejections;
+                if (maxRejections < WorkflowLimits.MinMaxExitConditionRejections || maxRejections > WorkflowLimits.MaxMaxExitConditionRejections)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_MAX_REJECTIONS",
+                        $"步骤 '{compiledId}' 的 exitConditions.maxRejections 必须在 {WorkflowLimits.MinMaxExitConditionRejections}..{WorkflowLimits.MaxMaxExitConditionRejections} 之间，当前值：{maxRejections}。",
+                        compiledId));
+                }
+
+                List<CompiledWorkflowCheckItem> exitChecks = CompileCheckItems(
+                    step.ExitConditions.Checks ?? [],
+                    def,
+                    instancePrefix,
+                    localStepIds,
+                    compiledId,
+                    "exitConditions.checks",
+                    diagnostics);
+
+                if (exitChecks.Count == 0)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "EXIT_CONDITIONS_EMPTY_CHECKS",
+                        $"步骤 '{compiledId}' 声明了 exitConditions，必须至少包含一条 check 规则。",
+                        compiledId));
+                }
+
+                compiledExitConditions = new CompiledWorkflowExitConditions
+                {
+                    Match = exitMatch,
+                    MaxRejections = maxRejections,
+                    Checks = exitChecks
+                };
+            }
+        }
+
+        string? validatedCheckPreset = step.CheckPreset is not null
+            ? ValidateCheckPresetTemplate(step.CheckPreset, def, compiledId, diagnostics)
+            : null;
 
         string? validatedStepAdapter = step.Adapter is not null
             ? ValidateRoutingTemplate(step.Adapter, def, "adapter", compiledId, diagnostics)
@@ -878,6 +950,7 @@ public sealed class WorkflowCompiler
             GovernanceBridgeEnabled = rewrittenGovernanceBridgeEnabled,
             PreserveProposedScopes = step.PreserveProposedScopes,
             Outputs = rewrittenOutputs,
+            ExitConditions = compiledExitConditions,
             ArtifactPaths = rewrittenArtifactPaths,
             RequireNoteOnReject = step.RequireNoteOnReject,
             VerifyMode = verifyMode,
@@ -889,8 +962,11 @@ public sealed class WorkflowCompiler
             Args = [.. step.Args],
             WorkingDirectory = step.WorkingDirectory,
             TimeoutSeconds = step.TimeoutSeconds,
-            RequireCleanCandidate = step.RequireCleanCandidate ?? (verifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command),
+            RequireCleanCandidate = step.RequireCleanCandidate ?? (verifyMode is WorkflowVerifyMode.TestQueue or WorkflowVerifyMode.Command or WorkflowVerifyMode.CheckPreset),
+            CheckPreset = validatedCheckPreset,
             Check = rewrittenCheck,
+            CheckMatch = compiledCheckMatch,
+            Checks = compiledChecks,
             DeliverMode = deliverMode,
             SummaryTemplate = rewrittenSummaryTemplate,
             WalkthroughPath = rewrittenWalkthroughPath
@@ -996,7 +1072,7 @@ public sealed class WorkflowCompiler
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "VERIFY_MODE_REQUIRED",
-                        $"verify 步骤 '{compiledId}' 必须声明 mode（test_queue | command | check）。",
+                        $"verify 步骤 '{compiledId}' 必须声明 mode（test_queue | command | check | check_preset）。",
                         compiledId));
                 }
 
@@ -1185,6 +1261,216 @@ public sealed class WorkflowCompiler
         return compiled;
     }
 
+    private static List<CompiledWorkflowCheckItem> CompileCheckItems(
+        IReadOnlyList<WorkflowCheckItemSpec> rawItems,
+        WorkflowDefinition definingDoc,
+        string? instancePrefix,
+        HashSet<string> localStepIds,
+        string ownerStepId,
+        string fieldLabel,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        List<CompiledWorkflowCheckItem> result = [];
+        for (int i = 0; i < rawItems.Count; i++)
+        {
+            WorkflowCheckItemSpec raw = rawItems[i];
+            if (raw is null)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_ITEM",
+                    $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}] 不能为空。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (!TryParseCheckKind(raw.Kind, out WorkflowCheckKind parsedKind))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_KIND",
+                    $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}] 使用了无效的检查类型 '{raw.Kind}'，允许值：artifact_exists, required_outputs, verdict, reviewer_independent, test_passed, workspace_clean, has_changes, scope_compliant, expression。",
+                    ownerStepId));
+                continue;
+            }
+
+            string? rewrittenArtifactPath = raw.ArtifactPath is not null
+                ? ValidateAndRewriteTemplate(raw.ArtifactPath, definingDoc, instancePrefix, localStepIds, ownerStepId, diagnostics)
+                : null;
+            string? rewrittenExpression = raw.Expression is not null
+                ? ValidateAndRewriteTemplate(raw.Expression, definingDoc, instancePrefix, localStepIds, ownerStepId, diagnostics)
+                : null;
+            string? rewrittenVerifyPreset = raw.VerifyPreset is not null
+                ? ValidateAndRewriteTemplate(raw.VerifyPreset, definingDoc, instancePrefix, localStepIds, ownerStepId, diagnostics)
+                : null;
+
+            string? rewrittenAgainstStepId = null;
+            if (!string.IsNullOrWhiteSpace(raw.AgainstStepId))
+            {
+                string trimmedAgainst = raw.AgainstStepId.Trim();
+                int slashIndex = trimmedAgainst.IndexOf('/');
+                string rootLocal = slashIndex >= 0 ? trimmedAgainst[..slashIndex] : trimmedAgainst;
+                rewrittenAgainstStepId = !string.IsNullOrEmpty(instancePrefix) && localStepIds.Contains(rootLocal)
+                    ? PrefixStepId(instancePrefix, trimmedAgainst)
+                    : trimmedAgainst;
+            }
+
+            result.Add(new CompiledWorkflowCheckItem
+            {
+                Kind = parsedKind,
+                Description = raw.Description,
+                ArtifactPath = rewrittenArtifactPath,
+                PathScope = string.IsNullOrWhiteSpace(raw.PathScope) ? null : raw.PathScope.Trim().ToLowerInvariant(),
+                NonEmpty = raw.NonEmpty ?? true,
+                MinBytes = raw.MinBytes,
+                ContainsRegex = raw.ContainsRegex,
+                NotContainsRegex = raw.NotContainsRegex,
+                VerdictField = string.IsNullOrWhiteSpace(raw.VerdictField) ? null : raw.VerdictField.Trim(),
+                PassValues = [.. (raw.PassValues ?? [])],
+                FailValues = [.. (raw.FailValues ?? [])],
+                MaxBlockingFindings = raw.MaxBlockingFindings,
+                AgainstStepId = rewrittenAgainstStepId,
+                RequireCandidateMatch = raw.RequireCandidateMatch ?? true,
+                VerifyPreset = rewrittenVerifyPreset,
+                Expression = rewrittenExpression
+            });
+        }
+
+        return result;
+    }
+
+    private static WorkflowCheckMatchMode ParseCheckMatchMode(
+        string? rawMatch,
+        string ownerStepId,
+        string fieldName,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(rawMatch))
+        {
+            return WorkflowCheckMatchMode.All;
+        }
+
+        switch (rawMatch.Trim().ToLowerInvariant())
+        {
+            case "all":
+                return WorkflowCheckMatchMode.All;
+            case "any":
+                return WorkflowCheckMatchMode.Any;
+            default:
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_MATCH",
+                    $"步骤 '{ownerStepId}' 的 {fieldName} 值 '{rawMatch}' 无效，允许值：all, any。",
+                    ownerStepId));
+                return WorkflowCheckMatchMode.All;
+        }
+    }
+
+    private static bool TryParseCheckKind(string? rawKind, out WorkflowCheckKind kind)
+    {
+        if (string.IsNullOrWhiteSpace(rawKind))
+        {
+            kind = default;
+            return false;
+        }
+
+        switch (rawKind.Trim().ToLowerInvariant().Replace('-', '_'))
+        {
+            case "artifact_exists":
+            case "artifactexists":
+                kind = WorkflowCheckKind.ArtifactExists;
+                return true;
+            case "required_outputs":
+            case "requiredoutputs":
+                kind = WorkflowCheckKind.RequiredOutputs;
+                return true;
+            case "verdict":
+                kind = WorkflowCheckKind.Verdict;
+                return true;
+            case "reviewer_independent":
+            case "reviewerindependent":
+                kind = WorkflowCheckKind.ReviewerIndependent;
+                return true;
+            case "test_passed":
+            case "testpassed":
+                kind = WorkflowCheckKind.TestPassed;
+                return true;
+            case "workspace_clean":
+            case "workspaceclean":
+                kind = WorkflowCheckKind.WorkspaceClean;
+                return true;
+            case "has_changes":
+            case "haschanges":
+                kind = WorkflowCheckKind.HasChanges;
+                return true;
+            case "scope_compliant":
+            case "scopecompliant":
+                kind = WorkflowCheckKind.ScopeCompliant;
+                return true;
+            case "expression":
+                kind = WorkflowCheckKind.Expression;
+                return true;
+            default:
+                kind = default;
+                return false;
+        }
+    }
+
+    private static string ValidateCheckPresetTemplate(
+        string template,
+        WorkflowDefinition definingDoc,
+        string ownerStepId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(template);
+        foreach (WorkflowTemplateToken token in tokens)
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNCLOSED",
+                    $"步骤 '{ownerStepId}' 的 checkPreset 中存在未闭合的模板占位符 '{{{{{token.Expression}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_EMPTY",
+                    $"步骤 '{ownerStepId}' 的 checkPreset 中存在空的模板占位符 '{{{{}}}}'。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "CHECK_PRESET_STEP_TEMPLATE_FORBIDDEN",
+                    $"步骤 '{ownerStepId}' 的 checkPreset 严禁引用 '{{{{{token.Expression}}}}}'（禁止使用 steps.* 动态输出切换校验预设）。",
+                    ownerStepId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                string inputName = token.Expression["inputs.".Length..];
+                if (string.IsNullOrWhiteSpace(inputName) || !definingDoc.Inputs.ContainsKey(inputName))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "TEMPLATE_UNDECLARED_INPUT",
+                        $"步骤 '{ownerStepId}' 的 checkPreset 引用了当前流程未声明的输入变量 '{{{{{token.Expression}}}}}'。",
+                        ownerStepId));
+                }
+                continue;
+            }
+
+            diagnostics.Add(new WorkflowDiagnostic(
+                "CHECK_PRESET_TEMPLATE_UNSUPPORTED_VARIABLE",
+                $"步骤 '{ownerStepId}' 的 checkPreset 仅允许静态预设名或 '{{{{inputs.*}}}}'，不支持变量 '{{{{{token.Expression}}}}}'。",
+                ownerStepId));
+        }
+
+        return template;
+    }
+
     private static string ValidateRoutingTemplate(
         string template,
         WorkflowDefinition definingDoc,
@@ -1355,6 +1641,10 @@ public sealed class WorkflowCompiler
                 return true;
             case "check":
                 mode = WorkflowVerifyMode.Check;
+                return true;
+            case "check_preset":
+            case "checkpreset":
+                mode = WorkflowVerifyMode.CheckPreset;
                 return true;
             default:
                 mode = default;

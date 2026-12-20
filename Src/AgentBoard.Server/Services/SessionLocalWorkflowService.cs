@@ -184,6 +184,13 @@ public sealed class SessionLocalWorkflowService
                 "session_local 模式没有隔离工单工作区，不支持 verify(mode: command) 步骤，请通过 task_bound 工单运行。")]);
         }
 
+        if (graph.HasCheckPresetVerify)
+        {
+            return FailureResult([new WorkflowDiagnostic(
+                "SESSION_LOCAL_CHECK_PRESET_UNSUPPORTED",
+                "session_local 模式没有隔离工单工作区与主仓受信任环境，不支持 verify(mode: check_preset) 步骤，请通过 task_bound 工单运行。")]);
+        }
+
         DateTimeOffset now = request.NowUtc ?? DateTimeOffset.UtcNow;
         WorkflowStartResult startResult = _engine.StartRun(graph, new WorkflowStartOptions
         {
@@ -373,6 +380,116 @@ public sealed class SessionLocalWorkflowService
                 WorkflowStepExecutionRecord currentExec = _repository.GetStepExecution(run.CurrentExecutionId)
                     ?? throw new InvalidOperationException($"找不到当前步骤执行记录 '{run.CurrentExecutionId}'。");
 
+                if (!string.Equals(request.StepToken, run.CurrentStepToken, StringComparison.Ordinal))
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        [new WorkflowDiagnostic("STALE_STEP_TOKEN", "StepToken 不匹配或已过期，已拒绝过时回调。", currentStep.Id)]);
+                }
+
+                if (!string.IsNullOrWhiteSpace(request.ExpectedStepId)
+                    && !string.Equals(request.ExpectedStepId, run.CurrentStepId, StringComparison.Ordinal))
+                {
+                    return new SessionLocalWorkflowOperationResult(
+                        false,
+                        run,
+                        graph,
+                        existingExecs,
+                        [],
+                        TryComposeCurrentStep(run, graph),
+                        [new WorkflowDiagnostic("STEP_ID_MISMATCH", $"期望推进步骤 '{request.ExpectedStepId}'，但当前活跃步骤为 '{run.CurrentStepId}'。", currentStep.Id)]);
+                }
+
+                if (currentStep.Kind == WorkflowStepKind.Agent && currentStep.ExitConditions is { Checks.Count: > 0 } exitConds)
+                {
+                    ComposedWorkflowStepPrompt composedForExit = WorkflowPromptComposer.Compose(
+                        run,
+                        graph,
+                        currentStep,
+                        BuildComposeOptions(run, graph, currentStep));
+                    WorkflowCheckEvaluationContext exitCheckCtx = BuildSessionLocalCheckContext(
+                        run,
+                        graph,
+                        currentStep,
+                        currentExec,
+                        existingExecs,
+                        composedForExit,
+                        request,
+                        explicitVerdictHint: request.Verdict);
+                    WorkflowCheckResult exitCheckResult = WorkflowGuardEvaluator.EvaluateExitConditions(currentStep, exitCheckCtx);
+                    if (!exitCheckResult.Passed)
+                    {
+                        currentExec.AdvanceRejectionCount++;
+                        int currentRejections = currentExec.AdvanceRejectionCount;
+                        int maxRejections = exitConds.MaxRejections;
+
+                        if (currentRejections >= maxRejections)
+                        {
+                            string escalationMsg = $"步骤 '{currentStep.Id}' 退出门禁连续未通过达到上限（{currentRejections}/{maxRejections}），已自动升级人工处理：{exitCheckResult.Summary}";
+                            currentExec.Status = WorkflowStepExecutionStatus.Failed;
+                            currentExec.Verdict = "escalated";
+                            currentExec.NextStepId = WorkflowTargets.Escalate;
+                            currentExec.TransitionEdgeKind = "ExitConditionEscalated";
+                            currentExec.Error = escalationMsg;
+                            currentExec.EndedAtUtc = now;
+
+                            run.Status = WorkflowRunStatus.Escalated;
+                            run.CurrentStepId = null;
+                            run.CurrentExecutionId = null;
+                            run.CurrentStepToken = null;
+                            run.ApprovalNonce = null;
+                            run.LastError = escalationMsg;
+                            run.OutcomeSummary = escalationMsg;
+                            run.CompletedAtUtc = now;
+                            run.UpdatedAtUtc = now;
+
+                            _repository.UpdateStepExecution(currentExec);
+                            _repository.UpdateRun(run);
+                            prunedRunIds = PruneTerminalRecordsInTransaction(now);
+
+                            return new SessionLocalWorkflowOperationResult(
+                                false,
+                                run,
+                                graph,
+                                _repository.GetStepExecutions(runId),
+                                [],
+                                CurrentPrompt: null,
+                                Diagnostics:
+                                [
+                                    new WorkflowDiagnostic("EXIT_CONDITION_ESCALATED", escalationMsg, currentStep.Id),
+                                    new WorkflowDiagnostic("EXIT_CONDITION_FAILED", exitCheckResult.Summary, currentStep.Id)
+                                ]);
+                        }
+
+                        currentExec.Error = exitCheckResult.Summary;
+                        run.LastError = exitCheckResult.Summary;
+                        run.UpdatedAtUtc = now;
+                        _repository.UpdateStepExecution(currentExec);
+                        _repository.UpdateRun(run);
+
+                        int remaining = Math.Max(0, maxRejections - currentRejections);
+                        return new SessionLocalWorkflowOperationResult(
+                            false,
+                            run,
+                            graph,
+                            _repository.GetStepExecutions(runId),
+                            [],
+                            TryComposeCurrentStep(run, graph),
+                            Diagnostics:
+                            [
+                                new WorkflowDiagnostic(
+                                    "EXIT_CONDITION_FAILED",
+                                    $"步骤 '{currentStep.Id}' 退出门禁未通过（第 {currentRejections}/{maxRejections} 次拒绝，剩余 {remaining} 次机会；当前 StepToken 保持不变，请补齐后重新 advance）：{exitCheckResult.Summary}",
+                                    currentStep.Id)
+                            ]);
+                    }
+                }
+
                 WorkflowAdvanceResult adv = _engine.Advance(run, currentExec, graph, new WorkflowAdvanceRequest
                 {
                     StepToken = request.StepToken,
@@ -444,6 +561,10 @@ public sealed class SessionLocalWorkflowService
         if (result.Succeeded)
         {
             _notifier?.NotifyChanged($"workflow_run_advanced:{runId}");
+        }
+        else if (result.Run?.Status == WorkflowRunStatus.Escalated)
+        {
+            _notifier?.NotifyChanged($"workflow_run_escalated:{runId}");
         }
 
         return result;
@@ -702,17 +823,16 @@ public sealed class SessionLocalWorkflowService
 
             if (step.Kind == WorkflowStepKind.Verify && step.VerifyMode == WorkflowVerifyMode.Check)
             {
-                WorkflowTemplateContext tplCtx = WorkflowPromptComposer.BuildTemplateContext(
+                IReadOnlyList<WorkflowStepExecutionRecord> currentExecs = _repository.GetStepExecutions(run.RunId);
+                WorkflowCheckEvaluationContext checkCtx = BuildSessionLocalCheckContext(
                     run,
                     graph,
                     step,
-                    BuildComposeOptions(run, graph, step));
-                WorkflowCheckEvaluationContext checkCtx = new()
-                {
-                    TemplateContext = tplCtx,
-                    StorageDirPath = run.StorageDirPath,
-                    ExplicitVerdict = explicitVerdictHint
-                };
+                    currentExec,
+                    currentExecs,
+                    composedForExit: null,
+                    advanceRequest: null,
+                    explicitVerdictHint: explicitVerdictHint);
                 explicitVerdictHint = null;
 
                 WorkflowCheckResult checkResult = WorkflowGuardEvaluator.EvaluateCheckStep(step, checkCtx);
@@ -900,6 +1020,116 @@ public sealed class SessionLocalWorkflowService
         }
 
         return HarnessPromptProfile.Generic;
+    }
+
+    private WorkflowCheckEvaluationContext BuildSessionLocalCheckContext(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        WorkflowStepExecutionRecord currentExec,
+        IReadOnlyList<WorkflowStepExecutionRecord> executions,
+        ComposedWorkflowStepPrompt? composedForExit,
+        SessionLocalWorkflowAdvanceRequest? advanceRequest,
+        string? explicitVerdictHint)
+    {
+        WorkflowTemplateContext tplCtx = composedForExit?.TemplateContext
+            ?? WorkflowPromptComposer.BuildTemplateContext(run, graph, step, BuildComposeOptions(run, graph, step));
+
+        WorkflowStepExecutionRecord? latestCompleted = null;
+        HashSet<string> previousAuditorIds = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string?> stepSessionIds = new(StringComparer.Ordinal);
+        foreach (WorkflowStepExecutionRecord ex in executions)
+        {
+            if (ex.Status != WorkflowStepExecutionStatus.Completed
+                || string.Equals(ex.ExecutionId, currentExec.ExecutionId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            latestCompleted = ex;
+            if (!string.IsNullOrWhiteSpace(ex.SessionId))
+            {
+                stepSessionIds[ex.StepId] = ex.SessionId;
+            }
+
+            string? prevAuditor = ExtractAuditorIdFromFields(ex.Output?.Fields);
+            if (!string.IsNullOrWhiteSpace(prevAuditor))
+            {
+                previousAuditorIds.Add(prevAuditor);
+            }
+        }
+
+        IReadOnlyList<string> requiredOutputs;
+        if (composedForExit is not null)
+        {
+            requiredOutputs = composedForExit.RenderedOutputs
+                .Where(o => o.Required)
+                .Select(o => o.Path)
+                .ToList();
+        }
+        else if (latestCompleted is not null && graph.FindStep(latestCompleted.StepId) is { Outputs.Count: > 0 } prevStep)
+        {
+            WorkflowTemplateContext prevCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, prevStep, BuildComposeOptions(run, graph, prevStep));
+            requiredOutputs = prevStep.Outputs
+                .Where(o => o.Required)
+                .Select(o => WorkflowTemplateRenderer.Render(o.Path, prevCtx))
+                .ToList();
+        }
+        else
+        {
+            requiredOutputs = [];
+        }
+
+        bool isExitMode = advanceRequest is not null;
+        IReadOnlyDictionary<string, string>? fields = isExitMode
+            ? advanceRequest!.Fields
+            : latestCompleted?.Output?.Fields;
+        string? outputText = isExitMode
+            ? (advanceRequest!.Output ?? advanceRequest.Summary)
+            : (latestCompleted?.Output?.Output ?? latestCompleted?.Output?.Summary);
+        string? defaultArtifactPath = isExitMode
+            ? (advanceRequest!.ArtifactPath ?? composedForExit?.RenderedOutputs.FirstOrDefault()?.Path)
+            : latestCompleted?.Output?.ArtifactPath;
+        string? explicitVerdict = explicitVerdictHint ?? (isExitMode ? advanceRequest!.Verdict : latestCompleted?.Verdict);
+        string? auditorId = ExtractAuditorIdFromFields(fields);
+
+        return new WorkflowCheckEvaluationContext
+        {
+            TemplateContext = tplCtx,
+            CarrierKind = WorkflowCarrierKind.SessionLocal,
+            StorageDirPath = run.StorageDirPath,
+            HasActiveWorkspace = false,
+            ExplicitVerdict = explicitVerdict,
+            RequiredOutputPaths = requiredOutputs,
+            StepFields = fields,
+            StepOutputText = outputText,
+            DefaultArtifactPath = defaultArtifactPath,
+            CurrentSessionId = (isExitMode ? advanceRequest!.SessionId : null) ?? currentExec.SessionId ?? run.SessionId,
+            ImplementationSessionId = run.SessionId,
+            StepSessionIds = stepSessionIds,
+            ReviewerAuditorId = auditorId,
+            PreviousAuditorIds = previousAuditorIds
+        };
+    }
+
+    private static string? ExtractAuditorIdFromFields(IReadOnlyDictionary<string, string>? fields)
+    {
+        if (fields is null)
+        {
+            return null;
+        }
+
+        foreach ((string k, string v) in fields)
+        {
+            if ((string.Equals(k, "auditorId", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(k, "auditor_id", StringComparison.OrdinalIgnoreCase))
+                && !string.IsNullOrWhiteSpace(v))
+            {
+                return v.Trim();
+            }
+        }
+
+        return null;
     }
 
     private static SessionLocalWorkflowOperationResult FailureResult(IReadOnlyList<WorkflowDiagnostic> diagnostics)

@@ -50,7 +50,8 @@ public sealed record ComposedWorkflowStepPrompt(
     string? RenderedFilter,
     string? RenderedSummary,
     string? RenderedWalkthroughPath,
-    WorkflowTemplateContext TemplateContext);
+    WorkflowTemplateContext TemplateContext,
+    string? RenderedCheckPreset = null);
 
 /// <summary>
 /// 工作流步骤提示词与上下文组装器：
@@ -164,6 +165,28 @@ public static class WorkflowPromptComposer
     }
 
     /// <summary>
+    /// 基于运行态 inputs（含子流程 with 逐层透传）单遍渲染 verify(mode: check_preset) 的 checkPreset 模板。
+    /// </summary>
+    public static string? RenderCheckPreset(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(step);
+
+        if (string.IsNullOrWhiteSpace(step.CheckPreset))
+        {
+            return null;
+        }
+
+        Dictionary<string, string> rootInputs = ResolveRootInputs(run, graph);
+        WorkflowTemplateContext stepCtx = BuildInputsOnlyContext(graph, step, rootInputs);
+        return RenderOptionalRoutingField(step.CheckPreset, stepCtx);
+    }
+
+    /// <summary>
     /// 在 WorkflowRun 尚未创建前（如派发门禁预检入口步骤），结合 task.WorkflowInputs 与 graph.Inputs 默认值
     /// 渲染步骤级 adapter / model 模板（支持入口步骤位于嵌套子流程内）。
     /// </summary>
@@ -189,6 +212,18 @@ public static class WorkflowPromptComposer
             return (null, null);
         }
 
+        WorkflowTemplateContext stepCtx = BuildInputsOnlyContext(graph, step, rootInputs);
+
+        string? renderedAdapter = RenderOptionalRoutingField(step.Adapter, stepCtx);
+        string? renderedModel = RenderOptionalRoutingField(step.Model, stepCtx);
+        return (renderedAdapter, renderedModel);
+    }
+
+    private static WorkflowTemplateContext BuildInputsOnlyContext(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        Dictionary<string, string> rootInputs)
+    {
         IReadOnlyDictionary<string, string> effectiveInputs = rootInputs;
         foreach (string domainId in step.SubflowStack)
         {
@@ -218,17 +253,13 @@ public static class WorkflowPromptComposer
             effectiveInputs = bound;
         }
 
-        WorkflowTemplateContext stepCtx = new()
+        return new WorkflowTemplateContext
         {
             WorkflowId = graph.WorkflowId,
             StepId = step.Id,
             StepLocalId = step.LocalStepId,
             Inputs = effectiveInputs
         };
-
-        string? renderedAdapter = RenderOptionalRoutingField(step.Adapter, stepCtx);
-        string? renderedModel = RenderOptionalRoutingField(step.Model, stepCtx);
-        return (renderedAdapter, renderedModel);
     }
 
     private static string? RenderOptionalRoutingField(string? template, WorkflowTemplateContext ctx)
@@ -300,6 +331,7 @@ public static class WorkflowPromptComposer
             .ToList();
 
         string? renderedVerifyPreset = step.VerifyPreset is not null ? WorkflowTemplateRenderer.Render(step.VerifyPreset, ctx) : null;
+        string? renderedCheckPreset = step.CheckPreset is not null ? WorkflowTemplateRenderer.Render(step.CheckPreset, ctx) : null;
         string? renderedTestTarget = step.TestTarget is not null ? WorkflowTemplateRenderer.Render(step.TestTarget, ctx) : null;
         string? renderedFilter = step.Filter is not null ? WorkflowTemplateRenderer.Render(step.Filter, ctx) : null;
         string? renderedSummary = step.SummaryTemplate is not null ? WorkflowTemplateRenderer.Render(step.SummaryTemplate, ctx) : null;
@@ -357,6 +389,31 @@ public static class WorkflowPromptComposer
             }
         }
 
+        if (step.ExitConditions is { Checks.Count: > 0 } exitConds)
+        {
+            full.AppendLine();
+            string matchDesc = exitConds.Match == WorkflowCheckMatchMode.Any ? "any（满足任意一项即可）" : "all（必须全部满足）";
+            full.Append("### 退出门禁条件（advance 前自动校验，match=")
+                .Append(matchDesc)
+                .Append("，最多拒绝 ")
+                .Append(exitConds.MaxRejections)
+                .AppendLine(" 次，第 " + exitConds.MaxRejections + " 次将自动升级人工）");
+            foreach (CompiledWorkflowCheckItem check in exitConds.Checks)
+            {
+                full.Append("- `").Append(check.Kind).Append('`');
+                string detail = FormatCheckItemForPrompt(check, ctx);
+                if (!string.IsNullOrWhiteSpace(detail))
+                {
+                    full.Append("：").Append(detail);
+                }
+                if (!string.IsNullOrWhiteSpace(check.Description))
+                {
+                    full.Append("（").Append(check.Description.Trim()).Append('）');
+                }
+                full.AppendLine();
+            }
+        }
+
         if (step.Kind == WorkflowStepKind.Decision && step.Branches.Count > 0)
         {
             full.AppendLine();
@@ -396,7 +453,55 @@ public static class WorkflowPromptComposer
             renderedFilter,
             renderedSummary,
             renderedWalkthroughPath,
-            ctx);
+            ctx,
+            renderedCheckPreset);
+    }
+
+    private static string FormatCheckItemForPrompt(CompiledWorkflowCheckItem check, WorkflowTemplateContext ctx)
+    {
+        return check.Kind switch
+        {
+            WorkflowCheckKind.ArtifactExists => BuildArtifactCheckPromptDesc(check, ctx),
+            WorkflowCheckKind.RequiredOutputs => "本步全部 required=true 产物文件均已存在且非空",
+            WorkflowCheckKind.Verdict => BuildVerdictCheckPromptDesc(check, ctx),
+            WorkflowCheckKind.ReviewerIndependent => string.IsNullOrWhiteSpace(check.AgainstStepId)
+                ? "审查会话须独立于上游实现会话且候选指纹一致（session_local 须提供独立 auditorId）"
+                : $"审查会话须独立于步骤 '{check.AgainstStepId}' 且候选指纹一致",
+            WorkflowCheckKind.TestPassed => string.IsNullOrWhiteSpace(check.VerifyPreset)
+                ? "当前精确候选指纹已通过覆盖默认预设的托管测试"
+                : $"当前精确候选指纹已通过覆盖预设 `{WorkflowTemplateRenderer.Render(check.VerifyPreset, ctx)}` 的托管测试",
+            WorkflowCheckKind.WorkspaceClean => "工作区干净，无未提交脏改动",
+            WorkflowCheckKind.HasChanges => "相对基线存在有效提交或改动",
+            WorkflowCheckKind.ScopeCompliant => "改动文件严格满足 AllowedScopes / ExcludedScopes 约束",
+            WorkflowCheckKind.Expression => $"表达式为真：`{WorkflowTemplateRenderer.Render(check.Expression, ctx)}`",
+            _ => string.Empty
+        };
+    }
+
+    private static string BuildArtifactCheckPromptDesc(CompiledWorkflowCheckItem check, WorkflowTemplateContext ctx)
+    {
+        string path = WorkflowTemplateRenderer.Render(check.ArtifactPath, ctx);
+        List<string> parts = [$"文件 `{path}` 存在"];
+        if (check.NonEmpty) parts.Add("非空");
+        if (check.MinBytes.HasValue) parts.Add($">= {check.MinBytes.Value} 字节");
+        if (!string.IsNullOrWhiteSpace(check.ContainsRegex)) parts.Add($"匹配 `{check.ContainsRegex}`");
+        if (!string.IsNullOrWhiteSpace(check.NotContainsRegex)) parts.Add($"不包含 `{check.NotContainsRegex}`");
+        return string.Join("、", parts);
+    }
+
+    private static string BuildVerdictCheckPromptDesc(CompiledWorkflowCheckItem check, WorkflowTemplateContext ctx)
+    {
+        string field = string.IsNullOrWhiteSpace(check.VerdictField) ? "verdict" : check.VerdictField;
+        List<string> parts = [$"字段 `{field}` 为通过裁决"];
+        if (!string.IsNullOrWhiteSpace(check.ArtifactPath))
+        {
+            parts.Add($"来源 `{WorkflowTemplateRenderer.Render(check.ArtifactPath, ctx)}`");
+        }
+        if (check.MaxBlockingFindings.HasValue)
+        {
+            parts.Add($"阻塞问题数 <= {check.MaxBlockingFindings.Value}");
+        }
+        return string.Join("，", parts);
     }
 
     public static Dictionary<string, string> ResolveRootInputs(WorkflowRunRecord run, CompiledWorkflowGraph graph)

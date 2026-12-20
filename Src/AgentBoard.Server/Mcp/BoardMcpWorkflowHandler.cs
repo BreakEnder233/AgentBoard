@@ -467,6 +467,7 @@ public sealed class BoardMcpWorkflowHandler
             filePath = saveResult.Document.FilePath,
             sourceSha256 = saveResult.Document.SourceSha256,
             hasCommandVerify = saveResult.CompiledGraph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = saveResult.CompiledGraph?.HasCheckPresetVerify ?? false,
             diagnostics = saveResult.Diagnostics
         };
     }
@@ -566,6 +567,7 @@ public sealed class BoardMcpWorkflowHandler
             yamlContent = doc.YamlContent,
             valid = compiled.Succeeded,
             hasCommandVerify = compiled.Graph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = compiled.Graph?.HasCheckPresetVerify ?? false,
             diagnostics = compiled.Diagnostics
         };
     }
@@ -595,6 +597,7 @@ public sealed class BoardMcpWorkflowHandler
         {
             valid = compileResult.Succeeded,
             hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? false,
             sessionLocalCompatible,
             diagnostics = compileResult.Diagnostics,
             sessionLocalDiagnostics,
@@ -610,6 +613,7 @@ public sealed class BoardMcpWorkflowHandler
         {
             valid = compileResult.Succeeded,
             hasCommandVerify = compileResult.Graph?.HasCommandVerify ?? false,
+            hasCheckPresetVerify = compileResult.Graph?.HasCheckPresetVerify ?? false,
             diagnostics = compileResult.Diagnostics,
             mermaid = preview?.Mermaid,
             graph = preview
@@ -1013,6 +1017,7 @@ public sealed class BoardMcpWorkflowHandler
             transitionEdgeKind = exec.TransitionEdgeKind,
             summary = exec.Output?.Summary,
             artifactPath = exec.Output?.ArtifactPath,
+            advanceRejectionCount = exec.AdvanceRejectionCount,
             error = exec.Error,
             startedAtUtc = exec.StartedAtUtc,
             endedAtUtc = exec.EndedAtUtc
