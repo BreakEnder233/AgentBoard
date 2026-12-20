@@ -33,19 +33,22 @@ public sealed record WorkflowSaveResult(
 /// 三层工作流文件库：repo (&lt;repoRoot&gt;/.agentboard/workflows) &gt; global (~/.agentboard/workflows) &gt; builtin (嵌入式只读资源)。
 /// 显式前缀 builtin: / global: / repo: 严格隔离；禁止遮蔽 builtin:*；强制 ID 白名单、256KB 体积限制与 promptFile 根目录沙箱。
 /// </summary>
-public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
+public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSkillResolver
 {
     public const string RepoRelativeWorkflowsDir = ".agentboard/workflows";
 
     private readonly string _globalRoot;
     private readonly string? _repoRoot;
+    private readonly WorkflowSkillStore _skillStore;
     private readonly Dictionary<string, WorkflowSourceDocument> _builtins;
     private readonly Dictionary<string, string> _builtinPromptFiles;
 
     public WorkflowLibraryStore(
         string? globalWorkflowsRoot = null,
         string? repoRoot = null,
-        IReadOnlyDictionary<string, string>? customBuiltinsOverride = null)
+        IReadOnlyDictionary<string, string>? customBuiltinsOverride = null,
+        WorkflowSkillStore? skillStore = null,
+        string? userProfileRoot = null)
     {
         _globalRoot = string.IsNullOrWhiteSpace(globalWorkflowsRoot)
             ? GetDefaultGlobalWorkflowsRoot()
@@ -53,6 +56,13 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
         _repoRoot = string.IsNullOrWhiteSpace(repoRoot)
             ? null
             : Path.GetFullPath(repoRoot);
+        string derivedGlobalSkillsRoot = Path.Combine(
+            Path.GetDirectoryName(_globalRoot) ?? _globalRoot,
+            "skills");
+        _skillStore = skillStore ?? new WorkflowSkillStore(
+            globalSkillsRoot: derivedGlobalSkillsRoot,
+            repoRoot: _repoRoot,
+            userProfileRoot: userProfileRoot);
         _builtins = new Dictionary<string, WorkflowSourceDocument>(StringComparer.Ordinal);
         _builtinPromptFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -80,6 +90,12 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
 
     public string GlobalWorkflowsRoot => _globalRoot;
     public string? RepoWorkflowsRoot => _repoRoot is null ? null : Path.Combine(_repoRoot, ".agentboard", "workflows");
+    public WorkflowSkillStore SkillStore => _skillStore;
+
+    public WorkflowSkillResolveResult ResolveSkill(string skillRef)
+    {
+        return _skillStore.ResolveSkill(skillRef);
+    }
 
     public static string GetDefaultGlobalWorkflowsRoot()
     {
@@ -201,7 +217,7 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
                 [new WorkflowDiagnostic("WORKFLOW_NOT_FOUND", error ?? $"未找到工作流 '{workflowRef}'。")]);
         }
 
-        WorkflowCompiler compiler = new(this);
+        WorkflowCompiler compiler = new(this, _skillStore);
         return compiler.Compile(doc, runValidator: true);
     }
 
@@ -237,7 +253,7 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
             FilePath: null,
             IsReadOnly: targetLayer == WorkflowSourceLayer.Builtin);
 
-        WorkflowCompiler compiler = new(this);
+        WorkflowCompiler compiler = new(this, _skillStore);
         return compiler.Compile(doc, runValidator: true);
     }
 
@@ -250,7 +266,7 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver
         Dictionary<string, WorkflowSourceDocument> globalDocs = LoadAllFromDiskLayer(WorkflowSourceLayer.Global, _globalRoot);
 
         List<WorkflowLibrarySummary> results = [];
-        WorkflowCompiler compiler = new(this);
+        WorkflowCompiler compiler = new(this, _skillStore);
 
         void Collect(WorkflowSourceLayer layer, IReadOnlyDictionary<string, WorkflowSourceDocument> docs)
         {

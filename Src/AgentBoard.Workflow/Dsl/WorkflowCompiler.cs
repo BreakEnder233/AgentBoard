@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Workflow.Dsl;
 
@@ -33,10 +34,14 @@ public interface IWorkflowSourceResolver
 public sealed class WorkflowCompiler
 {
     private readonly IWorkflowSourceResolver? _sourceResolver;
+    private readonly IWorkflowSkillResolver? _skillResolver;
 
-    public WorkflowCompiler(IWorkflowSourceResolver? sourceResolver = null)
+    public WorkflowCompiler(
+        IWorkflowSourceResolver? sourceResolver = null,
+        IWorkflowSkillResolver? skillResolver = null)
     {
         _sourceResolver = sourceResolver;
+        _skillResolver = skillResolver ?? sourceResolver as IWorkflowSkillResolver;
     }
 
     public WorkflowCompileResult Compile(WorkflowSourceDocument rootDocument, bool runValidator = true)
@@ -84,6 +89,7 @@ public sealed class WorkflowCompiler
 
         List<CompiledWorkflowStep> compiledSteps = [];
         Dictionary<string, CompiledSubflowDomain> domains = new(StringComparer.Ordinal);
+        Dictionary<string, CompiledWorkflowSkill> compiledSkills = new(StringComparer.Ordinal);
         SortedDictionary<string, string> hashParts = new(StringComparer.Ordinal)
         {
             [$"workflow:{rootDocument.CanonicalRef}"] = rootDocument.SourceSha256
@@ -104,6 +110,7 @@ public sealed class WorkflowCompiler
             activeSubflowStack,
             compiledSteps,
             domains,
+            compiledSkills,
             hashParts,
             diagnostics);
 
@@ -127,7 +134,8 @@ public sealed class WorkflowCompiler
             Inputs = new Dictionary<string, WorkflowInputSpec>(rootDef.Inputs, StringComparer.Ordinal),
             Exits = [.. rootDef.Exits],
             Steps = compiledSteps,
-            SubflowDomains = domains
+            SubflowDomains = domains,
+            Skills = compiledSkills
         };
 
         if (runValidator)
@@ -172,6 +180,7 @@ public sealed class WorkflowCompiler
         HashSet<string> activeSubflowStack,
         List<CompiledWorkflowStep> compiledSteps,
         Dictionary<string, CompiledSubflowDomain> domains,
+        Dictionary<string, CompiledWorkflowSkill> compiledSkills,
         SortedDictionary<string, string> hashParts,
         List<WorkflowDiagnostic> diagnostics)
     {
@@ -385,6 +394,7 @@ public sealed class WorkflowCompiler
                     activeSubflowStack,
                     compiledSteps,
                     domains,
+                    compiledSkills,
                     hashParts,
                     diagnostics);
                 activeSubflowStack.Remove(pending.SourceDocument.CanonicalRef);
@@ -419,6 +429,7 @@ public sealed class WorkflowCompiler
                     validatedDefaultAdapter,
                     validatedDefaultModel,
                     ResolveTarget,
+                    compiledSkills,
                     hashParts,
                     diagnostics);
                 compiledSteps.Add(compiled);
@@ -615,6 +626,22 @@ public sealed class WorkflowCompiler
                 childInstanceId));
         }
 
+        if (subflowStep.Skills.Count > 0)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SKILLS_STEP_KIND_FORBIDDEN",
+                $"subflow 步骤 '{childInstanceId}' 不允许声明 skills（请在具体 agent/decision 步骤或子流程 defaults 中声明）。",
+                childInstanceId));
+        }
+
+        if (subflowStep.Knowledge is not null)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "KNOWLEDGE_STEP_KIND_FORBIDDEN",
+                $"subflow 步骤 '{childInstanceId}' 不允许声明 knowledge（请在具体 agent/decision 步骤或子流程 defaults 中声明）。",
+                childInstanceId));
+        }
+
         return new PendingSubflowInvocation(childInstanceId, subflowDoc, subDef, rewrittenWith);
     }
 
@@ -682,6 +709,7 @@ public sealed class WorkflowCompiler
         string? validatedDefaultAdapter,
         string? validatedDefaultModel,
         Func<string, string, (string? TargetId, bool CrossesSubflowExit, string? ExitName)> resolveTarget,
+        Dictionary<string, CompiledWorkflowSkill> compiledSkills,
         SortedDictionary<string, string> hashParts,
         List<WorkflowDiagnostic> diagnostics)
     {
@@ -1015,6 +1043,24 @@ public sealed class WorkflowCompiler
             ? ValidateRoutingTemplate(step.Model, def, "model", compiledId, diagnostics)
             : validatedDefaultModel;
 
+        // Resolve and freeze Skills (literal markdown, graph-level deduplicated, zero {{...}} expansion)
+        List<string> compiledStepSkillRefs = CompileStepSkills(
+            def,
+            step,
+            compiledId,
+            compiledSkills,
+            hashParts,
+            diagnostics);
+
+        // Compile Knowledge retrieval config (defaults + step override)
+        CompiledWorkflowKnowledgeConfig? compiledKnowledge = CompileStepKnowledge(
+            def,
+            step,
+            instancePrefix,
+            localStepIds,
+            compiledId,
+            diagnostics);
+
         CompiledWorkflowStep compiled = new()
         {
             Id = compiledId,
@@ -1035,6 +1081,8 @@ public sealed class WorkflowCompiler
             Adapter = validatedStepAdapter,
             Model = validatedStepModel,
             Prompt = rewrittenPrompt,
+            SkillRefs = compiledStepSkillRefs,
+            Knowledge = compiledKnowledge,
             EvidenceKind = step.EvidenceKind ?? WorkflowEvidenceKind.None,
             GovernanceBridge = step.GovernanceBridge ?? WorkflowGovernanceBridge.None,
             GovernanceBridgeEnabled = rewrittenGovernanceBridgeEnabled,
@@ -1459,6 +1507,196 @@ public sealed class WorkflowCompiler
         }
 
         return compiled;
+    }
+
+    private List<string> CompileStepSkills(
+        WorkflowDefinition def,
+        WorkflowStepDefinition step,
+        string compiledId,
+        Dictionary<string, CompiledWorkflowSkill> compiledSkills,
+        SortedDictionary<string, string> hashParts,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        bool isAiStep = step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision;
+        if (!isAiStep)
+        {
+            if (step.Skills.Count > 0)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SKILLS_STEP_KIND_FORBIDDEN",
+                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 skills（仅 agent 与 decision 步骤支持挂载 Skill）。",
+                    compiledId));
+            }
+
+            return [];
+        }
+
+        List<string> rawRefs = [];
+        if (def.Defaults?.Skills is { Count: > 0 })
+        {
+            rawRefs.AddRange(def.Defaults.Skills);
+        }
+        if (step.Skills.Count > 0)
+        {
+            rawRefs.AddRange(step.Skills);
+        }
+
+        if (rawRefs.Count == 0)
+        {
+            return [];
+        }
+
+        IWorkflowSkillResolver resolver = _skillResolver ?? WorkflowSkillStore.BuiltinOnly;
+        List<string> stepSkillRefs = [];
+        HashSet<string> seenCanonical = new(StringComparer.Ordinal);
+        int totalBytes = 0;
+
+        foreach (string rawRef in rawRefs)
+        {
+            if (string.IsNullOrWhiteSpace(rawRef))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_SKILL_REF",
+                    $"步骤 '{compiledId}' 中存在空的 Skill 引用。",
+                    compiledId));
+                continue;
+            }
+
+            WorkflowSkillResolveResult resolved = resolver.ResolveSkill(rawRef);
+            if (!resolved.Succeeded || resolved.Skill is null)
+            {
+                WorkflowDiagnostic err = resolved.Error ?? new WorkflowDiagnostic("SKILL_NOT_FOUND", $"未找到 Skill '{rawRef}'。");
+                diagnostics.Add(new WorkflowDiagnostic(err.Code, err.Message, compiledId, err.IsWarning));
+                continue;
+            }
+
+            WorkflowSkillDocument doc = resolved.Skill;
+            if (doc.ByteLength > WorkflowLimits.MaxSkillBytes)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SKILL_TOO_LARGE",
+                    $"步骤 '{compiledId}' 引用的 Skill '{doc.CanonicalRef}' 大小为 {doc.ByteLength} 字节，超过单 Skill 上限 {WorkflowLimits.MaxSkillBytes} 字节（32 KB）。",
+                    compiledId));
+                continue;
+            }
+
+            if (!seenCanonical.Add(doc.CanonicalRef))
+            {
+                continue;
+            }
+
+            stepSkillRefs.Add(doc.CanonicalRef);
+            totalBytes += doc.ByteLength;
+
+            if (!compiledSkills.ContainsKey(doc.CanonicalRef))
+            {
+                compiledSkills[doc.CanonicalRef] = new CompiledWorkflowSkill
+                {
+                    CanonicalRef = doc.CanonicalRef,
+                    BareId = doc.BareId,
+                    Name = doc.Name,
+                    Description = doc.Description,
+                    Tags = [.. doc.Tags],
+                    DiscoverySource = doc.DiscoverySource,
+                    ContentSha256 = doc.ContentSha256,
+                    ByteLength = doc.ByteLength,
+                    Content = doc.Content
+                };
+            }
+
+            hashParts[$"skill:{doc.CanonicalRef}"] = doc.ContentSha256;
+        }
+
+        if (stepSkillRefs.Count > WorkflowLimits.MaxSkillsPerStep)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SKILL_COUNT_EXCEEDED",
+                $"步骤 '{compiledId}' 挂载的 Skill 数量（{stepSkillRefs.Count}）超过单步上限 {WorkflowLimits.MaxSkillsPerStep} 个。",
+                compiledId));
+        }
+
+        if (totalBytes > WorkflowLimits.MaxStepSkillsTotalBytes)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SKILL_TOTAL_SIZE_EXCEEDED",
+                $"步骤 '{compiledId}' 挂载的 Skill 总大小（{totalBytes} 字节）超过单步上限 {WorkflowLimits.MaxStepSkillsTotalBytes} 字节（64 KB）。",
+                compiledId));
+        }
+
+        return stepSkillRefs;
+    }
+
+    private static CompiledWorkflowKnowledgeConfig? CompileStepKnowledge(
+        WorkflowDefinition def,
+        WorkflowStepDefinition step,
+        string? instancePrefix,
+        HashSet<string> localStepIds,
+        string compiledId,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        bool isAiStep = step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision;
+        if (!isAiStep)
+        {
+            if (step.Knowledge is not null)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "KNOWLEDGE_STEP_KIND_FORBIDDEN",
+                    $"步骤 '{compiledId}'（类型 {step.Kind}）不支持 knowledge 检索配置（仅 agent 与 decision 步骤支持）。",
+                    compiledId));
+            }
+
+            return null;
+        }
+
+        WorkflowKnowledgeSpec? defaultSpec = def.Defaults?.Knowledge;
+        WorkflowKnowledgeSpec? stepSpec = step.Knowledge;
+        if (defaultSpec is null && stepSpec is null)
+        {
+            return null;
+        }
+
+        bool enabled = stepSpec?.Enabled ?? defaultSpec?.Enabled ?? true;
+        string rawSourceKind = (stepSpec?.SourceKind ?? defaultSpec?.SourceKind ?? "lesson").Trim().ToLowerInvariant();
+        if (rawSourceKind is not ("lesson" or "task" or "audit" or "workflow" or "all"))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_KNOWLEDGE_SOURCE_KIND",
+                $"步骤 '{compiledId}' 的 knowledge.sourceKind 值 '{rawSourceKind}' 无效，允许值：lesson, task, audit, workflow, all。",
+                compiledId));
+            rawSourceKind = "lesson";
+        }
+
+        int maxItems = stepSpec?.MaxItems ?? defaultSpec?.MaxItems ?? WorkflowLimits.DefaultKnowledgeMaxItems;
+        if (maxItems < 1 || maxItems > WorkflowLimits.MaxKnowledgeMaxItems)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_KNOWLEDGE_MAX_ITEMS",
+                $"步骤 '{compiledId}' 的 knowledge.maxItems 必须在 1..{WorkflowLimits.MaxKnowledgeMaxItems} 之间，当前值：{maxItems}。",
+                compiledId));
+        }
+
+        int maxBytes = stepSpec?.MaxBytes ?? defaultSpec?.MaxBytes ?? WorkflowLimits.DefaultKnowledgeMaxBytes;
+        if (maxBytes < WorkflowLimits.MinKnowledgeMaxBytes || maxBytes > WorkflowLimits.MaxKnowledgeMaxBytes)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "INVALID_KNOWLEDGE_MAX_BYTES",
+                $"步骤 '{compiledId}' 的 knowledge.maxBytes 必须在 {WorkflowLimits.MinKnowledgeMaxBytes}..{WorkflowLimits.MaxKnowledgeMaxBytes} 之间，当前值：{maxBytes}。",
+                compiledId));
+        }
+
+        string? rawQuery = stepSpec?.Query ?? defaultSpec?.Query;
+        string? rewrittenQuery = !string.IsNullOrWhiteSpace(rawQuery)
+            ? ValidateAndRewriteTemplate(rawQuery, def, instancePrefix, localStepIds, compiledId, diagnostics)
+            : null;
+
+        return new CompiledWorkflowKnowledgeConfig
+        {
+            Enabled = enabled,
+            SourceKind = rawSourceKind,
+            MaxItems = Math.Clamp(maxItems, 1, WorkflowLimits.MaxKnowledgeMaxItems),
+            MaxBytes = Math.Clamp(maxBytes, WorkflowLimits.MinKnowledgeMaxBytes, WorkflowLimits.MaxKnowledgeMaxBytes),
+            Query = rewrittenQuery
+        };
     }
 
     private static List<CompiledWorkflowCheckItem> CompileCheckItems(

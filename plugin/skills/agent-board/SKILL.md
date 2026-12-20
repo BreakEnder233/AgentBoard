@@ -153,17 +153,29 @@ Walkthrough 是给开发者和审阅者快速看懂本次交付的最终说明�
 ## 五、可编排工作流引擎（Workflow / Playbook Layer）
 
 ### 1. 三层工作流库与内置模板（`board_manage_workflows`）
-- 支持 `list` / `get` / `validate` / `save` / `delete` / `preview_graph` / `export_trace`，查找顺序：`repo`（`<repoRoot>/.agentboard/workflows/<id>.yaml`）> `global`（`~/.agentboard/workflows/<id>.yaml`）> `builtin`（只读内置资源，支持 `builtin:`/`global:`/`repo:` 显式前缀）。
-- 六套内置只读模板：
+- 支持 `list` / `get` / `validate` / `save` / `delete` / `preview_graph` / `export_trace` / `list_skills` / `describe_schema` / `simulate` / `analytics`，工作流查找顺序：`repo`（`<repoRoot>/.agentboard/workflows/<id>.yaml`）> `global`（`~/.agentboard/workflows/<id>.yaml`）> `builtin`（只读内置资源，支持 `builtin:`/`global:`/`repo:` 显式前缀）。
+- 九套内置只读模板：
   - `builtin:plan-review-implement`（`workflow`）：只读调研 → 出方案 → 方案独立审查循环 → 人工审批 → 隔离实现 → 代码验证与审阅循环 → 自动交付（合并冲突自动回流修复并重验）。
+  - `builtin:direct-feature`（`workflow`）：轻量 `lite`→`flash` 直通研发与验证交付流。
+  - `builtin:staged-branch-delivery`（`workflow`）：`pro` 方案 → 隔离实现 → 测试审查 → `publish(merge_branch)` 推/合入阶段分支（如 `dev`）→ 交付前人工放行 → `deliver(merge_queue)` 合入目标主干。
   - `builtin:quick-bugfix`（`workflow`）：轻量缺陷复现 → 修复 → 复用 `builtin:test-verify-loop` 托管测试验证 → 候选自审 → 自动交付（冲突回流修复并重验）。
-  - `builtin:parent-wrapup-audit`（`workflow`）：汇总全部子单 → 复用 `builtin:independent-review-loop` 独立审计 → 桥接登记父单审计共识 → 按需整理 Walkthrough → 闭单完结。
+  - `builtin:parent-wrapup-audit` / `builtin:parent-wrapup-audit-codefix`（`workflow`）：汇总全部子单 → 复用 `builtin:independent-review-loop` 独立审计 → 桥接登记父单审计共识 → 按需修复/整理 Walkthrough → 闭单完结。
   - `builtin:independent-review-loop`（`subflow`）：独立审查与修订有界循环。
   - `builtin:test-verify-loop`（`subflow`）：托管测试队列验证与修复有界循环。
   - `builtin:code-verify-review-loop`（`subflow`）：托管测试 + 候选代码审阅（桥接 `record_review`）有界循环。
-- **保存安全边界**：严禁修改或删除 `builtin:*`；调用 `board_manage_workflows(action="save")` 传入 `taskId` 时一律禁止 `scope="repo"`（须使用 `scope="task_worktree"` 并满足 `allowedScopes`）；经 MCP 保存的工作流禁止包含 `verify(mode: command)`。
+- **保存安全边界**：严禁修改或删除 `builtin:*`；调用 `board_manage_workflows(action="save")` 传入 `taskId` 时一律禁止 `scope="repo"`（须使用 `scope="task_worktree"` 并满足 `allowedScopes`）；经 MCP 保存的工作流禁止包含 `verify(mode: command)`，如需确定性静态门禁请安全引用主仓受信任配置的 `verify(mode: check_preset)` 或 `verify(mode: check)` / `agent.exitConditions`。
 
-### 2. 双载体运行与推进（`board_workflow_run`）
+### 2. 跨 Harness 统一 Skill 发现冻结库（`skills` / `list_skills`）
+- 标准 `SKILL.md` 格式（YAML Frontmatter `name` / `description` / `tags` + Markdown 领域规范正文），在 `defaults.skills` 与步骤级 `skills` 声明（步骤继承追加 defaults，仅限 `agent`/`decision` 步骤）。
+- **5 级优先级解析**（高 → 低，支持显式前缀 `repo:` / `global:` / `user:` / `builtin:`）：
+  1. `repo:.agentboard/skills/<id>/SKILL.md`
+  2. 仓库内第三方只读发现：`<repo>/.agents/skills/<id>/SKILL.md`、`<repo>/.claude/skills/<id>/SKILL.md`
+  3. `global:~/.agentboard/skills/<id>/SKILL.md`
+  4. 用户主目录只读发现：`~/.agents/skills/<id>/SKILL.md`、`~/.gemini/config/skills/<id>/SKILL.md`、`~/.claude/skills/<id>/SKILL.md`
+  5. `builtin:*` 嵌入内置技能（`plan-architect`、`code-review`、`bug-reproducer`、`test-fixer`、`lesson-distiller`）
+- **硬边界**：Skill 仅承载领域知识 Markdown（严禁篡改 `model`/`workspace`/`exitConditions`/系统规则/Scope）；**严格字面量冻结注入（零 `{{...}}` 模板展开）**，单 Skill ≤ 32 KB、单步总 ≤ 64 KB、单步最多 5 个，编译时图级去重冻结并计入复合 SHA-256。调用 `board_manage_workflows(action="list_skills")`（或 HTTP `GET /api/skills`）查看当前可用技能清单。
+
+### 3. 双载体运行与推进（`board_workflow_run`）
 - **轻量会话级（`session_local`，前缀 `wfl_`）**：无需创建工单，适合单会话内按固定步骤编排。
   - `board_workflow_run(action="start", workflowId=..., inputs=...)` 启动运行；
   - `status` / `current_prompt` 查询当前步骤提示词与 `stepToken`；
@@ -171,19 +183,27 @@ Walkthrough 是给开发者和审阅者快速看懂本次交付的最终说明�
   - `cancel` 仅限 `wfl_*` 运行。
 - **工单绑定级（`task_bound`，前缀 `wft_`）**：由工单（`executionMode="Workflow"` + `workflowId`）自动创建与调度，支持跨步骤懒隔离、`InPlaceBackup` 零死锁与跨仓库 `wft_*` 反查。
   - AI 在被派发的工作流步骤中，可通过 `board_workflow_run(action="status"|"current_prompt"|"advance", runId="wft_...", stepToken=...)` 查询与推进当前 AI 步骤；
-  - `verify`（托管测试队列/确定性检查）与 `deliver` 步骤由服务端自动托管推进；
+  - `verify`（托管测试队列/`check`/`check_preset`）、`publish`（分阶段推/合分支）与 `deliver` 步骤由服务端自动托管推进；
   - 取消工单工作流请调用 `board_cancel_task`（禁止用 `board_workflow_run(cancel)`）；失败后看板支持按 `ResumeFailedStep`（断点续跑）或 `RestartWorkflow`（整单重跑）重试。
 
-### 3. 人工审批门禁与安全隔离
+### 4. 人工审批门禁与安全隔离
 - 当工作流进入 `approval` 节点时，运行进入 `WaitingApproval` 状态，**AI 不可调用 `advance` 绕过，也无法获取 `approvalNonce` 或调用 app-only 审批工具 `board_workflow_approval`**。
 - 人工审批仅限人类用户在看板 Web 界面（HTTP `GET /api/workflows/runs/{runId}` + `POST /api/workflows/runs/{runId}/approval`）或具备 MCP App UI 能力的宿主侧边栏（双层校验 `SupportsMcpAppUi` 的 `board_workflow_approval`）完成，所有审批与 nonce 下发均记录来源审计日志。
 
-### 4. AI 流程沉淀标准闭环（从历史轨迹提炼可复用工作流）
-当需要把一次成功的工单排查/研发或工作流运行沉淀为可复用模板时，按以下 5 步标准流程执行：
-1. **导出结构化轨迹（`export_trace`）**：调用 `board_manage_workflows(action="export_trace", taskId=<ID> | runId="wfl_..."|"wft_...", budgetBytes=16384)`（或 HTTP `GET /api/workflows/trace`），按字节预算提取关键阶段（`keyStages`）、`taskEvents`、`taskRoundRecords`、`taskParentAuditRounds`、`workflowStepExecutions`、`testRunSpans` 与 `artifacts`。
-2. **归纳编写 YAML DSL**：提炼可参数化的 `inputs`、复用内置子流程（`builtin:independent-review-loop` / `builtin:test-verify-loop` / `builtin:code-verify-review-loop`），确保循环边声明有限 `maxIterations` + `onMaxIterations`、子流程循环闭合在域内、且失败恢复路径经代码验证后再交付；避免在 MCP 编写的工作流中使用 `verify(mode: command)`。
-3. **静态与载体校验（`validate`）**：调用 `board_manage_workflows(action="validate", yamlContent=..., workflowId=..., layer="global"|"repo")`，确认 `valid=true` 且核对 `sessionLocalCompatible` 与诊断信息（0 错误）。
-4. **DAG 与 Mermaid 图预览（`preview_graph`）**：调用 `board_manage_workflows(action="preview_graph", yamlContent=...)`，检查返回的展平 `nodes`、`edges`、`subflowDomains`、`loopBoundaries` 及 `mermaid`（`flowchart TD`），向用户展示结构核对无误后再落库。
+### 5. AI 编排原语与双向经验闭环（`describe_schema` / `simulate` / `analytics` / `record_lesson` / `knowledge`）
+当需要编排新工作流、优化现有流程或从历史轨迹沉淀可复用模板与经验时，按以下闭环执行：
+1. **拉取权威 Schema（`describe_schema`）**：先调用 `board_manage_workflows(action="describe_schema")`（或 HTTP `GET /api/workflows/schema`）获取紧凑 DSL 规范、可用退出条件原语、9 套内置模板/子流程签名、可用 Skill 摘要、模型档位（`lite`/`flash`/`pro`）及当前仓库 `VerifyPresets`/`CheckPresets`。
+2. **导出结构化轨迹与多运行分析（`export_trace` + `analytics`）**：
+   - 调用 `board_manage_workflows(action="export_trace", taskId=<ID> | runId="wfl_..."|"wft_...", budgetBytes=16384)` 提取单次运行轨迹（含每步 `adapterName`/`model`/`durationSeconds`/Token 统计/`skillsUsed`/`advanceRejectionCount`）；
+   - 调用 `board_manage_workflows(action="analytics", workflowId?, limit?)`（或 HTTP `GET /api/workflows/analytics`）统计跨运行的各步骤通过率、均尝试次数、循环触发率、升级率、均耗时与分模型 Token 消耗，精准识别瓶颈步骤。
+3. **归纳编写 YAML DSL 并挂载 Skill/Knowledge/门禁**：
+   - 合理复用内置子流程、`skills`（如 `builtin:code-review`、`builtin:lesson-distiller`）、`exitConditions` 与主仓受信任 `verify(mode: check_preset)`；
+   - **经验复用（读）**：在 `defaults` 或步骤上显式配置 `knowledge: { enabled: true, sourceKind: "lesson", maxItems: 5, maxBytes: 2048, query: "..." }`，派发时服务端自动按预算检索 `RepoKnowledgeService` 并注入提示词；
+   - **经验沉淀（写）**：在复盘步骤配置 `governanceBridge: record_lesson`（配合 `builtin:lesson-distiller`）自动将高信噪比复盘教训写入 `RepoLessons`；同时终态工作流运行摘要会自动全文索引至 `TaskKnowledgeFts`（可通过 `board_search_knowledge(sourceKind="workflow")` 检索，不污染 `RepoLessons`）。
+4. **静态校验 + 无副作用干跑演练 + 图预览（`validate` → `simulate` → `preview_graph`）**：
+   - `board_manage_workflows(action="validate", yamlContent=..., workflowId=..., layer="global"|"repo")` 确认 0 错误；
+   - `board_manage_workflows(action="simulate", yamlContent=..., inputs=..., carrier=..., scriptedOutcomes=...)`（或 HTTP `POST /api/workflows/simulate`）基于纯状态机零副作用演练循环边界、条件跳过、模型路由解析与治理/VCS/`check_preset` 预检；
+   - `board_manage_workflows(action="preview_graph", yamlContent=...)` 核对展平图与 Mermaid（`flowchart TD`）。
 5. **合规落库保存（`save`）**：调用 `board_manage_workflows(action="save", workflowId=..., yamlContent=..., scope="global"|"repo"|"task_worktree", taskId?)`：
    - 跨项目通用流程存为 `scope="global"`；
    - 在看板工单执行会话内（传入 `taskId`）需写入仓库流程库时，**必须**使用 `scope="task_worktree"` 且目标 `.agentboard/workflows/<id>.yaml` 须在工单 `allowedScopes` 内，待验证后随分支合入主干；严禁带 `taskId` 传入 `scope="repo"`。

@@ -30,19 +30,22 @@ public sealed class TaskDeliveryGateService
     private readonly TestExecutionQueueService? _testQueueService;
     private readonly IVcsWorkspaceProvider _vcsProvider;
     private readonly TaskStorageService? _storageService;
+    private readonly RepoKnowledgeService? _knowledgeService;
 
     public TaskDeliveryGateService(
         TaskBoardService boardService,
         IVcsWorkspaceProvider vcsProvider,
         TaskGovernanceService? governanceService = null,
         TestExecutionQueueService? testQueueService = null,
-        TaskStorageService? storageService = null)
+        TaskStorageService? storageService = null,
+        RepoKnowledgeService? knowledgeService = null)
     {
         _boardService = boardService ?? throw new ArgumentNullException(nameof(boardService));
         _vcsProvider = vcsProvider ?? throw new ArgumentNullException(nameof(vcsProvider));
         _governanceService = governanceService;
         _testQueueService = testQueueService;
         _storageService = storageService;
+        _knowledgeService = knowledgeService;
     }
 
     public async Task<SubmitTestVerificationCheckResult> CheckSubmitTestVerificationAsync(
@@ -400,7 +403,7 @@ public sealed class TaskDeliveryGateService
     }
 
     /// <summary>
-    /// 在工作流 Agent 步骤完成时自动执行 governanceBridge（SubmitPlan/UpdatePlan/RecordReview/RecordParentAudit）。
+    /// 在工作流 Agent 步骤完成时自动执行 governanceBridge（SubmitPlan/UpdatePlan/RecordReview/RecordParentAudit/RecordLesson）。
     /// </summary>
     public async Task<WorkflowGovernanceBridgeOutcome> ApplyGovernanceBridgeAsync(
         TaskDetailSnapshot detail,
@@ -409,7 +412,8 @@ public sealed class TaskDeliveryGateService
         CompiledWorkflowStep step,
         ComposedWorkflowStepPrompt composedPrompt,
         WorkflowAdvanceRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RepoKnowledgeService? knowledgeService = null)
     {
         if (!WorkflowGuardEvaluator.IsGovernanceBridgeEnabled(step, composedPrompt.TemplateContext))
         {
@@ -429,8 +433,159 @@ public sealed class TaskDeliveryGateService
                 await ApplyRecordParentAuditBridgeAsync(detail, run, execution, step, composedPrompt, request, cancellationToken)
                     .ConfigureAwait(false),
 
+            WorkflowGovernanceBridge.RecordLesson =>
+                ApplyRecordLessonBridge(detail, run, execution, step, composedPrompt, request, knowledgeService ?? _knowledgeService),
+
             _ => new WorkflowGovernanceBridgeOutcome()
         };
+    }
+
+    private WorkflowGovernanceBridgeOutcome ApplyRecordLessonBridge(
+        TaskDetailSnapshot detail,
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord execution,
+        CompiledWorkflowStep step,
+        ComposedWorkflowStepPrompt composedPrompt,
+        WorkflowAdvanceRequest request,
+        RepoKnowledgeService? knowledgeService)
+    {
+        TaskItem task = detail.Task;
+        (string? lessonRelPath, string? lessonArtifactContent) = ResolveArtifactContent(
+            run.StorageDirPath,
+            FirstNonEmpty(
+                request.ArtifactPath,
+                TryFindArtifactByRole(request.Artifacts, "lesson"),
+                composedPrompt.RenderedOutputs.FirstOrDefault(o => string.Equals(o.Role, "lesson", StringComparison.OrdinalIgnoreCase))?.Path,
+                composedPrompt.RenderedOutputs.FirstOrDefault()?.Path));
+
+        (string? parsedTitle, string? parsedCategory, List<string> parsedTags, string? parsedBody) =
+            ExtractLessonFromArtifact(lessonArtifactContent);
+
+        string? content = FirstNonEmpty(
+            TryGetField(request.Fields, "content"),
+            TryGetField(request.Fields, "lessonContent"),
+            parsedBody,
+            request.Output,
+            request.Summary);
+
+        if (knowledgeService is null)
+        {
+            return new WorkflowGovernanceBridgeOutcome(
+                ResolvedArtifactPath: lessonRelPath,
+                Notice: "未配置仓库经验库（RepoKnowledgeService），已跳过 record_lesson 桥接。");
+        }
+
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            return new WorkflowGovernanceBridgeOutcome(
+                ResolvedArtifactPath: lessonRelPath,
+                Notice: $"步骤 '{step.Id}' 未提供有效教训内容，已跳过 record_lesson 沉淀。");
+        }
+
+        string title = FirstNonEmpty(
+            TryGetField(request.Fields, "title"),
+            TryGetField(request.Fields, "lessonTitle"),
+            parsedTitle,
+            $"[{run.WorkflowName}] {task.Title} - {step.Title ?? step.LocalStepId}")!;
+
+        string category = FirstNonEmpty(
+            TryGetField(request.Fields, "category"),
+            parsedCategory,
+            "workflow")!;
+
+        List<string> tags = [];
+        List<string>? fieldTags = ParseStringListField(request.Fields, "tags");
+        if (fieldTags is { Count: > 0 })
+        {
+            tags.AddRange(fieldTags);
+        }
+        if (parsedTags.Count > 0)
+        {
+            tags.AddRange(parsedTags);
+        }
+        string workflowBare = run.WorkflowId.Contains(':') ? run.WorkflowId[(run.WorkflowId.IndexOf(':') + 1)..] : run.WorkflowId;
+        if (!string.IsNullOrWhiteSpace(workflowBare))
+        {
+            tags.Add($"workflow:{workflowBare}");
+        }
+
+        RepoLesson recorded = knowledgeService.RecordLesson(new RecordRepoLessonRequest
+        {
+            Title = title,
+            Content = content,
+            Category = category,
+            SourceTaskId = task.Id,
+            Tags = tags.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            CreatedBy = $"workflow:{step.Id}:{execution.ExecutionId}"
+        });
+
+        return new WorkflowGovernanceBridgeOutcome(
+            ResolvedArtifactPath: lessonRelPath,
+            Notice: $"已桥接沉淀仓库教训 #{recorded.Id}：{recorded.Title}（category={recorded.Category}）。");
+    }
+
+    private static (string? Title, string? Category, List<string> Tags, string? Body) ExtractLessonFromArtifact(string? rawContent)
+    {
+        if (string.IsNullOrWhiteSpace(rawContent))
+        {
+            return (null, null, [], null);
+        }
+
+        string trimmed = rawContent.TrimStart('\uFEFF').Trim();
+        string? title = null;
+        string? category = null;
+        List<string> tags = [];
+        string body = trimmed;
+
+        // Parse simple JSON lesson artifact if provided
+        if (trimmed.StartsWith('{') && trimmed.EndsWith('}'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    if (root.TryGetProperty("title", out JsonElement tEl) && tEl.ValueKind == JsonValueKind.String)
+                        title = tEl.GetString()?.Trim();
+                    if (root.TryGetProperty("category", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String)
+                        category = cEl.GetString()?.Trim();
+                    if (root.TryGetProperty("content", out JsonElement bEl) && bEl.ValueKind == JsonValueKind.String)
+                        body = bEl.GetString()?.Trim() ?? body;
+                    if (root.TryGetProperty("tags", out JsonElement tagsEl) && tagsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement item in tagsEl.EnumerateArray())
+                        {
+                            if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                            {
+                                tags.Add(item.GetString()!.Trim());
+                            }
+                        }
+                    }
+
+                    return (title, category, tags, body);
+                }
+            }
+            catch
+            {
+                // fallback to markdown parsing
+            }
+        }
+
+        // Extract first markdown H1 heading as title if present
+        using StringReader reader = new(trimmed);
+        string? firstLine = reader.ReadLine();
+        if (firstLine is not null && firstLine.StartsWith("# ", StringComparison.Ordinal))
+        {
+            title = firstLine[2..].Trim();
+            string rest = reader.ReadToEnd().Trim();
+            if (!string.IsNullOrWhiteSpace(rest))
+            {
+                body = rest;
+            }
+        }
+
+        return (title, category, tags, body);
     }
 
     private WorkflowGovernanceBridgeOutcome ApplyPlanBridge(

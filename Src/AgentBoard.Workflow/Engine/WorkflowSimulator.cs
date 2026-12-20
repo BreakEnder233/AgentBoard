@@ -1,0 +1,434 @@
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Storage;
+
+namespace AgentBoard.Workflow.Engine;
+
+public sealed class WorkflowScriptedOutcome
+{
+    public bool? Succeeded { get; init; }
+    public bool? Approved { get; init; }
+    public string? BranchName { get; init; }
+    public string? Verdict { get; init; }
+    public string? Summary { get; init; }
+    public string? Error { get; init; }
+}
+
+public sealed record WorkflowSimulatedRouting(
+    string StepId,
+    WorkflowStepKind StepKind,
+    string? Adapter,
+    string? Model,
+    IReadOnlyList<string> SkillsUsed,
+    string? Note = null);
+
+public sealed record WorkflowSimulationStep(
+    int Sequence,
+    string StepId,
+    WorkflowStepKind StepKind,
+    int GlobalAttempt,
+    int LoopIteration,
+    WorkflowStepExecutionStatus Status,
+    string? Verdict,
+    string? BranchName,
+    string? TransitionEdgeKind,
+    string? NextStepId,
+    bool LoopLimitTriggered,
+    bool MaxTotalStepsTriggered,
+    string? Adapter,
+    string? Model,
+    IReadOnlyList<string> SkillsUsed,
+    bool? WhenEvaluatedTo = null,
+    string? Summary = null);
+
+public sealed record WorkflowSimulationLoopTrigger(
+    string StepId,
+    int MaxIterations,
+    int TriggeredAtSequence,
+    string? RedirectedTo);
+
+public sealed class WorkflowSimulationRequest
+{
+    public required CompiledWorkflowGraph Graph { get; init; }
+    public WorkflowCarrierKind CarrierKind { get; init; } = WorkflowCarrierKind.TaskBound;
+    public IReadOnlyDictionary<string, string>? Inputs { get; init; }
+    public IReadOnlyDictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ScriptedOutcomes { get; init; }
+    public Func<CompiledWorkflowStep, string?, string?, WorkflowSimulatedRouting>? StepRoutingResolver { get; init; }
+    public IReadOnlyList<WorkflowDiagnostic>? AdditionalGovernancePrecheck { get; init; }
+}
+
+public sealed record WorkflowSimulationResult(
+    bool Succeeded,
+    string WorkflowId,
+    string WorkflowName,
+    WorkflowCarrierKind CarrierKind,
+    WorkflowRunStatus? FinalStatus,
+    string? OutcomeSummary,
+    int TotalStepsExecuted,
+    bool MaxTotalStepsTriggered,
+    IReadOnlyList<WorkflowSimulationLoopTrigger> LoopTriggers,
+    IReadOnlyList<WorkflowSimulationStep> Steps,
+    IReadOnlyList<WorkflowSimulatedRouting> ResolvedRouting,
+    IReadOnlyList<WorkflowDiagnostic> GovernancePrecheck,
+    IReadOnlyList<WorkflowDiagnostic> Diagnostics);
+
+/// <summary>
+/// 基于纯 WorkflowRuntimeEngine 的无副作用工作流干跑演练器（simulate）：
+/// 零 SQLite 写入、零目录创建、零外部进程/适配器调用；
+/// 模拟步骤转移、when 条件跳过、有界循环/熔断触发、模型路由解析与治理/载体预检。
+/// 严禁输出 ApprovalNonce 或 StepToken。
+/// </summary>
+public static class WorkflowSimulator
+{
+    public static WorkflowSimulationResult Simulate(WorkflowSimulationRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.Graph);
+
+        CompiledWorkflowGraph graph = request.Graph;
+        List<WorkflowDiagnostic> precheck = [.. WorkflowGuardEvaluator.ValidateCarrierCompatibility(graph, request.CarrierKind)];
+        if (request.CarrierKind == WorkflowCarrierKind.SessionLocal)
+        {
+            if (graph.HasCommandVerify)
+            {
+                precheck.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_COMMAND_VERIFY_UNSUPPORTED",
+                    "包含 verify(mode: command) 的工作流不支持在 session_local 模式运行。"));
+            }
+            if (graph.HasCheckPresetVerify)
+            {
+                precheck.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_CHECK_PRESET_UNSUPPORTED",
+                    "包含 verify(mode: check_preset) 的工作流不支持在 session_local 模式运行。"));
+            }
+            if (graph.HasPublish)
+            {
+                precheck.Add(new WorkflowDiagnostic(
+                    "SESSION_LOCAL_PUBLISH_UNSUPPORTED",
+                    "包含 kind: publish 的工作流不支持在 session_local 模式运行。"));
+            }
+        }
+
+        if (request.AdditionalGovernancePrecheck is { Count: > 0 })
+        {
+            precheck.AddRange(request.AdditionalGovernancePrecheck);
+        }
+
+        Dictionary<string, string> rootInputs = WorkflowPromptComposer.ResolveRootInputs(graph, request.Inputs);
+        List<WorkflowSimulatedRouting> resolvedRouting = [];
+        foreach (CompiledWorkflowStep s in graph.Steps)
+        {
+            if (s.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
+            {
+                (string? renderedAdapter, string? renderedModel) =
+                    WorkflowPromptComposer.RenderStepRoutingFromInputs(graph, s, rootInputs);
+                WorkflowSimulatedRouting routing = request.StepRoutingResolver is not null
+                    ? request.StepRoutingResolver(s, renderedAdapter, renderedModel)
+                    : new WorkflowSimulatedRouting(
+                        s.Id,
+                        s.Kind,
+                        renderedAdapter,
+                        renderedModel,
+                        [.. s.SkillRefs]);
+                resolvedRouting.Add(routing);
+            }
+        }
+
+        WorkflowRuntimeEngine engine = new();
+        DateTimeOffset syntheticClock = DateTimeOffset.UtcNow;
+        WorkflowStartResult startResult = engine.StartRun(graph, new WorkflowStartOptions
+        {
+            CarrierKind = request.CarrierKind,
+            Inputs = request.Inputs,
+            NowUtc = syntheticClock
+        });
+
+        if (!startResult.Succeeded || startResult.Run is null || startResult.InitialExecution is null)
+        {
+            return new WorkflowSimulationResult(
+                Succeeded: false,
+                WorkflowId: graph.WorkflowId,
+                WorkflowName: graph.Name,
+                CarrierKind: request.CarrierKind,
+                FinalStatus: null,
+                OutcomeSummary: null,
+                TotalStepsExecuted: 0,
+                MaxTotalStepsTriggered: false,
+                LoopTriggers: [],
+                Steps: [],
+                ResolvedRouting: resolvedRouting,
+                GovernancePrecheck: precheck,
+                Diagnostics: startResult.Diagnostics);
+        }
+
+        Dictionary<string, WorkflowSimulatedRouting> routingByStep = resolvedRouting
+            .ToDictionary(r => r.StepId, StringComparer.Ordinal);
+        WorkflowRunRecord run = startResult.Run;
+        WorkflowStepExecutionRecord? currentExec = startResult.InitialExecution;
+
+        List<WorkflowSimulationStep> simulatedSteps = [];
+        List<WorkflowSimulationLoopTrigger> loopTriggers = [];
+        List<WorkflowDiagnostic> diagnostics = [.. startResult.Diagnostics];
+        Dictionary<string, int> stepVisitCount = new(StringComparer.Ordinal);
+        bool maxTotalTriggered = false;
+
+        int safetyGuard = Math.Max(graph.MaxTotalSteps + 10, 64);
+        int iterations = 0;
+
+        while (!run.IsTerminal && currentExec is not null && !string.IsNullOrWhiteSpace(run.CurrentStepId))
+        {
+            if (++iterations > safetyGuard)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SIMULATION_SAFETY_LIMIT",
+                    $"干跑演练步数超过安全上限 ({safetyGuard})，已提前中止。"));
+                break;
+            }
+
+            syntheticClock = syntheticClock.AddSeconds(1);
+            CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+            routingByStep.TryGetValue(step.Id, out WorkflowSimulatedRouting? stepRouting);
+
+            // Evaluate `when` condition for agent & approval steps
+            if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Approval
+                && !string.IsNullOrWhiteSpace(step.When))
+            {
+                WorkflowTemplateContext inputsCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(graph, step, rootInputs);
+                bool shouldRun = WorkflowGuardEvaluator.EvaluateWhenCondition(step, inputsCtx);
+                if (!shouldRun)
+                {
+                    WorkflowAdvanceResult skipAdv = engine.SkipCurrentStep(run, currentExec, graph, reason: null, syntheticClock);
+                    if (!skipAdv.Succeeded)
+                    {
+                        if (skipAdv.Error is not null)
+                        {
+                            diagnostics.Add(skipAdv.Error);
+                        }
+                        break;
+                    }
+
+                    WorkflowStepExecutionRecord? doneExec = skipAdv.CompletedExecution;
+                    if (doneExec is not null)
+                    {
+                        simulatedSteps.Add(new WorkflowSimulationStep(
+                            doneExec.Sequence,
+                            doneExec.StepId,
+                            doneExec.StepKind,
+                            doneExec.GlobalAttempt,
+                            doneExec.LoopIteration,
+                            doneExec.Status,
+                            doneExec.Verdict,
+                            BranchName: null,
+                            doneExec.TransitionEdgeKind,
+                            doneExec.NextStepId,
+                            LoopLimitTriggered: false,
+                            MaxTotalStepsTriggered: skipAdv.MaxTotalStepsTriggered,
+                            Adapter: stepRouting?.Adapter,
+                            Model: stepRouting?.Model,
+                            SkillsUsed: [.. step.SkillRefs],
+                            WhenEvaluatedTo: false,
+                            Summary: doneExec.Output?.Summary));
+                    }
+
+                    if (skipAdv.MaxTotalStepsTriggered)
+                    {
+                        maxTotalTriggered = true;
+                    }
+
+                    currentExec = skipAdv.NextExecution;
+                    continue;
+                }
+            }
+
+            int visitIdx = stepVisitCount.TryGetValue(step.Id, out int prevVisits) ? prevVisits : 0;
+            stepVisitCount[step.Id] = visitIdx + 1;
+
+            WorkflowScriptedOutcome? scripted = ResolveScriptedOutcome(request.ScriptedOutcomes, step, visitIdx);
+            WorkflowAdvanceRequest advReq = BuildAdvanceRequest(run, step, scripted, stepRouting, syntheticClock);
+
+            WorkflowAdvanceResult adv = engine.Advance(run, currentExec, graph, advReq);
+            if (!adv.Succeeded)
+            {
+                if (adv.Error is not null)
+                {
+                    diagnostics.Add(adv.Error);
+                }
+                break;
+            }
+
+            WorkflowStepExecutionRecord? completed = adv.CompletedExecution;
+            if (completed is not null)
+            {
+                simulatedSteps.Add(new WorkflowSimulationStep(
+                    completed.Sequence,
+                    completed.StepId,
+                    completed.StepKind,
+                    completed.GlobalAttempt,
+                    completed.LoopIteration,
+                    completed.Status,
+                    completed.Verdict,
+                    BranchName: advReq.BranchName,
+                    completed.TransitionEdgeKind,
+                    completed.NextStepId,
+                    adv.LoopLimitTriggered,
+                    adv.MaxTotalStepsTriggered,
+                    Adapter: stepRouting?.Adapter ?? completed.AdapterName,
+                    Model: stepRouting?.Model ?? completed.Model,
+                    SkillsUsed: [.. step.SkillRefs],
+                    WhenEvaluatedTo: !string.IsNullOrWhiteSpace(step.When) ? true : null,
+                    Summary: completed.Output?.Summary));
+
+                if (adv.LoopLimitTriggered)
+                {
+                    loopTriggers.Add(new WorkflowSimulationLoopTrigger(
+                        step.Id,
+                        step.MaxIterations ?? 0,
+                        completed.Sequence,
+                        completed.NextStepId));
+                }
+            }
+
+            if (adv.MaxTotalStepsTriggered)
+            {
+                maxTotalTriggered = true;
+            }
+
+            currentExec = adv.NextExecution;
+        }
+
+        bool succeeded = run.IsTerminal && !diagnostics.Any(d => !d.IsWarning);
+        return new WorkflowSimulationResult(
+            Succeeded: succeeded,
+            WorkflowId: graph.WorkflowId,
+            WorkflowName: graph.Name,
+            CarrierKind: request.CarrierKind,
+            FinalStatus: run.Status,
+            OutcomeSummary: run.OutcomeSummary ?? run.LastError,
+            TotalStepsExecuted: run.TotalStepsExecuted,
+            MaxTotalStepsTriggered: maxTotalTriggered,
+            LoopTriggers: loopTriggers,
+            Steps: simulatedSteps,
+            ResolvedRouting: resolvedRouting,
+            GovernancePrecheck: precheck,
+            Diagnostics: diagnostics);
+    }
+
+    private static WorkflowScriptedOutcome? ResolveScriptedOutcome(
+        IReadOnlyDictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scriptedOutcomes,
+        CompiledWorkflowStep step,
+        int visitIndex)
+    {
+        if (scriptedOutcomes is null || scriptedOutcomes.Count == 0)
+        {
+            return null;
+        }
+
+        if (!scriptedOutcomes.TryGetValue(step.Id, out IReadOnlyList<WorkflowScriptedOutcome>? list)
+            && !scriptedOutcomes.TryGetValue(step.LocalStepId, out list))
+        {
+            return null;
+        }
+
+        if (list is null || list.Count == 0)
+        {
+            return null;
+        }
+
+        int clampedIdx = Math.Min(visitIndex, list.Count - 1);
+        return list[clampedIdx];
+    }
+
+    private static WorkflowAdvanceRequest BuildAdvanceRequest(
+        WorkflowRunRecord run,
+        CompiledWorkflowStep step,
+        WorkflowScriptedOutcome? scripted,
+        WorkflowSimulatedRouting? routing,
+        DateTimeOffset nowUtc)
+    {
+        bool? approved = null;
+        string? approvalNonce = null;
+        string? branchName = scripted?.BranchName;
+        bool succeeded = scripted?.Succeeded ?? true;
+        string? verdict = scripted?.Verdict;
+
+        switch (step.Kind)
+        {
+            case WorkflowStepKind.Approval:
+                approvalNonce = run.ApprovalNonce;
+                if (scripted?.Approved.HasValue == true)
+                {
+                    approved = scripted.Approved.Value;
+                }
+                else if (!string.IsNullOrWhiteSpace(verdict))
+                {
+                    approved = !verdict.Trim().ToLowerInvariant()
+                        .Equals("reject", StringComparison.Ordinal)
+                        && !verdict.Trim().ToLowerInvariant().Equals("rejected", StringComparison.Ordinal)
+                        && !verdict.Trim().ToLowerInvariant().Equals("fail", StringComparison.Ordinal);
+                }
+                else
+                {
+                    approved = scripted?.Succeeded ?? true;
+                }
+                succeeded = approved.Value;
+                verdict ??= approved.Value ? "approved" : "rejected";
+                break;
+
+            case WorkflowStepKind.Decision:
+                if (string.IsNullOrWhiteSpace(branchName))
+                {
+                    if (!string.IsNullOrWhiteSpace(verdict))
+                    {
+                        WorkflowDecisionBranch? matchedByName = step.Branches.FirstOrDefault(
+                            b => string.Equals(b.Name, verdict.Trim(), StringComparison.OrdinalIgnoreCase));
+                        if (matchedByName is not null)
+                        {
+                            branchName = matchedByName.Name;
+                        }
+                        else if (verdict.Trim().ToLowerInvariant() is "fail" or "failed" or "reject" or "needs_changes")
+                        {
+                            branchName = step.Branches.FirstOrDefault(b => b.Role == WorkflowDecisionRole.Fail)?.Name;
+                        }
+                        else if (verdict.Trim().ToLowerInvariant() is "escalate")
+                        {
+                            branchName = step.Branches.FirstOrDefault(b => b.Role == WorkflowDecisionRole.Escalate)?.Name;
+                        }
+                    }
+
+                    branchName ??= step.Branches.FirstOrDefault(b => b.Role == WorkflowDecisionRole.Pass)?.Name
+                        ?? step.Branches.FirstOrDefault()?.Name;
+                }
+                verdict ??= branchName;
+                break;
+
+            case WorkflowStepKind.Verify:
+            case WorkflowStepKind.Publish:
+            case WorkflowStepKind.Deliver:
+                if (scripted?.Succeeded.HasValue == false && !string.IsNullOrWhiteSpace(verdict))
+                {
+                    succeeded = verdict.Trim().ToLowerInvariant() is not ("fail" or "failed" or "error" or "reject" or "rejected");
+                }
+                verdict ??= succeeded ? "pass" : "fail";
+                break;
+
+            default:
+                verdict ??= succeeded ? "pass" : "fail";
+                break;
+        }
+
+        return new WorkflowAdvanceRequest
+        {
+            StepToken = run.CurrentStepToken!,
+            ExpectedStepId = step.Id,
+            Succeeded = succeeded,
+            Approved = approved,
+            ApprovalNonce = approvalNonce,
+            BranchName = branchName,
+            Verdict = verdict,
+            Summary = scripted?.Summary ?? $"[simulate] {step.Id} -> {verdict}",
+            Error = scripted?.Error,
+            AdapterName = routing?.Adapter,
+            Model = routing?.Model,
+            NowUtc = nowUtc
+        };
+    }
+}

@@ -117,6 +117,15 @@ public sealed class WorkflowTraceStepExecution
     public int GlobalAttempt { get; set; }
     public int LoopIteration { get; set; }
     public WorkflowStepExecutionStatus Status { get; set; }
+    public string? AdapterName { get; set; }
+    public string? Model { get; set; }
+    public double? DurationSeconds { get; set; }
+    public long InputTokens { get; set; }
+    public long OutputTokens { get; set; }
+    public long CachedTokens { get; set; }
+    public decimal EstimatedCostUsd { get; set; }
+    public List<string> SkillsUsed { get; set; } = [];
+    public int AdvanceRejectionCount { get; set; }
     public string? Verdict { get; set; }
     public string? NextStepId { get; set; }
     public string? TransitionEdgeKind { get; set; }
@@ -183,7 +192,7 @@ public static class WorkflowTraceExporter
         List<WorkflowTraceEvent> events = BuildEvents(input.TaskDetail);
         List<WorkflowTraceRound> rounds = BuildRounds(input.Governance);
         List<WorkflowTraceParentAuditRound> parentAudits = BuildParentAuditRounds(input.Governance);
-        List<WorkflowTraceStepExecution> stepExecutions = BuildStepExecutions(input.StepExecutions);
+        List<WorkflowTraceStepExecution> stepExecutions = BuildStepExecutions(input.StepExecutions, TryDeserializeCompiledGraph(run));
         List<WorkflowTraceTestRunSpan> testSpans = BuildTestRunSpans(input.TestRunSpans);
         List<WorkflowTraceArtifact> artifacts = BuildArtifacts(input.TaskDetail, input.Governance, run, input.StepExecutions);
         List<string> hints = BuildDistillationHints(input.TaskDetail, input.Governance, run, stepExecutions, testSpans, artifacts);
@@ -337,7 +346,26 @@ public static class WorkflowTraceExporter
             .ToList();
     }
 
-    private static List<WorkflowTraceStepExecution> BuildStepExecutions(IReadOnlyList<WorkflowStepExecutionRecord> executions)
+    private static CompiledWorkflowGraph? TryDeserializeCompiledGraph(WorkflowRunRecord? run)
+    {
+        if (run is null || string.IsNullOrWhiteSpace(run.CompiledGraphJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            return WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<WorkflowTraceStepExecution> BuildStepExecutions(
+        IReadOnlyList<WorkflowStepExecutionRecord> executions,
+        CompiledWorkflowGraph? graph)
     {
         if (executions.Count == 0)
         {
@@ -357,6 +385,17 @@ public static class WorkflowTraceExporter
                 GlobalAttempt = e.GlobalAttempt,
                 LoopIteration = e.LoopIteration,
                 Status = e.Status,
+                AdapterName = e.AdapterName,
+                Model = e.Model,
+                DurationSeconds = e.EndedAtUtc.HasValue
+                    ? Math.Round(Math.Max(0, (e.EndedAtUtc.Value - e.StartedAtUtc).TotalSeconds), 2)
+                    : null,
+                InputTokens = e.InputTokens,
+                OutputTokens = e.OutputTokens,
+                CachedTokens = e.CachedTokens,
+                EstimatedCostUsd = e.EstimatedCostUsd,
+                SkillsUsed = graph?.FindStep(e.StepId)?.SkillRefs.ToList() ?? [],
+                AdvanceRejectionCount = e.AdvanceRejectionCount,
                 Verdict = e.Verdict,
                 NextStepId = e.NextStepId,
                 TransitionEdgeKind = e.TransitionEdgeKind,

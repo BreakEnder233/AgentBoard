@@ -231,6 +231,81 @@ public sealed class RepoKnowledgeService
         });
     }
 
+    /// <summary>
+    /// 静默将终态工作流运行摘要索引进 TaskKnowledgeFts（仅全文索引，绝不写入 RepoLessons）。
+    /// </summary>
+    public void TryIndexWorkflowRunQuietly(
+        string runId,
+        string workflowId,
+        string? workflowName,
+        string status,
+        long? taskId,
+        string? outcomeSummary,
+        string? stepSummaryText = null,
+        string? tags = null)
+    {
+        try
+        {
+            IndexWorkflowRun(runId, workflowId, workflowName, status, taskId, outcomeSummary, stepSummaryText, tags);
+        }
+        catch
+        {
+            // 索引写入失败不阻断工作流主生命周期。
+        }
+    }
+
+    public void IndexWorkflowRun(
+        string runId,
+        string workflowId,
+        string? workflowName,
+        string status,
+        long? taskId,
+        string? outcomeSummary,
+        string? stepSummaryText = null,
+        string? tags = null)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || !_fts5Available)
+        {
+            return;
+        }
+
+        string displayName = string.IsNullOrWhiteSpace(workflowName) ? workflowId : workflowName.Trim();
+        string title = taskId.HasValue
+            ? $"工作流 #{taskId.Value} {displayName} ({status})"
+            : $"工作流 {displayName} ({status})";
+
+        StringBuilder body = new();
+        body.AppendLine($"[工作流] {workflowId} | RunId={runId} | Status={status}");
+        if (!string.IsNullOrWhiteSpace(outcomeSummary))
+        {
+            string trimmedOutcome = outcomeSummary.Trim();
+            body.AppendLine($"[运行结论] {(trimmedOutcome.Length > 2000 ? trimmedOutcome[..2000] : trimmedOutcome)}");
+        }
+        if (!string.IsNullOrWhiteSpace(stepSummaryText))
+        {
+            string trimmedSteps = stepSummaryText.Trim();
+            body.AppendLine($"[步骤摘要] {(trimmedSteps.Length > 4000 ? trimmedSteps[..4000] : trimmedSteps)}");
+        }
+
+        string effectiveTags = string.IsNullOrWhiteSpace(tags)
+            ? $"workflow:{workflowId} status:{status}"
+            : $"workflow:{workflowId} status:{status} {tags.Trim()}";
+
+        _scope.ExecuteWithConnection((conn, tx) =>
+        {
+            TryUpsertFtsRow(
+                conn,
+                tx,
+                sourceKind: "workflow",
+                sourceId: $"workflow:{runId.Trim()}",
+                taskId: taskId,
+                title: title,
+                body: body.ToString().Trim(),
+                tags: effectiveTags);
+            return 0;
+        });
+    }
+
     public KnowledgeReindexResult RebuildIndex()
     {
         if (!_fts5Available)
@@ -672,6 +747,54 @@ public sealed class RepoKnowledgeService
                 }
             }
 
+            if (sourceKind is null or "workflow")
+            {
+                try
+                {
+                    using SqliteCommand cmd = conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    string whereClause = BuildLikeAndClause(
+                        cmd,
+                        terms,
+                        "(WorkflowId || ' ' || WorkflowName || ' ' || COALESCE(OutcomeSummary, '') || ' ' || COALESCE(LastError, ''))");
+                    cmd.CommandText = $"""
+                        SELECT RunId, TaskId, WorkflowId, WorkflowName, Status, OutcomeSummary, LastError
+                        FROM WorkflowRuns
+                        WHERE CompletedAtUtc IS NOT NULL AND {whereClause}
+                        ORDER BY UpdatedAtUtc DESC
+                        LIMIT $limit;
+                        """;
+                    cmd.Parameters.AddWithValue("$limit", limit);
+                    using SqliteDataReader reader = cmd.ExecuteReader();
+                    while (reader.Read())
+                    {
+                        string runId = reader.GetString(0);
+                        long? taskId = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+                        string wfId = reader.GetString(2);
+                        string wfName = reader.GetString(3);
+                        int statusVal = reader.GetInt32(4);
+                        string? outcome = reader.IsDBNull(5) ? null : reader.GetString(5);
+                        string? lastErr = reader.IsDBNull(6) ? null : reader.GetString(6);
+                        string combined = string.Join('\n', new[] { outcome, lastErr }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                        results.Add(new KnowledgeSearchHit
+                        {
+                            SourceKind = "workflow",
+                            SourceId = $"workflow:{runId}",
+                            TaskId = taskId,
+                            Title = taskId.HasValue ? $"工作流 #{taskId.Value} {wfName}" : $"工作流 {wfName}",
+                            Snippet = BuildExcerpt(combined, highlightTerm),
+                            Tags = $"workflow:{wfId} status:{statusVal}",
+                            Score = 1.2,
+                            MatchMode = "like_fallback"
+                        });
+                    }
+                }
+                catch (SqliteException)
+                {
+                    // 极简核心测试库可能尚未初始化 WorkflowRuns 表，跳过即可。
+                }
+            }
+
             return results
                 .OrderByDescending(h => h.Score)
                 .ThenByDescending(h => h.TaskId ?? 0)
@@ -837,9 +960,9 @@ public sealed class RepoKnowledgeService
         string trimmed = sourceKind.Trim().ToLowerInvariant();
         return trimmed switch
         {
-            "task" or "lesson" or "audit" => trimmed,
+            "task" or "lesson" or "audit" or "workflow" => trimmed,
             "all" => null,
-            _ => throw new ArgumentException($"不支持的知识来源筛选：{sourceKind}（仅支持 all/task/lesson/audit）。", nameof(sourceKind))
+            _ => throw new ArgumentException($"不支持的知识来源筛选：{sourceKind}（仅支持 all/task/lesson/audit/workflow）。", nameof(sourceKind))
         };
     }
 

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 using AgentBoard.Workflow.Dsl;
@@ -5,6 +6,17 @@ using AgentBoard.Workflow.Engine;
 using AgentBoard.Workflow.Storage;
 
 namespace AgentBoard.Server.Endpoints;
+
+public sealed class SimulateWorkflowApiRequest
+{
+    public string? WorkflowId { get; set; }
+    public string? YamlContent { get; set; }
+    public string? Layer { get; set; }
+    public string? Scope { get; set; }
+    public string? Carrier { get; set; }
+    public Dictionary<string, string>? Inputs { get; set; }
+    public JsonElement? ScriptedOutcomes { get; set; }
+}
 
 public sealed class ValidateWorkflowApiRequest
 {
@@ -195,6 +207,62 @@ public static class WorkflowApiEndpoints
                     mermaid = preview?.Mermaid,
                     graph = preview
                 });
+            }));
+
+        app.MapGet("/api/skills", (
+            string? layer,
+            bool? includeShadowed,
+            string? tag,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                object result = sharedWorkflowHandler.ListSkillsInternal(layer, includeShadowed ?? false, tag, repoSelector);
+                return Results.Ok(result);
+            }));
+
+        app.MapGet("/api/workflows/schema", (HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                WorkflowSchemaDescription schema = sharedWorkflowHandler.DescribeSchemaInternal(repoSelector);
+                return Results.Ok(schema);
+            }));
+
+        app.MapPost("/api/workflows/simulate", (
+            SimulateWorkflowApiRequest request,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scripted = request.ScriptedOutcomes.HasValue
+                    ? BoardMcpWorkflowHandler.ParseScriptedOutcomesElement(request.ScriptedOutcomes.Value)
+                    : null;
+                WorkflowSimulationResult simResult = sharedWorkflowHandler.SimulateWorkflowInternal(
+                    request.WorkflowId,
+                    request.YamlContent,
+                    request.Layer ?? request.Scope,
+                    request.Carrier,
+                    request.Inputs,
+                    scripted,
+                    repoSelector);
+                return Results.Ok(simResult);
+            }));
+
+        app.MapGet("/api/workflows/analytics", (
+            string? workflowId,
+            int? limit,
+            string? carrier,
+            HttpContext httpContext) =>
+            BoardApiEndpoints.ExecuteSafe(() =>
+            {
+                string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
+                WorkflowAnalyticsResult analytics = sharedWorkflowHandler.GetAnalyticsInternal(
+                    workflowId,
+                    limit ?? 50,
+                    carrier,
+                    repoSelector);
+                return Results.Ok(analytics);
             }));
 
         app.MapGet("/api/workflows/trace", (

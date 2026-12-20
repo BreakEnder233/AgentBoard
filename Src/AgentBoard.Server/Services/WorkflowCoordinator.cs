@@ -150,6 +150,95 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         return new WorkflowLibraryStore(_globalWorkflowsRoot, _boardService.Config.RepositoryRoot);
     }
 
+    public WorkflowSkillStore CreateSkillStore(string? userProfileRoot = null)
+    {
+        string derivedGlobalSkillsRoot = Path.Combine(
+            Path.GetDirectoryName(_globalWorkflowsRoot) ?? _globalWorkflowsRoot,
+            "skills");
+        return new WorkflowSkillStore(derivedGlobalSkillsRoot, _boardService.Config.RepositoryRoot, userProfileRoot);
+    }
+
+    public WorkflowSimulatedRouting ResolveSimulatedRouting(
+        CompiledWorkflowStep step,
+        string? renderedAdapter,
+        string? renderedModel)
+    {
+        string defaultAdapter = _boardService.Config.DefaultAdapter;
+        string defaultModel = _boardService.Config.DefaultModel;
+        string? trimmedAdapter = string.IsNullOrWhiteSpace(renderedAdapter) ? null : renderedAdapter.Trim();
+        string? trimmedModel = string.IsNullOrWhiteSpace(renderedModel) ? null : renderedModel.Trim();
+
+        if (trimmedAdapter is null && trimmedModel is null)
+        {
+            return new WorkflowSimulatedRouting(step.Id, step.Kind, defaultAdapter, defaultModel, [.. step.SkillRefs]);
+        }
+
+        (string resolvedAdapter, string resolvedModel) = _boardService.Config.UserModelTiers.ResolveAdapterAndModel(
+            requestedAdapter: trimmedAdapter,
+            requestedModel: trimmedModel,
+            inheritedTagModel: null,
+            defaultAdapter: defaultAdapter,
+            defaultModel: defaultModel,
+            unconfiguredTierFallback: ResolveAdapterTierFallback);
+
+        string? note = trimmedModel is not null && !string.Equals(trimmedModel, resolvedModel, StringComparison.OrdinalIgnoreCase)
+            ? $"model '{trimmedModel}' -> '{resolvedModel}'"
+            : null;
+        return new WorkflowSimulatedRouting(step.Id, step.Kind, resolvedAdapter, resolvedModel, [.. step.SkillRefs], note);
+    }
+
+    public IReadOnlyList<WorkflowDiagnostic> BuildSimulationGovernancePrecheck(
+        CompiledWorkflowGraph graph,
+        IReadOnlyDictionary<string, string>? inputs)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        TaskItem syntheticTask = new()
+        {
+            Id = 0,
+            Title = "simulation",
+            ExecutionMode = Enum_ExecutionMode.Workflow,
+            WorkflowId = graph.WorkflowId,
+            WorkflowInputs = inputs is not null
+                ? new Dictionary<string, string>(inputs, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal),
+            AdapterName = _boardService.Config.DefaultAdapter,
+            Model = _boardService.Config.DefaultModel,
+            AutoMerge = true
+        };
+        TaskDetailSnapshot syntheticDetail = new()
+        {
+            Task = syntheticTask,
+            Prerequisites = [],
+            Dependents = [],
+            Events = []
+        };
+
+        List<WorkflowDiagnostic> precheck = [.. _deliveryGateService.ValidateWorkflowGovernanceCompatibility(syntheticDetail, graph)];
+
+        // Check that any static/rendered check_preset exists in main-repo trusted config
+        Dictionary<string, string> rootInputs = WorkflowPromptComposer.ResolveRootInputs(graph, inputs);
+        foreach (CompiledWorkflowStep step in graph.Steps.Where(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.CheckPreset))
+        {
+            WorkflowTemplateContext stepCtx = WorkflowPromptComposer.BuildInputsOnlyContextForStep(graph, step, rootInputs);
+            string? presetName = string.IsNullOrWhiteSpace(step.CheckPreset)
+                ? null
+                : (WorkflowTemplateRenderer.ContainsTemplateToken(step.CheckPreset)
+                    ? WorkflowTemplateRenderer.Render(step.CheckPreset, stepCtx).Trim()
+                    : step.CheckPreset.Trim());
+
+            if (string.IsNullOrWhiteSpace(presetName)
+                || !_boardService.Config.CheckPresets.ContainsKey(presetName))
+            {
+                precheck.Add(new WorkflowDiagnostic(
+                    "CHECK_PRESET_NOT_FOUND",
+                    $"步骤 '{step.Id}' 引用的 check_preset '{presetName ?? "(empty)"}' 未在主仓受信任配置 .agentboard.json 的 checkPresets 中定义。",
+                    step.Id));
+            }
+        }
+
+        return precheck;
+    }
+
     /// <summary>
     /// 解析工作流工单下一步需要的目标 Adapter（供 TaskExecutionCoordinator.CanDispatchTask 检查可用性）。
     /// 当下一步为服务端步骤（verify / deliver / approval）时 requiresAdapter=false。
@@ -611,6 +700,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     if (escalated)
                     {
                         ClearRunUsageWatermarks(runId);
+                        TryIndexTerminalWorkflowRunQuietly(rejectedRun);
                         WaitHub.NotifyExecutionChanged(runId, previousExecIdForReject, taskId);
                         return new WorkflowTaskOperationResult(
                             false,
@@ -656,7 +746,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                         currentStep,
                         composed,
                         request,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        _knowledgeService).ConfigureAwait(false);
                 }
             }
 
@@ -749,6 +840,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             if (updatedRun.IsTerminal)
             {
                 ClearRunUsageWatermarks(runId);
+                TryIndexTerminalWorkflowRunQuietly(updatedRun);
                 return BuildOperationSuccess(updatedRun, graph, taskId);
             }
 
@@ -984,6 +1076,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
             StateProbe.UpdateFromRun(taskId, updatedRun, graph);
             WaitHub.NotifyExecutionChanged(runId, previousExecutionId, taskId);
+
+            if (updatedRun.IsTerminal)
+            {
+                ClearRunUsageWatermarks(runId);
+                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+            }
 
             if (shouldDriveNext && !updatedRun.IsTerminal)
             {
@@ -1379,6 +1477,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         _boardService.Runtime.ClearMergeLockIfHeldBy(task.Id);
         StateProbe.ClearTask(task.Id);
+        WorkflowRunRecord? completedMergeRun = _workflowRepository.GetRun(runId!);
+        if (completedMergeRun is not null && completedMergeRun.IsTerminal)
+        {
+            TryIndexTerminalWorkflowRunQuietly(completedMergeRun);
+        }
         WaitHub.NotifyExecutionChanged(runId!, completedExecId, task.Id);
         return Task.FromResult(true);
     }
@@ -3457,6 +3560,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         {
             _knowledgeService?.TryIndexTaskQuietly(completedSnapshot);
         }
+        WorkflowRunRecord? latestCompletedRun = _workflowRepository.GetRun(run.RunId);
+        if (latestCompletedRun is not null && latestCompletedRun.IsTerminal)
+        {
+            TryIndexTerminalWorkflowRunQuietly(latestCompletedRun);
+        }
     }
 
     private Task<bool> AdvanceServerStepAndNotifyAsync(
@@ -3526,6 +3634,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         if (advanced && updatedRun is not null)
         {
             StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            if (updatedRun.IsTerminal)
+            {
+                ClearRunUsageWatermarks(runId);
+                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+            }
             WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
         }
 
@@ -3978,16 +4091,154 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     {
         HarnessPromptProfile effectiveProfile = promptProfileOverride
             ?? ResolvePromptProfileForStep(run, graph, step, task);
+        WorkflowPromptComposeOptions baseOptions = BuildComposeOptions(
+            task,
+            hadWorktreeBeforeOverride,
+            worktreePathOverride,
+            branchNameOverride,
+            effectiveProfile);
+
+        IReadOnlyList<WorkflowInjectedKnowledgeItem>? injectedKnowledge =
+            ResolveStepKnowledgeItems(run, graph, step, task, baseOptions);
+        WorkflowPromptComposeOptions finalOptions = injectedKnowledge is { Count: > 0 }
+            ? new WorkflowPromptComposeOptions
+            {
+                AuditSubagentGuidance = baseOptions.AuditSubagentGuidance,
+                SubagentGuidance = baseOptions.SubagentGuidance,
+                TaskId = baseOptions.TaskId,
+                TaskTitle = baseOptions.TaskTitle,
+                TaskDescription = baseOptions.TaskDescription,
+                TaskBranch = baseOptions.TaskBranch,
+                TaskWorktreePath = baseOptions.TaskWorktreePath,
+                HadWorktreeBeforeStep = baseOptions.HadWorktreeBeforeStep,
+                IsInPlaceWorkspace = baseOptions.IsInPlaceWorkspace,
+                InjectedKnowledge = injectedKnowledge,
+                KnowledgeMaxBytes = step.Knowledge?.MaxBytes
+            }
+            : baseOptions;
+
         return WorkflowPromptComposer.Compose(
             run,
             graph,
             step,
-            BuildComposeOptions(
-                task,
-                hadWorktreeBeforeOverride,
-                worktreePathOverride,
-                branchNameOverride,
-                effectiveProfile));
+            finalOptions);
+    }
+
+    private IReadOnlyList<WorkflowInjectedKnowledgeItem>? ResolveStepKnowledgeItems(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        TaskItem? task,
+        WorkflowPromptComposeOptions baseOptions)
+    {
+        if (_knowledgeService is null || step.Knowledge is not { Enabled: true } kCfg)
+        {
+            return null;
+        }
+
+        try
+        {
+            string? effectiveQuery = null;
+            if (!string.IsNullOrWhiteSpace(kCfg.Query))
+            {
+                WorkflowTemplateContext ctx = WorkflowPromptComposer.BuildTemplateContext(run, graph, step, baseOptions);
+                effectiveQuery = WorkflowTemplateRenderer.Render(kCfg.Query, ctx).Trim();
+            }
+
+            if (string.IsNullOrWhiteSpace(effectiveQuery))
+            {
+                effectiveQuery = !string.IsNullOrWhiteSpace(task?.Title)
+                    ? task.Title.Trim()
+                    : graph.Name?.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(effectiveQuery))
+            {
+                KnowledgeSearchResult searchResult = _knowledgeService.Search(
+                    effectiveQuery,
+                    sourceKind: kCfg.SourceKind,
+                    limit: kCfg.MaxItems);
+                if (searchResult.Hits.Count > 0)
+                {
+                    return searchResult.Hits
+                        .Select(h => new WorkflowInjectedKnowledgeItem(
+                            h.SourceKind,
+                            h.SourceId,
+                            h.Title,
+                            h.Snippet,
+                            h.Tags))
+                        .ToList();
+                }
+            }
+
+            // 若未指定显式查询且来源为 lesson，则回退返回最近的高价值教训（按 maxItems 上限）
+            if (string.IsNullOrWhiteSpace(kCfg.Query)
+                && string.Equals(kCfg.SourceKind, "lesson", StringComparison.OrdinalIgnoreCase))
+            {
+                IReadOnlyList<RepoLesson> recentLessons = _knowledgeService.ListLessons(limit: kCfg.MaxItems);
+                if (recentLessons.Count > 0)
+                {
+                    return recentLessons
+                        .Select(l => new WorkflowInjectedKnowledgeItem(
+                            "lesson",
+                            $"lesson:{l.Id}",
+                            l.Title,
+                            $"[{l.Category}] {l.Content}",
+                            l.Tags.Count > 0 ? string.Join(' ', l.Tags) : null))
+                        .ToList();
+                }
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "工作流步骤 '{StepId}' 检索仓库知识库失败（已安全降级跳过）", step.Id);
+            return null;
+        }
+    }
+
+    private void TryIndexTerminalWorkflowRunQuietly(WorkflowRunRecord run)
+    {
+        if (_knowledgeService is null || run is null || !run.IsTerminal)
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyList<WorkflowStepExecutionRecord> executions = _workflowRepository.GetStepExecutions(run.RunId);
+            StringBuilder stepSummary = new();
+            foreach (WorkflowStepExecutionRecord exec in executions.OrderBy(e => e.Sequence).Take(25))
+            {
+                stepSummary.Append("- ").Append(exec.StepId)
+                    .Append(" (").Append(exec.StepKind).Append(", ").Append(exec.Status);
+                if (!string.IsNullOrWhiteSpace(exec.Verdict))
+                {
+                    stepSummary.Append(", verdict=").Append(exec.Verdict);
+                }
+                stepSummary.Append(')');
+                if (!string.IsNullOrWhiteSpace(exec.Output?.Summary))
+                {
+                    string s = exec.Output.Summary.Trim();
+                    stepSummary.Append(": ").Append(s.Length > 160 ? s[..160] + "..." : s);
+                }
+                stepSummary.AppendLine();
+            }
+
+            _knowledgeService.TryIndexWorkflowRunQuietly(
+                runId: run.RunId,
+                workflowId: run.WorkflowId,
+                workflowName: run.WorkflowName,
+                status: run.Status.ToString(),
+                taskId: run.TaskId,
+                outcomeSummary: run.OutcomeSummary ?? run.LastError,
+                stepSummaryText: stepSummary.ToString().Trim());
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "索引终态工作流运行 {RunId} 至知识库失败（已安全忽略）", run.RunId);
+        }
     }
 
     private HarnessPromptProfile ResolvePromptProfileForStep(

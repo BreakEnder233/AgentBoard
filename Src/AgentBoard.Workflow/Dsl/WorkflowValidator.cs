@@ -150,6 +150,7 @@ public static partial class WorkflowValidator
                     {
                         ValidateExitConditions(step, step.ExitConditions, stepMap, diagnostics);
                     }
+                    ValidateStepSkillsIntegrity(graph, step, diagnostics);
                     break;
 
                 case WorkflowStepKind.Approval:
@@ -251,6 +252,11 @@ public static partial class WorkflowValidator
                     step.Id));
             }
 
+            if (step.Kind == WorkflowStepKind.Decision)
+            {
+                ValidateStepSkillsIntegrity(graph, step, diagnostics);
+            }
+
             // Validate every outgoing edge target exists
             foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
             {
@@ -262,6 +268,59 @@ public static partial class WorkflowValidator
                         step.Id));
                 }
             }
+        }
+    }
+
+    private static void ValidateStepSkillsIntegrity(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (step.SkillRefs.Count == 0)
+        {
+            return;
+        }
+
+        if (step.SkillRefs.Count > WorkflowLimits.MaxSkillsPerStep)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SKILL_COUNT_EXCEEDED",
+                $"步骤 '{step.Id}' 挂载的 Skill 数量（{step.SkillRefs.Count}）超过单步上限 {WorkflowLimits.MaxSkillsPerStep} 个。",
+                step.Id));
+        }
+
+        int totalBytes = 0;
+        foreach (string skillRef in step.SkillRefs)
+        {
+            if (!graph.Skills.TryGetValue(skillRef, out CompiledWorkflowSkill? frozen))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SKILL_NOT_FROZEN",
+                    $"步骤 '{step.Id}' 引用的 Skill '{skillRef}' 未冻结在编译图 Skills 字典中。",
+                    step.Id));
+                continue;
+            }
+
+            int byteLen = frozen.ByteLength > 0
+                ? frozen.ByteLength
+                : System.Text.Encoding.UTF8.GetByteCount(frozen.Content ?? string.Empty);
+            if (byteLen > WorkflowLimits.MaxSkillBytes)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SKILL_TOO_LARGE",
+                    $"步骤 '{step.Id}' 引用的 Skill '{skillRef}' 体积超过 {WorkflowLimits.MaxSkillBytes} 字节上限。",
+                    step.Id));
+            }
+
+            totalBytes += byteLen;
+        }
+
+        if (totalBytes > WorkflowLimits.MaxStepSkillsTotalBytes)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "SKILL_TOTAL_SIZE_EXCEEDED",
+                $"步骤 '{step.Id}' 挂载的 Skill 总体积（{totalBytes} 字节）超过单步上限 {WorkflowLimits.MaxStepSkillsTotalBytes} 字节。",
+                step.Id));
         }
     }
 

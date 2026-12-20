@@ -16,12 +16,43 @@ public static partial class WorkflowLimits
     public const int DefaultMaxExitConditionRejections = 3;
     public const int MinMaxExitConditionRejections = 1;
     public const int MaxMaxExitConditionRejections = 10;
+    public const int MaxSkillBytes = 32 * 1024;
+    public const int MaxStepSkillsTotalBytes = 64 * 1024;
+    public const int MaxSkillsPerStep = 5;
+    public const int DefaultKnowledgeMaxItems = 5;
+    public const int MaxKnowledgeMaxItems = 20;
+    public const int DefaultKnowledgeMaxBytes = 2048;
+    public const int MinKnowledgeMaxBytes = 256;
+    public const int MaxKnowledgeMaxBytes = 16 * 1024;
 
     [GeneratedRegex("^[a-z0-9][a-z0-9/_-]{0,95}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
     public static partial Regex BareWorkflowIdRegex();
 
+    [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
+    public static partial Regex BareSkillIdRegex();
+
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$", RegexOptions.Compiled | RegexOptions.CultureInvariant)]
     public static partial Regex StepIdRegex();
+
+    public static bool IsValidBareSkillId(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return false;
+        }
+
+        if (!BareSkillIdRegex().IsMatch(id))
+        {
+            return false;
+        }
+
+        if (id.Contains("..", StringComparison.Ordinal) || id.Contains('/') || id.Contains('\\'))
+        {
+            return false;
+        }
+
+        return true;
+    }
 
     public static bool IsValidBareWorkflowId(string? id)
     {
@@ -176,7 +207,8 @@ public enum WorkflowGovernanceBridge
     SubmitPlan = 1,
     UpdatePlan = 2,
     RecordReview = 3,
-    RecordParentAudit = 4
+    RecordParentAudit = 4,
+    RecordLesson = 5
 }
 
 public enum WorkflowEdgeKind
@@ -215,6 +247,15 @@ public sealed class WorkflowInputSpec
     public string? Description { get; set; }
 }
 
+public sealed class WorkflowKnowledgeSpec
+{
+    public bool? Enabled { get; set; }
+    public string? SourceKind { get; set; }
+    public int? MaxItems { get; set; }
+    public int? MaxBytes { get; set; }
+    public string? Query { get; set; }
+}
+
 public sealed class WorkflowDefaultsSpec
 {
     public string? Adapter { get; set; }
@@ -223,6 +264,8 @@ public sealed class WorkflowDefaultsSpec
     public WorkflowSessionMode? Session { get; set; }
     public WorkflowSessionLocalFallback? SessionLocalFallback { get; set; }
     public string? VerifyPreset { get; set; }
+    public List<string> Skills { get; set; } = [];
+    public WorkflowKnowledgeSpec? Knowledge { get; set; }
 }
 
 public sealed class WorkflowArtifactSpec
@@ -321,6 +364,8 @@ public sealed class WorkflowStepDefinition
     public string? Model { get; set; }
     public string? Prompt { get; set; }
     public string? PromptFile { get; set; }
+    public List<string> Skills { get; set; } = [];
+    public WorkflowKnowledgeSpec? Knowledge { get; set; }
     public WorkflowEvidenceKind? EvidenceKind { get; set; }
     public WorkflowGovernanceBridge? GovernanceBridge { get; set; }
     public string? GovernanceBridgeEnabled { get; set; }

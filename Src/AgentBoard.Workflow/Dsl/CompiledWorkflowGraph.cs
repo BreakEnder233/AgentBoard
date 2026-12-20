@@ -20,6 +20,7 @@ public sealed class CompiledWorkflowGraph
     public List<string> Exits { get; set; } = [];
     public List<CompiledWorkflowStep> Steps { get; set; } = [];
     public Dictionary<string, CompiledSubflowDomain> SubflowDomains { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, CompiledWorkflowSkill> Skills { get; set; } = new(StringComparer.Ordinal);
 
     public bool HasCommandVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.Command);
     public bool HasCheckPresetVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.CheckPreset);
@@ -493,6 +494,8 @@ public sealed class CompiledWorkflowStep
     public string? Adapter { get; set; }
     public string? Model { get; set; }
     public string? Prompt { get; set; }
+    public List<string> SkillRefs { get; set; } = [];
+    public CompiledWorkflowKnowledgeConfig? Knowledge { get; set; }
     public WorkflowEvidenceKind EvidenceKind { get; set; } = WorkflowEvidenceKind.None;
     public WorkflowGovernanceBridge GovernanceBridge { get; set; } = WorkflowGovernanceBridge.None;
     public string? GovernanceBridgeEnabled { get; set; }
@@ -539,6 +542,31 @@ public sealed class CompiledWorkflowStep
     public string? OnMergeFail { get; set; }
 
     public List<CompiledWorkflowEdge> OutgoingEdges { get; set; } = [];
+}
+
+public sealed class CompiledWorkflowSkill
+{
+    public string CanonicalRef { get; set; } = string.Empty;
+    public string BareId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public List<string> Tags { get; set; } = [];
+    public string DiscoverySource { get; set; } = string.Empty;
+    public string ContentSha256 { get; set; } = string.Empty;
+    public int ByteLength { get; set; }
+    /// <summary>
+    /// 领域知识 Markdown 正文（严格字面量冻结，绝不执行 {{...}} 模板展开）。
+    /// </summary>
+    public string Content { get; set; } = string.Empty;
+}
+
+public sealed class CompiledWorkflowKnowledgeConfig
+{
+    public bool Enabled { get; set; }
+    public string SourceKind { get; set; } = "lesson";
+    public int MaxItems { get; set; } = WorkflowLimits.DefaultKnowledgeMaxItems;
+    public int MaxBytes { get; set; } = WorkflowLimits.DefaultKnowledgeMaxBytes;
+    public string? Query { get; set; }
 }
 
 public sealed class CompiledWorkflowCheckItem

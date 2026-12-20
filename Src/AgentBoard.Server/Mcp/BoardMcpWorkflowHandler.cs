@@ -71,7 +71,11 @@ public sealed class BoardMcpWorkflowHandler
             "preview_graph" => HandlePreviewGraph(args, ctx),
             "export_trace" => HandleExportTrace(args, repoSelector),
             "delete" => HandleDeleteWorkflow(args, repoSelector, ctx),
-            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / save / delete / preview_graph / export_trace）。")
+            "list_skills" => HandleListSkills(args, ctx),
+            "describe_schema" => DescribeSchemaInternal(ctx),
+            "simulate" => HandleSimulateWorkflow(args, ctx),
+            "analytics" => HandleAnalytics(args, ctx),
+            _ => throw new ArgumentException($"不支持的工作流管理操作：{action}（支持 list / get / validate / save / delete / preview_graph / export_trace / list_skills / describe_schema / simulate / analytics）。")
         };
 
         return result;
@@ -617,6 +621,439 @@ public sealed class BoardMcpWorkflowHandler
             diagnostics = compileResult.Diagnostics,
             mermaid = preview?.Mermaid,
             graph = preview
+        };
+    }
+
+    private object HandleListSkills(JsonElement args, BoardRepositoryContext? ctx)
+    {
+        string? rawLayer = McpJsonArgReader.GetString(args, "layer");
+        bool includeShadowed = McpJsonArgReader.GetBool(args, "includeShadowed") ?? false;
+        string? tag = McpJsonArgReader.GetString(args, "tag");
+        return ListSkillsInternal(rawLayer, includeShadowed, tag, ctx);
+    }
+
+    internal object ListSkillsInternal(
+        string? rawLayer,
+        bool includeShadowed,
+        string? tag,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return ListSkillsInternal(rawLayer, includeShadowed, tag, ctx);
+    }
+
+    internal object ListSkillsInternal(
+        string? rawLayer,
+        bool includeShadowed,
+        string? tag,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowSkillLayer? layerFilter = ParseSkillLayerOptional(rawLayer);
+        WorkflowSkillStore skillStore = _sessionLocalService.CreateSkillStore(ctx?.Config.RepositoryRoot);
+        IReadOnlyList<WorkflowSkillSummary> skills = skillStore.List(layerFilter, includeShadowed, tag);
+        return new
+        {
+            repoId = ctx?.RepoId,
+            hasRepoLibrary = ctx is not null,
+            globalSkillsRoot = skillStore.GlobalSkillsRoot,
+            repoSkillsRoot = skillStore.RepoSkillsRoot,
+            skills
+        };
+    }
+
+    internal WorkflowSchemaDescription DescribeSchemaInternal(string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return DescribeSchemaInternal(ctx);
+    }
+
+    internal WorkflowSchemaDescription DescribeSchemaInternal(BoardRepositoryContext? ctx)
+    {
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        AgentBoard.Core.Configuration.UserModelTiersConfig tiersConfig = ctx?.Config.UserModelTiers
+            ?? _repoManager.UserConfigStore.Load().ModelTiers;
+        Dictionary<string, WorkflowSchemaModelTier> tiers = new(StringComparer.Ordinal)
+        {
+            ["lite"] = new WorkflowSchemaModelTier(
+                string.IsNullOrWhiteSpace(tiersConfig.Lite.AdapterName) ? null : tiersConfig.Lite.AdapterName,
+                string.IsNullOrWhiteSpace(tiersConfig.Lite.Model) ? null : tiersConfig.Lite.Model),
+            ["flash"] = new WorkflowSchemaModelTier(
+                string.IsNullOrWhiteSpace(tiersConfig.Flash.AdapterName) ? null : tiersConfig.Flash.AdapterName,
+                string.IsNullOrWhiteSpace(tiersConfig.Flash.Model) ? null : tiersConfig.Flash.Model),
+            ["pro"] = new WorkflowSchemaModelTier(
+                string.IsNullOrWhiteSpace(tiersConfig.Pro.AdapterName) ? null : tiersConfig.Pro.AdapterName,
+                string.IsNullOrWhiteSpace(tiersConfig.Pro.Model) ? null : tiersConfig.Pro.Model)
+        };
+
+        List<string> availableAdapters = _repoManager.AdapterRegistry
+            .GetAll()
+            .Where(a => a.IsAvailable)
+            .Select(a => a.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        List<string> verifyPresets = [];
+        List<WorkflowSchemaCheckPreset> checkPresets = [];
+        if (ctx is not null)
+        {
+            verifyPresets = ctx.Config.VerifyPresets.Keys
+                .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (!verifyPresets.Contains("default", StringComparer.OrdinalIgnoreCase)
+                && ctx.Config.VerifyCommands.Count > 0)
+            {
+                verifyPresets.Insert(0, "default");
+            }
+
+            checkPresets = ctx.Config.CheckPresets
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => new WorkflowSchemaCheckPreset(
+                    kv.Key,
+                    string.IsNullOrWhiteSpace(kv.Value.Description) ? null : kv.Value.Description.Trim(),
+                    kv.Value.TimeoutSeconds))
+                .ToList();
+        }
+
+        return WorkflowSchemaDescriber.Describe(new WorkflowSchemaContext
+        {
+            Library = library,
+            SkillStore = library.SkillStore,
+            RepoId = ctx?.RepoId,
+            ModelTiers = tiers,
+            AvailableAdapters = availableAdapters,
+            VerifyPresets = verifyPresets,
+            CheckPresets = checkPresets
+        });
+    }
+
+    private object HandleSimulateWorkflow(JsonElement args, BoardRepositoryContext? ctx)
+    {
+        string? workflowId = McpJsonArgReader.GetString(args, "workflowId");
+        string? yamlContent = McpJsonArgReader.GetString(args, "yamlContent");
+        string? rawLayer = McpJsonArgReader.GetString(args, "layer") ?? McpJsonArgReader.GetString(args, "scope");
+        string? rawCarrier = McpJsonArgReader.GetString(args, "carrier");
+        Dictionary<string, string>? inputs = McpJsonArgReader.GetStringDictionary(args, "inputs");
+        Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scripted =
+            ParseScriptedOutcomesFromJson(args, "scriptedOutcomes");
+
+        return SimulateWorkflowInternal(workflowId, yamlContent, rawLayer, rawCarrier, inputs, scripted, ctx);
+    }
+
+    internal WorkflowSimulationResult SimulateWorkflowInternal(
+        string? workflowId,
+        string? yamlContent,
+        string? rawLayer,
+        string? rawCarrier,
+        IReadOnlyDictionary<string, string>? inputs,
+        IReadOnlyDictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scriptedOutcomes,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return SimulateWorkflowInternal(workflowId, yamlContent, rawLayer, rawCarrier, inputs, scriptedOutcomes, ctx);
+    }
+
+    internal WorkflowSimulationResult SimulateWorkflowInternal(
+        string? workflowId,
+        string? yamlContent,
+        string? rawLayer,
+        string? rawCarrier,
+        IReadOnlyDictionary<string, string>? inputs,
+        IReadOnlyDictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? scriptedOutcomes,
+        BoardRepositoryContext? ctx)
+    {
+        WorkflowCarrierKind carrier = ParseCarrierKindOptional(rawCarrier)
+            ?? (ctx is not null ? WorkflowCarrierKind.TaskBound : WorkflowCarrierKind.SessionLocal);
+
+        WorkflowLibraryStore library = _sessionLocalService.CreateLibraryStore(ctx?.Config.RepositoryRoot);
+        WorkflowCompileResult compileResult;
+        if (!string.IsNullOrWhiteSpace(yamlContent))
+        {
+            string bareId = "inline";
+            WorkflowSourceLayer targetLayer = ParseSourceLayerOptional(rawLayer) ?? WorkflowSourceLayer.Global;
+            if (!string.IsNullOrWhiteSpace(workflowId))
+            {
+                if (!WorkflowLibraryStore.TryParseWorkflowRef(
+                        workflowId,
+                        out WorkflowSourceLayer? explicitLayer,
+                        out string parsedBareId,
+                        out string? parseError))
+                {
+                    return new WorkflowSimulationResult(
+                        Succeeded: false,
+                        WorkflowId: workflowId,
+                        WorkflowName: workflowId,
+                        CarrierKind: carrier,
+                        FinalStatus: null,
+                        OutcomeSummary: null,
+                        TotalStepsExecuted: 0,
+                        MaxTotalStepsTriggered: false,
+                        LoopTriggers: [],
+                        Steps: [],
+                        ResolvedRouting: [],
+                        GovernancePrecheck: [],
+                        Diagnostics: [new WorkflowDiagnostic("INVALID_WORKFLOW_ID", parseError ?? "无效的工作流 ID。")]);
+                }
+
+                bareId = parsedBareId;
+                if (explicitLayer.HasValue)
+                {
+                    targetLayer = explicitLayer.Value;
+                }
+            }
+
+            compileResult = library.ValidateYaml(yamlContent, bareId, targetLayer);
+        }
+        else if (!string.IsNullOrWhiteSpace(workflowId))
+        {
+            compileResult = library.LoadAndCompile(workflowId.Trim());
+        }
+        else
+        {
+            throw new ArgumentException("simulate 需要提供 workflowId 或 yamlContent。");
+        }
+
+        if (!compileResult.Succeeded || compileResult.Graph is null)
+        {
+            return new WorkflowSimulationResult(
+                Succeeded: false,
+                WorkflowId: workflowId ?? "inline",
+                WorkflowName: workflowId ?? "inline",
+                CarrierKind: carrier,
+                FinalStatus: null,
+                OutcomeSummary: null,
+                TotalStepsExecuted: 0,
+                MaxTotalStepsTriggered: false,
+                LoopTriggers: [],
+                Steps: [],
+                ResolvedRouting: [],
+                GovernancePrecheck: [],
+                Diagnostics: compileResult.Diagnostics);
+        }
+
+        CompiledWorkflowGraph graph = compileResult.Graph;
+        Func<CompiledWorkflowStep, string?, string?, WorkflowSimulatedRouting>? routingResolver = ctx is not null
+            ? (step, adapter, model) => ctx.WorkflowCoordinator.ResolveSimulatedRouting(step, adapter, model)
+            : null;
+        IReadOnlyList<WorkflowDiagnostic>? extraPrecheck = ctx is not null && carrier == WorkflowCarrierKind.TaskBound
+            ? ctx.WorkflowCoordinator.BuildSimulationGovernancePrecheck(graph, inputs)
+            : null;
+
+        return WorkflowSimulator.Simulate(new WorkflowSimulationRequest
+        {
+            Graph = graph,
+            CarrierKind = carrier,
+            Inputs = inputs,
+            ScriptedOutcomes = scriptedOutcomes,
+            StepRoutingResolver = routingResolver,
+            AdditionalGovernancePrecheck = extraPrecheck
+        });
+    }
+
+    private object HandleAnalytics(JsonElement args, BoardRepositoryContext? ctx)
+    {
+        string? workflowId = McpJsonArgReader.GetString(args, "workflowId");
+        int limit = McpJsonArgReader.GetInt(args, "limit") ?? 50;
+        string? carrier = McpJsonArgReader.GetString(args, "carrier");
+        return GetAnalyticsInternal(workflowId, limit, carrier, ctx);
+    }
+
+    internal WorkflowAnalyticsResult GetAnalyticsInternal(
+        string? workflowId,
+        int limit,
+        string? carrier,
+        string? repoSelector)
+    {
+        BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(repoSelector);
+        return GetAnalyticsInternal(workflowId, limit, carrier, ctx);
+    }
+
+    internal WorkflowAnalyticsResult GetAnalyticsInternal(
+        string? workflowId,
+        int limit,
+        string? carrier,
+        BoardRepositoryContext? ctx)
+    {
+        int clampedLimit = Math.Clamp(limit <= 0 ? 50 : limit, 1, 500);
+        string normalizedCarrier = (carrier ?? "all").Trim().ToLowerInvariant();
+        bool includeTaskBound = normalizedCarrier is "all" or "task_bound" or "taskbound";
+        bool includeSessionLocal = normalizedCarrier is "all" or "session_local" or "sessionlocal";
+        if (!includeTaskBound && !includeSessionLocal)
+        {
+            throw new ArgumentException($"无效的 carrier 参数：{carrier}（允许值：all / task_bound / session_local）。");
+        }
+
+        List<WorkflowRunAnalyticsInput> combined = [];
+        string? normalizedFilter = string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
+
+        if (includeTaskBound && ctx is not null)
+        {
+            int fetchLimit = normalizedFilter is null ? clampedLimit : Math.Min(1000, clampedLimit * 4);
+            IReadOnlyList<WorkflowRunRecord> taskRuns = ctx.WorkflowCoordinator.ListRuns(
+                status: null,
+                activeOnly: false,
+                limit: fetchLimit,
+                offset: 0);
+            foreach (WorkflowRunRecord run in taskRuns)
+            {
+                if (normalizedFilter is not null
+                    && !WorkflowAnalyticsAggregator.MatchesWorkflowFilter(run.WorkflowId, normalizedFilter))
+                {
+                    continue;
+                }
+
+                IReadOnlyList<WorkflowStepExecutionRecord> executions = ctx.WorkflowRunRepository.GetStepExecutions(run.RunId);
+                combined.Add(new WorkflowRunAnalyticsInput(run, executions));
+            }
+        }
+
+        if (includeSessionLocal)
+        {
+            combined.AddRange(_sessionLocalService.CollectAnalyticsInputs(normalizedFilter, clampedLimit));
+        }
+
+        List<WorkflowRunAnalyticsInput> ordered = combined
+            .OrderByDescending(i => i.Run.CreatedAtUtc)
+            .Take(clampedLimit)
+            .ToList();
+
+        return WorkflowAnalyticsAggregator.Aggregate(ordered, normalizedFilter);
+    }
+
+    internal static Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ParseScriptedOutcomesFromJson(
+        JsonElement container,
+        string propertyName)
+    {
+        if (container.ValueKind != JsonValueKind.Object || !container.TryGetProperty(propertyName, out JsonElement prop))
+        {
+            return null;
+        }
+
+        return ParseScriptedOutcomesElement(prop);
+    }
+
+    internal static Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ParseScriptedOutcomesElement(JsonElement prop)
+    {
+        if (prop.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        Dictionary<string, IReadOnlyList<WorkflowScriptedOutcome>> map = new(StringComparer.Ordinal);
+        foreach (JsonProperty entry in prop.EnumerateObject())
+        {
+            List<WorkflowScriptedOutcome> outcomes = [];
+            if (entry.Value.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement elem in entry.Value.EnumerateArray())
+                {
+                    WorkflowScriptedOutcome? parsed = ParseSingleScriptedOutcome(elem);
+                    if (parsed is not null)
+                    {
+                        outcomes.Add(parsed);
+                    }
+                }
+            }
+            else
+            {
+                WorkflowScriptedOutcome? parsed = ParseSingleScriptedOutcome(entry.Value);
+                if (parsed is not null)
+                {
+                    outcomes.Add(parsed);
+                }
+            }
+
+            if (outcomes.Count > 0)
+            {
+                map[entry.Name] = outcomes;
+            }
+        }
+
+        return map;
+    }
+
+    private static WorkflowScriptedOutcome? ParseSingleScriptedOutcome(JsonElement elem)
+    {
+        if (elem.ValueKind == JsonValueKind.String)
+        {
+            string val = elem.GetString()?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(val))
+            {
+                return null;
+            }
+
+            string lower = val.ToLowerInvariant();
+            bool? succeeded = lower switch
+            {
+                "pass" or "passed" or "ok" or "approve" or "approved" or "true" => true,
+                "fail" or "failed" or "error" or "reject" or "rejected" or "false" => false,
+                _ => null
+            };
+            bool? approved = lower switch
+            {
+                "approve" or "approved" => true,
+                "reject" or "rejected" => false,
+                _ => null
+            };
+            return new WorkflowScriptedOutcome
+            {
+                Succeeded = succeeded,
+                Approved = approved,
+                Verdict = val
+            };
+        }
+
+        if (elem.ValueKind == JsonValueKind.True || elem.ValueKind == JsonValueKind.False)
+        {
+            bool b = elem.GetBoolean();
+            return new WorkflowScriptedOutcome { Succeeded = b, Approved = b, Verdict = b ? "pass" : "fail" };
+        }
+
+        if (elem.ValueKind == JsonValueKind.Object)
+        {
+            return new WorkflowScriptedOutcome
+            {
+                Succeeded = McpJsonArgReader.GetBool(elem, "succeeded"),
+                Approved = McpJsonArgReader.GetBool(elem, "approved"),
+                BranchName = McpJsonArgReader.GetString(elem, "branchName") ?? McpJsonArgReader.GetString(elem, "branch"),
+                Verdict = McpJsonArgReader.GetString(elem, "verdict"),
+                Summary = McpJsonArgReader.GetString(elem, "summary"),
+                Error = McpJsonArgReader.GetString(elem, "error")
+            };
+        }
+
+        return null;
+    }
+
+    private static WorkflowSkillLayer? ParseSkillLayerOptional(string? rawLayer)
+    {
+        if (string.IsNullOrWhiteSpace(rawLayer))
+        {
+            return null;
+        }
+
+        return rawLayer.Trim().ToLowerInvariant() switch
+        {
+            "repo" => WorkflowSkillLayer.Repo,
+            "global" => WorkflowSkillLayer.Global,
+            "user" => WorkflowSkillLayer.User,
+            "builtin" => WorkflowSkillLayer.Builtin,
+            _ => throw new ArgumentException($"无效的 Skill 层级：{rawLayer}（支持 repo / global / user / builtin）。")
+        };
+    }
+
+    private static WorkflowCarrierKind? ParseCarrierKindOptional(string? rawCarrier)
+    {
+        if (string.IsNullOrWhiteSpace(rawCarrier))
+        {
+            return null;
+        }
+
+        return rawCarrier.Trim().ToLowerInvariant() switch
+        {
+            "session_local" or "sessionlocal" => WorkflowCarrierKind.SessionLocal,
+            "task_bound" or "taskbound" => WorkflowCarrierKind.TaskBound,
+            _ => throw new ArgumentException($"无效的 carrier 参数：{rawCarrier}（支持 session_local / task_bound）。")
         };
     }
 

@@ -414,7 +414,7 @@ public static class McpToolCatalog
                     type = "object",
                     properties = new
                     {
-                        status = new { type = "string", description = "Draft..Cancelled" },
+                        status = new { type = "string" },
                         activeOnly = new { type = "boolean" },
                         fromUtc = new { type = "string" },
                         toUtc = new { type = "string" },
@@ -441,14 +441,14 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        includeFull = new { type = "boolean", description = "true含完整事件与阶段历史" }
+                        includeFull = new { type = "boolean" }
                     }
                 }
             },
             new
             {
                 name = "board_create_task",
-                description = "新建工单(先查活跃单填dependencyIds)。",
+                description = "新建工单。",
                 inputSchema = new
                 {
                     type = "object",
@@ -516,8 +516,8 @@ public static class McpToolCatalog
                                     attachmentIds = new { type = "array", items = new { type = "string" } },
                                     attachmentPaths = new { type = "array", items = new { type = "string" } },
                                     contextRefs = new { type = "array", items = new { type = "string" } },
-                                    excludedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
-                                    allowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                                    excludedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
+                                    allowedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
                                     sharedContextContent = new { type = "string" },
                                     publishImmediately = new { type = "boolean" },
                                     adapterName = new { type = "string" },
@@ -591,8 +591,8 @@ public static class McpToolCatalog
                         addAttachmentPaths = new { type = "array", items = new { type = "string" } },
                         removeAttachmentIds = new { type = "array", items = new { type = "string" } },
                         contextRefs = new { type = "array", items = new { type = "string" } },
-                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
-                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                        excludedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
+                        allowedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
                         sharedContextContent = new { type = "string" },
                         publishDrafts = new { type = "boolean" }
                     }
@@ -619,7 +619,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_bind_wait_session",
-                description = "登记会话至父单待前置完成收尾。",
+                description = "登记会话待父单收尾。",
                 inputSchema = new
                 {
                     type = "object",
@@ -686,7 +686,7 @@ public static class McpToolCatalog
                         summary = new { type = "string" },
                         planDocPath = new { type = "string" },
                         planContent = new { type = "string" },
-                        proposedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" }
+                        proposedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" }
                     }
                 }
             },
@@ -701,7 +701,7 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        approvedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                        approvedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
                         approvalText = new { type = "string" },
                         expectedPlanSha256 = new { type = "string" }
                     }
@@ -954,7 +954,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_schedules",
-                description = "管理定时工单(Interval/Cron)。",
+                description = "管理定时工单。",
                 inputSchema = new
                 {
                     type = "object",
@@ -994,7 +994,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_run_tests",
-                description = "提交托管测试(返回waitTestCommand)。",
+                description = "提交托管测试。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1002,18 +1002,18 @@ public static class McpToolCatalog
                     properties = new
                     {
                         taskId = new { type = "integer" },
-                        verifyPreset = new { type = "string", description = "default/affected/fast/docs-only" },
+                        verifyPreset = new { type = "string" },
                         filter = new { type = "string" },
                         testTarget = new { type = "string" },
                         skipConflictPrecheck = new { type = "boolean" },
-                        fastSlot = new { type = "boolean", description = "Filtered高优+1并发快道" }
+                        fastSlot = new { type = "boolean" }
                     }
                 }
             },
             new
             {
                 name = "board_get_test_queue",
-                description = "查询测试队列/profiler/智能分片。",
+                description = "测试队列与智能分片。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1064,7 +1064,7 @@ public static class McpToolCatalog
                     {
                         taskId = new { type = "integer" },
                         action = new { type = "string", @enum = new[] { "get", "check_scope", "request_expand", "approve_expand", "reject_expand", "record_review", "record_parent_audit", "export_report", "grant_scale_waiver" } },
-                        paths = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                        paths = new { type = "array", items = new { type = "string" }, description = "dir/**" },
                         reason = new { type = "string" },
                         maxAddedTestMethods = new { type = "integer" },
                         maxAddedTestLines = new { type = "integer" },
@@ -1129,7 +1129,7 @@ public static class McpToolCatalog
                         scopeEnforcement = new { type = "string", @enum = new[] { "Off", "WarnOnly", "EnforceWhenDeclared", "RequireScope" } },
                         reviewPolicy = new { type = "string", @enum = new[] { "None", "Agent", "RequiredHuman" } },
                         allowAgentSelfExpandScope = new { type = "boolean" },
-                        defaultAllowedScopes = new { type = "array", items = new { type = "string" }, description = "file|dir/**" },
+                        defaultAllowedScopes = new { type = "array", items = new { type = "string" }, description = "dir/**" },
                         force = new { type = "boolean" },
                         defaultAdapter = new { type = "string" },
                         defaultModel = new { type = "string" },
@@ -1157,22 +1157,26 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_workflows",
-                description = "管理工作流库与轨迹。",
+                description = "管理工作流/技能/演练。",
                 inputSchema = new
                 {
                     type = "object",
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "list", "get", "validate", "save", "delete", "preview_graph", "export_trace" } },
+                        action = new { type = "string", @enum = new[] { "list", "get", "validate", "save", "delete", "preview_graph", "export_trace", "list_skills", "describe_schema", "simulate", "analytics" } },
                         workflowId = new { type = "string" },
                         yamlContent = new { type = "string" },
-                        layer = new { type = "string", @enum = new[] { "builtin", "global", "repo" } },
+                        layer = new { type = "string", @enum = new[] { "builtin", "global", "repo", "user" } },
                         kind = new { type = "string", @enum = new[] { "workflow", "subflow" } },
                         scope = new { type = "string", @enum = new[] { "global", "repo", "task_worktree" } },
                         taskId = new { type = "integer" },
                         runId = new { type = "string" },
                         budgetBytes = new { type = "integer" },
-                        includeShadowed = new { type = "boolean" }
+                        includeShadowed = new { type = "boolean" },
+                        carrier = new { type = "string", @enum = new[] { "session_local", "task_bound" } },
+                        inputs = new { type = "object" },
+                        scriptedOutcomes = new { type = "object" },
+                        limit = new { type = "integer" }
                     }
                 }
             },
@@ -1213,7 +1217,7 @@ public static class McpToolCatalog
             new
             {
                 name = "board_search_knowledge",
-                description = "检索/沉淀仓库经验库(全文与教训)。",
+                description = "检索/沉淀经验库。",
                 inputSchema = new
                 {
                     type = "object",
@@ -1221,7 +1225,7 @@ public static class McpToolCatalog
                     {
                         action = new { type = "string", @enum = new[] { "search", "record_lesson", "list_lessons", "reindex" } },
                         query = new { type = "string" },
-                        sourceKind = new { type = "string", @enum = new[] { "all", "task", "lesson", "audit" } },
+                        sourceKind = new { type = "string", @enum = new[] { "all", "task", "lesson", "audit", "workflow" } },
                         limit = new { type = "integer" },
                         title = new { type = "string" },
                         content = new { type = "string" },

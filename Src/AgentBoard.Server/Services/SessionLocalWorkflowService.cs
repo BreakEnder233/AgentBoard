@@ -134,14 +134,52 @@ public sealed class SessionLocalWorkflowService
 
     public string UserHomeDirectory { get; }
     public string GlobalWorkflowsRoot { get; }
+    public string GlobalSkillsRoot => Path.Combine(UserHomeDirectory, "skills");
     public string DatabasePath { get; }
     public string RunsRootDirectory { get; }
     public int MaxRetainedTerminalRuns { get; }
     public TimeSpan TerminalRunRetention { get; }
 
+    public WorkflowSkillStore CreateSkillStore(string? repoRoot = null, string? userProfileRoot = null)
+    {
+        return new WorkflowSkillStore(GlobalSkillsRoot, repoRoot, userProfileRoot);
+    }
+
     public WorkflowLibraryStore CreateLibraryStore(string? repoRoot = null)
     {
-        return new WorkflowLibraryStore(GlobalWorkflowsRoot, repoRoot);
+        return new WorkflowLibraryStore(GlobalWorkflowsRoot, repoRoot, skillStore: CreateSkillStore(repoRoot));
+    }
+
+    public IReadOnlyList<WorkflowRunAnalyticsInput> CollectAnalyticsInputs(string? workflowId = null, int limit = 50)
+    {
+        int clampedLimit = Math.Clamp(limit, 1, 500);
+        int fetchLimit = string.IsNullOrWhiteSpace(workflowId) ? clampedLimit : Math.Min(1000, clampedLimit * 4);
+        IReadOnlyList<WorkflowRunRecord> runs = _repository.ListRuns(
+            carrierKind: WorkflowCarrierKind.SessionLocal,
+            status: null,
+            activeOnly: false,
+            limit: fetchLimit,
+            offset: 0);
+
+        List<WorkflowRunAnalyticsInput> results = [];
+        string? normalizedFilter = string.IsNullOrWhiteSpace(workflowId) ? null : workflowId.Trim();
+        foreach (WorkflowRunRecord run in runs)
+        {
+            if (normalizedFilter is not null
+                && !WorkflowAnalyticsAggregator.MatchesWorkflowFilter(run.WorkflowId, normalizedFilter))
+            {
+                continue;
+            }
+
+            IReadOnlyList<WorkflowStepExecutionRecord> executions = _repository.GetStepExecutions(run.RunId);
+            results.Add(new WorkflowRunAnalyticsInput(run, executions));
+            if (results.Count >= clampedLimit)
+            {
+                break;
+            }
+        }
+
+        return results;
     }
 
     public string ResolveRunDirectory(string runId)

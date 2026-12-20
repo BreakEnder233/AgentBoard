@@ -64,8 +64,13 @@ public static class WorkflowYamlParser
             definition.Inputs ??= new Dictionary<string, WorkflowInputSpec>(StringComparer.Ordinal);
             definition.Exits ??= [];
             definition.Steps ??= [];
+            if (definition.Defaults is not null)
+            {
+                definition.Defaults.Skills ??= [];
+            }
             foreach (WorkflowStepDefinition step in definition.Steps)
             {
+                step.Skills ??= [];
                 step.Outputs ??= [];
                 step.ArtifactPaths ??= [];
                 step.Args ??= [];
