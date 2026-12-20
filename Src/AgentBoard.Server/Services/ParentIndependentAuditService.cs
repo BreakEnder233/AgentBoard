@@ -14,7 +14,6 @@ using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
-using AgentBoard.Git.Vcs;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -156,8 +155,8 @@ public sealed class ParentIndependentAuditService
         {
             IReadOnlyList<string> approvedExcludedExemptions = _governanceService.GetEvidenceBackedTestRepairApprovedPaths(parent.Id);
             string autoCommitSummary = $"chore(task-#{parent.Id}): auto-commit before parent audit round {nextRound}";
-            VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcs && approvedExcludedExemptions.Count > 0
-                ? await gitVcs.PrepareCandidateAsync(
+            VcsPrepareCandidateResult prepResult = approvedExcludedExemptions.Count > 0
+                ? await _vcsProvider.PrepareCandidateAsync(
                     parent,
                     autoCommitSummary,
                     parent.AllowedScopes,
@@ -264,7 +263,7 @@ public sealed class ParentIndependentAuditService
                 cancellationToken.ThrowIfCancellationRequested();
 
                 bool hasVerdictFile = File.Exists(verdictFilePath) &&
-                    TryLoadVerdictFromFileOrSummary(verdictFilePath, null, out _);
+                    ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, null, out _);
 
                 lastStatus = await adapter.GetSessionStatusAsync(launched.SessionId, cancellationToken).ConfigureAwait(false);
                 if (IsTerminalRunState(lastStatus.RunState) || hasVerdictFile)
@@ -281,8 +280,8 @@ public sealed class ParentIndependentAuditService
             }
 
             bool hasFinishedOutcome =
-                (File.Exists(verdictFilePath) && TryLoadVerdictFromFileOrSummary(verdictFilePath, null, out _)) ||
-                TryLoadVerdictFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out _);
+                (File.Exists(verdictFilePath) && ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, null, out _)) ||
+                ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out _);
 
             if (!IsTerminalRunState(lastStatus?.RunState))
             {
@@ -364,7 +363,7 @@ public sealed class ParentIndependentAuditService
         }
 
         // 7) 解析结构化 JSON 裁决
-        if (!TryLoadVerdictFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out ParsedAuditVerdict parsed))
+        if (!ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out ParsedReviewVerdict parsed))
         {
             string failReason = timedOut
                 ? $"托管父单独立审计会话在 {Math.Max(1, reviewCfg.TimeoutSeconds)} 秒内未输出 JSON 裁决。"
@@ -725,37 +724,23 @@ public sealed class ParentIndependentAuditService
             return string.Empty;
         }
 
-        List<string> args = ["-c", "core.quotepath=false", "diff", "--no-color", $"{baseCommit}..HEAD"];
-        if (previousRound is null && aggregatedFiles.Count > 0 && aggregatedFiles.Count <= 80)
-        {
-            args.Add("--");
-            args.AddRange(aggregatedFiles);
-        }
+        IReadOnlyList<string>? pathFilters = previousRound is null && aggregatedFiles.Count > 0 && aggregatedFiles.Count <= 80
+            ? aggregatedFiles
+            : null;
 
-        CommandExecutionResult diffRes = await _processRunner.RunAsync(
-            GitConsts.GIT_EXECUTABLE,
-            args,
+        BoundedGitDiffResult diffRes = await BoundedVcsDiffBuilder.BuildGitDiffAsync(
+            _processRunner,
             workingDir,
+            $"{baseCommit}..HEAD",
+            pathFilters,
             timeout,
+            maxDiffBytes,
+            appendInlineNotice: true,
             cancellationToken).ConfigureAwait(false);
-
-        if (!diffRes.Succeeded || string.IsNullOrWhiteSpace(diffRes.StandardOutput))
-        {
-            return string.Empty;
-        }
-
-        string raw = diffRes.StandardOutput.TrimEnd();
-        int totalBytes = Encoding.UTF8.GetByteCount(raw);
-        if (totalBytes <= maxDiffBytes)
-        {
-            return raw;
-        }
-
-        return VcsTextDiffBuilder.TakeUtf8Prefix(raw, Math.Max(256, maxDiffBytes - 48)).TrimEnd('\r', '\n')
-            + $"\n... (diff truncated from {totalBytes} bytes)";
+        return diffRes.DiffText;
     }
 
-    private async Task<string> BuildNonGitAggregatedDiffAsync(
+    private Task<string> BuildNonGitAggregatedDiffAsync(
         TaskItem parent,
         IReadOnlyList<TaskItem> effectiveSubtasks,
         TaskParentAuditRound? previousRound,
@@ -765,115 +750,26 @@ public sealed class ParentIndependentAuditService
         Dictionary<string, string?> currentSnapshotOut,
         CancellationToken cancellationToken)
     {
-        const int maxSingleFileBytes = 1024 * 1024;
-        const int maxFiles = 120;
-
         Dictionary<string, string?>? prevSnapshot = previousRound is not null
             ? TryLoadNonGitRoundSnapshot(auditsDir, previousRound.RoundNumber)
             : null;
 
         string activeRoot = !string.IsNullOrWhiteSpace(parent.WorktreePath) && Directory.Exists(parent.WorktreePath)
-            ? Path.GetFullPath(parent.WorktreePath)
-            : Path.GetFullPath(_boardService.Config.RepositoryRoot);
-        string activeRootPrefix = activeRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            ? parent.WorktreePath
+            : _boardService.Config.RepositoryRoot;
 
-        List<(string RelativePath, string? BaselineText, string? CandidateText, VcsFileChangeKind ChangeKind)> diffInputs = [];
-        int inspected = 0;
-
-        foreach (string relPath in aggregatedFiles)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (inspected >= maxFiles)
-            {
-                break;
-            }
-            inspected++;
-
-            string fullPath = Path.GetFullPath(Path.Combine(activeRoot, relPath.Replace('/', Path.DirectorySeparatorChar)));
-            if (!fullPath.StartsWith(activeRootPrefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            byte[]? currentBytes = null;
-            if (File.Exists(fullPath) && new FileInfo(fullPath).Length <= maxSingleFileBytes)
-            {
-                currentBytes = await File.ReadAllBytesAsync(fullPath, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (!VcsTextDiffBuilder.TryDecodeUtf8Text(currentBytes, out string? currentText))
-            {
-                continue;
-            }
-
-            currentSnapshotOut[relPath] = currentText;
-
-            string? baselineText = null;
-            bool baselineKnown = false;
-            if (prevSnapshot is not null)
-            {
-                if (prevSnapshot.TryGetValue(relPath, out string? prevText))
-                {
-                    baselineText = prevText;
-                    baselineKnown = true;
-                }
-            }
-            else
-            {
-                // R1 尝试从父单或对应子单导出基线字节；若基线工作区已释放则安全降级展示新增视图。
-                TaskItem? ownerSubtask = effectiveSubtasks.FirstOrDefault(s =>
-                    s.ChangedFiles.Contains(relPath, StringComparer.OrdinalIgnoreCase));
-                foreach (TaskItem probeTask in ownerSubtask is not null ? new[] { parent, ownerSubtask } : new[] { parent })
-                {
-                    try
-                    {
-                        byte[]? baseBytes = await _vcsProvider
-                            .ExportBaselineBytesAsync(probeTask, relPath, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (baseBytes is not null && baseBytes.Length <= maxSingleFileBytes &&
-                            VcsTextDiffBuilder.TryDecodeUtf8Text(baseBytes, out string? decodedBase))
-                        {
-                            baselineText = decodedBase;
-                            baselineKnown = true;
-                            break;
-                        }
-                    }
-                    catch
-                    {
-                        // 忽略已释放子单的基线导出异常
-                    }
-                }
-            }
-
-            if (prevSnapshot is not null && baselineKnown && string.Equals(baselineText, currentText, StringComparison.Ordinal))
-            {
-                // R2+ 增量模式：与上一轮快照字节完全一致的文件跳过
-                continue;
-            }
-
-            VcsFileChangeKind kind;
-            if (baselineText is null && currentText is not null)
-            {
-                kind = VcsFileChangeKind.Added;
-            }
-            else if (baselineText is not null && currentText is null)
-            {
-                kind = VcsFileChangeKind.Deleted;
-            }
-            else
-            {
-                kind = VcsFileChangeKind.Modified;
-            }
-
-            diffInputs.Add((relPath, baselineText, currentText, kind));
-        }
-
-        if (diffInputs.Count == 0)
-        {
-            return string.Empty;
-        }
-
-        return VcsTextDiffBuilder.BuildBoundedUnifiedDiff(diffInputs, maxDiffBytes);
+        return BoundedVcsDiffBuilder.BuildNonGitAggregatedIncrementalDiffAsync(
+            _vcsProvider,
+            parent,
+            effectiveSubtasks,
+            aggregatedFiles,
+            activeRoot,
+            prevSnapshot,
+            currentSnapshotOut,
+            maxDiffBytes,
+            cancellationToken,
+            maxSingleFileBytes: 1024 * 1024,
+            maxFiles: 120);
     }
 
     private async Task<string> CaptureMainWorkspaceTamperGuardAsync(
@@ -1042,7 +938,7 @@ public sealed class ParentIndependentAuditService
         string? sessionId,
         string? auditedCommitHash,
         IReadOnlyList<string> aggregatedFiles,
-        ParsedAuditVerdict parsed)
+        ParsedReviewVerdict parsed)
     {
         StringBuilder sb = new();
         sb.AppendLine($"# 父单 #{parent.Id}《{parent.Title}》第 {roundNumber}/{maxRounds} 轮独立审计报告");
@@ -1151,227 +1047,4 @@ public sealed class ParentIndependentAuditService
 
     private static bool IsTerminalRunState(Enum_SessionRunState? runState) =>
         runState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited or Enum_SessionRunState.NotFound;
-
-    private sealed record ParsedAuditVerdict(Enum_ReviewVerdict Verdict, string Summary, IReadOnlyList<string> Findings);
-
-    private static bool TryLoadVerdictFromFileOrSummary(
-        string verdictFilePath,
-        string? statusSummary,
-        out ParsedAuditVerdict result)
-    {
-        if (File.Exists(verdictFilePath))
-        {
-            try
-            {
-                string raw = File.ReadAllText(verdictFilePath, Encoding.UTF8);
-                if (TryParseJsonVerdict(raw, out result))
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-                // 回退检查摘要文本。
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(statusSummary) && TryParseJsonVerdict(statusSummary, out result))
-        {
-            return true;
-        }
-
-        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        return false;
-    }
-
-    private const int MAX_VERDICT_PARSE_DEPTH = 6;
-
-    private static bool TryParseJsonVerdict(string rawText, out ParsedAuditVerdict result)
-        => TryParseJsonVerdictCore(rawText, depth: 0, out result);
-
-    private static bool TryParseJsonVerdictCore(string rawText, int depth, out ParsedAuditVerdict result)
-    {
-        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        if (depth > MAX_VERDICT_PARSE_DEPTH || string.IsNullOrWhiteSpace(rawText))
-        {
-            return false;
-        }
-
-        string trimmed = rawText.Trim();
-
-        // 1) 优先尝试整段作为单个 JSON 对象（支持直接裁决对象或单行 CLI 事件信封）
-        if (trimmed.StartsWith('{') && trimmed.EndsWith('}') &&
-            TryParseVerdictJsonDocument(trimmed, depth, out result))
-        {
-            return true;
-        }
-
-        // 2) 反向扫描 Markdown 代码块（```json ... ``` 或 ``` ... ```），避免正文前后花括号干扰
-        if (TryExtractFromFencedBlocksReverse(trimmed, depth, out result))
-        {
-            return true;
-        }
-
-        // 3) 反向扫描 JSONL 事件流（兼容 Codex `exec --json` / Claude `stream-json` 等多行 JSON 信封）
-        if (trimmed.IndexOf('\n') >= 0)
-        {
-            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-            for (int i = lines.Length - 1; i >= 0; i--)
-            {
-                string line = lines[i].Trim();
-                if (line.Length >= 2 && line[0] == '{' && line[^1] == '}' &&
-                    TryParseVerdictJsonDocument(line, depth, out result))
-                {
-                    return true;
-                }
-            }
-        }
-
-        // 4) 兜底截取首尾花括号区间
-        int firstBrace = trimmed.IndexOf('{');
-        int lastBrace = trimmed.LastIndexOf('}');
-        if (firstBrace >= 0 && lastBrace > firstBrace)
-        {
-            string jsonSlice = trimmed[firstBrace..(lastBrace + 1)];
-            if (TryParseVerdictJsonDocument(jsonSlice, depth, out result))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool TryExtractFromFencedBlocksReverse(string text, int depth, out ParsedAuditVerdict result)
-    {
-        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        List<(int Start, int End)> fences = [];
-        int searchPos = 0;
-        while (searchPos < text.Length)
-        {
-            int openIdx = text.IndexOf("```", searchPos, StringComparison.Ordinal);
-            if (openIdx < 0)
-            {
-                break;
-            }
-
-            int contentStart = text.IndexOf('\n', openIdx + 3);
-            if (contentStart < 0)
-            {
-                break;
-            }
-            contentStart++;
-
-            int closeIdx = text.IndexOf("```", contentStart, StringComparison.Ordinal);
-            if (closeIdx < 0)
-            {
-                break;
-            }
-
-            fences.Add((contentStart, closeIdx));
-            searchPos = closeIdx + 3;
-        }
-
-        for (int i = fences.Count - 1; i >= 0; i--)
-        {
-            string block = text[fences[i].Start..fences[i].End].Trim();
-            if (!string.IsNullOrWhiteSpace(block) && TryParseJsonVerdictCore(block, depth + 1, out result))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool TryParseVerdictJsonDocument(string jsonText, int depth, out ParsedAuditVerdict result)
-    {
-        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(jsonText);
-            return TryExtractVerdictFromElement(doc.RootElement, depth, out result);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool TryExtractVerdictFromElement(JsonElement element, int depth, out ParsedAuditVerdict result)
-    {
-        result = new ParsedAuditVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        if (depth > MAX_VERDICT_PARSE_DEPTH)
-        {
-            return false;
-        }
-
-        if (element.ValueKind == JsonValueKind.String)
-        {
-            string? inner = element.GetString();
-            return !string.IsNullOrWhiteSpace(inner) && TryParseJsonVerdictCore(inner, depth + 1, out result);
-        }
-
-        if (element.ValueKind == JsonValueKind.Array)
-        {
-            int count = element.GetArrayLength();
-            for (int i = count - 1; i >= 0; i--)
-            {
-                if (TryExtractVerdictFromElement(element[i], depth + 1, out result))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        if (element.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        if (element.TryGetProperty("verdict", out JsonElement verdictEl) && verdictEl.ValueKind == JsonValueKind.String)
-        {
-            string rawVerdict = verdictEl.GetString()?.Trim() ?? string.Empty;
-            Enum_ReviewVerdict verdict = rawVerdict.ToLowerInvariant() switch
-            {
-                "passed" or "pass" or "approved" => Enum_ReviewVerdict.Passed,
-                "needschanges" or "needs_changes" or "changes_requested" or "fail" or "failed" => Enum_ReviewVerdict.NeedsChanges,
-                "blocked" => Enum_ReviewVerdict.Blocked,
-                _ => Enum_ReviewVerdict.None
-            };
-            if (verdict != Enum_ReviewVerdict.None)
-            {
-                string summary = element.TryGetProperty("summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String
-                    ? sumEl.GetString()?.Trim() ?? string.Empty
-                    : string.Empty;
-                List<string> findings = [];
-                if (element.TryGetProperty("findings", out JsonElement findingsEl) && findingsEl.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (JsonElement item in findingsEl.EnumerateArray())
-                    {
-                        if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
-                        {
-                            findings.Add(item.GetString()!.Trim());
-                        }
-                    }
-                }
-
-                result = new ParsedAuditVerdict(verdict, summary, findings);
-                return true;
-            }
-        }
-
-        // 解包常见 CLI JSONL 事件信封字段（如 Codex item.text、Claude result/message/content 等）
-        foreach (string envelopeProp in new[] { "item", "result", "message", "content", "text", "output", "response" })
-        {
-            if (element.TryGetProperty(envelopeProp, out JsonElement nested) &&
-                TryExtractVerdictFromElement(nested, depth + 1, out result))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
 }

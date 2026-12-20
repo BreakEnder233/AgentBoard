@@ -83,9 +83,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     private readonly string _globalWorkflowsRoot;
     private readonly ILogger<WorkflowCoordinator> _logger;
     private readonly ConcurrentDictionary<string, byte> _attachedTestWatchers = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _runAdvanceGates = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, RefCountedAsyncLock> _runAdvanceGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SessionUsageWatermark> _sessionUsageWatermarks = new(StringComparer.Ordinal);
     private static readonly TimeSpan StepUsageQueryTimeout = TimeSpan.FromSeconds(3);
+
+    public int ActiveAdvanceGateCount => _runAdvanceGates.Count;
 
     private sealed record SessionUsageWatermark(
         long InputTokens,
@@ -506,27 +508,60 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
     }
 
+    private RefCountedAsyncLock AcquireAdvanceGate(string runId)
+    {
+        while (true)
+        {
+            RefCountedAsyncLock gate = _runAdvanceGates.GetOrAdd(runId, static _ => new RefCountedAsyncLock());
+            if (gate.TryAddRef())
+            {
+                return gate;
+            }
+
+            _runAdvanceGates.TryRemove(new KeyValuePair<string, RefCountedAsyncLock>(runId, gate));
+        }
+    }
+
     public async Task<WorkflowTaskOperationResult> AdvanceFromAgentAsync(
         string runId,
         WorkflowAdvanceRequest request,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        SemaphoreSlim advanceGate = _runAdvanceGates.GetOrAdd(runId, static _ => new SemaphoreSlim(1, 1));
-        await advanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        RefCountedAsyncLock advanceGate = AcquireAdvanceGate(runId);
+        bool enteredSemaphore = false;
         try
         {
+            await advanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            enteredSemaphore = true;
             return await AdvanceFromAgentCoreAsync(runId, request, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            advanceGate.Release();
-            WorkflowRunRecord? afterRun = _workflowRepository.GetRun(runId);
-            if (afterRun is null || afterRun.IsTerminal)
+            if (enteredSemaphore)
             {
-                _runAdvanceGates.TryRemove(new KeyValuePair<string, SemaphoreSlim>(runId, advanceGate));
+                advanceGate.ReleaseSemaphore();
+            }
+
+            bool shouldRetire = false;
+            try
+            {
+                WorkflowRunRecord? afterRun = _workflowRepository.GetRun(runId);
+                shouldRetire = afterRun is null || afterRun.IsTerminal;
+            }
+            catch
+            {
+                // 仓库读取异常时不提前回收，待后续调用或 Dispose 清理。
+            }
+
+            if (shouldRetire)
+            {
+                advanceGate.MarkRetired();
+                _runAdvanceGates.TryRemove(new KeyValuePair<string, RefCountedAsyncLock>(runId, advanceGate));
                 ClearRunUsageWatermarks(runId);
             }
+
+            advanceGate.ReleaseRef();
         }
     }
 
@@ -644,47 +679,30 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
                                 ?? throw new InvalidOperationException($"找不到步骤执行记录 '{run.CurrentExecutionId}'。");
 
-                            exec.AdvanceRejectionCount++;
-                            int currentRejections = exec.AdvanceRejectionCount;
-
-                            if (currentRejections >= maxRejections)
-                            {
-                                string escMsg = $"步骤 '{currentStep.Id}' 退出门禁连续未通过达到上限（{currentRejections}/{maxRejections}），已自动升级人工处理：{exitCheckResult.Summary}";
-                                exec.Status = WorkflowStepExecutionStatus.Failed;
-                                exec.Verdict = "escalated";
-                                exec.NextStepId = WorkflowTargets.Escalate;
-                                exec.TransitionEdgeKind = "ExitConditionEscalated";
-                                exec.Error = escMsg;
-                                exec.EndedAtUtc = rejectNow;
-
-                                run.Status = WorkflowRunStatus.Escalated;
-                                run.CurrentStepId = null;
-                                run.CurrentExecutionId = null;
-                                run.CurrentStepToken = null;
-                                run.ApprovalNonce = null;
-                                run.LastError = escMsg;
-                                run.OutcomeSummary = escMsg;
-                                run.CompletedAtUtc = rejectNow;
-                                run.UpdatedAtUtc = rejectNow;
-
-                                _workflowRepository.UpdateStepExecution(exec);
-                                _workflowRepository.UpdateRun(run);
-                                SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, exec, rejectNow);
-                                return (run, currentRejections, true, escMsg);
-                            }
-
-                            exec.Error = exitCheckResult.Summary;
-                            run.LastError = exitCheckResult.Summary;
-                            run.UpdatedAtUtc = rejectNow;
+                            WorkflowExitRejectionOutcome outcome = WorkflowExitConditionHelper.ApplyRejection(
+                                run,
+                                exec,
+                                currentStep.Id,
+                                maxRejections,
+                                exitCheckResult.Summary,
+                                rejectNow);
 
                             _workflowRepository.UpdateStepExecution(exec);
                             _workflowRepository.UpdateRun(run);
-                            repo.AppendEvent(
-                                taskId,
-                                Enum_EventKind.SystemNotice,
-                                $"步骤 '{currentStep.Id}' 退出门禁未通过（第 {currentRejections}/{maxRejections} 次原地拒绝，StepToken 保持不变）：{exitCheckResult.Summary}",
-                                $"RunId={run.RunId}; StepId={currentStep.Id}; Rejections={currentRejections}/{maxRejections}");
-                            return (run, currentRejections, false, (string?)null);
+                            if (outcome.Escalated)
+                            {
+                                SyncTaskAfterRunTransitionInTransaction(repo, taskId, run, exec, rejectNow);
+                            }
+                            else
+                            {
+                                repo.AppendEvent(
+                                    taskId,
+                                    Enum_EventKind.SystemNotice,
+                                    $"步骤 '{currentStep.Id}' 退出门禁未通过（第 {outcome.RejectionCount}/{maxRejections} 次原地拒绝，StepToken 保持不变）：{exitCheckResult.Summary}",
+                                    $"RunId={run.RunId}; StepId={currentStep.Id}; Rejections={outcome.RejectionCount}/{maxRejections}");
+                            }
+
+                            return (run, outcome.RejectionCount, outcome.Escalated, outcome.EscalationMessage);
                         }, $"workflow_exit_condition_rejected:{taskId}");
 
                     if (rejectionCount == 0)
@@ -698,6 +716,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     }
 
                     StateProbe.UpdateFromRun(taskId, rejectedRun, graph);
+                    IReadOnlyList<WorkflowDiagnostic> rejectionDiagnostics = WorkflowExitConditionHelper.BuildRejectionDiagnostics(
+                        currentStep.Id,
+                        rejectionCount,
+                        maxRejections,
+                        escalated,
+                        escalationMessage,
+                        exitCheckResult.Summary);
                     if (escalated)
                     {
                         ClearRunUsageWatermarks(runId);
@@ -709,27 +734,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                             graph,
                             _workflowRepository.GetStepExecutions(runId),
                             CurrentPrompt: null,
-                            Diagnostics:
-                            [
-                                new WorkflowDiagnostic("EXIT_CONDITION_ESCALATED", escalationMessage!, currentStep.Id),
-                                new WorkflowDiagnostic("EXIT_CONDITION_FAILED", exitCheckResult.Summary, currentStep.Id)
-                            ]);
+                            Diagnostics: rejectionDiagnostics);
                     }
 
-                    int remaining = Math.Max(0, maxRejections - rejectionCount);
                     return new WorkflowTaskOperationResult(
                         false,
                         rejectedRun,
                         graph,
                         _workflowRepository.GetStepExecutions(runId),
                         TryComposeCurrentStep(rejectedRun, graph, detail.Task),
-                        Diagnostics:
-                        [
-                            new WorkflowDiagnostic(
-                                "EXIT_CONDITION_FAILED",
-                                $"步骤 '{currentStep.Id}' 退出门禁未通过（第 {rejectionCount}/{maxRejections} 次拒绝，剩余 {remaining} 次机会；当前 StepToken 保持不变，请补齐后重新 advance）：{exitCheckResult.Summary}",
-                                currentStep.Id)
-                        ]);
+                        Diagnostics: rejectionDiagnostics);
                 }
             }
 
@@ -2991,108 +3005,59 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         (string? verifiedFingerprint, string? reviewedFingerprint, string? latestExplicitVerdict) =
             ResolveCandidateFingerprintsForCheck(executions, graph, task);
 
-        Dictionary<string, string?> stepSessionIds = new(StringComparer.Ordinal);
+        WorkflowExecutionHistoryScan historyScan = WorkflowExitConditionHelper.ScanExecutionHistory(
+            executions,
+            graph,
+            currentExec.ExecutionId,
+            step.Id);
+
         List<WorkflowVerifiedTestEvidence> testEvidences = [];
-        WorkflowStepExecutionRecord? latestCompletedExec = null;
-        WorkflowStepExecutionRecord? latestCompletedReviewExec = null;
-        WorkflowStepExecutionRecord? latestCompletedImplExec = null;
-
-        for (int i = 0; i < executions.Count; i++)
+        foreach (WorkflowStepExecutionRecord ex in historyScan.CompletedVerifyTestQueueExecs)
         {
-            WorkflowStepExecutionRecord ex = executions[i];
-            if (ex.Status != WorkflowStepExecutionStatus.Completed
-                || string.Equals(ex.ExecutionId, currentExec.ExecutionId, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            latestCompletedExec = ex;
-            if (!string.IsNullOrWhiteSpace(ex.SessionId))
-            {
-                stepSessionIds[ex.StepId] = ex.SessionId;
-            }
-
             CompiledWorkflowStep? exStep = graph.FindStep(ex.StepId);
             if (exStep is null)
             {
                 continue;
             }
 
-            if (exStep.Kind == WorkflowStepKind.Verify
-                && exStep.VerifyMode == WorkflowVerifyMode.TestQueue
-                && string.Equals(ex.Verdict, "pass", StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrWhiteSpace(ex.CandidateFingerprint))
-            {
-                WorkflowTemplateContext exTplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, exStep, BuildComposeOptions(task));
-                string? renderedStepPreset = exStep.VerifyPreset is not null
-                    ? WorkflowTemplateRenderer.Render(exStep.VerifyPreset, exTplCtx).Trim()
-                    : null;
-                string effectiveVerifiedPreset = !string.IsNullOrWhiteSpace(renderedStepPreset)
-                    ? renderedStepPreset
-                    : (!string.IsNullOrWhiteSpace(task.VerifyPreset) ? task.VerifyPreset.Trim() : BoardCoreConsts.VERIFY_PRESET_DEFAULT);
-                testEvidences.Add(new WorkflowVerifiedTestEvidence(effectiveVerifiedPreset, ex.CandidateFingerprint, ex.TestRunId));
-            }
-
-            if (exStep.Kind == WorkflowStepKind.Agent)
-            {
-                bool isReviewStep = exStep.EvidenceKind == WorkflowEvidenceKind.Review
-                    || exStep.GovernanceBridge is WorkflowGovernanceBridge.RecordReview or WorkflowGovernanceBridge.RecordParentAudit;
-                if (isReviewStep)
-                {
-                    latestCompletedReviewExec = ex;
-                }
-                else if (exStep.EvidenceKind == WorkflowEvidenceKind.Code
-                    || exStep.Workspace == WorkflowWorkspaceMode.Isolated
-                    || !string.Equals(exStep.Id, step.Id, StringComparison.Ordinal))
-                {
-                    latestCompletedImplExec = ex;
-                }
-            }
+            WorkflowTemplateContext exTplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, exStep, BuildComposeOptions(task));
+            string? renderedStepPreset = exStep.VerifyPreset is not null
+                ? WorkflowTemplateRenderer.Render(exStep.VerifyPreset, exTplCtx).Trim()
+                : null;
+            string effectiveVerifiedPreset = !string.IsNullOrWhiteSpace(renderedStepPreset)
+                ? renderedStepPreset
+                : (!string.IsNullOrWhiteSpace(task.VerifyPreset) ? task.VerifyPreset.Trim() : BoardCoreConsts.VERIFY_PRESET_DEFAULT);
+            testEvidences.Add(new WorkflowVerifiedTestEvidence(effectiveVerifiedPreset, ex.CandidateFingerprint!, ex.TestRunId));
         }
 
         WorkflowTemplateContext tplCtx = composedForExit?.TemplateContext
             ?? WorkflowPromptComposer.BuildTemplateContext(run, graph, step, BuildComposeOptions(task));
 
-        IReadOnlyList<string> requiredOutputs;
-        if (composedForExit is not null)
-        {
-            requiredOutputs = composedForExit.RenderedOutputs
-                .Where(o => o.Required)
-                .Select(o => o.Path)
-                .ToList();
-        }
-        else if (latestCompletedExec is not null && graph.FindStep(latestCompletedExec.StepId) is { Outputs.Count: > 0 } prevStep)
-        {
-            WorkflowTemplateContext prevTplCtx = WorkflowPromptComposer.BuildTemplateContext(run, graph, prevStep, BuildComposeOptions(task));
-            requiredOutputs = prevStep.Outputs
-                .Where(o => o.Required)
-                .Select(o => WorkflowTemplateRenderer.Render(o.Path, prevTplCtx))
-                .ToList();
-        }
-        else
-        {
-            requiredOutputs = [];
-        }
+        IReadOnlyList<string> requiredOutputs = WorkflowExitConditionHelper.ResolveRequiredOutputPaths(
+            graph,
+            historyScan.LatestCompleted,
+            composedForExit,
+            prevStep => WorkflowPromptComposer.BuildTemplateContext(run, graph, prevStep, BuildComposeOptions(task)));
 
         bool isExitConditionMode = advanceRequest is not null;
+        WorkflowSubmissionInputs submission = WorkflowExitConditionHelper.ExtractSubmissionInputs(
+            isExitConditionMode,
+            advanceRequest?.Fields,
+            advanceRequest?.Output,
+            advanceRequest?.Summary,
+            advanceRequest?.ArtifactPath,
+            advanceRequest?.Verdict,
+            explicitVerdictHint: null,
+            fallbackVerdict: latestExplicitVerdict,
+            historyScan.LatestCompleted,
+            composedForExit);
+
         string? reviewerSessionId = isExitConditionMode
             ? effectiveSessionId
-            : (latestCompletedReviewExec?.SessionId ?? latestCompletedExec?.SessionId);
+            : (historyScan.LatestCompletedReview?.SessionId ?? historyScan.LatestCompleted?.SessionId);
         string? reviewerFp = isExitConditionMode
             ? (advanceRequest!.CandidateFingerprint ?? (candidateIsClean ? currentFingerprint : null))
-            : (latestCompletedReviewExec?.CandidateFingerprint ?? reviewedFingerprint);
-        string? explicitVerdict = isExitConditionMode
-            ? advanceRequest!.Verdict
-            : latestExplicitVerdict;
-        IReadOnlyDictionary<string, string>? stepFields = isExitConditionMode
-            ? advanceRequest!.Fields
-            : latestCompletedExec?.Output?.Fields;
-        string? stepOutputText = isExitConditionMode
-            ? (advanceRequest!.Output ?? advanceRequest.Summary)
-            : (latestCompletedExec?.Output?.Output ?? latestCompletedExec?.Output?.Summary);
-        string? defaultArtifactPath = isExitConditionMode
-            ? (advanceRequest!.ArtifactPath ?? composedForExit?.RenderedOutputs.FirstOrDefault()?.Path)
-            : latestCompletedExec?.Output?.ArtifactPath;
+            : (historyScan.LatestCompletedReview?.CandidateFingerprint ?? reviewedFingerprint);
 
         return new WorkflowCheckEvaluationContext
         {
@@ -3101,7 +3066,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             StorageDirPath = run.StorageDirPath,
             WorkspaceDirPath = hasActiveWorkspace ? task.WorktreePath : null,
             HasActiveWorkspace = hasActiveWorkspace,
-            ExplicitVerdict = explicitVerdict,
+            ExplicitVerdict = submission.ExplicitVerdict,
             CandidateIsClean = candidateIsClean,
             DirtyFiles = dirtyFiles,
             HasChanges = hasChanges,
@@ -3112,14 +3077,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             VerifiedCandidateFingerprint = verifiedFingerprint,
             ReviewedCandidateFingerprint = reviewedFingerprint,
             RequiredOutputPaths = requiredOutputs,
-            StepFields = stepFields,
-            StepOutputText = stepOutputText,
-            DefaultArtifactPath = defaultArtifactPath,
+            StepFields = submission.Fields,
+            StepOutputText = submission.OutputText,
+            DefaultArtifactPath = submission.DefaultArtifactPath,
             CurrentSessionId = reviewerSessionId,
-            ImplementationSessionId = latestCompletedImplExec?.SessionId,
-            ImplementationStepId = latestCompletedImplExec?.StepId,
-            StepSessionIds = stepSessionIds,
+            ImplementationSessionId = historyScan.LatestCompletedImpl?.SessionId,
+            ImplementationStepId = historyScan.LatestCompletedImpl?.StepId,
+            StepSessionIds = historyScan.StepSessionIds,
             ReviewerCandidateFingerprint = reviewerFp,
+            ReviewerAuditorId = submission.AuditorId,
+            PreviousAuditorIds = historyScan.PreviousAuditorIds,
             DefaultVerifyPreset = task.VerifyPreset,
             VerifiedTestEvidences = testEvidences,
             DoesVerifyPresetCover = _boardService.Config.DoesVerifyPresetCover,
@@ -4907,19 +4874,20 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
     public void Dispose()
     {
-        foreach (SemaphoreSlim gate in _runAdvanceGates.Values)
+        foreach (string key in _runAdvanceGates.Keys.ToList())
         {
-            try
+            if (_runAdvanceGates.TryRemove(key, out RefCountedAsyncLock? gate))
             {
-                gate.Dispose();
-            }
-            catch
-            {
-                // Ignore dispose errors on shutdown
+                try
+                {
+                    gate.RetireAndDisposeIfUnreferenced();
+                }
+                catch
+                {
+                    // Ignore dispose errors on shutdown
+                }
             }
         }
-
-        _runAdvanceGates.Clear();
     }
 
     public static string BuildWaitWorkflowStepCommand(string runId, string executionId, string? repoId = null)
@@ -4942,5 +4910,121 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         return ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. args]);
+    }
+}
+
+/// <summary>
+/// 引用计数异步互斥门控封装：仅在已标记退役且引用计数归零时释放底层 <see cref="SemaphoreSlim"/>，
+/// 彻底避免 <c>ConcurrentDictionary.TryRemove</c> 后直接 <c>Dispose</c> 导致并发在途调用方触发 <see cref="ObjectDisposedException"/>。
+/// </summary>
+public sealed class RefCountedAsyncLock
+{
+    private readonly SemaphoreSlim _semaphore = new(1, 1);
+    private readonly object _sync = new();
+    private int _refCount;
+    private bool _retired;
+    private bool _disposed;
+
+    public int RefCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _refCount;
+            }
+        }
+    }
+
+    public bool IsRetired
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _retired;
+            }
+        }
+    }
+
+    public bool IsDisposed
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _disposed;
+            }
+        }
+    }
+
+    public bool TryAddRef()
+    {
+        lock (_sync)
+        {
+            if (_retired || _disposed)
+            {
+                return false;
+            }
+
+            _refCount++;
+            return true;
+        }
+    }
+
+    public Task WaitAsync(CancellationToken cancellationToken)
+        => _semaphore.WaitAsync(cancellationToken);
+
+    public void ReleaseSemaphore()
+        => _semaphore.Release();
+
+    public void MarkRetired()
+    {
+        lock (_sync)
+        {
+            _retired = true;
+        }
+    }
+
+    public void ReleaseRef()
+    {
+        bool shouldDispose = false;
+        lock (_sync)
+        {
+            if (_refCount > 0)
+            {
+                _refCount--;
+            }
+
+            if (_retired && _refCount == 0 && !_disposed)
+            {
+                _disposed = true;
+                shouldDispose = true;
+            }
+        }
+
+        if (shouldDispose)
+        {
+            _semaphore.Dispose();
+        }
+    }
+
+    public void RetireAndDisposeIfUnreferenced()
+    {
+        bool shouldDispose = false;
+        lock (_sync)
+        {
+            _retired = true;
+            if (_refCount == 0 && !_disposed)
+            {
+                _disposed = true;
+                shouldDispose = true;
+            }
+        }
+
+        if (shouldDispose)
+        {
+            _semaphore.Dispose();
+        }
     }
 }

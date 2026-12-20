@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Text;
-using System.Text.Json;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
@@ -9,8 +8,6 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
-using AgentBoard.Git.Constants;
-using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -137,7 +134,7 @@ public sealed class IndependentDiffReviewService
                 bool hasRecorded = HasNewRecordedReview(task.Id, preFingerprint, preExistingReviewId);
                 bool hasParsedVerdictFile = !hasRecorded &&
                     File.Exists(verdictFilePath) &&
-                    TryLoadVerdictFromFileOrSummary(verdictFilePath, null, out _);
+                    ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, null, out _);
 
                 lastStatus = await adapter.GetSessionStatusAsync(launched.SessionId, cancellationToken).ConfigureAwait(false);
                 if (IsTerminalRunState(lastStatus.RunState) || hasRecorded || hasParsedVerdictFile)
@@ -155,8 +152,8 @@ public sealed class IndependentDiffReviewService
             }
 
             bool hasFinishedOutcome = HasNewRecordedReview(task.Id, preFingerprint, preExistingReviewId) ||
-                (File.Exists(verdictFilePath) && TryLoadVerdictFromFileOrSummary(verdictFilePath, null, out _)) ||
-                TryLoadVerdictFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out _);
+                (File.Exists(verdictFilePath) && ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, null, out _)) ||
+                ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out _);
 
             if (!IsTerminalRunState(lastStatus?.RunState))
             {
@@ -265,8 +262,8 @@ public sealed class IndependentDiffReviewService
                 preFingerprint);
         }
 
-        // 2. 尝试解析审查输出文件或会话摘要 JSON，并补录治理账本。
-        if (TryLoadVerdictFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out ParsedDiffVerdict parsed))
+        // 2. 尝试解析审查输出文件或会话摘要 JSON（支持 Codex JSONL / 含花括号正文 + fenced 代码块），并补录治理账本。
+        if (ReviewVerdictJsonParser.TryLoadFromFileOrSummary(verdictFilePath, lastStatus?.Summary, out ParsedReviewVerdict parsed))
         {
             if (_governanceService is not null && !string.IsNullOrWhiteSpace(preFingerprint))
             {
@@ -363,190 +360,19 @@ public sealed class IndependentDiffReviewService
         return null;
     }
 
-    private async Task<string> BuildBoundedDiffAsync(
+    private Task<string> BuildBoundedDiffAsync(
         TaskItem task,
         VcsCandidateSnapshot candidate,
         int maxBytes,
         CancellationToken cancellationToken)
-    {
-        StringBuilder sb = new();
-        sb.AppendLine($"改动文件数：{candidate.ChangedPaths.Count}");
-        foreach (string p in candidate.ChangedPaths.Take(40))
-        {
-            sb.AppendLine($"- {p}");
-        }
-
-        if (_vcsProvider.Capabilities.SupportsLocalCommit &&
-            !string.IsNullOrWhiteSpace(task.WorktreePath) &&
-            Directory.Exists(task.WorktreePath))
-        {
-            TimeSpan timeout = ProcessTimeoutHelper.Resolve(_boardService.Config.GitCommandTimeoutSeconds);
-            string baseRef = await GitTaskChangedPathsCollector.ResolveLocalBaseRefAsync(
-                    _processRunner,
-                    _boardService.Config,
-                    task.BaseBranchOverride,
-                    cancellationToken).ConfigureAwait(false)
-                ?? task.BaselineCommitHash
-                ?? _boardService.Config.BaseBranch;
-
-            CommandExecutionResult diffRes = await _processRunner.RunAsync(
-                GitConsts.GIT_EXECUTABLE,
-                ["-c", "core.quotepath=false", "diff", "--no-color", $"{baseRef}...HEAD"],
-                task.WorktreePath,
-                timeout,
-                cancellationToken).ConfigureAwait(false);
-            if (diffRes.Succeeded && !string.IsNullOrWhiteSpace(diffRes.StandardOutput))
-            {
-                sb.AppendLine();
-                sb.AppendLine("```diff");
-                int totalBytes = Encoding.UTF8.GetByteCount(diffRes.StandardOutput);
-                if (totalBytes > maxBytes)
-                {
-                    sb.AppendLine(VcsTextDiffBuilder.TakeUtf8Prefix(diffRes.StandardOutput, maxBytes).TrimEnd('\r', '\n'));
-                    sb.AppendLine("```");
-                    sb.AppendLine($"> Diff 共 {totalBytes} 字节，已按 {maxBytes} 字节截断。");
-                }
-                else
-                {
-                    sb.AppendLine(diffRes.StandardOutput.TrimEnd());
-                    sb.AppendLine("```");
-                }
-            }
-        }
-        else if (!_vcsProvider.Capabilities.SupportsLocalCommit)
-        {
-            (string unifiedDiff, List<string> baselineUnavailableFiles) = await BuildNonGitBoundedDiffAsync(
-                    task,
-                    candidate,
-                    maxBytes,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(unifiedDiff))
-            {
-                sb.AppendLine();
-                sb.AppendLine("```diff");
-                sb.AppendLine(unifiedDiff.TrimEnd());
-                sb.AppendLine("```");
-            }
-
-            if (baselineUnavailableFiles.Count > 0)
-            {
-                sb.AppendLine($"> 注意：以下 {baselineUnavailableFiles.Count} 个文件基线缺失/不可信，未生成全量合成新增 Diff：{string.Join(", ", baselineUnavailableFiles.Take(20))}");
-            }
-        }
-
-        return sb.ToString();
-    }
-
-    private async Task<(string UnifiedDiff, List<string> BaselineUnavailableFiles)> BuildNonGitBoundedDiffAsync(
-        TaskItem task,
-        VcsCandidateSnapshot candidate,
-        int maxBytes,
-        CancellationToken cancellationToken)
-    {
-        const int maxSingleFileBytes = 2 * 1024 * 1024;
-        const long maxTotalReadBytes = 32 * 1024 * 1024;
-        const int maxFilesToInspect = 200;
-
-        IEnumerable<VcsFileEntry> entries = candidate.Files.Count > 0
-            ? candidate.Files.Values.OrderBy(static f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
-            : candidate.ChangedPaths
-                .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
-                .Select(static p => new VcsFileEntry
-                {
-                    RelativePath = p,
-                    ChangeKind = VcsFileChangeKind.Modified
-                });
-
-        List<(string RelativePath, string? BaselineText, string? CandidateText, VcsFileChangeKind ChangeKind)> diffInputs = [];
-        List<string> baselineUnavailableFiles = [];
-        long totalReadBytes = 0;
-        int inspected = 0;
-
-        foreach (VcsFileEntry entry in entries)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(entry.RelativePath))
-            {
-                continue;
-            }
-
-            if (inspected >= maxFilesToInspect || totalReadBytes >= maxTotalReadBytes)
-            {
-                break;
-            }
-
-            inspected++;
-
-            byte[]? baselineBytes = null;
-            bool baselineUnavailable = false;
-            if (entry.ChangeKind != VcsFileChangeKind.Added)
-            {
-                try
-                {
-                    baselineBytes = await _vcsProvider
-                        .ExportBaselineBytesAsync(task, entry.RelativePath, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                catch (InvalidOperationException)
-                {
-                    baselineBytes = null;
-                    baselineUnavailable = true;
-                    baselineUnavailableFiles.Add(entry.RelativePath);
-                }
-
-                if (!baselineUnavailable && baselineBytes is null && candidate.Files.Count > 0)
-                {
-                    baselineUnavailable = true;
-                    baselineUnavailableFiles.Add(entry.RelativePath);
-                }
-            }
-            byte[]? candidateBytes = entry.ChangeKind == VcsFileChangeKind.Deleted
-                ? null
-                : await _vcsProvider.ExportBytesAsync(task, entry.RelativePath, cancellationToken).ConfigureAwait(false);
-
-            if (baselineBytes is not null)
-            {
-                totalReadBytes += baselineBytes.Length;
-                if (baselineBytes.Length > maxSingleFileBytes)
-                {
-                    continue;
-                }
-            }
-
-            if (candidateBytes is not null)
-            {
-                totalReadBytes += candidateBytes.Length;
-                if (candidateBytes.Length > maxSingleFileBytes)
-                {
-                    continue;
-                }
-            }
-
-            if (!VcsTextDiffBuilder.TryDecodeUtf8Text(baselineBytes, out string? baselineText) ||
-                !VcsTextDiffBuilder.TryDecodeUtf8Text(candidateBytes, out string? candidateText))
-            {
-                continue;
-            }
-
-            VcsFileChangeKind effectiveKind = entry.ChangeKind;
-            if (candidate.Files.Count == 0 && !baselineUnavailable)
-            {
-                if (baselineText is null && candidateText is not null)
-                {
-                    effectiveKind = VcsFileChangeKind.Added;
-                }
-                else if (baselineText is not null && candidateText is null)
-                {
-                    effectiveKind = VcsFileChangeKind.Deleted;
-                }
-            }
-
-            diffInputs.Add((entry.RelativePath, baselineText, candidateText, effectiveKind));
-        }
-
-        return (VcsTextDiffBuilder.BuildBoundedUnifiedDiff(diffInputs, maxBytes), baselineUnavailableFiles);
-    }
+        => BoundedVcsDiffBuilder.BuildCandidateDiffSectionAsync(
+            _vcsProvider,
+            _processRunner,
+            _boardService.Config,
+            task,
+            candidate,
+            maxBytes,
+            cancellationToken);
 
     private static string BuildDiffReviewPrompt(
         TaskItem task,
@@ -576,101 +402,6 @@ public sealed class IndependentDiffReviewService
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges", "summary": "简述结论", "findings": ["阻塞问题1"]}""");
         sb.AppendLine("```");
         return sb.ToString();
-    }
-
-    private sealed record ParsedDiffVerdict(Enum_ReviewVerdict Verdict, string Summary, IReadOnlyList<string> Findings);
-
-    private static bool TryLoadVerdictFromFileOrSummary(
-        string verdictFilePath,
-        string? statusSummary,
-        out ParsedDiffVerdict result)
-    {
-        if (File.Exists(verdictFilePath))
-        {
-            try
-            {
-                string raw = File.ReadAllText(verdictFilePath, Encoding.UTF8);
-                if (TryParseJsonVerdict(raw, out result))
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-                // 回退检查摘要文本。
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(statusSummary) && TryParseJsonVerdict(statusSummary, out result))
-        {
-            return true;
-        }
-
-        result = new ParsedDiffVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        return false;
-    }
-
-    private static bool TryParseJsonVerdict(string rawText, out ParsedDiffVerdict result)
-    {
-        result = new ParsedDiffVerdict(Enum_ReviewVerdict.None, string.Empty, []);
-        if (string.IsNullOrWhiteSpace(rawText))
-        {
-            return false;
-        }
-
-        string trimmed = rawText.Trim();
-        int firstBrace = trimmed.IndexOf('{');
-        int lastBrace = trimmed.LastIndexOf('}');
-        if (firstBrace < 0 || lastBrace <= firstBrace)
-        {
-            return false;
-        }
-
-        string jsonSlice = trimmed[firstBrace..(lastBrace + 1)];
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(jsonSlice);
-            JsonElement root = doc.RootElement;
-            if (!root.TryGetProperty("verdict", out JsonElement verdictEl) || verdictEl.ValueKind != JsonValueKind.String)
-            {
-                return false;
-            }
-
-            string rawVerdict = verdictEl.GetString()?.Trim() ?? string.Empty;
-            Enum_ReviewVerdict verdict = rawVerdict.ToLowerInvariant() switch
-            {
-                "passed" or "pass" or "approved" => Enum_ReviewVerdict.Passed,
-                "needschanges" or "needs_changes" or "changes_requested" or "fail" or "failed" => Enum_ReviewVerdict.NeedsChanges,
-                "blocked" => Enum_ReviewVerdict.Blocked,
-                _ => Enum_ReviewVerdict.None
-            };
-            if (verdict == Enum_ReviewVerdict.None)
-            {
-                return false;
-            }
-
-            string summary = root.TryGetProperty("summary", out JsonElement sumEl) && sumEl.ValueKind == JsonValueKind.String
-                ? sumEl.GetString()?.Trim() ?? string.Empty
-                : string.Empty;
-            List<string> findings = [];
-            if (root.TryGetProperty("findings", out JsonElement findingsEl) && findingsEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (JsonElement item in findingsEl.EnumerateArray())
-                {
-                    if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
-                    {
-                        findings.Add(item.GetString()!.Trim());
-                    }
-                }
-            }
-
-            result = new ParsedDiffVerdict(verdict, summary, findings);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
     }
 }
 
