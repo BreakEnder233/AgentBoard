@@ -1039,6 +1039,7 @@ function renderHorizontalCard(
   const blockingSchedules = ctx.blockingSchedulesByTaskId.get(t.id) || [];
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
+  const isUserPaused = t.status === 'Waiting' && t.waitKind === 'UserPaused';
   const wfRunStatus = ctx.boardState.workflowRunStatusByTaskId?.[String(t.id)];
   const sessionActivity = ctx.sessionActivities[String(t.id)];
   const isWorkflowVerifyPhase = isWorkflowTask && (wfRunStatus === 'WaitingVerify' || sessionActivity?.kind === 'WaitingTest');
@@ -1048,8 +1049,8 @@ function renderHorizontalCard(
     || wfRunStatus === 'WaitingApproval'
     || (t.status === 'Running' && !t.sessionId)
   );
-  const isStale = isWorkflowServerPhase ? false : ctx.staleSet.has(t.id);
-  const effectiveSessionActivity = isWorkflowServerPhase && sessionActivity && (
+  const isStale = (isWorkflowServerPhase || isUserPaused) ? false : ctx.staleSet.has(t.id);
+  const effectiveSessionActivity = (isWorkflowServerPhase || isUserPaused) && sessionActivity && (
     sessionActivity.kind === 'SuspectedStale' || sessionActivity.kind === 'SessionNotFound'
   )
     ? undefined
@@ -1059,7 +1060,7 @@ function renderHorizontalCard(
   const isMergeLocked = ctx.boardState.snapshot.mergeLockTaskId === t.id;
   const testRun = ctx.testRunByTaskMap.get(t.id);
 
-  const stateCardCls = `card-st-${t.status}`;
+  const stateCardCls = isUserPaused ? 'card-st-UserPaused' : `card-st-${t.status}`;
   const keyExtraCls = t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApproval) ? 'task-key-warn' : '';
   const scheduleWarnCls = blockingSchedules.length > 0 ? 'card-schedule-warn' : '';
   const archivedCls = t.isArchived ? 'card-is-archived' : '';
@@ -1102,7 +1103,17 @@ function renderHorizontalCard(
   }
 
   if (t.status === 'Waiting') {
-    if (isWorkflowApproval) {
+    if (isUserPaused) {
+      const pauseReasonShort = t.waitReason
+        ? (t.waitReason.length > 22 ? `${t.waitReason.slice(0, 22)}…` : t.waitReason)
+        : '待恢复续跑';
+      centerBlocks.push(`
+        <span class="telemetry-pill is-paused" title="${esc(t.waitReason || '工单已休眠，恢复全部后自动续跑')}">
+          ${svgIcon('moon', 12)}
+          <span>💤 已休眠 · ${esc(pauseReasonShort)}</span>
+        </span>
+      `);
+    } else if (isWorkflowApproval) {
       centerBlocks.push(`
         <span class="telemetry-pill is-warn" title="${esc(t.waitReason || '工作流挂起等待人工审批')}">
           ${svgIcon('check', 12)}
@@ -1204,7 +1215,7 @@ function renderHorizontalCard(
   if (!t.isArchived && t.status === 'PlanReady') {
     actions.push(`<button type="button" class="btn btn-success btn-xs card-approve-btn" data-task-id="${t.id}">${svgIcon('check', 11)}<span>批准开工</span></button>`);
   }
-  if (!t.isArchived && t.status === 'Waiting' && t.waitKind !== 'WorkflowApproval') {
+  if (!t.isArchived && t.status === 'Waiting' && t.waitKind !== 'WorkflowApproval' && t.waitKind !== 'UserPaused') {
     actions.push(`<button type="button" class="btn btn-warn btn-xs card-force-wake" data-task-id="${t.id}">${svgIcon('zap', 11)}<span>唤醒</span></button>`);
   }
   if (!t.isArchived && (t.status === 'Done' || t.status === 'Cancelled')) {
@@ -1222,7 +1233,7 @@ function renderHorizontalCard(
         </label>
         ${toggleHtml}
         <span class="task-key ${keyExtraCls}">#${t.id}</span>
-        <span class="status-badge st-${esc(t.status)}">${esc(getTaskStatusLabel(t.status, t.waitKind))}</span>
+        <span class="status-badge st-${esc(isUserPaused ? 'UserPaused' : t.status)}">${esc(getTaskStatusLabel(t.status, t.waitKind))}</span>
         <div class="row-title-wrap">
           <div class="row-title" title="${esc(t.title)}">${esc(t.title)}</div>
           ${subExcerptHtml}

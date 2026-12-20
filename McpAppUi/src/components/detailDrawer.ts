@@ -157,6 +157,7 @@ export function renderDetailDrawer(
   const bodyEl = document.getElementById('detailBody')!;
 
   const isWorkflowApprovalHeader = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
+  const isUserPausedHeader = t.status === 'Waiting' && t.waitKind === 'UserPaused';
   const detailIdEl = document.getElementById('detailId')!;
   detailIdEl.textContent = `#${t.id}`;
   detailIdEl.className = `task-key task-key-lg ${t.status === 'Failed' ? 'task-key-err' : (t.status === 'PlanReady' || isWorkflowApprovalHeader) ? 'task-key-warn' : ''}`;
@@ -164,7 +165,7 @@ export function renderDetailDrawer(
 
   const st = document.getElementById('detailStatus')!;
   st.textContent = getTaskStatusLabel(t.status, t.waitKind);
-  st.className = `status-badge st-${t.status}`;
+  st.className = `status-badge st-${isUserPausedHeader ? 'UserPaused' : t.status}`;
   document.getElementById('detailTitle')!.textContent = t.title;
 
   const isSameTaskMounted = mountedTaskId === t.id && Boolean(bodyEl.querySelector('#detailSlotTop'));
@@ -286,6 +287,7 @@ function updateDynamicSlots(
 
   const isWorkflowTask = t.executionMode === 'Workflow' || Boolean(t.workflowId || t.workflowRunId);
   const isWorkflowApproval = t.status === 'Waiting' && t.waitKind === 'WorkflowApproval';
+  const isUserPaused = t.status === 'Waiting' && t.waitKind === 'UserPaused';
   const wfRun = t.workflowRunId ? workflowRunCache.get(t.workflowRunId) : undefined;
   const wfExecutions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
   const currentWfExec = wfExecutions.find(e => e.stepId === wfRun?.run?.currentStepId)
@@ -304,9 +306,9 @@ function updateDynamicSlots(
     || currentStepKind === 'Approval'
     || (t.status === 'Running' && !t.sessionId)
   );
-  const effectiveLiveSessionState = isServerSideWorkflowStep ? undefined : liveSessionState;
-  const effectiveIsStaleSession = isServerSideWorkflowStep ? false : isStaleSession;
-  const effectiveSessionActivity = isServerSideWorkflowStep && sessionActivity && (
+  const effectiveLiveSessionState = (isServerSideWorkflowStep || isUserPaused) ? undefined : liveSessionState;
+  const effectiveIsStaleSession = (isServerSideWorkflowStep || isUserPaused) ? false : isStaleSession;
+  const effectiveSessionActivity = (isServerSideWorkflowStep || isUserPaused) && sessionActivity && (
     sessionActivity.kind === 'SuspectedStale' || sessionActivity.kind === 'SessionNotFound'
   )
     ? undefined
@@ -327,7 +329,7 @@ function updateDynamicSlots(
       : '忽略暂停派发开关，在槽位不满时立即开始执行此工单';
     actions.push(`<button type="button" class="btn btn-primary btn-sm" id="actStartNow" ${depBlocked ? 'disabled' : ''} title="${esc(tip)}">▶ 立即开始执行</button>`);
   }
-  if (t.status === 'Waiting' && !isWorkflowApproval) {
+  if (t.status === 'Waiting' && !isWorkflowApproval && !isUserPaused) {
     actions.push('<button type="button" class="btn btn-warn btn-sm" id="actForceWake">⚡ 强制唤醒会话</button>');
   }
   if (!isWorkflowTask && t.dispatchMode === 'WakeBoundSession' && ['Draft', 'Blocked', 'Queued', 'Failed'].includes(t.status)) {
@@ -436,21 +438,30 @@ function updateDynamicSlots(
     : '<span class="text-muted">顶层工单</span>';
 
   const waitingInfoRow = t.status === 'Waiting'
-    ? (isWorkflowApproval
+    ? (isUserPaused
         ? `
-          <div class="kv-k">审批等待</div>
+          <div class="kv-k">休眠挂起</div>
           <div>
-            <strong>工作流人工审批关卡</strong>（<code>${esc(t.waitReason || 'WorkflowApproval')}</code>）
+            <strong>💤 已休眠（工作区与进度已保留）</strong><br/>
+            原因：${esc(t.waitReason || '用户或性能计划触发休眠')}<br/>
+            <span class="text-muted">点击顶栏「恢复全部」后将按并发上限自动原地续跑或同工作区续跑。</span>
           </div>
         `
-        : `
-          <div class="kv-k">协作等待</div>
-          <div>
-            目标：${t.waitingForTaskIds?.length ? t.waitingForTaskIds.map(id => `#${id}`).join(', ') : '等待信箱消息'}（${esc(t.waitMode || 'All')}）<br/>
-            倒计时：<strong>${esc(formatCountdown(t.waitTimeoutAtUtc))}</strong>（监听：${collabWaiterConnected ? '在线' : '离线'}）
-            ${t.waitReason ? `<br/>原因：${esc(t.waitReason)}` : ''}
-          </div>
-        `)
+        : isWorkflowApproval
+          ? `
+            <div class="kv-k">审批等待</div>
+            <div>
+              <strong>工作流人工审批关卡</strong>（<code>${esc(t.waitReason || 'WorkflowApproval')}</code>）
+            </div>
+          `
+          : `
+            <div class="kv-k">协作等待</div>
+            <div>
+              目标：${t.waitingForTaskIds?.length ? t.waitingForTaskIds.map(id => `#${id}`).join(', ') : '等待信箱消息'}（${esc(t.waitMode || 'All')}）<br/>
+              倒计时：<strong>${esc(formatCountdown(t.waitTimeoutAtUtc))}</strong>（监听：${collabWaiterConnected ? '在线' : '离线'}）
+              ${t.waitReason ? `<br/>原因：${esc(t.waitReason)}` : ''}
+            </div>
+          `)
     : '';
 
   const sourceSchedule = t.scheduledTaskId ? schedules.find(s => s.id === t.scheduledTaskId) : null;

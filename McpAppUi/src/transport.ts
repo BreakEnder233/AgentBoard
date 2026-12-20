@@ -14,6 +14,9 @@ import type {
   FastForwardMainResult,
   FileSystemBrowseResult,
   HarnessProbeResult,
+  HibernateActionOptions,
+  HibernateOperationReport,
+  HibernateStatusSnapshot,
   OpenTaskFolderResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
@@ -21,6 +24,7 @@ import type {
   PerformancePreset,
   PerformanceScheduleRule,
   RepositoriesListResponse,
+  ResumeOperationReport,
   ScheduledTaskItem,
   ScheduleTriggerResult,
   SmartTestAutoDraftResult,
@@ -187,6 +191,9 @@ export interface BoardTransport {
   getSystemStatus(): Promise<SystemStatusPayload>;
   restartSystem(): Promise<SystemControlResult>;
   shutdownSystem(): Promise<SystemControlResult>;
+  getHibernateStatus(options?: { scope?: 'all' | 'current'; repoId?: string }): Promise<HibernateStatusSnapshot>;
+  hibernateAll(options?: HibernateActionOptions): Promise<HibernateOperationReport>;
+  resumeAll(options?: HibernateActionOptions): Promise<ResumeOperationReport>;
   getTestProfiler(top?: number, recentRuns?: number): Promise<TestProfilerRadarReport>;
   previewSmartTest(params?: { preset?: string; changedPaths?: string[]; forceFull?: boolean }): Promise<SmartTestPreviewResult>;
   generateSmartTest(params?: { preset?: string; writeFile?: boolean; outputPath?: string }): Promise<SmartTestAutoDraftResult>;
@@ -932,6 +939,38 @@ export class WebBoardTransport implements BoardTransport {
     return apiJson<SystemControlResult>('/api/system/stop', {
       method: 'POST',
       body: '{}'
+    });
+  }
+
+  getHibernateStatus(options?: { scope?: 'all' | 'current'; repoId?: string }): Promise<HibernateStatusSnapshot> {
+    return apiJson<HibernateStatusSnapshot>(`/api/system/hibernate-status${toQueryString({
+      scope: options?.scope || 'all',
+      repoId: options?.repoId
+    })}`);
+  }
+
+  hibernateAll(options?: HibernateActionOptions): Promise<HibernateOperationReport> {
+    return apiJson<HibernateOperationReport>('/api/system/hibernate', {
+      method: 'POST',
+      body: JSON.stringify({
+        scope: options?.scope || 'all',
+        repoId: options?.repoId,
+        reason: options?.reason,
+        triggeredBy: 'web_ui',
+        drainMergeTimeoutSeconds: options?.drainMergeTimeoutSeconds
+      })
+    });
+  }
+
+  resumeAll(options?: HibernateActionOptions): Promise<ResumeOperationReport> {
+    return apiJson<ResumeOperationReport>('/api/system/resume', {
+      method: 'POST',
+      body: JSON.stringify({
+        scope: options?.scope || 'all',
+        repoId: options?.repoId,
+        reason: options?.reason,
+        triggeredBy: 'web_ui'
+      })
     });
   }
 

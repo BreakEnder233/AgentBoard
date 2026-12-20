@@ -261,7 +261,7 @@ export interface TaskItem {
   waitTimeoutAtUtc?: string | null;
   waitingForTaskIds?: number[];
   waitMode?: string;
-  waitKind?: 'None' | 'Collaboration' | 'WorkflowApproval' | string;
+  waitKind?: 'None' | 'Collaboration' | 'WorkflowApproval' | 'UserPaused' | string;
   waitReason?: string | null;
   createdAtUtc: string;
   updatedAtUtc: string;
@@ -759,6 +759,8 @@ export interface BoardPayload {
     testMaxCpuCores?: number;
     totalLogicalProcessors?: number;
     queuesPaused?: boolean;
+    hibernateActive?: boolean;
+    userPausedTaskCount?: number;
     activeMergeTaskId?: number | null;
     mergeLockTaskId?: number | null;
     activeSlotCount: number;
@@ -1026,10 +1028,126 @@ export interface PerformancePreset {
   name: string;
   description: string;
   dispatchPaused?: boolean | null;
+  suspendActiveSessions?: boolean | null;
   maxCpuPerformancePercent?: number | null;
   testMaxCpuCores?: number | null;
   maxConcurrency?: number | null;
   maxConcurrentTestRuns?: number | null;
+}
+
+export interface HibernateActionOptions {
+  scope?: 'all' | 'current';
+  repoId?: string;
+  reason?: string;
+  drainMergeTimeoutSeconds?: number;
+}
+
+export interface HibernateSuspendedTaskItem {
+  repoId: string;
+  repoName: string;
+  taskId: number;
+  title: string;
+  adapterName: string;
+  sessionId?: string | null;
+  previousStatus: string;
+  executionMode: string;
+  vcsKind: string;
+  worktreePath?: string | null;
+  branchName?: string | null;
+  sessionInterrupted: boolean;
+  manualStopRequired: boolean;
+  note?: string | null;
+}
+
+export interface HibernatePendingMergeItem {
+  repoId: string;
+  repoName: string;
+  taskId: number;
+  title?: string | null;
+  message: string;
+}
+
+export interface HibernateManualStopItem {
+  repoId: string;
+  repoName: string;
+  taskId: number;
+  title: string;
+  adapterName: string;
+  sessionId: string;
+  sessionOpenHint?: string | null;
+  reason: string;
+}
+
+export interface HibernateOperationReport {
+  safeToShutdown: boolean;
+  hibernateActive: boolean;
+  scope: 'all' | 'current' | string;
+  repoId?: string | null;
+  reason: string;
+  triggeredBy: string;
+  completedAtUtc: string;
+  pausedRepoCount: number;
+  suspendedTaskCount: number;
+  cancelledTestRunCount: number;
+  drainedMergeCount: number;
+  suspendedTasks: HibernateSuspendedTaskItem[];
+  pendingMerges: HibernatePendingMergeItem[];
+  manualStopRequired: HibernateManualStopItem[];
+  errors: string[];
+}
+
+export interface ResumeTaskResultItem {
+  repoId: string;
+  repoName: string;
+  taskId: number;
+  title: string;
+  adapterName: string;
+  sessionId?: string | null;
+  mode: string;
+  note?: string | null;
+}
+
+export interface ResumeOperationReport {
+  scope: 'all' | 'current' | string;
+  repoId?: string | null;
+  reason: string;
+  triggeredBy: string;
+  completedAtUtc: string;
+  resumedRepoCount: number;
+  resumedInPlaceCount: number;
+  resumedFreshSessionCount: number;
+  deferredByConcurrencyCount: number;
+  resumedTasks: ResumeTaskResultItem[];
+  errors: string[];
+}
+
+export interface HibernateRepoStatusItem {
+  repoId: string;
+  repoName: string;
+  vcsKind: string;
+  hibernateActive: boolean;
+  dispatchPaused: boolean;
+  queuesPaused: boolean;
+  userPausedTaskCount: number;
+  runningTaskCount: number;
+  activeMergeTaskId?: number | null;
+  activeTestCount: number;
+}
+
+export interface HibernateStatusSnapshot {
+  scope: 'all' | 'current' | string;
+  hibernateActive: boolean;
+  allReposHibernated: boolean;
+  totalRepoCount: number;
+  hibernatedRepoCount: number;
+  userPausedTaskCount: number;
+  runningTaskCount: number;
+  activeMergeCount: number;
+  activeTestCount: number;
+  safeToShutdown: boolean;
+  repositories: HibernateRepoStatusItem[];
+  lastSuspendReport?: HibernateOperationReport | null;
+  lastResumeReport?: ResumeOperationReport | null;
 }
 
 export interface PerformanceScheduleRule {

@@ -6,6 +6,7 @@ import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
   type BoardTag,
   type BoardTask,
+  type HibernateOperationReport,
   type SubtaskProgress,
   getBoardSnapshotRpc,
   queryBoardDataRpc,
@@ -121,6 +122,7 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
   const [ffCleanUntracked, setFfCleanUntracked] = useState(false);
 
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const [lastHibernateReport, setLastHibernateReport] = useState<HibernateOperationReport | null>(null);
   const lastPerfEventIdRef = useRef<string | null>(null);
   const perfEventInitRef = useRef(false);
 
@@ -170,7 +172,14 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
       if (res.ok && variables.action === "archive-batch") {
         setActiveTool(null);
       }
+      if (variables.action === "hibernate" && res.hibernateReport) {
+        setLastHibernateReport(res.hibernateReport);
+      }
+      if (variables.action === "resume") {
+        setLastHibernateReport(null);
+      }
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["agentboard", "hibernateStatus"] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "sessionLocalBadge"] });
       if (variables.action === "workflow-approval") {
         void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun"] });
@@ -198,6 +207,23 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
   };
 
   const data = boardQuery.data;
+  const hibernateStatusQuery = useQuery({
+    queryKey: ["agentboard", "hibernateStatus"],
+    queryFn: () => runQuery({ kind: "hibernate_status", scope: "all" }),
+    enabled: Boolean(data?.online),
+    refetchInterval: data?.hibernateActive || (data?.userPausedTaskCount ?? 0) > 0 ? 4000 : 15000,
+  });
+  const hibernateStatus = hibernateStatusQuery.data?.hibernateStatus ?? null;
+  const isHibernated = Boolean(data?.hibernateActive || hibernateStatus?.hibernateActive);
+  const totalUserPaused = Math.max(data?.userPausedTaskCount ?? 0, hibernateStatus?.userPausedTaskCount ?? 0);
+  const effectiveSuspendReport = isHibernated ? (lastHibernateReport ?? hibernateStatus?.lastSuspendReport ?? null) : null;
+  const hibernateManualStops = effectiveSuspendReport?.manualStopRequired ?? [];
+  const hibernatePendingMerges = effectiveSuspendReport?.pendingMerges ?? [];
+  const hibernateSafeToShutdown =
+    isHibernated &&
+    hibernateManualStops.length === 0 &&
+    hibernatePendingMerges.length === 0 &&
+    (hibernateStatus ? hibernateStatus.safeToShutdown : true);
   const allTasks = data?.tasks ?? [];
   const taskById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
   const tagById = useMemo(() => new Map((data?.tags ?? []).map((t) => [t.id, t])), [data?.tags]);
@@ -429,14 +455,16 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                   theme={theme}
                   onPress={() => toggleTool("queue")}
                 />
-                <BoardButton
-                  label={data.dispatchPaused ? "恢复派发" : "暂停"}
-                  variant={data.dispatchPaused ? "warn" : "default"}
-                  size="xs"
-                  disabled={actionMutation.isPending}
-                  theme={theme}
-                  onPress={() => runAction({ action: "update-runtime", dispatchPaused: !data.dispatchPaused })}
-                />
+                {!data.hibernateActive ? (
+                  <BoardButton
+                    label={data.dispatchPaused ? "恢复派发" : "仅停派发"}
+                    variant={data.dispatchPaused ? "warn" : "default"}
+                    size="xs"
+                    disabled={actionMutation.isPending}
+                    theme={theme}
+                    onPress={() => runAction({ action: "update-runtime", dispatchPaused: !data.dispatchPaused })}
+                  />
+                ) : null}
                 <BoardButton
                   label="+ 新建"
                   variant="primary"
@@ -446,6 +474,22 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
                   onPress={() => openCreateTask(null)}
                 />
               </>
+            ) : null}
+            {data?.online && (data.hasActiveRepository || data.repositories.length > 0 || isHibernated || totalUserPaused > 0) ? (
+              <BoardButton
+                label={isHibernated || totalUserPaused > 0 ? "▶ 恢复全部" : "💤 休眠全部"}
+                variant={isHibernated || totalUserPaused > 0 ? "warn" : "default"}
+                size="xs"
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() =>
+                  runAction(
+                    isHibernated || totalUserPaused > 0
+                      ? { action: "resume", scope: "all" }
+                      : { action: "hibernate", scope: "all" },
+                  )
+                }
+              />
             ) : null}
             {data?.online ? (
               <>
@@ -564,6 +608,80 @@ export function AgentBoardScreen({ theme, layout, navigation }: PluginScreenProp
       </View>
 
       {/* ==================== 全局告警 / 反馈条 ==================== */}
+      {data?.online && (isHibernated || totalUserPaused > 0) ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            backgroundColor: isHibernated && !hibernateSafeToShutdown ? "#f59e0b18" : "#8b5cf618",
+            borderWidth: 1,
+            borderColor: isHibernated && !hibernateSafeToShutdown ? "#f59e0b88" : "#8b5cf688",
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
+              <Text
+                style={{
+                  color: isHibernated && !hibernateSafeToShutdown ? "#d97706" : "#8b5cf6",
+                  fontSize: 12.5,
+                  fontWeight: "700",
+                }}
+              >
+                {isHibernated ? "💤 全局休眠中" : "💤 存在待续跑的休眠会话"} · 已挂起 {totalUserPaused} 个会话
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+                {isHibernated
+                  ? hibernateSafeToShutdown
+                    ? "✓ 工作区与进度已完整保留，当前可安全关机。"
+                    : `⚠ 暂不可直接关机${hibernateManualStops.length > 0 ? `（${hibernateManualStops.length} 个会话需人工停止）` : ""}${hibernatePendingMerges.length > 0 ? `（${hibernatePendingMerges.length} 个原子合并进行中）` : ""}`
+                  : "恢复后将按并发槽上限自动续跑已休眠工单。"}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <BoardButton
+                label="刷新状态"
+                size="xs"
+                theme={theme}
+                onPress={() => void hibernateStatusQuery.refetch()}
+              />
+              <BoardButton
+                label="▶ 一键恢复全部"
+                variant="primary"
+                size="xs"
+                disabled={actionMutation.isPending}
+                theme={theme}
+                onPress={() => runAction({ action: "resume", scope: "all" })}
+              />
+            </View>
+          </View>
+          {hibernateManualStops.length > 0 ? (
+            <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface0, gap: 4 }}>
+              <Text style={{ color: "#d97706", fontSize: 11.5, fontWeight: "700" }}>
+                ⚠ 需人工手动停止以下会话（{hibernateManualStops.length}）：
+              </Text>
+              {hibernateManualStops.map((item) => (
+                <Text key={`${item.repoId}-${item.taskId}`} style={{ color: colors.foreground, fontSize: 11 }}>
+                  • #{item.taskId} {item.title}（{item.adapterName} · {item.sessionId}）— {item.reason}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+          {hibernatePendingMerges.length > 0 ? (
+            <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface0, gap: 4 }}>
+              <Text style={{ color: "#ef4444", fontSize: 11.5, fontWeight: "700" }}>
+                ⛔ 仍在执行的原子合并（{hibernatePendingMerges.length}）：
+              </Text>
+              {hibernatePendingMerges.map((item) => (
+                <Text key={`${item.repoId}-${item.taskId}`} style={{ color: colors.foreground, fontSize: 11 }}>
+                  • #{item.taskId} {item.title ?? "合并中工单"}（{item.repoName}）— {item.message}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       {!data?.online ? (
         <View style={{ padding: 10, borderRadius: 8, backgroundColor: "#ef444418", borderWidth: 1, borderColor: "#ef444466" }}>
           <Text style={{ color: "#ef4444", fontSize: 12 }}>
@@ -1196,7 +1314,12 @@ function TaskCard({
   const colors = theme.colors;
   const isWorkflowTask = task.executionMode === "Workflow" || Boolean(task.workflowId || task.workflowRunId);
   const isWorkflowApproval = task.status === "Waiting" && task.waitKind === "WorkflowApproval";
-  const accent = isWorkflowApproval ? (STATUS_ACCENT.PlanReady ?? "#f59e0b") : (STATUS_ACCENT[task.status] ?? colors.border);
+  const isUserPaused = task.status === "Waiting" && task.waitKind === "UserPaused";
+  const accent = isWorkflowApproval
+    ? (STATUS_ACCENT.PlanReady ?? "#f59e0b")
+    : isUserPaused
+      ? "#8b5cf6"
+      : (STATUS_ACCENT[task.status] ?? colors.border);
   const isWorkflowVerifyPhase = isWorkflowTask && (workflowRunStatus === "WaitingVerify" || Boolean(isTestingNow));
   const isWorkflowServerPhase =
     isWorkflowTask &&
@@ -1204,7 +1327,7 @@ function TaskCard({
       isWorkflowVerifyPhase ||
       workflowRunStatus === "WaitingApproval" ||
       (task.status === "Running" && !task.managedSessionId && !task.sessionId));
-  const effectiveStale = isWorkflowServerPhase ? false : isStale;
+  const effectiveStale = isWorkflowServerPhase || isUserPaused ? false : isStale;
 
   return (
     <Pressable
@@ -1256,11 +1379,18 @@ function TaskCard({
       </View>
 
       {/* 标签 & 告警徽标 */}
-      {tags.length > 0 || unreadCount > 0 || effectiveStale || isWorkflowTask ? (
+      {tags.length > 0 || unreadCount > 0 || effectiveStale || isWorkflowTask || isUserPaused ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, alignItems: "center" }}>
           {tags.map((tag) => (
             <TagChip key={tag.id} tag={tag} />
           ))}
+          {isUserPaused ? (
+            <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#8b5cf622" }}>
+              <Text style={{ color: "#8b5cf6", fontSize: 10, fontWeight: "600" }}>
+                💤 已休眠{task.waitReason ? ` · ${task.waitReason.slice(0, 18)}` : " · 待恢复续跑"}
+              </Text>
+            </View>
+          ) : null}
           {isWorkflowTask ? (
             <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#6366f122" }}>
               <Text style={{ color: "#6366f1", fontSize: 10, fontWeight: "600" }}>
@@ -1337,7 +1467,7 @@ function TaskCard({
         {task.status === "PlanReady" ? (
           <BoardButton label="✓ 批准开工" variant="success" size="xs" disabled={busy} theme={theme} onPress={() => onAction("approve-plan")} />
         ) : null}
-        {task.status === "Waiting" && task.waitKind !== "WorkflowApproval" ? (
+        {task.status === "Waiting" && task.waitKind !== "WorkflowApproval" && task.waitKind !== "UserPaused" ? (
           <BoardButton label="⚡ 强制唤醒" variant="warn" size="xs" disabled={busy} theme={theme} onPress={() => onAction("force-wake")} />
         ) : null}
         {task.status === "Failed" || task.status === "Cancelled" ? (

@@ -285,6 +285,10 @@
   border-left-color: var(--orange);
   background: color-mix(in srgb, var(--orange) 5%, var(--surface-2));
 }
+.card-st-UserPaused {
+  border-left-color: var(--purple);
+  background: color-mix(in srgb, var(--purple) 6%, var(--surface-2));
+}
 .card-st-MergeQueued { border-left-color: var(--cyan); }
 .card-st-Done { border-left-color: var(--ok); }
 .card-st-Queued { border-left-color: var(--border-strong); }
@@ -374,6 +378,11 @@
   color: var(--orange);
   border-color: color-mix(in srgb, var(--orange) 42%, transparent);
   background: color-mix(in srgb, var(--orange) 10%, var(--surface));
+}
+.telemetry-pill.is-paused {
+  color: var(--purple);
+  border-color: color-mix(in srgb, var(--purple) 44%, transparent);
+  background: color-mix(in srgb, var(--purple) 11%, var(--surface));
 }
 
 .row-right {

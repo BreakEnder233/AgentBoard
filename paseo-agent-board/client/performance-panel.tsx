@@ -36,6 +36,8 @@ function summarizePreset(preset: PerformancePreset): string {
   const parts: string[] = [];
   if (preset.dispatchPaused === true) parts.push("停止派发");
   else if (preset.dispatchPaused === false) parts.push("恢复派发");
+  if (preset.suspendActiveSessions === true) parts.push("💤 连带休眠会话");
+  else if (preset.suspendActiveSessions === false) parts.push("▶ 恢复休眠会话");
   if (preset.maxCpuPerformancePercent !== null) parts.push(`CPU ${preset.maxCpuPerformancePercent}%`);
   if (preset.testMaxCpuCores !== null) {
     parts.push(preset.testMaxCpuCores === 0 ? "测试满核" : `测试 ${preset.testMaxCpuCores} 核`);
@@ -71,6 +73,7 @@ export function PerformancePlanPanel({
   const [presetName, setPresetName] = useState("");
   const [presetDesc, setPresetDesc] = useState("");
   const [presetDispatch, setPresetDispatch] = useState<"keep" | "pause" | "resume">("keep");
+  const [presetSessions, setPresetSessions] = useState<"keep" | "suspend" | "resume">("keep");
   const [presetCpu, setPresetCpu] = useState("");
   const [presetCores, setPresetCores] = useState("");
 
@@ -88,6 +91,7 @@ export function PerformancePlanPanel({
     setPresetName("");
     setPresetDesc("");
     setPresetDispatch("keep");
+    setPresetSessions("keep");
     setPresetCpu("");
     setPresetCores("");
     setPresetFormOpen(true);
@@ -98,6 +102,7 @@ export function PerformancePlanPanel({
     setPresetName(p.name);
     setPresetDesc(p.description);
     setPresetDispatch(p.dispatchPaused === true ? "pause" : p.dispatchPaused === false ? "resume" : "keep");
+    setPresetSessions(p.suspendActiveSessions === true ? "suspend" : p.suspendActiveSessions === false ? "resume" : "keep");
     setPresetCpu(p.maxCpuPerformancePercent !== null ? String(p.maxCpuPerformancePercent) : "");
     setPresetCores(p.testMaxCpuCores !== null ? String(p.testMaxCpuCores) : "");
     setPresetFormOpen(true);
@@ -111,6 +116,7 @@ export function PerformancePlanPanel({
         name: presetName.trim(),
         description: presetDesc.trim(),
         dispatchPaused: presetDispatch === "pause" ? true : presetDispatch === "resume" ? false : null,
+        suspendActiveSessions: presetSessions === "suspend" ? true : presetSessions === "resume" ? false : null,
         maxCpuPerformancePercent: parseOptionalInt(presetCpu),
         testMaxCpuCores: parseOptionalInt(presetCores),
       },
@@ -300,6 +306,11 @@ export function PerformancePlanPanel({
               <ChipButton label="派发：保持不变" active={presetDispatch === "keep"} theme={theme} onPress={() => setPresetDispatch("keep")} />
               <ChipButton label="停止派发" active={presetDispatch === "pause"} theme={theme} onPress={() => setPresetDispatch("pause")} />
               <ChipButton label="恢复派发" active={presetDispatch === "resume"} theme={theme} onPress={() => setPresetDispatch("resume")} />
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <ChipButton label="会话联动：保持不变" active={presetSessions === "keep"} theme={theme} onPress={() => setPresetSessions("keep")} />
+              <ChipButton label="💤 连带休眠会话" active={presetSessions === "suspend"} theme={theme} onPress={() => setPresetSessions("suspend")} />
+              <ChipButton label="▶ 恢复休眠会话" active={presetSessions === "resume"} theme={theme} onPress={() => setPresetSessions("resume")} />
             </View>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <TextInput

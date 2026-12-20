@@ -347,10 +347,13 @@ export function StatusBadge({
   theme: BoardTheme;
 }) {
   const isWorkflowApproval = status === "Waiting" && waitKind === "WorkflowApproval";
+  const isUserPaused = status === "Waiting" && waitKind === "UserPaused";
   const accent = isWorkflowApproval
     ? (STATUS_ACCENT.PlanReady ?? "#f59e0b")
-    : (STATUS_ACCENT[status] ?? theme.colors.foregroundMuted);
-  const label = isWorkflowApproval ? "待审批" : (STATUS_LABELS[status] ?? status);
+    : isUserPaused
+      ? "#8b5cf6"
+      : (STATUS_ACCENT[status] ?? theme.colors.foregroundMuted);
+  const label = isWorkflowApproval ? "待审批" : isUserPaused ? "💤 已休眠" : (STATUS_LABELS[status] ?? status);
   return (
     <View
       style={{

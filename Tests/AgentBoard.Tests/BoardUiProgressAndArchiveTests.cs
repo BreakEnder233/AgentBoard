@@ -394,6 +394,77 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("buildTaskForest(archivedTasks, \"desc\")", paseoBoard);
     }
 
+    // 行为: AgentBoard/Web与MCP App及Paseo插件完整接入一键休眠控制、状态横幅、性能计划会话联动与UserPaused已休眠徽标
+    [Fact]
+    public void HibernateUiAndPaseoContracts_ExposeControlsBannerPerfPlanAndUserPausedBadges()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string wwwrootDir = Path.Combine(repoRoot, "Src", "AgentBoard.Server", "wwwroot");
+        string indexHtml = File.ReadAllText(Path.Combine(wwwrootDir, "index.html"));
+        string appJs = File.ReadAllText(Path.Combine(wwwrootDir, "app.js"));
+        string mcpAppHtml = File.ReadAllText(Path.Combine(wwwrootDir, "mcp-app.html"));
+
+        // 1. Web & MCP App 顶栏控制、休眠横幅、报告弹窗与性能计划联动
+        Assert.Contains("hibernateBtn", indexHtml);
+        Assert.Contains("hibernateBanner", indexHtml);
+        Assert.Contains("hibernateReportModal", indexHtml);
+        Assert.Contains("pauseDispatchBtn", indexHtml);
+
+        Assert.Contains("/api/system/hibernate-status", appJs);
+        Assert.Contains("/api/system/hibernate", appJs);
+        Assert.Contains("/api/system/resume", appJs);
+        Assert.Contains("manualStopRequired", appJs);
+        Assert.Contains("pendingMerges", appJs);
+        Assert.Contains("suspendActiveSessions", appJs);
+        Assert.Contains("perfPresetSessions", appJs);
+        Assert.Contains("UserPaused", appJs);
+        Assert.Contains("已休眠", appJs);
+        Assert.Contains("连带休眠会话", appJs);
+
+        Assert.Contains("hibernateBtn", mcpAppHtml);
+        Assert.Contains("hibernateBanner", mcpAppHtml);
+        Assert.Contains("hibernateReportModal", mcpAppHtml);
+        Assert.Contains("hibernate_status", mcpAppHtml);
+        Assert.Contains("hibernate_all", mcpAppHtml);
+        Assert.Contains("resume_all", mcpAppHtml);
+        Assert.Contains("manualStopRequired", mcpAppHtml);
+        Assert.Contains("pendingMerges", mcpAppHtml);
+        Assert.Contains("suspendActiveSessions", mcpAppHtml);
+        Assert.Contains("perfPresetSessions", mcpAppHtml);
+        Assert.Contains("UserPaused", mcpAppHtml);
+        Assert.Contains("已休眠", mcpAppHtml);
+
+        // 2. Paseo 插件 Schema、服务端代理、顶栏休眠控制、性能预设联动与工单已休眠状态
+        string paseoShared = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "shared", "board.ts"));
+        Assert.Contains("hibernateActive:", paseoShared);
+        Assert.Contains("userPausedTaskCount:", paseoShared);
+        Assert.Contains("suspendActiveSessions:", paseoShared);
+        Assert.Contains("hibernate_status", paseoShared);
+        Assert.Contains("\"hibernate\"", paseoShared);
+        Assert.Contains("\"resume\"", paseoShared);
+
+        string paseoServer = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "server", "board.ts"));
+        Assert.Contains("/api/system/hibernate-status", paseoServer);
+        Assert.Contains("/api/system/hibernate", paseoServer);
+        Assert.Contains("/api/system/resume", paseoServer);
+        Assert.Contains("suspendActiveSessions:", paseoServer);
+
+        string paseoBoard = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "board-screen.tsx"));
+        Assert.Contains("action: \"hibernate\"", paseoBoard);
+        Assert.Contains("action: \"resume\"", paseoBoard);
+        Assert.Contains("休眠全部", paseoBoard);
+        Assert.Contains("恢复全部", paseoBoard);
+        Assert.Contains("task.waitKind === \"UserPaused\"", paseoBoard);
+
+        string paseoPerf = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "performance-panel.tsx"));
+        Assert.Contains("suspendActiveSessions:", paseoPerf);
+        Assert.Contains("连带休眠会话", paseoPerf);
+
+        string paseoPrimitives = File.ReadAllText(Path.Combine(repoRoot, "paseo-agent-board", "client", "ui-primitives.tsx"));
+        Assert.Contains("waitKind === \"UserPaused\"", paseoPrimitives);
+        Assert.Contains("已休眠", paseoPrimitives);
+    }
+
     private TaskItem CreateAndRunTask(string title, int priority = 50)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

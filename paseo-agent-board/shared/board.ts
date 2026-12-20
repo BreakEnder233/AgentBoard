@@ -172,6 +172,7 @@ export const performancePresetSchema = z.object({
   name: z.string(),
   description: z.string(),
   dispatchPaused: z.boolean().nullable(),
+  suspendActiveSessions: z.boolean().nullable().optional(),
   maxCpuPerformancePercent: z.number().nullable(),
   testMaxCpuCores: z.number().nullable(),
   maxConcurrency: z.number().nullable(),
@@ -398,6 +399,8 @@ export const boardSnapshotOutputSchema = z.object({
   totalLogicalProcessors: z.number(),
   dispatchPaused: z.boolean(),
   queuesPaused: z.boolean(),
+  hibernateActive: z.boolean().optional(),
+  userPausedTaskCount: z.number().optional(),
   activeTotalTaskCount: z.number(),
   archivedTaskCount: z.number(),
   activeMergeTaskId: z.number().nullable(),
@@ -982,6 +985,130 @@ export const systemStatusSchema = z.object({
 
 export type SystemStatus = z.infer<typeof systemStatusSchema>;
 
+export const hibernateSuspendedTaskItemSchema = z.object({
+  repoId: z.string(),
+  repoName: z.string(),
+  taskId: z.number(),
+  title: z.string(),
+  adapterName: z.string(),
+  sessionId: z.string().nullable().optional(),
+  previousStatus: z.string(),
+  executionMode: z.string(),
+  vcsKind: z.string(),
+  worktreePath: z.string().nullable().optional(),
+  branchName: z.string().nullable().optional(),
+  sessionInterrupted: z.boolean(),
+  manualStopRequired: z.boolean(),
+  note: z.string().nullable().optional(),
+});
+
+export type HibernateSuspendedTaskItem = z.infer<typeof hibernateSuspendedTaskItemSchema>;
+
+export const hibernatePendingMergeItemSchema = z.object({
+  repoId: z.string(),
+  repoName: z.string(),
+  taskId: z.number(),
+  title: z.string().nullable().optional(),
+  message: z.string(),
+});
+
+export type HibernatePendingMergeItem = z.infer<typeof hibernatePendingMergeItemSchema>;
+
+export const hibernateManualStopItemSchema = z.object({
+  repoId: z.string(),
+  repoName: z.string(),
+  taskId: z.number(),
+  title: z.string(),
+  adapterName: z.string(),
+  sessionId: z.string(),
+  sessionOpenHint: z.string().nullable().optional(),
+  reason: z.string(),
+});
+
+export type HibernateManualStopItem = z.infer<typeof hibernateManualStopItemSchema>;
+
+export const hibernateOperationReportSchema = z.object({
+  safeToShutdown: z.boolean(),
+  hibernateActive: z.boolean(),
+  scope: z.string(),
+  repoId: z.string().nullable().optional(),
+  reason: z.string(),
+  triggeredBy: z.string(),
+  completedAtUtc: z.string(),
+  pausedRepoCount: z.number(),
+  suspendedTaskCount: z.number(),
+  cancelledTestRunCount: z.number(),
+  drainedMergeCount: z.number(),
+  suspendedTasks: z.array(hibernateSuspendedTaskItemSchema),
+  pendingMerges: z.array(hibernatePendingMergeItemSchema),
+  manualStopRequired: z.array(hibernateManualStopItemSchema),
+  errors: z.array(z.string()),
+});
+
+export type HibernateOperationReport = z.infer<typeof hibernateOperationReportSchema>;
+
+export const resumeTaskResultItemSchema = z.object({
+  repoId: z.string(),
+  repoName: z.string(),
+  taskId: z.number(),
+  title: z.string(),
+  adapterName: z.string(),
+  sessionId: z.string().nullable().optional(),
+  mode: z.string(),
+  note: z.string().nullable().optional(),
+});
+
+export type ResumeTaskResultItem = z.infer<typeof resumeTaskResultItemSchema>;
+
+export const resumeOperationReportSchema = z.object({
+  scope: z.string(),
+  repoId: z.string().nullable().optional(),
+  reason: z.string(),
+  triggeredBy: z.string(),
+  completedAtUtc: z.string(),
+  resumedRepoCount: z.number(),
+  resumedInPlaceCount: z.number(),
+  resumedFreshSessionCount: z.number(),
+  deferredByConcurrencyCount: z.number(),
+  resumedTasks: z.array(resumeTaskResultItemSchema),
+  errors: z.array(z.string()),
+});
+
+export type ResumeOperationReport = z.infer<typeof resumeOperationReportSchema>;
+
+export const hibernateRepoStatusItemSchema = z.object({
+  repoId: z.string(),
+  repoName: z.string(),
+  vcsKind: z.string(),
+  hibernateActive: z.boolean(),
+  dispatchPaused: z.boolean(),
+  queuesPaused: z.boolean(),
+  userPausedTaskCount: z.number(),
+  runningTaskCount: z.number(),
+  activeMergeTaskId: z.number().nullable().optional(),
+  activeTestCount: z.number(),
+});
+
+export type HibernateRepoStatusItem = z.infer<typeof hibernateRepoStatusItemSchema>;
+
+export const hibernateStatusSnapshotSchema = z.object({
+  scope: z.string(),
+  hibernateActive: z.boolean(),
+  allReposHibernated: z.boolean(),
+  totalRepoCount: z.number(),
+  hibernatedRepoCount: z.number(),
+  userPausedTaskCount: z.number(),
+  runningTaskCount: z.number(),
+  activeMergeCount: z.number(),
+  activeTestCount: z.number(),
+  safeToShutdown: z.boolean(),
+  repositories: z.array(hibernateRepoStatusItemSchema),
+  lastSuspendReport: hibernateOperationReportSchema.nullable().optional(),
+  lastResumeReport: resumeOperationReportSchema.nullable().optional(),
+});
+
+export type HibernateStatusSnapshot = z.infer<typeof hibernateStatusSnapshotSchema>;
+
 export const getBoardSnapshotRpc = defineRpc({
   name: "board.snapshot",
   input: boardSnapshotInputSchema,
@@ -1009,6 +1136,7 @@ export const queryBoardDataRpc = defineRpc({
       "worktrees",
       "update_status",
       "system_status",
+      "hibernate_status",
       "workflows",
       "workflow-item",
       "workflow-validate",
@@ -1037,6 +1165,8 @@ export const queryBoardDataRpc = defineRpc({
     logKind: z.enum(["all", "server", "test"]).optional(),
     file: z.string().optional(),
     tailLines: z.number().optional(),
+    scope: z.enum(["all", "current"]).optional(),
+    repoId: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -1050,6 +1180,7 @@ export const queryBoardDataRpc = defineRpc({
     worktrees: z.array(orphanWorktreeSchema).optional(),
     updateStatus: updateStatusSchema.nullable().optional(),
     systemStatus: systemStatusSchema.nullable().optional(),
+    hibernateStatus: hibernateStatusSnapshotSchema.nullable().optional(),
     workflows: z.array(workflowSummarySchema).optional(),
     workflowItem: workflowItemSchema.nullable().optional(),
     workflowValidation: workflowValidateOutputSchema.nullable().optional(),
@@ -1123,8 +1254,12 @@ export const runBoardActionRpc = defineRpc({
       "update_dismiss_result",
       "system_restart",
       "system_shutdown",
+      "hibernate",
+      "resume",
     ]),
     repoId: z.string().optional(),
+    scope: z.enum(["all", "current"]).optional(),
+    drainMergeTimeoutSeconds: z.number().optional(),
     taskId: z.number().optional(),
     taskIds: z.array(z.number()).optional(),
     archived: z.boolean().optional(),
@@ -1186,5 +1321,7 @@ export const runBoardActionRpc = defineRpc({
     ok: z.boolean(),
     message: z.string(),
     updateStatus: updateStatusSchema.nullable().optional(),
+    hibernateReport: hibernateOperationReportSchema.nullable().optional(),
+    resumeReport: resumeOperationReportSchema.nullable().optional(),
   }),
 });

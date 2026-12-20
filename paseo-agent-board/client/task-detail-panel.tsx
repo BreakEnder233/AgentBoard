@@ -99,6 +99,9 @@ export function TaskDetailPanel({
   const isWorkflowApprovalWait = Boolean(
     task && task.status === "Waiting" && task.waitKind === "WorkflowApproval",
   );
+  const isUserPausedWait = Boolean(
+    task && task.status === "Waiting" && task.waitKind === "UserPaused",
+  );
 
   const wfRunQuery = useQuery({
     queryKey: ["agentboard", "workflowRun", task?.workflowRunId ?? ""],
@@ -273,7 +276,7 @@ export function TaskDetailPanel({
       latestExec?.stepKind === "Deliver" ||
       latestExec?.stepKind === "Approval" ||
       (task.status === "Running" && !task.managedSessionId && !task.sessionId));
-  const showStaleWarning = !isServerSideWorkflowStep && detail.isStaleSession;
+  const showStaleWarning = !isServerSideWorkflowStep && !isUserPausedWait && detail.isStaleSession;
   const canRequeue =
     !isServerSideWorkflowStep &&
     task.executionMode !== "ExternalSession" &&
@@ -298,6 +301,13 @@ export function TaskDetailPanel({
         <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#f59e0b18", borderWidth: 1, borderColor: "#f59e0b66" }}>
           <Text style={{ color: "#d97706", fontSize: 12 }}>
             📦 该工单已于 {formatShortTime(task.archivedAtUtc)} 归档，可点击下方「取消归档」恢复。
+          </Text>
+        </View>
+      ) : null}
+      {isUserPausedWait ? (
+        <View style={{ padding: 8, borderRadius: 6, backgroundColor: "#8b5cf618", borderWidth: 1, borderColor: "#8b5cf666" }}>
+          <Text style={{ color: "#8b5cf6", fontSize: 12 }}>
+            💤 工单已休眠（工作区与进度已保留）{task.waitReason ? `：${task.waitReason}` : ""}。点击顶栏「恢复全部」后将自动续跑。
           </Text>
         </View>
       ) : null}
@@ -464,7 +474,7 @@ export function TaskDetailPanel({
             onPress={() => onAction({ action: "approve-plan", taskId: task.id, launchNewSession: true }, invalidateDetail)}
           />
         ) : null}
-        {task.status === "Waiting" && !isWorkflowApprovalWait ? (
+        {task.status === "Waiting" && !isWorkflowApprovalWait && !isUserPausedWait ? (
           <BoardButton
             label="⚡ 强制唤醒"
             variant="warn"

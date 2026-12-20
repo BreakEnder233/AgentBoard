@@ -11,6 +11,12 @@ import type {
   BoardSnapshotOutput,
   BoardTag,
   BoardTask,
+  HibernateManualStopItem,
+  HibernateOperationReport,
+  HibernatePendingMergeItem,
+  HibernateRepoStatusItem,
+  HibernateStatusSnapshot,
+  HibernateSuspendedTaskItem,
   MergeQueueEntry,
   MergeQueueSnapshot,
   OrphanWorktree,
@@ -18,6 +24,8 @@ import type {
   PerformancePlanSnapshot,
   PerformancePreset,
   PerformanceScheduleRule,
+  ResumeOperationReport,
+  ResumeTaskResultItem,
   ScheduledTask,
   SubtaskProgress,
   SystemStatus,
@@ -482,6 +490,7 @@ function parsePerformancePlan(raw: unknown): PerformancePlanSnapshot | null {
       name: asString(p.name),
       description: asString(p.description),
       dispatchPaused: asNullableBoolean(p.dispatchPaused),
+      suspendActiveSessions: asNullableBoolean(p.suspendActiveSessions),
       maxCpuPerformancePercent: asNullableNumber(p.maxCpuPerformancePercent),
       testMaxCpuCores: asNullableNumber(p.testMaxCpuCores),
       maxConcurrency: asNullableNumber(p.maxConcurrency),
@@ -910,6 +919,141 @@ function parseSystemStatus(raw: unknown): SystemStatus | null {
   };
 }
 
+function parseHibernateReport(raw: unknown): HibernateOperationReport | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const suspendedTasks: HibernateSuspendedTaskItem[] = (Array.isArray(obj.suspendedTasks) ? obj.suspendedTasks : [])
+    .map(asRecord)
+    .filter((x): x is Record<string, unknown> => x !== null)
+    .map((item) => ({
+      repoId: asString(item.repoId),
+      repoName: asString(item.repoName),
+      taskId: asNumber(item.taskId, 0),
+      title: asString(item.title),
+      adapterName: asString(item.adapterName),
+      sessionId: asNullableString(item.sessionId),
+      previousStatus: asString(item.previousStatus),
+      executionMode: asString(item.executionMode),
+      vcsKind: asString(item.vcsKind),
+      worktreePath: asNullableString(item.worktreePath),
+      branchName: asNullableString(item.branchName),
+      sessionInterrupted: asBoolean(item.sessionInterrupted, false),
+      manualStopRequired: asBoolean(item.manualStopRequired, false),
+      note: asNullableString(item.note),
+    }));
+
+  const pendingMerges: HibernatePendingMergeItem[] = (Array.isArray(obj.pendingMerges) ? obj.pendingMerges : [])
+    .map(asRecord)
+    .filter((x): x is Record<string, unknown> => x !== null)
+    .map((item) => ({
+      repoId: asString(item.repoId),
+      repoName: asString(item.repoName),
+      taskId: asNumber(item.taskId, 0),
+      title: asNullableString(item.title),
+      message: asString(item.message),
+    }));
+
+  const manualStopRequired: HibernateManualStopItem[] = (Array.isArray(obj.manualStopRequired) ? obj.manualStopRequired : [])
+    .map(asRecord)
+    .filter((x): x is Record<string, unknown> => x !== null)
+    .map((item) => ({
+      repoId: asString(item.repoId),
+      repoName: asString(item.repoName),
+      taskId: asNumber(item.taskId, 0),
+      title: asString(item.title),
+      adapterName: asString(item.adapterName),
+      sessionId: asString(item.sessionId),
+      sessionOpenHint: asNullableString(item.sessionOpenHint),
+      reason: asString(item.reason),
+    }));
+
+  return {
+    safeToShutdown: asBoolean(obj.safeToShutdown, false),
+    hibernateActive: asBoolean(obj.hibernateActive, false),
+    scope: asString(obj.scope, "all"),
+    repoId: asNullableString(obj.repoId),
+    reason: asString(obj.reason),
+    triggeredBy: asString(obj.triggeredBy),
+    completedAtUtc: asString(obj.completedAtUtc),
+    pausedRepoCount: asNumber(obj.pausedRepoCount, 0),
+    suspendedTaskCount: asNumber(obj.suspendedTaskCount, 0),
+    cancelledTestRunCount: asNumber(obj.cancelledTestRunCount, 0),
+    drainedMergeCount: asNumber(obj.drainedMergeCount, 0),
+    suspendedTasks,
+    pendingMerges,
+    manualStopRequired,
+    errors: asStringArray(obj.errors),
+  };
+}
+
+function parseResumeReport(raw: unknown): ResumeOperationReport | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const resumedTasks: ResumeTaskResultItem[] = (Array.isArray(obj.resumedTasks) ? obj.resumedTasks : [])
+    .map(asRecord)
+    .filter((x): x is Record<string, unknown> => x !== null)
+    .map((item) => ({
+      repoId: asString(item.repoId),
+      repoName: asString(item.repoName),
+      taskId: asNumber(item.taskId, 0),
+      title: asString(item.title),
+      adapterName: asString(item.adapterName),
+      sessionId: asNullableString(item.sessionId),
+      mode: asString(item.mode),
+      note: asNullableString(item.note),
+    }));
+
+  return {
+    scope: asString(obj.scope, "all"),
+    repoId: asNullableString(obj.repoId),
+    reason: asString(obj.reason),
+    triggeredBy: asString(obj.triggeredBy),
+    completedAtUtc: asString(obj.completedAtUtc),
+    resumedRepoCount: asNumber(obj.resumedRepoCount, 0),
+    resumedInPlaceCount: asNumber(obj.resumedInPlaceCount, 0),
+    resumedFreshSessionCount: asNumber(obj.resumedFreshSessionCount, 0),
+    deferredByConcurrencyCount: asNumber(obj.deferredByConcurrencyCount, 0),
+    resumedTasks,
+    errors: asStringArray(obj.errors),
+  };
+}
+
+function parseHibernateStatus(raw: unknown): HibernateStatusSnapshot | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const repositories: HibernateRepoStatusItem[] = (Array.isArray(obj.repositories) ? obj.repositories : [])
+    .map(asRecord)
+    .filter((x): x is Record<string, unknown> => x !== null)
+    .map((r) => ({
+      repoId: asString(r.repoId),
+      repoName: asString(r.repoName),
+      vcsKind: asString(r.vcsKind),
+      hibernateActive: asBoolean(r.hibernateActive, false),
+      dispatchPaused: asBoolean(r.dispatchPaused, false),
+      queuesPaused: asBoolean(r.queuesPaused, false),
+      userPausedTaskCount: asNumber(r.userPausedTaskCount, 0),
+      runningTaskCount: asNumber(r.runningTaskCount, 0),
+      activeMergeTaskId: asNullableNumber(r.activeMergeTaskId),
+      activeTestCount: asNumber(r.activeTestCount, 0),
+    }));
+
+  return {
+    scope: asString(obj.scope, "all"),
+    hibernateActive: asBoolean(obj.hibernateActive, false),
+    allReposHibernated: asBoolean(obj.allReposHibernated, false),
+    totalRepoCount: asNumber(obj.totalRepoCount, 0),
+    hibernatedRepoCount: asNumber(obj.hibernatedRepoCount, 0),
+    userPausedTaskCount: asNumber(obj.userPausedTaskCount, 0),
+    runningTaskCount: asNumber(obj.runningTaskCount, 0),
+    activeMergeCount: asNumber(obj.activeMergeCount, 0),
+    activeTestCount: asNumber(obj.activeTestCount, 0),
+    safeToShutdown: asBoolean(obj.safeToShutdown, false),
+    repositories,
+    lastSuspendReport: parseHibernateReport(obj.lastSuspendReport),
+    lastResumeReport: parseResumeReport(obj.lastResumeReport),
+  };
+}
+
 function parseUpdateStatus(raw: unknown): UpdateStatus | null {
   const obj = asRecord(raw);
   if (!obj) return null;
@@ -1066,6 +1210,8 @@ export async function getBoardSnapshot(input: BoardSnapshotInput = {}): Promise<
       totalLogicalProcessors: asNumber(snapshot.totalLogicalProcessors, 16),
       dispatchPaused: asBoolean(snapshot.dispatchPaused, false),
       queuesPaused: asBoolean(snapshot.queuesPaused, false),
+      hibernateActive: asBoolean(snapshot.hibernateActive, false),
+      userPausedTaskCount: asNumber(snapshot.userPausedTaskCount, 0),
       activeTotalTaskCount: asNumber(snapshot.activeTotalTaskCount, tasks.filter((t) => !t.isArchived).length),
       archivedTaskCount: asNumber(snapshot.archivedTaskCount, 0),
       activeMergeTaskId: asNullableNumber(snapshot.activeMergeTaskId) ?? mergeQueue?.active?.taskId ?? null,
@@ -1509,6 +1655,19 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         return { ok: true, error: null, systemStatus };
       }
 
+      case "hibernate_status": {
+        const qs = toQueryString({
+          scope: input.scope ?? "all",
+          repoId: input.repoId,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/system/hibernate-status${qs}`, { method: "GET" }, 6000);
+        if (!res.ok) return { ok: false, error: `获取休眠状态失败（HTTP ${res.status}）` };
+        const raw = await res.json();
+        const hibernateStatus = parseHibernateStatus(raw);
+        if (!hibernateStatus) return { ok: false, error: "休眠状态返回格式异常" };
+        return { ok: true, error: null, hibernateStatus };
+      }
+
       case "workflows": {
         const qs = toQueryString({
           kind: input.workflowKind,
@@ -1830,6 +1989,35 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         method = "POST";
         body = "{}";
         defaultOkMessage = "已发送关闭指令，AgentBoard 服务即将停止。";
+        break;
+      }
+
+      case "hibernate": {
+        url = `${serverUrl}/api/system/hibernate`;
+        method = "POST";
+        body = JSON.stringify({
+          scope: input.scope ?? "all",
+          repoId: input.repoId,
+          reason: input.reason ?? "用户通过 Paseo 看板触发一键休眠",
+          triggeredBy: "paseo_ui",
+          drainMergeTimeoutSeconds: input.drainMergeTimeoutSeconds ?? 15,
+        });
+        timeoutMs = 30000;
+        defaultOkMessage = "已执行全局一键休眠。";
+        break;
+      }
+
+      case "resume": {
+        url = `${serverUrl}/api/system/resume`;
+        method = "POST";
+        body = JSON.stringify({
+          scope: input.scope ?? "all",
+          repoId: input.repoId,
+          reason: input.reason ?? "用户通过 Paseo 看板触发一键恢复",
+          triggeredBy: "paseo_ui",
+        });
+        timeoutMs = 30000;
+        defaultOkMessage = "已恢复全部已休眠会话。";
         break;
       }
 
@@ -2365,6 +2553,42 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
       return { ok: true, message: msg, updateStatus };
     }
 
+    if (input.action === "hibernate") {
+      const hibernateReport = parseHibernateReport(parsed);
+      if (hibernateReport) {
+        const manualCount = hibernateReport.manualStopRequired.length;
+        const mergeCount = hibernateReport.pendingMerges.length;
+        const warnParts: string[] = [];
+        if (manualCount > 0) warnParts.push(`${manualCount} 个会话需手动停止`);
+        if (mergeCount > 0) warnParts.push(`${mergeCount} 个在途合并尚未结束`);
+        const suffix = hibernateReport.safeToShutdown
+          ? "当前可安全关机。"
+          : `暂不可直接关机（${warnParts.join("、") || "请刷新确认"}）。`;
+        return {
+          ok: true,
+          message: `💤 已休眠 ${hibernateReport.pausedRepoCount} 个仓库，挂起 ${hibernateReport.suspendedTaskCount} 个会话。${suffix}`,
+          hibernateReport,
+        };
+      }
+    }
+
+    if (input.action === "resume") {
+      const resumeReport = parseResumeReport(parsed);
+      if (resumeReport) {
+        const parts: string[] = [];
+        if (resumeReport.resumedInPlaceCount > 0) parts.push(`原地续跑 ${resumeReport.resumedInPlaceCount}`);
+        if (resumeReport.resumedFreshSessionCount > 0) parts.push(`新会话续跑 ${resumeReport.resumedFreshSessionCount}`);
+        if (resumeReport.deferredByConcurrencyCount > 0) parts.push(`并发延后 ${resumeReport.deferredByConcurrencyCount}`);
+        const detail = parts.length > 0 ? `（${parts.join("、")}）` : "";
+        const errSuffix = resumeReport.errors.length > 0 ? `，另有 ${resumeReport.errors.length} 项异常` : "";
+        return {
+          ok: resumeReport.errors.length === 0,
+          message: `▶ 已恢复 ${resumeReport.resumedRepoCount} 个仓库${detail}${errSuffix}。`,
+          resumeReport,
+        };
+      }
+    }
+
     if (parsed && typeof parsed.message === "string" && parsed.message.trim().length > 0) {
       return { ok: true, message: parsed.message };
     }
@@ -2418,6 +2642,8 @@ function buildOfflineSnapshot(serverUrl: string, error: string): BoardSnapshotOu
     totalLogicalProcessors: 0,
     dispatchPaused: false,
     queuesPaused: false,
+    hibernateActive: false,
+    userPausedTaskCount: 0,
     activeTotalTaskCount: 0,
     archivedTaskCount: 0,
     activeMergeTaskId: null,

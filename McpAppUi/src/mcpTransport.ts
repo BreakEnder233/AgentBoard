@@ -16,6 +16,9 @@ import type {
   FastForwardMainResult,
   FileSystemBrowseResult,
   HarnessProbeResult,
+  HibernateActionOptions,
+  HibernateOperationReport,
+  HibernateStatusSnapshot,
   OpenTaskFolderResult,
   OrphanWorktreeInfo,
   PerformancePlanEventRecord,
@@ -23,6 +26,7 @@ import type {
   PerformancePreset,
   PerformanceScheduleRule,
   RepositoriesListResponse,
+  ResumeOperationReport,
   ScheduledTaskItem,
   ScheduleTriggerResult,
   SmartTestAutoDraftResult,
@@ -841,6 +845,33 @@ export class McpBoardTransport implements BoardTransport {
 
   shutdownSystem(): Promise<SystemControlResult> {
     return this.callTool<SystemControlResult>('board_manage_system', { action: 'shutdown' });
+  }
+
+  getHibernateStatus(options?: { scope?: 'all' | 'current'; repoId?: string }): Promise<HibernateStatusSnapshot> {
+    return this.callTool<HibernateStatusSnapshot>('board_manage_system', {
+      action: 'hibernate_status',
+      scope: options?.scope || 'all',
+      repoId: options?.repoId || undefined
+    });
+  }
+
+  hibernateAll(options?: HibernateActionOptions): Promise<HibernateOperationReport> {
+    return this.callTool<HibernateOperationReport>('board_manage_system', {
+      action: 'hibernate_all',
+      scope: options?.scope || 'all',
+      repoId: options?.repoId || undefined,
+      reason: options?.reason || undefined,
+      drainMergeTimeoutSeconds: options?.drainMergeTimeoutSeconds
+    });
+  }
+
+  resumeAll(options?: HibernateActionOptions): Promise<ResumeOperationReport> {
+    return this.callTool<ResumeOperationReport>('board_manage_system', {
+      action: 'resume_all',
+      scope: options?.scope || 'all',
+      repoId: options?.repoId || undefined,
+      reason: options?.reason || undefined
+    });
   }
 
   getTestProfiler(top = 15, _recentRuns = 15): Promise<TestProfilerRadarReport> {

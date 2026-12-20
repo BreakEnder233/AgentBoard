@@ -54,6 +54,11 @@ export function renderPresetActionChips(preset: PerformancePreset): string {
   } else if (preset.dispatchPaused === false) {
     chips.push('<span class="tag tag-ok">▶ 恢复派发</span>');
   }
+  if (preset.suspendActiveSessions === true) {
+    chips.push('<span class="tag tag-paused">💤 连带休眠会话</span>');
+  } else if (preset.suspendActiveSessions === false) {
+    chips.push('<span class="tag tag-ok">▶ 恢复休眠会话</span>');
+  }
   if (preset.maxCpuPerformancePercent !== null && preset.maxCpuPerformancePercent !== undefined) {
     chips.push(`<span class="tag">CPU ${preset.maxCpuPerformancePercent}%</span>`);
   }
@@ -169,6 +174,11 @@ export function renderPerformancePlanModal(
     : editingPreset?.dispatchPaused === false
       ? 'resume'
       : 'keep';
+  const presetSessionVal = editingPreset?.suspendActiveSessions === true
+    ? 'suspend'
+    : editingPreset?.suspendActiveSessions === false
+      ? 'resume'
+      : 'keep';
 
   const presetFormHtml = presetFormOpen ? `
     <form id="perfPresetForm" style="margin-top:10px;padding:12px;border:1px solid var(--accent);border-radius:8px;background:var(--surface-2);">
@@ -187,6 +197,14 @@ export function renderPerformancePlanModal(
             <option value="keep" ${presetDispatchVal === 'keep' ? 'selected' : ''}>保持当前状态不变</option>
             <option value="pause" ${presetDispatchVal === 'pause' ? 'selected' : ''}>⏸ 停止自动派发工单</option>
             <option value="resume" ${presetDispatchVal === 'resume' ? 'selected' : ''}>▶ 恢复自动派发工单</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>运行中会话联动</span>
+          <select id="perfPresetSessions">
+            <option value="keep" ${presetSessionVal === 'keep' ? 'selected' : ''}>保持不变（不操作现有会话）</option>
+            <option value="suspend" ${presetSessionVal === 'suspend' ? 'selected' : ''}>💤 连带休眠全部运行中会话</option>
+            <option value="resume" ${presetSessionVal === 'resume' ? 'selected' : ''}>▶ 自动恢复休眠中的会话</option>
           </select>
         </label>
       </div>
@@ -375,6 +393,7 @@ export function renderPerformancePlanModal(
       const name = (body.querySelector<HTMLInputElement>('#perfPresetName')?.value || '').trim();
       const description = (body.querySelector<HTMLInputElement>('#perfPresetDesc')?.value || '').trim();
       const dispatchVal = body.querySelector<HTMLSelectElement>('#perfPresetDispatch')?.value || 'keep';
+      const sessionsVal = body.querySelector<HTMLSelectElement>('#perfPresetSessions')?.value || 'keep';
       const cpuRaw = (body.querySelector<HTMLInputElement>('#perfPresetCpu')?.value || '').trim();
       const coresRaw = (body.querySelector<HTMLInputElement>('#perfPresetCores')?.value || '').trim();
       const concRaw = (body.querySelector<HTMLInputElement>('#perfPresetConc')?.value || '').trim();
@@ -385,6 +404,7 @@ export function renderPerformancePlanModal(
         name,
         description,
         dispatchPaused: dispatchVal === 'pause' ? true : dispatchVal === 'resume' ? false : null,
+        suspendActiveSessions: sessionsVal === 'suspend' ? true : sessionsVal === 'resume' ? false : null,
         maxCpuPerformancePercent: cpuRaw !== '' ? Number(cpuRaw) : null,
         testMaxCpuCores: coresRaw !== '' ? Number(coresRaw) : null,
         maxConcurrency: concRaw !== '' ? Number(concRaw) : null,
