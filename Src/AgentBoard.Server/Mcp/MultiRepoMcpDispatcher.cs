@@ -1067,6 +1067,7 @@ public sealed class MultiRepoMcpDispatcher
         string action = (McpJsonArgReader.GetString(args, "action") ?? "list").Trim().ToLowerInvariant();
         string? scope = McpJsonArgReader.GetString(args, "scope")?.Trim().ToLowerInvariant();
         string? layer = McpJsonArgReader.GetString(args, "layer")?.Trim().ToLowerInvariant();
+        string? carrier = McpJsonArgReader.GetString(args, "carrier")?.Trim().ToLowerInvariant();
         string? workflowId = McpJsonArgReader.GetString(args, "workflowId")?.Trim();
         string? runId = McpJsonArgReader.GetString(args, "runId")?.Trim();
         long? taskId = McpJsonArgReader.GetLong(args, "taskId");
@@ -1081,9 +1082,20 @@ public sealed class MultiRepoMcpDispatcher
             return true;
         }
 
-        if (action is "save" or "delete" &&
-            !string.IsNullOrWhiteSpace(workflowId) &&
+        if (carrier is "task_bound" or "taskbound")
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(workflowId) &&
             workflowId.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // analytics 省略 carrier 或传 "all" 时会读取当前激活仓库的 task_bound 运行记录，未登记 cwd 下必须拦截防跨仓漂移。
+        if (action == "analytics" &&
+            (string.IsNullOrWhiteSpace(carrier) || carrier == "all"))
         {
             return true;
         }
@@ -1108,6 +1120,13 @@ public sealed class MultiRepoMcpDispatcher
 
         string? runId = McpJsonArgReader.GetString(args, "runId")?.Trim();
         if (!string.IsNullOrWhiteSpace(runId) && runId.StartsWith("wft_", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string? workflowId = McpJsonArgReader.GetString(args, "workflowId")?.Trim();
+        if (!string.IsNullOrWhiteSpace(workflowId) &&
+            workflowId.StartsWith("repo:", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }

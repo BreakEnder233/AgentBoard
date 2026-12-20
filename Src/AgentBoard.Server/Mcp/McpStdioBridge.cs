@@ -27,6 +27,10 @@ public sealed class McpBridgeSessionState
     private int _clientSupportsRoots;
     private int _rootsDiscoveryAttempted;
     private int _rootsDiscoveryInFlight;
+    private int _rootsRefreshPending;
+    private long _rootsRequestSeq;
+    private long _latestAppliedRootsSeq;
+    private readonly object _rootsSync = new();
     private int _replayCount;
 
     public string? CachedInitializeRequestJson => Volatile.Read(ref _cachedInitializeRequestJson);
@@ -78,16 +82,43 @@ public sealed class McpBridgeSessionState
         Volatile.Write(ref _rootsDiscoveryInFlight, 0);
     }
 
+    public void RequestRootsRefreshPending()
+    {
+        Volatile.Write(ref _rootsRefreshPending, 1);
+    }
+
+    public bool TryConsumeRootsRefreshPending()
+    {
+        return Interlocked.Exchange(ref _rootsRefreshPending, 0) == 1;
+    }
+
+    public long NextRootsRequestSeq()
+    {
+        return Interlocked.Increment(ref _rootsRequestSeq);
+    }
+
     public void SetPendingRootsDiscoveryTask(Task? task)
     {
         Volatile.Write(ref _pendingRootsDiscoveryTask, task);
     }
 
-    public void SetResolvedRootCwd(string? rootCwd)
+    public void SetResolvedRootCwd(string? rootCwd, long requestSeq = long.MaxValue)
     {
-        if (!string.IsNullOrWhiteSpace(rootCwd))
+        if (string.IsNullOrWhiteSpace(rootCwd))
         {
-            Volatile.Write(ref _resolvedRootCwd, rootCwd.Trim());
+            return;
+        }
+
+        string trimmed = rootCwd.Trim();
+        lock (_rootsSync)
+        {
+            if (requestSeq < _latestAppliedRootsSeq)
+            {
+                return;
+            }
+
+            _latestAppliedRootsSeq = requestSeq;
+            Volatile.Write(ref _resolvedRootCwd, trimmed);
         }
     }
 
@@ -560,7 +591,15 @@ public static class McpStdioBridge
     {
         if (!sessionState.TryEnterRootsDiscoveryInFlight())
         {
-            return;
+            // 若上一轮 roots/list 正在进行中，记下待刷新标志，待本轮结束后自动补发一轮，杜绝丢通知竞态。
+            sessionState.RequestRootsRefreshPending();
+            if (!sessionState.TryEnterRootsDiscoveryInFlight())
+            {
+                return;
+            }
+
+            // 刚好在 RequestRootsRefreshPending 之后抢到锁，消耗掉刚才的待刷新标记避免冗余双发。
+            sessionState.TryConsumeRootsRefreshPending();
         }
 
         Task discoveryTask = DiscoverPrimaryRootAsync(
@@ -656,50 +695,65 @@ public static class McpStdioBridge
         McpBridgeSessionState sessionState,
         CancellationToken cancellationToken)
     {
-        string requestId = $"{ROOTS_REQUEST_ID_PREFIX}{Guid.NewGuid():N}";
-        TaskCompletionSource<JsonElement> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        pendingClientRequests[requestId] = tcs;
-
         try
         {
-            string rootsRequestJson = JsonSerializer.Serialize(new
+            while (!cancellationToken.IsCancellationRequested)
             {
-                jsonrpc = "2.0",
-                id = requestId,
-                method = "roots/list",
-                @params = new { }
-            });
+                long seq = sessionState.NextRootsRequestSeq();
+                string requestId = $"{ROOTS_REQUEST_ID_PREFIX}{seq}-{Guid.NewGuid():N}";
+                TaskCompletionSource<JsonElement> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                pendingClientRequests[requestId] = tcs;
 
-            await stdoutLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                await stdout.WriteLineAsync(rootsRequestJson.AsMemory(), cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                stdoutLock.Release();
-            }
+                try
+                {
+                    string rootsRequestJson = JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0",
+                        id = requestId,
+                        method = "roots/list",
+                        @params = new { }
+                    });
 
-            TimeSpan timeout = sessionState.RootsRequestTimeout > TimeSpan.Zero
-                ? sessionState.RootsRequestTimeout
-                : McpBridgeSessionState.DefaultRootsRequestTimeout;
-            using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(timeout);
+                    await stdoutLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await stdout.WriteLineAsync(rootsRequestJson.AsMemory(), cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        stdoutLock.Release();
+                    }
 
-            JsonElement responseRoot = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-            string? firstFileRoot = TryExtractFirstFileRootPath(responseRoot);
-            if (!string.IsNullOrWhiteSpace(firstFileRoot))
-            {
-                sessionState.SetResolvedRootCwd(firstFileRoot);
+                    TimeSpan timeout = sessionState.RootsRequestTimeout > TimeSpan.Zero
+                        ? sessionState.RootsRequestTimeout
+                        : McpBridgeSessionState.DefaultRootsRequestTimeout;
+                    using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeoutCts.CancelAfter(timeout);
+
+                    JsonElement responseRoot = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    string? firstFileRoot = TryExtractFirstFileRootPath(responseRoot);
+                    if (!string.IsNullOrWhiteSpace(firstFileRoot))
+                    {
+                        sessionState.SetResolvedRootCwd(firstFileRoot, seq);
+                    }
+                }
+                catch
+                {
+                    // 客户端不支持、超时或返回错误时静默回退 Directory.GetCurrentDirectory()。
+                }
+                finally
+                {
+                    pendingClientRequests.TryRemove(requestId, out _);
+                }
+
+                if (!sessionState.TryConsumeRootsRefreshPending())
+                {
+                    break;
+                }
             }
-        }
-        catch
-        {
-            // 客户端不支持、超时或返回错误时静默回退 Directory.GetCurrentDirectory()。
         }
         finally
         {
-            pendingClientRequests.TryRemove(requestId, out _);
             sessionState.ExitRootsDiscoveryInFlight();
         }
     }
@@ -806,9 +860,9 @@ public static class McpStdioBridge
         {
             string localPath;
             if (!string.IsNullOrWhiteSpace(parsed.Host) &&
-                (parsed.IsLoopback || string.Equals(parsed.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+                string.Equals(parsed.Host, "localhost", StringComparison.OrdinalIgnoreCase))
             {
-                // RFC 8089: file://localhost/D:/Repo 表示本机路径，不能解析为 UNC \\localhost\D:\Repo。
+                // RFC 8089: 仅空 host 或 localhost 表示本机路径，不把 file://localhost/D:/Repo 解析为 UNC，同时保留 127.0.0.1 UNC 语义。
                 localPath = Uri.UnescapeDataString(parsed.AbsolutePath);
             }
             else
@@ -866,13 +920,13 @@ public static class McpStdioBridge
                 return true;
             }
 
-            // 超时后迟到的 roots/list 响应绝不转发给后端 /mcp，直接吸收并刷新 root cwd。
+            // 超时后迟到的 roots/list 响应绝不转发给后端 /mcp，按单调序号拒绝旧响应覆盖新目录。
             if (idKey.StartsWith(ROOTS_REQUEST_ID_PREFIX, StringComparison.Ordinal))
             {
                 string? lateRoot = TryExtractFirstFileRootPath(root);
-                if (!string.IsNullOrWhiteSpace(lateRoot))
+                if (!string.IsNullOrWhiteSpace(lateRoot) && TryParseRootsRequestSeq(idKey, out long lateSeq))
                 {
-                    sessionState.SetResolvedRootCwd(lateRoot);
+                    sessionState.SetResolvedRootCwd(lateRoot, lateSeq);
                 }
 
                 return true;
@@ -884,6 +938,24 @@ public static class McpStdioBridge
         {
             return false;
         }
+    }
+
+    private static bool TryParseRootsRequestSeq(string requestId, out long seq)
+    {
+        seq = 0;
+        if (!requestId.StartsWith(ROOTS_REQUEST_ID_PREFIX, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string rest = requestId[ROOTS_REQUEST_ID_PREFIX.Length..];
+        int dashIdx = rest.IndexOf('-');
+        if (dashIdx <= 0)
+        {
+            return false;
+        }
+
+        return long.TryParse(rest[..dashIdx], NumberStyles.None, CultureInfo.InvariantCulture, out seq);
     }
 
     private static string? TryReadSessionIdHeader(HttpResponseMessage response)

@@ -494,6 +494,12 @@ public sealed class IndependentDiffReviewService
                     baselineUnavailable = true;
                     baselineUnavailableFiles.Add(entry.RelativePath);
                 }
+
+                if (!baselineUnavailable && baselineBytes is null && candidate.Files.Count > 0)
+                {
+                    baselineUnavailable = true;
+                    baselineUnavailableFiles.Add(entry.RelativePath);
+                }
             }
             byte[]? candidateBytes = entry.ChangeKind == VcsFileChangeKind.Deleted
                 ? null

@@ -1,10 +1,12 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Tests;
@@ -301,7 +303,7 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
             Assert.True(new FileInfo(fullRefPath).Length > 200, $"专题参考文件内容过空：{fullRefPath}");
         }
 
-        // Install.ps1 与 InstallRelease.ps1 都必须同步复制 references/ 目录至 $UserHome，且 Eager 兜底工具数收紧为 20 个
+        // Install.ps1 与 InstallRelease.ps1 都必须同步复制 references/ 目录至 $UserHome，且 Eager 兜底工具集合与 McpToolCatalog 严格一致（20 个）
         string installScript = File.ReadAllText(installScriptPath, Encoding.UTF8);
         Assert.Contains("plugin\\skills\\agent-board\\references", installScript);
         Assert.Contains("Join-Path $UserHome 'references'", installScript);
@@ -311,9 +313,24 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         string installReleaseScript = File.ReadAllText(installReleaseScriptPath, Encoding.UTF8);
         Assert.Contains("plugin\\skills\\agent-board\\references", installReleaseScript);
         Assert.Contains("Join-Path $UserHome 'references'", installReleaseScript);
-        Assert.Contains("'board_workflow_run'", installReleaseScript);
-        Assert.DoesNotContain("'board_manage_adapter'", installReleaseScript);
-        Assert.DoesNotContain("'board_manage_repositories'", installReleaseScript);
+
+        HashSet<string> expectedEager = new(McpToolCatalog.GetEagerModelVisibleToolNames(), StringComparer.Ordinal);
+        HashSet<string> installEager = ExtractPowerShellFallbackEagerTools(installScript);
+        HashSet<string> releaseEager = ExtractPowerShellFallbackEagerTools(installReleaseScript);
+        Assert.True(expectedEager.SetEquals(installEager), $"Install.ps1 兜底 Eager 工具集合漂移：{string.Join(",", installEager)}");
+        Assert.True(expectedEager.SetEquals(releaseEager), $"InstallRelease.ps1 兜底 Eager 工具集合漂移：{string.Join(",", releaseEager)}");
+    }
+
+    private static HashSet<string> ExtractPowerShellFallbackEagerTools(string scriptContent)
+    {
+        Match block = Regex.Match(
+            scriptContent,
+            @"function\s+Get-AntigravityEagerMcpTools[\s\S]*?if\s*\(\$toolNames\.Count\s*-eq\s*0\)[\s\S]*?\$toolNames\s*=\s*@\(([\s\S]*?)\)",
+            RegexOptions.CultureInvariant);
+        Assert.True(block.Success, "未在安装脚本中找到 Get-AntigravityEagerMcpTools 兜底工具数组");
+        return Regex.Matches(block.Groups[1].Value, @"'([^']+)'")
+            .Select(m => m.Groups[1].Value)
+            .ToHashSet(StringComparer.Ordinal);
     }
 
     // 行为: Audit-R1 非Git父单复审不输出git diff且ReviewPolicy=None不误打印自动内联自审

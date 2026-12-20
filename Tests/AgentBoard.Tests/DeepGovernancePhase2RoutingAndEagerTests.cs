@@ -766,17 +766,10 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         string? firstRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5));
         string firstRootsId = JsonDocument.Parse(firstRootsReq!).RootElement.GetProperty("id").GetString()!;
 
-        // 故意等超时后再回复迟到响应
+        // 故意等超时后再经 notifications/roots/list_changed 刷新为 refreshedWorkspace，随后再发送第一轮的乱序迟到响应 lateWorkspace，
+        // 验证：1) 迟到响应绝不转发给后端 /mcp；2) 乱序旧响应绝不回滚覆盖已应用的新目录 refreshedWorkspace。
         await Task.Delay(180);
-        int countBeforeLate = captured.Count;
-        await stdio.ClientWriteLineAsync(JsonSerializer.Serialize(new
-        {
-            jsonrpc = "2.0",
-            id = firstRootsId,
-            result = new { roots = new[] { new { uri = new Uri(lateWorkspace).AbsoluteUri } } }
-        }));
-
-        // 触发 notifications/roots/list_changed 刷新到新目录
+        int countBeforeRefresh = captured.Count;
         await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}""");
         string? secondRootsReq = await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5));
         Assert.Contains("roots/list", secondRootsReq!, StringComparison.Ordinal);
@@ -788,16 +781,24 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             result = new { roots = new[] { new { uri = new Uri(refreshedWorkspace).AbsoluteUri } } }
         }));
 
+        // 第一轮更早序号的迟到响应在第二轮生效后才抵达 -> 必须被吸收且不得覆盖 refreshedWorkspace
+        await stdio.ClientWriteLineAsync(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = firstRootsId,
+            result = new { roots = new[] { new { uri = new Uri(lateWorkspace).AbsoluteUri } } }
+        }));
+
         await stdio.ClientWriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");
         Assert.NotNull(await stdio.ClientReadLineAsync(TimeSpan.FromSeconds(5)));
 
         stdio.CompleteClientInput();
         await loop;
 
-        // 迟到响应绝未触发后端 /mcp 错误回写，且最终刷新到 refreshedWorkspace
+        // 迟到响应绝未触发后端 /mcp 错误回写，且新目录 refreshedWorkspace 未被旧迟到响应覆盖
         Assert.Equal(Path.GetFullPath(refreshedWorkspace), Path.GetFullPath(bridgeState.ResolvedRootCwd!));
         Assert.Equal(Path.GetFullPath(refreshedWorkspace), Path.GetFullPath(captured.Last().CwdHeader!));
-        Assert.True(captured.Count <= countBeforeLate + 2);
+        Assert.True(captured.Count <= countBeforeRefresh + 2);
     }
 
     // 行为: Audit-R1 未登记cwd拦截仓库级workflow/model写操作、相对cwd不按服务端目录误匹配、顶层AutoImplement不启用worker且阻塞自检拒绝Passed
@@ -813,13 +814,17 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         manager.InitializeFromStartup(explicitRepoPath: null);
         await manager.AddOrCreateRepositoryAsync(repoAPath, name: "R1RepoA", createDirectory: true, initializeGit: true, activate: true);
 
-        // 1) 未登记 cwd 下仓库级 workflow / workflow_run / list_models 写查操作必须报 UNREGISTERED_WORKSPACE_REPO
+        // 1) 未登记 cwd 下所有显式仓库级 workflow / workflow_run / list_models 操作均必须报 UNREGISTERED_WORKSPACE_REPO
         McpRequestContext unregCtx = new(RepoId: null, AdapterSessionId: null, ClientCwd: unregisteredPath, ToolProfile: null);
         string[] blockedCalls =
         [
             """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_list_models","arguments":{"action":"save","adapterName":"paseo","modelId":"m1","displayName":"M1"}}}""",
             """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"save","scope":"repo","workflowId":"repo:bad","yamlContent":"id: bad"}}}""",
-            """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_workflow_run","arguments":{"action":"status","carrier":"task_bound"}}}"""
+            """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_workflow_run","arguments":{"action":"status","carrier":"task_bound"}}}""",
+            """{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"board_workflow_run","arguments":{"action":"start","workflowId":"repo:foo"}}}""",
+            """{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"get","workflowId":"repo:foo"}}}""",
+            """{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"simulate","carrier":"task_bound","workflowId":"builtin:feature"}}}""",
+            """{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"analytics"}}}"""
         ];
         foreach (string req in blockedCalls)
         {
@@ -827,13 +832,17 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             Assert.Contains(McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE, res.ResponseJson ?? string.Empty);
         }
 
-        // 全局无仓工作流列表仍放行
-        McpJsonRpcHttpResult globalListRes = await dispatcher.HandleHttpJsonRpcAsync(
+        // 全局无仓工作流列表与 session_local 统计仍放行
+        string[] allowedGlobalCalls =
+        [
             """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"list","layer":"global"}}}""",
-            sessionIdHeader: null,
-            unregCtx,
-            CancellationToken.None);
-        Assert.DoesNotContain(McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE, globalListRes.ResponseJson ?? string.Empty);
+            """{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"board_manage_workflows","arguments":{"action":"analytics","carrier":"session_local"}}}"""
+        ];
+        foreach (string req in allowedGlobalCalls)
+        {
+            McpJsonRpcHttpResult globalRes = await dispatcher.HandleHttpJsonRpcAsync(req, sessionIdHeader: null, unregCtx, CancellationToken.None);
+            Assert.DoesNotContain(McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE, globalRes.ResponseJson ?? string.Empty);
+        }
 
         // 2) 相对路径 cwd 不得按服务端进程目录误匹配仓库，也不得误触发 UNREGISTERED_WORKSPACE_REPO
         Assert.Null(manager.TryResolveRepoIdByWorkspacePath("./src"));
