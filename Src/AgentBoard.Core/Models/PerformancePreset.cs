@@ -10,6 +10,7 @@ public sealed class PerformancePreset
     public string Name { get; set; } = string.Empty;
     public string Description { get; set; } = string.Empty;
     public bool? DispatchPaused { get; set; }
+    public bool? SuspendActiveSessions { get; set; }
     public int? MaxCpuPerformancePercent { get; set; }
     public int? TestMaxCpuCores { get; set; }
     public int? MaxConcurrency { get; set; }

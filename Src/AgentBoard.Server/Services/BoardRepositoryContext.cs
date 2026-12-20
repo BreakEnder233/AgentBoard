@@ -324,7 +324,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
                 scopedLoggerFactory.CreateLogger<TaskSchedulerBackgroundService>()),
             new ScheduledTaskBackgroundService(
                 ScheduledTaskService,
-                scopedLoggerFactory.CreateLogger<ScheduledTaskBackgroundService>()),
+                scopedLoggerFactory.CreateLogger<ScheduledTaskBackgroundService>(),
+                RuntimeController),
             new MergeQueueBackgroundService(
                 BoardService,
                 Coordinator,

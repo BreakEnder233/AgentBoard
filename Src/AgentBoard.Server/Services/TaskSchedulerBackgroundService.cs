@@ -78,10 +78,37 @@ public sealed class TaskSchedulerBackgroundService : BackgroundService
         return recovered;
     }
 
-    private async Task DispatchAvailableTasksAsync(CancellationToken cancellationToken)
+    public Task DispatchAvailableTasksAsync(CancellationToken cancellationToken)
+        => DispatchAvailableTasksCoreAsync(cancellationToken);
+
+    private async Task DispatchAvailableTasksCoreAsync(CancellationToken cancellationToken)
     {
+        if (_boardService.Runtime.HibernateActive || _boardService.Runtime.DispatchPaused)
+        {
+            return;
+        }
+
+        // 优先按优先级恢复因并发槽或 InPlaceBackup 限制而延后的 UserPaused 休眠工单，再认领全新排队工单。
+        while (!cancellationToken.IsCancellationRequested &&
+               !_boardService.Runtime.HibernateActive &&
+               !_boardService.Runtime.DispatchPaused)
+        {
+            TaskResumeAttemptResult? resumed = await _coordinator
+                .TryResumeNextDeferredUserPausedTaskAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (resumed is null || !resumed.Resumed)
+            {
+                break;
+            }
+        }
+
         while (!cancellationToken.IsCancellationRequested)
         {
+            if (_boardService.Runtime.HibernateActive || _boardService.Runtime.DispatchPaused)
+            {
+                break;
+            }
+
             TaskItem? claimed = _boardService.TryClaimNextQueuedTask(
                 _coordinator.CanDispatchTask,
                 onClaimed: t => _coordinator.MarkDispatchInFlight(t.Id));

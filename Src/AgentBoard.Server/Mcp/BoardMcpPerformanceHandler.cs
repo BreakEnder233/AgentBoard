@@ -135,6 +135,7 @@ internal sealed class BoardMcpPerformanceHandler
             Name = McpJsonArgReader.GetString(args, "name") ?? string.Empty,
             Description = McpJsonArgReader.GetString(args, "description") ?? string.Empty,
             DispatchPaused = McpJsonArgReader.GetBool(args, "dispatchPaused"),
+            SuspendActiveSessions = McpJsonArgReader.GetBool(args, "suspendActiveSessions"),
             MaxCpuPerformancePercent = McpJsonArgReader.GetInt(args, "maxCpuPerformancePercent"),
             TestMaxCpuCores = McpJsonArgReader.GetInt(args, "testMaxCpuCores"),
             MaxConcurrency = McpJsonArgReader.GetInt(args, "maxConcurrency"),

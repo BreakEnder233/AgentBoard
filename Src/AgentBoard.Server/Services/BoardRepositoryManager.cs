@@ -37,6 +37,7 @@ public sealed class BoardRepositoryManager : IHostedService
     private readonly Dictionary<string, string> _loadErrors = new(StringComparer.OrdinalIgnoreCase);
     private PerformancePlanService? _performancePlanService;
     private SessionLocalWorkflowService? _sessionLocalWorkflowService;
+    private ISessionHibernateCoordinator? _hibernateCoordinator;
     private bool _hostStarted;
     private string? _startupExplicitConfigPath;
     private string? _startupExplicitRepoId;
@@ -64,6 +65,7 @@ public sealed class BoardRepositoryManager : IHostedService
     public BoardLogStore GlobalLogStore => _globalLogStore;
     public PerformancePlanService? PerformancePlanService => _performancePlanService;
     public SessionLocalWorkflowService SessionLocalWorkflowService => _sessionLocalWorkflowService ?? EnsureSessionLocalWorkflowService();
+    public ISessionHibernateCoordinator? HibernateCoordinator => _hibernateCoordinator;
 
     public BoardRepositoryContext? FindContextOwningWorkflowRun(string runId)
     {
@@ -125,6 +127,11 @@ public sealed class BoardRepositoryManager : IHostedService
     public void AttachSessionLocalWorkflowService(SessionLocalWorkflowService sessionLocalWorkflowService)
     {
         _sessionLocalWorkflowService = sessionLocalWorkflowService;
+    }
+
+    public void AttachHibernateCoordinator(ISessionHibernateCoordinator hibernateCoordinator)
+    {
+        _hibernateCoordinator = hibernateCoordinator;
     }
 
     private SessionLocalWorkflowService EnsureSessionLocalWorkflowService()

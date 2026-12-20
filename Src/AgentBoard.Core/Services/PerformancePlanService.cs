@@ -27,6 +27,7 @@ public sealed class PerformancePlanService
     private readonly Func<DateTimeOffset> _localNowProvider;
     private readonly Action? _onTestConcurrencyChanged;
     private readonly Lock _lock = new();
+    private ISessionHibernateCoordinator? _hibernateCoordinator;
     private PerformancePlanStoreData _data;
     private int? _cachedCpuPercent;
 
@@ -38,7 +39,8 @@ public sealed class PerformancePlanService
         ISystemNotificationSender notificationSender,
         Func<DateTimeOffset>? localNowProvider = null,
         Action? onTestConcurrencyChanged = null,
-        Func<IEnumerable<BoardRuntimeController>>? runtimeControllersProvider = null)
+        Func<IEnumerable<BoardRuntimeController>>? runtimeControllersProvider = null,
+        ISessionHibernateCoordinator? hibernateCoordinator = null)
     {
         _storePath = storePath;
         _runtime = runtime;
@@ -48,6 +50,7 @@ public sealed class PerformancePlanService
         _notificationSender = notificationSender;
         _localNowProvider = localNowProvider ?? (() => DateTimeOffset.Now);
         _onTestConcurrencyChanged = onTestConcurrencyChanged;
+        _hibernateCoordinator = hibernateCoordinator;
         _data = LoadFromDisk(storePath);
 
         if (_runtime is not null)
@@ -55,6 +58,11 @@ public sealed class PerformancePlanService
             ApplyActivePresetRuntimeTo(_runtime);
             _runtime.SetManualRuntimeSettingsReconciler(r => ReconcileActivePresetWithRuntime(r));
         }
+    }
+
+    public void AttachHibernateCoordinator(ISessionHibernateCoordinator? hibernateCoordinator)
+    {
+        _hibernateCoordinator = hibernateCoordinator;
     }
 
     /// <summary>
@@ -83,7 +91,9 @@ public sealed class PerformancePlanService
             return false;
         }
 
-        if (!activePreset.DispatchPaused.HasValue &&
+        bool? effectiveDispatchPaused = activePreset.DispatchPaused
+            ?? (activePreset.SuspendActiveSessions == true ? true : null);
+        if (!effectiveDispatchPaused.HasValue &&
             !activePreset.MaxConcurrency.HasValue &&
             !activePreset.MaxConcurrentTestRuns.HasValue &&
             !activePreset.TestMaxCpuCores.HasValue)
@@ -92,7 +102,7 @@ public sealed class PerformancePlanService
         }
 
         runtime.ApplyPresetRuntimeSettings(
-            dispatchPaused: activePreset.DispatchPaused,
+            dispatchPaused: effectiveDispatchPaused,
             maxConcurrency: activePreset.MaxConcurrency,
             maxConcurrentTestRuns: activePreset.MaxConcurrentTestRuns,
             testMaxCpuCores: activePreset.TestMaxCpuCores,
@@ -109,6 +119,7 @@ public sealed class PerformancePlanService
         ArgumentNullException.ThrowIfNull(runtime);
 
         bool actualDispatchPaused = runtime.DispatchPaused;
+        bool actualHibernateActive = runtime.HibernateActive;
         int actualMaxConcurrency = runtime.EffectiveMaxConcurrency;
         int actualMaxConcurrentTestRuns = runtime.EffectiveMaxConcurrentTestRuns;
         int actualTestMaxCpuCores = runtime.EffectiveTestMaxCpuCores;
@@ -127,6 +138,7 @@ public sealed class PerformancePlanService
                 ConflictsWithPreset(
                     activePreset,
                     actualDispatchPaused,
+                    actualHibernateActive,
                     actualMaxConcurrency,
                     actualMaxConcurrentTestRuns,
                     actualTestMaxCpuCores))
@@ -250,14 +262,20 @@ public sealed class PerformancePlanService
                 $"测试并发上限必须在 {BoardCoreConsts.MIN_CONCURRENT_TEST_RUNS} ~ {BoardCoreConsts.MAX_CONCURRENT_TEST_RUNS} 之间。");
         }
 
+        if (input.SuspendActiveSessions == true && input.DispatchPaused == false)
+        {
+            throw new ArgumentException("启用连带休眠全部运行中会话时，不能同时设置为恢复派发工单。");
+        }
+
         bool hasAnyAction = input.DispatchPaused.HasValue
+            || input.SuspendActiveSessions.HasValue
             || input.MaxCpuPerformancePercent.HasValue
             || input.TestMaxCpuCores.HasValue
             || input.MaxConcurrency.HasValue
             || input.MaxConcurrentTestRuns.HasValue;
         if (!hasAnyAction)
         {
-            throw new ArgumentException("请至少为预设配置一项动作（派发开关、最大 CPU 性能、测试核数或并发上限）。");
+            throw new ArgumentException("请至少为预设配置一项动作（派发开关、会话休眠联动、最大 CPU 性能、测试核数或并发上限）。");
         }
 
         PerformancePreset saved;
@@ -277,6 +295,7 @@ public sealed class PerformancePlanService
             existing.Name = name;
             existing.Description = (input.Description ?? string.Empty).Trim();
             existing.DispatchPaused = input.DispatchPaused;
+            existing.SuspendActiveSessions = input.SuspendActiveSessions;
             existing.MaxCpuPerformancePercent = input.MaxCpuPerformancePercent;
             existing.TestMaxCpuCores = input.TestMaxCpuCores;
             existing.MaxConcurrency = input.MaxConcurrency;
@@ -425,7 +444,7 @@ public sealed class PerformancePlanService
             {
                 Id = "tpl-pause-ai",
                 Name = "暂停 AI 开发",
-                Description = "停止派发新工单，将电脑性能让给其他工作或休闲活动。",
+                Description = "停止派发新工单，将电脑性能让给其他工作或休闲活动（可在编辑预设中勾选连带休眠全部运行中会话）。",
                 DispatchPaused = true
             });
 
@@ -433,7 +452,7 @@ public sealed class PerformancePlanService
             {
                 Id = "tpl-night-75",
                 Name = "夜间静音 75%",
-                Description = "午夜恢复自动派发，并将最大 CPU 性能限制为 75%、测试核数设为 8。",
+                Description = "午夜恢复自动派发（如存在休眠会话将一并自动恢复），并将最大 CPU 性能限制为 75%、测试核数设为 8。",
                 DispatchPaused = false,
                 MaxCpuPerformancePercent = 75,
                 TestMaxCpuCores = 8
@@ -443,7 +462,7 @@ public sealed class PerformancePlanService
             {
                 Id = "tpl-day-full",
                 Name = "白天满负荷",
-                Description = "恢复 100% 最大 CPU 性能并将测试核心数提升至 12 核。",
+                Description = "恢复自动派发与休眠会话，恢复 100% 最大 CPU 性能并将测试核心数提升至 12 核。",
                 DispatchPaused = false,
                 MaxCpuPerformancePercent = 100,
                 TestMaxCpuCores = 12
@@ -622,14 +641,14 @@ public sealed class PerformancePlanService
 
         List<string> appliedActions = [];
         List<string> errors = [];
-        BoardRuntimeController? primaryRuntime = null;
+        List<BoardRuntimeController> targetRuntimes = ResolveTargetRuntimes();
+        BoardRuntimeController? primaryRuntime = targetRuntimes.FirstOrDefault();
 
         if (preset.DispatchPaused.HasValue ||
             preset.MaxConcurrency.HasValue ||
             preset.MaxConcurrentTestRuns.HasValue ||
             preset.TestMaxCpuCores.HasValue)
         {
-            List<BoardRuntimeController> targetRuntimes = ResolveTargetRuntimes();
             foreach (BoardRuntimeController targetRuntime in targetRuntimes)
             {
                 targetRuntime.ApplyPresetRuntimeSettings(
@@ -645,7 +664,6 @@ public sealed class PerformancePlanService
                 _onTestConcurrencyChanged?.Invoke();
             }
 
-            primaryRuntime = targetRuntimes.FirstOrDefault();
             if (preset.DispatchPaused.HasValue)
             {
                 appliedActions.Add(preset.DispatchPaused.Value ? "停止派发工单" : "恢复派发工单");
@@ -669,6 +687,132 @@ public sealed class PerformancePlanService
             {
                 int effectiveTestMax = primaryRuntime?.EffectiveMaxConcurrentTestRuns ?? preset.MaxConcurrentTestRuns.Value;
                 appliedActions.Add($"测试并发设为 {effectiveTestMax}");
+            }
+        }
+
+        ISessionHibernateCoordinator? hibernateCoordinator = _hibernateCoordinator;
+        if (preset.SuspendActiveSessions == true)
+        {
+            if (hibernateCoordinator is not null)
+            {
+                try
+                {
+                    HibernateOperationReport suspendReport = await hibernateCoordinator
+                        .SuspendAsync(
+                            scope: "all",
+                            repoId: null,
+                            reason: $"性能计划预设「{preset.Name}」触发连带休眠",
+                            triggeredBy: $"performance_plan:{triggerSource}",
+                            drainMergeTimeoutSeconds: 15,
+                            cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+
+                    string testPart = suspendReport.CancelledTestRunCount > 0
+                        ? $"、中止 {suspendReport.CancelledTestRunCount} 个测试"
+                        : string.Empty;
+                    string mergePart = suspendReport.DrainedMergeCount > 0
+                        ? $"、排空 {suspendReport.DrainedMergeCount} 个合并"
+                        : string.Empty;
+                    appliedActions.Add(
+                        $"连带休眠全局会话（冻结 {suspendReport.PausedRepoCount} 仓、挂起 {suspendReport.SuspendedTaskCount} 个会话{testPart}{mergePart}）");
+
+                    if (suspendReport.ManualStopRequired.Count > 0)
+                    {
+                        string manualItems = string.Join(
+                            "、",
+                            suspendReport.ManualStopRequired.Select(m => $"#{m.TaskId}({m.AdapterName})"));
+                        appliedActions.Add($"需人工停止 {suspendReport.ManualStopRequired.Count} 个会话：{manualItems}");
+                    }
+
+                    if (suspendReport.PendingMerges.Count > 0)
+                    {
+                        appliedActions.Add($"仍有 {suspendReport.PendingMerges.Count} 个在途合并等待完成");
+                    }
+
+                    if (suspendReport.Errors.Count > 0)
+                    {
+                        errors.AddRange(suspendReport.Errors);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"连带休眠运行中会话失败：{ex.Message}");
+                }
+            }
+            else
+            {
+                foreach (BoardRuntimeController targetRuntime in targetRuntimes)
+                {
+                    targetRuntime.SetHibernateState(
+                        hibernateActive: true,
+                        dispatchPaused: true,
+                        queuesPaused: true,
+                        persist: true);
+                }
+
+                appliedActions.Add("连带休眠全局会话（已冻结派发与队列）");
+            }
+        }
+        else
+        {
+            bool shouldResumeHibernated = preset.SuspendActiveSessions == false;
+            if (!shouldResumeHibernated && preset.DispatchPaused == false)
+            {
+                if (hibernateCoordinator is not null)
+                {
+                    HibernateStatusSnapshot hibernateStatus = hibernateCoordinator.GetStatusSnapshot("all");
+                    shouldResumeHibernated = hibernateStatus.HibernateActive || hibernateStatus.UserPausedTaskCount > 0;
+                }
+                else
+                {
+                    shouldResumeHibernated = targetRuntimes.Any(r => r.HibernateActive);
+                }
+            }
+
+            if (shouldResumeHibernated)
+            {
+                if (hibernateCoordinator is not null)
+                {
+                    try
+                    {
+                        ResumeOperationReport resumeReport = await hibernateCoordinator
+                            .ResumeAsync(
+                                scope: "all",
+                                repoId: null,
+                                reason: $"性能计划预设「{preset.Name}」触发自动恢复",
+                                triggeredBy: $"performance_plan:{triggerSource}",
+                                cancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+
+                        string deferredPart = resumeReport.DeferredByConcurrencyCount > 0
+                            ? $"、并发延后 {resumeReport.DeferredByConcurrencyCount} 个"
+                            : string.Empty;
+                        appliedActions.Add(
+                            $"恢复休眠会话与队列（恢复 {resumeReport.ResumedRepoCount} 仓、原地续跑 {resumeReport.ResumedInPlaceCount} 个、新会话续跑 {resumeReport.ResumedFreshSessionCount} 个{deferredPart}）");
+
+                        if (resumeReport.Errors.Count > 0)
+                        {
+                            errors.AddRange(resumeReport.Errors);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add($"恢复休眠会话失败：{ex.Message}");
+                    }
+                }
+                else
+                {
+                    foreach (BoardRuntimeController targetRuntime in targetRuntimes)
+                    {
+                        targetRuntime.SetHibernateState(
+                            hibernateActive: false,
+                            dispatchPaused: false,
+                            queuesPaused: false,
+                            persist: true);
+                    }
+
+                    appliedActions.Add("恢复休眠会话与队列");
+                }
             }
         }
 
@@ -722,6 +866,7 @@ public sealed class PerformancePlanService
 
         bool hasPrimarySnapshot = primaryRuntime is not null;
         bool primaryDispatchPaused = primaryRuntime?.DispatchPaused ?? false;
+        bool primaryHibernateActive = primaryRuntime?.HibernateActive ?? false;
         int primaryMaxConcurrency = primaryRuntime?.EffectiveMaxConcurrency ?? 0;
         int primaryMaxTestRuns = primaryRuntime?.EffectiveMaxConcurrentTestRuns ?? 0;
         int primaryTestCores = primaryRuntime?.EffectiveTestMaxCpuCores ?? 0;
@@ -740,6 +885,7 @@ public sealed class PerformancePlanService
                     (hasPrimarySnapshot && ConflictsWithPreset(
                         currentActive,
                         primaryDispatchPaused,
+                        primaryHibernateActive,
                         primaryMaxConcurrency,
                         primaryMaxTestRuns,
                         primaryTestCores)))
@@ -984,6 +1130,7 @@ public sealed class PerformancePlanService
         Name = source.Name,
         Description = source.Description,
         DispatchPaused = source.DispatchPaused,
+        SuspendActiveSessions = source.SuspendActiveSessions,
         MaxCpuPerformancePercent = source.MaxCpuPerformancePercent,
         TestMaxCpuCores = source.TestMaxCpuCores,
         MaxConcurrency = source.MaxConcurrency,
@@ -1020,11 +1167,17 @@ public sealed class PerformancePlanService
     private static bool ConflictsWithPreset(
         PerformancePreset preset,
         bool actualDispatchPaused,
+        bool actualHibernateActive,
         int actualMaxConcurrency,
         int actualMaxConcurrentTestRuns,
         int actualTestMaxCpuCores)
     {
         if (preset.DispatchPaused.HasValue && actualDispatchPaused != preset.DispatchPaused.Value)
+        {
+            return true;
+        }
+
+        if (preset.SuspendActiveSessions.HasValue && actualHibernateActive != preset.SuspendActiveSessions.Value)
         {
             return true;
         }

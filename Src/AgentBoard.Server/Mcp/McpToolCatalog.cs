@@ -410,6 +410,7 @@ public static class McpToolCatalog
                         name = new { type = "string" },
                         description = new { type = "string" },
                         dispatchPaused = new { type = "boolean" },
+                        suspendActiveSessions = new { type = "boolean" },
                         maxCpuPerformancePercent = new { type = "integer" },
                         testMaxCpuCores = new { type = "integer" },
                         maxConcurrency = new { type = "integer" },
@@ -480,14 +481,18 @@ public static class McpToolCatalog
             new
             {
                 name = "board_manage_system",
-                description = "服务状态与启停(UI)。",
+                description = "服务启停与全局休眠(UI)。",
                 inputSchema = new
                 {
                     type = "object",
                     required = new[] { "action" },
                     properties = new
                     {
-                        action = new { type = "string", @enum = new[] { "status", "restart", "shutdown" } }
+                        action = new { type = "string", @enum = new[] { "status", "restart", "shutdown", "hibernate_status", "hibernate_all", "resume_all" } },
+                        scope = new { type = "string" },
+                        repoId = new { type = "string" },
+                        reason = new { type = "string" },
+                        drainMergeTimeoutSeconds = new { type = "integer" }
                     }
                 },
                 _meta = appOnlyMeta

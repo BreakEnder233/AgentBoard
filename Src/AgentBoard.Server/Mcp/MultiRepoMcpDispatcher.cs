@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
@@ -33,6 +34,7 @@ public sealed class MultiRepoMcpDispatcher
     private readonly McpSessionStore _sessionStore;
     private readonly UpdateService? _updateService;
     private readonly ServerLifecycleService? _lifecycleService;
+    private readonly ISessionHibernateCoordinator? _hibernateCoordinator;
     private readonly ILogger<MultiRepoMcpDispatcher> _logger;
     private readonly Lock _htmlCacheLock = new();
     private string? _cachedHtmlPath;
@@ -46,12 +48,14 @@ public sealed class MultiRepoMcpDispatcher
         ServerLifecycleService? lifecycleService = null,
         SessionLocalWorkflowService? sessionLocalWorkflowService = null,
         ITaskBoundWorkflowRunRouter? taskBoundWorkflowRunRouter = null,
-        McpSessionStore? sessionStore = null)
+        McpSessionStore? sessionStore = null,
+        ISessionHibernateCoordinator? hibernateCoordinator = null)
     {
         _repoManager = repoManager;
         _logger = logger;
         _updateService = updateService;
         _lifecycleService = lifecycleService;
+        _hibernateCoordinator = hibernateCoordinator ?? repoManager.HibernateCoordinator;
         _sessionStore = sessionStore ?? new McpSessionStore();
         _globalAdapterHandler = new BoardMcpAdapterHandler(
             repoManager.AdapterRegistry,
@@ -296,7 +300,7 @@ public sealed class MultiRepoMcpDispatcher
 
             if (string.Equals(toolName, "board_manage_system", StringComparison.Ordinal))
             {
-                object payload = HandleManageSystem(args);
+                object payload = await HandleManageSystemAsync(args, cancellationToken).ConfigureAwait(false);
                 return WrapToolSuccess(payload);
             }
 
@@ -480,20 +484,43 @@ public sealed class MultiRepoMcpDispatcher
         };
     }
 
-    private object HandleManageSystem(JsonElement args)
+    private async Task<object> HandleManageSystemAsync(JsonElement args, CancellationToken cancellationToken)
     {
+        string action = (McpJsonArgReader.GetString(args, "action") ?? "status").Trim().ToLowerInvariant();
+        if (action is "hibernate_status" or "hibernate_all" or "hibernate" or "resume_all" or "resume")
+        {
+            ISessionHibernateCoordinator coordinator = _hibernateCoordinator
+                ?? _repoManager.HibernateCoordinator
+                ?? throw new InvalidOperationException("全局休眠编排器未初始化。");
+            string scope = McpJsonArgReader.GetString(args, "scope") ?? "all";
+            string? repoId = McpJsonArgReader.GetString(args, "repoId");
+            string? reason = McpJsonArgReader.GetString(args, "reason");
+            int drainMergeTimeoutSeconds = McpJsonArgReader.GetInt(args, "drainMergeTimeoutSeconds") ?? 15;
+
+            return action switch
+            {
+                "hibernate_status" => coordinator.GetStatusSnapshot(scope, repoId),
+                "hibernate_all" or "hibernate" => await coordinator
+                    .SuspendAsync(scope, repoId, reason, triggeredBy: "mcp_ui", drainMergeTimeoutSeconds, cancellationToken)
+                    .ConfigureAwait(false),
+                "resume_all" or "resume" => await coordinator
+                    .ResumeAsync(scope, repoId, reason, triggeredBy: "mcp_ui", cancellationToken)
+                    .ConfigureAwait(false),
+                _ => throw new ArgumentException($"不支持的休眠控制操作：{action}")
+            };
+        }
+
         if (_lifecycleService is null)
         {
             throw new InvalidOperationException("系统生命周期服务未初始化。");
         }
 
-        string action = (McpJsonArgReader.GetString(args, "action") ?? "status").Trim().ToLowerInvariant();
         return action switch
         {
             "status" => _lifecycleService.GetStatus(),
             "restart" => _lifecycleService.RequestRestart(),
             "shutdown" or "stop" => _lifecycleService.RequestShutdown(),
-            _ => throw new ArgumentException($"不支持的系统控制操作：{action}（支持 status / restart / shutdown）。")
+            _ => throw new ArgumentException($"不支持的系统控制操作：{action}（支持 status / restart / shutdown / hibernate_status / hibernate_all / resume_all）。")
         };
     }
 

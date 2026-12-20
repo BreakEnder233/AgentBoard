@@ -1305,20 +1305,22 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
     /// <summary>
     /// 托管测试被 UI 手动取消时的单事务处理：
     /// 不消耗 LoopDomainIterations（不耗 maxRounds），单事务转为可重试 Failed 并唤醒 WorkflowWaitHub。
+    /// 若当前处于休眠态（HibernateActive）或工单已切入 UserPaused，则绝不标 Failed，仅清理 TestRunId 等待恢复后重驱。
     /// </summary>
     public void HandleManagedTestCancelled(long taskId, string testRunId, string reason)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        bool isHibernateSuspend = _boardService.Runtime.HibernateActive;
         string effectiveReason = string.IsNullOrWhiteSpace(reason)
             ? $"托管测试 {testRunId} 已被人工取消（不计入循环轮次，可直接重试恢复当前步骤）。"
             : $"{reason.Trim()}（不计入循环轮次，可直接重试恢复当前步骤）。";
 
-        (bool transitioned, string? runId, string? executionId) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
+        (bool transitioned, bool suspendedForHibernate, string? runId, string? executionId) = _boardService.ExecuteWorkflowTaskTransaction(repo =>
         {
             WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(taskId);
             if (run is null || run.Status != WorkflowRunStatus.WaitingVerify || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
             {
-                return (false, (string?)null, (string?)null);
+                return (false, false, (string?)null, (string?)null);
             }
 
             WorkflowStepExecutionRecord? currentExec = _workflowRepository.GetStepExecution(run.CurrentExecutionId);
@@ -1326,14 +1328,33 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 || (!string.IsNullOrWhiteSpace(currentExec.TestRunId)
                     && !string.Equals(currentExec.TestRunId, testRunId, StringComparison.OrdinalIgnoreCase)))
             {
-                return (false, (string?)null, (string?)null);
+                return (false, false, (string?)null, (string?)null);
+            }
+
+            TaskItem? task = repo.GetTask(taskId);
+            bool taskUserPaused = task is not null && task.Status == Enum_TaskStatus.Waiting && task.WaitKind == Enum_WaitKind.UserPaused;
+            if (isHibernateSuspend || taskUserPaused)
+            {
+                currentExec.TestRunId = null;
+                _workflowRepository.UpdateStepExecution(currentExec);
+                run.UpdatedAtUtc = now;
+                _workflowRepository.UpdateRun(run);
+                if (task is not null)
+                {
+                    repo.AppendEvent(
+                        task.Id,
+                        Enum_EventKind.SystemNotice,
+                        $"休眠挂起已中止托管测试 {testRunId}，保留当前工作流步骤（不计失败、不消耗循环轮次），待休眠恢复后自动续跑。",
+                        $"RunId={run.RunId}; TestRunId={testRunId}");
+                }
+
+                return (false, true, run.RunId, currentExec.ExecutionId);
             }
 
             _engine.MarkFailedWithoutConsumingLoop(run, currentExec, effectiveReason, now);
             _workflowRepository.UpdateStepExecution(currentExec);
             _workflowRepository.UpdateRun(run);
 
-            TaskItem? task = repo.GetTask(taskId);
             if (task is not null && !TaskStateMachine.IsTerminal(task.Status))
             {
                 task.Status = Enum_TaskStatus.Failed;
@@ -1345,14 +1366,144 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 repo.AppendEvent(task.Id, Enum_EventKind.StatusChanged, effectiveReason, $"RunId={run.RunId}; TestRunId={testRunId}");
             }
 
-            return (true, run.RunId, currentExec.ExecutionId);
-        }, $"workflow_verify_cancelled:{taskId}");
+            return (true, false, run.RunId, currentExec.ExecutionId);
+        }, r => r.Item1 ? $"workflow_verify_cancelled:{taskId}" : (r.Item2 ? $"workflow_verify_suspended:{taskId}" : null));
 
         if (transitioned)
         {
             StateProbe.ClearTask(taskId);
             WaitHub.NotifyExecutionChanged(runId!, executionId, taskId);
         }
+        else if (suspendedForHibernate && !string.IsNullOrWhiteSpace(runId))
+        {
+            WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
+        }
+    }
+
+    /// <summary>
+    /// 休眠挂起活跃工作流工单时调用：不标记步骤或运行失败，仅记录安全挂起元数据并刷新探针。
+    /// </summary>
+    public void SuspendActiveRunForHibernate(long taskId, string reason)
+    {
+        WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(taskId);
+        if (run is null || run.IsTerminal)
+        {
+            return;
+        }
+
+        try
+        {
+            CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+            StateProbe.UpdateFromRun(taskId, run, graph);
+        }
+        catch
+        {
+            // 忽略探针刷新失败，不阻断休眠挂起。
+        }
+
+        _logger.LogInformation(
+            "工作流工单 #{TaskId}（Run={RunId}，Step={StepId}）已安全挂起（休眠）：{Reason}",
+            taskId,
+            run.RunId,
+            run.CurrentStepId ?? "-",
+            reason);
+    }
+
+    /// <summary>
+    /// 恢复处于休眠挂起态（UserPaused）的工作流工单：
+    /// - Agent / Decision 步骤优先尝试原地追发续跑；失败或不支持时在同一保留工作区内拉起续跑新会话；
+    /// - Verify / Publish / Deliver 等服务端步骤直接重新驱动当前步骤（绝不重置或丢失已完成步骤）。
+    /// </summary>
+    public async Task<(bool Resumed, bool InPlace, string? SessionId, string? Note)> ResumeUserPausedWorkflowTaskAsync(
+        TaskItem restoredTask,
+        string reason,
+        string? checkpointSummary,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(restoredTask);
+
+        WorkflowRunRecord? run = _workflowRepository.GetActiveRunByTaskId(restoredTask.Id);
+        if (run is null)
+        {
+            await DispatchClaimedWorkflowTaskAsync(restoredTask, cancellationToken).ConfigureAwait(false);
+            TaskItem? refreshed = _boardService.GetTaskDetail(restoredTask.Id)?.Task;
+            return (true, false, refreshed?.SessionId, "工作流尚未创建运行实例，已按入口步骤重新驱动。");
+        }
+
+        if (run.IsTerminal || string.IsNullOrWhiteSpace(run.CurrentStepId) || string.IsNullOrWhiteSpace(run.CurrentExecutionId))
+        {
+            return (true, false, restoredTask.SessionId, "工作流运行已终结，无需重新拉起步骤。");
+        }
+
+        CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+        CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+        WorkflowStepExecutionRecord exec = _workflowRepository.GetStepExecution(run.CurrentExecutionId)
+            ?? throw new InvalidOperationException($"找不到工作流步骤执行记录 '{run.CurrentExecutionId}'。");
+
+        if (step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
+        {
+            (string? renderedStepAdapter, string? renderedStepModel) =
+                WorkflowPromptComposer.RenderStepRouting(run, graph, step);
+            (string targetAdapterName, string effectiveModel, _) =
+                ResolveStepAdapterAndModel(restoredTask, renderedStepAdapter, renderedStepModel);
+
+            string? existingSessionId = !string.IsNullOrWhiteSpace(restoredTask.SessionId)
+                ? restoredTask.SessionId
+                : run.SessionId;
+            string currentSessionAdapter = !string.IsNullOrWhiteSpace(restoredTask.SessionId)
+                ? TaskBoardService.ResolveCurrentSessionAdapter(restoredTask)
+                : (!string.IsNullOrWhiteSpace(run.AdapterName) ? run.AdapterName! : targetAdapterName);
+
+            IHarnessAdapter adapter = _adapterRegistry.Resolve(targetAdapterName);
+            if (!adapter.IsAvailable)
+            {
+                throw new InvalidOperationException($"工作流步骤 '{step.Id}' 目标适配器 {adapter.Name} 当前不可用。");
+            }
+
+            if (!string.IsNullOrWhiteSpace(existingSessionId) &&
+                adapter.Capabilities.SupportsSessionResume &&
+                string.Equals(currentSessionAdapter, targetAdapterName, StringComparison.OrdinalIgnoreCase))
+            {
+                string stepAdvanceFooter = BuildStepAdvanceInstruction(run, step);
+                string inPlacePrompt = string.IsNullOrWhiteSpace(checkpointSummary)
+                    ? $"[休眠恢复] {reason}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}"
+                    : $"[休眠恢复] {reason}\n\n{checkpointSummary}\n\n请基于当前保留工作区继续完成工作流步骤 `{step.Id}`。\n\n{stepAdvanceFooter}";
+
+                try
+                {
+                    bool sent = await adapter
+                        .SendPromptToSessionAsync(existingSessionId, inPlacePrompt, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (sent)
+                    {
+                        _boardService.AppendTaskNotice(
+                            restoredTask.Id,
+                            $"休眠恢复：工作流步骤 '{step.Id}' 已原地续跑原会话 {existingSessionId}（Adapter={targetAdapterName}）。");
+                        StateProbe.UpdateFromRun(restoredTask.Id, run, graph);
+                        return (true, true, existingSessionId, $"工作流步骤 '{step.Id}' 原地续跑成功");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "工作流工单 #{TaskId} 步骤 '{StepId}' 原地续跑失败，将降级为同工作区新会话续跑", restoredTask.Id, step.Id);
+                }
+            }
+
+            await DispatchAgentOrDecisionStepAsync(
+                restoredTask.Id,
+                run,
+                exec,
+                graph,
+                step,
+                cancellationToken,
+                forceFreshSession: true,
+                resumeContextFooter: checkpointSummary).ConfigureAwait(false);
+            TaskItem? refreshed = _boardService.GetTaskDetail(restoredTask.Id)?.Task;
+            return (true, false, refreshed?.SessionId, $"工作流步骤 '{step.Id}' 已在保留工作区拉起续跑新会话");
+        }
+
+        await ResumeInterruptedServerStepAsync(restoredTask.Id, run.RunId, cancellationToken).ConfigureAwait(false);
+        return (true, false, restoredTask.SessionId, $"工作流服务端步骤 '{step.Id}' 已重新驱动");
     }
 
     public Task AttachToExistingTestRunAsync(
@@ -1756,7 +1907,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         WorkflowStepExecutionRecord exec,
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceFreshSession = false,
+        string? resumeContextFooter = null)
     {
         TaskExecutionCoordinator taskCoordinator = _taskCoordinator
             ?? throw new InvalidOperationException("WorkflowCoordinator 尚未绑定 TaskExecutionCoordinator。");
@@ -1831,7 +1984,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             };
 
             string stepActionFooter = BuildStepAdvanceInstruction(run, step);
-            string stepBodyPrompt = $"{composed.FullPrompt}\n\n{stepActionFooter}";
+            string stepBodyPrompt = string.IsNullOrWhiteSpace(resumeContextFooter)
+                ? $"{composed.FullPrompt}\n\n{stepActionFooter}"
+                : $"{composed.FullPrompt}\n\n## 休眠断点续跑摘要\n{resumeContextFooter}\n\n{stepActionFooter}";
 
             IHarnessAdapter adapter;
             try
@@ -1862,7 +2017,8 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             bool workspaceModeCompatibleForReuse = prevStepDef is not null
                 ? (prevStepDef.Workspace == WorkflowWorkspaceMode.ReadOnly) == (step.Workspace == WorkflowWorkspaceMode.ReadOnly)
                 : step.Workspace != WorkflowWorkspaceMode.ReadOnly;
-            bool canReuseExistingSession = composed.EffectiveSessionMode == WorkflowSessionMode.Reuse
+            bool canReuseExistingSession = !forceFreshSession
+                && composed.EffectiveSessionMode == WorkflowSessionMode.Reuse
                 && !string.IsNullOrWhiteSpace(task.SessionId)
                 && workspaceModeCompatibleForReuse
                 && string.Equals(TaskBoardService.ResolveCurrentSessionAdapter(task), targetAdapterName, StringComparison.OrdinalIgnoreCase)

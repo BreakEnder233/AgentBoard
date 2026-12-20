@@ -544,8 +544,7 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
             CancellationToken.None);
         Assert.True(resumed);
 
-        await WaitUntilConditionAsync(() => File.Exists(resumeCapturePath), "等待 Codex resume 捕获文件生成");
-        string capturedResumeLine = (await File.ReadAllTextAsync(resumeCapturePath, Encoding.UTF8)).Trim();
+        string capturedResumeLine = (await WaitAndReadNonEmptyTextAsync(resumeCapturePath, "等待 Codex resume 捕获文件生成")).Trim();
         Assert.Contains("0195-codex-json-thread-001", capturedResumeLine);
         Assert.Contains("continue-after-hibernate", capturedResumeLine);
         Assert.Contains(Path.GetFileName(worktreeDir), capturedResumeLine);
@@ -576,8 +575,8 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
 
         bool textResumed = await stderrAdapter.SendPromptToSessionAsync(textLaunched.SessionId, "resume-text", CancellationToken.None);
         Assert.True(textResumed);
-        await WaitUntilConditionAsync(() => File.Exists(stderrResumeCapture), "等待 Codex 文本模式 resume 捕获");
-        Assert.Contains("0195-codex-stderr-thread-002", await File.ReadAllTextAsync(stderrResumeCapture, Encoding.UTF8));
+        string stderrCaptured = await WaitAndReadNonEmptyTextAsync(stderrResumeCapture, "等待 Codex 文本模式 resume 捕获");
+        Assert.Contains("0195-codex-stderr-thread-002", stderrCaptured);
 
         // 4) 未捕获到 thread_id 时，SendPromptToSessionAsync 必须诚实返回 false 以便降级为新会话续跑
         string fakeCodexSilentExe = CreateFakeCodexScript(
@@ -775,6 +774,35 @@ public sealed class HibernateFoundationAndCodexResumeTests : IDisposable
 
         public Task<int> CleanupOrphanWorktreesAsync(IReadOnlyList<OrphanWorktreeInfo> targets, bool deleteBranches, CancellationToken cancellationToken) =>
             Task.FromResult(0);
+    }
+
+    private static async Task<string> WaitAndReadNonEmptyTextAsync(string path, string description, int timeoutMs = 15000)
+    {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (File.Exists(path))
+            {
+                try
+                {
+                    using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using StreamReader reader = new(fs, Encoding.UTF8);
+                    string content = await reader.ReadToEndAsync();
+                    if (!string.IsNullOrWhiteSpace(content))
+                    {
+                        return content;
+                    }
+                }
+                catch (IOException)
+                {
+                    // Windows 子进程刚重定向文件时可能短暂独占句柄，重试等待释放。
+                }
+            }
+
+            await Task.Delay(30);
+        }
+
+        throw new TimeoutException($"等待超时：{description}（{path}）");
     }
 
     private sealed class DummyPaseoCliRunner : IPaseoCliRunner

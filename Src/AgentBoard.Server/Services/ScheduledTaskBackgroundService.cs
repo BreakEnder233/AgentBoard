@@ -13,15 +13,20 @@ public sealed class ScheduledTaskBackgroundService : BackgroundService
 {
     private readonly ScheduledTaskService _scheduledTaskService;
     private readonly ILogger<ScheduledTaskBackgroundService> _logger;
+    private readonly BoardRuntimeController? _runtimeController;
     private readonly ConcurrentDictionary<Task, byte> _inFlightTasks = new();
 
     public ScheduledTaskBackgroundService(
         ScheduledTaskService scheduledTaskService,
-        ILogger<ScheduledTaskBackgroundService> logger)
+        ILogger<ScheduledTaskBackgroundService> logger,
+        BoardRuntimeController? runtimeController = null)
     {
         _scheduledTaskService = scheduledTaskService;
         _logger = logger;
+        _runtimeController = runtimeController;
     }
+
+    public bool ShouldSkipTickForHibernate => _runtimeController is { HibernateActive: true };
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -31,10 +36,13 @@ public sealed class ScheduledTaskBackgroundService : BackgroundService
             {
                 try
                 {
-                    IReadOnlyList<long> dueScheduleIds = _scheduledTaskService.ClaimDueScheduleIdsForTick();
-                    foreach (long scheduleId in dueScheduleIds)
+                    if (!ShouldSkipTickForHibernate)
                     {
-                        DispatchClaimedSchedule(scheduleId, stoppingToken);
+                        IReadOnlyList<long> dueScheduleIds = _scheduledTaskService.ClaimDueScheduleIdsForTick();
+                        foreach (long scheduleId in dueScheduleIds)
+                        {
+                            DispatchClaimedSchedule(scheduleId, stoppingToken);
+                        }
                     }
                 }
                 catch (Exception ex)

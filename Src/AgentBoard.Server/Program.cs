@@ -345,9 +345,19 @@ builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
 builder.Services.AddSingleton<BoardRepositoryManager>();
+builder.Services.AddSingleton<ISessionHibernateCoordinator>(sp =>
+{
+    BoardRepositoryManager repoManager = sp.GetRequiredService<BoardRepositoryManager>();
+    SessionHibernateCoordinator coordinator = new(
+        repoManager,
+        sp.GetRequiredService<ILogger<SessionHibernateCoordinator>>());
+    repoManager.AttachHibernateCoordinator(coordinator);
+    return coordinator;
+});
 builder.Services.AddSingleton(sp =>
 {
     BoardRepositoryManager repoManager = sp.GetRequiredService<BoardRepositoryManager>();
+    ISessionHibernateCoordinator hibernateCoordinator = sp.GetRequiredService<ISessionHibernateCoordinator>();
     PerformancePlanService service = new(
         performancePlanPath,
         runtime: null,
@@ -355,7 +365,8 @@ builder.Services.AddSingleton(sp =>
         sp.GetRequiredService<ISystemCpuPerformanceController>(),
         sp.GetRequiredService<ISystemNotificationSender>(),
         onTestConcurrencyChanged: () => repoManager.NotifyAllTestQueuesConcurrencyChanged(),
-        runtimeControllersProvider: () => repoManager.GetAllRuntimeControllers());
+        runtimeControllersProvider: () => repoManager.GetAllRuntimeControllers(),
+        hibernateCoordinator: hibernateCoordinator);
     repoManager.AttachPerformancePlanService(service);
     return service;
 });

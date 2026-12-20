@@ -51,6 +51,7 @@ public static class BoardApiEndpoints
                 {
                     dispatchPaused = ctx.BoardService.Runtime.DispatchPaused,
                     queuesPaused = ctx.BoardService.Runtime.QueuesPaused,
+                    hibernateActive = ctx.BoardService.Runtime.HibernateActive,
                     activeMergeTaskId = ctx.BoardService.Runtime.ActiveMergeTaskId,
                     mergeLockTaskId = ctx.BoardService.Runtime.MergeLockTaskId,
                     maxConcurrency = ctx.BoardService.Runtime.EffectiveMaxConcurrency,
