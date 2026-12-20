@@ -729,13 +729,16 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             Assert.Equal(@"\\127.0.0.1\share\Repo", normalizedLoopbackUnc);
         }
 
-        // 2.5) 验证 roots/list 单锁状态机绝不丢通知（无 lost-wakeup）
+        // 2.5) 验证 roots/list 单锁状态机绝不丢通知（无 lost-wakeup），且 cancelled=true 时强制退出清空 pending
         McpBridgeSessionState lockState = new();
         Assert.True(lockState.TryBeginOrQueueRootsDiscovery());
         Assert.False(lockState.TryBeginOrQueueRootsDiscovery()); // in-flight 期间收到刷新 -> 登记 pending
         Assert.False(lockState.TryFinishOrContinueRootsDiscovery(cancelled: false)); // 消费 pending 继续下一轮，仍保持 in-flight
         Assert.True(lockState.TryFinishOrContinueRootsDiscovery(cancelled: false)); // 无 pending 才原子退出 in-flight
         Assert.True(lockState.TryBeginOrQueueRootsDiscovery()); // 退出后可再次进入
+        Assert.False(lockState.TryBeginOrQueueRootsDiscovery()); // 登记 pending
+        Assert.True(lockState.TryFinishOrContinueRootsDiscovery(cancelled: true)); // 取消时强制退出并清空 pending
+        Assert.True(lockState.TryBeginOrQueueRootsDiscovery()); // 取消释放后可重新进入
 
         // 3) 超时后的迟到 roots/list 响应直接吸收并更新 ResolvedRootCwd（绝不转发到后端 /mcp），且支持 notifications/roots/list_changed 刷新
         string lateWorkspace = Path.Combine(_tempRoot, "late-ws");

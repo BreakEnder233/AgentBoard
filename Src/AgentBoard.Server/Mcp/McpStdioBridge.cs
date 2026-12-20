@@ -705,6 +705,7 @@ public static class McpStdioBridge
         McpBridgeSessionState sessionState,
         CancellationToken cancellationToken)
     {
+        bool released = false;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -758,13 +759,17 @@ public static class McpStdioBridge
 
                 if (sessionState.TryFinishOrContinueRootsDiscovery(cancellationToken.IsCancellationRequested))
                 {
+                    released = true;
                     return;
                 }
             }
         }
         finally
         {
-            sessionState.TryFinishOrContinueRootsDiscovery(cancelled: true);
+            if (!released)
+            {
+                sessionState.TryFinishOrContinueRootsDiscovery(cancelled: true);
+            }
         }
     }
 
