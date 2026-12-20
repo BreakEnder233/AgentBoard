@@ -431,7 +431,8 @@ public static class WorkflowPromptComposer
         full.Append("- 工作流：`").Append(graph.WorkflowId).Append("`（RunId：`").Append(run.RunId).AppendLine("`）");
         full.Append("- 步骤类型：`").Append(step.Kind).Append("` | 全局尝试：`#").Append(ctx.StepGlobalAttempt)
             .Append("` | 域循环计数：`").Append(ctx.StepLoopIteration).AppendLine("`");
-        if (!string.IsNullOrWhiteSpace(run.CurrentStepToken))
+        if (!string.IsNullOrWhiteSpace(run.CurrentStepToken)
+            && step.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
         {
             full.Append("- StepToken：`").Append(run.CurrentStepToken).AppendLine("`");
         }

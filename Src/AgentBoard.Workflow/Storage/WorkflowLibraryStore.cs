@@ -485,6 +485,13 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
             return false;
         }
 
+        if (layer == WorkflowSourceLayer.Repo
+            && !string.IsNullOrWhiteSpace(_repoRoot)
+            && !EnsureNoSymlinkEscape(_repoRoot, rootDir, out error))
+        {
+            return false;
+        }
+
         if (!TryResolveSandboxedPath(rootDir, bareId + ".yaml", out string? fullPath, out error) || fullPath is null)
         {
             return false;
@@ -679,6 +686,13 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
     {
         Dictionary<string, WorkflowSourceDocument> result = new(StringComparer.Ordinal);
         if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
+        {
+            return result;
+        }
+
+        if (layer == WorkflowSourceLayer.Repo
+            && !string.IsNullOrWhiteSpace(_repoRoot)
+            && !EnsureNoSymlinkEscape(_repoRoot, rootDir, out _))
         {
             return result;
         }

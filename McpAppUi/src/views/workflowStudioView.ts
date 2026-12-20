@@ -1462,9 +1462,11 @@ export function createWorkflowStudioView(
     // YAML & Mermaid
     const yamlTa = host.querySelector<HTMLTextAreaElement>('#wfStudioYamlEditor')!;
     yamlTa.oninput = () => {
+      cancelPendingSync();
       draftYaml = yamlTa.value;
       if (!loadedReadOnly) {
         isDirty = true;
+        yamlDirtyFromDef = false;
         renderToolbarState();
       }
     };

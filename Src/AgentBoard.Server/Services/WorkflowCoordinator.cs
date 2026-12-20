@@ -3023,7 +3023,16 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         if (skipped && updatedRun is not null)
         {
-            StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            if (updatedRun.IsTerminal)
+            {
+                StateProbe.ClearTask(taskId);
+                ClearRunUsageWatermarks(runId);
+                TryIndexTerminalWorkflowRunQuietly(updatedRun);
+            }
+            else
+            {
+                StateProbe.UpdateFromRun(taskId, updatedRun, graph);
+            }
             WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
         }
 

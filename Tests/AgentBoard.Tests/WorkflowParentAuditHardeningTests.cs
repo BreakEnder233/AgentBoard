@@ -122,6 +122,22 @@ public sealed class WorkflowParentAuditHardeningTests : IDisposable
         Assert.True(BoardMcpWorkflowHandler.ShouldSuppressStepToken(MakeRun("approve_step", WorkflowRunStatus.WaitingApproval), graph.GetStepRequired("approve_step")));
         Assert.True(BoardMcpWorkflowHandler.ShouldSuppressStepToken(MakeRun("deliver_step", WorkflowRunStatus.WaitingMerge), graph.GetStepRequired("deliver_step")));
 
+        // Verify WorkflowPromptComposer.Compose never leaks StepToken into FullPrompt for non-AI server-managed steps
+        ComposedWorkflowStepPrompt aiPrompt = WorkflowPromptComposer.Compose(MakeRun("impl", WorkflowRunStatus.Running), graph, graph.GetStepRequired("impl"));
+        Assert.Contains("st_secret_token", aiPrompt.FullPrompt, StringComparison.Ordinal);
+
+        foreach ((string sid, WorkflowRunStatus st) in new[]
+        {
+            ("verify_step", WorkflowRunStatus.WaitingVerify),
+            ("pub_step", WorkflowRunStatus.Running),
+            ("approve_step", WorkflowRunStatus.WaitingApproval),
+            ("deliver_step", WorkflowRunStatus.WaitingMerge)
+        })
+        {
+            ComposedWorkflowStepPrompt serverPrompt = WorkflowPromptComposer.Compose(MakeRun(sid, st), graph, graph.GetStepRequired(sid));
+            Assert.DoesNotContain("st_secret_token", serverPrompt.FullPrompt, StringComparison.Ordinal);
+        }
+
         WorkflowStepExecutionRecord exec = new()
         {
             ExecutionId = "ex_1",
@@ -184,6 +200,26 @@ public sealed class WorkflowParentAuditHardeningTests : IDisposable
 
         IReadOnlyList<WorkflowSkillSummary> listed = store.List(layerFilter: WorkflowSkillLayer.Repo);
         Assert.DoesNotContain(listed, s => string.Equals(s.BareId, "escape-skill", StringComparison.OrdinalIgnoreCase));
+
+        // Also verify WorkflowLibraryStore.Delete and List refuse to traverse/delete outside _repoRoot when .agentboard/workflows is linked outside
+        string outsideWfDir = Path.Combine(_tempRoot, "outside-wf-dir");
+        Directory.CreateDirectory(outsideWfDir);
+        string outsideYaml = Path.Combine(outsideWfDir, "victim.yaml");
+        File.WriteAllText(outsideYaml, "id: victim\nname: Victim\nkind: workflow\nentry: a\nsteps:\n  - id: a\n    kind: deliver\n    mode: complete\n");
+
+        string agentboardDir = Path.Combine(repoRoot, ".agentboard");
+        Directory.CreateDirectory(agentboardDir);
+        string wfLinkPath = Path.Combine(agentboardDir, "workflows");
+        if (TryCreateDirectoryLink(wfLinkPath, outsideWfDir))
+        {
+            _junctionsToRemove.Add(wfLinkPath);
+            WorkflowLibraryStore wfLib = new(Path.Combine(_tempRoot, "g-symlink"), repoRoot);
+            Assert.DoesNotContain(wfLib.List(WorkflowSourceLayer.Repo), w => w.BareId == "victim");
+            bool deleted = wfLib.Delete("repo:victim", WorkflowSourceLayer.Repo, out string? deleteErr);
+            Assert.False(deleted);
+            Assert.False(string.IsNullOrWhiteSpace(deleteErr));
+            Assert.True(File.Exists(outsideYaml), "Outside YAML must NOT be deleted when .agentboard/workflows is a symlink/junction.");
+        }
     }
 
     // 行为: RepoKnowledgeService.RebuildIndex 必须保留并重建已终结工作流运行的 sourceKind="workflow" FTS5 索引

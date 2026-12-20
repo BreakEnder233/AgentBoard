@@ -1813,7 +1813,9 @@ public sealed class BoardMcpWorkflowHandler
             prompt = prompt?.RenderedPrompt,
             fullPrompt = waitingApproval
                 ? "当前步骤正在等待人工审批（Approval），AI 不可直接推进；请等待用户在看板或 HTTP 审批接口完成审批。"
-                : prompt?.FullPrompt,
+                : suppressToken
+                    ? $"当前步骤（{currentStep?.Kind}）由服务端托管执行，AI 不可直接推进。"
+                    : prompt?.FullPrompt,
             outputs = prompt?.RenderedOutputs,
             artifactPaths = prompt?.RenderedArtifactPaths,
             branches = currentStep?.Kind == WorkflowStepKind.Decision
@@ -1888,7 +1890,9 @@ public sealed class BoardMcpWorkflowHandler
             prompt = prompt?.RenderedPrompt,
             fullPrompt = waitingApproval
                 ? "当前步骤正在等待人工审批（Approval），AI 不可直接推进；请等待用户在看板或 HTTP 审批接口完成审批。"
-                : prompt?.FullPrompt,
+                : suppressToken
+                    ? $"当前步骤（{currentStep?.Kind}）由服务端托管执行，AI 不可直接推进。"
+                    : prompt?.FullPrompt,
             outputs = prompt?.RenderedOutputs,
             artifactPaths = prompt?.RenderedArtifactPaths,
             branches = currentStep?.Kind == WorkflowStepKind.Decision

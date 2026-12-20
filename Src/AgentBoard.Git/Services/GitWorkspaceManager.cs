@@ -693,22 +693,28 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         }
         finally
         {
-            if (!string.IsNullOrWhiteSpace(mergeWorktreePath))
+            try
             {
-                await _gitMutationLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try
+                if (!string.IsNullOrWhiteSpace(mergeWorktreePath))
                 {
-                    await _poolManager.FinalizeMergeWorktreeAsync(
-                        mergeSucceeded,
-                        mergedCommitHash,
-                        CancellationToken.None).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _gitMutationLock.Release();
+                    await _gitMutationLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        await _poolManager.FinalizeMergeWorktreeAsync(
+                            mergeSucceeded,
+                            mergedCommitHash,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _gitMutationLock.Release();
+                    }
                 }
             }
-            _mergeWorktreeLock.Release();
+            finally
+            {
+                _mergeWorktreeLock.Release();
+            }
         }
     }
 
@@ -1220,22 +1226,28 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         }
         finally
         {
-            if (!string.IsNullOrWhiteSpace(mergeWorktreePath))
+            try
             {
-                await _gitMutationLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try
+                if (!string.IsNullOrWhiteSpace(mergeWorktreePath))
                 {
-                    await _poolManager.FinalizeMergeWorktreeAsync(
-                        mergeSucceeded,
-                        mergedCommitHash,
-                        CancellationToken.None).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _gitMutationLock.Release();
+                    await _gitMutationLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        await _poolManager.FinalizeMergeWorktreeAsync(
+                            mergeSucceeded,
+                            mergedCommitHash,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _gitMutationLock.Release();
+                    }
                 }
             }
-            _mergeWorktreeLock.Release();
+            finally
+            {
+                _mergeWorktreeLock.Release();
+            }
         }
     }
 

@@ -1066,6 +1066,7 @@ public sealed class WorkflowEngineTests : IDisposable
         {
             TemplateContext = tplCtx,
             StorageDirPath = storageDir,
+            HasActiveWorkspace = true,
             CandidateIsClean = true,
             CurrentSessionId = "sess-reviewer",
             ImplementationSessionId = "sess-impl",
@@ -1082,6 +1083,7 @@ public sealed class WorkflowEngineTests : IDisposable
         {
             TemplateContext = tplCtx,
             StorageDirPath = storageDir,
+            HasActiveWorkspace = true,
             CandidateIsClean = true,
             CurrentSessionId = "sess-impl",
             ImplementationSessionId = "sess-impl",
@@ -1098,6 +1100,7 @@ public sealed class WorkflowEngineTests : IDisposable
         {
             TemplateContext = tplCtx,
             StorageDirPath = storageDir,
+            HasActiveWorkspace = true,
             CandidateIsClean = true,
             CurrentSessionId = "sess-reviewer",
             ImplementationSessionId = "sess-impl",
