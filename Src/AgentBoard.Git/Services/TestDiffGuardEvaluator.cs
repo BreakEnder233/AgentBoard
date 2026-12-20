@@ -21,6 +21,27 @@ public sealed record TestDiffGuardResult(
 /// </summary>
 public static partial class TestDiffGuardEvaluator
 {
+    public static Task<TestDiffGuardResult> EvaluateAsync(
+        string workingDirectory,
+        string? baseRef,
+        IReadOnlyDictionary<string, VcsFileEntry> changedFiles,
+        VerifyScalePolicyConfig policy,
+        TaskScaleWaiver? activeWaiver,
+        IProcessRunner processRunner,
+        bool supportsGitDiff,
+        CancellationToken cancellationToken = default)
+        => EvaluateAsync(
+            workingDirectory,
+            baseRef,
+            changedFiles,
+            policy,
+            activeWaiver,
+            processRunner,
+            supportsGitDiff,
+            vcsProvider: null,
+            task: null,
+            cancellationToken);
+
     public static async Task<TestDiffGuardResult> EvaluateAsync(
         string workingDirectory,
         string? baseRef,
@@ -29,6 +50,8 @@ public static partial class TestDiffGuardEvaluator
         TaskScaleWaiver? activeWaiver,
         IProcessRunner processRunner,
         bool supportsGitDiff,
+        IVcsWorkspaceProvider? vcsProvider,
+        TaskItem? task,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -76,6 +99,8 @@ public static partial class TestDiffGuardEvaluator
             touchedTests,
             processRunner,
             supportsGitDiff,
+            vcsProvider,
+            task,
             cancellationToken).ConfigureAwait(false);
 
         int addedLineCount = addedLines.Count;
@@ -151,6 +176,8 @@ public static partial class TestDiffGuardEvaluator
         List<VcsFileEntry> touchedTests,
         IProcessRunner processRunner,
         bool supportsGitDiff,
+        IVcsWorkspaceProvider? vcsProvider,
+        TaskItem? task,
         CancellationToken cancellationToken)
     {
         List<string> result = [];
@@ -219,7 +246,56 @@ public static partial class TestDiffGuardEvaluator
             }
         }
 
-        // 非 Git 工作区或无法使用 git diff 时，严格校验根目录边界与 ReparsePoint 后读取已变更测试文件。
+        // 非 Git 工作区或无法使用 git diff 时：优先通过 VCS 中立基线/候选导出做精确增量 Diff，避免修改既有测试数行被全文误计。
+        if (vcsProvider is not null && task is not null)
+        {
+            const int maxFileBytes = 2 * 1024 * 1024;
+            foreach (VcsFileEntry entry in touchedTests)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(entry.RelativePath) || Path.IsPathRooted(entry.RelativePath))
+                {
+                    continue;
+                }
+
+                byte[]? candidateBytes = await vcsProvider
+                    .ExportBytesAsync(task, entry.RelativePath, cancellationToken)
+                    .ConfigureAwait(false);
+                if (candidateBytes is null || candidateBytes.Length > maxFileBytes)
+                {
+                    continue;
+                }
+
+                if (!VcsTextDiffBuilder.TryDecodeUtf8Text(candidateBytes, out string? candidateText) || candidateText is null)
+                {
+                    continue;
+                }
+
+                string? baselineText = null;
+                if (entry.ChangeKind != VcsFileChangeKind.Added)
+                {
+                    byte[]? baselineBytes = await vcsProvider
+                        .ExportBaselineBytesAsync(task, entry.RelativePath, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (baselineBytes is not null &&
+                        baselineBytes.Length <= maxFileBytes &&
+                        VcsTextDiffBuilder.TryDecodeUtf8Text(baselineBytes, out string? decodedBaseline))
+                    {
+                        baselineText = decodedBaseline;
+                    }
+                }
+
+                IReadOnlyList<string> incrementalAdded = VcsTextDiffBuilder.ComputeAddedLines(baselineText, candidateText);
+                for (int i = 0; i < incrementalAdded.Count; i++)
+                {
+                    result.Add(incrementalAdded[i]);
+                }
+            }
+
+            return result;
+        }
+
+        // 兜底兼容未提供 vcsProvider/task 的旧调用方：严格校验根目录边界与 ReparsePoint 后读取已变更测试文件。
         if (!string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory))
         {
             foreach (VcsFileEntry entry in touchedTests)

@@ -407,8 +407,109 @@ public sealed class IndependentDiffReviewService
                 }
             }
         }
+        else if (!_vcsProvider.Capabilities.SupportsLocalCommit)
+        {
+            string unifiedDiff = await BuildNonGitBoundedDiffAsync(task, candidate, maxBytes, cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(unifiedDiff))
+            {
+                sb.AppendLine();
+                sb.AppendLine("```diff");
+                sb.AppendLine(unifiedDiff.TrimEnd());
+                sb.AppendLine("```");
+            }
+        }
 
         return sb.ToString();
+    }
+
+    private async Task<string> BuildNonGitBoundedDiffAsync(
+        TaskItem task,
+        VcsCandidateSnapshot candidate,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        const int maxSingleFileBytes = 2 * 1024 * 1024;
+        const long maxTotalReadBytes = 32 * 1024 * 1024;
+        const int maxFilesToInspect = 200;
+
+        IEnumerable<VcsFileEntry> entries = candidate.Files.Count > 0
+            ? candidate.Files.Values.OrderBy(static f => f.RelativePath, StringComparer.OrdinalIgnoreCase)
+            : candidate.ChangedPaths
+                .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
+                .Select(static p => new VcsFileEntry
+                {
+                    RelativePath = p,
+                    ChangeKind = VcsFileChangeKind.Modified
+                });
+
+        List<(string RelativePath, string? BaselineText, string? CandidateText, VcsFileChangeKind ChangeKind)> diffInputs = [];
+        long totalReadBytes = 0;
+        int inspected = 0;
+
+        foreach (VcsFileEntry entry in entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(entry.RelativePath))
+            {
+                continue;
+            }
+
+            if (inspected >= maxFilesToInspect || totalReadBytes >= maxTotalReadBytes)
+            {
+                break;
+            }
+
+            inspected++;
+
+            byte[]? baselineBytes = entry.ChangeKind == VcsFileChangeKind.Added
+                ? null
+                : await _vcsProvider.ExportBaselineBytesAsync(task, entry.RelativePath, cancellationToken).ConfigureAwait(false);
+            byte[]? candidateBytes = entry.ChangeKind == VcsFileChangeKind.Deleted
+                ? null
+                : await _vcsProvider.ExportBytesAsync(task, entry.RelativePath, cancellationToken).ConfigureAwait(false);
+
+            if (baselineBytes is not null)
+            {
+                totalReadBytes += baselineBytes.Length;
+                if (baselineBytes.Length > maxSingleFileBytes)
+                {
+                    continue;
+                }
+            }
+
+            if (candidateBytes is not null)
+            {
+                totalReadBytes += candidateBytes.Length;
+                if (candidateBytes.Length > maxSingleFileBytes)
+                {
+                    continue;
+                }
+            }
+
+            if (!VcsTextDiffBuilder.TryDecodeUtf8Text(baselineBytes, out string? baselineText) ||
+                !VcsTextDiffBuilder.TryDecodeUtf8Text(candidateBytes, out string? candidateText))
+            {
+                continue;
+            }
+
+            VcsFileChangeKind effectiveKind = entry.ChangeKind;
+            if (candidate.Files.Count == 0)
+            {
+                if (baselineText is null && candidateText is not null)
+                {
+                    effectiveKind = VcsFileChangeKind.Added;
+                }
+                else if (baselineText is not null && candidateText is null)
+                {
+                    effectiveKind = VcsFileChangeKind.Deleted;
+                }
+            }
+
+            diffInputs.Add((entry.RelativePath, baselineText, candidateText, effectiveKind));
+        }
+
+        return VcsTextDiffBuilder.BuildBoundedUnifiedDiff(diffInputs, maxBytes);
     }
 
     private static string BuildDiffReviewPrompt(

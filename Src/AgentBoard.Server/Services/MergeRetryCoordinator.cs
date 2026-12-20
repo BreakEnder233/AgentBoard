@@ -18,19 +18,25 @@ public sealed class MergeRetryCoordinator
     private readonly MergeWaitHub? _mergeWaitHub;
     private readonly TaskMessageService? _messageService;
     private readonly ILogger _logger;
+    private readonly Action<long>? _onEnterInFlight;
+    private readonly Action<long>? _onExitInFlight;
 
     public MergeRetryCoordinator(
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
         MergeWaitHub? mergeWaitHub,
         TaskMessageService? messageService,
-        ILogger logger)
+        ILogger logger,
+        Action<long>? onEnterInFlight = null,
+        Action<long>? onExitInFlight = null)
     {
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
         _mergeWaitHub = mergeWaitHub;
         _messageService = messageService;
         _logger = logger;
+        _onEnterInFlight = onEnterInFlight;
+        _onExitInFlight = onExitInFlight;
     }
 
     public async Task HandleRetryableFailureAsync(
@@ -190,6 +196,7 @@ public sealed class MergeRetryCoordinator
         bool isFallbackAfterGrace,
         CancellationToken cancellationToken)
     {
+        _onEnterInFlight?.Invoke(updated.Id);
         try
         {
             IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
@@ -200,6 +207,11 @@ public sealed class MergeRetryCoordinator
                     $"合并失败且适配器 {adapter.Name} 当前不可用，无法自动拉起修复会话：{failureReason}",
                     isBlockedReport: false);
                 return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(updated.SessionId))
+            {
+                await TryCancelPreviousSessionAsync(updated, cancellationToken).ConfigureAwait(false);
             }
 
             string retryTitle = countedAsFailure
@@ -213,6 +225,7 @@ public sealed class MergeRetryCoordinator
                 ExecutionMode = Enum_ExecutionMode.AutoImplement,
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = updated.WorktreePath,
+                PromptTempDirectory = _boardService.Storage.GetTaskStorageDir(updated.Id, createIfMissing: true),
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", "merge-fix"]
             }, cancellationToken).ConfigureAwait(false);
 
@@ -226,6 +239,48 @@ public sealed class MergeRetryCoordinator
         {
             _logger.LogError(ex, "为工单 #{TaskId} 拉起修复会话失败", updated.Id);
             _boardService.MarkBlockedOrFailed(updated.Id, $"合并失败且拉起修复会话出错：{ex.Message}", isBlockedReport: false);
+        }
+        finally
+        {
+            _onExitInFlight?.Invoke(updated.Id);
+        }
+    }
+
+    private async Task TryCancelPreviousSessionAsync(TaskItem task, CancellationToken cancellationToken)
+    {
+        string? oldSessionId = task.SessionId;
+        if (string.IsNullOrWhiteSpace(oldSessionId))
+        {
+            return;
+        }
+
+        try
+        {
+            string oldAdapterName = TaskBoardService.ResolveCurrentSessionAdapter(task);
+            IHarnessAdapter oldAdapter = _adapterRegistry.Resolve(oldAdapterName);
+            if (!oldAdapter.IsAvailable)
+            {
+                return;
+            }
+
+            await oldAdapter.CancelSessionAsync(oldSessionId, cancellationToken).ConfigureAwait(false);
+            _logger.LogInformation(
+                "工单 #{TaskId} 拉起新修复会话前已中止原活跃会话 {SessionId}（适配器 {AdapterName}）",
+                task.Id,
+                oldSessionId,
+                oldAdapter.Name);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "工单 #{TaskId} 拉起新修复会话前尝试中止原会话 {SessionId} 时忽略非致命异常",
+                task.Id,
+                oldSessionId);
         }
     }
 

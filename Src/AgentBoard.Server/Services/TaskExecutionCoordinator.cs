@@ -97,7 +97,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
         _mergeProgressObserver = mergeProgressObserver;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
         _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager, _vcsProvider);
-        _mergeRetryCoordinator = new MergeRetryCoordinator(boardService, adapterRegistry, mergeWaitHub, messageService, logger);
+        _mergeRetryCoordinator = new MergeRetryCoordinator(
+            boardService,
+            adapterRegistry,
+            mergeWaitHub,
+            messageService,
+            logger,
+            onEnterInFlight: EnterInFlightDispatch,
+            onExitInFlight: ExitInFlightDispatch);
     }
 
     public void AttachWorkflowCoordinator(WorkflowCoordinator workflowCoordinator)
@@ -1628,7 +1635,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             activeWaiver,
                             _processRunner,
                             supportsGitDiff: _vcsProvider.Capabilities.SupportsLocalCommit,
-                            cancellationToken).ConfigureAwait(false);
+                            vcsProvider: _vcsProvider,
+                            task: detail.Task,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
                         if (!guardResult.Passed)
                         {
                             string summaryText = $"测试体量/规范门禁未通过：{string.Join("；", guardResult.Violations)}";
