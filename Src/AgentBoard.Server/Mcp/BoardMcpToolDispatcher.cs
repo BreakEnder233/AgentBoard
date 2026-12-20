@@ -1222,12 +1222,11 @@ public sealed class BoardMcpToolDispatcher
                 int? planVersion = McpJsonArgReader.GetInt(args, "planVersion");
                 var (revision, autoApproved, newlyAdded) = _governanceService.RequestExpandScope(taskId, paths, reason, planVersion);
                 TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
-                IReadOnlyList<string> pathsToHydrate = newlyAdded.Count > 0
-                    ? newlyAdded
-                    : (string.Equals(revision.ApprovalSource, TaskGovernanceService.EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase)
-                        ? revision.AddedPaths
-                        : []);
-                if (autoApproved && pathsToHydrate.Count > 0 && _vcsProvider is not null && t is not null)
+                IReadOnlyList<string> pathsToHydrate = TaskGovernanceService.ResolvePathsToHydrateAfterExpand(
+                    revision,
+                    autoApproved,
+                    newlyAdded);
+                if (pathsToHydrate.Count > 0 && _vcsProvider is not null && t is not null)
                 {
                     await _vcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
                 }

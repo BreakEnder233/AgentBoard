@@ -3158,17 +3158,29 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                     else
                     {
                         Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = _governanceService is not null
-                            ? ctx =>
+                            ? async ctx =>
                             {
                                 try
                                 {
                                     HashSet<string> paths = ctx.CandidateFiles.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
                                     _governanceService.EnsureScopeAllowedForDelivery(task, paths, candidate.Fingerprint, notifyParentOnBlock: false);
-                                    return Task.FromResult<string?>(null);
+                                    if (_governanceService.GetEvidenceBackedTestRepairApprovedPaths(task.Id).Count > 0)
+                                    {
+                                        TaskDeliveryGateService repairGate = _deliveryGateService
+                                            ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService);
+                                        await repairGate.EnsureEvidenceBackedTestRepairsValidAsync(
+                                            task,
+                                            ctx.CandidateFiles.Keys.ToList(),
+                                            cancellationToken,
+                                            candidate.Fingerprint,
+                                            candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
+                                            baselineRefOverride: ctx.BaselineRefOverride).ConfigureAwait(false);
+                                    }
+                                    return null;
                                 }
                                 catch (Exception ex)
                                 {
-                                    return Task.FromResult<string?>(ex.Message);
+                                    return ex.Message;
                                 }
                             }
                             : null;
@@ -3529,6 +3541,13 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         // V4 规则：deliver(complete) 非回滚释原地锁（Status == Done -> treatAsDelivered=true）！
         if (_vcsProvider.Capabilities.UsesInPlaceWorkspace && doneSnapshotForInPlaceRelease is not null)
         {
+            if (_testQueueService is not null)
+            {
+                await _testQueueService
+                    .CancelRunsForTaskAsync(taskId, "工作流 deliver(complete) 释放原地工作区前清理残留测试", cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             bool hasActive = !string.IsNullOrWhiteSpace(doneSnapshotForInPlaceRelease.WorktreePath)
                 || await _vcsProvider.HasActiveWorkspaceAsync(doneSnapshotForInPlaceRelease, cancellationToken).ConfigureAwait(false);
             if (hasActive)
@@ -3862,10 +3881,17 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
             throw new InvalidOperationException($"工单 #{taskId} 当前状态为 {snapshot.Status}，不能重启工作流。");
         }
 
-        // 先中止旧会话并释放旧隔离工作区（含 InPlaceBackup 锁），避免重启后工作区污染或锁泄漏。
+        // 先中止旧会话并清理残留托管测试，再释放旧隔离工作区（含 InPlaceBackup 锁），避免重启后工作区污染或锁泄漏。
         if (!string.IsNullOrWhiteSpace(snapshot.SessionId) && snapshot.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
         {
             await TryCancelSessionSafeAsync(snapshot, snapshot.SessionId, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_testQueueService is not null)
+        {
+            await _testQueueService
+                .CancelRunsForTaskAsync(taskId, "重启工作流释放旧工作区前清理残留测试", cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
         }
 
         if (!string.IsNullOrWhiteSpace(snapshot.WorktreePath)

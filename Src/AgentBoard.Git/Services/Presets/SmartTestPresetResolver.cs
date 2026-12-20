@@ -118,17 +118,32 @@ public static class SmartTestPresetResolver
     }
 
     private sealed record CachedDetectionEntry(ISmartTestPresetProvider? Provider, DateTimeOffset CachedAtUtc);
-    private sealed record CachedTestRootsEntry(IReadOnlyList<string> Roots, DateTimeOffset CachedAtUtc);
+    private sealed record CachedTestRootsEntry(
+        IReadOnlyList<string> Roots,
+        IReadOnlyList<string> NonTestRoots,
+        DateTimeOffset CachedAtUtc);
 
     /// <summary>
     /// 自动探测仓库的归一化测试项目根目录列表（带轻缓存）：
     /// 汇总 SmartTest 显式配置（TestRootPath / CoreTestsPrefix / RequiredProjectPath）与多语言内置探测（.NET IsTestProject .csproj、Node/Python/Go/Rust/Java 常见测试根）。
     /// </summary>
     public static IReadOnlyList<string> DiscoverTestProjectRoots(string repoRoot, SmartTestConfig? configuredSmartTest = null)
+        => DiscoverProjectRootsInternal(repoRoot, configuredSmartTest).Roots;
+
+    /// <summary>
+    /// 自动探测仓库内明确识别为非测试项目的根目录列表（如非测试 .NET .csproj 目录），
+    /// 供测试资产分类器拦截生产目录中命中默认命名模式（如 ConnectionTest.cs）的误判。
+    /// </summary>
+    public static IReadOnlyList<string> DiscoverNonTestProjectRoots(string repoRoot)
+        => DiscoverProjectRootsInternal(repoRoot, configuredSmartTest: null).NonTestRoots;
+
+    private static (IReadOnlyList<string> Roots, IReadOnlyList<string> NonTestRoots) DiscoverProjectRootsInternal(
+        string repoRoot,
+        SmartTestConfig? configuredSmartTest)
     {
         if (string.IsNullOrWhiteSpace(repoRoot))
         {
-            return [];
+            return ([], []);
         }
 
         string fullRoot;
@@ -138,7 +153,7 @@ public static class SmartTestPresetResolver
         }
         catch
         {
-            return [];
+            return ([], []);
         }
 
         string rootPath = Path.GetPathRoot(fullRoot) ?? string.Empty;
@@ -155,11 +170,12 @@ public static class SmartTestPresetResolver
             if (TestRootsCache.TryGetValue(cacheKey, out CachedTestRootsEntry? cached) &&
                 now - cached.CachedAtUtc < DetectionCacheTtl)
             {
-                return cached.Roots;
+                return (cached.Roots, cached.NonTestRoots);
             }
         }
 
         HashSet<string> roots = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> nonTestRoots = new(StringComparer.OrdinalIgnoreCase);
 
         void TryAddRoot(string? rawDir)
         {
@@ -167,6 +183,15 @@ public static class SmartTestPresetResolver
             if (!string.IsNullOrEmpty(prefix))
             {
                 roots.Add(prefix);
+            }
+        }
+
+        void TryAddNonTestRoot(string? rawDir)
+        {
+            string? prefix = TestAssetClassifier.NormalizeRootPrefix(rawDir);
+            if (!string.IsNullOrEmpty(prefix))
+            {
+                nonTestRoots.Add(prefix);
             }
         }
 
@@ -224,6 +249,7 @@ public static class SmartTestPresetResolver
                 else if (!string.IsNullOrEmpty(dirPrefix))
                 {
                     dotnetNonTestRoots.Add(dirPrefix);
+                    TryAddNonTestRoot(dirPrefix);
                 }
             }
 
@@ -232,6 +258,9 @@ public static class SmartTestPresetResolver
         }
 
         List<string> ordered = roots
+            .OrderBy(r => r, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        List<string> orderedNonTest = nonTestRoots
             .OrderBy(r => r, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -256,10 +285,10 @@ public static class SmartTestPresetResolver
                 }
             }
 
-            TestRootsCache[cacheKey] = new CachedTestRootsEntry(ordered, now);
+            TestRootsCache[cacheKey] = new CachedTestRootsEntry(ordered, orderedNonTest, now);
         }
 
-        return ordered;
+        return (ordered, orderedNonTest);
     }
 
     private static string BuildTestRootsConfigSignature(SmartTestConfig? configured)

@@ -82,7 +82,9 @@ public sealed class TaskSchedulerBackgroundService : BackgroundService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            TaskItem? claimed = _boardService.TryClaimNextQueuedTask(_coordinator.CanDispatchTask);
+            TaskItem? claimed = _boardService.TryClaimNextQueuedTask(
+                _coordinator.CanDispatchTask,
+                onClaimed: t => _coordinator.MarkDispatchInFlight(t.Id));
             if (claimed is null)
             {
                 break;
@@ -95,6 +97,10 @@ public sealed class TaskSchedulerBackgroundService : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogError(ex, "后台调度工单 #{TaskId} 时出现未捕获异常", claimed.Id);
+            }
+            finally
+            {
+                _coordinator.UnmarkDispatchInFlight(claimed.Id);
             }
         }
     }

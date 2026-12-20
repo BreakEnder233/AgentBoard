@@ -306,7 +306,7 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
     public async Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
     {
         string normalized = ScopePathMatcher.NormalizePath(relativePath);
-        if (string.IsNullOrEmpty(normalized))
+        if (string.IsNullOrEmpty(normalized) || ScopePathMatcher.HasParentTraversalSegment(normalized))
         {
             return null;
         }
@@ -332,22 +332,18 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         return null;
     }
 
-    public async Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+    public Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+        => ExportBaselineBytesAsync(task, relativePath, baselineRefOverride: null, cancellationToken);
+
+    public async Task<byte[]?> ExportBaselineBytesAsync(
+        TaskItem task,
+        string relativePath,
+        string? baselineRefOverride,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string normalized = ScopePathMatcher.NormalizePath(relativePath);
-        if (string.IsNullOrEmpty(normalized) || HasParentTraversalSegment(normalized))
-        {
-            return null;
-        }
-
-        string? localBaseRef = await GitTaskChangedPathsCollector
-            .ResolveLocalBaseRefAsync(_processRunner, _config, task.BaseBranchOverride, cancellationToken)
-            .ConfigureAwait(false);
-        string? baseRef = !string.IsNullOrWhiteSpace(localBaseRef)
-            ? localBaseRef
-            : task.BaselineCommitHash?.Trim();
-        if (string.IsNullOrWhiteSpace(baseRef))
+        if (string.IsNullOrEmpty(normalized) || ScopePathMatcher.HasParentTraversalSegment(normalized))
         {
             return null;
         }
@@ -362,6 +358,55 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             return null;
         }
 
+        string? baseRef = !string.IsNullOrWhiteSpace(baselineRefOverride)
+            ? baselineRefOverride.Trim()
+            : null;
+        if (string.IsNullOrWhiteSpace(baseRef))
+        {
+            string? localBaseRef = await GitTaskChangedPathsCollector
+                .ResolveLocalBaseRefAsync(_processRunner, _config, task.BaseBranchOverride, cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(localBaseRef))
+            {
+                // 优先解析任务分支/工作区 HEAD 与本地基线分支的真实分叉点（merge-base），
+                // 确保上游 main 推进后与 CaptureCandidateAsync 的三点 diff 保持完全一致。
+                if (!string.IsNullOrWhiteSpace(task.BranchName))
+                {
+                    CommandExecutionResult mbRes = await RunGitAsync(
+                        ["merge-base", localBaseRef, task.BranchName.Trim()],
+                        workDir,
+                        cancellationToken).ConfigureAwait(false);
+                    if (mbRes.Succeeded && !string.IsNullOrWhiteSpace(mbRes.StandardOutput))
+                    {
+                        baseRef = mbRes.StandardOutput.Trim();
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(baseRef) &&
+                    !string.IsNullOrWhiteSpace(task.WorktreePath) &&
+                    Directory.Exists(task.WorktreePath))
+                {
+                    CommandExecutionResult mbHeadRes = await RunGitAsync(
+                        ["merge-base", localBaseRef, "HEAD"],
+                        task.WorktreePath,
+                        cancellationToken).ConfigureAwait(false);
+                    if (mbHeadRes.Succeeded && !string.IsNullOrWhiteSpace(mbHeadRes.StandardOutput))
+                    {
+                        baseRef = mbHeadRes.StandardOutput.Trim();
+                    }
+                }
+            }
+
+            baseRef ??= !string.IsNullOrWhiteSpace(task.BaselineCommitHash)
+                ? task.BaselineCommitHash.Trim()
+                : localBaseRef;
+        }
+
+        if (string.IsNullOrWhiteSpace(baseRef))
+        {
+            return null;
+        }
+
         CommandExecutionResult showRes = await RunGitAsync(
             ["-c", "core.quotepath=false", "show", $"{baseRef}:{normalized}"],
             workDir,
@@ -372,18 +417,6 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         return Encoding.UTF8.GetBytes(showRes.StandardOutput);
-    }
-
-    private static bool HasParentTraversalSegment(string normalizedPath)
-    {
-        foreach (string seg in normalizedPath.Split('/'))
-        {
-            if (seg == "..")
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     public Task<VcsApplyResult> ApplyToBaselineAsync(

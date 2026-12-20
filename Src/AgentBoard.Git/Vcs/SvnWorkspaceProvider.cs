@@ -226,7 +226,7 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         string normalized = ScopePathMatcher.NormalizePath(relativePath);
-        if (string.IsNullOrEmpty(normalized) || HasParentTraversalSegment(normalized))
+        if (string.IsNullOrEmpty(normalized) || ScopePathMatcher.HasParentTraversalSegment(normalized))
         {
             return null;
         }
@@ -297,18 +297,6 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         return null;
-    }
-
-    private static bool HasParentTraversalSegment(string normalizedPath)
-    {
-        foreach (string seg in normalizedPath.Split('/'))
-        {
-            if (seg == "..")
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken)
@@ -583,13 +571,56 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         ScopePathMatcher.ScopeRuleSet existingScopeRules = ScopePathMatcher.Compile(manifest.ScopedRoots);
         bool modified = false;
 
-        // 1. 先对新扩路径执行定点 svn status --ignore-externals，将新扩范围中原本就脏的文件补录进 PreExistingDirty 并备份。
+        bool IsUnchangedSinceIsolationStart(string relPath)
+        {
+            string full;
+            try
+            {
+                full = ResolveSafeTargetPath(repoRoot, relPath);
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (!File.Exists(full))
+            {
+                return false;
+            }
+
+            FileInfo fi = new(full);
+            if (manifest.StatIndex.TryGetValue(relPath, out DirectorySnapshotWorkspaceProvider.StatIndexEntry? origStat))
+            {
+                return fi.Length == origStat.SizeBytes && fi.LastWriteTimeUtc.Ticks == origStat.LastWriteTicksUtc;
+            }
+
+            if (manifest.FullStatIndexBuilt)
+            {
+                // FullStatIndexBuilt 为真却不在 StatIndex 中说明是隔离后新建文件，绝非任务前已脏文件。
+                return false;
+            }
+
+            // 未构建全仓 StatIndex（例如按 AllowedScopes 精准隔离的大仓模式）时，以隔离起点时间 CreatedAtUtc 兜底判定：
+            // 凡写入时间晚于隔离起点的文件均视为本工单在隔离后修改，严禁收入 PreExistingDirty 或 ScopeBackups。
+            return fi.LastWriteTimeUtc <= manifest.CreatedAtUtc.UtcDateTime;
+        }
+
+        // 1. 先对新扩路径执行定点 svn status --ignore-externals：
+        //    仅将“自隔离起点 StatIndex 未发生任何漂移”的原有脏文件补录进 PreExistingDirty 并备份；
+        //    若文件自隔离起点后已被本工单提前改脏/新建/删除（先改后扩），严禁写入 PreExistingDirty 或 ScopeBackups，
+        //    让 CaptureInPlaceCandidateAsync 真实上报改动且 ExportBaselineBytesAsync 回退 svn cat -r BASE 读取真实基线。
+        HashSet<string> currentlyDirtyPaths = new(StringComparer.OrdinalIgnoreCase);
         List<string> statusArgs = BuildSvnStatusArgs(repoRoot, addedPaths, out _);
         CommandExecutionResult? statusRes = await RunSvnSafeAsync(statusArgs, cancellationToken).ConfigureAwait(false);
         int addedPreDirtyCount = 0;
         if (statusRes is { Succeeded: true } &&
             TryParseSvnStatusOutput(repoRoot, ignoreRules, statusRes.StandardOutput, out List<SvnStatusEntry> statusEntries))
         {
+            foreach (SvnStatusEntry entry in statusEntries)
+            {
+                currentlyDirtyPaths.Add(entry.RelativePath);
+            }
+
             addedPreDirtyCount = BackupPreExistingDirtyEntries(
                 repoRoot,
                 manifest.PreExistingBackupRootPath,
@@ -598,15 +629,20 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
                 shouldInclude: rel =>
                     !manifest.PreExistingDirty.ContainsKey(rel) &&
                     !manifest.ScopeBackups.ContainsKey(rel) &&
-                    (existingScopeRules.IsEmpty || !existingScopeRules.IsMatch(rel)),
+                    (existingScopeRules.IsEmpty || !existingScopeRules.IsMatch(rel)) &&
+                    IsUnchangedSinceIsolationStart(rel),
                 cancellationToken);
             if (addedPreDirtyCount > 0)
             {
+                foreach (string preRel in manifest.PreExistingDirty.Keys)
+                {
+                    manifest.StatIndex.Remove(preRel);
+                }
                 modified = true;
             }
         }
 
-        // 2. 扫描新扩范围内的干净文件并补入 ScopeBackups。
+        // 2. 扫描新扩范围内的干净文件并补入 ScopeBackups（跳过已脏、StatIndex 已漂移及隔离后新建文件）。
         ScopePathMatcher.ScopeRuleSet addedRules = ScopePathMatcher.Compile(addedPaths);
         (List<ProbedFileInfo> extraFiles, _) = RepositorySizeProber.ScanFiles(
             repoRoot,
@@ -617,10 +653,30 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
             throwOnLimit: false,
             cancellationToken);
 
-        List<ProbedFileInfo> toBackup = extraFiles
-            .Where(f => !manifest.ScopeBackups.ContainsKey(f.RelativePath) &&
-                        !manifest.PreExistingDirty.ContainsKey(f.RelativePath))
-            .ToList();
+        List<ProbedFileInfo> toBackup = [];
+        int skippedDirtyCount = 0;
+        foreach (ProbedFileInfo f in extraFiles)
+        {
+            if (manifest.ScopeBackups.ContainsKey(f.RelativePath) ||
+                manifest.PreExistingDirty.ContainsKey(f.RelativePath))
+            {
+                continue;
+            }
+
+            if (currentlyDirtyPaths.Contains(f.RelativePath))
+            {
+                skippedDirtyCount++;
+                continue;
+            }
+
+            if (!IsUnchangedSinceIsolationStart(f.RelativePath))
+            {
+                skippedDirtyCount++;
+                continue;
+            }
+
+            toBackup.Add(f);
+        }
 
         if (toBackup.Count > 0)
         {
@@ -648,10 +704,11 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         {
             SaveInPlaceManifest(taskId, manifest);
             _logger.LogInformation(
-                "SVN 原地扩范围水合完成：task=#{TaskId} addedScopes={AddedScopeCount} newPreDirty={NewPreDirtyCount} newScopeBackups={NewScopeBackupCount} totalScopedRoots={TotalScopedRoots}",
+                "SVN 原地扩范围水合完成：task=#{TaskId} addedScopes={AddedScopeCount} newPreDirty={NewPreDirtyCount} skippedDirty={SkippedDirtyCount} newScopeBackups={NewScopeBackupCount} totalScopedRoots={TotalScopedRoots}",
                 taskId,
                 addedPaths.Count,
                 addedPreDirtyCount,
+                skippedDirtyCount,
                 toBackup.Count,
                 manifest.ScopedRoots.Count);
         }

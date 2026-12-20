@@ -137,7 +137,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             testProfiler: TestProfiler);
         GovernanceService.AttachTestFailureEvidenceProvider(
             TestQueueService,
-            SmartTestPresetResolver.DiscoverTestProjectRoots);
+            SmartTestPresetResolver.DiscoverTestProjectRoots,
+            SmartTestPresetResolver.DiscoverNonTestProjectRoots);
 
         Enum_VcsKind effectiveVcsKind = config.VcsKind == Enum_VcsKind.Auto
             ? BoardRepositoryManager.DetectVcsKind(config.RepositoryRoot)

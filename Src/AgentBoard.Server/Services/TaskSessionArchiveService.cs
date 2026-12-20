@@ -21,19 +21,22 @@ public sealed partial class TaskSessionArchiveService
     private readonly ILogger _logger;
     private readonly IGitWorkspaceManager? _gitManager;
     private readonly IVcsWorkspaceProvider? _vcsProvider;
+    private readonly TestExecutionQueueService? _testQueueService;
 
     public TaskSessionArchiveService(
         TaskBoardService boardService,
         HarnessAdapterRegistry adapterRegistry,
         ILogger logger,
         IGitWorkspaceManager? gitManager = null,
-        IVcsWorkspaceProvider? vcsProvider = null)
+        IVcsWorkspaceProvider? vcsProvider = null,
+        TestExecutionQueueService? testQueueService = null)
     {
         _boardService = boardService;
         _adapterRegistry = adapterRegistry;
         _logger = logger;
         _gitManager = gitManager;
         _vcsProvider = vcsProvider;
+        _testQueueService = testQueueService;
     }
 
     public async Task<TaskArchiveResult> ArchiveTaskAsync(
@@ -419,6 +422,13 @@ public sealed partial class TaskSessionArchiveService
 
             try
             {
+                if (_testQueueService is not null)
+                {
+                    await _testQueueService
+                        .CancelRunsForTaskAsync(task.Id, "归档工单释放工作区前清理残留测试", cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 if (_vcsProvider is not null && !_vcsProvider.Capabilities.SupportsLocalCommit)
                 {
                     await _vcsProvider.ReleaseIsolationAsync(task, deleteBranch: false, cancellationToken).ConfigureAwait(false);

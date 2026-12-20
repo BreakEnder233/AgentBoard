@@ -565,7 +565,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                         TaskId = task.Id,
                         CandidateFiles = deliveredFiles,
                         UpstreamChangedPaths = upstreamChanged,
-                        IsGitRebase = true
+                        IsGitRebase = true,
+                        CandidateWorkspacePath = mergeWorktreePath,
+                        BaselineRefOverride = baseHeadHash
                     };
                     string? guardError = await prePushGuard(guardCtx).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(guardError))
@@ -1049,7 +1051,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                         TaskId = task.Id,
                         CandidateFiles = deliveredFiles,
                         UpstreamChangedPaths = upstreamChanged,
-                        IsGitRebase = true
+                        IsGitRebase = true,
+                        CandidateWorkspacePath = mergeWorktreePath,
+                        BaselineRefOverride = baseHeadHash
                     };
                     string? guardError = await preCommitGuard(guardCtx).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(guardError))
@@ -1963,7 +1967,9 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     TaskId = task.Id,
                     CandidateFiles = deliveredFiles,
                     UpstreamChangedPaths = upstreamChanged,
-                    IsGitRebase = true
+                    IsGitRebase = true,
+                    CandidateWorkspacePath = repoRoot,
+                    BaselineRefOverride = baseHeadHash
                 };
                 string? guardError = await prePushGuard(guardCtx).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(guardError))

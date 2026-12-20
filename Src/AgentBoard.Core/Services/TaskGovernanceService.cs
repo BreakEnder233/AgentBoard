@@ -26,6 +26,7 @@ public sealed class TaskGovernanceService
     private volatile RepoKnowledgeService? _knowledgeService;
     private volatile ITestFailureEvidenceProvider? _testFailureEvidenceProvider;
     private volatile Func<string, SmartTestConfig?, IReadOnlyList<string>>? _testProjectRootsResolver;
+    private volatile Func<string, IReadOnlyList<string>>? _nonTestProjectRootsResolver;
 
     /// <summary>当子工单向父单上报需要裁决的升级事件（如扩范围申请、阻塞上报）时触发。</summary>
     public event Action<ParentEscalationEvent>? ParentEscalationRaised;
@@ -57,13 +58,48 @@ public sealed class TaskGovernanceService
 
     public void AttachTestFailureEvidenceProvider(
         ITestFailureEvidenceProvider? provider,
-        Func<string, SmartTestConfig?, IReadOnlyList<string>>? testProjectRootsResolver = null)
+        Func<string, SmartTestConfig?, IReadOnlyList<string>>? testProjectRootsResolver = null,
+        Func<string, IReadOnlyList<string>>? nonTestProjectRootsResolver = null)
     {
         _testFailureEvidenceProvider = provider;
         if (testProjectRootsResolver is not null)
         {
             _testProjectRootsResolver = testProjectRootsResolver;
         }
+        if (nonTestProjectRootsResolver is not null)
+        {
+            _nonTestProjectRootsResolver = nonTestProjectRootsResolver;
+        }
+    }
+
+    /// <summary>
+    /// 统一解析扩范围自动批准后需传给 VCS 水合（补拷/预备份）的路径集合（供 MCP 与 HTTP 入口共用）：
+    /// 常规扩范围使用新增到 AllowedScopes 的路径；
+    /// 证据驱动测试自愈若路径此前已涵盖在 AllowedScopes 中但被粗粒度 ExcludedScopes 拦截，
+    /// 仍需把本次豁免的精确路径传给 VCS 执行非 Git Scoped Snapshot / InPlaceBackup 水合。
+    /// </summary>
+    public static IReadOnlyList<string> ResolvePathsToHydrateAfterExpand(
+        TaskScopeRevision revision,
+        bool autoApproved,
+        IReadOnlyList<string> newlyAdded)
+    {
+        if (!autoApproved)
+        {
+            return [];
+        }
+
+        if (newlyAdded.Count > 0)
+        {
+            return newlyAdded;
+        }
+
+        if (string.Equals(revision.ApprovalSource, EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase) &&
+            revision.AddedPaths.Count > 0)
+        {
+            return revision.AddedPaths;
+        }
+
+        return [];
     }
 
     public static string ComputeBytesSha256(ReadOnlySpan<byte> bytes)
@@ -1754,6 +1790,7 @@ public sealed class TaskGovernanceService
         }
 
         IReadOnlyList<string> testProjectRoots = ResolveTestProjectRoots(task);
+        IReadOnlyList<string> nonTestProjectRoots = ResolveNonTestProjectRoots(task);
         IReadOnlyList<string>? extraTestPatterns = _config.GuardedTestAutoExpandPatterns is { Count: > 0 }
             ? _config.GuardedTestAutoExpandPatterns
             : null;
@@ -1773,7 +1810,8 @@ public sealed class TaskGovernanceService
                     testProjectRoots,
                     extraTestPatterns,
                     _config.RepositoryRoot,
-                    task.WorktreePath))
+                    task.WorktreePath,
+                    nonTestProjectRoots))
             {
                 rejectReason = $"路径 {rawPath} 不属于允许的纯测试源码单文件。";
                 return false;
@@ -1958,6 +1996,52 @@ public sealed class TaskGovernanceService
                 {
                     AddRoot(projNorm[..slash]);
                 }
+            }
+        }
+
+        return roots;
+    }
+
+    private IReadOnlyList<string> ResolveNonTestProjectRoots(TaskItem task)
+    {
+        Func<string, IReadOnlyList<string>>? resolver = _nonTestProjectRootsResolver;
+        if (resolver is null)
+        {
+            return [];
+        }
+
+        List<string> roots = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddRoot(string? rawRoot)
+        {
+            if (string.IsNullOrWhiteSpace(rawRoot))
+            {
+                return;
+            }
+
+            string norm = ScopePathMatcher.NormalizePath(rawRoot);
+            if (!string.IsNullOrEmpty(norm) && norm != "." && seen.Add(norm))
+            {
+                roots.Add(norm);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_config.RepositoryRoot) && Directory.Exists(_config.RepositoryRoot))
+        {
+            foreach (string r in resolver(_config.RepositoryRoot))
+            {
+                AddRoot(r);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
+            Directory.Exists(task.WorktreePath) &&
+            !AreSameDirectoryPath(task.WorktreePath, _config.RepositoryRoot))
+        {
+            foreach (string r in resolver(task.WorktreePath))
+            {
+                AddRoot(r);
             }
         }
 

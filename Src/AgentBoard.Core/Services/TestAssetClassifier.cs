@@ -51,7 +51,8 @@ public static class TestAssetClassifier
         IReadOnlyList<string> testProjectRoots,
         IReadOnlyList<string>? extraTestPatterns = null,
         string? repoRoot = null,
-        string? worktreePath = null)
+        string? worktreePath = null,
+        IReadOnlyList<string>? nonTestProjectRoots = null)
     {
         if (string.IsNullOrWhiteSpace(normalizedPath))
         {
@@ -102,9 +103,24 @@ public static class TestAssetClassifier
             return false;
         }
 
-        if (FindOwningTestProjectRoot(normalized, testProjectRoots) is not null)
+        string? owningTestRoot = FindOwningTestProjectRoot(normalized, testProjectRoots);
+        string? owningNonTestRoot = nonTestProjectRoots is { Count: > 0 }
+            ? FindOwningTestProjectRoot(normalized, nonTestProjectRoots)
+            : null;
+
+        if (owningTestRoot is not null)
         {
-            return true;
+            if (owningNonTestRoot is null || owningTestRoot.Length >= owningNonTestRoot.Length)
+            {
+                return true;
+            }
+        }
+
+        // 文件归属已明确识别的非测试项目根（如非测试 .csproj 目录）时，
+        // 严禁借 extraTestPatterns（如默认 **/*Test.cs）将生产源码（如 ConnectionTest.cs）误放行。
+        if (owningNonTestRoot is not null)
+        {
+            return false;
         }
 
         if (extraTestPatterns is { Count: > 0 })

@@ -106,16 +106,19 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
         board.BindWorktreeLocation(claimed.Id, lease.BranchName, lease.WorkspacePath, lease.BaselineId);
 
         // 原地修改批准范围内的文件，并尝试越界写 docs/guide.md
+        string guideFilePath = Path.Combine(repoDir, "docs", "guide.md");
+        DateTime originalGuideMtimeUtc = File.GetLastWriteTimeUtc(guideFilePath);
         File.WriteAllText(Path.Combine(repoDir, "src", "app.py"), "print('v1')\n", Encoding.UTF8);
-        File.WriteAllText(Path.Combine(repoDir, "docs", "guide.md"), "# Unauthorized\n", Encoding.UTF8);
+        File.WriteAllText(guideFilePath, "# Unauthorized\n", Encoding.UTF8);
 
         GovernanceGateException scopeEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
             coordinator.SubmitTaskDeliverableAsync(claimed.Id, "try out of scope", CancellationToken.None));
         Assert.Equal("SCOPE_VIOLATION", scopeEx.Code);
         Assert.Contains("docs/guide.md", scopeEx.OutOfScopeFiles);
 
-        // 恢复 docs/guide.md 后正式扩范围，应只补备份 docs/
-        File.WriteAllText(Path.Combine(repoDir, "docs", "guide.md"), "# Guide v0\n", Encoding.UTF8);
+        // 恢复 docs/guide.md（含原始基线时间戳）后正式扩范围，应只补备份 docs/
+        File.WriteAllText(guideFilePath, "# Guide v0\n", Encoding.UTF8);
+        File.SetLastWriteTimeUtc(guideFilePath, originalGuideMtimeUtc);
         var (_, addedPaths) = govSvc.ApproveExpandScope(
             claimed.Id,
             paths: ["docs/"],

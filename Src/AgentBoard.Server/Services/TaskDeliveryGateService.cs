@@ -137,7 +137,9 @@ public sealed class TaskDeliveryGateService
         TaskItem task,
         IReadOnlyCollection<string> changedPaths,
         CancellationToken cancellationToken,
-        string? candidateFingerprint = null)
+        string? candidateFingerprint = null,
+        string? candidateWorkspacePathOverride = null,
+        string? baselineRefOverride = null)
     {
         if (_governanceService is null || changedPaths is null || changedPaths.Count == 0)
         {
@@ -173,14 +175,36 @@ public sealed class TaskDeliveryGateService
             ? _boardService.Config.EvidenceBackedTestRepairMaxChangedLinesPerFile
             : TestRepairAntiCheatGuard.DEFAULT_MAX_CHANGED_LINES;
 
+        TaskItem candidateTask = !string.IsNullOrWhiteSpace(candidateWorkspacePathOverride)
+            ? new TaskItem
+            {
+                Id = task.Id,
+                Title = task.Title,
+                WorktreePath = candidateWorkspacePathOverride,
+                BranchName = task.BranchName,
+                BaselineCommitHash = !string.IsNullOrWhiteSpace(baselineRefOverride) ? baselineRefOverride : task.BaselineCommitHash,
+                BaseBranchOverride = task.BaseBranchOverride
+            }
+            : task;
+
         List<string> violations = [];
         foreach (string relPath in repairedChangedFiles)
         {
-            byte[]? baselineBytes = await _vcsProvider
-                .ExportBaselineBytesAsync(task, relPath, cancellationToken)
-                .ConfigureAwait(false);
+            byte[]? baselineBytes;
+            try
+            {
+                baselineBytes = await _vcsProvider
+                    .ExportBaselineBytesAsync(task, relPath, baselineRefOverride, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (InvalidOperationException ex)
+            {
+                violations.Add($"{relPath}: {ex.Message}");
+                continue;
+            }
+
             byte[]? candidateBytes = await _vcsProvider
-                .ExportBytesAsync(task, relPath, cancellationToken)
+                .ExportBytesAsync(candidateTask, relPath, cancellationToken)
                 .ConfigureAwait(false);
 
             string? baselineText = baselineBytes is null ? null : Encoding.UTF8.GetString(baselineBytes);

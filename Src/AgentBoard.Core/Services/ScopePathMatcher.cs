@@ -241,6 +241,25 @@ public static class ScopePathMatcher
         };
     }
 
+    public static bool HasParentTraversalSegment(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string normalized = path.Replace('\\', '/');
+        foreach (string seg in normalized.Split('/'))
+        {
+            if (seg == "..")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool ContainsWildcard(string pattern) =>
         pattern.IndexOfAny(['*', '?']) >= 0;
 

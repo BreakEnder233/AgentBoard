@@ -208,7 +208,7 @@ public static class TestCoverageDropGuard
                 byte[]? baselineBytes = await vcsProvider
                     .ExportBaselineBytesAsync(task, path, cancellationToken)
                     .ConfigureAwait(false);
-                if (baselineBytes is null || baselineBytes.Length == 0)
+                if (baselineBytes is null || baselineBytes.Length == 0 || LooksLikeBinary(baselineBytes))
                 {
                     continue;
                 }
@@ -216,6 +216,10 @@ public static class TestCoverageDropGuard
                 byte[]? currentBytes = await vcsProvider
                     .ExportBytesAsync(task, path, cancellationToken)
                     .ConfigureAwait(false);
+                if (currentBytes is { Length: > 0 } && LooksLikeBinary(currentBytes))
+                {
+                    continue;
+                }
 
                 long baselineLines = CountTextLines(baselineBytes);
                 long currentLines = currentBytes is { Length: > 0 } ? CountTextLines(currentBytes) : 0;
@@ -231,6 +235,20 @@ public static class TestCoverageDropGuard
         {
             return false;
         }
+    }
+
+    private static bool LooksLikeBinary(byte[] bytes)
+    {
+        int checkLen = Math.Min(bytes.Length, 8192);
+        for (int i = 0; i < checkLen; i++)
+        {
+            if (bytes[i] == 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static long CountTextLines(byte[] bytes)

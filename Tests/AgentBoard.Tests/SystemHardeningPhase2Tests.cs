@@ -1032,6 +1032,298 @@ public sealed class SystemHardeningPhase2Tests : IDisposable
         return JsonDocument.Parse(responseJson!);
     }
 
+    // 行为: Git 主干推进新增测试方法后，未变基工单交卷按 merge-base 对比不误拦，变基后推送前门禁按 mergeWorktreePath + baseHeadHash 精准校验（P0-3）
+    [Fact]
+    public async Task Git_MergeBaseAndPrePushGuardOverrides_PreventFalsePositivesAndValidateRebasedCandidate()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "p03-git-mergebase");
+        string dataDir = Path.Combine(_tempRoot, "p03-git-data");
+        Directory.CreateDirectory(Path.Combine(repoRoot, "Tests"));
+        Directory.CreateDirectory(dataDir);
+
+        RunGit(repoRoot, "init", "-b", "main");
+        RunGit(repoRoot, "config", "user.email", "test@agentboard.local");
+        RunGit(repoRoot, "config", "user.name", "AgentBoard Test");
+
+        string baseTest = """
+            using Xunit;
+            public class SampleTests
+            {
+                [Fact]
+                public void Case1()
+                {
+                    Assert.Equal("v1", GetValue());
+                }
+            }
+            """;
+        File.WriteAllText(Path.Combine(repoRoot, "Tests", "SampleTests.cs"), baseTest, Encoding.UTF8);
+        RunGit(repoRoot, "add", ".");
+        RunGit(repoRoot, "commit", "-m", "initial base");
+
+        // 工单分支从 commit A 切出
+        RunGit(repoRoot, "checkout", "-b", "task/t-p03");
+        string taskTest = """
+            using Xunit;
+            public class SampleTests
+            {
+                [Fact]
+                public void Case1()
+                {
+                    Assert.Equal("v2", GetValue());
+                }
+            }
+            """;
+        File.WriteAllText(Path.Combine(repoRoot, "Tests", "SampleTests.cs"), taskTest, Encoding.UTF8);
+        RunGit(repoRoot, "add", ".");
+        RunGit(repoRoot, "commit", "-m", "task update expected value");
+
+        // 上游 main 在此期间向前推进，新增了 Case2（导致 main 上有 2 个 [Fact]，而工单分支上仍是 1 个 [Fact]）
+        RunGit(repoRoot, "checkout", "main");
+        string advancedMainTest = """
+            using Xunit;
+            public class SampleTests
+            {
+                [Fact]
+                public void Case1()
+                {
+                    Assert.Equal("v1", GetValue());
+                }
+
+                [Fact]
+                public void Case2_AddedUpstream()
+                {
+                    Assert.Equal(2, 1 + 1);
+                }
+            }
+            """;
+        File.WriteAllText(Path.Combine(repoRoot, "Tests", "SampleTests.cs"), advancedMainTest, Encoding.UTF8);
+        RunGit(repoRoot, "add", ".");
+        RunGit(repoRoot, "commit", "-m", "upstream adds Case2");
+        string mainHead = RunGitOutput(repoRoot, "rev-parse", "HEAD").Trim();
+
+        // 切回任务分支以供未变基交卷检查
+        RunGit(repoRoot, "checkout", "task/t-p03");
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryName = "P03Git",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            BaseBranch = "main",
+            VcsKind = Enum_VcsKind.Git
+        };
+        SqliteTaskRepository taskRepo = new(Path.Combine(dataDir, "board.db"));
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardChangeNotifier notifier = new();
+        TaskStorageService storage = new(taskRepo, cfg, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, storageService: storage);
+        StubFailureEvidenceProvider evidenceProvider = new();
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storage, notifier);
+        gov.AttachTestFailureEvidenceProvider(evidenceProvider, (r, _) => ["Tests/"]);
+
+        TaskItem task = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "git-p03",
+            AllowedScopes = ["Src/**"],
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask();
+        board.BindWorktreeLocation(task.Id, "task/t-p03", repoRoot);
+        task = board.GetTaskDetail(task.Id)!.Task;
+
+        evidenceProvider.Set(task.Id, new TestFailureEvidence
+        {
+            RunId = "run-p03",
+            TaskId = task.Id,
+            DirectFailedFiles = new HashSet<string>(["Tests/SampleTests.cs"], StringComparer.OrdinalIgnoreCase),
+            FailedTestRoots = new HashSet<string>(["Tests/"], StringComparer.OrdinalIgnoreCase),
+            CapturedAtUtc = DateTimeOffset.UtcNow
+        });
+        var (_, autoApproved, _) = gov.RequestExpandScope(task.Id, ["Tests/SampleTests.cs"], "update expected value");
+        Assert.True(autoApproved);
+
+        ProcessRunner runner = new();
+        GitWorkspaceManager gitMgr = new(cfg, runner, new TestExecutionQueueService(board, runner, notifier, NullLogger<TestExecutionQueueService>.Instance));
+        GitVcsWorkspaceProvider vcs = new(gitMgr, cfg, runner);
+        TaskDeliveryGateService gate = new(board, vcs, gov);
+
+        // 1. 交卷前：ExportBaselineBytesAsync 按 merge-base（1 个 [Fact]）比对任务分支（1 个 [Fact]），绝不因 main 新增 Case2 而误判删测
+        await gate.EnsureEvidenceBackedTestRepairsValidAsync(task, ["Tests/SampleTests.cs"], CancellationToken.None);
+
+        // 2. 变基后预推门禁：使用 mergeWorktreePath + baseHeadHash(mainHead) 精准校验变基后的真实候选文件
+        string fakeMergeWorktree = Path.Combine(_tempRoot, "p03-fake-merge-wt");
+        Directory.CreateDirectory(Path.Combine(fakeMergeWorktree, "Tests"));
+        string validRebasedTest = """
+            using Xunit;
+            public class SampleTests
+            {
+                [Fact]
+                public void Case1()
+                {
+                    Assert.Equal("v2", GetValue());
+                }
+
+                [Fact]
+                public void Case2_AddedUpstream()
+                {
+                    Assert.Equal(2, 1 + 1);
+                }
+            }
+            """;
+        File.WriteAllText(Path.Combine(fakeMergeWorktree, "Tests", "SampleTests.cs"), validRebasedTest, Encoding.UTF8);
+        await gate.EnsureEvidenceBackedTestRepairsValidAsync(
+            task,
+            ["Tests/SampleTests.cs"],
+            CancellationToken.None,
+            candidateWorkspacePathOverride: fakeMergeWorktree,
+            baselineRefOverride: mainHead);
+
+        // 若变基结果在 mergeWorktree 中删除了上游新增的 Case2，预推门禁必须精准拦截
+        File.WriteAllText(Path.Combine(fakeMergeWorktree, "Tests", "SampleTests.cs"), taskTest, Encoding.UTF8);
+        GovernanceGateException cheatEx = await Assert.ThrowsAsync<GovernanceGateException>(() =>
+            gate.EnsureEvidenceBackedTestRepairsValidAsync(
+                task,
+                ["Tests/SampleTests.cs"],
+                CancellationToken.None,
+                candidateWorkspacePathOverride: fakeMergeWorktree,
+                baselineRefOverride: mainHead));
+        Assert.Equal("TEST_REPAIR_ANTI_CHEAT_VIOLATION", cheatEx.Code);
+    }
+
+    // 行为: Claim→Dispatch 原子 onClaimed 登记与 StartImplementationAsync 均受 in-flight 保护，且 RequeueTaskAsync 先取消残留测试（P1-1 / P1-2）
+    [Fact]
+    public async Task InFlightFencing_CoversClaimAndStartImplementation_AndRequeueCancelsTests()
+    {
+        string repoRoot = Path.Combine(_tempRoot, "p11-fencing");
+        string dataDir = Path.Combine(_tempRoot, "p11-data");
+        Directory.CreateDirectory(repoRoot);
+        Directory.CreateDirectory(dataDir);
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryName = "P11Fencing",
+            RepositoryRoot = repoRoot,
+            DataDirectory = dataDir,
+            DefaultAdapter = "gate-launch",
+            MaxConcurrency = 4,
+            MaxConcurrentTestRuns = 1,
+            VerifyCommands = ["echo p11"]
+        };
+        SqliteTaskRepository taskRepo = new(Path.Combine(dataDir, "board.db"));
+        taskRepo.Initialize();
+        BoardChangeNotifier notifier = new();
+        TaskStorageService storage = new(taskRepo, cfg, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, storageService: storage);
+        GateLaunchAdapter gateAdapter = new("gate-launch");
+        HarnessAdapterRegistry adapters = new([gateAdapter]);
+        SessionWakeHub wakeHub = new(notifier);
+        RecordingReleaseVcsProvider vcs = new(repoRoot, () => { });
+        bool testCancelled = false;
+        CancellableBlockingProcessRunner testRunner = new(() => testCancelled = true);
+        TestExecutionQueueService testQueue = new(board, testRunner, notifier, NullLogger<TestExecutionQueueService>.Instance, vcsProvider: vcs);
+        TaskExecutionCoordinator coordinator = new(
+            board,
+            gitManager: null,
+            adapters,
+            wakeHub,
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            vcsProvider: vcs,
+            testQueueService: testQueue);
+
+        // 1. TryClaimNextQueuedTask 的 onClaimed 在锁内执行，且 ManualStartQueuedTask 认领瞬间即已进入 in-flight，巡检 CAS 严禁误回收
+        bool onClaimedCalled = false;
+        TaskItem t1 = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "claim-atomic",
+            AdapterName = "gate-launch",
+            PublishImmediately = true
+        });
+        TaskItem? claimed = board.TryClaimNextQueuedTask(onClaimed: item =>
+        {
+            onClaimedCalled = item.Id == t1.Id;
+        });
+        Assert.NotNull(claimed);
+        Assert.True(onClaimedCalled);
+
+        TaskItem tManual = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "manual-start-fenced",
+            AdapterName = "gate-launch",
+            PublishImmediately = true
+        });
+        coordinator.ManualStartQueuedTask(tManual.Id);
+        // 认领后尚未进入/完成 LaunchSessionAsync 期间，in-flight 必须已生效
+        Assert.True(coordinator.IsDispatchInFlight(tManual.Id));
+        Assert.False(board.TryReturnOrphanedClaimedTaskToQueued(tManual.Id, "probe-manual", coordinator.IsDispatchInFlight));
+        await gateAdapter.EnteredLaunch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        gateAdapter.AllowFinish.TrySetResult("sess-manual");
+        await coordinator.WaitForInFlightDispatchesAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+        Assert.False(coordinator.IsDispatchInFlight(tManual.Id));
+
+        // 2. StartImplementationAsync(launchNewSession: true) 拉起会话期间受 in-flight 保护
+        GateLaunchAdapter gateAdapter2 = new("gate-launch-2");
+        HarnessAdapterRegistry adapters2 = new([gateAdapter2]);
+        TaskExecutionCoordinator coordinator2 = new(
+            board,
+            gitManager: null,
+            adapters2,
+            wakeHub,
+            NullLogger<TaskExecutionCoordinator>.Instance,
+            vcsProvider: vcs,
+            testQueueService: testQueue);
+        TaskItem t2 = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "start-impl-fenced",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            AdapterName = "gate-launch-2",
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask();
+        board.MarkPlanSubmitted(t2.Id, "plan summary", null);
+        Task<TaskItem> startTask = coordinator2.StartImplementationAsync(t2.Id, launchNewSession: true, cancellationToken: CancellationToken.None);
+        await gateAdapter2.EnteredLaunch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(coordinator2.IsDispatchInFlight(t2.Id));
+        Assert.False(board.TryReturnOrphanedClaimedTaskToQueued(t2.Id, "probe-start-impl", coordinator2.IsDispatchInFlight));
+        gateAdapter2.AllowFinish.TrySetResult("sess-start-impl");
+        TaskItem started = await startTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("sess-start-impl", started.SessionId);
+        Assert.False(coordinator2.IsDispatchInFlight(t2.Id));
+
+        // 3. RequeueTaskAsync 重置前取消残留托管测试
+        TestRunRecord run = testQueue.EnqueueTaskTestRun(t2.Id);
+        await testRunner.EnteredRun.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await coordinator2.RequeueTaskAsync(t2.Id, "manual requeue", CancellationToken.None);
+        TestRunRecord? runAfter = await testQueue.WaitForCompletionAsync(run.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(Enum_TestRunStatus.Cancelled, runAfter!.Status);
+        Assert.True(testCancelled);
+    }
+
+    private static string RunGitOutput(string workingDir, params string[] args)
+    {
+        ProcessStartInfo psi = new("git")
+        {
+            WorkingDirectory = workingDir,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        foreach (string a in args)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 git");
+        string stdout = proc.StandardOutput.ReadToEnd();
+        string stderr = proc.StandardError.ReadToEnd();
+        proc.WaitForExit(15_000);
+        if (proc.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({proc.ExitCode}): {stdout} {stderr}");
+        }
+        return stdout;
+    }
+
     private static void RunGit(string workingDir, params string[] args)
     {
         ProcessStartInfo psi = new("git")

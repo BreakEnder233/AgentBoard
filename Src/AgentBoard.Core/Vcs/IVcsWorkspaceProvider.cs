@@ -9,6 +9,8 @@ public sealed class VcsPreCommitGuardContext
     public IReadOnlySet<string> UpstreamChangedPaths { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public List<string> AutoMergedFiles { get; } = [];
     public bool IsGitRebase { get; init; }
+    public string? CandidateWorkspacePath { get; init; }
+    public string? BaselineRefOverride { get; init; }
 }
 
 public interface IVcsWorkspaceProvider
@@ -22,6 +24,12 @@ public interface IVcsWorkspaceProvider
     Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken);
     Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
         => Task.FromResult<byte[]?>(null);
+    Task<byte[]?> ExportBaselineBytesAsync(
+        TaskItem task,
+        string relativePath,
+        string? baselineRefOverride,
+        CancellationToken cancellationToken)
+        => ExportBaselineBytesAsync(task, relativePath, cancellationToken);
     Task<VcsApplyResult> ApplyToBaselineAsync(
         TaskItem task,
         VcsCandidateSnapshot? expectedSubmittedCandidate,

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace AgentBoard.Core.Services;
@@ -141,7 +142,7 @@ public static partial class TestRepairAntiCheatGuard
             return 0;
         }
 
-        string code = StripSingleLineComments(text, ext);
+        string code = StripCommentsAndInactiveBlocks(text, ext);
         return ext switch
         {
             ".cs" or ".fs" or ".vb" => DotnetTestAttrRegex().Count(code),
@@ -166,7 +167,7 @@ public static partial class TestRepairAntiCheatGuard
             return 0;
         }
 
-        string code = StripSingleLineComments(text, ext);
+        string code = StripCommentsAndInactiveBlocks(text, ext);
         return ext switch
         {
             ".cs" or ".fs" or ".vb" => DotnetSkipRegex().Count(code),
@@ -191,30 +192,344 @@ public static partial class TestRepairAntiCheatGuard
             return (0, 0);
         }
 
-        string code = StripSingleLineComments(text, ext);
+        string code = StripCommentsAndInactiveBlocks(text, ext);
         int total = GenericAssertionRegex().Count(code);
         int tautologies = TautologicalAssertionRegex().Count(code);
         return (total, Math.Min(total, tautologies));
     }
 
-    private static string StripSingleLineComments(string text, string ext)
+    private static string StripCommentsAndInactiveBlocks(string text, string ext)
     {
-        bool isPython = ext == ".py";
-        string[] lines = SplitLines(text);
-        for (int i = 0; i < lines.Length; i++)
+        if (string.IsNullOrEmpty(text))
         {
-            string line = lines[i];
-            string trimmed = line.TrimStart();
+            return string.Empty;
+        }
+
+        string normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        bool isPython = ext == ".py";
+        bool isVb = ext == ".vb";
+        bool isFSharp = ext == ".fs";
+        bool supportsPreprocessorIfFalse = ext is ".cs" or ".cpp" or ".c" or ".h" or ".hpp" or ".cc" or ".cxx";
+
+        StringBuilder sb = new(normalized.Length);
+        int i = 0;
+        int n = normalized.Length;
+
+        while (i < n)
+        {
+            char c = normalized[i];
+
             if (isPython)
             {
-                if (trimmed.StartsWith('#'))
+                // Python 字符串字面量（支持三引号与单/双引号，保留内容骨架以避免误把字符串内 '#' 当作注释）
+                if (c is '"' or '\'')
                 {
+                    if (i + 2 < n && normalized[i + 1] == c && normalized[i + 2] == c)
+                    {
+                        sb.Append(c, 3);
+                        i += 3;
+                        while (i < n)
+                        {
+                            if (normalized[i] == '\\' && i + 1 < n)
+                            {
+                                sb.Append(' ');
+                                i += 2;
+                                continue;
+                            }
+                            if (i + 2 < n && normalized[i] == c && normalized[i + 1] == c && normalized[i + 2] == c)
+                            {
+                                sb.Append(c, 3);
+                                i += 3;
+                                break;
+                            }
+                            sb.Append(normalized[i] == '\n' ? '\n' : ' ');
+                            i++;
+                        }
+                        continue;
+                    }
+
+                    sb.Append(c);
+                    i++;
+                    while (i < n && normalized[i] != '\n')
+                    {
+                        if (normalized[i] == '\\' && i + 1 < n)
+                        {
+                            sb.Append(' ');
+                            i += 2;
+                            continue;
+                        }
+                        if (normalized[i] == c)
+                        {
+                            sb.Append(c);
+                            i++;
+                            break;
+                        }
+                        sb.Append(' ');
+                        i++;
+                    }
+                    continue;
+                }
+
+                // Python 单行与行尾 # 注释
+                if (c == '#')
+                {
+                    while (i < n && normalized[i] != '\n')
+                    {
+                        i++;
+                    }
+                    continue;
+                }
+
+                sb.Append(c);
+                i++;
+                continue;
+            }
+
+            if (isVb)
+            {
+                if (c == '"')
+                {
+                    sb.Append('"');
+                    i++;
+                    while (i < n && normalized[i] != '\n')
+                    {
+                        if (normalized[i] == '"')
+                        {
+                            if (i + 1 < n && normalized[i + 1] == '"')
+                            {
+                                sb.Append(' ');
+                                i += 2;
+                                continue;
+                            }
+                            sb.Append('"');
+                            i++;
+                            break;
+                        }
+                        sb.Append(' ');
+                        i++;
+                    }
+                    continue;
+                }
+
+                if (c == '\'')
+                {
+                    while (i < n && normalized[i] != '\n')
+                    {
+                        i++;
+                    }
+                    continue;
+                }
+
+                sb.Append(c);
+                i++;
+                continue;
+            }
+
+            // C# 逐字字符串 @"..." 与 $@"..."
+            if (c == '@' && i + 1 < n && normalized[i + 1] == '"')
+            {
+                sb.Append("@\"");
+                i += 2;
+                while (i < n)
+                {
+                    if (normalized[i] == '"')
+                    {
+                        if (i + 1 < n && normalized[i + 1] == '"')
+                        {
+                            sb.Append(' ');
+                            i += 2;
+                            continue;
+                        }
+                        sb.Append('"');
+                        i++;
+                        break;
+                    }
+                    sb.Append(normalized[i] == '\n' ? '\n' : ' ');
+                    i++;
+                }
+                continue;
+            }
+
+            // C# 原始字符串字面量 """..."""
+            if (c == '"' && i + 2 < n && normalized[i + 1] == '"' && normalized[i + 2] == '"')
+            {
+                int quoteCount = 0;
+                while (i + quoteCount < n && normalized[i + quoteCount] == '"')
+                {
+                    quoteCount++;
+                }
+                sb.Append('"', quoteCount);
+                i += quoteCount;
+                while (i < n)
+                {
+                    if (normalized[i] == '"')
+                    {
+                        int closeCount = 0;
+                        while (i + closeCount < n && normalized[i + closeCount] == '"')
+                        {
+                            closeCount++;
+                        }
+                        if (closeCount >= quoteCount)
+                        {
+                            sb.Append('"', quoteCount);
+                            i += quoteCount;
+                            break;
+                        }
+                        sb.Append(' ', closeCount);
+                        i += closeCount;
+                        continue;
+                    }
+                    sb.Append(normalized[i] == '\n' ? '\n' : ' ');
+                    i++;
+                }
+                continue;
+            }
+
+            // 普通双引号 / 单引号 / 反引号字符串字面量（将内部替换为空格以防止在字符串中伪造 [Fact]/Assert.）
+            if (c is '"' or '\'' or '`')
+            {
+                bool allowMultiline = c == '`';
+                sb.Append(c);
+                i++;
+                while (i < n)
+                {
+                    if (!allowMultiline && normalized[i] == '\n')
+                    {
+                        break;
+                    }
+                    if (normalized[i] == '\\' && i + 1 < n && normalized[i + 1] != '\n')
+                    {
+                        sb.Append(' ');
+                        i += 2;
+                        continue;
+                    }
+                    if (normalized[i] == c)
+                    {
+                        sb.Append(c);
+                        i++;
+                        break;
+                    }
+                    sb.Append(normalized[i] == '\n' ? '\n' : ' ');
+                    i++;
+                }
+                continue;
+            }
+
+            // 单行注释与行尾注释 // ...
+            if (c == '/' && i + 1 < n && normalized[i + 1] == '/')
+            {
+                while (i < n && normalized[i] != '\n')
+                {
+                    i++;
+                }
+                continue;
+            }
+
+            // 多行块注释 /* ... */
+            if (c == '/' && i + 1 < n && normalized[i + 1] == '*')
+            {
+                i += 2;
+                while (i < n)
+                {
+                    if (normalized[i] == '*' && i + 1 < n && normalized[i + 1] == '/')
+                    {
+                        i += 2;
+                        break;
+                    }
+                    if (normalized[i] == '\n')
+                    {
+                        sb.Append('\n');
+                    }
+                    i++;
+                }
+                continue;
+            }
+
+            // F# 块注释 (* ... *)
+            if (isFSharp && c == '(' && i + 1 < n && normalized[i + 1] == '*')
+            {
+                int depth = 1;
+                i += 2;
+                while (i < n && depth > 0)
+                {
+                    if (normalized[i] == '(' && i + 1 < n && normalized[i + 1] == '*')
+                    {
+                        depth++;
+                        i += 2;
+                        continue;
+                    }
+                    if (normalized[i] == '*' && i + 1 < n && normalized[i + 1] == ')')
+                    {
+                        depth--;
+                        i += 2;
+                        continue;
+                    }
+                    if (normalized[i] == '\n')
+                    {
+                        sb.Append('\n');
+                    }
+                    i++;
+                }
+                continue;
+            }
+
+            sb.Append(c);
+            i++;
+        }
+
+        string stripped = sb.ToString();
+        if (!supportsPreprocessorIfFalse)
+        {
+            return stripped;
+        }
+
+        return StripInactivePreprocessorIfFalseBlocks(stripped);
+    }
+
+    private static string StripInactivePreprocessorIfFalseBlocks(string code)
+    {
+        string[] lines = code.Split('\n');
+        int inactiveDepth = 0;
+        int activeNestedDepth = 0;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string trimmed = lines[i].Trim();
+            if (inactiveDepth > 0)
+            {
+                if (trimmed.StartsWith("#if", StringComparison.Ordinal))
+                {
+                    inactiveDepth++;
+                }
+                else if (trimmed.StartsWith("#endif", StringComparison.Ordinal))
+                {
+                    inactiveDepth--;
+                }
+                else if (inactiveDepth == 1 && (trimmed.StartsWith("#else", StringComparison.Ordinal) || trimmed.StartsWith("#elif", StringComparison.Ordinal)))
+                {
+                    inactiveDepth = 0;
+                    activeNestedDepth++;
+                }
+                lines[i] = string.Empty;
+                continue;
+            }
+
+            if (trimmed.StartsWith("#if", StringComparison.Ordinal))
+            {
+                string cond = trimmed[3..].Trim();
+                if (string.Equals(cond, "false", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(cond, "0", StringComparison.Ordinal))
+                {
+                    inactiveDepth = 1;
                     lines[i] = string.Empty;
                 }
+                else if (activeNestedDepth > 0)
+                {
+                    activeNestedDepth++;
+                }
             }
-            else if (trimmed.StartsWith("//", StringComparison.Ordinal))
+            else if (activeNestedDepth > 0 && trimmed.StartsWith("#endif", StringComparison.Ordinal))
             {
-                lines[i] = string.Empty;
+                activeNestedDepth--;
             }
         }
 

@@ -754,12 +754,54 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
 
         TestRunRecord? blockerDone = await gitQueue.WaitForCompletionAsync(blockerRun.RunId, CancellationToken.None);
         Assert.NotNull(blockerDone);
-        Assert.False(blockerDone!.ReusableForMerge);
+        Assert.Equal(Enum_TestRunStatus.Cancelled, blockerDone!.Status);
+        Assert.False(blockerDone.ReusableForMerge);
         Assert.False(gitQueue.HasAnyVerifiedTreeForTask(blocker.Id, "default"));
 
         TestRunRecord? driftedDone = await gitQueue.WaitForCompletionAsync(driftedRun.RunId, CancellationToken.None);
         Assert.Equal(Enum_TestRunStatus.Cancelled, driftedDone!.Status);
         Assert.False(gitRunner.WasStarted(drifted.WorktreePath!));
+
+        // C. 后置树采样阶段取消必须正常回收并发槽并释放等待者（P0-1 防槽位泄漏）
+        string postCancelDir = Path.Combine(_tempRoot, "lease-post-cancel");
+        Directory.CreateDirectory(postCancelDir);
+        BoardProjectConfig postCfg = new()
+        {
+            RepositoryName = "PostCancel",
+            RepositoryRoot = postCancelDir,
+            DataDirectory = postCancelDir,
+            MaxConcurrency = 4,
+            MaxConcurrentTestRuns = 1,
+            VerifyCommands = ["echo post-cancel"]
+        };
+        SqliteTaskRepository postRepo = new(Path.Combine(postCancelDir, "board.db"));
+        postRepo.Initialize();
+        BoardChangeNotifier postNotifier = new();
+        TaskBoardService postBoard = new(postRepo, postCfg, postNotifier);
+        PostCaptureCancelRunner postRunner = new();
+        TestExecutionQueueService postQueue = new(
+            postBoard,
+            postRunner,
+            postNotifier,
+            NullLogger<TestExecutionQueueService>.Instance);
+
+        TaskItem t1 = CreateTaskWithWorkdir(postBoard, postCancelDir, "post-cancel-1", "task/t-pc1");
+        TaskItem t2 = CreateTaskWithWorkdir(postBoard, postCancelDir, "post-cancel-2", "task/t-pc2");
+        postRunner.TargetWorkDir = t1.WorktreePath;
+
+        TestRunRecord r1 = postQueue.EnqueueTaskTestRun(t1.Id);
+        await postRunner.PostCaptureEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        TestRunRecord r2 = postQueue.EnqueueTaskTestRun(t2.Id);
+
+        int cancelled = await postQueue.CancelRunsForTaskAsync(t1.Id, "后置树采样阶段取消", TimeSpan.FromSeconds(5));
+        Assert.Equal(1, cancelled);
+
+        TestRunRecord? r1Done = await postQueue.WaitForCompletionAsync(r1.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(Enum_TestRunStatus.Cancelled, r1Done!.Status);
+
+        // 若未泄漏并发槽，排队的 r2 应立即获得槽位并完成
+        TestRunRecord? r2Done = await postQueue.WaitForCompletionAsync(r2.RunId, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(Enum_TestRunStatus.Succeeded, r2Done!.Status);
 
         // B. Directory InPlaceBackup 真实 Provider：工单 A 释放原地锁后由工单 B 接管，A 的排队测试自动取消不执行
         string inPlaceRepo = Path.Combine(_tempRoot, "lease-dir-inplace");
@@ -866,6 +908,299 @@ public sealed class SystemHardeningPhase1Tests : IDisposable
         if (p.ExitCode != 0)
         {
             throw new InvalidOperationException($"git {string.Join(' ', args)} failed: {err}");
+        }
+    }
+
+    // 行为: TestRepairAntiCheatGuard 剥离块注释、行尾注释与 #if false 失活块，拦截注释绕过作弊（P0-4）
+    [Fact]
+    public void TestRepairAntiCheatGuard_BlocksBlockCommentTrailingCommentAndIfFalseBypass()
+    {
+        string baseline = """
+            using Xunit;
+            public class SecurityTests
+            {
+                [Fact]
+                public void CaseA()
+                {
+                    Assert.Equal(42, Compute());
+                }
+
+                [Fact]
+                public void CaseB()
+                {
+                    Assert.Equal(99, ComputeOther());
+                }
+            }
+            """;
+
+        // 1. 块注释 /* ... */ 包裹整个测试方法
+        string blockCommented = """
+            using Xunit;
+            public class SecurityTests
+            {
+                [Fact]
+                public void CaseA()
+                {
+                    Assert.Equal(42, Compute());
+                }
+
+                /*
+                [Fact]
+                public void CaseB()
+                {
+                    Assert.Equal(99, ComputeOther());
+                }
+                */
+            }
+            """;
+        TestRepairAntiCheatResult resBlock = TestRepairAntiCheatGuard.Evaluate("Tests/SecurityTests.cs", baseline, blockCommented);
+        Assert.False(resBlock.Passed);
+        Assert.Equal("TEST_METHODS_REDUCED", resBlock.ViolationCode);
+
+        // 2. 行尾注释隐藏伪造断言并将原断言替换为恒真
+        string trailingCommentCheat = """
+            using Xunit;
+            public class SecurityTests
+            {
+                [Fact]
+                public void CaseA()
+                {
+                    Assert.True(true); // Assert.Equal(42, Compute());
+                }
+
+                [Fact]
+                public void CaseB()
+                {
+                    Assert.Equal(99, ComputeOther());
+                }
+            }
+            """;
+        TestRepairAntiCheatResult resTrailing = TestRepairAntiCheatGuard.Evaluate("Tests/SecurityTests.cs", baseline, trailingCommentCheat);
+        Assert.False(resTrailing.Passed);
+        Assert.Equal("TAUTOLOGICAL_ASSERTION_CHEAT", resTrailing.ViolationCode);
+
+        // 3. #if false 屏蔽测试方法
+        string ifFalseDisabled = """
+            using Xunit;
+            public class SecurityTests
+            {
+                [Fact]
+                public void CaseA()
+                {
+                    Assert.Equal(42, Compute());
+                }
+            #if false
+                [Fact]
+                public void CaseB()
+                {
+                    Assert.Equal(99, ComputeOther());
+                }
+            #endif
+            }
+            """;
+        TestRepairAntiCheatResult resIfFalse = TestRepairAntiCheatGuard.Evaluate("Tests/SecurityTests.cs", baseline, ifFalseDisabled);
+        Assert.False(resIfFalse.Passed);
+        Assert.Equal("TEST_METHODS_REDUCED", resIfFalse.ViolationCode);
+    }
+
+    // 行为: 非测试 .NET 项目内命名命中 **/*Test.cs 的生产源码不可借 extraTestPatterns 误放行，而嵌套测试项目根仍正常放行（P1-4）
+    [Fact]
+    public void TestAssetClassifier_BlocksNonTestProjectProductionFileMatchingTestNamePattern()
+    {
+        string repoDir = Path.Combine(_tempRoot, "nontest-root-check");
+        Directory.CreateDirectory(Path.Combine(repoDir, "Engine"));
+        Directory.CreateDirectory(Path.Combine(repoDir, "Engine", "tests", "Engine.Tests"));
+        File.WriteAllText(
+            Path.Combine(repoDir, "Engine", "Engine.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup></Project>",
+            Encoding.UTF8);
+        File.WriteAllText(
+            Path.Combine(repoDir, "Engine", "tests", "Engine.Tests", "Engine.Tests.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>",
+            Encoding.UTF8);
+
+        IReadOnlyList<string> testRoots = SmartTestPresetResolver.DiscoverTestProjectRoots(repoDir);
+        IReadOnlyList<string> nonTestRoots = SmartTestPresetResolver.DiscoverNonTestProjectRoots(repoDir);
+
+        Assert.Contains("Engine/tests/Engine.Tests/", testRoots);
+        Assert.Contains("Engine/", nonTestRoots);
+
+        string[] defaultPatterns = ["**/*Test.cs", "**/*Tests.cs"];
+        Assert.False(TestAssetClassifier.IsPureTestSourceFile(
+            "Engine/ConnectionTest.cs",
+            testRoots,
+            defaultPatterns,
+            repoDir,
+            worktreePath: null,
+            nonTestProjectRoots: nonTestRoots));
+        Assert.True(TestAssetClassifier.IsPureTestSourceFile(
+            "Engine/tests/Engine.Tests/ConnectionTests.cs",
+            testRoots,
+            defaultPatterns,
+            repoDir,
+            worktreePath: null,
+            nonTestProjectRoots: nonTestRoots));
+    }
+
+    // 行为: Directory 与 SVN InPlaceBackup 下“先修改测试文件再调用 HydrateExpandedScopesAsync”严禁污染基线或把本工单改动标为 PreExistingDirty（P0-2）
+    [Fact]
+    public async Task InPlaceBackup_HydrateExpandedScopes_DoesNotPoisonBaselineWhenFileModifiedBeforeExpand()
+    {
+        // A. Directory InPlaceBackup
+        string dirRepo = Path.Combine(_tempRoot, "p02-dir-inplace");
+        string dirData = Path.Combine(_tempRoot, "p02-dir-data");
+        Directory.CreateDirectory(Path.Combine(dirRepo, "Src"));
+        Directory.CreateDirectory(Path.Combine(dirRepo, "Tests"));
+        File.WriteAllText(Path.Combine(dirRepo, "Src", "App.cs"), "public class App {}\n", Encoding.UTF8);
+        string originalTest = "using Xunit;\npublic class LockedTests { [Fact] public void A() { Assert.Equal(1, 1); } [Fact] public void B() { Assert.Equal(2, 2); } }\n";
+        string dirTestPath = Path.Combine(dirRepo, "Tests", "LockedTests.cs");
+        File.WriteAllText(dirTestPath, originalTest, Encoding.UTF8);
+
+        BoardProjectConfig dirCfg = new()
+        {
+            RepositoryName = "P02Dir",
+            RepositoryRoot = dirRepo,
+            DataDirectory = dirData,
+            VcsKind = Enum_VcsKind.Directory,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup
+        };
+        DirectorySnapshotWorkspaceProvider dirProvider = new(dirCfg);
+        TaskItem dirTask = new()
+        {
+            Id = 901,
+            Title = "dir-p02",
+            AllowedScopes = ["Src/**"],
+            ExcludedScopes = ["Tests/**"]
+        };
+        VcsWorkspaceLease dirLease = await dirProvider.IsolateAsync(dirTask, CancellationToken.None);
+        dirTask.WorktreePath = dirLease.WorkspacePath;
+
+        // 模拟先篡改测试文件（删掉一个 [Fact]），再扩范围水合：严禁将篡改内容写入基线备份
+        File.WriteAllText(dirTestPath, "using Xunit;\npublic class LockedTests { [Fact] public void A() { Assert.Equal(1, 1); } }\n", Encoding.UTF8);
+        File.SetLastWriteTimeUtc(dirTestPath, DateTime.UtcNow.AddSeconds(5));
+
+        await dirProvider.HydrateExpandedScopesAsync(dirTask, ["Tests/LockedTests.cs"], CancellationToken.None);
+        Assert.False(File.Exists(Path.Combine(dirLease.BackupPath!, "Tests", "LockedTests.cs")));
+
+        // 改动文件不得从变更集隐身，且读取基线不得返回篡改内容（触发可信基线缺失拦截）
+        VcsCandidateSnapshot dirSnap = await dirProvider.CaptureCandidateAsync(dirTask, CancellationToken.None);
+        Assert.Contains("Tests/LockedTests.cs", dirSnap.ChangedPaths);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            dirProvider.ExportBaselineBytesAsync(dirTask, "Tests/LockedTests.cs", CancellationToken.None));
+
+        await dirProvider.ReleaseIsolationAsync(dirTask, deleteBranch: false, CancellationToken.None);
+
+        // B. SVN InPlaceBackup
+        string svnRepo = Path.Combine(_tempRoot, "p02-svn-inplace");
+        string svnData = Path.Combine(_tempRoot, "p02-svn-data");
+        Directory.CreateDirectory(Path.Combine(svnRepo, ".svn"));
+        Directory.CreateDirectory(Path.Combine(svnRepo, "Src"));
+        Directory.CreateDirectory(Path.Combine(svnRepo, "Tests"));
+        File.WriteAllText(Path.Combine(svnRepo, "Src", "App.cs"), "public class App {}\n", Encoding.UTF8);
+        string svnTestPath = Path.Combine(svnRepo, "Tests", "LockedTests.cs");
+        File.WriteAllText(svnTestPath, originalTest, Encoding.UTF8);
+
+        bool testMarkedDirtyInSvn = false;
+        StubProcessRunner svnRunner = new((exe, args, wd) =>
+        {
+            if (args.Count > 0 && args[0] == "info")
+            {
+                return new CommandExecutionResult { ExitCode = 0, StandardOutput = "Revision: 10\n" };
+            }
+            if (args.Count > 0 && args[0] == "status")
+            {
+                string output = testMarkedDirtyInSvn
+                    ? $"M       {Path.Combine("Tests", "LockedTests.cs")}\n"
+                    : string.Empty;
+                return new CommandExecutionResult { ExitCode = 0, StandardOutput = output };
+            }
+            if (args.Count >= 4 && args[0] == "cat" && args[1] == "-r" && args[2] == "BASE")
+            {
+                return new CommandExecutionResult { ExitCode = 0, StandardOutput = originalTest };
+            }
+            return new CommandExecutionResult { ExitCode = 0, StandardOutput = string.Empty };
+        });
+
+        BoardProjectConfig svnCfg = new()
+        {
+            RepositoryName = "P02Svn",
+            RepositoryRoot = svnRepo,
+            DataDirectory = svnData,
+            VcsKind = Enum_VcsKind.Svn,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.InPlaceBackup
+        };
+        SvnWorkspaceProvider svnProvider = new(svnCfg, svnRunner);
+        TaskItem svnTask = new()
+        {
+            Id = 902,
+            Title = "svn-p02",
+            AllowedScopes = ["Src/**"],
+            ExcludedScopes = ["Tests/**"]
+        };
+        VcsWorkspaceLease svnLease = await svnProvider.IsolateAsync(svnTask, CancellationToken.None);
+        svnTask.WorktreePath = svnLease.WorkspacePath;
+
+        // 先改脏测试文件再水合：严禁误收入 PreExistingDirty/ScopeBackups，须暴露改动并由 svn cat -r BASE 返回真实基线
+        File.WriteAllText(svnTestPath, "using Xunit;\npublic class LockedTests { [Fact] public void A() { Assert.Equal(1, 1); } }\n", Encoding.UTF8);
+        File.SetLastWriteTimeUtc(svnTestPath, DateTime.UtcNow.AddSeconds(5));
+        testMarkedDirtyInSvn = true;
+
+        await svnProvider.HydrateExpandedScopesAsync(svnTask, ["Tests/LockedTests.cs"], CancellationToken.None);
+        VcsCandidateSnapshot svnSnap = await svnProvider.CaptureCandidateAsync(svnTask, CancellationToken.None);
+        Assert.Contains("Tests/LockedTests.cs", svnSnap.ChangedPaths);
+
+        byte[]? svnBase = await svnProvider.ExportBaselineBytesAsync(svnTask, "Tests/LockedTests.cs", CancellationToken.None);
+        Assert.NotNull(svnBase);
+        Assert.Equal(originalTest, Encoding.UTF8.GetString(svnBase!));
+        TestRepairAntiCheatResult svnCheat = TestRepairAntiCheatGuard.Evaluate(
+            "Tests/LockedTests.cs",
+            Encoding.UTF8.GetString(svnBase!),
+            File.ReadAllText(svnTestPath, Encoding.UTF8));
+        Assert.False(svnCheat.Passed);
+        Assert.Equal("TEST_METHODS_REDUCED", svnCheat.ViolationCode);
+
+        await svnProvider.ReleaseIsolationAsync(svnTask, deleteBranch: false, CancellationToken.None);
+    }
+
+    private sealed class PostCaptureCancelRunner : IProcessRunner
+    {
+        private int _statusCalls;
+        public string? TargetWorkDir { get; set; }
+        public TaskCompletionSource<bool> PostCaptureEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<CommandExecutionResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            if (arguments.Count > 0 &&
+                arguments[0] == "status" &&
+                !string.IsNullOrWhiteSpace(TargetWorkDir) &&
+                string.Equals(Path.GetFullPath(workingDirectory), Path.GetFullPath(TargetWorkDir), StringComparison.OrdinalIgnoreCase))
+            {
+                int call = Interlocked.Increment(ref _statusCalls);
+                if (call == 2)
+                {
+                    PostCaptureEntered.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            string stdout = arguments.Count > 0 && arguments[0] == "status" ? string.Empty : "mock-tree-hash";
+            return new CommandExecutionResult { ExitCode = 0, StandardOutput = stdout };
+        }
+
+        public Task<CommandExecutionResult> RunShellCommandAsync(
+            string shellCommand,
+            string workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new CommandExecutionResult { ExitCode = 0, StandardOutput = "ok" });
         }
     }
 

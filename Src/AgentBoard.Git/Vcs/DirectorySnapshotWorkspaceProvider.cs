@@ -547,7 +547,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
     public async Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
     {
         string normalized = ScopePathMatcher.NormalizePath(relativePath);
-        if (string.IsNullOrEmpty(normalized))
+        if (string.IsNullOrEmpty(normalized) || ScopePathMatcher.HasParentTraversalSegment(normalized))
         {
             return null;
         }
@@ -581,7 +581,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         string normalized = ScopePathMatcher.NormalizePath(relativePath);
-        if (string.IsNullOrEmpty(normalized) || HasParentTraversalSegment(normalized))
+        if (string.IsNullOrEmpty(normalized) || ScopePathMatcher.HasParentTraversalSegment(normalized))
         {
             return null;
         }
@@ -618,22 +618,28 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
 
             if (manifest.StatIndex.TryGetValue(normalized, out StatIndexEntry? stat))
             {
+                string repoFull;
                 try
                 {
-                    string repoFull = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
-                    if (File.Exists(repoFull))
-                    {
-                        FileInfo fi = new(repoFull);
-                        if (fi.Length == stat.SizeBytes && fi.LastWriteTimeUtc.Ticks == stat.LastWriteTicksUtc)
-                        {
-                            return await File.ReadAllBytesAsync(repoFull, cancellationToken).ConfigureAwait(false);
-                        }
-                    }
+                    repoFull = ResolveSafeTargetPath(_config.RepositoryRoot, normalized);
                 }
                 catch
                 {
                     return null;
                 }
+
+                if (File.Exists(repoFull))
+                {
+                    FileInfo fi = new(repoFull);
+                    if (fi.Length == stat.SizeBytes && fi.LastWriteTimeUtc.Ticks == stat.LastWriteTicksUtc)
+                    {
+                        return await File.ReadAllBytesAsync(repoFull, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                // 文件在隔离起点存在于 StatIndex 但未建干净基线备份前已被修改或删除，绝不伪造基线。
+                throw new InvalidOperationException(
+                    $"原地备份模式下文件 {normalized} 在建立基线备份前已被提前修改或删除，无法读取可信基线内容。");
             }
 
             return null;
@@ -658,18 +664,6 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         return null;
-    }
-
-    private static bool HasParentTraversalSegment(string normalizedPath)
-    {
-        foreach (string seg in normalizedPath.Split('/'))
-        {
-            if (seg == "..")
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     public async Task<VcsApplyResult> ApplyToBaselineAsync(
@@ -1265,9 +1259,28 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             throwOnLimit: false,
             cancellationToken);
 
-        List<ProbedFileInfo> toBackup = extraFiles
-            .Where(f => !manifest.Entries.ContainsKey(f.RelativePath))
-            .ToList();
+        List<ProbedFileInfo> toBackup = [];
+        foreach (ProbedFileInfo f in extraFiles)
+        {
+            if (manifest.Entries.ContainsKey(f.RelativePath))
+            {
+                continue;
+            }
+
+            if (manifest.StatIndex.TryGetValue(f.RelativePath, out StatIndexEntry? origStat))
+            {
+                if (f.SizeBytes == origStat.SizeBytes && f.LastWriteTicksUtc == origStat.LastWriteTicksUtc)
+                {
+                    toBackup.Add(f);
+                }
+                // 文件与隔离起点 StatIndex 已发生漂移（先改后扩）：绝不将已篡改文件拷贝进基线备份，保留 StatIndex 供变更检测与防作弊门禁识别。
+            }
+            else if (manifest.StatIndexTruncated)
+            {
+                toBackup.Add(f);
+            }
+            // 非截断模式且不在 StatIndex 中：属于隔离后新建的文件，无原始基线，不写入 manifest.Entries。
+        }
 
         bool modified = false;
         if (toBackup.Count > 0)

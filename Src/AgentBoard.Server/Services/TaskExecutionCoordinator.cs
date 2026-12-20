@@ -43,6 +43,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly MergeRetryCoordinator _mergeRetryCoordinator;
     private readonly ILogger<TaskExecutionCoordinator> _logger;
     private readonly ConcurrentDictionary<long, DateTimeOffset> _inFlightDispatches = new();
+    private readonly Dictionary<long, int> _inFlightRefCounts = [];
     private readonly Lock _inFlightDrainLock = new();
     private readonly SemaphoreSlim _inPlaceAcquireGate = new(1, 1);
     private TaskCompletionSource<bool>? _inFlightDrainTcs;
@@ -96,7 +97,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         _messageService = messageService;
         _mergeProgressObserver = mergeProgressObserver;
         _promptProfileResolver = promptProfileResolver ?? new AdapterPromptProfileResolver(adapterRegistry, boardService);
-        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager, _vcsProvider);
+        _archiveService = new TaskSessionArchiveService(boardService, adapterRegistry, logger, gitManager, _vcsProvider, testQueueService);
         _mergeRetryCoordinator = new MergeRetryCoordinator(
             boardService,
             adapterRegistry,
@@ -566,11 +567,19 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
     }
 
+    internal void MarkDispatchInFlight(long taskId) => EnterInFlightDispatch(taskId);
+    internal void UnmarkDispatchInFlight(long taskId) => ExitInFlightDispatch(taskId);
+
     private void EnterInFlightDispatch(long taskId)
     {
         lock (_inFlightDrainLock)
         {
-            _inFlightDispatches[taskId] = DateTimeOffset.UtcNow;
+            int next = _inFlightRefCounts.TryGetValue(taskId, out int cur) ? cur + 1 : 1;
+            _inFlightRefCounts[taskId] = next;
+            if (next == 1)
+            {
+                _inFlightDispatches[taskId] = DateTimeOffset.UtcNow;
+            }
         }
     }
 
@@ -578,6 +587,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
     {
         lock (_inFlightDrainLock)
         {
+            if (_inFlightRefCounts.TryGetValue(taskId, out int cur) && cur > 1)
+            {
+                _inFlightRefCounts[taskId] = cur - 1;
+                return;
+            }
+
+            _inFlightRefCounts.Remove(taskId);
             _inFlightDispatches.TryRemove(taskId, out _);
             if (_inFlightDispatches.IsEmpty && _inFlightDrainTcs is not null)
             {
@@ -925,87 +941,102 @@ public sealed class TaskExecutionCoordinator : IDisposable
         }
 
         TaskItem isolationTask = CloneTaskForIsolation(detail.Task, resolvedScopes);
-        VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
-        SyncIsolationStateToRuntime();
-        TaskItem updated = _boardService.MarkImplementationStarted(
-            taskId,
-            lease.BranchName,
-            lease.WorkspacePath,
-            lease.BaselineId,
-            planVersionId,
-            resolvedScopes,
-            approvalText,
-            approvedBy,
-            approvalSource);
-
         if (launchNewSession)
         {
-            IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
-            if (!adapter.IsAvailable)
-            {
-                throw new InvalidOperationException($"运行环境 {adapter.Name} 当前不可用，无法自动拉起开发会话。");
-            }
-
-            TaskDetailSnapshot latestDetail = _boardService.GetTaskDetail(taskId) ?? detail;
-            TaskItem autoModeClone = CloneAsAutoImplement(latestDetail.Task);
-            TaskDetailSnapshot autoDetail = new()
-            {
-                Task = autoModeClone,
-                ParentTask = latestDetail.ParentTask,
-                ParentContext = latestDetail.ParentContext,
-                Subtasks = latestDetail.Subtasks,
-                SubtaskProgress = latestDetail.SubtaskProgress,
-                Tags = latestDetail.Tags,
-                Prerequisites = latestDetail.Prerequisites,
-                Dependents = latestDetail.Dependents,
-                Events = latestDetail.Events,
-                Messages = latestDetail.Messages,
-                Attachments = latestDetail.Attachments,
-                StorageDirPath = latestDetail.StorageDirPath,
-                WorkspaceFiles = latestDetail.WorkspaceFiles,
-                Governance = latestDetail.Governance
-            };
-
-            HydratedContextPack? implHydratedContext = autoDetail.Task.ContextRefs.Count > 0
-                ? TaskContextHydrator.Hydrate(
-                    lease.WorkspacePath,
-                    autoDetail.Task.ContextRefs,
-                    _boardService.Config,
-                    _boardService.Config.RepositoryRoot,
-                    latestDetail.StorageDirPath)
-                : null;
-            string basePrompt = TaskPromptBuilder.BuildInitialPrompt(
-                autoDetail,
-                _boardService.Config,
-                lease.WorkspacePath,
-                lease.BranchName,
-                _tagService?.CollectPromptHints(updated.TagIds),
-                adapter.Capabilities.PromptProfile,
-                hydratedContext: implHydratedContext,
-                vcsCapabilities: _vcsProvider.Capabilities);
-            string fullPrompt = string.IsNullOrWhiteSpace(updated.PlanSummary)
-                ? basePrompt
-                : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
-
-            string sessionTitle = $"[#{updated.Id}][Dev] {updated.Title}";
-            AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
-            {
-                Task = updated,
-                SessionTitle = sessionTitle,
-                Prompt = fullPrompt,
-                ExecutionMode = Enum_ExecutionMode.AutoImplement,
-                RepositoryRoot = _boardService.Config.RepositoryRoot,
-                WorktreePath = lease.WorkspacePath,
-                PromptTempDirectory = latestDetail.StorageDirPath,
-                RepositoryId = _boardService.Config.RepositoryId,
-                ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0),
-                Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
-            }, cancellationToken).ConfigureAwait(false);
-
-            updated = _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, lease.BranchName, lease.WorkspacePath);
+            EnterInFlightDispatch(taskId);
         }
 
-        return updated;
+        try
+        {
+            VcsWorkspaceLease lease = await _vcsProvider.IsolateAsync(isolationTask, cancellationToken).ConfigureAwait(false);
+            SyncIsolationStateToRuntime();
+            TaskItem updated = _boardService.MarkImplementationStarted(
+                taskId,
+                lease.BranchName,
+                lease.WorkspacePath,
+                lease.BaselineId,
+                planVersionId,
+                resolvedScopes,
+                approvalText,
+                approvedBy,
+                approvalSource);
+
+            if (launchNewSession)
+            {
+                IHarnessAdapter adapter = _adapterRegistry.Resolve(updated.AdapterName);
+                if (!adapter.IsAvailable)
+                {
+                    throw new InvalidOperationException($"运行环境 {adapter.Name} 当前不可用，无法自动拉起开发会话。");
+                }
+
+                TaskDetailSnapshot latestDetail = _boardService.GetTaskDetail(taskId) ?? detail;
+                TaskItem autoModeClone = CloneAsAutoImplement(latestDetail.Task);
+                TaskDetailSnapshot autoDetail = new()
+                {
+                    Task = autoModeClone,
+                    ParentTask = latestDetail.ParentTask,
+                    ParentContext = latestDetail.ParentContext,
+                    Subtasks = latestDetail.Subtasks,
+                    SubtaskProgress = latestDetail.SubtaskProgress,
+                    Tags = latestDetail.Tags,
+                    Prerequisites = latestDetail.Prerequisites,
+                    Dependents = latestDetail.Dependents,
+                    Events = latestDetail.Events,
+                    Messages = latestDetail.Messages,
+                    Attachments = latestDetail.Attachments,
+                    StorageDirPath = latestDetail.StorageDirPath,
+                    WorkspaceFiles = latestDetail.WorkspaceFiles,
+                    Governance = latestDetail.Governance
+                };
+
+                HydratedContextPack? implHydratedContext = autoDetail.Task.ContextRefs.Count > 0
+                    ? TaskContextHydrator.Hydrate(
+                        lease.WorkspacePath,
+                        autoDetail.Task.ContextRefs,
+                        _boardService.Config,
+                        _boardService.Config.RepositoryRoot,
+                        latestDetail.StorageDirPath)
+                    : null;
+                string basePrompt = TaskPromptBuilder.BuildInitialPrompt(
+                    autoDetail,
+                    _boardService.Config,
+                    lease.WorkspacePath,
+                    lease.BranchName,
+                    _tagService?.CollectPromptHints(updated.TagIds),
+                    adapter.Capabilities.PromptProfile,
+                    hydratedContext: implHydratedContext,
+                    vcsCapabilities: _vcsProvider.Capabilities);
+                string fullPrompt = string.IsNullOrWhiteSpace(updated.PlanSummary)
+                    ? basePrompt
+                    : $"{basePrompt}\n\n## 已批准方案摘要\n{updated.PlanSummary}\n{(string.IsNullOrWhiteSpace(updated.PlanDocPath) ? string.Empty : $"方案文件：`{updated.PlanDocPath}`")}";
+
+                string sessionTitle = $"[#{updated.Id}][Dev] {updated.Title}";
+                AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+                {
+                    Task = updated,
+                    SessionTitle = sessionTitle,
+                    Prompt = fullPrompt,
+                    ExecutionMode = Enum_ExecutionMode.AutoImplement,
+                    RepositoryRoot = _boardService.Config.RepositoryRoot,
+                    WorktreePath = lease.WorkspacePath,
+                    PromptTempDirectory = latestDetail.StorageDirPath,
+                    RepositoryId = _boardService.Config.RepositoryId,
+                    ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0),
+                    Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{updated.Id}", AdapterConsts.TAG_AUTO_IMPL]
+                }, cancellationToken).ConfigureAwait(false);
+
+                updated = _boardService.BindExecutionContext(updated.Id, launch.SessionId, launch.SessionTitle, lease.BranchName, lease.WorkspacePath);
+            }
+
+            return updated;
+        }
+        finally
+        {
+            if (launchNewSession)
+            {
+                ExitInFlightDispatch(taskId);
+            }
+        }
     }
 
     public async Task<TaskItem> RetryTaskAsync(
@@ -1058,6 +1089,20 @@ public sealed class TaskExecutionCoordinator : IDisposable
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "重置工单 #{TaskId} 回排队前中止旧会话 {SessionId} 失败", taskId, detail.Task.SessionId);
+            }
+        }
+
+        if (_testQueueService is not null)
+        {
+            try
+            {
+                await _testQueueService
+                    .CancelRunsForTaskAsync(taskId, reason ?? "工单重置回排队", cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "重置工单 #{TaskId} 回排队前取消残留托管测试失败", taskId);
             }
         }
 
@@ -1312,6 +1357,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 string? cleanupWarning = null;
                 try
                 {
+                    if (_testQueueService is not null)
+                    {
+                        await _testQueueService
+                            .CancelRunsForTaskAsync(task.Id, "工单合入完成释放工作区前清理残留测试", cancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
                     await _vcsProvider.ReleaseIsolationAsync(
                         task,
                         deleteBranch: _vcsProvider.Capabilities.SupportsLocalCommit,
@@ -1769,6 +1821,13 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             if (_vcsProvider.Capabilities.UsesInPlaceWorkspace)
             {
+                if (_testQueueService is not null)
+                {
+                    await _testQueueService
+                        .CancelRunsForTaskAsync(taskId, "分支/隔离交付释放原地工作区前清理残留测试", cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 await _vcsProvider.ReleaseIsolationAsync(deliveredTask, deleteBranch: false, cancellationToken).ConfigureAwait(false);
                 _boardService.ClearWorktreeLocation(taskId);
             }
@@ -1912,7 +1971,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
     /// </summary>
     public TaskItem ManualStartQueuedTask(long taskId)
     {
-        TaskItem claimed = _boardService.ClaimSpecificQueuedTask(taskId, CanDispatchTask);
+        TaskItem claimed = _boardService.ClaimSpecificQueuedTask(
+            taskId,
+            CanDispatchTask,
+            onClaimed: t => EnterInFlightDispatch(t.Id));
         _ = Task.Run(async () =>
         {
             try
@@ -1922,6 +1984,10 @@ public sealed class TaskExecutionCoordinator : IDisposable
             catch (Exception ex)
             {
                 _logger.LogError(ex, "手动启动工单 #{TaskId} 时出现未捕获异常", claimed.Id);
+            }
+            finally
+            {
+                ExitInFlightDispatch(claimed.Id);
             }
         });
         return claimed;
@@ -1980,7 +2046,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
                         task,
                         ctx.CandidateFiles.Keys.ToList(),
                         cancellationToken,
-                        expectedSubmitted?.Fingerprint).ConfigureAwait(false);
+                        expectedSubmitted?.Fingerprint,
+                        candidateWorkspacePathOverride: ctx.CandidateWorkspacePath,
+                        baselineRefOverride: ctx.BaselineRefOverride).ConfigureAwait(false);
                 }
                 catch (GovernanceGateException gex)
                 {

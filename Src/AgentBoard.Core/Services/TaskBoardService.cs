@@ -218,6 +218,8 @@ public sealed class TaskBoardService
         return TaskFilterMatcher.Apply(tasks, filter, _tagService);
     }
 
+    public TaskItem? GetTask(long taskId) => _repository.GetTask(taskId);
+
     public TaskDetailSnapshot? GetTaskDetail(long taskId)
     {
         IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
@@ -1685,7 +1687,9 @@ public sealed class TaskBoardService
         return 4;
     }
 
-    public TaskItem? TryClaimNextQueuedTask(Func<TaskItem, bool>? canDispatchTask = null)
+    public TaskItem? TryClaimNextQueuedTask(
+        Func<TaskItem, bool>? canDispatchTask = null,
+        Action<TaskItem>? onClaimed = null)
     {
         if (_runtimeController.DispatchPaused)
         {
@@ -1766,6 +1770,7 @@ public sealed class TaskBoardService
             });
 
             claimed = candidate;
+            onClaimed?.Invoke(claimed);
         }
 
         if (claimed is not null)
@@ -1779,7 +1784,10 @@ public sealed class TaskBoardService
     /// <summary>
     /// 手动认领指定排队工单立即开始执行（忽略暂停派发开关，但仍严格校验前置条件、执行槽位上限与适配器可用性）。
     /// </summary>
-    public TaskItem ClaimSpecificQueuedTask(long taskId, Func<TaskItem, bool>? canDispatchTask = null)
+    public TaskItem ClaimSpecificQueuedTask(
+        long taskId,
+        Func<TaskItem, bool>? canDispatchTask = null,
+        Action<TaskItem>? onClaimed = null)
     {
         TaskItem claimed;
         lock (_mutationLock)
@@ -1846,6 +1854,7 @@ public sealed class TaskBoardService
             });
 
             claimed = candidate;
+            onClaimed?.Invoke(claimed);
         }
 
         _notifier.NotifyChanged($"task_claimed:{claimed.Id}");
