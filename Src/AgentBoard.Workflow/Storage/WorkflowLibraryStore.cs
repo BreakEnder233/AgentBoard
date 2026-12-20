@@ -399,6 +399,15 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
                 [new WorkflowDiagnostic("COMMAND_VERIFY_SAVE_FORBIDDEN", "当前保存策略禁止写入包含 verify(mode: command) 的工作流定义。")]);
         }
 
+        string? repoBoundaryRoot = targetLayer == WorkflowSourceLayer.Repo
+            ? (!string.IsNullOrWhiteSpace(options.WorktreeRoot) ? Path.GetFullPath(options.WorktreeRoot) : _repoRoot)
+            : null;
+        if (!string.IsNullOrWhiteSpace(repoBoundaryRoot)
+            && !EnsureNoSymlinkEscape(repoBoundaryRoot, targetRoot, out string? rootSymlinkError))
+        {
+            return new WorkflowSaveResult(false, null, null, [new WorkflowDiagnostic("PATH_SANDBOX_VIOLATION", rootSymlinkError ?? "工作流根目录包含越出仓库边界的符号链接。")]);
+        }
+
         if (!TryResolveSandboxedPath(targetRoot, bareId + ".yaml", out string? targetPath, out string? pathError) || targetPath is null)
         {
             return new WorkflowSaveResult(false, null, null, [new WorkflowDiagnostic("PATH_SANDBOX_VIOLATION", pathError ?? "目标路径越出工作流根目录。")]);
@@ -540,6 +549,17 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
                 new WorkflowDiagnostic("PROMPT_FILE_NO_ROOT", $"无法解析 promptFile '{promptFileRelativePath}'：所属工作流未绑定库根目录。"));
         }
 
+        if (ownerDocument.Layer == WorkflowSourceLayer.Repo
+            && !string.IsNullOrWhiteSpace(_repoRoot)
+            && !EnsureNoSymlinkEscape(_repoRoot, ownerDocument.RootDirectory, out string? rootSymlinkError))
+        {
+            return new WorkflowPromptFileResult(
+                false,
+                null,
+                null,
+                new WorkflowDiagnostic("PROMPT_FILE_SANDBOX_VIOLATION", rootSymlinkError ?? $"工作流根目录包含越出仓库边界的符号链接。"));
+        }
+
         if (!TryResolveSandboxedPath(ownerDocument.RootDirectory, normalized, out string? fullPath, out string? sandboxError) || fullPath is null)
         {
             return new WorkflowPromptFileResult(
@@ -606,6 +626,14 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
         if (string.IsNullOrWhiteSpace(rootDir))
         {
             error = $"NOT_FOUND:层级 '{layer}' 未配置工作流目录。";
+            return false;
+        }
+
+        if (layer == WorkflowSourceLayer.Repo
+            && !string.IsNullOrWhiteSpace(_repoRoot)
+            && !EnsureNoSymlinkEscape(_repoRoot, rootDir, out string? rootSymlinkError))
+        {
+            error = rootSymlinkError ?? "仓库工作流根目录包含越出仓库边界的符号链接。";
             return false;
         }
 
@@ -778,7 +806,8 @@ public sealed class WorkflowLibraryStore : IWorkflowSourceResolver, IWorkflowSki
         {
             bool isExistingDir = Directory.Exists(current);
             FileSystemInfo fsi = isExistingDir ? new DirectoryInfo(current) : new FileInfo(current);
-            if (fsi.LinkTarget is not null)
+            bool isReparseDirectory = isExistingDir && fsi.Exists && fsi.Attributes.HasFlag(FileAttributes.ReparsePoint);
+            if (fsi.LinkTarget is not null || isReparseDirectory)
             {
                 FileSystemInfo? resolved = null;
                 try

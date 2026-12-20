@@ -95,7 +95,7 @@ public sealed class WorkflowSkillStore : IWorkflowSkillResolver
         _userProfileRoot = string.Empty;
         _globalSkillsRoot = string.Empty;
         _repoRoot = null;
-        _builtins = new Dictionary<string, WorkflowSkillDocument>(StringComparer.Ordinal);
+        _builtins = new Dictionary<string, WorkflowSkillDocument>(StringComparer.OrdinalIgnoreCase);
         LoadEmbeddedBuiltins();
     }
 
@@ -117,7 +117,7 @@ public sealed class WorkflowSkillStore : IWorkflowSkillResolver
             ? null
             : Path.GetFullPath(repoRoot);
 
-        _builtins = new Dictionary<string, WorkflowSkillDocument>(StringComparer.Ordinal);
+        _builtins = new Dictionary<string, WorkflowSkillDocument>(StringComparer.OrdinalIgnoreCase);
         if (customBuiltinsOverride is not null)
         {
             foreach ((string id, string raw) in customBuiltinsOverride)
@@ -452,7 +452,41 @@ public sealed class WorkflowSkillStore : IWorkflowSkillResolver
 
     private SkillLoadAttempt TryLoadFromDiskRoot(SkillSearchRoot root, string bareId)
     {
-        if (string.IsNullOrWhiteSpace(root.RootDirectory) || !Directory.Exists(root.RootDirectory))
+        if (string.IsNullOrWhiteSpace(root.RootDirectory))
+        {
+            return SkillLoadAttempt.NotFound();
+        }
+
+        // For repository-scoped discovery roots (.agentboard/skills, .agents/skills, .claude/skills),
+        // enforce that the discovery root itself and its parent segments do not escape _repoRoot via symlink/junction.
+        if (root.Layer == WorkflowSkillLayer.Repo && !string.IsNullOrWhiteSpace(_repoRoot))
+        {
+            bool rootExistsOrLink = Directory.Exists(root.RootDirectory)
+                || new DirectoryInfo(root.RootDirectory).LinkTarget is not null;
+            if (!rootExistsOrLink)
+            {
+                // Even if root doesn't exist directly, check intermediate parent (.agents / .claude / .agentboard) for symlink escape
+                string? parentSeg = Path.GetDirectoryName(root.RootDirectory);
+                if (!string.IsNullOrWhiteSpace(parentSeg)
+                    && (Directory.Exists(parentSeg) || new DirectoryInfo(parentSeg).LinkTarget is not null)
+                    && !WorkflowLibraryStore.EnsureNoSymlinkEscape(_repoRoot, parentSeg, out string? parentEscapeErr))
+                {
+                    return SkillLoadAttempt.Fail(new WorkflowDiagnostic(
+                        "SKILL_SANDBOX_VIOLATION",
+                        parentEscapeErr ?? $"仓库 Skill 发现目录 '{root.DiscoverySource}' 包含越出仓库根目录的符号链接。"));
+                }
+
+                return SkillLoadAttempt.NotFound();
+            }
+
+            if (!WorkflowLibraryStore.EnsureNoSymlinkEscape(_repoRoot, root.RootDirectory, out string? rootEscapeErr))
+            {
+                return SkillLoadAttempt.Fail(new WorkflowDiagnostic(
+                    "SKILL_SANDBOX_VIOLATION",
+                    rootEscapeErr ?? $"仓库 Skill 发现目录 '{root.DiscoverySource}' 包含越出仓库根目录的符号链接或目录联接。"));
+            }
+        }
+        else if (!Directory.Exists(root.RootDirectory))
         {
             return SkillLoadAttempt.NotFound();
         }
@@ -518,6 +552,13 @@ public sealed class WorkflowSkillStore : IWorkflowSkillResolver
     private IEnumerable<WorkflowSkillDocument> EnumerateDiskRoot(SkillSearchRoot root)
     {
         if (string.IsNullOrWhiteSpace(root.RootDirectory) || !Directory.Exists(root.RootDirectory))
+        {
+            yield break;
+        }
+
+        if (root.Layer == WorkflowSkillLayer.Repo
+            && !string.IsNullOrWhiteSpace(_repoRoot)
+            && !WorkflowLibraryStore.EnsureNoSymlinkEscape(_repoRoot, root.RootDirectory, out _))
         {
             yield break;
         }

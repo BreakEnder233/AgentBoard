@@ -87,6 +87,12 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
 
     public async Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
     {
+        if (!string.IsNullOrWhiteSpace(task.BaseBranchOverride))
+        {
+            throw new InvalidOperationException(
+                $"[WORKFLOW_VCS_BRANCH_UNSUPPORTED] 当前仓库 VCS 模式（{Capabilities.VcsKind}）不支持自定义基线分支 baseBranchOverride='{task.BaseBranchOverride.Trim()}'。");
+        }
+
         WorkspaceSizeProbeResult probe = GetEffectiveProbe(forceRefresh: true, cancellationToken);
         if (probe.EffectiveMode == Enum_WorkspaceIsolationMode.InPlaceBackup)
         {

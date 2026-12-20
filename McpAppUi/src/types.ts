@@ -1407,6 +1407,8 @@ export interface WorkflowItemPayload {
   valid: boolean;
   hasCommandVerify: boolean;
   hasCheckPresetVerify?: boolean;
+  sessionLocalCompatible?: boolean;
+  sessionLocalDiagnostics?: WorkflowDiagnosticItem[];
   diagnostics: WorkflowDiagnosticItem[];
   preview?: WorkflowGraphPreview | null;
 }

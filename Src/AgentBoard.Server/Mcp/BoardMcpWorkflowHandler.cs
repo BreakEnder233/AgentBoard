@@ -648,6 +648,7 @@ public sealed class BoardMcpWorkflowHandler
         WorkflowCompileResult compiled = library.LoadAndCompile(doc.CanonicalRef);
         bool hasComments = WorkflowYamlSerializer.HasYamlComments(doc.YamlContent);
         WorkflowGraphPreview? preview = compiled.Graph?.BuildPreview();
+        (List<WorkflowDiagnostic> sessionLocalDiagnostics, bool sessionLocalCompatible) = EvaluateSessionLocalDiagnostics(compiled);
 
         return new
         {
@@ -663,6 +664,8 @@ public sealed class BoardMcpWorkflowHandler
             valid = compiled.Succeeded,
             hasCommandVerify = compiled.Graph?.HasCommandVerify ?? HasCommandVerifyInDefinition(parsed.Definition),
             hasCheckPresetVerify = compiled.Graph?.HasCheckPresetVerify ?? HasCheckPresetVerifyInDefinition(parsed.Definition),
+            sessionLocalCompatible,
+            sessionLocalDiagnostics,
             diagnostics = compiled.Diagnostics,
             preview
         };
@@ -1684,9 +1687,43 @@ public sealed class BoardMcpWorkflowHandler
         return _repoManager.TryGetContext(null);
     }
 
-    internal static object BuildSanitizedRunSummary(WorkflowRunRecord run)
+    public static bool ShouldSuppressStepToken(WorkflowRunRecord run, CompiledWorkflowStep? currentStep = null)
+    {
+        if (run.IsTerminal
+            || run.Status is WorkflowRunStatus.WaitingApproval or WorkflowRunStatus.WaitingVerify or WorkflowRunStatus.WaitingMerge)
+        {
+            return true;
+        }
+
+        CompiledWorkflowStep? resolvedStep = currentStep;
+        if (resolvedStep is null && !string.IsNullOrWhiteSpace(run.CurrentStepId) && !string.IsNullOrWhiteSpace(run.CompiledGraphJson))
+        {
+            try
+            {
+                CompiledWorkflowGraph graph = WorkflowRuntimeEngine.DeserializeCompiledGraph(run);
+                resolvedStep = graph.FindStep(run.CurrentStepId);
+            }
+            catch
+            {
+                // Ignore deserialization error for summary sanitization; treat non-AI conservatively only when known.
+            }
+        }
+
+        if (resolvedStep is not null
+            && resolvedStep.Kind is WorkflowStepKind.Approval or WorkflowStepKind.Verify or WorkflowStepKind.Deliver or WorkflowStepKind.Publish)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static object BuildSanitizedRunSummary(WorkflowRunRecord run) => BuildSanitizedRunSummary(run, currentStep: null);
+
+    internal static object BuildSanitizedRunSummary(WorkflowRunRecord run, CompiledWorkflowStep? currentStep)
     {
         bool waitingApproval = run.Status == WorkflowRunStatus.WaitingApproval;
+        bool suppressToken = ShouldSuppressStepToken(run, currentStep);
         return new
         {
             runId = run.RunId,
@@ -1702,7 +1739,7 @@ public sealed class BoardMcpWorkflowHandler
             currentStepId = run.CurrentStepId,
             currentExecutionId = run.CurrentExecutionId,
             activeSubflowDomainId = run.ActiveSubflowDomainId,
-            currentStepToken = waitingApproval ? null : run.CurrentStepToken,
+            currentStepToken = suppressToken ? null : run.CurrentStepToken,
             totalStepsExecuted = run.TotalStepsExecuted,
             stepGlobalAttempts = run.StepGlobalAttempts,
             loopDomainIterations = run.LoopDomainIterations,
@@ -1715,7 +1752,7 @@ public sealed class BoardMcpWorkflowHandler
         };
     }
 
-    internal static object BuildSanitizedExecutionSummary(WorkflowStepExecutionRecord exec)
+    public static object BuildSanitizedExecutionSummary(WorkflowStepExecutionRecord exec)
     {
         return new
         {
@@ -1728,6 +1765,8 @@ public sealed class BoardMcpWorkflowHandler
             globalAttempt = exec.GlobalAttempt,
             loopIteration = exec.LoopIteration,
             status = exec.Status,
+            adapterName = exec.AdapterName,
+            model = exec.Model,
             verdict = exec.Verdict,
             nextStepId = exec.NextStepId,
             transitionEdgeKind = exec.TransitionEdgeKind,
@@ -1735,6 +1774,10 @@ public sealed class BoardMcpWorkflowHandler
             artifactPath = exec.Output?.ArtifactPath,
             advanceRejectionCount = exec.AdvanceRejectionCount,
             error = exec.Error,
+            inputTokens = exec.InputTokens,
+            outputTokens = exec.OutputTokens,
+            cachedTokens = exec.CachedTokens,
+            estimatedCostUsd = exec.EstimatedCostUsd,
             startedAtUtc = exec.StartedAtUtc,
             endedAtUtc = exec.EndedAtUtc
         };
@@ -1747,6 +1790,7 @@ public sealed class BoardMcpWorkflowHandler
         CompiledWorkflowStep? currentStep = !run.IsTerminal && !string.IsNullOrWhiteSpace(run.CurrentStepId)
             ? snapshot.Graph.FindStep(run.CurrentStepId)
             : null;
+        bool suppressToken = ShouldSuppressStepToken(run, currentStep);
         ComposedWorkflowStepPrompt? prompt = snapshot.CurrentPrompt;
 
         return new
@@ -1763,7 +1807,7 @@ public sealed class BoardMcpWorkflowHandler
             stepKind = currentStep?.Kind,
             globalAttempt = prompt?.GlobalAttempt,
             loopIteration = prompt?.LoopIteration,
-            stepToken = waitingApproval ? null : run.CurrentStepToken,
+            stepToken = suppressToken ? null : run.CurrentStepToken,
             effectiveSessionMode = prompt?.EffectiveSessionMode,
             appliedSessionLocalFallback = prompt?.AppliedSessionLocalFallback,
             prompt = prompt?.RenderedPrompt,
@@ -1820,6 +1864,7 @@ public sealed class BoardMcpWorkflowHandler
         CompiledWorkflowStep? currentStep = !run.IsTerminal && !string.IsNullOrWhiteSpace(run.CurrentStepId)
             ? snapshot.Graph.FindStep(run.CurrentStepId)
             : null;
+        bool suppressToken = ShouldSuppressStepToken(run, currentStep);
         ComposedWorkflowStepPrompt? prompt = snapshot.CurrentPrompt;
 
         return new
@@ -1838,7 +1883,7 @@ public sealed class BoardMcpWorkflowHandler
             stepKind = currentStep?.Kind,
             globalAttempt = prompt?.GlobalAttempt,
             loopIteration = prompt?.LoopIteration,
-            stepToken = waitingApproval ? null : run.CurrentStepToken,
+            stepToken = suppressToken ? null : run.CurrentStepToken,
             effectiveSessionMode = prompt?.EffectiveSessionMode,
             prompt = prompt?.RenderedPrompt,
             fullPrompt = waitingApproval

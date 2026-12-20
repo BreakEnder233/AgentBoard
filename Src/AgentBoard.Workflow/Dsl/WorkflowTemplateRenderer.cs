@@ -40,6 +40,43 @@ public static class WorkflowTemplateRenderer
     }
 
     /// <summary>
+    /// 检测文本中是否存在未配对的多余闭合分隔符 "}}"（防止 "foo}}" 绕过静态校验）。
+    /// </summary>
+    public static bool HasUnmatchedCloseDelimiter(string? text)
+    {
+        if (string.IsNullOrEmpty(text) || !text.Contains("}}", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int index = 0;
+        while (index < text.Length)
+        {
+            int open = text.IndexOf("{{", index, StringComparison.Ordinal);
+            int close = text.IndexOf("}}", index, StringComparison.Ordinal);
+            if (close < 0)
+            {
+                return false;
+            }
+
+            if (open < 0 || close < open)
+            {
+                return true;
+            }
+
+            int matchedClose = text.IndexOf("}}", open + 2, StringComparison.Ordinal);
+            if (matchedClose < 0)
+            {
+                return false;
+            }
+
+            index = matchedClose + 2;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// 单遍扫描提取全部占位符表达式（去除首尾空白）。
     /// </summary>
     public static IReadOnlyList<WorkflowTemplateToken> ExtractTokens(string? template)

@@ -264,18 +264,23 @@ function rewriteStepTemplateStrings<T>(obj: T, renameMap: Record<string, string>
   // 按长度降序替换避免前缀互相干扰
   renamedOldIds.sort((a, b) => b.length - a.length);
   const pattern = new RegExp(`(\\{\\{\\s*steps\\.)(${renamedOldIds.map(escapeRegExp).join('|')})(\\.|\\s*\\}\\})`, 'g');
-  const walk = (val: unknown): unknown => {
+  const bareExprPattern = new RegExp(`(\\bsteps\\.)(${renamedOldIds.map(escapeRegExp).join('|')})(\\.)`, 'g');
+  const walk = (val: unknown, key?: string): unknown => {
     if (typeof val === 'string') {
-      return val.replace(pattern, (_m, p1: string, oldId: string, p3: string) => `${p1}${renameMap[oldId] || oldId}${p3}`);
+      let next = val.replace(pattern, (_m, p1: string, oldId: string, p3: string) => `${p1}${renameMap[oldId] || oldId}${p3}`);
+      if (key === 'expression') {
+        next = next.replace(bareExprPattern, (_m, p1: string, oldId: string, p3: string) => `${p1}${renameMap[oldId] || oldId}${p3}`);
+      }
+      return next;
     }
-    if (Array.isArray(val)) return val.map(walk);
+    if (Array.isArray(val)) return val.map(item => walk(item));
     if (val && typeof val === 'object') {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(val)) {
         if (k === 'againstStepId' && typeof v === 'string' && renameMap[v]) {
           out[k] = renameMap[v];
         } else {
-          out[k] = walk(v);
+          out[k] = walk(v, k);
         }
       }
       return out;
@@ -478,6 +483,15 @@ export function extractSubflowDefinition(
     if (step.onPass) step.onPass = mapOrExit('onPass', step.onPass);
     if (step.onFail) step.onFail = mapOrExit('onFail', step.onFail);
     if (step.onMergeFail) step.onMergeFail = mapOrExit('onMergeFail', step.onMergeFail);
+    if (step.onMaxIterations) step.onMaxIterations = mapOrExit('onMaxIterations', step.onMaxIterations);
+    if (step.exits && typeof step.exits === 'object') {
+      const mappedExits: Record<string, string> = {};
+      for (const [exName, target] of Object.entries(step.exits)) {
+        const mapped = mapOrExit('subflowExit', target, exName);
+        if (mapped) mappedExits[exName] = mapped;
+      }
+      step.exits = mappedExits;
+    }
     if (Array.isArray(step.branches)) {
       step.branches = step.branches.map(b => ({
         ...b,

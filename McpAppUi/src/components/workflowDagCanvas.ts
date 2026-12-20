@@ -127,7 +127,11 @@ function computeRuntimeNodeMeta(
   let status = latest?.status || 'Pending';
   if (isCurrent && (overlay.isApprovalWait || run?.waitingApproval || run?.status === 'WaitingApproval')) {
     status = 'WaitingApproval';
-  } else if (isCurrent && (run?.status === 'Running' || run?.status === 'WaitingVerify')) {
+  } else if (isCurrent && run?.status === 'WaitingVerify') {
+    if (!latest || latest.status === 'Pending' || latest.status === 'Running' || latest.status === 'WaitingVerify') status = 'WaitingVerify';
+  } else if (isCurrent && run?.status === 'WaitingMerge') {
+    if (!latest || latest.status === 'Pending' || latest.status === 'Running' || latest.status === 'WaitingMerge') status = 'WaitingMerge';
+  } else if (isCurrent && run?.status === 'Running') {
     if (!latest || latest.status === 'Pending' || latest.status === 'Running') status = 'Running';
   }
 
@@ -142,10 +146,22 @@ function computeRuntimeNodeMeta(
     statusCls = 'rt-running';
     statusIcon = '●';
     statusLabel = '执行中';
+  } else if (status === 'WaitingVerify') {
+    statusCls = 'rt-running';
+    statusIcon = '🧪';
+    statusLabel = '验证中';
+  } else if (status === 'WaitingMerge') {
+    statusCls = 'rt-running';
+    statusIcon = '🔀';
+    statusLabel = '合入中';
   } else if (status === 'WaitingApproval') {
     statusCls = 'rt-approval';
     statusIcon = '⏳';
     statusLabel = '待审批';
+  } else if (status === 'Skipped') {
+    statusCls = 'rt-skipped';
+    statusIcon = '↷';
+    statusLabel = '已跳过';
   } else if (status === 'Failed' || status === 'Escalated') {
     statusCls = 'rt-failed';
     statusIcon = '✕';

@@ -33,6 +33,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
     private readonly WorktreeArtifactSanitizer _sanitizer;
     private readonly WorktreePoolManager _poolManager;
     private readonly GitInPlaceWorkspaceManager _inPlaceManager;
+    private readonly SemaphoreSlim _mergeWorktreeLock = new(1, 1);
     private readonly SemaphoreSlim _gitMutationLock = new(1, 1);
 
     public GitWorkspaceManager(
@@ -422,6 +423,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         string? mergedTreeHash = null;
         Dictionary<string, VcsFileEntry> deliveredFiles = new(StringComparer.OrdinalIgnoreCase);
         List<string> autoMergedFiles = [];
+        await _mergeWorktreeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             string baseRef;
@@ -706,6 +708,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     _gitMutationLock.Release();
                 }
             }
+            _mergeWorktreeLock.Release();
         }
     }
 
@@ -792,9 +795,10 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             || string.Equals(effectiveRemoteBranch, "dev", StringComparison.OrdinalIgnoreCase)
             || string.Equals(effectiveRemoteBranch, "develop", StringComparison.OrdinalIgnoreCase);
 
+        string ownTaskBranch = task.BranchName!.Trim();
         bool isTaskOwnedBranch = !isProtectedSharedBranch
-            && (string.Equals(effectiveRemoteBranch, task.BranchName!.Trim(), StringComparison.Ordinal)
-                || effectiveRemoteBranch.StartsWith(BoardCoreConsts.TASK_BRANCH_PREFIX, StringComparison.Ordinal));
+            && (string.Equals(effectiveRemoteBranch, ownTaskBranch, StringComparison.Ordinal)
+                || effectiveRemoteBranch.StartsWith(ownTaskBranch + "/", StringComparison.Ordinal));
 
         bool useForceWithLease = allowForceWithLease && isTaskOwnedBranch;
 
@@ -928,6 +932,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
         string? mergedCommitHash = null;
         string? mergedTreeHash = null;
 
+        await _mergeWorktreeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             string baseRef;
@@ -1230,6 +1235,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                     _gitMutationLock.Release();
                 }
             }
+            _mergeWorktreeLock.Release();
         }
     }
 

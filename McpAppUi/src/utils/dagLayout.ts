@@ -774,7 +774,6 @@ export function computeDagLayout(input: DagGraphInput, direction: DagDirection =
     if (!trackIntervals[track]) trackIntervals[track] = [];
     trackIntervals[track].push([lo, hi]);
 
-    const r = 12;
     if (direction === 'TD') {
       const channelX = maxNodeRight + 36 + track * 34;
       maxLoopChannelExtent = Math.max(maxLoopChannelExtent, channelX + 34);
@@ -783,6 +782,7 @@ export function computeDagLayout(input: DagGraphInput, direction: DagDirection =
       const tx = b.x + b.w;
       const ty = b.y + b.h * 0.36;
       const dirY = ty < sy ? -1 : 1;
+      const r = Math.min(12, Math.abs(ty - sy) / 2);
       const path = sy === ty
         ? `M ${sx} ${sy} C ${channelX} ${sy - 28}, ${channelX} ${ty + 28}, ${tx} ${ty}`
         : `M ${sx} ${sy} L ${channelX - r} ${sy} Q ${channelX} ${sy} ${channelX} ${sy + dirY * r} L ${channelX} ${ty - dirY * r} Q ${channelX} ${ty} ${channelX - r} ${ty} L ${tx} ${ty}`;
@@ -801,6 +801,7 @@ export function computeDagLayout(input: DagGraphInput, direction: DagDirection =
       const tx = b.x + b.w * 0.36;
       const ty = b.y + b.h;
       const dirX = tx < sx ? -1 : 1;
+      const r = Math.min(12, Math.abs(tx - sx) / 2);
       const path = sx === tx
         ? `M ${sx} ${sy} C ${sx - 28} ${channelY}, ${tx + 28} ${channelY}, ${tx} ${ty}`
         : `M ${sx} ${sy} L ${sx} ${channelY - r} Q ${sx} ${channelY} ${sx + dirX * r} ${channelY} L ${tx - dirX * r} ${channelY} Q ${tx} ${channelY} ${tx} ${channelY - r} L ${tx} ${ty}`;

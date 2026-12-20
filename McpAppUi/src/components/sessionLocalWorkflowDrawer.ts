@@ -193,6 +193,7 @@ export function createSessionLocalWorkflowDrawer(
 
     if (!selectedDetail?.run) {
       if (detailHostEl.dataset.wfLocalSig !== '__empty__') {
+        destroyLocalCanvas();
         detailHostEl.dataset.wfLocalSig = '__empty__';
         detailHostEl.innerHTML = '<div class="empty-col" style="padding:20px;">选择左侧一条轻量工作流运行以查看步骤进度、提示词或执行人工审批。</div>';
       }
@@ -513,6 +514,7 @@ export function createSessionLocalWorkflowDrawer(
         renderDetail();
       }
     } catch (err) {
+      destroyLocalCanvas();
       delete detailHostEl.dataset.wfLocalSig;
       detailHostEl.innerHTML = `<div class="banner banner-err">读取运行详情失败：${esc((err as Error).message)}</div>`;
     }

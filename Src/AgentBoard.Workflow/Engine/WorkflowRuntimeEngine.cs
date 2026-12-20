@@ -613,6 +613,44 @@ public sealed class WorkflowRuntimeEngine
                 TransitionEdge: skipEdge);
         }
 
+        if (string.Equals(skipEdge.ToStepId, WorkflowTargets.Escalate, StringComparison.Ordinal))
+        {
+            run.Status = WorkflowRunStatus.Escalated;
+            run.CurrentStepId = null;
+            run.CurrentExecutionId = null;
+            run.CurrentStepToken = null;
+            run.LastError = $"步骤 '{currentStep.Id}' 条件跳过后触发升级（$escalate）。";
+            run.OutcomeSummary = run.LastError;
+            run.CompletedAtUtc = now;
+
+            return new WorkflowAdvanceResult(
+                true,
+                run,
+                currentExecution,
+                NextExecution: null,
+                new WorkflowStepDirective(WorkflowDirectiveKind.Escalated, run.RunId, run.Status, null, null, null, null, run.LastError),
+                TransitionEdge: skipEdge);
+        }
+
+        if (string.Equals(skipEdge.ToStepId, WorkflowTargets.Fail, StringComparison.Ordinal))
+        {
+            run.Status = WorkflowRunStatus.Failed;
+            run.CurrentStepId = null;
+            run.CurrentExecutionId = null;
+            run.CurrentStepToken = null;
+            run.LastError = $"步骤 '{currentStep.Id}' 条件跳过后触发终止失败（$fail）。";
+            run.OutcomeSummary = run.LastError;
+            run.CompletedAtUtc = now;
+
+            return new WorkflowAdvanceResult(
+                true,
+                run,
+                currentExecution,
+                NextExecution: null,
+                new WorkflowStepDirective(WorkflowDirectiveKind.Failed, run.RunId, run.Status, null, null, null, null, run.LastError),
+                TransitionEdge: skipEdge);
+        }
+
         if (run.TotalStepsExecuted >= graph.MaxTotalSteps)
         {
             run.Status = WorkflowRunStatus.Escalated;

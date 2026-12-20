@@ -2140,7 +2140,16 @@ public sealed class WorkflowCompiler
         string trimmed = rawTemplate.Trim();
         if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
         {
-            foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmed))
+            IReadOnlyList<WorkflowTemplateToken> branchTokens = WorkflowTemplateRenderer.ExtractTokens(trimmed);
+            if (branchTokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(trimmed))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNMATCHED_CLOSE",
+                    $"步骤 '{ownerStepId}' 的 {fieldName} 存在未配对的闭合模板分隔符 '}}}}'。",
+                    ownerStepId));
+            }
+
+            foreach (WorkflowTemplateToken token in branchTokens)
             {
                 if (!token.IsClosed)
                 {

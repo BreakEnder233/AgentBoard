@@ -560,6 +560,11 @@
   border-color: var(--err);
   background: color-mix(in srgb, var(--err) 11%, var(--surface));
 }
+.wf-node-card.rt-skipped,
+.wf-node-card.rt-cancelled {
+  opacity: 0.65;
+  border-style: dashed;
+}
 .wf-node-card.rt-pending { opacity: 0.82; }
 @keyframes wfNodePulse {
   0%, 100% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--info) 26%, transparent); }

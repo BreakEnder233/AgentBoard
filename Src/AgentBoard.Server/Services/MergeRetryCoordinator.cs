@@ -1,6 +1,7 @@
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
@@ -217,6 +218,20 @@ public sealed class MergeRetryCoordinator
             string retryTitle = countedAsFailure
                 ? $"[#{updated.Id}][Fix-{updated.RetryCount}] {updated.Title}"
                 : $"[#{updated.Id}][Rebase-{updated.UpstreamConflictRetryCount}] {updated.Title}";
+            string? effectiveRetryModel = null;
+            if (!string.IsNullOrWhiteSpace(updated.Model)
+                && UserModelTiersConfig.TryNormalizeTierKey(updated.Model, out _))
+            {
+                (_, string resolvedModel) = _boardService.Config.UserModelTiers.ResolveAdapterAndModel(
+                    requestedAdapter: adapter.Name,
+                    requestedModel: updated.Model,
+                    inheritedTagModel: null,
+                    defaultAdapter: _boardService.Config.DefaultAdapter,
+                    defaultModel: _boardService.Config.DefaultModel,
+                    unconfiguredTierFallback: (_, tierKey, fallback) => adapter.ResolveUnconfiguredTierFallback(tierKey, fallback));
+                effectiveRetryModel = string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel.Trim();
+            }
+
             AdapterLaunchResult launch = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
             {
                 Task = updated,
@@ -225,6 +240,7 @@ public sealed class MergeRetryCoordinator
                 ExecutionMode = Enum_ExecutionMode.AutoImplement,
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = updated.WorktreePath,
+                ModelOverride = effectiveRetryModel,
                 PromptTempDirectory = _boardService.Storage.GetTaskStorageDir(updated.Id, createIfMissing: true),
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,

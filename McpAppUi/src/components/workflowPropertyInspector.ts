@@ -56,6 +56,15 @@ const CHECK_KINDS: Array<[string, string]> = [
   ['expression', 'expression (安全表达式)']
 ];
 
+function toSnakeCaseEnum(raw?: string | null): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/-/g, '_')
+    .toLowerCase();
+}
+
 const fOpt = (items: Array<[string, string]>, cur: string): string =>
   items.map(([v, l]) => `<option value="${esc(v)}"${cur === v ? ' selected' : ''}>${esc(l)}</option>`).join('');
 
@@ -106,10 +115,10 @@ function renderSkillPickerHtml(selected: string[], allSkills: WorkflowSkillSumma
 function renderChecksBuilderHtml(checks: WorkflowCheckItemSpec[], ro: boolean, groupKey: string): string {
   const dis = ro ? ' disabled' : '';
   const rows = checks.map((ck, idx) => {
-    const k = (ck.kind || 'artifact_exists').toLowerCase();
+    const k = toSnakeCaseEnum(ck.kind || 'artifact_exists') || 'artifact_exists';
     let extra = '';
     if (k === 'artifact_exists') {
-      extra = `<input type="text" class="mono" data-ck-field="artifactPath" data-ck-idx="${idx}" value="${esc(ck.artifactPath || '')}" placeholder="artifactPath (如 plan.md)"${dis}/><div class="wf-insp-row"><select data-ck-field="pathScope" data-ck-idx="${idx}"${dis}>${fOpt([['', 'scope: storage'], ['workspace', 'workspace'], ['auto', 'auto']], ck.pathScope || '')}</select><label class="checkbox-inline"><input type="checkbox" data-ck-field="nonEmpty" data-ck-idx="${idx}"${ck.nonEmpty ? ' checked' : ''}${dis}/>非空</label></div>`;
+      extra = `<input type="text" class="mono" data-ck-field="artifactPath" data-ck-idx="${idx}" value="${esc(ck.artifactPath || '')}" placeholder="artifactPath (如 plan.md)"${dis}/><div class="wf-insp-row"><select data-ck-field="pathScope" data-ck-idx="${idx}"${dis}>${fOpt([['', 'scope: storage'], ['workspace', 'workspace'], ['auto', 'auto']], toSnakeCaseEnum(ck.pathScope))}</select><label class="checkbox-inline"><input type="checkbox" data-ck-field="nonEmpty" data-ck-idx="${idx}"${ck.nonEmpty ? ' checked' : ''}${dis}/>非空</label></div>`;
     } else if (k === 'verdict') {
       extra = `<input type="text" class="mono" data-ck-field="artifactPath" data-ck-idx="${idx}" value="${esc(ck.artifactPath || '')}" placeholder="产物路径 (可选)"${dis}/><div class="wf-insp-row"><input type="text" data-ck-field="passValues" data-ck-idx="${idx}" value="${esc((ck.passValues || []).join(','))}" placeholder="passValues"${dis}/><input type="text" data-ck-field="failValues" data-ck-idx="${idx}" value="${esc((ck.failValues || []).join(','))}" placeholder="failValues"${dis}/></div>`;
     } else if (k === 'reviewer_independent') {
@@ -158,11 +167,18 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
         const field = el.dataset.ckField!;
         ctx.onMutate(d => {
           const list = [...getChecks(d)];
-          const item = { ...(list[idx] || { kind: 'artifact_exists' }) };
-          if (field === 'nonEmpty') item.nonEmpty = (el as HTMLInputElement).checked;
-          else if (field === 'passValues' || field === 'failValues') item[field] = el.value.split(',').map(s => s.trim()).filter(Boolean);
-          else (item as Record<string, unknown>)[field] = el.value.trim() || undefined;
-          list[idx] = item;
+          if (field === 'kind') {
+            const nextKind = el.value.trim() || 'artifact_exists';
+            list[idx] = nextKind === 'artifact_exists'
+              ? { kind: nextKind, artifactPath: '', nonEmpty: true }
+              : { kind: nextKind };
+          } else {
+            const item = { ...(list[idx] || { kind: 'artifact_exists' }) };
+            if (field === 'nonEmpty') item.nonEmpty = (el as HTMLInputElement).checked;
+            else if (field === 'passValues' || field === 'failValues') item[field] = el.value.split(',').map(s => s.trim()).filter(Boolean);
+            else (item as Record<string, unknown>)[field] = el.value.trim() || undefined;
+            list[idx] = item;
+          }
           setChecks(d, list);
         });
       };
@@ -227,14 +243,14 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
       + `<label class="field"><span>描述</span><textarea id="wfMetaDesc" rows="2"${dis}>${esc(def.description || '')}</textarea></label></div>`
       + `<div class="wf-insp-sec"><div class="wf-insp-sec-title">默认运行配置 (defaults)</div><div id="wfDefTierHost"></div><div id="wfDefModelHost" style="margin-top:6px;"></div>`
       + `<div class="wf-insp-row" style="margin-top:6px;">${fSelect('默认 Adapter', 'wfDefAdapter', fOpt([['', '自动'], ...adapters.map(a => [a, a] as [string, string])], defaults.adapter || ''), ro)}${fSelect('VerifyPreset', 'wfDefVerifyPreset', fOpt([['', '默认'], ...verifyPresets.map(p => [p, p] as [string, string])], defaults.verifyPreset || ''), ro)}</div>`
-      + `<div class="wf-insp-row">${fSelect('Workspace', 'wfDefWorkspace', fOpt([['', '未指定'], ['inherit', 'inherit'], ['read_only', 'read_only'], ['isolated', 'isolated']], (defaults.workspace || '').toLowerCase()), ro)}${fSelect('Session', 'wfDefSession', fOpt([['', '未指定'], ['reuse', 'reuse'], ['fresh', 'fresh']], (defaults.session || '').toLowerCase()), ro)}</div>`
+      + `<div class="wf-insp-row">${fSelect('Workspace', 'wfDefWorkspace', fOpt([['', '未指定'], ['inherit', 'inherit'], ['read_only', 'read_only'], ['isolated', 'isolated']], toSnakeCaseEnum(defaults.workspace)), ro)}${fSelect('Session', 'wfDefSession', fOpt([['', '未指定'], ['reuse', 'reuse'], ['fresh', 'fresh']], toSnakeCaseEnum(defaults.session)), ro)}</div>`
       + `<div class="field" style="margin-top:6px;"><span>默认 Skills</span>${renderSkillPickerHtml(defaults.skills || [], skills, ro, 'defaults')}</div>`
       + `<div class="wf-insp-subbox"><label class="checkbox-inline"><input id="wfDefKnowEnabled" type="checkbox"${know.enabled ? ' checked' : ''}${dis}/><strong>启用仓库经验注入 (knowledge)</strong></label>`
       + (know.enabled ? `<div class="wf-insp-row" style="margin-top:6px;">${fSelect('来源', 'wfDefKnowSource', fOpt(['all', 'lesson', 'task', 'audit', 'workflow'].map(s => [s, s]), know.sourceKind || 'all'), ro)}${fInput('条数', 'wfDefKnowMaxItems', know.maxItems ?? 5, ro, { type: 'number', min: 1, max: 20 })}${fInput('字节', 'wfDefKnowMaxBytes', know.maxBytes ?? 2048, ro, { type: 'number', min: 256, max: 16384 })}</div>${fInput('查询词', 'wfDefKnowQuery', know.query || '', ro, { ph: '默认按任务标题检索' })}` : '')
       + `</div></div>`
       + `<div class="wf-insp-sec"><div class="wf-insp-sec-head"><span class="wf-insp-sec-title">输入参数 (inputs)</span>${ro ? '' : '<button type="button" class="btn btn-xs" id="wfAddInputBtn">+ 新增</button>'}</div><div class="wf-kv-list">`
       + (inputs.length === 0 ? '<div class="text-faint" style="font-size:11px;">暂无 inputs</div>' : inputs.map(([k, spec]) =>
-          `<div class="wf-kv-card" data-input-name="${esc(k)}"><div class="wf-insp-row"><strong class="mono" style="font-size:11.5px;">${esc(k)}</strong><select data-in-field="type"${dis}>${fOpt([['string', 'string'], ['boolean', 'boolean'], ['number', 'number']], spec.type || 'string')}</select><label class="checkbox-inline"><input type="checkbox" data-in-field="required"${spec.required ? ' checked' : ''}${dis}/>必填</label>${ro ? '' : `<button type="button" class="btn btn-ghost btn-xs" data-rm-input="${esc(k)}">✕</button>`}</div><div class="wf-insp-row"><input type="text" data-in-field="default" value="${esc(spec.default ?? '')}" placeholder="默认值"${dis}/><input type="text" data-in-field="description" value="${esc(spec.description || '')}" placeholder="说明"${dis}/></div></div>`
+          `<div class="wf-kv-card" data-input-name="${esc(k)}"><div class="wf-insp-row"><input type="text" class="mono" data-in-rename="${esc(k)}" value="${esc(k)}" style="max-width:110px;font-size:11.5px;font-weight:600;"${dis}/><select data-in-field="type"${dis}>${fOpt([['string', 'string'], ['boolean', 'boolean'], ['number', 'number']], spec.type || 'string')}</select><label class="checkbox-inline"><input type="checkbox" data-in-field="required"${spec.required ? ' checked' : ''}${dis}/>必填</label>${ro ? '' : `<button type="button" class="btn btn-ghost btn-xs" data-rm-input="${esc(k)}">✕</button>`}</div><div class="wf-insp-row"><input type="text" data-in-field="default" value="${esc(spec.default ?? '')}" placeholder="默认值"${dis}/><input type="text" data-in-field="description" value="${esc(spec.description || '')}" placeholder="说明"${dis}/></div></div>`
         ).join(''))
       + `</div></div>`
       + ((def.kind || '').toLowerCase() === 'subflow' ? `<div class="wf-insp-sec"><div class="wf-insp-sec-head"><span class="wf-insp-sec-title">子流程出口 (exits)</span>${ro ? '' : '<button type="button" class="btn btn-xs" id="wfAddExitBtn">+ 出口</button>'}</div><div class="wf-skill-chips">${exits.map(ex => `<span class="wf-skill-tag mono">${esc(ex)}${ro ? '' : `<button type="button" class="wf-tag-x" data-rm-exit="${esc(ex)}">×</button>`}</span>`).join('') || '<span class="text-faint" style="font-size:11px;">暂无出口</span>'}</div></div>` : '')
@@ -296,6 +312,34 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
     });
     hostEl.querySelectorAll<HTMLElement>('[data-input-name]').forEach(card => {
       const name = card.dataset.inputName!;
+      const renameEl = card.querySelector<HTMLInputElement>('[data-in-rename]');
+      if (renameEl) {
+        renameEl.onchange = () => {
+          const nextName = renameEl.value.trim();
+          if (!nextName || nextName === name) {
+            renameEl.value = name;
+            return;
+          }
+          if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(nextName)) {
+            showToast('输入参数名仅支持字母、数字、下划线和短横线');
+            renameEl.value = name;
+            return;
+          }
+          if (def.inputs && def.inputs[nextName] !== undefined) {
+            showToast(`输入参数 '${nextName}' 已存在`);
+            renameEl.value = name;
+            return;
+          }
+          ctx.onMutate(d => {
+            if (!d.inputs || d.inputs[name] === undefined) return;
+            const nextInputs: Record<string, typeof d.inputs[string]> = {};
+            for (const [k, v] of Object.entries(d.inputs)) {
+              nextInputs[k === name ? nextName : k] = v;
+            }
+            d.inputs = nextInputs;
+          });
+        };
+      }
       card.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-in-field]').forEach(el => {
         el.onchange = () => ctx.onMutate(d => {
           d.inputs = d.inputs || {};
@@ -330,9 +374,9 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
     const adapters = schema?.availableAdapters?.length ? schema.availableAdapters : (ctx.boardState?.adapters || []).map(a => a.name);
     const verifyPresets = schema?.verifyPresets?.length ? schema.verifyPresets : (ctx.boardState?.config?.verifyPresets || ['default', 'affected', 'fast', 'docs-only']);
     const checkPresets = schema?.checkPresets || [];
-    const verifyMode = (step.verifyMode || step.mode || 'test_queue').toLowerCase().replace('testqueue', 'test_queue').replace('checkpreset', 'check_preset');
-    const deliverMode = (step.deliverMode || step.mode || 'auto').toLowerCase().replace('mergequeue', 'merge_queue').replace('branchonly', 'branch_only');
-    const publishMode = (step.publishMode || step.mode || 'push_branch').toLowerCase().replace('pushbranch', 'push_branch').replace('mergebranch', 'merge_branch');
+    const verifyMode = toSnakeCaseEnum(step.verifyMode || step.mode || 'test_queue') || 'test_queue';
+    const deliverMode = toSnakeCaseEnum(step.deliverMode || step.mode || 'auto') || 'auto';
+    const publishMode = toSnakeCaseEnum(step.publishMode || step.mode || 'push_branch') || 'push_branch';
 
     const varChips = [
       ...Object.keys(def.inputs || {}).map(k => `{{inputs.${k}}}`),
@@ -350,12 +394,12 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
     if (kind === 'agent') {
       const outputs = step.outputs || [];
       kindHtml = `<div class="wf-insp-sec"><div class="wf-insp-sec-title">模型与执行环境</div><div id="wfStepTierHost"></div><div id="wfStepModelHost" style="margin-top:6px;"></div>`
-        + `<div class="wf-insp-row" style="margin-top:6px;">${fSelect('Adapter', 'wfStepAdapter', fOpt([['', '继承'], ...adapters.map(a => [a, a] as [string, string])], step.adapter || ''), ro)}${fSelect('Workspace', 'wfStepWorkspace', fOpt([['', '继承'], ['inherit', 'inherit'], ['read_only', 'read_only'], ['isolated', 'isolated']], (step.workspace || '').toLowerCase()), ro)}${fSelect('Session', 'wfStepSession', fOpt([['', '继承'], ['reuse', 'reuse'], ['fresh', 'fresh']], (step.session || '').toLowerCase()), ro)}</div>`
+        + `<div class="wf-insp-row" style="margin-top:6px;">${fSelect('Adapter', 'wfStepAdapter', fOpt([['', '继承'], ...adapters.map(a => [a, a] as [string, string])], step.adapter || ''), ro)}${fSelect('Workspace', 'wfStepWorkspace', fOpt([['', '继承'], ['inherit', 'inherit'], ['read_only', 'read_only'], ['isolated', 'isolated']], toSnakeCaseEnum(step.workspace)), ro)}${fSelect('Session', 'wfStepSession', fOpt([['', '继承'], ['reuse', 'reuse'], ['fresh', 'fresh']], toSnakeCaseEnum(step.session)), ro)}</div>`
         + `<div class="field" style="margin-top:6px;"><span>挂载 Skills</span>${renderSkillPickerHtml(step.skills || [], skills, ro, 'step')}</div></div>`
         + `<div class="wf-insp-sec"><div class="wf-insp-sec-title">Prompt 提示词与变量芯片</div>`
         + (ro ? '' : `<div class="wf-var-chips">${varChips.map(v => `<button type="button" class="wf-var-chip mono" data-insert-var="${esc(v)}">${esc(v)}</button>`).join('')}</div>`)
         + `<textarea id="wfStepPrompt" rows="5" class="mono" style="font-size:11.5px;" placeholder="输入步骤执行提示词..."${dis}>${esc(step.prompt || '')}</textarea>`
-        + `<div class="wf-insp-row">${fSelect('证据类型', 'wfStepEvidence', fOpt(['', 'none', 'plan', 'review', 'code', 'walkthrough', 'artifact'].map(e => [e, e || '默认']), (step.evidenceKind || '').toLowerCase()), ro)}${fSelect('治理桥接', 'wfStepBridge', fOpt(['', 'none', 'submit_plan', 'update_plan', 'record_review', 'record_parent_audit', 'record_lesson'].map(g => [g, g || '无']), (step.governanceBridge || '').toLowerCase()), ro)}</div>`
+        + `<div class="wf-insp-row">${fSelect('证据类型', 'wfStepEvidence', fOpt(['', 'none', 'plan', 'review', 'code', 'walkthrough', 'artifact'].map(e => [e, e || '默认']), toSnakeCaseEnum(step.evidenceKind)), ro)}${fSelect('治理桥接', 'wfStepBridge', fOpt(['', 'none', 'submit_plan', 'update_plan', 'record_review', 'record_parent_audit', 'record_lesson'].map(g => [g, g || '无']), toSnakeCaseEnum(step.governanceBridge)), ro)}</div>`
         + `<div class="wf-insp-subbox"><div class="wf-insp-sec-head"><span style="font-size:11.5px;font-weight:600;">声明产物 (outputs)</span>${ro ? '' : '<button type="button" class="btn btn-xs" id="wfAddOutputBtn">+ 产物</button>'}</div>`
         + (outputs.map((o, idx) => `<div class="wf-insp-row" style="margin-top:4px;"><input type="text" class="mono" data-out-path="${idx}" value="${esc(o.path)}" placeholder="plan.md"${dis}/><label class="checkbox-inline"><input type="checkbox" data-out-req="${idx}"${o.required !== false ? ' checked' : ''}${dis}/>必填</label>${ro ? '' : `<button type="button" class="btn btn-ghost btn-xs" data-out-rm="${idx}">✕</button>`}</div>`).join('') || '<div class="text-faint" style="font-size:11px;">无显式声明产物</div>')
         + `</div></div>`
@@ -388,7 +432,7 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
       const sfOpts: Array<[string, string]> = [['', '— 选择子流程 —'], ...subflows.map(sf => [sf.canonicalRef, `${sf.name || sf.bareId} (${sf.canonicalRef})`] as [string, string])];
       if (step.uses && !subflows.some(sf => sf.canonicalRef === step.uses || sf.bareId === step.uses)) sfOpts.push([step.uses, step.uses]);
       const exitsMap = Object.entries(step.exits || {});
-      kindHtml = `<div class="wf-insp-sec"><div class="wf-insp-sec-title">子流程调用 (subflow)</div>${fSelect('引用子流程 (uses)', 'wfStepUses', fOpt(sfOpts, step.uses || ''), ro)}<div class="wf-insp-sec-head" style="margin-top:6px;"><span style="font-size:11.5px;font-weight:600;">出口映射 (exits)</span>${ro ? '' : '<button type="button" class="btn btn-xs" id="wfAddSfExitBtn">+ 映射</button>'}</div>${exitsMap.map(([exName, target]) => `<div class="wf-insp-row" style="margin-top:4px;"><input type="text" class="mono" value="${esc(exName)}" disabled style="max-width:92px;"/><select data-sf-exit="${esc(exName)}"${dis}>${renderTargetOptions(def, target, step.id)}</select>${ro ? '' : `<button type="button" class="btn btn-ghost btn-xs" data-sf-exit-rm="${esc(exName)}">✕</button>`}</div>`).join('') || '<div class="text-faint" style="font-size:11px;">尚未配置出口映射</div>'}</div>`;
+      kindHtml = `<div class="wf-insp-sec"><div class="wf-insp-sec-title">子流程调用 (subflow)</div>${fSelect('引用子流程 (uses)', 'wfStepUses', fOpt(sfOpts, step.uses || ''), ro)}<div class="wf-insp-sec-head" style="margin-top:6px;"><span style="font-size:11.5px;font-weight:600;">出口映射 (exits)</span>${ro ? '' : '<button type="button" class="btn btn-xs" id="wfAddSfExitBtn">+ 映射</button>'}</div>${exitsMap.map(([exName, target]) => `<div class="wf-insp-row" style="margin-top:4px;"><input type="text" class="mono" data-sf-exit-rename="${esc(exName)}" value="${esc(exName)}" style="max-width:96px;"${dis}/><select data-sf-exit="${esc(exName)}"${dis}>${renderTargetOptions(def, target, step.id)}</select>${ro ? '' : `<button type="button" class="btn btn-ghost btn-xs" data-sf-exit-rm="${esc(exName)}">✕</button>`}</div>`).join('') || '<div class="text-faint" style="font-size:11px;">尚未配置出口映射</div>'}</div>`;
     }
 
     let routeHtml = '';
@@ -459,9 +503,13 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
     };
     bindStepVal('wfStepKind', (st, v) => {
       st.kind = v;
-      if (v === 'verify' && !st.mode && !st.verifyMode) st.mode = 'test_queue';
-      if (v === 'deliver' && !st.mode && !st.deliverMode) st.mode = 'auto';
-      if (v === 'publish' && !st.mode && !st.publishMode) st.mode = 'push_branch';
+      st.mode = undefined;
+      st.verifyMode = undefined;
+      st.deliverMode = undefined;
+      st.publishMode = undefined;
+      if (v === 'verify') st.mode = 'test_queue';
+      else if (v === 'deliver') st.mode = 'auto';
+      else if (v === 'publish') st.mode = 'push_branch';
     });
     bindStepVal('wfStepTitle', (st, v) => { st.title = v.trim() || undefined; });
     bindStepVal('wfStepWhen', (st, v) => { st.when = v.trim() || undefined; });
@@ -558,6 +606,34 @@ export function createWorkflowPropertyInspector(hostEl: HTMLElement): WorkflowIn
       while (st.exits[name] !== undefined) { idx++; name = `exit_${idx}`; }
       st.exits[name] = '';
     }));
+    hostEl.querySelectorAll<HTMLInputElement>('[data-sf-exit-rename]').forEach(el => {
+      el.onchange = () => {
+        const oldName = el.dataset.sfExitRename!;
+        const nextName = el.value.trim();
+        if (!nextName || nextName === oldName) {
+          el.value = oldName;
+          return;
+        }
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(nextName)) {
+          showToast('出口名仅支持字母、数字、下划线和短横线');
+          el.value = oldName;
+          return;
+        }
+        if (step.exits && step.exits[nextName] !== undefined) {
+          showToast(`出口 '${nextName}' 已存在`);
+          el.value = oldName;
+          return;
+        }
+        updateStep(st => {
+          if (!st.exits || st.exits[oldName] === undefined) return;
+          const nextExits: Record<string, string> = {};
+          for (const [k, v] of Object.entries(st.exits)) {
+            nextExits[k === oldName ? nextName : k] = v;
+          }
+          st.exits = nextExits;
+        });
+      };
+    });
     hostEl.querySelectorAll<HTMLSelectElement>('[data-sf-exit]').forEach(el => { el.onchange = () => updateStep(st => { st.exits = { ...(st.exits || {}), [el.dataset.sfExit!]: el.value }; }); });
     hostEl.querySelectorAll<HTMLButtonElement>('[data-sf-exit-rm]').forEach(btn => { btn.onclick = () => updateStep(st => { if (st.exits) delete st.exits[btn.dataset.sfExitRm!]; }); });
 

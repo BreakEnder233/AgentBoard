@@ -156,7 +156,9 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
         {
             string workflowRef = task.WorkflowId.Trim();
             WorkflowLibraryStore library = _libraryStoreFactory();
-            if (library.TryGetWorkflowCacheKeyAndTimestamp(workflowRef, out string cacheKey, out DateTime? lastWriteUtc)
+            bool hasCustomInputs = task.WorkflowInputs is { Count: > 0 };
+            if (!hasCustomInputs
+                && library.TryGetWorkflowCacheKeyAndTimestamp(workflowRef, out string cacheKey, out DateTime? lastWriteUtc)
                 && _entryInPlaceCache.TryGetValue(cacheKey, out (DateTime? MtimeUtc, bool RequiresInPlace) cached)
                 && cached.MtimeUtc == lastWriteUtc)
             {
@@ -165,9 +167,12 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
 
             WorkflowCompileResult compiled = library.LoadAndCompile(workflowRef);
             bool requiresInPlace = false;
+            bool entryHasConditionalWhen = false;
             if (compiled.Succeeded && compiled.Graph is not null)
             {
-                CompiledWorkflowStep? entryStep = compiled.Graph.FindStep(compiled.Graph.EntryStepId);
+                CompiledWorkflowStep? rawEntry = compiled.Graph.FindStep(compiled.Graph.EntryStepId);
+                entryHasConditionalWhen = rawEntry is not null && !string.IsNullOrWhiteSpace(rawEntry.When);
+                CompiledWorkflowStep? entryStep = ResolveEffectiveEntryStep(compiled.Graph, task.WorkflowInputs);
                 if (entryStep is not null)
                 {
                     requiresInPlace = StepRequiresIsolatedWorkspace(
@@ -178,13 +183,15 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
                 }
             }
 
-            if (!string.IsNullOrEmpty(cacheKey))
+            if (!hasCustomInputs && !entryHasConditionalWhen
+                && library.TryGetWorkflowCacheKeyAndTimestamp(workflowRef, out string saveCacheKey, out DateTime? saveLastWriteUtc)
+                && !string.IsNullOrEmpty(saveCacheKey))
             {
                 if (_entryInPlaceCache.Count > 256)
                 {
                     _entryInPlaceCache.Clear();
                 }
-                _entryInPlaceCache[cacheKey] = (lastWriteUtc, requiresInPlace);
+                _entryInPlaceCache[saveCacheKey] = (saveLastWriteUtc, requiresInPlace);
             }
 
             return requiresInPlace;
@@ -193,6 +200,47 @@ public sealed class WorkflowRuntimeStateProbe : IWorkflowRuntimeStateProbe
         {
             return false;
         }
+    }
+
+    public static CompiledWorkflowStep? ResolveEffectiveEntryStep(
+        CompiledWorkflowGraph graph,
+        IReadOnlyDictionary<string, string>? workflowInputs)
+    {
+        CompiledWorkflowStep? current = graph.FindStep(graph.EntryStepId);
+        int maxHops = Math.Max(1, graph.Steps.Count + 1);
+        HashSet<string> visited = new(StringComparer.Ordinal);
+        for (int hop = 0; hop < maxHops && current is not null; hop++)
+        {
+            if (current.Kind is not (WorkflowStepKind.Agent or WorkflowStepKind.Approval)
+                || string.IsNullOrWhiteSpace(current.When))
+            {
+                return current;
+            }
+
+            if (WorkflowGuardEvaluator.EvaluateWhenConditionFromInputs(graph, current, workflowInputs))
+            {
+                return current;
+            }
+
+            if (!visited.Add(current.Id))
+            {
+                return current;
+            }
+
+            CompiledWorkflowEdge? skipEdge = current.OutgoingEdges.FirstOrDefault(
+                e => e.Kind == WorkflowEdgeKind.Skip);
+            if (skipEdge is null
+                || string.Equals(skipEdge.ToStepId, WorkflowTargets.Escalate, StringComparison.Ordinal)
+                || string.Equals(skipEdge.ToStepId, WorkflowTargets.Fail, StringComparison.Ordinal)
+                || skipEdge.ToStepId.StartsWith("$exit:", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            current = graph.FindStep(skipEdge.ToStepId);
+        }
+
+        return current;
     }
 
     public Dictionary<long, string> BuildRunStatusMap(IEnumerable<TaskItem> tasks)

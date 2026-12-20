@@ -563,7 +563,16 @@ public static partial class WorkflowValidator
                 string trimmedPreset = step.CheckPreset.Trim();
                 if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmedPreset))
                 {
-                    foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmedPreset))
+                    IReadOnlyList<WorkflowTemplateToken> presetTokens = WorkflowTemplateRenderer.ExtractTokens(trimmedPreset);
+                    if (presetTokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(trimmedPreset))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "TEMPLATE_UNMATCHED_CLOSE",
+                            $"步骤 '{step.Id}' 的 checkPreset 存在未配对的闭合模板分隔符 '}}}}'。",
+                            step.Id));
+                    }
+
+                    foreach (WorkflowTemplateToken token in presetTokens)
                     {
                         if (!token.IsClosed)
                         {
@@ -1129,6 +1138,14 @@ public static partial class WorkflowValidator
         if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
         {
             IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(trimmed);
+            if (tokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(trimmed))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNMATCHED_CLOSE",
+                    $"步骤 '{step.Id}' 的 {fieldName} 存在未配对的闭合模板分隔符 '}}}}'。",
+                    step.Id));
+            }
+
             foreach (WorkflowTemplateToken token in tokens)
             {
                 if (!token.IsClosed)
@@ -1296,7 +1313,16 @@ public static partial class WorkflowValidator
         string trimmed = rawBranch.Trim();
         if (WorkflowTemplateRenderer.ContainsTemplateToken(trimmed))
         {
-            foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(trimmed))
+            IReadOnlyList<WorkflowTemplateToken> branchTokens = WorkflowTemplateRenderer.ExtractTokens(trimmed);
+            if (branchTokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(trimmed))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNMATCHED_CLOSE",
+                    $"步骤 '{step.Id}' 的 {fieldName} 存在未配对的闭合模板分隔符 '}}}}'。",
+                    step.Id));
+            }
+
+            foreach (WorkflowTemplateToken token in branchTokens)
             {
                 if (!token.IsClosed)
                 {

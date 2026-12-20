@@ -38,7 +38,7 @@ internal sealed class GitCommitInspector
             }
         }
 
-        string baseRef = await ResolveLocalBaseRefAsync(cancellationToken).ConfigureAwait(false);
+        string baseRef = await ResolveLocalBaseRefAsync(task.BaseBranchOverride, cancellationToken).ConfigureAwait(false);
         bool branchExists = false;
         if (!string.IsNullOrWhiteSpace(task.BranchName))
         {
@@ -127,18 +127,21 @@ internal sealed class GitCommitInspector
         };
     }
 
-    private async Task<string> ResolveLocalBaseRefAsync(CancellationToken cancellationToken)
+    private async Task<string> ResolveLocalBaseRefAsync(string? baseBranchOverride, CancellationToken cancellationToken)
     {
+        string effectiveBaseBranch = string.IsNullOrWhiteSpace(baseBranchOverride)
+            ? _config.BaseBranch
+            : baseBranchOverride.Trim();
         if (!string.IsNullOrWhiteSpace(_config.RemoteName))
         {
-            string remoteRef = $"{_config.RemoteName}/{_config.BaseBranch}";
+            string remoteRef = $"{_config.RemoteName}/{effectiveBaseBranch}";
             CommandExecutionResult check = await RunGitAsync(["rev-parse", "--verify", "--quiet", remoteRef], _config.RepositoryRoot, cancellationToken).ConfigureAwait(false);
             if (check.Succeeded && !string.IsNullOrWhiteSpace(check.StandardOutput))
             {
                 return remoteRef;
             }
         }
-        return _config.BaseBranch;
+        return effectiveBaseBranch;
     }
 
     private async Task<List<TaskCommitInfo>> ReadCommitsAsync(string rangeOrRef, int limit, CancellationToken cancellationToken)

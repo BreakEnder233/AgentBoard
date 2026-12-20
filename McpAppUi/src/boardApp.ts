@@ -219,6 +219,7 @@ export function mountBoardApp(transport: BoardTransport): void {
     lastBoardSignature = '';
     lastTimelineSignature = '';
     lastLedgerSignature = '';
+    workflowStudio.resetForRepositoryChange();
   };
 
   const repoManagerModal = createRepoManagerModal(transport, {

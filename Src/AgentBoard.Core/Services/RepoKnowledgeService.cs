@@ -390,6 +390,59 @@ public sealed class RepoKnowledgeService
                     lessonsIndexed++;
                 }
 
+                // Re-index terminal workflow runs so RebuildIndex never wipes sourceKind="workflow" entries.
+                try
+                {
+                    using SqliteCommand wfCmd = CreateCommand(conn, tx, """
+                        SELECT RunId, TaskId, WorkflowId, WorkflowName, Status, OutcomeSummary, LastError
+                        FROM WorkflowRuns
+                        WHERE CompletedAtUtc IS NOT NULL
+                        ORDER BY UpdatedAtUtc DESC;
+                        """);
+                    using SqliteDataReader wfReader = wfCmd.ExecuteReader();
+                    while (wfReader.Read())
+                    {
+                        string runId = wfReader.GetString(0);
+                        long? taskId = wfReader.IsDBNull(1) ? null : wfReader.GetInt64(1);
+                        string wfId = wfReader.GetString(2);
+                        string wfName = wfReader.GetString(3);
+                        string statusName = wfReader.IsDBNull(4) ? "Terminal" : wfReader.GetValue(4)?.ToString() ?? "Terminal";
+                        string? outcome = wfReader.IsDBNull(5) ? null : wfReader.GetString(5);
+                        string? lastErr = wfReader.IsDBNull(6) ? null : wfReader.GetString(6);
+
+                        string displayName = string.IsNullOrWhiteSpace(wfName) ? wfId : wfName.Trim();
+                        string title = taskId.HasValue
+                            ? $"工作流 #{taskId.Value} {displayName} ({statusName})"
+                            : $"工作流 {displayName} ({statusName})";
+                        StringBuilder wfBody = new();
+                        wfBody.AppendLine($"[工作流] {wfId} | RunId={runId} | Status={statusName}");
+                        if (!string.IsNullOrWhiteSpace(outcome))
+                        {
+                            string trimmedOutcome = outcome.Trim();
+                            wfBody.AppendLine($"[运行结论] {(trimmedOutcome.Length > 2000 ? trimmedOutcome[..2000] : trimmedOutcome)}");
+                        }
+                        if (!string.IsNullOrWhiteSpace(lastErr))
+                        {
+                            string trimmedErr = lastErr.Trim();
+                            wfBody.AppendLine($"[错误] {(trimmedErr.Length > 1000 ? trimmedErr[..1000] : trimmedErr)}");
+                        }
+
+                        TryUpsertFtsRow(
+                            conn,
+                            tx,
+                            sourceKind: "workflow",
+                            sourceId: $"workflow:{runId.Trim()}",
+                            taskId: taskId,
+                            title: title,
+                            body: wfBody.ToString().Trim(),
+                            tags: $"workflow:{wfId} status:{statusName}");
+                    }
+                }
+                catch (SqliteException)
+                {
+                    // 极简核心测试库可能尚未初始化 WorkflowRuns 表，跳过即可。
+                }
+
                 return 0;
             });
         });

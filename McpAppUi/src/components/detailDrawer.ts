@@ -171,6 +171,7 @@ export function renderDetailDrawer(
 
   // 首次打开或切换工单时创建“静态表单壳 + 动态内容槽”，静默刷新时绝不销毁输入框与提交检查区。
   if (!isSameTaskMounted) {
+    destroyDetailRuntimeCanvas();
     mountedTaskId = t.id;
     bodyEl.innerHTML = `
       <div id="detailSlotTop" class="stack-sm"></div>
@@ -1791,6 +1792,7 @@ function renderWorkflowDetailSlot(
   const task = payload.detail.task;
   const isWorkflowTask = task.executionMode === 'Workflow' || Boolean(task.workflowId || task.workflowRunId);
   if (!isWorkflowTask) {
+    destroyDetailRuntimeCanvas();
     host.innerHTML = '';
     delete host.dataset.wfSig;
     return;

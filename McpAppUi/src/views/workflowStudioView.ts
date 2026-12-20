@@ -52,6 +52,7 @@ export interface WorkflowStudioController {
   updateBoardState(boardState: BoardPayload | null): void;
   openRef(ref: string): Promise<void>;
   refreshCatalogOnly(): Promise<void>;
+  resetForRepositoryChange(): void;
   getSelectedRef(): string | null;
   hasUnsavedDraft(): boolean;
 }
@@ -174,8 +175,10 @@ export function createWorkflowStudioView(
   let draftHasComments = false;
   let visualCommentWarned = false;
   let isDirty = false;
+  let yamlDirtyFromDef = false;
   let isNewDraft = false;
   let trustCommandVerify = false;
+  let lastBoardInspectorSig = '';
 
   let preview: WorkflowGraphPreview | null = null;
   let diagnostics: WorkflowDiagnosticItem[] = [];
@@ -207,6 +210,24 @@ export function createWorkflowStudioView(
 
   const isMounted = () => Boolean(mountedHost && mountedHost.querySelector('.wf-studio'));
 
+  const cancelPendingSync = () => {
+    window.clearTimeout(serializeTimer);
+    serializeTimer = undefined;
+    serializeSeq++;
+  };
+
+  const computeBoardInspectorSig = (state: BoardPayload | null): string => {
+    if (!state) return '';
+    return JSON.stringify({
+      repoId: state.activeRepositoryId || '',
+      defaultAdapter: state.config?.defaultAdapter || '',
+      defaultModel: state.config?.defaultModel || '',
+      verifyPresets: state.config?.verifyPresets || [],
+      tiers: state.userConfig?.modelTiers || null,
+      adapters: (state.adapters || []).map(a => `${a.name}:${a.isAvailable}:${a.statusSummary || ''}`)
+    });
+  };
+
   const pushUndoSnapshot = () => {
     if (!draftDef) return;
     undoStack.push({
@@ -218,11 +239,12 @@ export function createWorkflowStudioView(
     redoStack = [];
   };
 
-  const syncFromDefinition = async (immediate = false) => {
-    if (!draftDef) return;
+  const syncFromDefinition = async (immediate = false): Promise<boolean> => {
+    if (!draftDef) return false;
     window.clearTimeout(serializeTimer);
-    const run = async () => {
-      if (!draftDef) return;
+    serializeTimer = undefined;
+    const run = async (): Promise<boolean> => {
+      if (!draftDef) return false;
       const seq = ++serializeSeq;
       try {
         const res = await transport.serializeWorkflow({
@@ -230,24 +252,28 @@ export function createWorkflowStudioView(
           workflowId: draftDef.id || 'custom-flow',
           scope: draftScope
         });
-        if (seq !== serializeSeq) return;
+        if (seq !== serializeSeq) return false;
         draftYaml = res.yamlContent || draftYaml;
+        yamlDirtyFromDef = false;
         preview = res.preview || null;
         diagnostics = res.diagnostics || [];
         hasCommandVerify = Boolean(res.hasCommandVerify);
         sessionLocalCompatible = Boolean(res.sessionLocalCompatible);
         updateYamlAndMetaUi();
-        renderCanvasAndInspector();
+        renderCanvasOnly();
+        return true;
       } catch (err) {
-        if (seq !== serializeSeq) return;
+        if (seq !== serializeSeq) return false;
         diagnostics = [{ code: 'SERIALIZE_ERROR', message: (err as Error).message }];
         updateDiagnosticsUi();
+        return false;
       }
     };
     if (immediate) {
-      await run();
+      return await run();
     } else {
       serializeTimer = window.setTimeout(() => { void run(); }, 220);
+      return true;
     }
   };
 
@@ -301,6 +327,7 @@ export function createWorkflowStudioView(
     if (opts.nextSelection) selectedStepIds = opts.nextSelection;
     if (opts.nextDangling) danglingByStep = opts.nextDangling;
     isDirty = true;
+    yamlDirtyFromDef = true;
     renderToolbarState();
     renderCanvasAndInspector();
     void syncFromDefinition(false);
@@ -323,6 +350,7 @@ export function createWorkflowStudioView(
     danglingByStep = entry.danglingByStep;
     selectedEdge = null;
     isDirty = true;
+    yamlDirtyFromDef = true;
     renderToolbarState();
     renderCanvasAndInspector();
     void syncFromDefinition(false);
@@ -387,6 +415,7 @@ export function createWorkflowStudioView(
       const ok = await confirmAction('当前工作流有未保存改动，切换将丢弃草稿。确定切换吗？', '未保存改动', '丢弃并切换', true);
       if (!ok) return;
     }
+    cancelPendingSync();
     try {
       const item = await transport.getWorkflow(ref);
       selectedRef = item.canonicalRef;
@@ -401,12 +430,15 @@ export function createWorkflowStudioView(
       visualCommentWarned = false;
       draftScope = item.layer === 'Repo' && hasRepoLibrary ? 'repo' : 'global';
       isDirty = false;
+      yamlDirtyFromDef = false;
       isNewDraft = false;
       trustCommandVerify = false;
       preview = item.preview || null;
       diagnostics = item.diagnostics || [];
       hasCommandVerify = Boolean(item.hasCommandVerify);
-      sessionLocalCompatible = Boolean(item.valid && !item.hasCommandVerify);
+      sessionLocalCompatible = typeof item.sessionLocalCompatible === 'boolean'
+        ? item.sessionLocalCompatible
+        : Boolean(item.valid && !item.hasCommandVerify);
       selectedStepIds = [];
       selectedEdge = null;
       danglingByStep = {};
@@ -435,6 +467,7 @@ export function createWorkflowStudioView(
       const ok = await confirmAction('当前草稿尚未保存，新建将替换当前编辑区。确定继续吗？', '新建工作流', '继续新建', true);
       if (!ok) return;
     }
+    cancelPendingSync();
     const def = createStarterDefinition(kind);
     selectedRef = null;
     loadedLayer = hasRepoLibrary ? 'Repo' : 'Global';
@@ -447,6 +480,7 @@ export function createWorkflowStudioView(
     draftHasComments = false;
     visualCommentWarned = false;
     isDirty = true;
+    yamlDirtyFromDef = true;
     isNewDraft = true;
     trustCommandVerify = false;
     selectedStepIds = [];
@@ -465,6 +499,7 @@ export function createWorkflowStudioView(
 
   const forkCurrentToCustom = async (): Promise<boolean> => {
     if (!draftDef) return false;
+    cancelPendingSync();
     const baseId = (draftDef.id || 'custom-flow').replace(/[^a-z0-9/_-]/gi, '-').toLowerCase();
     const nextId = baseId.endsWith('-custom') ? `${baseId}-2` : `${baseId}-custom`;
     draftDef = cloneDef(draftDef);
@@ -477,6 +512,7 @@ export function createWorkflowStudioView(
     draftScope = hasRepoLibrary ? 'repo' : 'global';
     loadedLayer = draftScope === 'repo' ? 'Repo' : 'Global';
     isDirty = true;
+    yamlDirtyFromDef = true;
     isNewDraft = true;
     graphViewMode = 'author';
     undoStack = [];
@@ -678,7 +714,9 @@ export function createWorkflowStudioView(
     draftDef = subDef;
     draftScope = hasRepoLibrary ? 'repo' : 'global';
     loadedLayer = draftScope === 'repo' ? 'Repo' : 'Global';
+    cancelPendingSync();
     isDirty = true;
+    yamlDirtyFromDef = true;
     isNewDraft = true;
     selectedStepIds = [];
     danglingByStep = {};
@@ -695,8 +733,21 @@ export function createWorkflowStudioView(
   const handleSaveWorkflow = async (forceOverwrite = false) => {
     if (activePane === 'yaml') {
       await syncFromYaml();
-    } else if (draftDef && !draftYaml.trim()) {
-      await syncFromDefinition(true);
+    } else if (draftDef) {
+      // Flush any focused inspector input/textarea onchange before serializing
+      const inspectorEl = mountedHost?.querySelector<HTMLElement>('#wfStudioInspector');
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (inspectorEl && activeEl && inspectorEl.contains(activeEl)) {
+        activeEl.blur();
+        await Promise.resolve();
+      }
+      if (yamlDirtyFromDef || !draftYaml.trim()) {
+        const serialized = await syncFromDefinition(true);
+        if (!serialized) {
+          showToast('工作流 YAML 序列化失败，请检查属性配置后重试');
+          return;
+        }
+      }
     }
     const bareId = (draftDef?.id || '').trim();
     if (!bareId) {
@@ -735,6 +786,7 @@ export function createWorkflowStudioView(
       loadedLayer = saved.layer;
       loadedReadOnly = false;
       isDirty = false;
+      yamlDirtyFromDef = false;
       isNewDraft = false;
       diskConflictSha = null;
       diskConflictIgnoredSha = null;
@@ -761,6 +813,7 @@ export function createWorkflowStudioView(
     const layer = loadedLayer === 'Repo' ? 'repo' : 'global';
     const ok = await confirmAction(`确定删除工作流 ${selectedRef} 吗？删除后无法恢复。`, '删除工作流', '确认删除', true);
     if (!ok) return;
+    cancelPendingSync();
     try {
       await transport.deleteWorkflow(selectedRef, layer);
       invalidateWorkflowCatalogCache();
@@ -768,6 +821,7 @@ export function createWorkflowStudioView(
       selectedRef = null;
       draftDef = null;
       isDirty = false;
+      yamlDirtyFromDef = false;
       await loadCatalog();
       await callbacks.onLibraryChanged?.();
     } catch (err) {
@@ -992,8 +1046,11 @@ export function createWorkflowStudioView(
   const updateYamlAndMetaUi = () => {
     if (!mountedHost) return;
     const yamlTa = mountedHost.querySelector<HTMLTextAreaElement>('#wfStudioYamlEditor');
-    if (yamlTa && document.activeElement !== yamlTa) {
-      yamlTa.value = draftYaml;
+    if (yamlTa) {
+      yamlTa.readOnly = loadedReadOnly;
+      if (document.activeElement !== yamlTa) {
+        yamlTa.value = draftYaml;
+      }
     }
     const mermaidEl = mountedHost.querySelector<HTMLElement>('#wfStudioMermaidPre');
     if (mermaidEl) {
@@ -1059,7 +1116,7 @@ export function createWorkflowStudioView(
     });
   };
 
-  const renderCanvasAndInspector = (fitIfFirst = false) => {
+  const renderCanvasOnly = (fitIfFirst = false) => {
     if (!mountedHost) return;
     if (canvasCtrl && (draftDef || preview)) {
       const input = graphViewMode === 'flattened' && preview
@@ -1075,8 +1132,13 @@ export function createWorkflowStudioView(
         fitIfFirst
       });
     }
-    renderInspectorOnly();
     renderClipboardTray();
+  };
+
+  const renderCanvasAndInspector = (fitIfFirst = false) => {
+    if (!mountedHost) return;
+    renderCanvasOnly(fitIfFirst);
+    renderInspectorOnly();
   };
 
   const syncResponsiveOverlays = () => {
@@ -1266,7 +1328,11 @@ export function createWorkflowStudioView(
             if (emptyBr) emptyBr.target = toId;
             else st.branches.push({ name: `to_${toId}`, target: toId, role: 'pass' });
           } else if (portKind === 'subflowExit') {
-            st.exits = { ...(st.exits || {}), done: toId };
+            const nextExits = { ...(st.exits || {}) };
+            const emptyExitEntry = Object.entries(nextExits).find(([, target]) => !target || !String(target).trim());
+            const exitKey = emptyExitEntry ? emptyExitEntry[0] : 'done';
+            nextExits[exitKey] = toId;
+            st.exits = nextExits;
           }
         }, `连接 ${fromId} → ${toId}`);
         // 自动清除匹配悬空记录
@@ -1478,6 +1544,7 @@ export function createWorkflowStudioView(
   };
 
   const unmount = () => {
+    cancelPendingSync();
     if (canvasCtrl) {
       savedViewport = canvasCtrl.getViewport();
       canvasCtrl.destroy();
@@ -1502,6 +1569,7 @@ export function createWorkflowStudioView(
     async mount(hostEl, nextBoardState, initialRef) {
       unmount();
       boardState = nextBoardState;
+      lastBoardInspectorSig = computeBoardInspectorSig(nextBoardState);
       mountedHost = hostEl;
       hostEl.className = 'wf-studio-host';
       hostEl.innerHTML = buildShellHtml();
@@ -1518,7 +1586,15 @@ export function createWorkflowStudioView(
     unmount,
     updateBoardState(nextBoardState) {
       boardState = nextBoardState;
-      if (isMounted()) renderInspectorOnly();
+      if (!isMounted()) return;
+      const nextSig = computeBoardInspectorSig(nextBoardState);
+      if (nextSig === lastBoardInspectorSig) return;
+      lastBoardInspectorSig = nextSig;
+      const inspectorEl = mountedHost?.querySelector<HTMLElement>('#wfStudioInspector');
+      if (inspectorEl && document.activeElement && inspectorEl.contains(document.activeElement)) {
+        return;
+      }
+      renderInspectorOnly();
     },
     async openRef(ref) {
       if (ref && ref !== selectedRef) {
@@ -1529,6 +1605,31 @@ export function createWorkflowStudioView(
       if (!isMounted()) return;
       // 仅刷新左侧目录与冲突检测，绝不覆盖正在编辑的草稿！
       await loadCatalog();
+    },
+    resetForRepositoryChange() {
+      cancelPendingSync();
+      skillsLoaded = false;
+      skills = [];
+      schema = null;
+      lastBoardInspectorSig = '';
+      if (loadedLayer === 'Repo') {
+        selectedRef = null;
+        draftDef = null;
+        draftYaml = '';
+        isDirty = false;
+        yamlDirtyFromDef = false;
+        isNewDraft = false;
+        loadedSourceSha256 = '';
+        diskConflictSha = null;
+        diskConflictIgnoredSha = null;
+        selectedStepIds = [];
+        selectedEdge = null;
+        danglingByStep = {};
+      }
+      if (isMounted()) {
+        void loadSkillsAndSchema();
+        void loadCatalog();
+      }
     },
     getSelectedRef() {
       return selectedRef;

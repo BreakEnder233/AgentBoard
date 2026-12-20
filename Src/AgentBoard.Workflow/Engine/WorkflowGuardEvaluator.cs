@@ -1107,12 +1107,12 @@ public static partial class WorkflowGuardEvaluator
 
     private static WorkflowCheckItemOutcome EvaluateWorkspaceCleanCheck(WorkflowCheckEvaluationContext context)
     {
-        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
+        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal || !context.HasActiveWorkspace)
         {
             return new WorkflowCheckItemOutcome(
                 WorkflowCheckKind.WorkspaceClean,
                 false,
-                "session_local 模式未绑定工单工作区，无法执行 workspace_clean 检查。",
+                "当前没有活跃隔离工作区，无法执行 workspace_clean 检查。",
                 "NO_ACTIVE_WORKSPACE");
         }
 

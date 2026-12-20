@@ -395,7 +395,8 @@ public sealed class SessionLocalWorkflowService
                             currentStep.Id)]);
                 }
 
-                if (currentStep.Kind == WorkflowStepKind.Verify && currentStep.VerifyMode != WorkflowVerifyMode.Check)
+                if (currentStep.Kind is WorkflowStepKind.Deliver or WorkflowStepKind.Publish
+                    || (currentStep.Kind == WorkflowStepKind.Verify && currentStep.VerifyMode != WorkflowVerifyMode.Check))
                 {
                     return new SessionLocalWorkflowOperationResult(
                         false,
@@ -405,8 +406,8 @@ public sealed class SessionLocalWorkflowService
                         [],
                         null,
                         [new WorkflowDiagnostic(
-                            "VERIFY_STEP_SERVER_MANAGED",
-                            $"步骤 '{currentStep.Id}' 为服务端托管验证步骤，不可由 AI 手动 advance。",
+                            currentStep.Kind == WorkflowStepKind.Verify ? "VERIFY_STEP_SERVER_MANAGED" : "STEP_SERVER_MANAGED",
+                            $"步骤 '{currentStep.Id}'（{currentStep.Kind}）为服务端托管步骤，不可由 AI 手动 advance。",
                             currentStep.Id)]);
                 }
 

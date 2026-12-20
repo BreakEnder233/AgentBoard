@@ -478,6 +478,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             int launchTimeoutSeconds = _boardService.Config.DispatchLaunchTimeoutSeconds;
             AdapterLaunchResult launchResult;
+            string? effectiveLaunchModel = ResolveEffectiveLaunchModel(task, adapter);
             AdapterLaunchRequest launchRequest = new()
             {
                 Task = task,
@@ -486,6 +487,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 ExecutionMode = task.ExecutionMode,
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = worktreePath,
+                ModelOverride = effectiveLaunchModel,
                 PromptTempDirectory = detail.StorageDirPath,
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0),
@@ -1019,6 +1021,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     ExecutionMode = Enum_ExecutionMode.AutoImplement,
                     RepositoryRoot = _boardService.Config.RepositoryRoot,
                     WorktreePath = lease.WorkspacePath,
+                    ModelOverride = ResolveEffectiveLaunchModel(updated, adapter),
                     PromptTempDirectory = latestDetail.StorageDirPath,
                     RepositoryId = _boardService.Config.RepositoryId,
                     ToolProfile = ResolveLaunchToolProfile(Enum_ExecutionMode.AutoImplement, autoDetail.Subtasks.Count > 0),
@@ -2187,6 +2190,25 @@ public sealed class TaskExecutionCoordinator : IDisposable
             CurrentPlanSha256 = source.CurrentPlanSha256,
             CurrentScopeRevision = source.CurrentScopeRevision
         };
+    }
+
+    private string? ResolveEffectiveLaunchModel(TaskItem task, IHarnessAdapter adapter)
+    {
+        if (string.IsNullOrWhiteSpace(task.Model)
+            || !UserModelTiersConfig.TryNormalizeTierKey(task.Model, out _))
+        {
+            return null;
+        }
+
+        (_, string resolvedModel) = _boardService.Config.UserModelTiers.ResolveAdapterAndModel(
+            requestedAdapter: adapter.Name,
+            requestedModel: task.Model,
+            inheritedTagModel: null,
+            defaultAdapter: _boardService.Config.DefaultAdapter,
+            defaultModel: _boardService.Config.DefaultModel,
+            unconfiguredTierFallback: (_, tierKey, fallback) => adapter.ResolveUnconfiguredTierFallback(tierKey, fallback));
+
+        return string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel.Trim();
     }
 
     private static TaskItem CloneAsAutoImplement(TaskItem source)

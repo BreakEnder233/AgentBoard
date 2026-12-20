@@ -89,12 +89,18 @@ public static class WorkflowYamlParser
                 step.ArtifactPaths ??= [];
                 step.Args ??= [];
                 step.Branches ??= [];
+                step.Checks ??= [];
                 step.With ??= new Dictionary<string, string>(StringComparer.Ordinal);
                 step.Exits ??= new Dictionary<string, string>(StringComparer.Ordinal);
                 if (step.Check is not null)
                 {
                     step.Check.PassValues ??= [];
                     step.Check.FailValues ??= [];
+                    step.Check.Checks ??= [];
+                }
+                if (step.ExitConditions is not null)
+                {
+                    step.ExitConditions.Checks ??= [];
                 }
             }
 

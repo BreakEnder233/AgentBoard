@@ -174,6 +174,10 @@ export function getWorkflowRunStatusMeta(status?: string | null): { cls: string;
       return { cls: 'tag-hash', label: '已完成' };
     case 'WaitingApproval':
       return { cls: 'tag-warn', label: '待人工审批' };
+    case 'WaitingVerify':
+      return { cls: 'tag-wf', label: '等待验证' };
+    case 'WaitingMerge':
+      return { cls: 'tag-wf', label: '等待合入' };
     case 'Running':
       return { cls: 'tag-wf', label: '运行中' };
     case 'Failed':
@@ -193,8 +197,14 @@ export function getWorkflowStepStatusMeta(status?: string | null): { cls: string
       return { cls: 'is-done', icon: '✓', label: '已完成' };
     case 'Running':
       return { cls: 'is-running', icon: '●', label: '执行中' };
+    case 'WaitingVerify':
+      return { cls: 'is-running', icon: '🧪', label: '验证中' };
+    case 'WaitingMerge':
+      return { cls: 'is-running', icon: '🔀', label: '合入中' };
     case 'WaitingApproval':
       return { cls: 'is-approval', icon: '⏳', label: '待审批' };
+    case 'Skipped':
+      return { cls: 'is-cancelled', icon: '↷', label: '已跳过' };
     case 'Failed':
     case 'Escalated':
       return { cls: 'is-failed', icon: '✕', label: status === 'Escalated' ? '升级中断' : '失败' };
@@ -232,7 +242,18 @@ export async function loadWorkflowInputs(
   const cached = !forceRefresh ? workflowInputsCache.get(workflowId) : undefined;
   if (cached) return cached;
   const item = await transport.getWorkflow(workflowId);
-  const parsed = parseWorkflowInputsFromYaml(item.yamlContent);
+  let parsed: WorkflowInputSpec[];
+  if (item.definition && item.definition.inputs && typeof item.definition.inputs === 'object') {
+    parsed = Object.entries(item.definition.inputs).map(([name, spec]) => ({
+      name,
+      type: spec?.type || 'string',
+      required: Boolean(spec?.required),
+      defaultValue: spec?.default != null ? String(spec.default) : '',
+      description: spec?.description || ''
+    }));
+  } else {
+    parsed = parseWorkflowInputsFromYaml(item.yamlContent);
+  }
   workflowInputsCache.set(workflowId, parsed);
   return parsed;
 }

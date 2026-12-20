@@ -277,7 +277,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 return null;
             }
 
-            CompiledWorkflowStep? entry = compiled.Graph.FindStep(compiled.Graph.EntryStepId);
+            CompiledWorkflowStep? entry = WorkflowRuntimeStateProbe.ResolveEffectiveEntryStep(compiled.Graph, task.WorkflowInputs);
             if (entry is not null && entry.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
             {
                 requiresAdapter = true;
@@ -565,7 +565,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 currentStep.Id);
         }
 
-        if (currentStep.Kind is WorkflowStepKind.Verify or WorkflowStepKind.Deliver)
+        if (currentStep.Kind is WorkflowStepKind.Verify or WorkflowStepKind.Deliver or WorkflowStepKind.Publish)
         {
             return BuildOperationFailure(
                 initialRun,
@@ -1289,6 +1289,11 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         StateProbe.ClearTask(taskId);
         if (cancelledRun is not null)
         {
+            ClearRunUsageWatermarks(cancelledRun.RunId);
+            if (cancelledRun.IsTerminal)
+            {
+                TryIndexTerminalWorkflowRunQuietly(cancelledRun);
+            }
             WaitHub.NotifyExecutionChanged(cancelledRun.RunId, execId, taskId);
         }
         else
@@ -1477,6 +1482,10 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         _boardService.Runtime.ClearMergeLockIfHeldBy(task.Id);
         StateProbe.ClearTask(task.Id);
+        if (!string.IsNullOrWhiteSpace(runId))
+        {
+            ClearRunUsageWatermarks(runId);
+        }
         WorkflowRunRecord? completedMergeRun = _workflowRepository.GetRun(runId!);
         if (completedMergeRun is not null && completedMergeRun.IsTerminal)
         {
@@ -1580,7 +1589,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
         if (updatedRun.IsTerminal)
         {
-            _mergeWaitHub?.NotifyMergeFailed(task.Id, _boardService.Config.BaseBranch, updatedRun.LastError ?? failureReason);
+            ClearRunUsageWatermarks(updatedRun.RunId);
+            TryIndexTerminalWorkflowRunQuietly(updatedRun);
+            string effectiveBaseBranch = !string.IsNullOrWhiteSpace(task.BaseBranchOverride)
+                ? task.BaseBranchOverride.Trim()
+                : _boardService.Config.BaseBranch;
+            _mergeWaitHub?.NotifyMergeFailed(task.Id, effectiveBaseBranch, updatedRun.LastError ?? failureReason);
             return true;
         }
 
@@ -3558,8 +3572,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }
 
         StateProbe.ClearTask(taskId);
+        ClearRunUsageWatermarks(run.RunId);
         WaitHub.NotifyExecutionChanged(run.RunId, exec.ExecutionId, taskId);
-        _mergeWaitHub?.NotifyMerged(taskId, baselineRef, _boardService.Config.BaseBranch, summary);
+        string deliverBaseBranch = !string.IsNullOrWhiteSpace(detail.Task.BaseBranchOverride)
+            ? detail.Task.BaseBranchOverride.Trim()
+            : _boardService.Config.BaseBranch;
+        _mergeWaitHub?.NotifyMerged(taskId, baselineRef, deliverBaseBranch, summary);
 
         long completeDurationMs = Math.Max(0, (long)(DateTimeOffset.UtcNow - detail.Task.UpdatedAtUtc).TotalMilliseconds);
         await SessionUsageLedgerCollector.TryCollectAndRecordAsync(
@@ -3766,6 +3784,12 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         }, $"workflow_step_failed:{taskId}");
 
         StateProbe.ClearTask(taskId);
+        ClearRunUsageWatermarks(runId);
+        WorkflowRunRecord? failedRunSnapshot = _workflowRepository.GetRun(runId);
+        if (failedRunSnapshot is not null && failedRunSnapshot.IsTerminal)
+        {
+            TryIndexTerminalWorkflowRunQuietly(failedRunSnapshot);
+        }
         WaitHub.NotifyExecutionChanged(runId, executionId, taskId);
     }
 
