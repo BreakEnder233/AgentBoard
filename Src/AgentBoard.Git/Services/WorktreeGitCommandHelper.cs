@@ -186,6 +186,7 @@ internal static class WorktreeGitCommandHelper
             arguments,
             workingDir,
             timeout ?? Timeout.InfiniteTimeSpan,
+            GitWorkspaceHookGuard.InternalGitExecutionOptions,
             cancellationToken);
     }
 

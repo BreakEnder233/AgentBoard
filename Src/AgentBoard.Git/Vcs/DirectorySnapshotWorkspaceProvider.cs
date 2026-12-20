@@ -145,6 +145,14 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         }
     }
 
+    public Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        CancellationToken cancellationToken)
+        => Task.FromResult(VcsPrepareCandidateResult.NoOp);
+
     public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
     {
         WorkspaceSizeProbeResult probe = GetEffectiveProbe(forceRefresh: true, cancellationToken);
@@ -330,6 +338,16 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             return Task.CompletedTask;
         }
 
+        List<string> normalizedAddedPaths = addedPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => ScopePathMatcher.NormalizeAndValidateScopePattern(p, _config.RepositoryRoot, task.WorktreePath))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (normalizedAddedPaths.Count == 0)
+        {
+            return Task.CompletedTask;
+        }
+
         BaselineManifest? manifest = LoadManifestOrNull(task.Id);
         if (manifest is null)
         {
@@ -338,7 +356,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
 
         if (manifest.IsInPlaceBackup)
         {
-            HydrateInPlaceExpandedScopes(task.Id, manifest, addedPaths, cancellationToken);
+            HydrateInPlaceExpandedScopes(task.Id, manifest, normalizedAddedPaths, cancellationToken);
             return Task.CompletedTask;
         }
 
@@ -348,7 +366,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
         }
 
         ScopePathMatcher.ScopeRuleSet ignoreRules = BuildEffectiveIgnoreRules();
-        ScopePathMatcher.ScopeRuleSet addedRules = ScopePathMatcher.Compile(addedPaths);
+        ScopePathMatcher.ScopeRuleSet addedRules = ScopePathMatcher.Compile(normalizedAddedPaths);
         List<ScannedFile> extraFiles = ScanDirectory(
             _config.RepositoryRoot,
             ignoreRules,
@@ -390,7 +408,7 @@ public sealed class DirectorySnapshotWorkspaceProvider : IVcsWorkspaceProvider
             modifiedManifest = true;
         }
 
-        foreach (string p in addedPaths)
+        foreach (string p in normalizedAddedPaths)
         {
             if (!manifest.ScopedRoots.Contains(p, StringComparer.OrdinalIgnoreCase))
             {

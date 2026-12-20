@@ -212,6 +212,14 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
         return await _snapshotEngine.ListChangedPathsAsync(task, cancellationToken).ConfigureAwait(false);
     }
 
+    public Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        CancellationToken cancellationToken)
+        => Task.FromResult(VcsPrepareCandidateResult.NoOp);
+
     public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken)
     {
         SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
@@ -348,14 +356,24 @@ public sealed partial class SvnWorkspaceProvider : IVcsWorkspaceProvider
             return;
         }
 
-        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
-        if (inPlaceManifest is not null)
+        List<string> normalizedAddedPaths = addedPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => ScopePathMatcher.NormalizeAndValidateScopePattern(p, _config.RepositoryRoot, task.WorktreePath))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (normalizedAddedPaths.Count == 0)
         {
-            await HydrateInPlaceExpandedScopesAsync(task.Id, inPlaceManifest, addedPaths, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        await _snapshotEngine.HydrateExpandedScopesAsync(task, addedPaths, cancellationToken).ConfigureAwait(false);
+        SvnInPlaceManifest? inPlaceManifest = TryLoadInPlaceManifest(task.Id);
+        if (inPlaceManifest is not null)
+        {
+            await HydrateInPlaceExpandedScopesAsync(task.Id, inPlaceManifest, normalizedAddedPaths, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await _snapshotEngine.HydrateExpandedScopesAsync(task, normalizedAddedPaths, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<VcsApplyResult> ApplyToBaselineAsync(

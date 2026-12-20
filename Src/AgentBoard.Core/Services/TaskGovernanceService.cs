@@ -127,7 +127,10 @@ public sealed class TaskGovernanceService
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    public static List<string> ValidateAndNormalizeScopePatterns(IEnumerable<string>? patterns, string? repositoryRoot = null)
+    public static List<string> ValidateAndNormalizeScopePatterns(
+        IEnumerable<string>? patterns,
+        string? repositoryRoot = null,
+        string? worktreePath = null)
     {
         if (patterns is null)
         {
@@ -143,7 +146,7 @@ public sealed class TaskGovernanceService
                 continue;
             }
 
-            string normalized = ScopePathMatcher.NormalizeAndValidateScopePattern(raw, repositoryRoot);
+            string normalized = ScopePathMatcher.NormalizeAndValidateScopePattern(raw, repositoryRoot, worktreePath);
             if (seen.Add(normalized))
             {
                 result.Add(normalized);
@@ -201,7 +204,7 @@ public sealed class TaskGovernanceService
         IReadOnlyList<string> allowedScopes,
         string? reason = null)
     {
-        List<string> normalized = ValidateAndNormalizeScopePatterns(allowedScopes, _config.RepositoryRoot);
+        List<string> normalized = ValidateAndNormalizeScopePatterns(allowedScopes, _config.RepositoryRoot, task.WorktreePath);
         if (normalized.Count == 0)
         {
             return;
@@ -247,7 +250,7 @@ public sealed class TaskGovernanceService
             throw new InvalidOperationException($"工单 #{task.Id} 提交方案时无法计算方案指纹：{planDocPath}");
         }
 
-        List<string> normalizedProposed = ValidateAndNormalizeScopePatterns(proposedScopes, _config.RepositoryRoot);
+        List<string> normalizedProposed = ValidateAndNormalizeScopePatterns(proposedScopes, _config.RepositoryRoot, task.WorktreePath);
         IReadOnlyList<TaskPlanVersion> existingVersions = _govRepository.GetPlanVersions(task.Id);
         int maxVersion = existingVersions.Count > 0 ? existingVersions.Max(v => v.Version) : 0;
         int nextVersion = Math.Max(task.CurrentPlanVersion, maxVersion) + 1;
@@ -326,7 +329,7 @@ public sealed class TaskGovernanceService
             }
         }
 
-        List<string> explicitNormalized = ValidateAndNormalizeScopePatterns(approvedScopes, _config.RepositoryRoot);
+        List<string> explicitNormalized = ValidateAndNormalizeScopePatterns(approvedScopes, _config.RepositoryRoot, task.WorktreePath);
         List<string> resolvedScopes = explicitNormalized.Count > 0
             ? explicitNormalized
             : (latestPlan?.ProposedScopes is { Count: > 0 }
@@ -528,7 +531,7 @@ public sealed class TaskGovernanceService
 
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
-        List<string> normalizedNew = ValidateAndNormalizeScopePatterns(paths, _config.RepositoryRoot);
+        List<string> normalizedNew = ValidateAndNormalizeScopePatterns(paths, _config.RepositoryRoot, task.WorktreePath);
         if (normalizedNew.Count == 0)
         {
             throw new ArgumentException("未提供有效的相对路径模式。", nameof(paths));
@@ -636,8 +639,9 @@ public sealed class TaskGovernanceService
             }
         }
 
+        string? targetWorktreePath = _taskRepository.GetTask(taskId)?.WorktreePath;
         List<string>? explicitPaths = paths is { Count: > 0 }
-            ? ValidateAndNormalizeScopePatterns(paths, _config.RepositoryRoot)
+            ? ValidateAndNormalizeScopePatterns(paths, _config.RepositoryRoot, targetWorktreePath)
             : null;
         if (paths is { Count: > 0 } && (explicitPaths is null || explicitPaths.Count == 0))
         {

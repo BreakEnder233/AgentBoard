@@ -14,6 +14,7 @@ using AgentBoard.Git.Constants;
 using AgentBoard.Git.Models;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Services.Presets;
+using AgentBoard.Git.Vcs;
 using Microsoft.Extensions.Logging;
 
 namespace AgentBoard.Server.Services;
@@ -188,6 +189,31 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
     {
         (TaskItem task, BoardProjectConfig effectiveConfig, IReadOnlyList<TestDiagnosticItem> reloadDiagnostics, string resolvedPreset, string? normalizedFilter, string? normalizedTarget, Enum_TestRunKind kind, List<TestRunStepSpec> steps) =
             PrepareTaskTestRun(taskId, verifyPreset, filter, testTarget, isWorkflowManaged);
+
+        if (_vcsProvider is not null &&
+            effectiveConfig.AutoStageInScopeChangesOnVerifyOrSubmit &&
+            _vcsProvider.Capabilities.SupportsAutoStageCommit)
+        {
+            IReadOnlyList<string> approvedExcludedExemptions = _boardService.Governance?.GetEvidenceBackedTestRepairApprovedPaths(task.Id) ?? [];
+            VcsPrepareCandidateResult prepResult = _vcsProvider is GitVcsWorkspaceProvider gitVcsProvider && approvedExcludedExemptions.Count > 0
+                ? await gitVcsProvider.PrepareCandidateAsync(
+                    task,
+                    commitSummary: null,
+                    task.AllowedScopes,
+                    task.ExcludedScopes,
+                    approvedExcludedExemptions,
+                    cancellationToken).ConfigureAwait(false)
+                : await _vcsProvider.PrepareCandidateAsync(
+                    task,
+                    commitSummary: null,
+                    task.AllowedScopes,
+                    task.ExcludedScopes,
+                    cancellationToken).ConfigureAwait(false);
+            if (prepResult.AutoCommitted && !string.IsNullOrWhiteSpace(prepResult.Notice))
+            {
+                _boardService.AppendTaskNotice(task.Id, prepResult.Notice);
+            }
+        }
 
         bool stepsExpanded = false;
         bool isFullSuiteRun = false;

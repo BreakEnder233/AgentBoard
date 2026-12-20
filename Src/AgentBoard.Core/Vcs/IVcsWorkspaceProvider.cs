@@ -20,6 +20,13 @@ public interface IVcsWorkspaceProvider
     Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken);
     Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken);
     Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken);
+    Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        CancellationToken cancellationToken)
+        => Task.FromResult(VcsPrepareCandidateResult.NoOp);
     Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken);
     Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken);
     Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)

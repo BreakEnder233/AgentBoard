@@ -81,34 +81,184 @@ public static class ScopePathMatcher
 
     public static string NormalizeAndValidateScopePattern(string? rawPattern, string? repositoryRoot)
     {
-        string normalized = NormalizeAndValidateScopePattern(rawPattern);
-        if (string.IsNullOrWhiteSpace(repositoryRoot) ||
-            ContainsWildcard(normalized) ||
-            normalized.EndsWith('/'))
+        return NormalizeAndValidateScopePattern(rawPattern, repositoryRoot, worktreePath: null);
+    }
+
+    public static string NormalizeAndValidateScopePattern(
+        string? rawPattern,
+        string? repositoryRoot,
+        string? worktreePath = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawPattern))
+        {
+            throw new ArgumentException("范围路径模式不能为空。");
+        }
+
+        string candidatePattern = rawPattern;
+        string rawTrimmed = rawPattern.Trim().Trim('"').Replace('\\', '/');
+        if (IsAbsoluteScopePath(rawTrimmed))
+        {
+            EnsureNoTraversalSegmentsInAbsolutePath(rawTrimmed, rawPattern);
+            string collapsedAbs = CollapseRedundantSlashesPreservingUnc(rawTrimmed);
+            if (TryStripContainedRootPrefix(collapsedAbs, rawPattern, worktreePath, repositoryRoot, out string relativePattern))
+            {
+                candidatePattern = relativePattern;
+            }
+        }
+
+        string normalized = NormalizeAndValidateScopePattern(candidatePattern);
+        if (ContainsWildcard(normalized) || normalized.EndsWith('/'))
         {
             return normalized;
         }
 
+        if (IsExistingDirectoryUnderRoot(worktreePath, normalized) ||
+            IsExistingDirectoryUnderRoot(repositoryRoot, normalized))
+        {
+            return normalized + "/**";
+        }
+
+        return normalized;
+    }
+
+    private static bool IsAbsoluteScopePath(string rawTrimmed)
+    {
+        return rawTrimmed.StartsWith('/') ||
+               rawTrimmed.StartsWith("//", StringComparison.Ordinal) ||
+               (rawTrimmed.Length >= 2 && char.IsAsciiLetter(rawTrimmed[0]) && rawTrimmed[1] == ':');
+    }
+
+    private static void EnsureNoTraversalSegmentsInAbsolutePath(string rawTrimmed, string originalRawPattern)
+    {
+        ReadOnlySpan<char> span = rawTrimmed.AsSpan();
+        int start = 0;
+        while (start < span.Length)
+        {
+            int slash = span[start..].IndexOf('/');
+            ReadOnlySpan<char> segment = slash < 0 ? span[start..] : span.Slice(start, slash);
+            if (segment.Equals("..", StringComparison.Ordinal) || segment.Equals(".", StringComparison.Ordinal))
+            {
+                throw new ArgumentException($"范围路径不允许包含 '.' 或 '..' 目录穿越段：{originalRawPattern}");
+            }
+
+            if (slash < 0)
+            {
+                break;
+            }
+            start += slash + 1;
+        }
+    }
+
+    private static string CollapseRedundantSlashesPreservingUnc(string rawTrimmed)
+    {
+        bool isUnc = rawTrimmed.StartsWith("//", StringComparison.Ordinal);
+        string body = isUnc ? rawTrimmed[2..] : rawTrimmed;
+        while (body.Contains("//", StringComparison.Ordinal))
+        {
+            body = body.Replace("//", "/", StringComparison.Ordinal);
+        }
+
+        return isUnc ? "//" + body : body;
+    }
+
+    private static bool TryStripContainedRootPrefix(
+        string collapsedAbs,
+        string originalRawPattern,
+        string? worktreePath,
+        string? repositoryRoot,
+        out string relativePattern)
+    {
+        List<string> candidateRoots = [];
+        TryAddCanonicalRoot(candidateRoots, worktreePath);
+        TryAddCanonicalRoot(candidateRoots, repositoryRoot);
+
+        // 更长前缀优先（例如 worktree 嵌套在仓库内时优先剥离 worktree 前缀）；等长时保留 worktreePath 优先顺序。
+        if (candidateRoots.Count == 2 && candidateRoots[1].Length > candidateRoots[0].Length)
+        {
+            (candidateRoots[0], candidateRoots[1]) = (candidateRoots[1], candidateRoots[0]);
+        }
+
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        foreach (string canonicalRoot in candidateRoots)
+        {
+            string trimmedAbs = collapsedAbs.TrimEnd('/');
+            if (string.Equals(trimmedAbs, canonicalRoot, cmp))
+            {
+                throw new ArgumentException($"范围路径不能直接指向仓库根目录，请使用具体子路径或通配符：{originalRawPattern}");
+            }
+
+            string prefixWithSep = canonicalRoot + "/";
+            if (collapsedAbs.StartsWith(prefixWithSep, cmp))
+            {
+                string remainder = collapsedAbs[prefixWithSep.Length..];
+                if (string.IsNullOrWhiteSpace(remainder) || string.Equals(remainder, "/", StringComparison.Ordinal))
+                {
+                    throw new ArgumentException($"范围路径模式无效：{originalRawPattern}");
+                }
+
+                relativePattern = remainder;
+                return true;
+            }
+        }
+
+        relativePattern = string.Empty;
+        return false;
+    }
+
+    private static void TryAddCanonicalRoot(List<string> roots, string? rawRoot)
+    {
+        if (string.IsNullOrWhiteSpace(rawRoot))
+        {
+            return;
+        }
+
         try
         {
-            string fullRoot = Path.GetFullPath(repositoryRoot);
-            string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar;
-            string candidate = Path.GetFullPath(Path.Combine(fullRoot, normalized.Replace('/', Path.DirectorySeparatorChar)));
+            string canonical = Path.GetFullPath(rawRoot).Replace('\\', '/').TrimEnd('/');
+            if (string.IsNullOrWhiteSpace(canonical))
+            {
+                return;
+            }
+
             StringComparison cmp = OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            if (candidate.StartsWith(rootPrefix, cmp) && Directory.Exists(candidate))
+            if (!roots.Any(r => string.Equals(r, canonical, cmp)))
             {
-                return normalized + "/**";
+                roots.Add(canonical);
             }
         }
         catch
         {
-            // 仓库根路径不可访问或包含非法系统字符时，回退保留基础归一化结果。
+            // 忽略非法或不可解析的根路径。
+        }
+    }
+
+    private static bool IsExistingDirectoryUnderRoot(string? root, string normalizedRelative)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            return false;
         }
 
-        return normalized;
+        try
+        {
+            string fullRoot = Path.GetFullPath(root);
+            string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            string candidate = Path.GetFullPath(Path.Combine(fullRoot, normalizedRelative.Replace('/', Path.DirectorySeparatorChar)));
+            StringComparison cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            return candidate.StartsWith(rootPrefix, cmp) && Directory.Exists(candidate);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static ScopeRuleSet Compile(IEnumerable<string>? patterns)

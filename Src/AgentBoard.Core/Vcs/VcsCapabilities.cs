@@ -7,6 +7,7 @@ public sealed class VcsCapabilities
     public Enum_VcsKind VcsKind { get; init; } = Enum_VcsKind.Git;
     public bool SupportsBranch { get; init; }
     public bool SupportsLocalCommit { get; init; }
+    public bool SupportsAutoStageCommit { get; init; }
     public bool SupportsMerge { get; init; }
     public bool SupportsRemoteBranchPush { get; init; }
     public bool SupportsMultiBranchMerge { get; init; }
@@ -26,6 +27,7 @@ public sealed class VcsCapabilities
             VcsKind = VcsKind,
             SupportsBranch = SupportsBranch,
             SupportsLocalCommit = SupportsLocalCommit,
+            SupportsAutoStageCommit = SupportsAutoStageCommit,
             SupportsMerge = SupportsMerge,
             SupportsRemoteBranchPush = SupportsRemoteBranchPush,
             SupportsMultiBranchMerge = SupportsMultiBranchMerge && !inPlace,
@@ -44,6 +46,7 @@ public sealed class VcsCapabilities
         VcsKind = Enum_VcsKind.Git,
         SupportsBranch = true,
         SupportsLocalCommit = true,
+        SupportsAutoStageCommit = true,
         SupportsMerge = true,
         SupportsRemoteBranchPush = true,
         SupportsMultiBranchMerge = true,

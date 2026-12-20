@@ -163,6 +163,222 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
         return paths;
     }
 
+    public Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        CancellationToken cancellationToken)
+        => PrepareCandidateAsync(task, commitSummary, allowedScopes, excludedScopes, approvedExcludedExemptions: null, cancellationToken);
+
+    public async Task<VcsPrepareCandidateResult> PrepareCandidateAsync(
+        TaskItem task,
+        string? commitSummary,
+        IReadOnlyList<string>? allowedScopes,
+        IReadOnlyList<string>? excludedScopes,
+        IReadOnlyList<string>? approvedExcludedExemptions,
+        CancellationToken cancellationToken)
+    {
+        if (!_config.AutoStageInScopeChangesOnVerifyOrSubmit ||
+            task is null ||
+            string.IsNullOrWhiteSpace(task.WorktreePath) ||
+            !Directory.Exists(task.WorktreePath))
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        string gitMarker = Path.Combine(task.WorktreePath, ".git");
+        if (!File.Exists(gitMarker) && !Directory.Exists(gitMarker))
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        CommandExecutionResult statusRes = await RunGitAsync(
+            ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+            task.WorktreePath,
+            cancellationToken).ConfigureAwait(false);
+        if (!statusRes.Succeeded)
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        string effectiveStatus = FilterInPlaceStatusIfNeeded(task.Id, statusRes.StandardOutput);
+        if (string.IsNullOrWhiteSpace(effectiveStatus))
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        HashSet<string> allDirtyPaths = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> pathsToAdd = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> pathsToStageDeleted = new(StringComparer.OrdinalIgnoreCase);
+        List<string> unmergedPaths = [];
+
+        foreach (string rawLine in effectiveStatus.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawLine.Length <= 3)
+            {
+                continue;
+            }
+
+            char x = rawLine[0];
+            char y = rawLine[1];
+            string payload = rawLine[3..].Trim();
+            if (string.IsNullOrEmpty(payload))
+            {
+                continue;
+            }
+
+            if (x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D'))
+            {
+                string conflictPath = ScopePathMatcher.NormalizePath(UnquotePorcelainPath(payload), allowTrailingSlash: false);
+                if (!string.IsNullOrEmpty(conflictPath))
+                {
+                    unmergedPaths.Add(conflictPath);
+                }
+                continue;
+            }
+
+            int renameIdx = (x is 'R' or 'C') ? payload.IndexOf(" -> ", StringComparison.Ordinal) : -1;
+            if (renameIdx >= 0)
+            {
+                string oldPath = ScopePathMatcher.NormalizePath(UnquotePorcelainPath(payload[..renameIdx]), allowTrailingSlash: false);
+                string newPath = ScopePathMatcher.NormalizePath(UnquotePorcelainPath(payload[(renameIdx + 4)..]), allowTrailingSlash: false);
+                if (!string.IsNullOrEmpty(oldPath))
+                {
+                    allDirtyPaths.Add(oldPath);
+                }
+                if (!string.IsNullOrEmpty(newPath))
+                {
+                    allDirtyPaths.Add(newPath);
+                    ClassifyWorktreeStageAction(task.WorktreePath, x, y, newPath, pathsToAdd, pathsToStageDeleted);
+                }
+                continue;
+            }
+
+            string norm = ScopePathMatcher.NormalizePath(UnquotePorcelainPath(payload), allowTrailingSlash: false);
+            if (string.IsNullOrEmpty(norm))
+            {
+                continue;
+            }
+
+            allDirtyPaths.Add(norm);
+            ClassifyWorktreeStageAction(task.WorktreePath, x, y, norm, pathsToAdd, pathsToStageDeleted);
+        }
+
+        if (unmergedPaths.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"工单 #{task.Id} 工作区存在未解决的合并冲突文件（{string.Join("、", unmergedPaths.Take(8))}），无法自动暂存提交，请先解决冲突。");
+        }
+
+        if (allDirtyPaths.Count == 0)
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        IReadOnlyList<string> effectiveAllowed = allowedScopes ?? task.AllowedScopes;
+        IReadOnlyList<string> effectiveExcluded = excludedScopes ?? task.ExcludedScopes;
+        ScopeEvaluationResult eval = ScopePathMatcher.Evaluate(
+            allDirtyPaths,
+            effectiveAllowed,
+            effectiveExcluded,
+            _config.ScopeExemptPatterns,
+            _config.ScopeEnforcement,
+            approvedExcludedExemptions);
+        if (eval.ShouldBlock)
+        {
+            StringBuilder msg = new();
+            msg.Append($"工单 #{task.Id} 自动暂存提交被范围门禁拦截（未执行提交）：");
+            if (eval.MissingRequiredScope)
+            {
+                msg.Append("未设置批准范围（仓库已启用 RequireScope）。");
+            }
+            if (eval.ExcludedViolations.Count > 0)
+            {
+                msg.Append($"触犯已排除黑名单文件（{eval.ExcludedViolations.Count} 个）：{string.Join("、", eval.ExcludedViolations.Take(8))}。");
+            }
+            if (eval.OutOfScopeFiles.Count > 0)
+            {
+                msg.Append($"存在超出批准范围的脏文件（{eval.OutOfScopeFiles.Count} 个）：{string.Join("、", eval.OutOfScopeFiles.Take(8))}。");
+            }
+
+            string code = eval.ExcludedViolations.Count > 0
+                ? "EXCLUDED_SCOPE_FORBIDDEN"
+                : (eval.MissingRequiredScope ? "SCOPE_REQUIRED" : "SCOPE_VIOLATION");
+            List<string> actions = eval.ExcludedViolations.Count > 0
+                ? ["回退黑名单文件改动（ExcludedScopes 不可申请扩大）"]
+                : ["回退越界文件改动", $"board_manage_governance(action=\"request_expand\", taskId={task.Id}, paths=[...], reason=\"...\")"];
+
+            throw new GovernanceGateException(
+                code,
+                task.Id,
+                msg.ToString(),
+                outOfScopeFiles: eval.OutOfScopeFiles,
+                excludedViolations: eval.ExcludedViolations,
+                suggestedActions: actions);
+        }
+
+        // 严格按精确路径分批暂存（严禁 git add -A / git add .）。
+        const int chunkSize = 100;
+        List<string> orderedAdd = pathsToAdd.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+        for (int i = 0; i < orderedAdd.Count; i += chunkSize)
+        {
+            List<string> args = ["add", "--"];
+            args.AddRange(orderedAdd.Skip(i).Take(chunkSize));
+            CommandExecutionResult addRes = await RunGitAsync(args, task.WorktreePath, cancellationToken).ConfigureAwait(false);
+            if (!addRes.Succeeded)
+            {
+                throw new InvalidOperationException($"工单 #{task.Id} 自动暂存范围内文件失败：{addRes.CombinedOutput}");
+            }
+        }
+
+        List<string> orderedDeleted = pathsToStageDeleted.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+        for (int i = 0; i < orderedDeleted.Count; i += chunkSize)
+        {
+            List<string> args = ["add", "-u", "--"];
+            args.AddRange(orderedDeleted.Skip(i).Take(chunkSize));
+            CommandExecutionResult delRes = await RunGitAsync(args, task.WorktreePath, cancellationToken).ConfigureAwait(false);
+            if (!delRes.Succeeded)
+            {
+                throw new InvalidOperationException($"工单 #{task.Id} 自动暂存已删除文件失败：{delRes.CombinedOutput}");
+            }
+        }
+
+        CommandExecutionResult stagedDiffRes = await RunGitAsync(
+            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only"],
+            task.WorktreePath,
+            cancellationToken).ConfigureAwait(false);
+        List<string> stagedPaths = stagedDiffRes.Succeeded
+            ? stagedDiffRes.StandardOutput
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Select(p => ScopePathMatcher.NormalizePath(UnquotePorcelainPath(p), allowTrailingSlash: false))
+                .Where(p => !string.IsNullOrEmpty(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToList()
+            : [];
+        if (stagedPaths.Count == 0)
+        {
+            return VcsPrepareCandidateResult.NoOp;
+        }
+
+        string commitMessage = FormatAutoCommitMessage(task.Id, commitSummary);
+        List<string> commitArgs = await BuildCommitArgsWithIdentityFallbackAsync(task.WorktreePath, commitMessage, cancellationToken).ConfigureAwait(false);
+        CommandExecutionResult commitRes = await RunGitAsync(commitArgs, task.WorktreePath, cancellationToken).ConfigureAwait(false);
+        if (!commitRes.Succeeded)
+        {
+            throw new InvalidOperationException($"工单 #{task.Id} 自动提交范围内改动失败：{commitRes.CombinedOutput}");
+        }
+
+        CommandExecutionResult headRes = await RunGitAsync(["rev-parse", "HEAD"], task.WorktreePath, cancellationToken).ConfigureAwait(false);
+        string? commitHash = headRes.Succeeded && !string.IsNullOrWhiteSpace(headRes.StandardOutput)
+            ? headRes.StandardOutput.Trim()
+            : null;
+        string shortHash = commitHash is { Length: >= 7 } ? commitHash[..7] : (commitHash ?? "HEAD");
+        string notice = $"已自动暂存并提交 {stagedPaths.Count} 个范围内改动文件（{shortHash}）。";
+        return new VcsPrepareCandidateResult(true, commitHash, stagedPaths, notice);
+    }
+
     public async Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken)
     {
         List<string> dirtyFiles = [];
@@ -666,7 +882,107 @@ public sealed class GitVcsWorkspaceProvider : IVcsWorkspaceProvider
             args,
             workingDir,
             ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
+            GitWorkspaceHookGuard.InternalGitExecutionOptions,
             cancellationToken);
+    }
+
+    private async Task<List<string>> BuildCommitArgsWithIdentityFallbackAsync(
+        string worktreePath,
+        string commitMessage,
+        CancellationToken cancellationToken)
+    {
+        List<string> args = [];
+        CommandExecutionResult nameRes = await RunGitAsync(["config", "--get", "user.name"], worktreePath, cancellationToken).ConfigureAwait(false);
+        CommandExecutionResult emailRes = await RunGitAsync(["config", "--get", "user.email"], worktreePath, cancellationToken).ConfigureAwait(false);
+        if (!nameRes.Succeeded || string.IsNullOrWhiteSpace(nameRes.StandardOutput))
+        {
+            args.Add("-c");
+            args.Add("user.name=AgentBoard");
+        }
+        if (!emailRes.Succeeded || string.IsNullOrWhiteSpace(emailRes.StandardOutput))
+        {
+            args.Add("-c");
+            args.Add("user.email=agentboard@local");
+        }
+
+        args.Add("commit");
+        args.Add("-m");
+        args.Add(commitMessage);
+        return args;
+    }
+
+    private static void ClassifyWorktreeStageAction(
+        string worktreePath,
+        char indexStatus,
+        char worktreeStatus,
+        string normalizedPath,
+        HashSet<string> pathsToAdd,
+        HashSet<string> pathsToStageDeleted)
+    {
+        if (indexStatus == '?' && worktreeStatus == '?')
+        {
+            pathsToAdd.Add(normalizedPath);
+            return;
+        }
+
+        if (worktreeStatus == ' ')
+        {
+            // 改动已在暂存区中，无需重复 git add。
+            return;
+        }
+
+        if (worktreeStatus == 'D')
+        {
+            pathsToStageDeleted.Add(normalizedPath);
+            return;
+        }
+
+        string fullPath = Path.Combine(worktreePath, normalizedPath.Replace('/', Path.DirectorySeparatorChar));
+        if (File.Exists(fullPath) || Directory.Exists(fullPath))
+        {
+            pathsToAdd.Add(normalizedPath);
+        }
+        else
+        {
+            pathsToStageDeleted.Add(normalizedPath);
+        }
+    }
+
+    private static string FormatAutoCommitMessage(long taskId, string? commitSummary)
+    {
+        if (string.IsNullOrWhiteSpace(commitSummary))
+        {
+            return $"chore(task-#{taskId}): auto-commit in-scope workspace changes";
+        }
+
+        string firstLine = commitSummary
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .FirstOrDefault(l => !string.IsNullOrWhiteSpace(l)) ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(firstLine))
+        {
+            return $"chore(task-#{taskId}): auto-commit in-scope workspace changes";
+        }
+
+        if (firstLine.Length > 140)
+        {
+            firstLine = firstLine[..140].TrimEnd() + "...";
+        }
+
+        string prefix = $"[#{taskId}]";
+        return firstLine.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? firstLine
+            : $"{prefix} {firstLine}";
+    }
+
+    private static string UnquotePorcelainPath(string raw)
+    {
+        string trimmed = raw.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+        {
+            trimmed = trimmed[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\");
+        }
+        return trimmed;
     }
 
     private static void AddPorcelainPaths(HashSet<string> paths, string output)

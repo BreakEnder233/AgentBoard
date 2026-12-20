@@ -159,8 +159,17 @@ public sealed class WorktreePoolManager
 
             if (Directory.Exists(targetPath))
             {
+                await GitWorkspaceHookGuard
+                    .RemoveFromWorktreeAsync(_processRunner, _config, targetPath, taskId, cancellationToken)
+                    .ConfigureAwait(false);
                 await WorktreeGitCommandHelper
                     .RemoveWorktreePathUnsafeAsync(_processRunner, _config.RepositoryRoot, targetPath, cancellationToken, GitTimeout)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await GitWorkspaceHookGuard
+                    .RemoveFromWorktreeAsync(_processRunner, _config, worktreePath: null, taskId, cancellationToken)
                     .ConfigureAwait(false);
             }
             await PruneAndOptionallyDeleteBranchAsync(branchName, deleteBranch, cancellationToken).ConfigureAwait(false);
@@ -201,10 +210,16 @@ public sealed class WorktreePoolManager
 
         if (ShouldDestroyOnReleaseDueToCapacity(worktreeRoot, targetPath))
         {
+            await GitWorkspaceHookGuard
+                .RemoveFromWorktreeAsync(_processRunner, _config, targetPath, taskId, cancellationToken)
+                .ConfigureAwait(false);
             await DestroyExcessPoolSlotAsync(worktreeRoot, targetPath, slotName, branchName, deleteBranch, cancellationToken).ConfigureAwait(false);
             return;
         }
 
+        await GitWorkspaceHookGuard
+            .RemoveFromWorktreeAsync(_processRunner, _config, targetPath, taskId, cancellationToken)
+            .ConfigureAwait(false);
         await ReturnHealthyPoolSlotAsync(worktreeRoot, targetPath, slotName, branchName, deleteBranch, cancellationToken).ConfigureAwait(false);
     }
 

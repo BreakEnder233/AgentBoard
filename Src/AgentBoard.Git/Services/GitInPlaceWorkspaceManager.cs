@@ -155,6 +155,7 @@ internal sealed class GitInPlaceWorkspaceManager
         string branchName,
         string baseRef,
         string baseCommitHash,
+        string? baseBranchOverride,
         CancellationToken cancellationToken)
     {
         EnsureAndAcquireLock(taskId);
@@ -222,9 +223,39 @@ internal sealed class GitInPlaceWorkspaceManager
             await WorktreeGitCommandHelper
                 .RequireGitAsync(_processRunner, ["checkout", "-B", branchName, baseRef], repoRoot, cancellationToken, gitTimeout)
                 .ConfigureAwait(false);
+
+            GitWorkspaceHookGuard.InPlaceHookBackupState hookState = await GitWorkspaceHookGuard
+                .InstallForInPlaceAsync(
+                    _processRunner,
+                    _config,
+                    repoRoot,
+                    taskId,
+                    baseBranchOverride,
+                    preUntracked.Keys,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (hookState.Installed)
+            {
+                manifest.HookGuardInstalled = true;
+                manifest.HadOriginalWorktreeHooksPath = hookState.HadOriginalWorktreeHooksPath;
+                manifest.OriginalWorktreeHooksPath = hookState.OriginalWorktreeHooksPath;
+                manifest.HookGuardDirectory = hookState.HookDirectory;
+                SaveManifest(taskId, manifest);
+            }
         }
         catch
         {
+            if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
+            {
+                await GitWorkspaceHookGuard.RestoreInPlaceAsync(
+                    _processRunner,
+                    _config,
+                    repoRoot,
+                    manifest.HadOriginalWorktreeHooksPath,
+                    manifest.OriginalWorktreeHooksPath,
+                    manifest.HookGuardDirectory,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
             RestoreTrackedDirtyFiles(repoRoot, backupDir, preTrackedDirty, skipPaths: null, preserveDir: null);
             CleanDirectorySafe(backupDir);
             DeleteManifestSafe(taskId);
@@ -356,6 +387,19 @@ internal sealed class GitInPlaceWorkspaceManager
                 CleanDirectorySafe(manifest.BackupRootPath);
             }
 
+            if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
+            {
+                await GitWorkspaceHookGuard.RestoreInPlaceAsync(
+                    _processRunner,
+                    _config,
+                    repoRoot,
+                    manifest.HadOriginalWorktreeHooksPath,
+                    manifest.OriginalWorktreeHooksPath,
+                    manifest.HookGuardDirectory,
+                    cancellationToken).ConfigureAwait(false);
+                manifest.HookGuardInstalled = false;
+            }
+
             manifest.IsRolledBack = true;
             SaveManifest(taskId, manifest);
             ReleaseLock(taskId);
@@ -393,6 +437,20 @@ internal sealed class GitInPlaceWorkspaceManager
                 manifest.DeliveredPaths,
                 preserveDir);
             CleanDirectorySafe(manifest.BackupRootPath);
+        }
+
+        if (manifest.HookGuardInstalled || !string.IsNullOrWhiteSpace(manifest.HookGuardDirectory))
+        {
+            await GitWorkspaceHookGuard.RestoreInPlaceAsync(
+                _processRunner,
+                _config,
+                repoRoot,
+                manifest.HadOriginalWorktreeHooksPath,
+                manifest.OriginalWorktreeHooksPath,
+                manifest.HookGuardDirectory,
+                cancellationToken).ConfigureAwait(false);
+            manifest.HookGuardInstalled = false;
+            SaveManifest(taskId, manifest);
         }
 
         ReleaseLock(taskId);
@@ -811,6 +869,7 @@ internal sealed class GitInPlaceWorkspaceManager
             args,
             workingDir,
             ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
+            GitWorkspaceHookGuard.InternalGitExecutionOptions,
             cancellationToken);
     }
 
@@ -894,6 +953,10 @@ internal sealed class GitInPlaceWorkspaceManager
         public DateTimeOffset CreatedAtUtc { get; set; }
         public bool IsDelivered { get; set; }
         public bool IsRolledBack { get; set; }
+        public bool HookGuardInstalled { get; set; }
+        public bool HadOriginalWorktreeHooksPath { get; set; }
+        public string? OriginalWorktreeHooksPath { get; set; }
+        public string? HookGuardDirectory { get; set; }
         public Dictionary<string, GitStatSnapshot> PreExistingUntracked { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public List<GitPreDirtyEntry> PreExistingTrackedDirty { get; set; } = [];
         public HashSet<string> DeliveredPaths { get; set; } = new(StringComparer.OrdinalIgnoreCase);

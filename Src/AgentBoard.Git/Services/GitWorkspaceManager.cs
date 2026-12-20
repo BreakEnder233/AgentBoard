@@ -113,6 +113,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 branchName,
                 baseRef,
                 baseCommitHash,
+                baseBranchOverride,
                 cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -247,6 +248,13 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
                 branchName,
                 baseRef,
                 baseCommitHash,
+                cancellationToken).ConfigureAwait(false);
+            await GitWorkspaceHookGuard.InstallForWorktreeAsync(
+                _processRunner,
+                _config,
+                worktreePath,
+                taskId,
+                baseBranchOverride,
                 cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -2413,6 +2421,7 @@ public sealed class GitWorkspaceManager : IGitWorkspaceManager
             arguments,
             workingDir,
             ProcessTimeoutHelper.Resolve(_config.GitCommandTimeoutSeconds),
+            GitWorkspaceHookGuard.InternalGitExecutionOptions,
             cancellationToken);
     }
 
