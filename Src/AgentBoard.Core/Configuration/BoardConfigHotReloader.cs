@@ -228,6 +228,9 @@ public static class BoardConfigHotReloader
             config.VerifyFailFastInBatch,
             config.VerifyScalePolicy,
             config.AllowGuardedTestAutoExpand,
+            config.EnableEvidenceBackedTestRepair,
+            config.EvidenceBackedTestRepairMaxFiles,
+            config.EvidenceBackedTestRepairMaxChangedLinesPerFile,
             config.GuardedTestAutoExpandPatterns,
             config.EnableFastScopeArbiter,
             config.FastScopeArbiterTimeoutSeconds,
@@ -378,6 +381,13 @@ public static class BoardConfigHotReloader
         scale.DisallowedPatterns ??= [];
         target.VerifyScalePolicy = scale;
         target.AllowGuardedTestAutoExpand = source.AllowGuardedTestAutoExpand;
+        target.EnableEvidenceBackedTestRepair = source.EnableEvidenceBackedTestRepair;
+        target.EvidenceBackedTestRepairMaxFiles = source.EvidenceBackedTestRepairMaxFiles > 0
+            ? source.EvidenceBackedTestRepairMaxFiles
+            : 5;
+        target.EvidenceBackedTestRepairMaxChangedLinesPerFile = source.EvidenceBackedTestRepairMaxChangedLinesPerFile > 0
+            ? source.EvidenceBackedTestRepairMaxChangedLinesPerFile
+            : 120;
         target.GuardedTestAutoExpandPatterns = [.. (source.GuardedTestAutoExpandPatterns ?? [])];
         target.EnableFastScopeArbiter = source.EnableFastScopeArbiter;
         target.FastScopeArbiterTimeoutSeconds = source.FastScopeArbiterTimeoutSeconds;

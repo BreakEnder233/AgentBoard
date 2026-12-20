@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -48,12 +50,26 @@ public sealed class TaskDeliveryGateService
         _knowledgeService = knowledgeService;
     }
 
-    public async Task<SubmitTestVerificationCheckResult> CheckSubmitTestVerificationAsync(
+    public Task<SubmitTestVerificationCheckResult> CheckSubmitTestVerificationAsync(
         TaskItem task,
         bool skipTestCheck,
         CancellationToken cancellationToken)
+        => CheckSubmitTestVerificationAsync(task, task.AutoMerge, skipTestCheck, cancellationToken);
+
+    public async Task<SubmitTestVerificationCheckResult> CheckSubmitTestVerificationAsync(
+        TaskItem task,
+        bool effectiveAutoMerge,
+        bool skipTestCheck,
+        CancellationToken cancellationToken)
     {
-        if (skipTestCheck || _testQueueService is null || !_boardService.Config.RequireTestBeforeSubmit)
+        if (_testQueueService is null || !_boardService.Config.RequireTestBeforeSubmit)
+        {
+            return new SubmitTestVerificationCheckResult(IsAllowed: true);
+        }
+
+        // 仅允许非自动合入（分支交付 / 非 Git 隔离保留交付）在显式 skipTestCheck=true 时跳过测试校验；
+        // AutoMerge=true 严禁绕过 RequireTestBeforeSubmit。
+        if (skipTestCheck && !effectiveAutoMerge)
         {
             return new SubmitTestVerificationCheckResult(IsAllowed: true);
         }
@@ -63,24 +79,136 @@ public sealed class TaskDeliveryGateService
             .ConfigureAwait(false);
     }
 
-    public async Task EnsureSubmitTestVerificationAsync(
+    public Task EnsureSubmitTestVerificationAsync(
         TaskItem task,
         bool skipTestCheck,
         CancellationToken cancellationToken)
+        => EnsureSubmitTestVerificationAsync(task, task.AutoMerge, skipTestCheck, cancellationToken);
+
+    public async Task EnsureSubmitTestVerificationAsync(
+        TaskItem task,
+        bool effectiveAutoMerge,
+        bool skipTestCheck,
+        CancellationToken cancellationToken)
     {
-        SubmitTestVerificationCheckResult check = await CheckSubmitTestVerificationAsync(task, skipTestCheck, cancellationToken)
+        if (_testQueueService is null || !_boardService.Config.RequireTestBeforeSubmit)
+        {
+            return;
+        }
+
+        if (skipTestCheck && !effectiveAutoMerge)
+        {
+            _boardService.AppendTaskNotice(
+                task.Id,
+                $"[VerificationSkipped] 工单 #{task.Id} 以非自动合入交付模式（AutoMerge=false）显式跳过交卷前托管测试校验（skipTestCheck=true）。",
+                "VerificationSkipped=true; AutoMerge=false");
+            return;
+        }
+
+        SubmitTestVerificationCheckResult check = await _testQueueService
+            .CheckTaskVerifiedForSubmitAsync(task, cancellationToken)
             .ConfigureAwait(false);
         if (!check.IsAllowed)
         {
             string preset = string.IsNullOrWhiteSpace(check.RecommendedPreset)
                 ? BoardCoreConsts.VERIFY_PRESET_DEFAULT
                 : check.RecommendedPreset;
+            string reason = check.BlockReason
+                ?? $"工单 #{task.Id} 当前代码树尚未通过托管测试验证，禁止提交交付。";
+            if (skipTestCheck && effectiveAutoMerge)
+            {
+                reason = $"{reason}（AutoMerge=true 严禁通过 skipTestCheck=true 绕过 RequireTestBeforeSubmit 门禁。）";
+            }
+
             throw new GovernanceGateException(
                 "TEST_VERIFICATION_REQUIRED",
                 task.Id,
-                check.BlockReason ?? $"工单 #{task.Id} 当前代码树尚未通过托管测试验证，禁止提交交付。",
+                reason,
                 candidateFingerprint: check.HeadTreeHash,
                 suggestedActions: [$"board_run_tests(taskId={task.Id}, verifyPreset=\"{preset}\")"]);
+        }
+    }
+
+    /// <summary>
+    /// VCS 中立的证据驱动测试自愈防作弊门禁：
+    /// 对经 policy:evidence_backed_test_repair 放行且本次实际改动的测试文件，通过基线/候选字节对比拦截删测、加 Skip、恒真断言与超限重写。
+    /// </summary>
+    public async Task EnsureEvidenceBackedTestRepairsValidAsync(
+        TaskItem task,
+        IReadOnlyCollection<string> changedPaths,
+        CancellationToken cancellationToken,
+        string? candidateFingerprint = null)
+    {
+        if (_governanceService is null || changedPaths is null || changedPaths.Count == 0)
+        {
+            return;
+        }
+
+        IReadOnlyList<string> approvedRepairPaths = _governanceService.GetEvidenceBackedTestRepairApprovedPaths(task.Id);
+        if (approvedRepairPaths.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<string> changedSet = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in changedPaths)
+        {
+            string norm = ScopePathMatcher.NormalizePath(raw, allowTrailingSlash: false);
+            if (!string.IsNullOrEmpty(norm))
+            {
+                changedSet.Add(norm);
+            }
+        }
+
+        List<string> repairedChangedFiles = approvedRepairPaths
+            .Where(changedSet.Contains)
+            .ToList();
+        if (repairedChangedFiles.Count == 0)
+        {
+            return;
+        }
+
+        BoardConfigHotReloader.TryRefreshMainConfigInPlace(_boardService.Config);
+        int maxChangedLines = _boardService.Config.EvidenceBackedTestRepairMaxChangedLinesPerFile > 0
+            ? _boardService.Config.EvidenceBackedTestRepairMaxChangedLinesPerFile
+            : TestRepairAntiCheatGuard.DEFAULT_MAX_CHANGED_LINES;
+
+        List<string> violations = [];
+        foreach (string relPath in repairedChangedFiles)
+        {
+            byte[]? baselineBytes = await _vcsProvider
+                .ExportBaselineBytesAsync(task, relPath, cancellationToken)
+                .ConfigureAwait(false);
+            byte[]? candidateBytes = await _vcsProvider
+                .ExportBytesAsync(task, relPath, cancellationToken)
+                .ConfigureAwait(false);
+
+            string? baselineText = baselineBytes is null ? null : Encoding.UTF8.GetString(baselineBytes);
+            string? candidateText = candidateBytes is null ? null : Encoding.UTF8.GetString(candidateBytes);
+
+            TestRepairAntiCheatResult guardResult = TestRepairAntiCheatGuard.Evaluate(
+                relPath,
+                baselineText,
+                candidateText,
+                maxChangedLines);
+            if (!guardResult.Passed)
+            {
+                violations.Add(guardResult.Reason ?? $"{relPath}: {guardResult.ViolationCode}");
+            }
+        }
+
+        if (violations.Count > 0)
+        {
+            throw new GovernanceGateException(
+                "TEST_REPAIR_ANTI_CHEAT_VIOLATION",
+                task.Id,
+                $"证据驱动测试自愈防作弊门禁拦截：{string.Join("；", violations)}",
+                candidateFingerprint: candidateFingerprint,
+                suggestedActions:
+                [
+                    "严禁通过删除测试方法、新增 Skip/Ignore、恒真断言或重写大段测试绕过失败用例",
+                    "请恢复测试完整性，仅对受业务变更影响的预期/基线常量做最小精确更新后重新运行托管测试并交卷"
+                ]);
         }
     }
 

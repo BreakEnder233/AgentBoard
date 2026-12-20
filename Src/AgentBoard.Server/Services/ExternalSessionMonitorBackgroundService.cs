@@ -224,17 +224,24 @@ public sealed class ExternalSessionMonitorBackgroundService : BackgroundService
                         continue;
                     }
 
-                    _logger.LogWarning("工单 #{TaskId} 处于派发中超过 {GraceSeconds} 秒仍未绑定会话，自动退回排队", task.Id, orphanGraceSeconds);
-                    _boardService.ReturnClaimedTaskToQueued(
+                    bool requeuedStuckDispatch = _boardService.TryReturnOrphanedClaimedTaskToQueued(
                         task.Id,
                         $"运行期巡检发现工单派发超过 {orphanGraceSeconds} 秒仍未绑定会话，已自动退回排队等待重新派发。");
+                    if (requeuedStuckDispatch)
+                    {
+                        _logger.LogWarning("工单 #{TaskId} 处于派发中超过 {GraceSeconds} 秒仍未绑定会话，自动退回排队", task.Id, orphanGraceSeconds);
+                    }
                     continue;
                 }
 
-                _logger.LogWarning("运行期巡检发现工单 #{TaskId} 处于 {Status} 但无绑定会话且不在派发中，自动退回排队", task.Id, task.Status);
-                _boardService.ReturnClaimedTaskToQueued(
+                bool requeuedOrphan = _boardService.TryReturnOrphanedClaimedTaskToQueued(
                     task.Id,
-                    "运行期巡检发现工单处于执行中但未绑定有效会话且不在派发中，已自动退回排队重新派发。");
+                    "运行期巡检发现工单处于执行中但未绑定有效会话且不在派发中，已自动退回排队重新派发。",
+                    isInFlightCheck: _coordinator.IsDispatchInFlight);
+                if (requeuedOrphan)
+                {
+                    _logger.LogWarning("运行期巡检发现工单 #{TaskId} 处于 {Status} 但无绑定会话且不在派发中，自动退回排队", task.Id, task.Status);
+                }
                 continue;
             }
 

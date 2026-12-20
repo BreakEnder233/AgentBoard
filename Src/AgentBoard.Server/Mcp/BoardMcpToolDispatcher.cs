@@ -1125,31 +1125,14 @@ public sealed class BoardMcpToolDispatcher
             preSubmitDetail.Task.AutoMerge &&
             _boardService.Config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
 
-        if (!skipTestCheck && !asyncSubmitEligible && _testQueueService is not null && _boardService.Config.RequireTestBeforeSubmit && preSubmitDetail is not null)
-        {
-            SubmitTestVerificationCheckResult verifyCheck = await _testQueueService
-                .CheckTaskVerifiedForSubmitAsync(preSubmitDetail.Task, cancellationToken)
-                .ConfigureAwait(false);
-            if (!verifyCheck.IsAllowed)
-            {
-                return new
-                {
-                    id = taskId,
-                    blockedByMissingTestVerification = true,
-                    headTreeHash = verifyCheck.HeadTreeHash,
-                    recommendedPreset = verifyCheck.RecommendedPreset,
-                    message = verifyCheck.BlockReason
-                };
-            }
-        }
-
         TaskItem updated = await _coordinator.SubmitTaskDeliverableAsync(
             taskId,
             summary,
             cancellationToken,
             walkthroughDocPath,
             walkthroughContent,
-            unresolved).ConfigureAwait(false);
+            unresolved,
+            skipTestCheck: skipTestCheck).ConfigureAwait(false);
         bool asyncVerificationQueued = asyncSubmitEligible && updated.AutoMerge && updated.Status == Enum_TaskStatus.MergeQueued;
         bool supportsLocalCommit = _vcsProvider?.Capabilities.SupportsLocalCommit ?? true;
         bool usesInPlaceWorkspace = _vcsProvider?.Capabilities.UsesInPlaceWorkspace ?? false;
@@ -1233,9 +1216,14 @@ public sealed class BoardMcpToolDispatcher
                 int? planVersion = McpJsonArgReader.GetInt(args, "planVersion");
                 var (revision, autoApproved, newlyAdded) = _governanceService.RequestExpandScope(taskId, paths, reason, planVersion);
                 TaskItem? t = _boardService.GetTaskDetail(taskId)?.Task;
-                if (autoApproved && newlyAdded.Count > 0 && _vcsProvider is not null && t is not null)
+                IReadOnlyList<string> pathsToHydrate = newlyAdded.Count > 0
+                    ? newlyAdded
+                    : (string.Equals(revision.ApprovalSource, TaskGovernanceService.EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase)
+                        ? revision.AddedPaths
+                        : []);
+                if (autoApproved && pathsToHydrate.Count > 0 && _vcsProvider is not null && t is not null)
                 {
-                    await _vcsProvider.HydrateExpandedScopesAsync(t, newlyAdded, cancellationToken).ConfigureAwait(false);
+                    await _vcsProvider.HydrateExpandedScopesAsync(t, pathsToHydrate, cancellationToken).ConfigureAwait(false);
                 }
 
                 long? escalatedToParentTaskId = !autoApproved ? t?.ParentTaskId : null;

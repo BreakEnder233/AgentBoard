@@ -167,6 +167,14 @@ public static class BoardConfigLoader
         config.VerifyScalePolicy.TestPathPatterns ??= [];
         config.VerifyScalePolicy.DisallowedPatterns ??= [];
         config.GuardedTestAutoExpandPatterns ??= [];
+        if (config.EvidenceBackedTestRepairMaxFiles < 1)
+        {
+            config.EvidenceBackedTestRepairMaxFiles = 5;
+        }
+        if (config.EvidenceBackedTestRepairMaxChangedLinesPerFile < 1)
+        {
+            config.EvidenceBackedTestRepairMaxChangedLinesPerFile = 120;
+        }
         if (config.TestLogRetentionDays <= 0)
         {
             config.TestLogRetentionDays = BoardCoreConsts.DEFAULT_TEST_LOG_RETENTION_DAYS;

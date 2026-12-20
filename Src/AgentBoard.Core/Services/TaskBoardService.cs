@@ -3292,6 +3292,57 @@ public sealed class TaskBoardService
         return updated;
     }
 
+    /// <summary>
+    /// 原子 CAS 孤儿工单回收：
+    /// 仅在 <c>_mutationLock</c> 内确认当前仍处于 Running/Planning、未绑定 SessionId、非工作流服务端步骤且不在途派发时，
+    /// 才回退为 Queued/Blocked；否则无副作用返回 false，彻底消除巡检持过时快照误回收导致的双会话竞态。
+    /// </summary>
+    public bool TryReturnOrphanedClaimedTaskToQueued(
+        long taskId,
+        string reason,
+        Func<long, bool>? isInFlightCheck = null)
+    {
+        TaskItem? updated = null;
+        lock (_mutationLock)
+        {
+            IReadOnlyList<TaskItem> allTasks = _repository.GetAllTasks();
+            Dictionary<long, TaskItem> taskById = allTasks.ToDictionary(item => item.Id);
+            if (!taskById.TryGetValue(taskId, out TaskItem? task))
+            {
+                return false;
+            }
+
+            if (task.ExecutionMode == Enum_ExecutionMode.ExternalSession ||
+                task.Status is not (Enum_TaskStatus.Running or Enum_TaskStatus.Planning) ||
+                !string.IsNullOrWhiteSpace(task.SessionId) ||
+                (_workflowStateProbe is not null && _workflowStateProbe.IsServerSideStepActive(task.Id)) ||
+                (isInFlightCheck is not null && isInFlightCheck(task.Id)))
+            {
+                return false;
+            }
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            task.Status = AreTaskPrerequisitesSatisfied(task, allTasks, taskById)
+                ? Enum_TaskStatus.Queued
+                : Enum_TaskStatus.Blocked;
+            ClearWaitingFields(task);
+            task.UpdatedAtUtc = now;
+
+            _repository.ExecuteInTransaction(() =>
+            {
+                _repository.UpdateTask(task);
+                _repository.RecordStageTransition(task.Id, task.Status, now, "回退排队等待");
+                _repository.AppendEvent(task.Id, Enum_EventKind.StatusChanged, reason);
+            });
+
+            updated = task;
+        }
+
+        _runtimeController.RemoveStaleSessionTaskId(updated.Id);
+        _notifier.NotifyChanged($"task_requeued:{updated.Id}");
+        return true;
+    }
+
     public IReadOnlyList<TaskItem> RecoverOrphanedClaimedTasks(
         string reason,
         IReadOnlySet<long>? excludeTaskIds = null)

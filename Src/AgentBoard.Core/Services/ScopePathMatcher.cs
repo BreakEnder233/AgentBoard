@@ -160,11 +160,30 @@ public static class ScopePathMatcher
         IReadOnlyList<string> allowedPatterns,
         IReadOnlyList<string> excludedPatterns,
         IReadOnlyList<string>? exemptPatterns,
-        Enum_ScopeEnforcementMode mode)
+        Enum_ScopeEnforcementMode mode,
+        IReadOnlyList<string>? approvedExcludedExemptions = null)
     {
         ScopeRuleSet excludedRules = Compile(excludedPatterns);
         ScopeRuleSet exemptRules = Compile(exemptPatterns);
         ScopeRuleSet allowedRules = Compile(allowedPatterns);
+        HashSet<string>? approvedExcludedSet = null;
+        if (approvedExcludedExemptions is { Count: > 0 })
+        {
+            approvedExcludedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawExemption in approvedExcludedExemptions)
+            {
+                string normExemption = NormalizePath(rawExemption, allowTrailingSlash: false);
+                if (!string.IsNullOrEmpty(normExemption) && !ContainsWildcard(normExemption))
+                {
+                    approvedExcludedSet.Add(normExemption);
+                }
+            }
+
+            if (approvedExcludedSet.Count == 0)
+            {
+                approvedExcludedSet = null;
+            }
+        }
 
         List<string> outOfScope = [];
         List<string> excludedViolations = [];
@@ -182,7 +201,8 @@ public static class ScopePathMatcher
             }
 
             checkedCount++;
-            if (!excludedRules.IsEmpty && excludedRules.IsMatch(normalized))
+            bool isApprovedExcludedExemption = approvedExcludedSet is not null && approvedExcludedSet.Contains(normalized);
+            if (!isApprovedExcludedExemption && !excludedRules.IsEmpty && excludedRules.IsMatch(normalized))
             {
                 if (seenExcluded.Add(normalized))
                 {

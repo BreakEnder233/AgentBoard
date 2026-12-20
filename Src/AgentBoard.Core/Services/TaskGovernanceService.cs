@@ -15,6 +15,8 @@ namespace AgentBoard.Core.Services;
 /// </summary>
 public sealed class TaskGovernanceService
 {
+    public const string EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE = "policy:evidence_backed_test_repair";
+
     private readonly ITaskRepository _taskRepository;
     private readonly ITaskGovernanceRepository _govRepository;
     private readonly BoardProjectConfig _config;
@@ -22,6 +24,8 @@ public sealed class TaskGovernanceService
     private readonly TaskMessageService? _messageService;
     private readonly BoardChangeNotifier _notifier;
     private volatile RepoKnowledgeService? _knowledgeService;
+    private volatile ITestFailureEvidenceProvider? _testFailureEvidenceProvider;
+    private volatile Func<string, SmartTestConfig?, IReadOnlyList<string>>? _testProjectRootsResolver;
 
     /// <summary>当子工单向父单上报需要裁决的升级事件（如扩范围申请、阻塞上报）时触发。</summary>
     public event Action<ParentEscalationEvent>? ParentEscalationRaised;
@@ -32,7 +36,9 @@ public sealed class TaskGovernanceService
         BoardProjectConfig config,
         TaskStorageService storageService,
         BoardChangeNotifier notifier,
-        TaskMessageService? messageService = null)
+        TaskMessageService? messageService = null,
+        ITestFailureEvidenceProvider? testFailureEvidenceProvider = null,
+        Func<string, SmartTestConfig?, IReadOnlyList<string>>? testProjectRootsResolver = null)
     {
         _taskRepository = taskRepository;
         _govRepository = govRepository;
@@ -40,11 +46,24 @@ public sealed class TaskGovernanceService
         _storageService = storageService;
         _notifier = notifier;
         _messageService = messageService;
+        _testFailureEvidenceProvider = testFailureEvidenceProvider;
+        _testProjectRootsResolver = testProjectRootsResolver;
     }
 
     public void AttachKnowledgeService(RepoKnowledgeService? service)
     {
         _knowledgeService = service;
+    }
+
+    public void AttachTestFailureEvidenceProvider(
+        ITestFailureEvidenceProvider? provider,
+        Func<string, SmartTestConfig?, IReadOnlyList<string>>? testProjectRootsResolver = null)
+    {
+        _testFailureEvidenceProvider = provider;
+        if (testProjectRootsResolver is not null)
+        {
+            _testProjectRootsResolver = testProjectRootsResolver;
+        }
     }
 
     public static string ComputeBytesSha256(ReadOnlySpan<byte> bytes)
@@ -327,14 +346,47 @@ public sealed class TaskGovernanceService
         });
     }
 
+    public IReadOnlyList<string> GetEvidenceBackedTestRepairApprovedPaths(long taskId)
+    {
+        IReadOnlyList<TaskScopeRevision> revisions = _govRepository.GetScopeRevisions(taskId);
+        if (revisions.Count == 0)
+        {
+            return [];
+        }
+
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (TaskScopeRevision rev in revisions)
+        {
+            if (rev.Status != Enum_ScopeRevisionStatus.Approved ||
+                !string.Equals(rev.ApprovalSource, EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            foreach (string rawPath in rev.AddedPaths)
+            {
+                string norm = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+                if (!string.IsNullOrEmpty(norm) && seen.Add(norm))
+                {
+                    result.Add(norm);
+                }
+            }
+        }
+
+        return result;
+    }
+
     public ScopeEvaluationResult EvaluateChangedPaths(TaskItem task, IEnumerable<string> changedPaths)
     {
+        IReadOnlyList<string> approvedExcludedExemptions = GetEvidenceBackedTestRepairApprovedPaths(task.Id);
         return ScopePathMatcher.Evaluate(
             changedPaths,
             task.AllowedScopes,
             task.ExcludedScopes,
             _config.ScopeExemptPatterns,
-            _config.ScopeEnforcement);
+            _config.ScopeEnforcement,
+            approvedExcludedExemptions);
     }
 
     public ScopeEvaluationResult CheckPathsPreview(long taskId, IReadOnlyList<string> paths)
@@ -443,9 +495,28 @@ public sealed class TaskGovernanceService
                 $"传入的方案版本 v{planVersion.Value} 与当前最新方案 v{task.CurrentPlanVersion} 不一致。");
         }
 
-        EnsureNoExcludedIntersection(task, normalizedNew);
-
         DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        string? evidenceRepairRejectReason = null;
+        if (_config.EnableEvidenceBackedTestRepair &&
+            TryEvaluateEvidenceBackedTestRepair(
+                task,
+                normalizedNew,
+                out string? evidenceApprovalText,
+                out evidenceRepairRejectReason))
+        {
+            return ApplyAutoApprovedExpand(
+                task,
+                normalizedNew,
+                reason,
+                EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE,
+                EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE,
+                now,
+                evidenceApprovalText);
+        }
+
+        EnsureNoExcludedIntersection(task, normalizedNew, evidenceRepairRejectReason);
+
         if (_config.AllowAgentSelfExpandScope)
         {
             string approver = string.IsNullOrWhiteSpace(requestedBy) ? "agent:self" : requestedBy.Trim();
@@ -1405,7 +1476,10 @@ public sealed class TaskGovernanceService
         return revisions.Count > 0 ? revisions.Max(r => r.Revision) : 0;
     }
 
-    private static void EnsureNoExcludedIntersection(TaskItem task, IReadOnlyList<string> candidatePatterns)
+    private static void EnsureNoExcludedIntersection(
+        TaskItem task,
+        IReadOnlyList<string> candidatePatterns,
+        string? evidenceRepairDiagnostic = null)
     {
         if (task.ExcludedScopes.Count == 0)
         {
@@ -1441,10 +1515,13 @@ public sealed class TaskGovernanceService
                     "如确需调整黑名单范围，请说明原因交由人工在工单进入执行前或重新拆单调整"
                 ];
 
+            string diagnosticSuffix = string.IsNullOrWhiteSpace(evidenceRepairDiagnostic)
+                ? string.Empty
+                : $"（证据驱动测试自愈未放行：{evidenceRepairDiagnostic}）";
             throw new GovernanceGateException(
                 "EXCLUDED_SCOPE_FORBIDDEN",
                 task.Id,
-                $"申请的路径与已排除黑名单（ExcludedScopes）冲突，不允许扩范围：{string.Join("、", hits)}",
+                $"申请的路径与已排除黑名单（ExcludedScopes）冲突，不允许扩范围：{string.Join("、", hits)}{diagnosticSuffix}",
                 excludedViolations: hits,
                 suggestedActions: suggestedActions);
         }
@@ -1564,10 +1641,12 @@ public sealed class TaskGovernanceService
         string reason,
         string approvedBy,
         string approvalSource,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        string? approvalText = null)
     {
         TaskScopeRevision approved = null!;
         List<string> addedPaths = [];
+        string effectiveApprovalText = string.IsNullOrWhiteSpace(approvalText) ? reason.Trim() : approvalText.Trim();
         _taskRepository.ExecuteInTransaction(() =>
         {
             List<string> cumulative = MergeCumulativePaths(task.AllowedScopes, normalizedNew, out addedPaths);
@@ -1586,7 +1665,7 @@ public sealed class TaskGovernanceService
                 CumulativePaths = cumulative,
                 ApprovedBy = approvedBy,
                 ApprovalSource = approvalSource,
-                ApprovalText = reason.Trim(),
+                ApprovalText = effectiveApprovalText,
                 Reason = reason.Trim(),
                 Status = Enum_ScopeRevisionStatus.Approved,
                 CreatedAtUtc = now
@@ -1595,12 +1674,268 @@ public sealed class TaskGovernanceService
             _taskRepository.AppendEvent(
                 task.Id,
                 Enum_EventKind.ScopeUpdated,
-                $"已自动批准扩范围（{approvalSource}）至 Rev.{nextRev}（新增 {approved.AddedPaths.Count} 项）：{reason.Trim()}",
+                $"已自动批准扩范围（{approvalSource}）至 Rev.{nextRev}（新增 {approved.AddedPaths.Count} 项）：{effectiveApprovalText}",
                 string.Join(", ", approved.AddedPaths));
         });
 
         _notifier.NotifyChanged($"task_scope_updated:{task.Id}");
         return (approved, true, addedPaths);
+    }
+
+    private bool TryEvaluateEvidenceBackedTestRepair(
+        TaskItem task,
+        IReadOnlyList<string> normalizedNew,
+        out string? approvalText,
+        out string? rejectReason)
+    {
+        approvalText = null;
+        rejectReason = null;
+
+        if (normalizedNew.Count == 0)
+        {
+            rejectReason = "未提供有效申请路径。";
+            return false;
+        }
+
+        // 不变量 3 前置：必须存在该工单最近一次失败托管测试证据
+        TestFailureEvidence? evidence = _testFailureEvidenceProvider?.GetLatestFailureEvidence(task.Id);
+        if (evidence is null)
+        {
+            rejectReason = "尚无该工单最近一次失败托管测试的因果证据。";
+            return false;
+        }
+
+        IReadOnlyList<string> testProjectRoots = ResolveTestProjectRoots(task);
+        IReadOnlyList<string>? extraTestPatterns = _config.GuardedTestAutoExpandPatterns is { Count: > 0 }
+            ? _config.GuardedTestAutoExpandPatterns
+            : null;
+
+        // 不变量 5：累计经本策略放行的文件数不超过上限
+        int maxFiles = _config.EvidenceBackedTestRepairMaxFiles > 0 ? _config.EvidenceBackedTestRepairMaxFiles : 5;
+        HashSet<string> cumulativeEvidenceFiles = new(
+            GetEvidenceBackedTestRepairApprovedPaths(task.Id),
+            StringComparer.OrdinalIgnoreCase);
+
+        List<string> normalizedCandidates = new(normalizedNew.Count);
+        foreach (string rawPath in normalizedNew)
+        {
+            // 不变量 1：必须是纯测试源码单文件（严禁通配符、目录、构建/配置/门禁脚本与生产源码）
+            if (!TestAssetClassifier.IsPureTestSourceFile(
+                    rawPath,
+                    testProjectRoots,
+                    extraTestPatterns,
+                    _config.RepositoryRoot,
+                    task.WorktreePath))
+            {
+                rejectReason = $"路径 {rawPath} 不属于允许的纯测试源码单文件。";
+                return false;
+            }
+
+            string exactPath = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+            normalizedCandidates.Add(exactPath);
+            cumulativeEvidenceFiles.Add(exactPath);
+
+            // 不变量 2：未命中显式测试黑名单（Hard-Excluded）
+            if (TestAssetClassifier.IsExplicitTestExclusion(task.ExcludedScopes, exactPath, testProjectRoots))
+            {
+                rejectReason = $"路径 {exactPath} 命中了显式测试黑名单（Hard-Excluded），不可自动豁免。";
+                return false;
+            }
+        }
+
+        if (cumulativeEvidenceFiles.Count > maxFiles)
+        {
+            rejectReason = $"累计测试自愈放行文件数（{cumulativeEvidenceFiles.Count}）将超过上限 {maxFiles}。";
+            return false;
+        }
+
+        // 不变量 3：每个申请文件均须具备 Tier 1 或 Tier 2 失败因果证据
+        List<string> evidenceDetails = new(normalizedCandidates.Count);
+        foreach (string candidatePath in normalizedCandidates)
+        {
+            TestFailureEvidenceMatch match = TestFailureEvidenceExtractor.EvaluateCandidateEvidence(
+                evidence,
+                candidatePath,
+                testProjectRoots,
+                task.WorktreePath,
+                _config.RepositoryRoot);
+            if (!match.HasEvidence || match.Tier is not (1 or 2))
+            {
+                rejectReason = match.Reason ?? $"路径 {candidatePath} 与最近失败测试（RunId={evidence.RunId}）无 Tier 1/Tier 2 因果证据。";
+                return false;
+            }
+
+            string tierSummary = match.Tier == 1
+                ? $"{candidatePath}[Tier1]"
+                : $"{candidatePath}[Tier2<-{match.MatchedDirectFile}]";
+            evidenceDetails.Add(tierSummary);
+        }
+
+        // 不变量 4：扫描全部其他非终结活跃工单的 AllowedScopes 与 ChangedFiles，确保零并发写冲突
+        if (HasConcurrentActiveTaskWriteConflict(task, normalizedCandidates, out long conflictTaskId, out string? conflictPath))
+        {
+            rejectReason = $"路径 {conflictPath} 与活跃工单 #{conflictTaskId} 的批准范围或已改动文件存在并发写冲突。";
+            return false;
+        }
+
+        approvalText = $"FailedTestRunId={evidence.RunId}; Evidence={string.Join(", ", evidenceDetails)}";
+        return true;
+    }
+
+    private bool HasConcurrentActiveTaskWriteConflict(
+        TaskItem currentTask,
+        IReadOnlyList<string> candidatePaths,
+        out long conflictTaskId,
+        out string? conflictPath)
+    {
+        conflictTaskId = 0;
+        conflictPath = null;
+
+        IReadOnlyList<TaskItem> allTasks = _taskRepository.GetAllTasks();
+        foreach (TaskItem other in allTasks)
+        {
+            if (other.Id == currentTask.Id ||
+                other.IsArchived ||
+                other.Status == Enum_TaskStatus.Draft ||
+                TaskStateMachine.IsTerminal(other.Status))
+            {
+                continue;
+            }
+
+            // 父单处于 Blocked/Waiting 等待子单完成时不会与子单并发写入
+            if (currentTask.ParentTaskId.HasValue &&
+                other.Id == currentTask.ParentTaskId.Value &&
+                other.Status is Enum_TaskStatus.Blocked or Enum_TaskStatus.Waiting)
+            {
+                continue;
+            }
+
+            ScopePathMatcher.ScopeRuleSet? otherAllowed = other.AllowedScopes.Count > 0
+                ? ScopePathMatcher.Compile(other.AllowedScopes)
+                : null;
+            ScopePathMatcher.ScopeRuleSet? otherExcluded = other.ExcludedScopes.Count > 0
+                ? ScopePathMatcher.Compile(other.ExcludedScopes)
+                : null;
+            HashSet<string>? otherChanged = other.ChangedFiles.Count > 0
+                ? new HashSet<string>(
+                    other.ChangedFiles
+                        .Select(p => ScopePathMatcher.NormalizePath(p, allowTrailingSlash: false))
+                        .Where(p => !string.IsNullOrEmpty(p)),
+                    StringComparer.OrdinalIgnoreCase)
+                : null;
+            HashSet<string>? otherExemptions = null;
+
+            foreach (string candidate in candidatePaths)
+            {
+                if (otherChanged is not null && otherChanged.Contains(candidate))
+                {
+                    conflictTaskId = other.Id;
+                    conflictPath = candidate;
+                    return true;
+                }
+
+                if (otherAllowed is not null && !otherAllowed.IsEmpty && otherAllowed.IsMatch(candidate))
+                {
+                    bool excludedByOther = otherExcluded is not null && !otherExcluded.IsEmpty && otherExcluded.IsMatch(candidate);
+                    if (excludedByOther)
+                    {
+                        otherExemptions ??= new HashSet<string>(
+                            GetEvidenceBackedTestRepairApprovedPaths(other.Id),
+                            StringComparer.OrdinalIgnoreCase);
+                        excludedByOther = !otherExemptions.Contains(candidate);
+                    }
+
+                    if (!excludedByOther)
+                    {
+                        conflictTaskId = other.Id;
+                        conflictPath = candidate;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private IReadOnlyList<string> ResolveTestProjectRoots(TaskItem task)
+    {
+        List<string> roots = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddRoot(string? rawRoot)
+        {
+            if (string.IsNullOrWhiteSpace(rawRoot))
+            {
+                return;
+            }
+
+            string norm = ScopePathMatcher.NormalizePath(rawRoot);
+            if (!string.IsNullOrEmpty(norm) && norm != "." && seen.Add(norm))
+            {
+                roots.Add(norm);
+            }
+        }
+
+        Func<string, SmartTestConfig?, IReadOnlyList<string>>? resolver = _testProjectRootsResolver;
+        if (resolver is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(_config.RepositoryRoot) && Directory.Exists(_config.RepositoryRoot))
+            {
+                foreach (string r in resolver(_config.RepositoryRoot, _config.SmartTest))
+                {
+                    AddRoot(r);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(task.WorktreePath) &&
+                Directory.Exists(task.WorktreePath) &&
+                !AreSameDirectoryPath(task.WorktreePath, _config.RepositoryRoot))
+            {
+                foreach (string r in resolver(task.WorktreePath, _config.SmartTest))
+                {
+                    AddRoot(r);
+                }
+            }
+        }
+        else if (_config.SmartTest?.SuiteSharding?.TestDiscovery is { } discovery)
+        {
+            AddRoot(discovery.TestRootPath);
+            AddRoot(discovery.CoreTestsPrefix);
+            if (!string.IsNullOrWhiteSpace(discovery.RequiredProjectPath))
+            {
+                string projNorm = ScopePathMatcher.NormalizePath(discovery.RequiredProjectPath);
+                int slash = projNorm.LastIndexOf('/');
+                if (slash > 0)
+                {
+                    AddRoot(projNorm[..slash]);
+                }
+            }
+        }
+
+        return roots;
+    }
+
+    private static bool AreSameDirectoryPath(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullA = Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fullB = Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return string.Equals(
+                fullA,
+                fullB,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static readonly HashSet<string> AllowedAutoExpandTestExtensions = new(StringComparer.OrdinalIgnoreCase)

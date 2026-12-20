@@ -48,6 +48,9 @@ public sealed class BoardProjectConfig
     public Enum_ScopeEnforcementMode ScopeEnforcement { get; set; } = Enum_ScopeEnforcementMode.EnforceWhenDeclared;
     public bool AllowAgentSelfExpandScope { get; set; } = false;
     public bool AllowGuardedTestAutoExpand { get; set; } = false;
+    public bool EnableEvidenceBackedTestRepair { get; set; } = true;
+    public int EvidenceBackedTestRepairMaxFiles { get; set; } = 5;
+    public int EvidenceBackedTestRepairMaxChangedLinesPerFile { get; set; } = 120;
     public List<string> GuardedTestAutoExpandPatterns { get; set; } =
     [
         "Tests/**",

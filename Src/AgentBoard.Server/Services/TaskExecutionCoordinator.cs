@@ -30,6 +30,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
     private readonly TaskDeliveryGateService? _deliveryGateService;
     private readonly IndependentDiffReviewService? _independentDiffReviewService;
     private readonly TaskLedgerService? _ledgerService;
+    private readonly TestExecutionQueueService? _testQueueService;
     private readonly HarnessAdapterRegistry _adapterRegistry;
     private readonly SessionWakeHub _wakeHub;
     private readonly TagService? _tagService;
@@ -72,7 +73,8 @@ public sealed class TaskExecutionCoordinator : IDisposable
         IProcessRunner? processRunner = null,
         TaskDeliveryGateService? deliveryGateService = null,
         IndependentDiffReviewService? independentDiffReviewService = null,
-        TaskLedgerService? ledgerService = null)
+        TaskLedgerService? ledgerService = null,
+        TestExecutionQueueService? testQueueService = null)
     {
         _boardService = boardService;
         _gitManager = gitManager;
@@ -84,6 +86,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         _deliveryGateService = deliveryGateService;
         _independentDiffReviewService = independentDiffReviewService;
         _ledgerService = ledgerService;
+        _testQueueService = testQueueService;
         _adapterRegistry = adapterRegistry;
         _wakeHub = wakeHub;
         _logger = logger;
@@ -1076,17 +1079,50 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
             _mergeWaitHub?.NotifyCancelled(item.Id, reason ?? "工单已撤销");
 
-            if (!string.IsNullOrWhiteSpace(item.SessionId) && item.DispatchMode != Enum_SessionDispatchMode.WakeBoundSession)
+            string? skipBoundSessionId = item.DispatchMode == Enum_SessionDispatchMode.WakeBoundSession &&
+                                         !string.IsNullOrWhiteSpace(item.SessionId)
+                ? item.SessionId.Trim()
+                : null;
+            List<string> sessionIdsToCancel = CollectAssociatedSessionIdsForCancel(item, skipBoundSessionId);
+            bool cancelledAnySession = false;
+            foreach (string sid in sessionIdsToCancel)
             {
                 try
                 {
-                    IHarnessAdapter adapter = _adapterRegistry.Resolve(TaskBoardService.ResolveCurrentSessionAdapter(item));
-                    await adapter.CancelSessionAsync(item.SessionId, cancellationToken).ConfigureAwait(false);
+                    string adapterName = TaskBoardService.ResolveCurrentSessionAdapter(item, sid);
+                    IHarnessAdapter adapter = _adapterRegistry.Resolve(adapterName);
+                    await adapter.CancelSessionAsync(sid, cancellationToken).ConfigureAwait(false);
+                    cancelledAnySession = true;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "中止工单 #{TaskId} 的会话 {SessionId} 时发生异常", item.Id, sid);
+                }
+            }
+
+            if (cancelledAnySession)
+            {
+                try
+                {
                     await TryRecordTaskLedgerAsync(item, ResolveLedgerPhase(item), cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "中止工单 #{TaskId} 的会话 {SessionId} 时发生异常", item.Id, item.SessionId);
+                    _logger.LogWarning(ex, "记录已取消工单 #{TaskId} 的账本用量时发生异常", item.Id);
+                }
+            }
+
+            if (_testQueueService is not null)
+            {
+                try
+                {
+                    await _testQueueService
+                        .CancelRunsForTaskAsync(item.Id, reason ?? "工单已撤销", cancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "取消工单 #{TaskId} 残留托管测试队列时发生异常", item.Id);
                 }
             }
 
@@ -1131,7 +1167,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
             TaskRoundRecord? submittedRound = _governanceService?.GetLatestSubmittedRound(task.Id);
             VcsCandidateSnapshot? expectedSubmitted = BuildExpectedCandidateSnapshot(task, submittedRound);
-            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = BuildPreCommitGuard(task, expectedSubmitted);
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard = BuildPreCommitGuard(task, expectedSubmitted, cancellationToken);
             string? targetBranchOverride = _workflowMergeObserver is WorkflowCoordinator wfCoordinator
                 ? wfCoordinator.ResolveActiveDeliverTargetBranch(task.Id)
                 : null;
@@ -1505,7 +1541,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
         if (applyCodeGates && _deliveryGateService is not null && !asyncSubmitEligible)
         {
             await _deliveryGateService
-                .EnsureSubmitTestVerificationAsync(detail.Task, skipTestCheck, cancellationToken)
+                .EnsureSubmitTestVerificationAsync(detail.Task, effectiveAutoMerge, skipTestCheck, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -1559,6 +1595,14 @@ public sealed class TaskExecutionCoordinator : IDisposable
                     ? candidate.ChangedPaths
                     : (preChangedPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase));
                 _governanceService.EnsureScopeAllowedForDelivery(detail.Task, changedForScope, candidate.Fingerprint, notifyParentOnBlock: true);
+                if (_governanceService.GetEvidenceBackedTestRepairApprovedPaths(detail.Task.Id).Count > 0)
+                {
+                    TaskDeliveryGateService repairGate = _deliveryGateService
+                        ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService);
+                    await repairGate
+                        .EnsureEvidenceBackedTestRepairsValidAsync(detail.Task, changedForScope, cancellationToken, candidate.Fingerprint)
+                        .ConfigureAwait(false);
+                }
                 if (TaskGovernanceService.HasEffectiveSubtasks(detail.Subtasks))
                 {
                     _governanceService.ValidateParentAuditForClosure(detail.Task, detail.Subtasks, candidate.Fingerprint);
@@ -1872,27 +1916,46 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
     private Func<VcsPreCommitGuardContext, Task<string?>>? BuildPreCommitGuard(
         TaskItem task,
-        VcsCandidateSnapshot? expectedSubmitted)
+        VcsCandidateSnapshot? expectedSubmitted,
+        CancellationToken cancellationToken)
     {
         if (_governanceService is null)
         {
             return null;
         }
 
-        return ctx =>
+        return async ctx =>
         {
             ScopeEvaluationResult eval = _governanceService.EvaluateChangedPaths(task, ctx.CandidateFiles.Keys);
             if (eval.ShouldBlock)
             {
                 if (eval.ExcludedViolations.Count > 0)
                 {
-                    return Task.FromResult<string?>($"推送前门禁拦截：存在触犯已排除黑名单的文件改动：{string.Join("、", eval.ExcludedViolations.Take(8))}");
+                    return $"推送前门禁拦截：存在触犯已排除黑名单的文件改动：{string.Join("、", eval.ExcludedViolations.Take(8))}";
                 }
                 if (eval.OutOfScopeFiles.Count > 0)
                 {
-                    return Task.FromResult<string?>($"推送前门禁拦截：存在超出批准范围的文件改动：{string.Join("、", eval.OutOfScopeFiles.Take(8))}");
+                    return $"推送前门禁拦截：存在超出批准范围的文件改动：{string.Join("、", eval.OutOfScopeFiles.Take(8))}";
                 }
-                return Task.FromResult<string?>("推送前门禁拦截：工单未声明批准改动范围（RequireScope）。");
+                return "推送前门禁拦截：工单未声明批准改动范围（RequireScope）。";
+            }
+
+            if (_governanceService.GetEvidenceBackedTestRepairApprovedPaths(task.Id).Count > 0)
+            {
+                TaskDeliveryGateService repairGate = _deliveryGateService
+                    ?? new TaskDeliveryGateService(_boardService, _vcsProvider, _governanceService);
+                try
+                {
+                    await repairGate.EnsureEvidenceBackedTestRepairsValidAsync(
+                        task,
+                        ctx.CandidateFiles.Keys.ToList(),
+                        cancellationToken,
+                        expectedSubmitted?.Fingerprint).ConfigureAwait(false);
+                }
+                catch (GovernanceGateException gex)
+                {
+                    return $"推送前门禁拦截（{gex.Code}）：{gex.Message}";
+                }
             }
 
             if (expectedSubmitted is not null && expectedSubmitted.Files.Count > 0)
@@ -1907,7 +1970,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             continue;
                         }
 
-                        return Task.FromResult<string?>($"交付字节校验失败：推送前出现了交卷清单之外的文件改动 {relPath}（当前 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。");
+                        return $"交付字节校验失败：推送前出现了交卷清单之外的文件改动 {relPath}（当前 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。";
                     }
 
                     bool hasExpectedSha = !string.IsNullOrWhiteSpace(expectedEntry.Sha256) || expectedEntry.ChangeKind == VcsFileChangeKind.Deleted;
@@ -1919,18 +1982,56 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             ctx.AutoMergedFiles.Add(relPath);
                             if (_boardService.Config.BlockPushOnAutoMergedByteDrift)
                             {
-                                return Task.FromResult<string?>($"交付字节校验失败：文件 {relPath} 因并发变基自动合并导致内容偏移（策略 BlockPushOnAutoMergedByteDrift=true）。");
+                                return $"交付字节校验失败：文件 {relPath} 因并发变基自动合并导致内容偏移（策略 BlockPushOnAutoMergedByteDrift=true）。";
                             }
                             continue;
                         }
 
-                        return Task.FromResult<string?>($"交付字节校验失败：文件 {relPath} 交付内容与交卷版本不一致（期望 {expectedEntry.Sha256 ?? expectedEntry.ChangeKind.ToString()}，实测 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。");
+                        return $"交付字节校验失败：文件 {relPath} 交付内容与交卷版本不一致（期望 {expectedEntry.Sha256 ?? expectedEntry.ChangeKind.ToString()}，实测 {actualEntry.Sha256 ?? actualEntry.ChangeKind.ToString()}）。";
                     }
                 }
             }
 
-            return Task.FromResult<string?>(null);
+            return null;
         };
+    }
+
+    private static List<string> CollectAssociatedSessionIdsForCancel(TaskItem item, string? skipBoundSessionId)
+    {
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(string? rawSid)
+        {
+            if (string.IsNullOrWhiteSpace(rawSid))
+            {
+                return;
+            }
+
+            string trimmed = rawSid.Trim();
+            if (!string.IsNullOrWhiteSpace(skipBoundSessionId) &&
+                string.Equals(trimmed, skipBoundSessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (seen.Add(trimmed))
+            {
+                result.Add(trimmed);
+            }
+        }
+
+        TryAdd(item.SessionId);
+        foreach (string sid in item.SessionIds)
+        {
+            TryAdd(sid);
+        }
+        foreach (TaskSessionRecord rec in item.SessionRecords)
+        {
+            TryAdd(rec.SessionId);
+        }
+
+        return result;
     }
 
     private static TaskItem CloneTaskForIsolation(TaskItem source, IReadOnlyList<string>? overrideAllowedScopes)

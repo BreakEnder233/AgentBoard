@@ -6,6 +6,7 @@ using AgentBoard.Core.Services;
 using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
+using AgentBoard.Git.Services.Presets;
 using AgentBoard.Git.Vcs;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
@@ -134,6 +135,9 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             TestQueueStateRepository,
             TestDurationStats,
             testProfiler: TestProfiler);
+        GovernanceService.AttachTestFailureEvidenceProvider(
+            TestQueueService,
+            SmartTestPresetResolver.DiscoverTestProjectRoots);
 
         Enum_VcsKind effectiveVcsKind = config.VcsKind == Enum_VcsKind.Auto
             ? BoardRepositoryManager.DetectVcsKind(config.RepositoryRoot)
@@ -268,7 +272,8 @@ public sealed class BoardRepositoryContext : IAsyncDisposable
             processRunner,
             DeliveryGateService,
             IndependentDiffReviewService,
-            TaskLedgerService);
+            TaskLedgerService,
+            TestQueueService);
         Coordinator.AttachWorkflowCoordinator(WorkflowCoordinator);
         WorkflowCoordinator.AttachTaskCoordinator(Coordinator);
 
