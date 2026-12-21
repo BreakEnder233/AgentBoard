@@ -156,12 +156,17 @@ export function createBridgeRouteHandler(options) {
 
 /**
  * 创建 /api/agent-board/status 与 /api/agent-board/reconnect 处理器。
- * @param {{ registrar: any, getMcpStatus: () => { registered: boolean, state?: string, mode?: string, url?: string, error: string | null } }} options
+ * @param {{
+ *   registrar: any,
+ *   getCliStatus: () => { available: boolean, path: string | null, version: string | null, error: string | null },
+ *   refreshCliStatus?: () => Promise<unknown>,
+ *   getPluginInfo?: () => ReturnType<typeof getLivePluginInfo>,
+ * }} options
  */
-export function createControlRouteHandlers({ registrar, getMcpStatus, getPluginInfo = getLivePluginInfo }) {
+export function createControlRouteHandlers({ registrar, getCliStatus, refreshCliStatus, getPluginInfo = getLivePluginInfo }) {
   function buildSnapshot() {
     const reg = registrar.getStatus();
-    const mcp = getMcpStatus();
+    const cli = typeof getCliStatus === 'function' ? getCliStatus() : null;
     const fallbackPlugin = getPluginInfo() || {};
     return {
       pluginVersion: fallbackPlugin.pluginVersion ?? null,
@@ -170,11 +175,10 @@ export function createControlRouteHandlers({ registrar, getMcpStatus, getPluginI
       pluginBuildTime: fallbackPlugin.buildTime ?? null,
       pendingRestart: Boolean(fallbackPlugin.pendingRestart),
       ...reg,
-      mcpRegistered: Boolean(mcp?.registered),
-      mcpState: mcp?.state || (mcp?.registered ? 'connected' : 'unmounted'),
-      mcpMode: mcp?.mode || 'none',
-      mcpUrl: mcp?.url || null,
-      mcpError: mcp?.error ?? null,
+      cliAvailable: Boolean(cli?.available),
+      cliPath: cli?.path ?? null,
+      cliVersion: cli?.version ?? null,
+      cliError: cli?.error ?? null,
     };
   }
 
@@ -183,7 +187,10 @@ export function createControlRouteHandlers({ registrar, getMcpStatus, getPluginI
       sendJson(res, 200, buildSnapshot());
     },
     handleReconnect: async (_req, res) => {
-      await registrar.registerOnce();
+      await Promise.all([
+        registrar.registerOnce(),
+        typeof refreshCliStatus === 'function' ? refreshCliStatus() : Promise.resolve(),
+      ]);
       sendJson(res, 200, buildSnapshot());
     },
   };

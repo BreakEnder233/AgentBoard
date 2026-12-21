@@ -1,7 +1,7 @@
 {
   "name": "dsh-agent-board",
   "version": "0.1.1",
-  "description": "DeepSeek Harness Desktop 插件：连接本地 AgentBoard 任务编排看板（远程桥接适配器、MCP 自动注册与内嵌看板面板）",
+  "description": "DeepSeek Harness Desktop 插件：连接本地 AgentBoard 任务编排看板（远程桥接适配器、agentboard CLI 状态检测与内嵌看板面板）",
   "type": "module",
   "main": "lib/index.js",
   "engines": {

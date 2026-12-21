@@ -298,13 +298,24 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         Assert.Contains("TASK=99", captured, StringComparison.Ordinal);
         Assert.Contains("PROFILE=worker", captured, StringComparison.Ordinal);
 
-        // 4) 验证 paseo-agent-board/server/board.ts 注入按会话 query 参数（cwd / sessionId / repoId / profile）
+        // 4) 验证 paseo-agent-board 改为 injectAgentBoardContext 写入 request.env（不再注入 mcpServers）并注册 agent.permission.before 白名单守卫
         string repoSourceRoot = ResolveRepoRoot();
         string paseoBoardTs = File.ReadAllText(Path.Combine(repoSourceRoot, "paseo-agent-board", "server", "board.ts"));
-        Assert.Contains("agentboard_repo", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("agentboard_profile", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("sessionId: request.agentId", paseoBoardTs, StringComparison.Ordinal);
-        Assert.Contains("url: `${serverUrl}/mcp${query}`", paseoBoardTs, StringComparison.Ordinal);
+        string paseoIndexTs = File.ReadAllText(Path.Combine(repoSourceRoot, "paseo-agent-board", "index.server.ts"));
+        Assert.Contains("injectAgentBoardContext", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_REPO_ID", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_TASK_ID", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_ROLE", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_TOOL_PROFILE", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_SESSION_ID", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("AGENTBOARD_SERVER_URL", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("handleAgentPermissionBefore", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("agentboard_source", paseoBoardTs, StringComparison.Ordinal);
+        Assert.DoesNotContain("injectAgentBoardMcp", paseoBoardTs, StringComparison.Ordinal);
+        Assert.DoesNotContain("AGENTBOARD_MCP_SERVER_NAME", paseoBoardTs, StringComparison.Ordinal);
+        Assert.DoesNotContain("url: `${serverUrl}/mcp", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("server.addHook(\"agent.open.before\", injectAgentBoardContext)", paseoIndexTs, StringComparison.Ordinal);
+        Assert.Contains("server.addHook(\"agent.permission.before\", handleAgentPermissionBefore)", paseoIndexTs, StringComparison.Ordinal);
     }
 
     // 行为: AgentBoard/McpStdioBridge转发绑定Header并支持capabilities.roots有界roots/list发现与超时回退

@@ -11,7 +11,7 @@ import { createBoardRegistrar } from './board-registrar.js';
 import { createBridgeRouteHandler, createControlRouteHandlers } from './bridge-routes.js';
 import { createDshBridge } from './dsh-bridge.js';
 import { resolveWebServerOrigin } from './http-utils.js';
-import { createMcpStatusTracker } from './mcp-status.js';
+import { createCliStatusTracker } from './cli-status.js';
 import { formatPluginTag } from './plugin-info.js';
 import { createUiProxyHandler } from './ui-proxy.js';
 
@@ -39,7 +39,7 @@ export function apply(ctx) {
   const getOrigin = () => resolveWebServerOrigin(ctx.webServer);
   const getBridgeBaseUrl = () => `${getOrigin()}${BRIDGE_PREFIX}`;
 
-  const mcpTracker = createMcpStatusTracker(ctx, config);
+  const cliTracker = createCliStatusTracker(ctx, config);
 
   const bridge = createDshBridge(ctx, {
     openHintTemplate: config.openHintTemplate,
@@ -67,7 +67,8 @@ export function apply(ctx) {
 
   const { handleStatus, handleReconnect } = createControlRouteHandlers({
     registrar,
-    getMcpStatus: () => mcpTracker.getStatus(),
+    getCliStatus: () => cliTracker.getStatus(),
+    refreshCliStatus: () => cliTracker.refresh(),
   });
 
   const handleUiProxy = createUiProxyHandler({
@@ -75,7 +76,7 @@ export function apply(ctx) {
     proxyPrefix: UI_PROXY_PREFIX,
   });
 
-  // 注册全部 HTTP 路由、启动定时注册保活与 MCP 挂载状态追踪，插件卸载/热重载时自动清理
+  // 注册全部 HTTP 路由、启动定时注册保活与 CLI 状态追踪，插件卸载/热重载时自动清理
   ctx.effect(() => {
     const disposers = [];
     const registerRoute = (route) => {
@@ -93,7 +94,7 @@ export function apply(ctx) {
     registerRoute({ kind: 'prefix', path: UI_PROXY_PREFIX, handler: handleUiProxy });
 
     registrar.start();
-    mcpTracker.start();
+    cliTracker.start();
     logMessage(
       ctx,
       'info',
@@ -101,7 +102,7 @@ export function apply(ctx) {
     );
 
     return () => {
-      mcpTracker.stop();
+      cliTracker.stop();
       registrar.stop();
       for (const dispose of disposers) {
         try {

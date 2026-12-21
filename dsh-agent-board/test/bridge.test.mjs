@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createDshBridge, resolveSessionRunState } from '../lib/dsh-bridge.js';
 import { createBridgeRouteHandler, createControlRouteHandlers } from '../lib/bridge-routes.js';
 import { createBoardRegistrar } from '../lib/board-registrar.js';
-import { createMcpStatusTracker } from '../lib/mcp-status.js';
+import { createCliStatusTracker, findAgentBoardBinary, parseCliVersionOutput } from '../lib/cli-status.js';
 import { createUiProxyHandler, rewriteIndexHtml } from '../lib/ui-proxy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -402,10 +402,26 @@ test('board-registrar: 向 mock AgentBoard 注册并在首次失败后自动恢�
     assert.ok(receivedPayload.pluginCodeHash, '注册请求应包含 pluginCodeHash');
     assert.ok(receivedPayload.pluginLoadedAt, '注册请求应包含 pluginLoadedAt');
 
-    // 验证控制面 status 与 reconnect 处理器
+    // 验证控制面 status 与 reconnect 处理器（含 cliAvailable/cliPath/cliVersion/cliError 与显式刷新）
+    let refreshedCount = 0;
+    let currentCliState = {
+      available: false,
+      path: null,
+      version: null,
+      error: 'CLI 未安装',
+    };
     const controls = createControlRouteHandlers({
       registrar,
-      getMcpStatus: () => ({ registered: true, error: null }),
+      getCliStatus: () => currentCliState,
+      refreshCliStatus: async () => {
+        refreshedCount += 1;
+        currentCliState = {
+          available: true,
+          path: 'C:\\Users\\demo\\.agentboard\\bin\\agentboard.exe',
+          version: '1.2.3',
+          error: null,
+        };
+      },
     });
     const ctrlServer = await startServer((req, res) => {
       if (req.url === '/api/agent-board/status') return controls.handleStatus(req, res);
@@ -414,10 +430,20 @@ test('board-registrar: 向 mock AgentBoard 注册并在首次失败后自动恢�
     try {
       const st = await (await fetch(`${ctrlServer.baseUrl}/api/agent-board/status`)).json();
       assert.equal(st.registered, true);
-      assert.equal(st.mcpRegistered, true);
+      assert.equal(st.cliAvailable, false);
+      assert.equal(st.cliPath, null);
+      assert.equal(st.cliVersion, null);
+      assert.equal(st.cliError, 'CLI 未安装');
+      assert.equal('mcpRegistered' in st, false);
       assert.ok(st.pluginVersion, '/api/agent-board/status 应返回 pluginVersion');
       assert.ok(st.pluginLoadedAt, '/api/agent-board/status 应返回 pluginLoadedAt');
       assert.equal(typeof st.pendingRestart, 'boolean');
+
+      const reconn = await (await fetch(`${ctrlServer.baseUrl}/api/agent-board/reconnect`, { method: 'POST' })).json();
+      assert.equal(refreshedCount, 1);
+      assert.equal(reconn.cliAvailable, true);
+      assert.equal(reconn.cliVersion, '1.2.3');
+      assert.equal(reconn.cliError, null);
     } finally {
       await ctrlServer.close();
     }
@@ -612,258 +638,113 @@ test('index: 路由遵循 DSH 无尾斜杠 prefix 匹配规则且卸载自动清
   assert.equal(disposedRouteCount, 4);
 });
 
-test('mcp-status: 识别 dsh-mcp-client、失败诊断与无 mcpManager 时显式报错不静默', () => {
-  const cfg = { serverUrl: 'http://127.0.0.1:18490' };
+test('cli-status: 检测 ~/.agentboard/bin 与 PATH、解析版本号、缓存与显式刷新均正确', async () => {
+  assert.equal(parseCliVersionOutput('agentboard 1.4.0'), '1.4.0');
+  assert.equal(parseCliVersionOutput('v2.0.1-beta.1\nextra'), '2.0.1-beta.1');
+  assert.equal(parseCliVersionOutput('{"ok":true,"data":{"version":"3.1.0"}}'), '3.1.0');
+  assert.equal(parseCliVersionOutput(''), null);
 
-  // 1. 宿主既无 dsh-mcp-client 也无 mcpManager：不得静默返回 error=null，且列出各探测途径结论
-  const missingCtx = {
-    get: () => null,
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const missingTracker = createMcpStatusTracker(missingCtx, cfg);
-  missingTracker.start();
-  const missingStatus = missingTracker.getStatus();
-  assert.equal(missingStatus.registered, false);
-  assert.equal(missingStatus.state, 'unmounted');
-  assert.ok(typeof missingStatus.error === 'string' && missingStatus.error.includes('mcp-agent-board'));
-  assert.ok(missingStatus.error.includes('configEditor:不可用'));
-  assert.ok(missingStatus.error.includes('tools:不可用'));
-  assert.ok(missingStatus.error.includes('loader:不可用'));
-  missingTracker.stop();
-
-  // 2. DSH 0.2.1-rc.5 真实宿主形态：无 loader、无 mcpManager，仅提供 configEditor.entries()（id 为 include:mcp-agent-board，使用 fiber.state）
-  const dshConfigEditorCtx = {
-    get: (key) => (key === 'configEditor'
-      ? {
-          entries() {
-            return [
-              {
-                id: 'include:dsh-agent-board',
-                disabled: false,
-                options: { id: 'dsh-agent-board', name: 'dsh-agent-board' },
-                fiber: { state: 2, uid: 10 },
-              },
-              {
-                id: 'include:mcp-agent-board',
-                disabled: false,
-                options: {
-                  id: 'mcp-agent-board',
-                  name: '@deepseek-ai/dsh-mcp-client',
-                  config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
-                },
-                fiber: { state: 2, uid: 11 },
-                moduleNamespace: {
-                  connectionStatusOf: () => ({ current: () => ({ state: 'connected', toolCount: 25 }) }),
-                },
-              },
-            ];
-          },
-        }
-      : null),
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const dshTracker = createMcpStatusTracker(dshConfigEditorCtx, cfg);
-  dshTracker.start();
-  const dshStatus = dshTracker.getStatus();
-  assert.equal(dshStatus.registered, true);
-  assert.equal(dshStatus.state, 'connected');
-  assert.equal(dshStatus.mode, 'dsh-mcp-client');
-  assert.equal(dshStatus.url, 'http://127.0.0.1:18490/mcp');
-  assert.equal(dshStatus.error, null);
-
-  // 2b. configEditor 命中但 dsh-mcp-client 连接状态为 reconnecting / failed / disabled 时准确反映
-  const makeConnCtx = (connState, extraEntry = {}) => ({
-    get: (key) => (key === 'configEditor'
-      ? {
-          entries: () => [
-            {
-              id: 'include:mcp-agent-board',
-              disabled: false,
-              options: {
-                id: 'mcp-agent-board',
-                name: '@deepseek-ai/dsh-mcp-client',
-                config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
-              },
-              fiber: { state: 2, uid: 12 },
-              moduleNamespace: connState
-                ? { connectionStatusOf: () => ({ current: () => connState }) }
-                : undefined,
-              ...extraEntry,
-            },
-          ],
-        }
-      : null),
-    logger: { info() {}, warn() {}, error() {} },
+  // 1. 优先命中 ~/.agentboard/bin
+  const winHome = 'C:\\Users\\Demo';
+  const homeBinExe = 'C:\\Users\\Demo\\.agentboard\\bin\\agentboard.exe';
+  const pathBinExe = 'D:\\Tools\\agentboard.exe';
+  const existingFiles = new Set([homeBinExe, pathBinExe]);
+  const locatedHome = findAgentBoardBinary({
+    homeDir: winHome,
+    env: { PATH: 'D:\\Tools;C:\\Windows\\System32' },
+    platform: 'win32',
+    existsSync: (p) => existingFiles.has(p),
+    statSync: () => ({ isFile: () => true }),
   });
+  assert.equal(locatedHome, homeBinExe);
 
-  const reconnectingStatus = createMcpStatusTracker(
-    makeConnCtx({ state: 'reconnecting', attempt: 2, maxAttempts: 5, lastError: 'ECONNREFUSED' }),
-    cfg,
-  ).getStatus();
-  assert.equal(reconnectingStatus.registered, false);
-  assert.equal(reconnectingStatus.state, 'pending');
-  assert.match(reconnectingStatus.error || '', /ECONNREFUSED/);
+  // 2. ~/.agentboard/bin 不存在时回退到 PATH
+  existingFiles.delete(homeBinExe);
+  const locatedPath = findAgentBoardBinary({
+    homeDir: winHome,
+    env: { PATH: 'D:\\Tools;C:\\Windows\\System32' },
+    platform: 'win32',
+    existsSync: (p) => existingFiles.has(p),
+    statSync: () => ({ isFile: () => true }),
+  });
+  assert.equal(locatedPath, pathBinExe);
 
-  const connFailedStatus = createMcpStatusTracker(
-    makeConnCtx({ state: 'failed', reason: 'gave-up', lastError: 'HTTP 503' }),
-    cfg,
-  ).getStatus();
-  assert.equal(connFailedStatus.registered, false);
-  assert.equal(connFailedStatus.state, 'failed');
-  assert.match(connFailedStatus.error || '', /HTTP 503/);
-
-  const disabledStatus = createMcpStatusTracker(
-    makeConnCtx(null, { disabled: true }),
-    cfg,
-  ).getStatus();
-  assert.equal(disabledStatus.registered, false);
-  assert.equal(disabledStatus.state, 'unmounted');
-  assert.match(disabledStatus.error || '', /已被禁用/);
-
-  // 2c. 通过 DSH 官方 tools 服务（tools.get / tools.definitions）反查已注册的 MCP 工具
-  const toolsByGetCtx = {
-    get: (key) => (key === 'tools'
-      ? {
-          get: (name) => (name === 'mcp__agent-board__board_get_snapshot' ? { name } : undefined),
-          definitions: () => [],
-        }
-      : null),
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const toolsByGetStatus = createMcpStatusTracker(toolsByGetCtx, cfg).getStatus();
-  assert.equal(toolsByGetStatus.registered, true);
-  assert.equal(toolsByGetStatus.state, 'connected');
-  assert.equal(toolsByGetStatus.mode, 'dsh-mcp-client');
-
-  const toolsByDefsCtx = {
-    get: (key) => (key === 'tools'
-      ? {
-          get: () => undefined,
-          definitions: () => [{ name: 'mcp__agent-board__open_agent_board' }],
-        }
-      : null),
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const toolsByDefsStatus = createMcpStatusTracker(toolsByDefsCtx, cfg).getStatus();
-  assert.equal(toolsByDefsStatus.registered, true);
-  assert.equal(toolsByDefsStatus.state, 'connected');
-
-  // 2d. 兼容 Cordis loader.entries() 为生成器方法，以及旧版 loader.entries 为 Map
-  const activeLoaderMethodCtx = {
-    get: (key) => (key === 'loader'
-      ? {
-          *entries() {
-            yield {
-              id: 'include:mcp-agent-board',
-              disabled: false,
-              options: {
-                id: 'mcp-agent-board',
-                name: '@deepseek-ai/dsh-mcp-client',
-                config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
-              },
-              fiber: { state: 2, uid: 21 },
-            };
-          },
-        }
-      : null),
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const loaderMethodStatus = createMcpStatusTracker(activeLoaderMethodCtx, cfg).getStatus();
-  assert.equal(loaderMethodStatus.registered, true);
-  assert.equal(loaderMethodStatus.state, 'connected');
-
-  const activeCtx = {
-    get: (key) => (key === 'loader'
-      ? {
-          entries: new Map([
-            ['mcp-agent-board', {
-              id: 'mcp-agent-board',
-              options: {
-                name: '@deepseek-ai/dsh-mcp-client',
-                config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
-              },
-              fork: { status: 2, active: true },
-            }],
-          ]),
-        }
-      : null),
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const activeTracker = createMcpStatusTracker(activeCtx, cfg);
-  activeTracker.start();
-  const activeStatus = activeTracker.getStatus();
-  assert.equal(activeStatus.registered, true);
-  assert.equal(activeStatus.state, 'connected');
-  assert.equal(activeStatus.mode, 'dsh-mcp-client');
-  assert.equal(activeStatus.error, null);
-
-  // 3. dsh-mcp-client 启动失败时清晰暴露失败状态与原因
-  const failedCtx = {
-    root: {
-      registry: new Map([
-        [{}, {
-          children: [
-            {
-              id: 'mcp-agent-board',
-              config: { serverName: 'agent-board', url: 'http://127.0.0.1:18490/mcp' },
-              status: 3,
-              error: new Error('ECONNREFUSED'),
-            },
-          ],
-        }],
-      ]),
+  // 3. 缓存生效 + 显式 refresh 立即刷新状态 + stop 清理定时器
+  let probeCalls = 0;
+  let nowMs = 1_000;
+  let availableOnDisk = false;
+  const tracker = createCliStatusTracker(
+    { logger: { info() {}, warn() {}, error() {} } },
+    {},
+    {
+      homeDir: '/home/demo',
+      env: { PATH: '/usr/local/bin' },
+      platform: 'linux',
+      existsSync: (p) => availableOnDisk && p === '/home/demo/.agentboard/bin/agentboard',
+      statSync: () => ({ isFile: () => true }),
+      runVersionCommand: async () => {
+        probeCalls += 1;
+        return 'agentboard 0.9.5\n';
+      },
+      cacheTtlMs: 30_000,
+      refreshIntervalMs: 60_000,
+      now: () => nowMs,
     },
-    get: () => null,
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const failedTracker = createMcpStatusTracker(failedCtx, cfg);
-  const failedStatus = failedTracker.getStatus();
-  assert.equal(failedStatus.registered, false);
-  assert.equal(failedStatus.state, 'failed');
-  assert.match(failedStatus.error || '', /ECONNREFUSED/);
+  );
 
-  // 4. 仅在同步存在 mcpManager 时才回退注册并支持卸载清理
-  let unregistered = false;
-  const legacyCalls = [];
-  const legacyCtx = {
-    get: (key) => (key === 'mcpManager'
-      ? {
-          register(serverName, opts) {
-            legacyCalls.push({ serverName, opts });
-            return () => { unregistered = true; };
-          },
-        }
-      : null),
-    logger: { info() {}, warn() {}, error() {} },
-  };
-  const legacyTracker = createMcpStatusTracker(legacyCtx, cfg);
-  legacyTracker.start();
-  assert.equal(legacyCalls.length, 1);
-  assert.equal(legacyTracker.getStatus().registered, true);
-  assert.equal(legacyTracker.getStatus().mode, 'mcp-manager');
-  legacyTracker.stop();
-  assert.equal(unregistered, true);
+  const initial = await tracker.refresh();
+  assert.equal(initial.available, false);
+  assert.equal(initial.path, null);
+  assert.equal(initial.version, null);
+  assert.match(initial.error || '', /agentboard CLI/);
+  assert.equal(probeCalls, 0);
+
+  // 缓存未过期，重复 getStatus 不触发探测
+  tracker.start();
+  await new Promise((r) => setTimeout(r, 20));
+  const callsAfterStart = probeCalls;
+  nowMs += 5_000;
+  const cached = tracker.getStatus();
+  assert.equal(cached.available, false);
+  assert.equal(probeCalls, callsAfterStart);
+
+  // 模拟安装完成并调用显式 refresh()
+  availableOnDisk = true;
+  const refreshed = await tracker.refresh();
+  assert.equal(refreshed.available, true);
+  assert.equal(refreshed.path, '/home/demo/.agentboard/bin/agentboard');
+  assert.equal(refreshed.version, '0.9.5');
+  assert.equal(refreshed.error, null);
+  assert.equal(probeCalls, 1);
+
+  tracker.stop();
 });
 
-test('cordis.patch.yml 与 client.js: 声明 dsh-mcp-client 且 sidebar.panellist 仅注册纯 16px SVG 图标', () => {
+test('cordis.patch.yml 与 client.js: 仅保留 dsh-agent-board、移除 mcp-agent-board 且渲染 CLI 状态徽标与纯 SVG 图标', () => {
   const patchText = fs.readFileSync(path.join(PLUGIN_ROOT, 'cordis.patch.yml'), 'utf8');
-  assert.match(patchText, /id:\s*mcp-agent-board/);
-  assert.match(patchText, /name:\s*['"]@deepseek-ai\/dsh-mcp-client['"]/);
-  assert.match(patchText, /serverName:\s*agent-board/);
-  assert.match(patchText, /transport:\s*streamable-http/);
-  assert.match(patchText, /url:\s*['"]http:\/\/127\.0\.0\.1:18490\/mcp['"]/);
-  assert.match(patchText, /failOnStartupError:\s*false/);
+  assert.match(patchText, /id:\s*dsh-agent-board/);
+  assert.doesNotMatch(patchText, /mcp-agent-board/);
+  assert.doesNotMatch(patchText, /dsh-mcp-client/);
 
-  // 在隔离 VM 中加载 lib/client.js，校验 sidebar.panellist 契约（纯 SVG 图标、无嵌套 button、无重复文字）
+  // 在隔离 VM 中加载 lib/client.js，校验 sidebar.panellist 契约与 main 视图 CLI 状态徽标
   const clientCode = fs.readFileSync(path.join(PLUGIN_ROOT, 'lib', 'client.js'), 'utf8');
+  assert.match(clientCode, /CLI 已就绪/);
+  assert.match(clientCode, /CLI 未安装/);
+  assert.doesNotMatch(clientCode, /MCP 已挂载/);
+
   let loadedModule = null;
+  let stateSeq = 0;
+  const stateValues = [null, false, 0];
   const fakeReact = {
     createElement(type, props, ...children) {
       return { type, props: props || {}, children };
     },
     useCallback: (fn) => fn,
     useEffect: () => {},
-    useState: (init) => [init, () => {}],
+    useState: (init) => {
+      const idx = stateSeq++;
+      return [idx in stateValues ? stateValues[idx] : init, () => {}];
+    },
   };
 
   const sandbox = {
@@ -907,6 +788,21 @@ test('cordis.patch.yml 与 client.js: 声明 dsh-mcp-client 且 sidebar.panellis
   assert.equal(renderedIcon.props.height, 16);
   assert.equal(renderedIcon.props.stroke, 'currentColor');
   assert.ok(!JSON.stringify(renderedIcon).includes('AgentBoard'), '图标组件内部不得重复绘制 AgentBoard 文字');
+
+  const mainReg = registrations.find((r) => r.meta?.name === 'main');
+  assert.ok(mainReg, '应注册 main 插槽');
+
+  stateSeq = 0;
+  stateValues[0] = { registered: true, cliAvailable: true, cliVersion: '1.0.0', cliPath: '~/.agentboard/bin/agentboard' };
+  const readyTree = JSON.stringify(mainReg.Component());
+  assert.ok(readyTree.includes('CLI 已就绪'), 'cliAvailable=true 时应渲染 CLI 已就绪徽标');
+  assert.ok(readyTree.includes('"data-state":"ok"'), 'CLI 已就绪徽标应为绿色 ok 状态');
+
+  stateSeq = 0;
+  stateValues[0] = { registered: true, cliAvailable: false, cliError: 'not found' };
+  const missingTree = JSON.stringify(mainReg.Component());
+  assert.ok(missingTree.includes('CLI 未安装'), 'cliAvailable=false 时应渲染 CLI 未安装徽标');
+  assert.ok(missingTree.includes('"data-state":"warn"'), 'CLI 未安装徽标应为黄色 warn 状态');
 });
 
 test('dsh-bridge: 严格契约（prompt/list 强校验 signal.throwIfAborted 且无 controller.state）全链路正常', async () => {

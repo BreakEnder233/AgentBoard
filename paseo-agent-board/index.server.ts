@@ -2,7 +2,8 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   getBoardSnapshot,
   getTaskDetail,
-  injectAgentBoardMcp,
+  handleAgentPermissionBefore,
+  injectAgentBoardContext,
   queryBoardData,
   runBoardAction,
 } from "./server/board";
@@ -18,8 +19,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getTaskDetailRpc, getTaskDetail);
   server.handle(queryBoardDataRpc, queryBoardData);
   server.handle(runBoardActionRpc, runBoardAction);
-  const removeHook = server.addHook("agent.open.before", injectAgentBoardMcp);
+  const removeOpenHook = server.addHook("agent.open.before", injectAgentBoardContext);
+  const removePermissionHook = server.addHook("agent.permission.before", handleAgentPermissionBefore);
   return () => {
-    removeHook();
+    removeOpenHook();
+    removePermissionHook();
   };
 }

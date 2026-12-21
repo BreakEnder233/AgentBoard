@@ -82,30 +82,21 @@
         );
       }
 
-      function resolveMcpBadge(status) {
+      function resolveCliBadge(status) {
         if (status === null) return null;
-        if (status.mcpRegistered) {
-          const detail = status.mcpUrl ? `MCP 已挂载（${status.mcpUrl}）` : 'MCP 已挂载';
-          return { text: 'MCP 已挂载', state: 'ok', title: detail };
-        }
-        if (status.mcpState === 'pending') {
+        if (status.cliAvailable) {
+          const versionPart = status.cliVersion ? ` v${status.cliVersion}` : '';
+          const pathPart = status.cliPath ? `（${status.cliPath}）` : '';
           return {
-            text: 'MCP 启动中',
-            state: 'warn',
-            title: status.mcpError || 'MCP 客户端插件正在初始化',
-          };
-        }
-        if (status.mcpState === 'failed') {
-          return {
-            text: 'MCP 挂载失败',
-            state: 'err',
-            title: status.mcpError || 'MCP 客户端挂载失败',
+            text: 'CLI 已就绪',
+            state: 'ok',
+            title: `agentboard CLI${versionPart} 已就绪${pathPart}`,
           };
         }
         return {
-          text: 'MCP 未挂载',
+          text: 'CLI 未安装',
           state: 'warn',
-          title: status.mcpError || '未检测到 AgentBoard MCP 客户端挂载，请检查 cordis.patch.yml 及 MCP 服务状态',
+          title: status.cliError || '未在 PATH 或 ~/.agentboard/bin 中检测到 agentboard CLI，请运行 Install.ps1 或 HotUpdate.ps1 安装',
         };
       }
 
@@ -171,7 +162,7 @@
           : isConnected
             ? '桥接已连接'
             : '未连接 AgentBoard';
-        const mcpBadge = resolveMcpBadge(status);
+        const cliBadge = resolveCliBadge(status);
         const versionLabel = status?.pluginVersion
           ? `v${status.pluginVersion}${status?.pluginCodeHash ? ` #${status.pluginCodeHash}` : ''}`
           : null;
@@ -213,8 +204,8 @@
               typeof status?.modelCount === 'number'
                 ? h('span', { className: 'dab_badge' }, `模型 ${status.modelCount}`)
                 : null,
-              mcpBadge
-                ? h('span', { className: 'dab_badge', 'data-state': mcpBadge.state, title: mcpBadge.title }, mcpBadge.text)
+              cliBadge
+                ? h('span', { className: 'dab_badge', 'data-state': cliBadge.state, title: cliBadge.title }, cliBadge.text)
                 : null,
               !isConnected && status?.lastError
                 ? h('span', { className: 'dab_meta', title: status.lastError }, status.lastError)

@@ -11,9 +11,7 @@ export const BRIDGE_PREFIX = '/api/agent-board/bridge';
 export const UI_PROXY_PREFIX = '/api/agent-board/ui';
 export const STATUS_PATH = '/api/agent-board/status';
 export const RECONNECT_PATH = '/api/agent-board/reconnect';
-export const MCP_SERVER_NAME = 'agent-board';
-export const MCP_CLIENT_PLUGIN_ID = 'mcp-agent-board';
-export const MCP_CLIENT_PACKAGE_NAME = '@deepseek-ai/dsh-mcp-client';
+export const CLI_BIN_NAME = 'agentboard';
 
 export const DEFAULT_REGISTER_INTERVAL_MS = 30_000;
 export const DEFAULT_HTTP_TIMEOUT_MS = 8_000;
