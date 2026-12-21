@@ -21,8 +21,15 @@ public static class AdapterConsts
     public const string PASEO_PROFILE_LABEL_KEY = "agentboard_profile";
     public const string ENV_AGENTBOARD_REPO_ID = "AGENTBOARD_REPO_ID";
     public const string ENV_AGENTBOARD_TASK_ID = "AGENTBOARD_TASK_ID";
+    public const string ENV_AGENTBOARD_SESSION_ID = "AGENTBOARD_SESSION_ID";
+    public const string ENV_AGENTBOARD_ROLE = "AGENTBOARD_ROLE";
     public const string ENV_AGENTBOARD_TOOL_PROFILE = "AGENTBOARD_TOOL_PROFILE";
+    public const string ENV_AGENTBOARD_MCP_MODE = "AGENTBOARD_MCP_MODE";
     public const string TOOL_PROFILE_WORKER = "worker";
+    public const string TOOL_PROFILE_ORCHESTRATOR = "orchestrator";
+    public const string TOOL_PROFILE_OPS = "ops";
+    public const string ENV_ANTIGRAVITY_CONVERSATION_ID = "ANTIGRAVITY_CONVERSATION_ID";
+    public const string ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID = "ANTIGRAVITY_ROOT_CONVERSATION_ID";
     public const int PASEO_COMMAND_TIMEOUT_SECONDS = 30;
     public const int PASEO_DAEMON_PROBE_CACHE_SECONDS = 5;
     public const int PASEO_MODEL_CACHE_SECONDS = 60;

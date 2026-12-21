@@ -560,6 +560,14 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
             Assert.Contains("board_manage_repositories", errText, StringComparison.Ordinal);
         }
 
+        // 6b) X-AgentBoard-Root-Session 仅可用于反查 repoId，严禁用于隐式绑定写 taskId
+        McpJsonRpcHttpResult rootOnlyListRes = await dispatcher.HandleHttpJsonRpcAsync(
+            """{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"board_list_tasks","arguments":{}}}""",
+            sessionIdHeader: null,
+            new McpRequestContext(RootAdapterSessionId: "sess-repo-b-primary"),
+            CancellationToken.None);
+        Assert.Contains("MARKER_REPO_B", rootOnlyListRes.ResponseJson!, StringComparison.Ordinal);
+
         // 7) 未登记 cwd 下调用全局工具 board_manage_repositories(action="list") 仍正常可用，显式传 args.repoId 也正常可用
         string globalListText = await CallToolTextAsync(
             dispatcher,
@@ -664,6 +672,9 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
 
         Assert.True(verifiedSubmitProps);
         Assert.Equal(37, allModelVisible.Count);
+        Assert.Equal(27, McpToolCatalog.GetOrchestratorToolNames().Count);
+        Assert.Equal(2, McpToolCatalog.BuildUiOnlyToolDefinitions().Count);
+        Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
         Assert.True(eagerSchemaBytes <= 15000, $"Eager 20 工具 MCP schema 总体积 {eagerSchemaBytes} bytes 超过 15000 bytes 分层预算防线");
         Assert.True(modelVisibleSchemaBytes <= 24000, $"模型可见 37 工具 MCP schema 总体积 {modelVisibleSchemaBytes} bytes 超过 24000 bytes 分层预算防线");
         Assert.True(totalSchemaBytes <= 28000, $"全量 MCP schema 总体积 {totalSchemaBytes} bytes 超过 28000 bytes 预算防线");

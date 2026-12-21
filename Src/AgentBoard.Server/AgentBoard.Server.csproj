@@ -6,6 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\AgentBoard.Protocol\AgentBoard.Protocol.csproj" />
     <ProjectReference Include="..\AgentBoard.Core\AgentBoard.Core.csproj" />
     <ProjectReference Include="..\AgentBoard.Git\AgentBoard.Git.csproj" />
     <ProjectReference Include="..\AgentBoard.Adapters\AgentBoard.Adapters.csproj" />

@@ -1,6 +1,6 @@
-using System.Globalization;
 using System.Text;
 using AgentBoard.Server.Constants;
+using AgentBoard.Server.Endpoints;
 
 namespace AgentBoard.Server.Mcp;
 
@@ -70,51 +70,6 @@ public static class McpHttpEndpoints
 
     public static McpRequestContext ExtractRequestContext(HttpRequest request)
     {
-        string? repoId = FirstNonEmpty(
-            request.Query["repoId"].FirstOrDefault(),
-            request.Query["repo"].FirstOrDefault(),
-            request.Headers[McpSessionStore.REPO_HEADER_NAME].FirstOrDefault());
-
-        string? adapterSessionId = FirstNonEmpty(
-            request.Query["sessionId"].FirstOrDefault(),
-            request.Headers[McpSessionStore.ADAPTER_SESSION_HEADER_NAME].FirstOrDefault());
-
-        string? clientCwd = FirstNonEmpty(
-            request.Query["cwd"].FirstOrDefault(),
-            request.Headers[McpSessionStore.CWD_HEADER_NAME].FirstOrDefault());
-
-        string? toolProfile = FirstNonEmpty(
-            request.Query["profile"].FirstOrDefault(),
-            request.Headers[McpSessionStore.TOOL_PROFILE_HEADER_NAME].FirstOrDefault());
-
-        long? taskId = TryParsePositiveLong(request.Query["taskId"].FirstOrDefault())
-            ?? TryParsePositiveLong(request.Headers[McpSessionStore.TASK_HEADER_NAME].FirstOrDefault());
-
-        return new McpRequestContext(repoId, adapterSessionId, clientCwd, toolProfile, taskId);
-    }
-
-    private static long? TryParsePositiveLong(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return null;
-        }
-
-        return long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) && parsed > 0
-            ? parsed
-            : null;
-    }
-
-    private static string? FirstNonEmpty(params string?[] candidates)
-    {
-        foreach (string? value in candidates)
-        {
-            if (!string.IsNullOrWhiteSpace(value))
-            {
-                return value.Trim();
-            }
-        }
-
-        return null;
+        return BoardRequestContextResolver.ExtractRequestContext(request);
     }
 }

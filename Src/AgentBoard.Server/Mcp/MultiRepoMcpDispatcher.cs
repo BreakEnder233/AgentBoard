@@ -1,23 +1,93 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
+using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
 
 namespace AgentBoard.Server.Mcp;
 
+public enum ToolInvocationChannel
+{
+    Mcp,
+    McpAppUi,
+    Cli
+}
+
+public sealed record ToolInvocationContext(
+    ToolInvocationChannel Channel,
+    McpSessionState? Session = null,
+    McpRequestContext? RequestContext = null,
+    string? ExplicitRepoId = null,
+    long? ExplicitTaskId = null,
+    string? Role = null);
+
+public sealed record ToolInvocationResult(
+    bool Ok,
+    string ToolName,
+    object? Data,
+    string Text,
+    string? ResolvedRepoId,
+    long? BoundTaskId,
+    long ElapsedMs,
+    string? ErrorCode = null,
+    string? ErrorMessage = null,
+    object? ErrorDetails = null,
+    int SuggestedHttpStatusCode = StatusCodes.Status200OK)
+{
+    public object ToMcpProtocolResult()
+    {
+        if (Ok)
+        {
+            return new
+            {
+                content = new object[]
+                {
+                    new { type = "text", text = Text }
+                },
+                structuredContent = Data,
+                isError = false
+            };
+        }
+
+        if (ErrorDetails is not null)
+        {
+            return new
+            {
+                content = new object[]
+                {
+                    new { type = "text", text = Text }
+                },
+                structuredContent = ErrorDetails,
+                isError = true
+            };
+        }
+
+        return new
+        {
+            content = new object[]
+            {
+                new { type = "text", text = Text }
+            },
+            isError = true
+        };
+    }
+}
+
 /// <summary>
-/// 多仓库与无仓库模式兼容的顶层 MCP JSON-RPC 分发器：
+/// 多仓库与无仓库模式兼容的顶层 MCP JSON-RPC 与 CLI 统一分发器：
 /// 负责处理全局工具（仓库管理、用户配置、适配器、性能计划、空仓看板快照与 UI 资源），
 /// 并将单仓工单工具精准路由到目标仓库对应的 BoardMcpToolDispatcher。
 /// </summary>
 public sealed class MultiRepoMcpDispatcher
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = false,
@@ -32,6 +102,7 @@ public sealed class MultiRepoMcpDispatcher
     private readonly UpdateService? _updateService;
     private readonly ServerLifecycleService? _lifecycleService;
     private readonly ISessionHibernateCoordinator? _hibernateCoordinator;
+    private readonly McpExposureMode _defaultMcpMode;
     private readonly ILogger<MultiRepoMcpDispatcher> _logger;
 
     public MultiRepoMcpDispatcher(
@@ -41,7 +112,8 @@ public sealed class MultiRepoMcpDispatcher
         ServerLifecycleService? lifecycleService = null,
         SessionLocalWorkflowService? sessionLocalWorkflowService = null,
         McpSessionStore? sessionStore = null,
-        ISessionHibernateCoordinator? hibernateCoordinator = null)
+        ISessionHibernateCoordinator? hibernateCoordinator = null,
+        McpExposureMode defaultMcpMode = McpExposureMode.Full)
     {
         _repoManager = repoManager;
         _logger = logger;
@@ -49,6 +121,7 @@ public sealed class MultiRepoMcpDispatcher
         _lifecycleService = lifecycleService;
         _hibernateCoordinator = hibernateCoordinator ?? repoManager.HibernateCoordinator;
         _sessionStore = sessionStore ?? new McpSessionStore();
+        _defaultMcpMode = defaultMcpMode;
         _globalAdapterHandler = new BoardMcpAdapterHandler(
             repoManager.AdapterRegistry,
             modelCatalog: null,
@@ -63,6 +136,15 @@ public sealed class MultiRepoMcpDispatcher
     }
 
     public McpSessionStore SessionStore => _sessionStore;
+
+    public McpExposureMode DefaultMcpMode => _defaultMcpMode;
+
+    public McpExposureMode ResolveEffectiveMcpMode(McpSessionState? session, McpRequestContext? requestContext)
+    {
+        return requestContext?.ExposureMode
+            ?? session?.ExposureMode
+            ?? _defaultMcpMode;
+    }
 
     public bool CloseSession(string? sessionId) => _sessionStore.RemoveSession(sessionId);
 
@@ -159,6 +241,7 @@ public sealed class MultiRepoMcpDispatcher
         {
             bool supportsMcpAppUi = activeSession?.SupportsMcpAppUi == true;
             string? effectiveToolProfile = FirstNonEmpty(requestContext?.ToolProfile, activeSession?.ToolProfile);
+            McpExposureMode effectiveMcpMode = ResolveEffectiveMcpMode(activeSession, requestContext);
             object result = method switch
             {
                 "ping" => new { },
@@ -166,7 +249,8 @@ public sealed class MultiRepoMcpDispatcher
                 {
                     tools = McpToolCatalog.BuildToolDefinitions(
                         includeMcpAppOnlyApproval: supportsMcpAppUi,
-                        toolProfile: effectiveToolProfile)
+                        toolProfile: effectiveToolProfile,
+                        exposureMode: effectiveMcpMode)
                 },
                 "resources/list" => HandleResourcesList(),
                 "resources/read" => HandleResourcesRead(root),
@@ -224,19 +308,146 @@ public sealed class MultiRepoMcpDispatcher
             ? argsEl
             : default;
 
+        McpExposureMode effectiveMode = ResolveEffectiveMcpMode(session, requestContext);
+
+        // 极薄 UI-Only 代理通道：board_ui_call（在 UiOnly 与 Full 模式下均可用，供 McpAppUi 统一转发）。
+        if (string.Equals(toolName, McpToolCatalog.UI_CALL_TOOL_NAME, StringComparison.Ordinal))
+        {
+            // 安全门禁 ②：强验会话具备 MCP App UI 能力，严禁普通 AI 会话调用 UI 代理工具。
+            if (session?.SupportsMcpAppUi != true)
+            {
+                _logger.LogWarning(
+                    "UiCallAuditDenied channel=mcp tool=board_ui_call sessionId={SessionId} client={ClientName} reason=SupportsMcpAppUi_false",
+                    session?.SessionId ?? "<none>",
+                    session?.ClientName ?? "<unknown>");
+                string deniedMsg =
+                    "board_ui_call 仅限具备 MCP App UI 能力的宿主会话调用，禁止 AI 直接调用看板 UI 代理通道。";
+                return WrapStructuredToolError(
+                    CliErrorCodes.UI_CAPABILITY_REQUIRED,
+                    deniedMsg,
+                    new
+                    {
+                        code = CliErrorCodes.UI_CAPABILITY_REQUIRED,
+                        error = $"[{CliErrorCodes.UI_CAPABILITY_REQUIRED}] {deniedMsg}"
+                    });
+            }
+
+            string innerTool = (McpJsonArgReader.GetString(args, "tool") ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(innerTool))
+            {
+                string missingMsg = "board_ui_call 缺少必填参数 tool。";
+                return WrapStructuredToolError(
+                    CliErrorCodes.INVALID_ARGUMENTS,
+                    missingMsg,
+                    new { code = CliErrorCodes.INVALID_ARGUMENTS, error = missingMsg });
+            }
+
+            // 安全门禁 ①：40 工具静态白名单（拒绝递归 board_ui_call、拒绝未知/非 UI 工具）。
+            if (!McpToolCatalog.IsUiAllowedTool(innerTool))
+            {
+                _logger.LogWarning(
+                    "UiCallAuditDenied channel=mcp_app tool=board_ui_call innerTool={InnerTool} sessionId={SessionId} reason=NotInUiWhitelist",
+                    innerTool,
+                    session.SessionId);
+                string forbiddenMsg =
+                    $"board_ui_call 拒绝调用未授权工具 '{innerTool}'（仅放行 40 项看板 UI 静态白名单工具）。";
+                return WrapStructuredToolError(
+                    CliErrorCodes.UI_TOOL_FORBIDDEN,
+                    forbiddenMsg,
+                    new
+                    {
+                        code = CliErrorCodes.UI_TOOL_FORBIDDEN,
+                        tool = innerTool,
+                        error = $"[{CliErrorCodes.UI_TOOL_FORBIDDEN}] {forbiddenMsg}"
+                    });
+            }
+
+            JsonElement innerArgs = args.ValueKind == JsonValueKind.Object &&
+                args.TryGetProperty("args", out JsonElement innerArgsEl) &&
+                innerArgsEl.ValueKind == JsonValueKind.Object
+                    ? innerArgsEl
+                    : default;
+            string? outerRepoId = McpJsonArgReader.GetString(args, "repoId");
+
+            ToolInvocationResult uiResult = await InvokeToolAsync(
+                innerTool,
+                innerArgs,
+                new ToolInvocationContext(
+                    Channel: ToolInvocationChannel.McpAppUi,
+                    Session: session,
+                    RequestContext: requestContext,
+                    ExplicitRepoId: outerRepoId),
+                cancellationToken).ConfigureAwait(false);
+            return uiResult.ToMcpProtocolResult();
+        }
+
+        // 安全门禁 ④：UiOnly 模式下直调旧 board_* 工具一律拦截，引导改用 agentboard CLI。
+        if (effectiveMode == McpExposureMode.UiOnly &&
+            !string.Equals(toolName, McpToolCatalog.OPEN_BOARD_TOOL_NAME, StringComparison.Ordinal))
+        {
+            string uiOnlyMsg =
+                $"当前 MCP 端点运行在极薄 UI-Only 模式，禁止直调旧工具 '{toolName}'；请改用 `agentboard` CLI（例如 `agentboard help`）执行工单与仓库操作。";
+            return WrapStructuredToolError(
+                CliErrorCodes.MCP_UI_ONLY_MODE,
+                uiOnlyMsg,
+                new
+                {
+                    code = CliErrorCodes.MCP_UI_ONLY_MODE,
+                    tool = toolName,
+                    error = $"[{CliErrorCodes.MCP_UI_ONLY_MODE}] {uiOnlyMsg}"
+                });
+        }
+
+        ToolInvocationResult invocationResult = await InvokeToolAsync(
+            toolName,
+            args,
+            new ToolInvocationContext(
+                Channel: ToolInvocationChannel.Mcp,
+                Session: session,
+                RequestContext: requestContext),
+            cancellationToken).ConfigureAwait(false);
+        return invocationResult.ToMcpProtocolResult();
+    }
+
+    /// <summary>
+    /// 统一工具执行内核（SSOT）：供 /api/cli/invoke、/mcp (Full) 与 /mcp board_ui_call 共享全部路由、门禁与业务执行。
+    /// </summary>
+    public async Task<ToolInvocationResult> InvokeToolAsync(
+        string toolName,
+        JsonElement args,
+        ToolInvocationContext context,
+        CancellationToken cancellationToken)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        McpSessionState? session = context.Session;
+        McpRequestContext? requestContext = context.RequestContext;
+        string? explicitRepoId = context.ExplicitRepoId;
+        long? explicitTaskId = context.ExplicitTaskId;
+
+        using IDisposable? approvalScope = context.Channel == ToolInvocationChannel.Cli
+            ? TaskGovernanceService.BeginAgentApprovalSourceScope(ProtocolConsts.CHANNEL_APPROVAL_SOURCE_CLI)
+            : null;
+
         try
         {
             // 1. 仓库与用户配置管理工具（始终全局可用，包括无仓库模式与未登记工作区）。
             if (string.Equals(toolName, "board_manage_repositories", StringComparison.Ordinal))
             {
                 object payload = await HandleManageRepositoriesAsync(args, cancellationToken).ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                return BuildSuccess(toolName, payload, resolvedRepoId: _repoManager.GetActiveRepositoryId(), boundTaskId: null, sw);
             }
 
-            (string? softRepoSelector, _) = ResolveRepoRouting(args, session, requestContext, requireRegisteredWorkspaceCwd: false);
+            RepoRoutingResolution softRouting = BoardRequestContextResolver.ResolveRepoRouting(
+                _repoManager,
+                args,
+                session,
+                requestContext,
+                requireRegisteredWorkspaceCwd: false,
+                explicitRepoOverride: explicitRepoId);
+            string? softRepoSelector = softRouting.RepoSelector;
 
             // 2. 看板入口与快照（无仓库模式也必须正常返回；若显式指定了不存在的 repoId 则明确报错）。
-            if (string.Equals(toolName, "open_agent_board", StringComparison.Ordinal))
+            if (string.Equals(toolName, McpToolCatalog.OPEN_BOARD_TOOL_NAME, StringComparison.Ordinal))
             {
                 if (!string.IsNullOrWhiteSpace(softRepoSelector) && _repoManager.TryGetContext(softRepoSelector) is null)
                 {
@@ -245,7 +456,9 @@ public sealed class MultiRepoMcpDispatcher
 
                 object payload = _repoManager.BuildBoardPayload(filter: null, softRepoSelector);
                 string summaryText = BuildOpenBoardSummaryText(softRepoSelector);
-                return WrapToolSuccessWithText(payload, summaryText);
+                string? resolvedRepo = _repoManager.TryGetContext(softRepoSelector)?.Config.RepositoryId
+                    ?? _repoManager.GetActiveRepositoryId();
+                return BuildSuccessWithText(toolName, payload, summaryText, resolvedRepo, boundTaskId: null, sw);
             }
 
             if (string.Equals(toolName, "board_get_snapshot", StringComparison.Ordinal))
@@ -257,7 +470,9 @@ public sealed class MultiRepoMcpDispatcher
 
                 TaskFilterQuery filter = McpFilterArgParser.ParseOrDefault(args);
                 object payload = _repoManager.BuildBoardPayload(filter, softRepoSelector);
-                return WrapToolSuccess(payload);
+                string? resolvedRepo = _repoManager.TryGetContext(softRepoSelector)?.Config.RepositoryId
+                    ?? _repoManager.GetActiveRepositoryId();
+                return BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
             }
 
             // 3. 适配器管理与性能计划（无仓库模式下亦可全局操作）。
@@ -266,7 +481,7 @@ public sealed class MultiRepoMcpDispatcher
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(softRepoSelector);
                 BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
                 object payload = await handler.HandleManageAdapterAsync(args, cancellationToken).ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                return BuildSuccess(toolName, payload, ctx?.Config.RepositoryId, boundTaskId: null, sw);
             }
 
             if (string.Equals(toolName, "board_manage_antigravity", StringComparison.Ordinal))
@@ -274,25 +489,25 @@ public sealed class MultiRepoMcpDispatcher
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(softRepoSelector);
                 BoardMcpAdapterHandler handler = ctx?.AdapterHandler ?? _globalAdapterHandler;
                 object payload = await handler.HandleManageAntigravityAsync(args, cancellationToken).ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                return BuildSuccess(toolName, payload, ctx?.Config.RepositoryId, boundTaskId: null, sw);
             }
 
             if (string.Equals(toolName, "board_manage_performance_plans", StringComparison.Ordinal))
             {
                 object payload = await _globalPerformanceHandler.HandleManagePerformancePlansAsync(args, cancellationToken).ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                return BuildSuccess(toolName, payload, resolvedRepoId: null, boundTaskId: null, sw);
             }
 
             if (string.Equals(toolName, "board_manage_update", StringComparison.Ordinal))
             {
                 object payload = await HandleManageUpdateAsync(args, cancellationToken).ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                return BuildSuccess(toolName, payload, resolvedRepoId: null, boundTaskId: null, sw);
             }
 
             if (string.Equals(toolName, "board_manage_system", StringComparison.Ordinal))
             {
                 object payload = await HandleManageSystemAsync(args, cancellationToken).ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                return BuildSuccess(toolName, payload, resolvedRepoId: null, boundTaskId: null, sw);
             }
 
             if (string.Equals(toolName, "board_list_models", StringComparison.Ordinal))
@@ -301,17 +516,19 @@ public sealed class MultiRepoMcpDispatcher
                 string? modelsRepoSelector = softRepoSelector;
                 if (action is "save" or "delete")
                 {
-                    (string? strictModelsRepo, object? modelsRoutingError) = ResolveRepoRouting(
+                    RepoRoutingResolution strictModelsRouting = BoardRequestContextResolver.ResolveRepoRouting(
+                        _repoManager,
                         args,
                         session,
                         requestContext,
-                        requireRegisteredWorkspaceCwd: true);
-                    if (modelsRoutingError is not null)
+                        requireRegisteredWorkspaceCwd: true,
+                        explicitRepoOverride: explicitRepoId);
+                    if (strictModelsRouting.HasError)
                     {
-                        return modelsRoutingError;
+                        return BuildRoutingError(toolName, strictModelsRouting, sw);
                     }
 
-                    modelsRepoSelector = strictModelsRepo;
+                    modelsRepoSelector = strictModelsRouting.RepoSelector;
                 }
 
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(modelsRepoSelector);
@@ -331,7 +548,7 @@ public sealed class MultiRepoMcpDispatcher
                             models = allModels.TryGetValue(adapterName.Trim(), out var one) ? one : []
                         }
                         : new { modelsByAdapter = allModels };
-                    return WrapToolSuccess(payload);
+                    return BuildSuccess(toolName, payload, resolvedRepoId: null, boundTaskId: null, sw);
                 }
             }
 
@@ -340,7 +557,7 @@ public sealed class MultiRepoMcpDispatcher
                 BoardRepositoryContext? ctx = ResolveOptionalOrThrowIfExplicitMissing(softRepoSelector);
                 if (ctx is null)
                 {
-                    return WrapToolSuccess(HandleGlobalLogs(args));
+                    return BuildSuccess(toolName, HandleGlobalLogs(args), resolvedRepoId: null, boundTaskId: null, sw);
                 }
             }
 
@@ -350,23 +567,26 @@ public sealed class MultiRepoMcpDispatcher
                 string? wfRepoSelector = softRepoSelector;
                 if (RequiresRegisteredRepoForManageWorkflows(args))
                 {
-                    (string? strictWfRepo, object? wfRoutingError) = ResolveRepoRouting(
+                    RepoRoutingResolution strictWfRouting = BoardRequestContextResolver.ResolveRepoRouting(
+                        _repoManager,
                         args,
                         session,
                         requestContext,
-                        requireRegisteredWorkspaceCwd: true);
-                    if (wfRoutingError is not null)
+                        requireRegisteredWorkspaceCwd: true,
+                        explicitRepoOverride: explicitRepoId);
+                    if (strictWfRouting.HasError)
                     {
-                        return wfRoutingError;
+                        return BuildRoutingError(toolName, strictWfRouting, sw);
                     }
 
-                    wfRepoSelector = strictWfRepo;
+                    wfRepoSelector = strictWfRouting.RepoSelector;
                 }
 
                 object payload = await _workflowHandler
                     .HandleManageWorkflowsAsync(args, wfRepoSelector, cancellationToken)
                     .ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                string? resolvedRepo = _repoManager.TryGetContext(wfRepoSelector)?.Config.RepositoryId;
+                return BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
             }
 
             if (string.Equals(toolName, "board_workflow_run", StringComparison.Ordinal))
@@ -374,66 +594,172 @@ public sealed class MultiRepoMcpDispatcher
                 string? runRepoSelector = softRepoSelector;
                 if (RequiresRegisteredRepoForWorkflowRun(args))
                 {
-                    (string? strictRunRepo, object? runRoutingError) = ResolveRepoRouting(
+                    RepoRoutingResolution strictRunRouting = BoardRequestContextResolver.ResolveRepoRouting(
+                        _repoManager,
                         args,
                         session,
                         requestContext,
-                        requireRegisteredWorkspaceCwd: true);
-                    if (runRoutingError is not null)
+                        requireRegisteredWorkspaceCwd: true,
+                        explicitRepoOverride: explicitRepoId);
+                    if (strictRunRouting.HasError)
                     {
-                        return runRoutingError;
+                        return BuildRoutingError(toolName, strictRunRouting, sw);
                     }
 
-                    runRepoSelector = strictRunRepo;
+                    runRepoSelector = strictRunRouting.RepoSelector;
                 }
 
                 object payload = await _workflowHandler
                     .HandleWorkflowRunAsync(args, runRepoSelector, cancellationToken)
                     .ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                string? resolvedRepo = _repoManager.TryGetContext(runRepoSelector)?.Config.RepositoryId;
+                return BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
             }
 
-            if (string.Equals(toolName, "board_workflow_approval", StringComparison.Ordinal))
+            if (string.Equals(toolName, McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME, StringComparison.Ordinal))
             {
-                // 第二层强验：即便调用方绕过 tools/list 直接伪造 tools/call，也必须在会话级强验 SupportsMcpAppUi == true。
-                if (session?.SupportsMcpAppUi != true)
+                // 第二层强验：即便调用方绕过 tools/list 直接伪造调用，也必须在会话级强验 SupportsMcpAppUi == true 且禁止 CLI 通道。
+                if (context.Channel == ToolInvocationChannel.Cli || session?.SupportsMcpAppUi != true)
                 {
                     _logger.LogWarning(
-                        "WorkflowApprovalAuditDenied channel=mcp_app tool=board_workflow_approval sessionId={SessionId} client={ClientName} reason=SupportsMcpAppUi_false",
+                        "WorkflowApprovalAuditDenied channel={Channel} tool=board_workflow_approval sessionId={SessionId} client={ClientName} reason=SupportsMcpAppUi_false",
+                        context.Channel == ToolInvocationChannel.Cli ? "cli" : "mcp_app",
                         session?.SessionId ?? "<none>",
                         session?.ClientName ?? "<unknown>");
-                    return WrapToolError(
-                        "[APPROVAL_UI_CAPABILITY_REQUIRED] board_workflow_approval 仅限具备 MCP App UI 能力的宿主会话调用，禁止 AI 直接调用审批工具。");
+                    string deniedMsg =
+                        "[APPROVAL_UI_CAPABILITY_REQUIRED] board_workflow_approval 仅限具备 MCP App UI 能力的宿主会话调用，禁止 AI 直接调用审批工具。";
+                    return new ToolInvocationResult(
+                        Ok: false,
+                        ToolName: toolName,
+                        Data: null,
+                        Text: deniedMsg,
+                        ResolvedRepoId: null,
+                        BoundTaskId: null,
+                        ElapsedMs: sw.ElapsedMilliseconds,
+                        ErrorCode: CliErrorCodes.APPROVAL_UI_CAPABILITY_REQUIRED,
+                        ErrorMessage: deniedMsg,
+                        ErrorDetails: null,
+                        SuggestedHttpStatusCode: StatusCodes.Status403Forbidden);
                 }
 
                 object payload = await _workflowHandler
                     .HandleWorkflowApprovalAsync(args, softRepoSelector, session, cancellationToken)
                     .ConfigureAwait(false);
-                return WrapToolSuccess(payload);
+                string? resolvedRepo = _repoManager.TryGetContext(softRepoSelector)?.Config.RepositoryId;
+                return BuildSuccess(toolName, payload, resolvedRepo, boundTaskId: null, sw);
             }
 
             // 4. 其余仓库级工具：按严格确定性优先级路由；若显式传入了未登记的项目 cwd 则明确返回 UNREGISTERED_WORKSPACE_REPO，绝不静默漂移至当前激活仓库。
-            (string? strictRepoSelector, object? routingError) = ResolveRepoRouting(
+            RepoRoutingResolution strictRouting = BoardRequestContextResolver.ResolveRepoRouting(
+                _repoManager,
                 args,
                 session,
                 requestContext,
-                requireRegisteredWorkspaceCwd: true);
-            if (routingError is not null)
+                requireRegisteredWorkspaceCwd: true,
+                explicitRepoOverride: explicitRepoId);
+            if (strictRouting.HasError)
             {
-                return routingError;
+                return BuildRoutingError(toolName, strictRouting, sw);
             }
 
-            BoardRepositoryContext targetContext = _repoManager.ResolveRequiredContext(strictRepoSelector);
-            long? boundTaskId = ResolveBoundTaskId(args, targetContext, session, requestContext);
+            BoardRepositoryContext targetContext = _repoManager.ResolveRequiredContext(strictRouting.RepoSelector);
+            long? boundTaskId = BoardRequestContextResolver.ResolveBoundTaskId(
+                _repoManager,
+                args,
+                targetContext,
+                session,
+                requestContext,
+                explicitTaskIdOverride: explicitTaskId,
+                explicitRepoOverride: explicitRepoId);
             IRepoMcpToolExecutor executor = targetContext.McpDispatcher;
             McpToolExecutionResult execResult = await executor
                 .ExecuteToolAsync(toolName, args, new McpToolCallContext(boundTaskId), cancellationToken)
                 .ConfigureAwait(false);
-            return execResult.ToProtocolResult();
+            sw.Stop();
+
+            if (!execResult.IsError)
+            {
+                return new ToolInvocationResult(
+                    Ok: true,
+                    ToolName: toolName,
+                    Data: execResult.StructuredContent,
+                    Text: execResult.TextContent,
+                    ResolvedRepoId: targetContext.Config.RepositoryId,
+                    BoundTaskId: boundTaskId,
+                    ElapsedMs: sw.ElapsedMilliseconds);
+            }
+
+            (string errCode, int httpStatus) = ClassifyToolExecutionError(execResult);
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: execResult.TextContent,
+                ResolvedRepoId: targetContext.Config.RepositoryId,
+                BoundTaskId: boundTaskId,
+                ElapsedMs: sw.ElapsedMilliseconds,
+                ErrorCode: errCode,
+                ErrorMessage: execResult.TextContent,
+                ErrorDetails: execResult.StructuredContent,
+                SuggestedHttpStatusCode: httpStatus);
+        }
+        catch (WorkflowConflictException wex)
+        {
+            sw.Stop();
+            object conflictDetails = new
+            {
+                code = CliErrorCodes.WORKFLOW_CONFLICT,
+                error = wex.Message,
+                expectedSourceSha256 = wex.ExpectedSourceSha256,
+                actualSourceSha256 = wex.ActualSourceSha256
+            };
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: wex.Message,
+                ResolvedRepoId: null,
+                BoundTaskId: null,
+                ElapsedMs: sw.ElapsedMilliseconds,
+                ErrorCode: CliErrorCodes.WORKFLOW_CONFLICT,
+                ErrorMessage: wex.Message,
+                ErrorDetails: conflictDetails,
+                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
+        }
+        catch (GovernanceGateException gex)
+        {
+            sw.Stop();
+            string code = string.IsNullOrWhiteSpace(gex.Code) ? CliErrorCodes.GOVERNANCE_GATE : gex.Code;
+            object payload = gex.ToPayload();
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: JsonSerializer.Serialize(payload, JsonOptions),
+                ResolvedRepoId: null,
+                BoundTaskId: null,
+                ElapsedMs: sw.ElapsedMilliseconds,
+                ErrorCode: code,
+                ErrorMessage: gex.Message,
+                ErrorDetails: payload,
+                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
         }
         catch (Exception ex)
         {
-            return WrapToolError(ex.Message);
+            sw.Stop();
+            (string errCode, int httpStatus) = ClassifyException(ex);
+            return new ToolInvocationResult(
+                Ok: false,
+                ToolName: toolName,
+                Data: null,
+                Text: ex.Message,
+                ResolvedRepoId: null,
+                BoundTaskId: null,
+                ElapsedMs: sw.ElapsedMilliseconds,
+                ErrorCode: errCode,
+                ErrorMessage: ex.Message,
+                ErrorDetails: null,
+                SuggestedHttpStatusCode: httpStatus);
         }
     }
 
@@ -718,19 +1044,6 @@ public sealed class MultiRepoMcpDispatcher
         };
     }
 
-    private static string? ExtractRepoSelector(JsonElement args)
-    {
-        if (args.ValueKind != JsonValueKind.Object)
-        {
-            return null;
-        }
-
-        return McpJsonArgReader.GetString(args, "repoId")
-            ?? McpJsonArgReader.GetString(args, "repo")
-            ?? McpJsonArgReader.GetString(args, "repositoryPath")
-            ?? McpJsonArgReader.GetString(args, "worktreePath");
-    }
-
     private (object Result, McpSessionState Session) HandleInitialize(
         JsonElement root,
         McpRequestContext? requestContext)
@@ -755,7 +1068,9 @@ public sealed class MultiRepoMcpDispatcher
             boundAdapterSessionId: requestContext?.AdapterSessionId,
             clientCwd: requestContext?.ClientCwd,
             toolProfile: requestContext?.ToolProfile,
-            defaultTaskId: requestContext?.TaskId);
+            defaultTaskId: requestContext?.TaskId,
+            rootAdapterSessionId: requestContext?.RootAdapterSessionId,
+            exposureMode: requestContext?.ExposureMode);
 
         object result = new
         {
@@ -891,89 +1206,120 @@ public sealed class MultiRepoMcpDispatcher
         };
     }
 
-    private static object WrapToolSuccess(object payload)
+    private static ToolInvocationResult BuildSuccess(
+        string toolName,
+        object payload,
+        string? resolvedRepoId,
+        long? boundTaskId,
+        Stopwatch sw)
     {
-        string json = JsonSerializer.Serialize(payload, JsonOptions);
-        return WrapToolSuccessWithText(payload, json);
+        string text = JsonSerializer.Serialize(payload, JsonOptions);
+        return BuildSuccessWithText(toolName, payload, text, resolvedRepoId, boundTaskId, sw);
     }
 
-    private static object WrapToolSuccessWithText(object payload, string textContent)
+    private static ToolInvocationResult BuildSuccessWithText(
+        string toolName,
+        object payload,
+        string textContent,
+        string? resolvedRepoId,
+        long? boundTaskId,
+        Stopwatch sw)
     {
-        return new
+        sw.Stop();
+        return new ToolInvocationResult(
+            Ok: true,
+            ToolName: toolName,
+            Data: payload,
+            Text: textContent,
+            ResolvedRepoId: resolvedRepoId,
+            BoundTaskId: boundTaskId,
+            ElapsedMs: sw.ElapsedMilliseconds);
+    }
+
+    private static ToolInvocationResult BuildRoutingError(
+        string toolName,
+        RepoRoutingResolution routing,
+        Stopwatch sw)
+    {
+        sw.Stop();
+        string code = routing.ErrorCode ?? CliErrorCodes.UNREGISTERED_WORKSPACE_REPO;
+        string msg = routing.ErrorMessage ?? "未登记的工作区仓库。";
+        return new ToolInvocationResult(
+            Ok: false,
+            ToolName: toolName,
+            Data: null,
+            Text: $"[{code}] {msg}",
+            ResolvedRepoId: null,
+            BoundTaskId: null,
+            ElapsedMs: sw.ElapsedMilliseconds,
+            ErrorCode: code,
+            ErrorMessage: msg,
+            ErrorDetails: routing.ErrorPayload,
+            SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
+    }
+
+    private static (string Code, int HttpStatus) ClassifyException(Exception ex)
+    {
+        return ex switch
         {
-            content = new object[]
-            {
-                new { type = "text", text = textContent }
-            },
-            structuredContent = payload,
-            isError = false
+            KeyNotFoundException or NoActiveRepositoryException => (CliErrorCodes.NOT_FOUND, StatusCodes.Status404NotFound),
+            ArgumentException or FormatException or JsonException => (CliErrorCodes.INVALID_ARGUMENTS, StatusCodes.Status400BadRequest),
+            UnauthorizedAccessException => (CliErrorCodes.CLI_ROLE_FORBIDDEN, StatusCodes.Status403Forbidden),
+            InvalidOperationException => (CliErrorCodes.GOVERNANCE_GATE, StatusCodes.Status409Conflict),
+            _ => (CliErrorCodes.INTERNAL_ERROR, StatusCodes.Status500InternalServerError)
         };
     }
 
-    private (string? RepoSelector, object? RoutingError) ResolveRepoRouting(
-        JsonElement args,
-        McpSessionState? session,
-        McpRequestContext? requestContext,
-        bool requireRegisteredWorkspaceCwd)
+    private static (string Code, int HttpStatus) ClassifyToolExecutionError(McpToolExecutionResult execResult)
     {
-        // 1. 显式工具参数 repoId（最高优先级）。
-        string? explicitArgRepo = ExtractRepoSelector(args);
-        if (!string.IsNullOrWhiteSpace(explicitArgRepo))
+        if (execResult.StructuredContent is not null)
         {
-            return (explicitArgRepo, null);
-        }
-
-        // 2. 请求级 Query/Header 或会话级默认 repoId 绑定。
-        string? boundRepo = FirstNonEmpty(requestContext?.RepoId, session?.DefaultRepoId);
-        if (!string.IsNullOrWhiteSpace(boundRepo))
-        {
-            return (boundRepo, null);
-        }
-
-        // 3. 请求级 Query/Header 或会话级绑定的适配器会话 ID 反查仓库。
-        string? boundAdapterSessionId = FirstNonEmpty(requestContext?.AdapterSessionId, session?.BoundAdapterSessionId);
-        if (!string.IsNullOrWhiteSpace(boundAdapterSessionId))
-        {
-            string? repoBySession = _repoManager.TryResolveRepoIdBySessionId(boundAdapterSessionId);
-            if (!string.IsNullOrWhiteSpace(repoBySession))
+            try
             {
-                return (repoBySession, null);
+                JsonElement el = JsonSerializer.SerializeToElement(execResult.StructuredContent, JsonOptions);
+                if (el.ValueKind == JsonValueKind.Object &&
+                    el.TryGetProperty("code", out JsonElement codeEl) &&
+                    codeEl.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(codeEl.GetString()))
+                {
+                    return (codeEl.GetString()!, StatusCodes.Status409Conflict);
+                }
+            }
+            catch
+            {
+                // 忽略结构化错误码解析异常
             }
         }
 
-        // 4. 请求级 Query/Header 或会话级工作区 cwd 最长前缀反查仓库。
-        string? clientCwd = FirstNonEmpty(requestContext?.ClientCwd, session?.ClientCwd);
-        if (!string.IsNullOrWhiteSpace(clientCwd))
+        string text = execResult.TextContent ?? string.Empty;
+        if (text.Contains("找不到", StringComparison.Ordinal) ||
+            text.Contains("未找到", StringComparison.Ordinal) ||
+            text.Contains("未知工具", StringComparison.Ordinal))
         {
-            string? repoByCwd = _repoManager.TryResolveRepoIdByWorkspacePath(clientCwd);
-            if (!string.IsNullOrWhiteSpace(repoByCwd))
-            {
-                return (repoByCwd, null);
-            }
-
-            if (requireRegisteredWorkspaceCwd && !IsGenericNonProjectCwd(clientCwd, _repoManager.UserConfigStore.UserHomeDirectory))
-            {
-                string message =
-                    $"当前工作目录 '{clientCwd}' 未登记到 AgentBoard，已拦截防止误操作其他激活仓库。请显式传入 repoId，或先调用 board_manage_repositories(action=\"add\", path=\"{clientCwd}\") 登记该仓库。";
-                return (null, WrapStructuredToolError(
-                    McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE,
-                    message,
-                    new
-                    {
-                        code = McpSessionStore.UNREGISTERED_WORKSPACE_REPO_CODE,
-                        cwd = clientCwd,
-                        message,
-                        suggestedActions = new[]
-                        {
-                            $"board_manage_repositories(action=\"add\", path=\"{clientCwd}\")",
-                            "在工具参数中显式传入目标仓库 repoId"
-                        }
-                    }));
-            }
+            return (CliErrorCodes.NOT_FOUND, StatusCodes.Status404NotFound);
         }
 
-        // 5. 无任何有效绑定或项目 cwd 时回退到 ActiveRepositoryId（保持既有行为兼容）。
-        return (null, null);
+        if (text.Contains("仅看板 UI", StringComparison.Ordinal) ||
+            text.Contains("无权", StringComparison.Ordinal) ||
+            text.Contains("禁止", StringComparison.Ordinal))
+        {
+            return (CliErrorCodes.CLI_ROLE_FORBIDDEN, StatusCodes.Status403Forbidden);
+        }
+
+        if (text.Contains("缺少", StringComparison.Ordinal) ||
+            text.Contains("不能为空", StringComparison.Ordinal) ||
+            text.Contains("无效", StringComparison.Ordinal) ||
+            text.Contains("不支持的", StringComparison.Ordinal))
+        {
+            return (CliErrorCodes.INVALID_ARGUMENTS, StatusCodes.Status400BadRequest);
+        }
+
+        return (CliErrorCodes.GOVERNANCE_GATE, StatusCodes.Status409Conflict);
+    }
+
+    public static bool IsGenericNonProjectCwd(string? rawCwd, string? userHomeDirectory = null)
+    {
+        return BoardRequestContextResolver.IsGenericNonProjectCwd(rawCwd, userHomeDirectory);
     }
 
     private static bool RequiresRegisteredRepoForManageWorkflows(JsonElement args)
@@ -1007,7 +1353,6 @@ public sealed class MultiRepoMcpDispatcher
             return true;
         }
 
-        // analytics 省略 carrier 或传 "all"，以及 simulate 省略 carrier 时，若存在激活仓库都会默认绑定激活仓库，未登记 cwd 下必须拦截防跨仓漂移。
         if (action == "analytics" &&
             (string.IsNullOrWhiteSpace(carrier) || carrier == "all"))
         {
@@ -1053,150 +1398,6 @@ public sealed class MultiRepoMcpDispatcher
         return false;
     }
 
-    private long? ResolveBoundTaskId(
-        JsonElement args,
-        BoardRepositoryContext targetContext,
-        McpSessionState? session,
-        McpRequestContext? requestContext)
-    {
-        string targetRepoId = targetContext.Config.RepositoryId;
-        string? explicitArgRepo = ExtractRepoSelector(args);
-        string? boundAdapterSessionId = FirstNonEmpty(requestContext?.AdapterSessionId, session?.BoundAdapterSessionId);
-        string? clientCwd = FirstNonEmpty(requestContext?.ClientCwd, session?.ClientCwd);
-
-        string? ResolveRepoIdOrNull(string? repoSelector)
-        {
-            if (string.IsNullOrWhiteSpace(repoSelector))
-            {
-                return null;
-            }
-
-            return _repoManager.TryGetContext(repoSelector)?.Config.RepositoryId ?? repoSelector.Trim();
-        }
-
-        string? requestRepoId = ResolveRepoIdOrNull(requestContext?.RepoId);
-        string? sessionRepoId = ResolveRepoIdOrNull(session?.DefaultRepoId);
-        string? inferredRepoId = !string.IsNullOrWhiteSpace(boundAdapterSessionId)
-            ? _repoManager.TryResolveRepoIdBySessionId(boundAdapterSessionId)
-            : null;
-        if (string.IsNullOrWhiteSpace(inferredRepoId) && !string.IsNullOrWhiteSpace(clientCwd))
-        {
-            inferredRepoId = _repoManager.TryResolveRepoIdByWorkspacePath(clientCwd);
-        }
-
-        // 防跨仓串单：单次请求显式绑定 TaskId 仅当其归属仓库与 targetContext 一致（且显式 args.repoId 覆盖时必须有同仓归属确认）才可采用。
-        if (requestContext?.TaskId is > 0)
-        {
-            string? requestOwnerRepoId = FirstNonEmpty(requestRepoId, sessionRepoId, inferredRepoId);
-            if (!string.IsNullOrWhiteSpace(requestOwnerRepoId))
-            {
-                return string.Equals(requestOwnerRepoId, targetRepoId, StringComparison.OrdinalIgnoreCase)
-                    ? requestContext.TaskId.Value
-                    : null;
-            }
-
-            return string.IsNullOrWhiteSpace(explicitArgRepo) ? requestContext.TaskId.Value : null;
-        }
-
-        // 防跨仓串单：会话级 DefaultTaskId 仅当会话自身归属仓库（不可被单次跨仓 X-AgentBoard-Repo 或 args.repoId 伪装）与 targetContext 一致时才可采用。
-        if (session?.DefaultTaskId is > 0)
-        {
-            string? sessionOwnerRepoId = FirstNonEmpty(sessionRepoId, inferredRepoId);
-            if (!string.IsNullOrWhiteSpace(sessionOwnerRepoId))
-            {
-                return string.Equals(sessionOwnerRepoId, targetRepoId, StringComparison.OrdinalIgnoreCase)
-                    ? session.DefaultTaskId.Value
-                    : null;
-            }
-
-            return string.IsNullOrWhiteSpace(explicitArgRepo) && string.IsNullOrWhiteSpace(requestRepoId)
-                ? session.DefaultTaskId.Value
-                : null;
-        }
-
-        // Antigravity / DeepSeek 回退：仅在会话/cwd 未指向其他仓库时，在目标仓库内反查绑定任务。
-        string? effectiveOwnerRepoId = FirstNonEmpty(requestRepoId, sessionRepoId, inferredRepoId);
-        if (!string.IsNullOrWhiteSpace(effectiveOwnerRepoId) &&
-            !string.Equals(effectiveOwnerRepoId, targetRepoId, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        return targetContext.TryResolveTaskIdBySessionOrWorkspace(boundAdapterSessionId, clientCwd);
-    }
-
-    public static bool IsGenericNonProjectCwd(string? rawCwd, string? userHomeDirectory = null)
-    {
-        if (string.IsNullOrWhiteSpace(rawCwd))
-        {
-            return true;
-        }
-
-        string normalized;
-        try
-        {
-            string trimmed = rawCwd.Trim();
-            if (!Path.IsPathFullyQualified(trimmed) ||
-                trimmed.Contains("://", StringComparison.Ordinal))
-            {
-                return true;
-            }
-
-            normalized = UserBoardConfigStore.NormalizeRepositoryPath(trimmed);
-        }
-        catch
-        {
-            return true;
-        }
-
-        // 排除文件系统根目录（如 C:\、D:\、/）
-        string? pathRoot = Path.GetPathRoot(normalized);
-        if (!string.IsNullOrWhiteSpace(pathRoot) && UserBoardConfigStore.PathsEqual(normalized, pathRoot))
-        {
-            return true;
-        }
-
-        // 排除用户主目录、系统目录、常见 IDE/应用默认启动目录、服务端目录或临时目录根本身（不排除其下的具体项目子目录）
-        string?[] genericDirs =
-        [
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            Environment.GetEnvironmentVariable("HOME"),
-            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-            Environment.GetFolderPath(Environment.SpecialFolder.System),
-            Environment.GetFolderPath(Environment.SpecialFolder.SystemX86),
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-            AppContext.BaseDirectory,
-            userHomeDirectory,
-            Path.GetTempPath()
-        ];
-
-        foreach (string? dir in genericDirs)
-        {
-            if (string.IsNullOrWhiteSpace(dir))
-            {
-                continue;
-            }
-
-            try
-            {
-                string normalizedGeneric = UserBoardConfigStore.NormalizeRepositoryPath(dir);
-                if (UserBoardConfigStore.PathsEqual(normalized, normalizedGeneric))
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-                // 忽略异常环境路径
-            }
-        }
-
-        return false;
-    }
-
     private static string? FirstNonEmpty(params string?[] values)
     {
         foreach (string? value in values)
@@ -1219,18 +1420,6 @@ public sealed class MultiRepoMcpDispatcher
                 new { type = "text", text = $"[{code}] {errorMessage}" }
             },
             structuredContent = payload,
-            isError = true
-        };
-    }
-
-    private static object WrapToolError(string errorMessage)
-    {
-        return new
-        {
-            content = new object[]
-            {
-                new { type = "text", text = errorMessage }
-            },
             isError = true
         };
     }

@@ -254,6 +254,9 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.Equal(50, toolCount);
         Assert.Equal(37, modelVisibleSet.Count);
         Assert.Equal(20, eagerSet.Count);
+        Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], McpToolCatalog.GetUiOnlyEagerToolNames());
+        Assert.Equal(2, McpToolCatalog.BuildUiOnlyToolDefinitions().Count);
+        Assert.Equal(40, McpToolCatalog.UiAllowedToolNames.Count);
         Assert.True(
             eagerSchemaBytes <= McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES,
             $"Eager 20 个 MCP 工具 schema 总体积为 {eagerSchemaBytes} bytes，超过 {McpToolCatalog.MAX_EAGER_TOOLS_SCHEMA_BYTES} bytes 分层阈值。");

@@ -17,6 +17,58 @@ namespace AgentBoard.Core.Services;
 public sealed partial class TaskGovernanceService
 {
     public const string EVIDENCE_BACKED_TEST_REPAIR_APPROVAL_SOURCE = "policy:evidence_backed_test_repair";
+    public const string USER_UI_APPROVAL_SOURCE = "user:ui";
+    public const string AGENT_MCP_APPROVAL_SOURCE = "agent:mcp";
+    public const string AGENT_CLI_APPROVAL_SOURCE = "agent:cli";
+
+    private static readonly AsyncLocal<string?> AmbientAgentApprovalSource = new();
+
+    /// <summary>
+    /// 判断审批渠道是否属于人工 UI 渠道（严格白名单：仅 user:ui；agent:cli / agent:mcp / agent:parent_task:* 等一律归类为非人工通道）。
+    /// </summary>
+    public static bool IsHumanApprovalSource(string? approvalSource)
+    {
+        return string.Equals(approvalSource?.Trim(), USER_UI_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 在当前异步执行流内覆盖默认非人工 Agent 审批来源（例如 CLI 通道注入 agent:cli，同时保留 agent:parent_task:* 与 user:ui 不变）。
+    /// </summary>
+    public static IDisposable BeginAgentApprovalSourceScope(string? approvalSource)
+    {
+        string? previous = AmbientAgentApprovalSource.Value;
+        AmbientAgentApprovalSource.Value = string.IsNullOrWhiteSpace(approvalSource) ? null : approvalSource.Trim();
+        return new AmbientApprovalSourceScope(previous);
+    }
+
+    private static string ResolveEffectiveApprovalSource(string? approvalSource)
+    {
+        string trimmed = string.IsNullOrWhiteSpace(approvalSource) ? string.Empty : approvalSource.Trim();
+        string? ambient = AmbientAgentApprovalSource.Value;
+        if (!string.IsNullOrWhiteSpace(ambient) &&
+            string.Equals(trimmed, AGENT_MCP_APPROVAL_SOURCE, StringComparison.OrdinalIgnoreCase))
+        {
+            return ambient;
+        }
+
+        return trimmed;
+    }
+
+    private sealed class AmbientApprovalSourceScope(string? previous) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            AmbientAgentApprovalSource.Value = previous;
+        }
+    }
 
     [GeneratedRegex(@"^\[(?:P2|P3|Nit|Info|Minor)(?:[-:\s#\d][^\]]*)?\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NonBlockingFindingPrefixRegex();
@@ -363,6 +415,7 @@ public sealed partial class TaskGovernanceService
         string approvedBy,
         string approvalSource)
     {
+        string effectiveApprovalSource = ResolveEffectiveApprovalSource(approvalSource);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (resolvedScopes.Count > 0 || !string.IsNullOrWhiteSpace(approvalText))
         {
@@ -380,7 +433,7 @@ public sealed partial class TaskGovernanceService
                     AddedPaths = added.Count > 0 ? added : [.. cumulative],
                     CumulativePaths = cumulative,
                     ApprovedBy = approvedBy,
-                    ApprovalSource = approvalSource,
+                    ApprovalSource = effectiveApprovalSource,
                     ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? "方案批准开工" : approvalText.Trim(),
                     Reason = "方案获批开工固化范围",
                     Status = Enum_ScopeRevisionStatus.Approved,
@@ -667,7 +720,8 @@ public sealed partial class TaskGovernanceService
     {
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
-        bool isUserChannel = string.Equals(approvalSource, "user:ui", StringComparison.OrdinalIgnoreCase);
+        string effectiveApprovalSource = ResolveEffectiveApprovalSource(approvalSource);
+        bool isUserChannel = IsHumanApprovalSource(effectiveApprovalSource);
         if (!isUserChannel && !_config.AllowAgentSelfExpandScope)
         {
             if (callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
@@ -739,7 +793,7 @@ public sealed partial class TaskGovernanceService
                 targetPending.Revision = nextRev;
                 targetPending.CumulativePaths = cumulative;
                 targetPending.ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim();
-                targetPending.ApprovalSource = approvalSource;
+                targetPending.ApprovalSource = effectiveApprovalSource;
                 targetPending.ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? targetPending.Reason : approvalText.Trim();
                 if (!string.IsNullOrWhiteSpace(reason))
                 {
@@ -759,7 +813,7 @@ public sealed partial class TaskGovernanceService
                     AddedPaths = addedPaths.Count > 0 ? addedPaths : pathsToAdd,
                     CumulativePaths = cumulative,
                     ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? "user" : approvedBy.Trim(),
-                    ApprovalSource = approvalSource,
+                    ApprovalSource = effectiveApprovalSource,
                     ApprovalText = string.IsNullOrWhiteSpace(approvalText) ? (reason ?? "批准追加改动范围") : approvalText.Trim(),
                     Reason = reason ?? "显式追加改动范围",
                     Status = Enum_ScopeRevisionStatus.Approved,
@@ -800,7 +854,8 @@ public sealed partial class TaskGovernanceService
 
         BoardConfigHotReloader.TryRefreshMainConfigInPlace(_config);
 
-        bool isUserChannel = string.Equals(rejectionSource, "user:ui", StringComparison.OrdinalIgnoreCase);
+        string effectiveRejectionSource = ResolveEffectiveApprovalSource(rejectionSource);
+        bool isUserChannel = IsHumanApprovalSource(effectiveRejectionSource);
         if (!isUserChannel && !_config.AllowAgentSelfExpandScope && callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
         {
             throw new InvalidOperationException("仓库未允许施工会话自审自身范围申请（AllowAgentSelfExpandScope=false）。");
@@ -831,7 +886,7 @@ public sealed partial class TaskGovernanceService
             }
 
             found.ApprovedBy = string.IsNullOrWhiteSpace(rejectedBy) ? "user" : rejectedBy.Trim();
-            found.ApprovalSource = rejectionSource;
+            found.ApprovalSource = effectiveRejectionSource;
             found.ApprovalText = trimmedReason;
             found.Status = Enum_ScopeRevisionStatus.Rejected;
             _govRepository.UpdateScopeRevision(found);
@@ -2085,7 +2140,8 @@ public sealed partial class TaskGovernanceService
         TaskItem task = _taskRepository.GetTask(taskId)
             ?? throw new KeyNotFoundException($"找不到工单 #{taskId}。");
 
-        bool isUserChannel = string.Equals(approvalSource, "user:ui", StringComparison.OrdinalIgnoreCase);
+        string effectiveApprovalSource = ResolveEffectiveApprovalSource(approvalSource);
+        bool isUserChannel = IsHumanApprovalSource(effectiveApprovalSource);
         if (!isUserChannel)
         {
             if (callerFromTaskId.HasValue && callerFromTaskId.Value == taskId)
@@ -2101,15 +2157,21 @@ public sealed partial class TaskGovernanceService
             if (!hasParentAuth && !allowSelf)
             {
                 throw new InvalidOperationException(task.ParentTaskId.HasValue
-                    ? "未开启 AllowAgentSelfWaiver 时，通过 MCP 授予测试体量豁免必须由父单提供 fromTaskId（父工单编号），或经看板 UI 人工授权（user:ui）。"
-                    : "独立工单在未开启 AllowAgentSelfWaiver 时不支持 MCP 自批或代批豁免，请经看板 UI 人工授权（user:ui）。");
+                    ? "未开启 AllowAgentSelfWaiver 时，通过 MCP/CLI 授予测试体量豁免必须由父单提供 fromTaskId（父工单编号），或经看板 UI 人工授权（user:ui）。"
+                    : "独立工单在未开启 AllowAgentSelfWaiver 时不支持 MCP/CLI 自批或代批豁免，请经看板 UI 人工授权（user:ui）。");
             }
 
             if (allowUnbounded)
             {
-                throw new InvalidOperationException("仅看板 UI 人工渠道（user:ui）可授予无上限（allowUnbounded=true）豁免；Agent/MCP 渠道须指定具体数值上限。");
+                throw new InvalidOperationException("仅看板 UI 人工渠道（user:ui）可授予无上限（allowUnbounded=true）豁免；Agent/MCP/CLI 渠道须指定具体数值上限。");
             }
         }
+
+        string effectiveGrantedBy = isUserChannel
+            ? "user"
+            : (string.IsNullOrWhiteSpace(grantedBy)
+                ? (string.IsNullOrWhiteSpace(effectiveApprovalSource) ? AGENT_MCP_APPROVAL_SOURCE : effectiveApprovalSource)
+                : ResolveEffectiveApprovalSource(grantedBy));
 
         TaskScaleWaiver waiver = new()
         {
@@ -2120,7 +2182,7 @@ public sealed partial class TaskGovernanceService
             MaxTotalAddedTestFiles = maxTotalAddedTestFiles,
             AllowUnbounded = isUserChannel && allowUnbounded,
             Reason = reason.Trim(),
-            GrantedBy = isUserChannel ? "user" : (string.IsNullOrWhiteSpace(grantedBy) ? "agent:mcp" : grantedBy.Trim()),
+            GrantedBy = effectiveGrantedBy,
             GrantedAtUtc = DateTimeOffset.UtcNow
         };
         _taskRepository.ExecuteInTransaction(() =>
@@ -2130,7 +2192,7 @@ public sealed partial class TaskGovernanceService
                 task.Id,
                 Enum_EventKind.SystemNotice,
                 $"已登记测试规模阈值豁免 #{waiver.Id}（方法上限={(maxAddedTestMethods?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}，行数上限={(maxAddedTestLines?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}，文件上限={(maxTotalAddedTestFiles?.ToString() ?? (waiver.AllowUnbounded ? "不限" : "沿用默认"))}）：{waiver.Reason}",
-                $"WaiverId={waiver.Id}; GrantedBy={waiver.GrantedBy}; Source={approvalSource}");
+                $"WaiverId={waiver.Id}; GrantedBy={waiver.GrantedBy}; Source={effectiveApprovalSource}");
         });
         _notifier.NotifyChanged($"task_governance:{taskId}");
         return waiver;

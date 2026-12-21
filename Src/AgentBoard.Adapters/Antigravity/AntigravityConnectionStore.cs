@@ -17,6 +17,8 @@ public sealed class AntigravityConnectionStore
     private readonly string? _persistenceFilePath;
     private AntigravityConnectionInfo _current;
     private List<AdapterModelOption> _syncedModels = [];
+    private string _lastKnownProjectId = string.Empty;
+    private string _lastKnownEnvironmentId = string.Empty;
 
     public AntigravityConnectionStore()
         : this(null)
@@ -30,7 +32,30 @@ public sealed class AntigravityConnectionStore
             : Path.GetFullPath(persistenceFilePath);
 
         _current = CreateInitialInfo();
+        RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
         LoadPersistedIfNeeded();
+    }
+
+    public string LastKnownProjectId
+    {
+        get
+        {
+            lock (_syncRoot)
+            {
+                return _lastKnownProjectId;
+            }
+        }
+    }
+
+    public string LastKnownEnvironmentId
+    {
+        get
+        {
+            lock (_syncRoot)
+            {
+                return _lastKnownEnvironmentId;
+            }
+        }
     }
 
     public AntigravityConnectionInfo GetSnapshot()
@@ -56,7 +81,7 @@ public sealed class AntigravityConnectionStore
         }
     }
 
-    public void Update(
+    public bool Update(
         string lsAddress,
         string csrfToken,
         string? projectId,
@@ -73,20 +98,18 @@ public sealed class AntigravityConnectionStore
             throw new ArgumentException("Antigravity CSRF 令牌不能为空。", nameof(csrfToken));
         }
 
+        string normalizedAddress = NormalizeLsAddress(lsAddress);
+        string normalizedToken = csrfToken.Trim();
+
         lock (_syncRoot)
         {
-            _current = new AntigravityConnectionInfo
-            {
-                LsAddress = NormalizeLsAddress(lsAddress),
-                CsrfToken = csrfToken.Trim(),
-                ProjectId = string.IsNullOrWhiteSpace(projectId) ? _current.ProjectId : projectId.Trim(),
-                EnvironmentId = string.IsNullOrWhiteSpace(environmentId) ? _current.EnvironmentId : environmentId.Trim(),
-                UpdatedAtUtc = DateTimeOffset.UtcNow
-            };
+            string nextProjectId = FirstNonEmpty(projectId, _current.ProjectId, _lastKnownProjectId);
+            string nextEnvironmentId = FirstNonEmpty(environmentId, _current.EnvironmentId, _lastKnownEnvironmentId);
 
+            List<AdapterModelOption>? nextModels = null;
             if (syncedModels is not null && syncedModels.Count > 0)
             {
-                _syncedModels = syncedModels
+                nextModels = syncedModels
                     .Where(m => !string.IsNullOrWhiteSpace(m.ModelId))
                     .Select((m, idx) => new AdapterModelOption
                     {
@@ -101,7 +124,35 @@ public sealed class AntigravityConnectionStore
                     .ToList();
             }
 
+            bool connectionUnchanged =
+                string.Equals(_current.LsAddress, normalizedAddress, StringComparison.Ordinal) &&
+                string.Equals(_current.CsrfToken, normalizedToken, StringComparison.Ordinal) &&
+                string.Equals(_current.ProjectId ?? string.Empty, nextProjectId, StringComparison.Ordinal) &&
+                string.Equals(_current.EnvironmentId ?? string.Empty, nextEnvironmentId, StringComparison.Ordinal);
+
+            bool modelsUnchanged = nextModels is null || AreModelsEqual(_syncedModels, nextModels);
+            if (connectionUnchanged && modelsUnchanged)
+            {
+                return false;
+            }
+
+            _current = new AntigravityConnectionInfo
+            {
+                LsAddress = normalizedAddress,
+                CsrfToken = normalizedToken,
+                ProjectId = nextProjectId,
+                EnvironmentId = nextEnvironmentId,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+            RecordLastKnownLocked(nextProjectId, nextEnvironmentId);
+
+            if (nextModels is not null)
+            {
+                _syncedModels = nextModels;
+            }
+
             SavePersistedLocked();
+            return true;
         }
     }
 
@@ -113,6 +164,7 @@ public sealed class AntigravityConnectionStore
             if (envInfo.IsConfigured)
             {
                 _current = envInfo;
+                RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
                 SavePersistedLocked();
                 return true;
             }
@@ -121,10 +173,20 @@ public sealed class AntigravityConnectionStore
         }
     }
 
-    public void Clear(bool deletePersistedFile = true)
+    public void Clear(bool deletePersistedFile = true, bool preserveLastKnownProject = true)
     {
         lock (_syncRoot)
         {
+            if (preserveLastKnownProject)
+            {
+                RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
+            }
+            else
+            {
+                _lastKnownProjectId = string.Empty;
+                _lastKnownEnvironmentId = string.Empty;
+            }
+
             _current = new AntigravityConnectionInfo
             {
                 LsAddress = string.Empty,
@@ -147,6 +209,54 @@ public sealed class AntigravityConnectionStore
                 }
             }
         }
+    }
+
+    private void RecordLastKnownLocked(string? projectId, string? environmentId)
+    {
+        if (!string.IsNullOrWhiteSpace(projectId))
+        {
+            _lastKnownProjectId = projectId.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(environmentId))
+        {
+            _lastKnownEnvironmentId = environmentId.Trim();
+        }
+    }
+
+    private static string FirstNonEmpty(params string?[] candidates)
+    {
+        foreach (string? value in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static bool AreModelsEqual(List<AdapterModelOption> current, List<AdapterModelOption> candidate)
+    {
+        if (current.Count != candidate.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < current.Count; i++)
+        {
+            AdapterModelOption a = current[i];
+            AdapterModelOption b = candidate[i];
+            if (!string.Equals(a.ModelId, b.ModelId, StringComparison.Ordinal) ||
+                !string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal) ||
+                !string.Equals(a.Description, b.Description, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static AntigravityConnectionInfo CreateInitialInfo()
@@ -207,6 +317,7 @@ public sealed class AntigravityConnectionStore
                 EnvironmentId = persisted.EnvironmentId?.Trim() ?? string.Empty,
                 UpdatedAtUtc = persisted.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : persisted.UpdatedAtUtc
             };
+            RecordLastKnownLocked(_current.ProjectId, _current.EnvironmentId);
 
             if (persisted.SyncedModels is { Count: > 0 })
             {

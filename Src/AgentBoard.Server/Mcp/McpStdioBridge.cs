@@ -7,6 +7,7 @@ using System.Text.Json;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Paseo;
 using AgentBoard.Core.Enums;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Services;
 
@@ -44,6 +45,7 @@ public sealed class McpBridgeSessionState
     public string? ExplicitRepoIdOverride { get; init; }
     public string? ExplicitTaskIdOverride { get; init; }
     public string? ExplicitToolProfileOverride { get; init; }
+    public string? ExplicitMcpModeOverride { get; init; }
     public string? FallbackCwdOverride { get; init; }
     public TimeSpan RootsRequestTimeout { get; init; } = DefaultRootsRequestTimeout;
 
@@ -172,6 +174,14 @@ public sealed class McpBridgeSessionState
         return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
     }
 
+    public string? GetEffectiveMcpMode()
+    {
+        string? raw = !string.IsNullOrWhiteSpace(ExplicitMcpModeOverride)
+            ? ExplicitMcpModeOverride
+            : Environment.GetEnvironmentVariable(ProtocolConsts.ENV_MCP_MODE);
+        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+    }
+
     public string? GetEffectiveCwd()
     {
         string? resolved = ResolvedRootCwd;
@@ -209,7 +219,8 @@ public static class McpStdioBridge
         bool autoStartServer,
         string? autoStartRepoPath,
         CancellationToken cancellationToken,
-        string? userHomePath = null)
+        string? userHomePath = null,
+        string? mcpMode = null)
     {
         string normalizedBaseUrl = serverBaseUrl.TrimEnd('/');
         using SocketsHttpHandler handler = new()
@@ -221,7 +232,10 @@ public static class McpStdioBridge
 
         using SemaphoreSlim stdoutLock = new(1, 1);
         using SemaphoreSlim startupLock = new(1, 1);
-        McpBridgeSessionState sessionState = new();
+        McpBridgeSessionState sessionState = new()
+        {
+            ExplicitMcpModeOverride = string.IsNullOrWhiteSpace(mcpMode) ? null : mcpMode.Trim()
+        };
         int handshakeState = 0; // 0=未握手, 1=已完成
 
         if (autoStartServer)
@@ -649,6 +663,7 @@ public static class McpStdioBridge
         string? repoId = sessionState?.GetEffectiveRepoId();
         long? taskId = sessionState?.GetEffectiveTaskId();
         string? toolProfile = sessionState?.GetEffectiveToolProfile();
+        string? mcpMode = sessionState?.GetEffectiveMcpMode();
         string? effectiveCwd = sessionState?.GetEffectiveCwd();
 
         List<string> queryParts = [];
@@ -665,6 +680,11 @@ public static class McpStdioBridge
         if (!string.IsNullOrWhiteSpace(toolProfile))
         {
             queryParts.Add($"profile={Uri.EscapeDataString(toolProfile)}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(mcpMode))
+        {
+            queryParts.Add($"{ProtocolConsts.QUERY_MCP_MODE}={Uri.EscapeDataString(mcpMode)}");
         }
 
         if (!string.IsNullOrWhiteSpace(effectiveCwd))
@@ -702,6 +722,11 @@ public static class McpStdioBridge
         if (!string.IsNullOrWhiteSpace(toolProfile) && IsSafeAsciiHeaderValue(toolProfile))
         {
             req.Headers.TryAddWithoutValidation(McpSessionStore.TOOL_PROFILE_HEADER_NAME, toolProfile);
+        }
+
+        if (!string.IsNullOrWhiteSpace(mcpMode) && IsSafeAsciiHeaderValue(mcpMode))
+        {
+            req.Headers.TryAddWithoutValidation(McpSessionStore.MCP_MODE_HEADER_NAME, mcpMode);
         }
 
         if (!string.IsNullOrWhiteSpace(effectiveCwd) && IsSafeAsciiHeaderValue(effectiveCwd))
@@ -1218,11 +1243,28 @@ public static class McpStdioBridge
         }
     }
 
-    private static async Task<bool> TrySyncAntigravityHandshakeAsync(
+    public static bool ShouldSkipAntigravityAutoHandshake(
+        string? paseoAgentId = null,
+        string? paseoWorkspaceId = null)
+    {
+        string? effectiveAgentId = paseoAgentId ?? Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_AGENT_ID);
+        string? effectiveWorkspaceId = paseoWorkspaceId ?? Environment.GetEnvironmentVariable(AdapterConsts.ENV_PASEO_WORKSPACE_ID);
+        return !string.IsNullOrWhiteSpace(effectiveAgentId) || !string.IsNullOrWhiteSpace(effectiveWorkspaceId);
+    }
+
+    public static async Task<bool> TrySyncAntigravityHandshakeAsync(
         HttpClient httpClient,
         string serverBaseUrl,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? paseoAgentIdOverride = null,
+        string? paseoWorkspaceIdOverride = null)
     {
+        // 防劫持守卫：运行在 Paseo 子会话（PASEO_AGENT_ID / PASEO_WORKSPACE_ID 非空）时禁止自动上报覆盖全局 Antigravity 连接。
+        if (ShouldSkipAntigravityAutoHandshake(paseoAgentIdOverride, paseoWorkspaceIdOverride))
+        {
+            return true;
+        }
+
         string? lsAddress = Environment.GetEnvironmentVariable(AdapterConsts.ENV_ANTIGRAVITY_LS_ADDRESS);
         string? csrfToken = Environment.GetEnvironmentVariable(AdapterConsts.ENV_ANTIGRAVITY_CSRF_TOKEN);
         string? projectId = Environment.GetEnvironmentVariable(AdapterConsts.ENV_ANTIGRAVITY_PROJECT_ID);

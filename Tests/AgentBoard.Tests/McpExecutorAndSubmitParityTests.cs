@@ -99,6 +99,18 @@ public sealed class McpExecutorAndSubmitParityTests : IDisposable
         string? directListResp = await ctx.McpDispatcher.HandleJsonRpcAsync(listReq, CancellationToken.None);
         Assert.Equal(directListResp, multiListResp);
 
+        // 2b) InvokeToolAsync (Channel=Cli) 经统一分发内核返回一致数据与元信息
+        using JsonDocument listArgsDoc = JsonDocument.Parse("""{"activeOnly":true}""");
+        ToolInvocationResult cliResult = await multiMcp.InvokeToolAsync(
+            "board_list_tasks",
+            listArgsDoc.RootElement,
+            new ToolInvocationContext(ToolInvocationChannel.Cli, ExplicitRepoId: repo.Id),
+            CancellationToken.None);
+        Assert.True(cliResult.Ok);
+        Assert.Equal(repo.Id, cliResult.ResolvedRepoId);
+        using JsonDocument cliListDoc = JsonDocument.Parse(cliResult.Text);
+        Assert.Equal("直连执行器校验任务", cliListDoc.RootElement.GetProperty("tasks")[0].GetProperty("title").GetString());
+
         // 3) 死路由 board_update_task_batch 已被删除，两条路径均返回一致错误且不含 structuredContent
         string deadBatchReq = BuildToolCallJsonRpc(3, "board_update_task_batch", new
         {

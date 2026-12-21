@@ -300,6 +300,8 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("expectedSourceSha256", appJs);
         Assert.Contains("wf-canvas-world", appJs);
         Assert.Contains("tagDefaultWorkflowId", indexHtml);
+        Assert.Contains("board_ui_call", mcpAppHtml);
+        Assert.Contains("actualSourceSha256", mcpAppHtml);
         Assert.Contains("board_workflow_approval", mcpAppHtml);
         Assert.Contains("wfApprovalNote", mcpAppHtml);
         Assert.Contains("workflowRunStatusByTaskId", mcpAppHtml);

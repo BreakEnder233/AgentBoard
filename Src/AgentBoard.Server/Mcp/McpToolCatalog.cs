@@ -2,9 +2,16 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBoard.Adapters.Constants;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 
 namespace AgentBoard.Server.Mcp;
+
+public enum McpExposureMode
+{
+    UiOnly,
+    Full
+}
 
 public sealed class McpToolSpec
 {
@@ -31,12 +38,91 @@ public sealed record McpTieredSchemaBudgetSnapshot(
 
 public static class McpToolCatalog
 {
+    public const string OPEN_BOARD_TOOL_NAME = "open_agent_board";
+    public const string UI_CALL_TOOL_NAME = "board_ui_call";
     public const string WORKFLOW_APPROVAL_TOOL_NAME = "board_workflow_approval";
 
     public const int MAX_SINGLE_TOOL_SCHEMA_BYTES = 2_200;
     public const int MAX_EAGER_TOOLS_SCHEMA_BYTES = 15_000;
     public const int MAX_MODEL_VISIBLE_TOOLS_SCHEMA_BYTES = 24_000;
     public const int MAX_TOTAL_TOOLS_SCHEMA_BYTES = 28_000;
+
+    /// <summary>
+    /// Worker 角色在 board_manage_governance 下允许执行的 4 个治理动作（只读/自查/申请扩范围/记录评审）。
+    /// </summary>
+    public static IReadOnlySet<string> WorkerAllowedGovernanceActions { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "get",
+        "check_scope",
+        "request_expand",
+        "record_review"
+    };
+
+    /// <summary>
+    /// board_ui_call 静态 40 工具白名单（精确覆盖 McpAppUi 前端调用集合；显式排除 board_ui_call 防递归、排除 open_agent_board 与纯 AI 工具）。
+    /// </summary>
+    public static IReadOnlySet<string> UiAllowedToolNames { get; } = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "board_approve_plan",
+        "board_archive_task",
+        "board_attach_session",
+        "board_cancel_task",
+        "board_complete_task",
+        "board_create_task",
+        "board_fast_forward_main",
+        "board_force_wake",
+        "board_get_logs",
+        "board_get_snapshot",
+        "board_get_task",
+        "board_get_test_queue",
+        "board_get_timeline",
+        "board_inspect_task_commits",
+        "board_list_messages",
+        "board_list_models",
+        "board_list_tasks",
+        "board_manage_adapter",
+        "board_manage_antigravity",
+        "board_manage_attachments",
+        "board_manage_governance",
+        "board_manage_performance_plans",
+        "board_manage_repositories",
+        "board_manage_schedules",
+        "board_manage_system",
+        "board_manage_tags",
+        "board_manage_update",
+        "board_manage_workflows",
+        "board_manage_worktrees",
+        "board_publish_task",
+        "board_requeue_task",
+        "board_retry_task",
+        "board_send_message",
+        "board_start_task_now",
+        "board_submit_for_merge",
+        "board_switch_to_new_session",
+        "board_update_runtime",
+        "board_update_task",
+        "board_workflow_approval",
+        "board_workflow_run"
+    };
+
+    private static readonly HashSet<string> OrchestratorAdditionalTools = new(StringComparer.Ordinal)
+    {
+        "board_list_tasks",
+        "board_create_task",
+        "board_create_task_batch",
+        "board_attach_session",
+        "board_update_task",
+        "board_bind_wait_session",
+        "board_switch_to_new_session",
+        "board_publish_task",
+        "board_cancel_task",
+        "board_submit_plan",
+        "board_start_implementation",
+        "board_archive_task",
+        "board_inspect_task_commits",
+        "board_manage_workflows",
+        "board_search_knowledge"
+    };
 
     private static readonly HashSet<string> GlobalOnlyTools = new(StringComparer.Ordinal)
     {
@@ -94,20 +180,58 @@ public static class McpToolCatalog
         public required IReadOnlyList<object> FullDefinitions { get; init; }
         public required IReadOnlyList<object> WithoutApprovalDefinitions { get; init; }
         public required IReadOnlyList<object> WorkerDefinitions { get; init; }
+        public required IReadOnlyList<object> UiOnlyDefinitions { get; init; }
+        public required IReadOnlyList<string> UiOnlyEagerToolNames { get; init; }
         public required IReadOnlyList<string> ModelVisibleToolNames { get; init; }
+        public required IReadOnlySet<string> ModelVisibleToolNameSet { get; init; }
+        public required IReadOnlySet<string> AppOnlyToolNameSet { get; init; }
         public required IReadOnlyList<string> EagerModelVisibleToolNames { get; init; }
         public required IReadOnlyList<string> WorkerProfileToolNames { get; init; }
+        public required IReadOnlySet<string> WorkerProfileToolNameSet { get; init; }
+        public required IReadOnlyList<string> OrchestratorToolNames { get; init; }
+        public required IReadOnlySet<string> OrchestratorToolNameSet { get; init; }
         public required IReadOnlyList<object> ResourceDefinitions { get; init; }
         public required McpTieredSchemaBudgetSnapshot BudgetSnapshot { get; init; }
     }
 
     private static readonly Lazy<CatalogCache> Cache = new(BuildCatalogCache, LazyThreadSafetyMode.ExecutionAndPublication);
 
+    public static bool TryParseExposureMode(string? raw, out McpExposureMode mode)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            mode = default;
+            return false;
+        }
+
+        string normalized = raw.Trim().ToLowerInvariant();
+        if (normalized is ProtocolConsts.MCP_MODE_UI_ONLY or "ui_only" or "uionly")
+        {
+            mode = McpExposureMode.UiOnly;
+            return true;
+        }
+
+        if (normalized is ProtocolConsts.MCP_MODE_FULL or "all" or "legacy")
+        {
+            mode = McpExposureMode.Full;
+            return true;
+        }
+
+        mode = default;
+        return false;
+    }
+
     public static IReadOnlyList<object> BuildToolDefinitions(
         bool includeMcpAppOnlyApproval = true,
-        string? toolProfile = null)
+        string? toolProfile = null,
+        McpExposureMode exposureMode = McpExposureMode.Full)
     {
         CatalogCache cache = Cache.Value;
+        if (exposureMode == McpExposureMode.UiOnly)
+        {
+            return cache.UiOnlyDefinitions;
+        }
+
         if (string.Equals(toolProfile?.Trim(), AdapterConsts.TOOL_PROFILE_WORKER, StringComparison.OrdinalIgnoreCase))
         {
             return cache.WorkerDefinitions;
@@ -117,6 +241,16 @@ public static class McpToolCatalog
             ? cache.FullDefinitions
             : cache.WithoutApprovalDefinitions;
     }
+
+    /// <summary>
+    /// 返回极薄 UI-Only MCP 壳的 2 工具声明（open_agent_board + board_ui_call，总 Schema 约 344 B）。
+    /// </summary>
+    public static IReadOnlyList<object> BuildUiOnlyToolDefinitions() => Cache.Value.UiOnlyDefinitions;
+
+    /// <summary>
+    /// 返回极薄 UI-Only 模式下供 Antigravity mcp_config.json 直载的 Eager 工具列表（仅 open_agent_board）。
+    /// </summary>
+    public static IReadOnlyList<string> GetUiOnlyEagerToolNames() => Cache.Value.UiOnlyEagerToolNames;
 
     /// <summary>
     /// 返回所有对 AI 模型可见（非 app-only）的 MCP 工具名称列表。
@@ -130,9 +264,29 @@ public static class McpToolCatalog
     public static IReadOnlyList<string> GetEagerModelVisibleToolNames() => Cache.Value.EagerModelVisibleToolNames;
 
     /// <summary>
-    /// 返回纯施工/复审子会话（toolProfile="worker"）暴露的精简核心工具名称列表（~12 个）。
+    /// 返回纯施工/复审子会话（toolProfile="worker"）暴露的精简核心工具名称列表（12 个）。
     /// </summary>
     public static IReadOnlyList<string> GetWorkerProfileToolNames() => Cache.Value.WorkerProfileToolNames;
+
+    /// <summary>
+    /// 返回统筹/编排角色（role="orchestrator"）允许调用的 27 个工具名称列表（Worker 12 + Orchestrator 15）。
+    /// </summary>
+    public static IReadOnlyList<string> GetOrchestratorToolNames() => Cache.Value.OrchestratorToolNames;
+
+    public static bool IsModelVisibleTool(string? toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && Cache.Value.ModelVisibleToolNameSet.Contains(toolName.Trim());
+
+    public static bool IsAppOnlyTool(string? toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && Cache.Value.AppOnlyToolNameSet.Contains(toolName.Trim());
+
+    public static bool IsWorkerTool(string? toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && Cache.Value.WorkerProfileToolNameSet.Contains(toolName.Trim());
+
+    public static bool IsOrchestratorTool(string? toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && Cache.Value.OrchestratorToolNameSet.Contains(toolName.Trim());
+
+    public static bool IsUiAllowedTool(string? toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && UiAllowedToolNames.Contains(toolName.Trim());
 
     /// <summary>
     /// 返回预构建的强类型工具元数据列表（只读缓存）。
@@ -154,8 +308,14 @@ public static class McpToolCatalog
         List<object> withoutApprovalDefs = new(rawTools.Count);
         List<object> workerDefs = new(WorkerProfileTools.Count);
         List<string> modelVisibleNames = new(rawTools.Count);
+        HashSet<string> modelVisibleNameSet = new(StringComparer.Ordinal);
+        HashSet<string> appOnlyNameSet = new(StringComparer.Ordinal);
         List<string> eagerNames = new(EagerModelVisibleTools.Count);
         List<string> workerNames = new(WorkerProfileTools.Count);
+        HashSet<string> workerNameSet = new(StringComparer.Ordinal);
+        List<string> orchestratorNames = new(WorkerProfileTools.Count + OrchestratorAdditionalTools.Count);
+        HashSet<string> orchestratorNameSet = new(StringComparer.Ordinal);
+        object? openBoardDef = null;
 
         int maxSingleBytes = 0;
         string largestToolName = string.Empty;
@@ -214,6 +374,11 @@ public static class McpToolCatalog
             object boxedDef = frozenDef;
             fullDefs.Add(boxedDef);
 
+            if (string.Equals(name, OPEN_BOARD_TOOL_NAME, StringComparison.Ordinal))
+            {
+                openBoardDef = boxedDef;
+            }
+
             if (!string.Equals(name, WORKFLOW_APPROVAL_TOOL_NAME, StringComparison.Ordinal))
             {
                 withoutApprovalDefs.Add(boxedDef);
@@ -223,15 +388,24 @@ public static class McpToolCatalog
             {
                 workerDefs.Add(boxedDef);
                 workerNames.Add(name);
+                workerNameSet.Add(name);
+            }
+
+            if (!isAppOnly && (isWorker || OrchestratorAdditionalTools.Contains(name)))
+            {
+                orchestratorNames.Add(name);
+                orchestratorNameSet.Add(name);
             }
 
             if (isAppOnly)
             {
                 appOnlyCount++;
+                appOnlyNameSet.Add(name);
             }
             else
             {
                 modelVisibleNames.Add(name);
+                modelVisibleNameSet.Add(name);
                 modelVisibleBytes += schemaBytes;
                 if (isEager)
                 {
@@ -266,15 +440,50 @@ public static class McpToolCatalog
             })
         ];
 
+        JsonElement uiCallDef = JsonSerializer.SerializeToElement(new
+        {
+            name = UI_CALL_TOOL_NAME,
+            description = "看板UI代理调用",
+            inputSchema = new
+            {
+                type = "object",
+                required = new[] { "tool" },
+                properties = new
+                {
+                    tool = new { type = "string" },
+                    args = new { type = "object" },
+                    repoId = new { type = "string" }
+                }
+            },
+            _meta = new Dictionary<string, object>
+            {
+                ["ui"] = new Dictionary<string, object>
+                {
+                    ["visibility"] = new[] { "app" }
+                }
+            }
+        });
+
+        IReadOnlyList<object> uiOnlyDefs = openBoardDef is not null
+            ? [openBoardDef, uiCallDef]
+            : throw new InvalidOperationException("缺少 open_agent_board 工具定义。");
+
         return new CatalogCache
         {
             AllSpecs = specs.AsReadOnly(),
             FullDefinitions = fullDefs.AsReadOnly(),
             WithoutApprovalDefinitions = withoutApprovalDefs.AsReadOnly(),
             WorkerDefinitions = workerDefs.AsReadOnly(),
+            UiOnlyDefinitions = uiOnlyDefs,
+            UiOnlyEagerToolNames = [OPEN_BOARD_TOOL_NAME],
             ModelVisibleToolNames = modelVisibleNames.AsReadOnly(),
+            ModelVisibleToolNameSet = modelVisibleNameSet,
+            AppOnlyToolNameSet = appOnlyNameSet,
             EagerModelVisibleToolNames = eagerNames.AsReadOnly(),
             WorkerProfileToolNames = workerNames.AsReadOnly(),
+            WorkerProfileToolNameSet = workerNameSet,
+            OrchestratorToolNames = orchestratorNames.AsReadOnly(),
+            OrchestratorToolNameSet = orchestratorNameSet,
             ResourceDefinitions = resources,
             BudgetSnapshot = new McpTieredSchemaBudgetSnapshot(
                 TotalToolCount: specs.Count,
@@ -290,7 +499,7 @@ public static class McpToolCatalog
         };
     }
 
-    internal static int MeasureToolSchemaBytes(string name, string description, JsonElement inputSchema)
+    public static int MeasureToolSchemaBytes(string name, string description, JsonElement inputSchema)
     {
         string serialized = JsonSerializer.Serialize(new
         {

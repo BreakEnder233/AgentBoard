@@ -49,7 +49,12 @@ if (args.Contains("--restart-server", StringComparer.OrdinalIgnoreCase))
 if (args.Contains("--print-eager-mcp-tools", StringComparer.OrdinalIgnoreCase) ||
     args.Contains("--print-mcp-tools", StringComparer.OrdinalIgnoreCase))
 {
-    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(McpToolCatalog.GetEagerModelVisibleToolNames()));
+    string? printMcpModeRaw = ReadArgValue(args, "--mcp-mode");
+    IReadOnlyList<string> toolsToPrint = McpToolCatalog.TryParseExposureMode(printMcpModeRaw, out McpExposureMode parsedPrintMode) &&
+        parsedPrintMode == McpExposureMode.UiOnly
+            ? McpToolCatalog.GetUiOnlyEagerToolNames()
+            : McpToolCatalog.GetEagerModelVisibleToolNames();
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(toolsToPrint));
     Environment.Exit(0);
     return;
 }
@@ -67,13 +72,14 @@ if (args.Contains("--mcp-stdio", StringComparer.OrdinalIgnoreCase))
     bool autoStart = args.Contains("--auto-start", StringComparer.OrdinalIgnoreCase);
     string? autoStartRepo = ReadArgValue(args, "--repo");
     string? mcpUserHome = ReadArgValue(args, "--user-home");
+    string? stdioMcpMode = ReadArgValue(args, "--mcp-mode");
     using CancellationTokenSource cts = new();
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         cts.Cancel();
     };
-    int exitCode = await McpStdioBridge.RunAsync(serverUrl, autoStart, autoStartRepo, cts.Token, mcpUserHome).ConfigureAwait(false);
+    int exitCode = await McpStdioBridge.RunAsync(serverUrl, autoStart, autoStartRepo, cts.Token, mcpUserHome, stdioMcpMode).ConfigureAwait(false);
     Environment.Exit(exitCode);
     return;
 }
@@ -398,7 +404,16 @@ builder.Services.AddSingleton<BoardMcpWorkflowHandler>(sp => new BoardMcpWorkflo
     logger: sp.GetRequiredService<ILogger<BoardMcpWorkflowHandler>>()));
 builder.Services.AddSingleton<UpdateService>();
 builder.Services.AddSingleton<ServerLifecycleService>();
-builder.Services.AddSingleton<MultiRepoMcpDispatcher>();
+McpExposureMode defaultServerMcpMode = ResolveServerDefaultMcpMode(args);
+builder.Services.AddSingleton(sp => new MultiRepoMcpDispatcher(
+    sp.GetRequiredService<BoardRepositoryManager>(),
+    sp.GetRequiredService<ILogger<MultiRepoMcpDispatcher>>(),
+    sp.GetRequiredService<UpdateService>(),
+    sp.GetRequiredService<ServerLifecycleService>(),
+    sp.GetRequiredService<SessionLocalWorkflowService>(),
+    sessionStore: null,
+    hibernateCoordinator: sp.GetRequiredService<ISessionHibernateCoordinator>(),
+    defaultMcpMode: defaultServerMcpMode));
 builder.Services.AddHostedService(sp => sp.GetRequiredService<BoardRepositoryManager>());
 builder.Services.AddHostedService<PerformancePlanBackgroundService>();
 
@@ -426,6 +441,7 @@ app.MapLogApi();
 app.MapUpdateApi();
 app.MapSystemApi();
 app.MapWorkflowApi();
+app.MapCliApi();
 app.MapMcpEndpoints();
 
 // 恢复已持久化的远程插件桥接适配器（初始 IsAvailable=false，由后台异步探活确认可用后再放行派发）。
@@ -457,6 +473,23 @@ app.Logger.LogInformation(
     globalLogStore.LogsRootPath);
 
 app.Run();
+
+static McpExposureMode ResolveServerDefaultMcpMode(string[] cliArgs)
+{
+    string? explicitMode = ReadArgValue(cliArgs, "--mcp-mode");
+    if (McpToolCatalog.TryParseExposureMode(explicitMode, out McpExposureMode parsedCliMode))
+    {
+        return parsedCliMode;
+    }
+
+    string? envMode = Environment.GetEnvironmentVariable(AgentBoard.Protocol.ProtocolConsts.ENV_MCP_MODE);
+    if (McpToolCatalog.TryParseExposureMode(envMode, out McpExposureMode parsedEnvMode))
+    {
+        return parsedEnvMode;
+    }
+
+    return McpExposureMode.UiOnly;
+}
 
 static string ResolveCliServerUrl(string[] cliArgs)
 {

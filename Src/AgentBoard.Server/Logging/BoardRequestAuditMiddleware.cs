@@ -23,8 +23,7 @@ public sealed class BoardRequestAuditMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         string path = context.Request.Path.Value ?? string.Empty;
-        bool isEventStream = path.EndsWith("/events", StringComparison.OrdinalIgnoreCase) ||
-                             path.StartsWith("/mcp", StringComparison.OrdinalIgnoreCase);
+        bool isSlowExempt = IsSlowRequestExemptPath(path);
         Stopwatch sw = Stopwatch.StartNew();
 
         try
@@ -51,7 +50,7 @@ public sealed class BoardRequestAuditMiddleware
                     statusCode,
                     sw.ElapsedMilliseconds);
             }
-            else if (!isEventStream && sw.ElapsedMilliseconds >= SLOW_REQUEST_THRESHOLD_MS)
+            else if (!isSlowExempt && sw.ElapsedMilliseconds >= SLOW_REQUEST_THRESHOLD_MS)
             {
                 _logger.LogWarning(
                     "HTTP 慢请求：{Method} {Path} 返回 {StatusCode}（耗时 {ElapsedMs}ms）",
@@ -76,5 +75,31 @@ public sealed class BoardRequestAuditMiddleware
                 sw.ElapsedMilliseconds);
             throw;
         }
+    }
+
+    public static bool IsSlowRequestExemptPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        if (path.EndsWith("/events", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/mcp", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // 豁免 /wait* 长轮询等待端点（如 /api/tests/{runId}/wait、/api/tasks/{id}/wait-merge 等），同时保留 /api/cli/invoke 的慢请求与错误审计。
+        foreach (string segment in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment.Equals("wait", StringComparison.OrdinalIgnoreCase) ||
+                segment.StartsWith("wait-", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

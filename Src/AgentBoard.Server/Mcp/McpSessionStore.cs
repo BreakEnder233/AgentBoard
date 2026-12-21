@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using AgentBoard.Protocol;
 
 namespace AgentBoard.Server.Mcp;
 
@@ -15,14 +16,19 @@ public sealed record McpSessionState(
     string? BoundAdapterSessionId = null,
     string? ClientCwd = null,
     string? ToolProfile = null,
-    long? DefaultTaskId = null);
+    long? DefaultTaskId = null,
+    string? RootAdapterSessionId = null,
+    McpExposureMode? ExposureMode = null);
 
 public sealed record McpRequestContext(
     string? RepoId = null,
     string? AdapterSessionId = null,
     string? ClientCwd = null,
     string? ToolProfile = null,
-    long? TaskId = null);
+    long? TaskId = null,
+    string? RootAdapterSessionId = null,
+    string? Role = null,
+    McpExposureMode? ExposureMode = null);
 
 public sealed record McpJsonRpcHttpResult(
     int StatusCode,
@@ -37,14 +43,17 @@ public sealed record McpJsonRpcHttpResult(
 /// </summary>
 public sealed class McpSessionStore
 {
-    public const string SESSION_HEADER_NAME = "Mcp-Session-Id";
-    public const string REPO_HEADER_NAME = "X-AgentBoard-Repo";
-    public const string TASK_HEADER_NAME = "X-AgentBoard-Task";
-    public const string ADAPTER_SESSION_HEADER_NAME = "X-AgentBoard-Session";
-    public const string CWD_HEADER_NAME = "X-AgentBoard-Cwd";
-    public const string TOOL_PROFILE_HEADER_NAME = "X-AgentBoard-Tool-Profile";
-    public const string SESSION_EXPIRED_CODE = "SESSION_EXPIRED";
-    public const string UNREGISTERED_WORKSPACE_REPO_CODE = "UNREGISTERED_WORKSPACE_REPO";
+    public const string SESSION_HEADER_NAME = ProtocolConsts.HEADER_MCP_SESSION;
+    public const string REPO_HEADER_NAME = ProtocolConsts.HEADER_REPO;
+    public const string TASK_HEADER_NAME = ProtocolConsts.HEADER_TASK;
+    public const string ADAPTER_SESSION_HEADER_NAME = ProtocolConsts.HEADER_SESSION;
+    public const string ROOT_SESSION_HEADER_NAME = ProtocolConsts.HEADER_ROOT_SESSION;
+    public const string CWD_HEADER_NAME = ProtocolConsts.HEADER_CWD;
+    public const string ROLE_HEADER_NAME = ProtocolConsts.HEADER_ROLE;
+    public const string TOOL_PROFILE_HEADER_NAME = ProtocolConsts.HEADER_TOOL_PROFILE;
+    public const string MCP_MODE_HEADER_NAME = ProtocolConsts.HEADER_MCP_MODE;
+    public const string SESSION_EXPIRED_CODE = CliErrorCodes.SESSION_EXPIRED;
+    public const string UNREGISTERED_WORKSPACE_REPO_CODE = CliErrorCodes.UNREGISTERED_WORKSPACE_REPO;
     public static readonly TimeSpan DefaultSlidingExpiration = TimeSpan.FromHours(24);
 
     private readonly ConcurrentDictionary<string, McpSessionEntry> _sessions = new(StringComparer.Ordinal);
@@ -84,7 +93,9 @@ public sealed class McpSessionStore
         string? boundAdapterSessionId = null,
         string? clientCwd = null,
         string? toolProfile = null,
-        long? defaultTaskId = null)
+        long? defaultTaskId = null,
+        string? rootAdapterSessionId = null,
+        McpExposureMode? exposureMode = null)
     {
         DateTimeOffset now = _clock();
         PruneExpired(now);
@@ -103,7 +114,9 @@ public sealed class McpSessionStore
             string.IsNullOrWhiteSpace(boundAdapterSessionId) ? null : boundAdapterSessionId.Trim(),
             string.IsNullOrWhiteSpace(clientCwd) ? null : clientCwd.Trim(),
             string.IsNullOrWhiteSpace(toolProfile) ? null : toolProfile.Trim(),
-            normalizedTaskId);
+            normalizedTaskId,
+            string.IsNullOrWhiteSpace(rootAdapterSessionId) ? null : rootAdapterSessionId.Trim(),
+            exposureMode);
 
         _sessions[sessionId] = entry;
         return entry.ToSnapshot();
@@ -288,6 +301,8 @@ public sealed class McpSessionStore
         private readonly string? _clientCwd;
         private readonly string? _toolProfile;
         private readonly long? _defaultTaskId;
+        private readonly string? _rootAdapterSessionId;
+        private readonly McpExposureMode? _exposureMode;
         private DateTimeOffset _lastAccessedAtUtc;
 
         public McpSessionEntry(
@@ -302,7 +317,9 @@ public sealed class McpSessionStore
             string? boundAdapterSessionId,
             string? clientCwd,
             string? toolProfile,
-            long? defaultTaskId)
+            long? defaultTaskId,
+            string? rootAdapterSessionId,
+            McpExposureMode? exposureMode)
         {
             _sessionId = sessionId;
             _supportsMcpAppUi = supportsMcpAppUi;
@@ -316,6 +333,8 @@ public sealed class McpSessionStore
             _clientCwd = clientCwd;
             _toolProfile = toolProfile;
             _defaultTaskId = defaultTaskId;
+            _rootAdapterSessionId = rootAdapterSessionId;
+            _exposureMode = exposureMode;
         }
 
         public bool IsExpired(DateTimeOffset now, TimeSpan slidingExpiration)
@@ -349,7 +368,9 @@ public sealed class McpSessionStore
                     _boundAdapterSessionId,
                     _clientCwd,
                     _toolProfile,
-                    _defaultTaskId);
+                    _defaultTaskId,
+                    _rootAdapterSessionId,
+                    _exposureMode);
                 return true;
             }
         }
@@ -370,7 +391,9 @@ public sealed class McpSessionStore
                     _boundAdapterSessionId,
                     _clientCwd,
                     _toolProfile,
-                    _defaultTaskId);
+                    _defaultTaskId,
+                    _rootAdapterSessionId,
+                    _exposureMode);
             }
         }
     }

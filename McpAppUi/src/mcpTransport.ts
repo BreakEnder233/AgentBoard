@@ -70,30 +70,74 @@ interface ToolResultLike {
   isError?: boolean;
 }
 
+type McpStructuredError = Error & {
+  code?: string;
+  actualSourceSha256?: string;
+};
+
+function createStructuredError(
+  message: string,
+  code?: unknown,
+  actualSourceSha256?: unknown
+): McpStructuredError {
+  const err = new Error(message) as McpStructuredError;
+  if (typeof code === 'string' && code.trim()) {
+    err.code = code.trim();
+  }
+  if (typeof actualSourceSha256 === 'string' && actualSourceSha256.trim()) {
+    err.actualSourceSha256 = actualSourceSha256.trim();
+  }
+  return err;
+}
+
 function extractStructured<T>(result: ToolResultLike): T {
   if (!result) {
     throw new Error('MCP 工具返回空结果');
   }
   if (result.isError) {
-    const structuredError = (result.structuredContent as { error?: unknown } | null | undefined)?.error;
-    if (typeof structuredError === 'string' && structuredError.trim()) {
-      throw new Error(structuredError);
+    const structured = result.structuredContent as {
+      error?: unknown;
+      message?: unknown;
+      code?: unknown;
+      actualSourceSha256?: unknown;
+    } | null | undefined;
+    const structuredError = typeof structured?.error === 'string' && structured.error.trim()
+      ? structured.error
+      : typeof structured?.message === 'string' && structured.message.trim()
+        ? structured.message
+        : null;
+    if (structuredError) {
+      throw createStructuredError(structuredError, structured?.code, structured?.actualSourceSha256);
     }
     const errText = result.content?.map(c => c.text ?? '').join('\n').trim() || '';
     if (errText) {
       try {
-        const parsed = JSON.parse(errText) as { error?: unknown };
-        if (typeof parsed?.error === 'string' && parsed.error.trim()) {
-          throw new Error(parsed.error);
+        const parsed = JSON.parse(errText) as {
+          error?: unknown;
+          message?: unknown;
+          code?: unknown;
+          actualSourceSha256?: unknown;
+        };
+        const parsedMsg = typeof parsed?.error === 'string' && parsed.error.trim()
+          ? parsed.error
+          : typeof parsed?.message === 'string' && parsed.message.trim()
+            ? parsed.message
+            : null;
+        if (parsedMsg) {
+          throw createStructuredError(
+            parsedMsg,
+            parsed?.code ?? structured?.code,
+            parsed?.actualSourceSha256 ?? structured?.actualSourceSha256
+          );
         }
       } catch (parseErr) {
         if (parseErr instanceof Error && !(parseErr instanceof SyntaxError)) {
           throw parseErr;
         }
       }
-      throw new Error(errText);
+      throw createStructuredError(errText, structured?.code, structured?.actualSourceSha256);
     }
-    throw new Error('工具调用失败');
+    throw createStructuredError('工具调用失败', structured?.code, structured?.actualSourceSha256);
   }
   if (result.structuredContent !== undefined && result.structuredContent !== null) {
     return result.structuredContent as T;
@@ -116,7 +160,10 @@ export class McpBoardTransport implements BoardTransport {
   private autoSyncStopped = false;
 
   private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-    const result = await this.app.callServerTool({ name, arguments: args });
+    const result = await this.app.callServerTool({
+      name: 'board_ui_call',
+      arguments: { tool: name, args }
+    });
     return extractStructured<T>(result as ToolResultLike);
   }
 

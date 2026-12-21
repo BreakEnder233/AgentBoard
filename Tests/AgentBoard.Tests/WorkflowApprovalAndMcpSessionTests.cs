@@ -289,6 +289,14 @@ public sealed class WorkflowApprovalAndMcpSessionTests : IDisposable
         });
         Assert.Equal("Completed", taskResolved.GetProperty("run").GetProperty("status").GetString());
         Assert.Equal(Enum_TaskStatus.Done, repoCtx.BoardService.GetTaskDetail(wfTask.Id)!.Task.Status);
+
+        // 4. 验证经由 board_ui_call 代理通道调用 board_workflow_approval 同样受 SupportsMcpAppUi 强保护
+        string deniedUiCallByAi = await CallToolViaHttpExpectErrorAsync(host.Client, aiSessionId, McpToolCatalog.UI_CALL_TOOL_NAME, new
+        {
+            tool = McpToolCatalog.WORKFLOW_APPROVAL_TOOL_NAME,
+            args = new { action = "get", runId = taskRunId }
+        });
+        Assert.Contains("UI_CAPABILITY_REQUIRED", deniedUiCallByAi, StringComparison.Ordinal);
     }
 
     // 行为: McpStdioBridge 缓存首包 initialize 原文，8 个并发请求遇 404/SESSION_EXPIRED 时于 startupLock 双检防惊群仅重放 1 次 initialize 并全部无感成功
