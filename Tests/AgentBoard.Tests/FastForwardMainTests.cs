@@ -40,7 +40,7 @@ public sealed class FastForwardMainTests : IDisposable
         string localDir = Path.Combine(_rootDir, "local");
         string peerDir = Path.Combine(_rootDir, "peer");
 
-        await RunGitAsync(_rootDir, ["init", "--bare", remoteDir]);
+        await RunGitAsync(_rootDir, ["init", "--bare", "-b", "main", remoteDir]);
         await RunGitAsync(_rootDir, ["clone", "-c", "core.autocrlf=false", remoteDir, localDir]);
         await ConfigureGitUserAsync(localDir);
 

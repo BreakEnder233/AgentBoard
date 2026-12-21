@@ -710,11 +710,13 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         claimed = board.GetTask(claimed.Id)!;
 
         // 1) 越界文档改动 -> 必须被 PrepareCandidateAsync 的 SCOPE_VIOLATION 拦截（绝不能靠 docs-only 绕过范围门禁）
-        File.WriteAllText(Path.Combine(lease.WorkspacePath, "Docs", "outside.md"), "v1-illegal\n", Encoding.UTF8);
+        string outsidePath = Path.Combine(lease.WorkspacePath, "Docs", "outside.md");
+        byte[] originalOutsideBytes = File.ReadAllBytes(outsidePath);
+        File.WriteAllText(outsidePath, "v1-illegal\n", Encoding.UTF8);
         (bool scopeBlocked, string scopeText) = await CallDirectMcpToolAsync(mcp, "board_run_tests", new { taskId = claimed.Id });
         Assert.True(scopeBlocked);
         Assert.Contains("SCOPE_VIOLATION", scopeText);
-        File.WriteAllText(Path.Combine(lease.WorkspacePath, "Docs", "outside.md"), "v0\n", Encoding.UTF8);
+        File.WriteAllBytes(outsidePath, originalOutsideBytes);
 
         // 2) 范围内纯文档改动（未手动 commit）-> board_run_tests 自动提交并秒返 docs-only 短路，不入队不返 waitTestCommand
         File.WriteAllText(Path.Combine(lease.WorkspacePath, "Docs", "guide.md"), "v1-doc\n", Encoding.UTF8);
@@ -932,6 +934,7 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         await RequireGitAsync(dir, ["init", "-b", "main"]);
         await RequireGitAsync(dir, ["config", "user.name", "Test User"]);
         await RequireGitAsync(dir, ["config", "user.email", "test@example.com"]);
+        await RequireGitAsync(dir, ["config", "core.autocrlf", "false"]);
     }
 
     private async Task RequireGitAsync(string dir, IReadOnlyList<string> args)

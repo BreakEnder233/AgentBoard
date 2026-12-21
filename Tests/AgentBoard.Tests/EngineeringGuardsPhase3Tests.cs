@@ -343,17 +343,19 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         Directory.CreateDirectory(bareDir);
         Directory.CreateDirectory(repoDir);
 
-        await RunGitOrThrowAsync(["init", "--bare", bareDir], _tempRoot);
+        await RunGitOrThrowAsync(["init", "--bare", "-b", "main", bareDir], _tempRoot);
         await RunGitOrThrowAsync(["init", "-b", "main"], repoDir);
         await RunGitOrThrowAsync(["config", "user.name", "Test"], repoDir);
         await RunGitOrThrowAsync(["config", "user.email", "test@example.com"], repoDir);
+        await RunGitOrThrowAsync(["config", "core.autocrlf", "false"], repoDir);
         await RunGitOrThrowAsync(["remote", "add", "origin", bareDir], repoDir);
         await WriteAndCommitAsync(repoDir, "README.md", "init\n", "init");
         await RunGitOrThrowAsync(["push", "-u", "origin", "main"], repoDir);
 
-        await RunGitOrThrowAsync(["clone", bareDir, peerDir], _tempRoot);
+        await RunGitOrThrowAsync(["clone", "-b", "main", bareDir, peerDir], _tempRoot);
         await RunGitOrThrowAsync(["config", "user.name", "Peer"], peerDir);
         await RunGitOrThrowAsync(["config", "user.email", "peer@example.com"], peerDir);
+        await RunGitOrThrowAsync(["config", "core.autocrlf", "false"], peerDir);
 
         BoardProjectConfig cfg = new()
         {

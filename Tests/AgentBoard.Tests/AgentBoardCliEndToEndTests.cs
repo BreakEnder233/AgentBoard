@@ -701,6 +701,10 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
+        if (stdinText is not null)
+        {
+            psi.StandardInputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        }
 
         if (viaDotnet)
         {

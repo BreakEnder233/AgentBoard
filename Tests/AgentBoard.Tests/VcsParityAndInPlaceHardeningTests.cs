@@ -569,7 +569,7 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
     {
         // 创建 bare 远端 + 本地工作仓
         string remoteDir = CreateSubDir("merge-pipe-remote.git");
-        await RunGitAsync(remoteDir, ["init", "--bare"]);
+        await RunGitAsync(remoteDir, ["init", "--bare", "-b", "main"]);
 
         string seedDir = CreateSubDir("merge-pipe-seed");
         await InitGitRepoAsync(seedDir);
@@ -585,7 +585,8 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
 
         // 克隆一份独立本地仓用于测试 3 条路径
         string repoDir = CreateSubDir("merge-pipe-local");
-        await RunGitAsync(_rootDir, ["clone", remoteDir, repoDir]);
+        await RunGitAsync(_rootDir, ["clone", "-b", "main", remoteDir, repoDir]);
+        await RunGitAsync(repoDir, ["config", "core.autocrlf", "false"]);
         await RunGitAsync(repoDir, ["config", "user.name", "Tester"]);
         await RunGitAsync(repoDir, ["config", "user.email", "tester@example.com"]);
         await RunGitAsync(repoDir, ["checkout", "-B", "main", "origin/main"]);
@@ -734,6 +735,7 @@ public sealed class VcsParityAndInPlaceHardeningTests : IDisposable
         await RunGitAsync(dir, ["init", "-b", "main"]);
         await RunGitAsync(dir, ["config", "user.name", "Tester"]);
         await RunGitAsync(dir, ["config", "user.email", "tester@example.com"]);
+        await RunGitAsync(dir, ["config", "core.autocrlf", "false"]);
     }
 
     private async Task CommitAllAsync(string dir, string message)

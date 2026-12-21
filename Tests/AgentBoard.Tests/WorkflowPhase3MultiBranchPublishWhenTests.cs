@@ -1010,7 +1010,16 @@ public sealed class WorkflowPhase3MultiBranchPublishWhenTests : IDisposable
             WorkflowRunRecord? run = repo.GetRun(runId);
             if (run is not null && string.Equals(run.CurrentStepId, expectedStepId, StringComparison.Ordinal))
             {
-                return run;
+                // 必须等到当前步骤执行记录已正式完成会话拉起与 SessionId 落库（避免抢在 LaunchSessionAsync 完成前调用 Advance 触发 REVIEWER_SESSION_MISSING）
+                WorkflowStepExecutionRecord? exec = !string.IsNullOrWhiteSpace(run.CurrentExecutionId)
+                    ? repo.GetStepExecution(run.CurrentExecutionId)
+                    : null;
+                if (exec is not null &&
+                    exec.Status == WorkflowStepExecutionStatus.Running &&
+                    !string.IsNullOrWhiteSpace(exec.SessionId))
+                {
+                    return run;
+                }
             }
 
             if (run is not null && run.IsTerminal)
