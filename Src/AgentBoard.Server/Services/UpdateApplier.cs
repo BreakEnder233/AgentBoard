@@ -8,6 +8,7 @@ using AgentBoard.Adapters.Paseo;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Mcp;
 
 namespace AgentBoard.Server.Services;
@@ -161,9 +162,18 @@ public static class UpdateApplier
         // 1. 优雅停止旧服务进程
         await ShutdownOldServerAsync(httpClient, plan, log).ConfigureAwait(false);
 
-        // 2. 原子切换 <UserHome>/app/current Junction -> TargetReleaseDirectory
+        // 2. 原子切换 <UserHome>/app/current Junction -> TargetReleaseDirectory，并联动 <UserHome>/bin -> current/cli 与 server-host.json
         log($"切换 current 链接：{currentLink} -> {plan.TargetReleaseDirectory}");
         SwitchCurrentDirectoryLink(currentLink, plan.TargetReleaseDirectory, log);
+        EnsureCliBinDirectoryLink(userHome, currentLink, log);
+        WriteServerHostDescriptor(
+            userHome,
+            plan.ServerBaseUrl,
+            stableExePath,
+            currentLink,
+            nameof(Enum_UpdateInstallMode.ReleaseBundle),
+            bootId: null,
+            log);
 
         // 3. 同步所有已安装 Harness（遵循多 Harness 同步规范）
         await SyncInstalledHarnessesAsync(userHome, currentLink, stableExePath, plan.ServerBaseUrl, log).ConfigureAwait(false);
@@ -197,11 +207,22 @@ public static class UpdateApplier
                 {
                     log($"回滚 current 链接：{currentLink} -> {plan.PreviousReleaseDirectory}");
                     SwitchCurrentDirectoryLink(currentLink, plan.PreviousReleaseDirectory, log);
+                    EnsureCliBinDirectoryLink(userHome, currentLink, log);
+                    WriteServerHostDescriptor(
+                        userHome,
+                        plan.ServerBaseUrl,
+                        stableExePath,
+                        currentLink,
+                        nameof(Enum_UpdateInstallMode.ReleaseBundle),
+                        bootId: null,
+                        log);
 
                     if (!string.IsNullOrWhiteSpace(backupDir))
                     {
                         RestoreUserDataBackup(userHome, backupDir, log);
                     }
+
+                    await SyncInstalledHarnessesAsync(userHome, currentLink, stableExePath, plan.ServerBaseUrl, log).ConfigureAwait(false);
 
                     // 在重新拉起旧版服务前先落盘回滚结果，避免前端在旧版刚就绪瞬间抢先轮询读到 null 误判更新成功。
                     UpdateService.WriteLastResult(userHome, new LastUpdateResult
@@ -266,6 +287,14 @@ public static class UpdateApplier
 
         newServerProc?.Dispose();
         log($"新版健康检查通过：bootId={newBootId}");
+        WriteServerHostDescriptor(
+            userHome,
+            plan.ServerBaseUrl,
+            stableExePath,
+            currentLink,
+            nameof(Enum_UpdateInstallMode.ReleaseBundle),
+            newBootId,
+            log);
 
         // 6. 先写入成功结果（避免前端在还原 runtime 期间轮询不到结果），再还原 runtime
         UpdateService.WriteLastResult(userHome, new LastUpdateResult
@@ -704,7 +733,7 @@ public static class UpdateApplier
         }
     }
 
-    private static void SwitchCurrentDirectoryLink(string currentLinkPath, string targetDirectory, Action<string> log)
+    public static void SwitchCurrentDirectoryLink(string currentLinkPath, string targetDirectory, Action<string> log)
     {
         string? parentDir = Path.GetDirectoryName(currentLinkPath);
         if (!string.IsNullOrWhiteSpace(parentDir))
@@ -875,6 +904,21 @@ public static class UpdateApplier
                     toolsMap[toolName] = new { eager = true };
                 }
 
+                List<string> agStdioArgs =
+                [
+                    "--mcp-stdio",
+                    "--auto-start",
+                    "--mcp-mode",
+                    ProtocolConsts.MCP_MODE_UI_ONLY,
+                    "--server-url",
+                    normalizedUrl
+                ];
+                if (useCustomUserHome)
+                {
+                    agStdioArgs.Add("--user-home");
+                    agStdioArgs.Add(userHome.Replace('\\', '/'));
+                }
+
                 object agMcpConfig = new
                 {
                     mcpServers = new Dictionary<string, object>
@@ -882,14 +926,14 @@ public static class UpdateApplier
                         ["agent-board"] = new
                         {
                             command = stableExeSlash,
-                            args = stdioArgs,
+                            args = agStdioArgs,
                             tools = toolsMap
                         }
                     }
                 };
                 Directory.CreateDirectory(agPluginDir);
                 WriteUtf8NoBom(Path.Combine(agPluginDir, "mcp_config.json"), JsonSerializer.Serialize(agMcpConfig, JsonOptions) + "\n");
-                log($"[Antigravity] 已同步插件与 mcp_config.json（Eager 工具数：{eagerTools.Count}）。");
+                log($"[Antigravity] 已同步插件与 UI-Only mcp_config.json（Eager 工具数：{eagerTools.Count}）。");
             }
         }
         catch (Exception ex)
@@ -949,7 +993,7 @@ public static class UpdateApplier
             {
                 (int exitCode, string stdout, _) = await RunCapturedProcessAsync(
                     stableExePath,
-                    ["--print-mcp-tools"],
+                    ["--print-mcp-tools", "--mcp-mode", ProtocolConsts.MCP_MODE_UI_ONLY],
                     Path.GetDirectoryName(stableExePath) ?? AppContext.BaseDirectory,
                     TimeSpan.FromSeconds(15)).ConfigureAwait(false);
                 if (exitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
@@ -963,11 +1007,56 @@ public static class UpdateApplier
             }
             catch (Exception ex)
             {
-                log($"[WARN] 调用新版 --print-mcp-tools 失败，回退内置工具列表：{ex.Message}");
+                log($"[WARN] 调用新版 --print-mcp-tools 失败，回退 UI-Only 工具列表：{ex.Message}");
             }
         }
 
-        return McpToolCatalog.GetEagerModelVisibleToolNames();
+        return McpToolCatalog.GetUiOnlyEagerToolNames();
+    }
+
+    public static void EnsureCliBinDirectoryLink(string userHome, string currentLink, Action<string> log)
+    {
+        string cliDir = Path.Combine(currentLink, "cli");
+        if (!Directory.Exists(cliDir))
+        {
+            return;
+        }
+
+        string binLink = Path.Combine(userHome, "bin");
+        log($"联动 CLI bin 链接：{binLink} -> {cliDir}");
+        SwitchCurrentDirectoryLink(binLink, cliDir, log);
+    }
+
+    public static void WriteServerHostDescriptor(
+        string userHome,
+        string serverBaseUrl,
+        string executablePath,
+        string installRootDirectory,
+        string installMode,
+        string? bootId,
+        Action<string> log)
+    {
+        try
+        {
+            Directory.CreateDirectory(userHome);
+            string hostFilePath = Path.Combine(userHome, ProtocolConsts.SERVER_HOST_FILE_NAME);
+            ServerHostDescriptor descriptor = new()
+            {
+                ServerUrl = serverBaseUrl.TrimEnd('/'),
+                UserHomeDirectory = userHome,
+                ExecutablePath = Path.GetFullPath(executablePath),
+                PrefixArguments = [],
+                InstallRootDirectory = Path.GetFullPath(installRootDirectory),
+                InstallMode = installMode,
+                BootId = bootId
+            };
+            WriteUtf8NoBom(hostFilePath, JsonSerializer.Serialize(descriptor, JsonOptions) + "\n");
+            log($"已写入 CLI 宿主描述：{hostFilePath}");
+        }
+        catch (Exception ex)
+        {
+            log($"[WARN] 写入 server-host.json 失败：{ex.Message}");
+        }
     }
 
     public static void SyncUserHomeSkillFiles(string userHome, string currentLink, Action<string> log)
@@ -975,40 +1064,6 @@ public static class UpdateApplier
         try
         {
             Directory.CreateDirectory(userHome);
-            string[] skillCandidates =
-            [
-                Path.Combine(currentLink, "SKILL.md"),
-                Path.Combine(currentLink, "plugin", "skills", "agent-board", "SKILL.md")
-            ];
-            string? skillSrc = skillCandidates.FirstOrDefault(File.Exists);
-            if (!string.IsNullOrWhiteSpace(skillSrc))
-            {
-                File.Copy(skillSrc, Path.Combine(userHome, "SKILL.md"), overwrite: true);
-                log("已同步 SKILL.md 至用户目录。");
-            }
-
-            List<string> refsCandidates = [];
-            if (!string.IsNullOrWhiteSpace(skillSrc))
-            {
-                string? skillDir = Path.GetDirectoryName(skillSrc);
-                if (!string.IsNullOrWhiteSpace(skillDir))
-                {
-                    refsCandidates.Add(Path.Combine(skillDir, "references"));
-                }
-            }
-            refsCandidates.Add(Path.Combine(currentLink, "references"));
-            refsCandidates.Add(Path.Combine(currentLink, "plugin", "skills", "agent-board", "references"));
-
-            string? refsSrc = refsCandidates
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .FirstOrDefault(Directory.Exists);
-            if (!string.IsNullOrWhiteSpace(refsSrc))
-            {
-                string refsDest = Path.Combine(userHome, "references");
-                TryDeleteDirectoryQuietly(refsDest);
-                CopyDirectoryRecursive(refsSrc, refsDest);
-                log("已同步 SKILL references/ 至用户目录。");
-            }
 
             string[] rulesCandidates =
             [
@@ -1021,10 +1076,31 @@ public static class UpdateApplier
                 File.Copy(rulesSrc, Path.Combine(userHome, "AGENTS.md"), overwrite: true);
                 log("已同步全局规则 AGENTS.md 至用户目录。");
             }
+
+            string userSkillsDir = Path.Combine(userHome, "skills");
+            Directory.CreateDirectory(userSkillsDir);
+            foreach (string skillName in new[] { "agent-board-orchestrator", "agent-board-ops" })
+            {
+                string srcSkillDir = Path.Combine(currentLink, "plugin", "skills", skillName);
+                if (!Directory.Exists(srcSkillDir))
+                {
+                    continue;
+                }
+
+                string destSkillDir = Path.Combine(userSkillsDir, skillName);
+                TryDeleteDirectoryQuietly(destSkillDir);
+                CopyDirectoryRecursive(srcSkillDir, destSkillDir);
+                log($"已同步 Skill {skillName} 至用户目录。");
+            }
+
+            // 清理旧单体 SKILL.md、references/ 与 skills/agent-board/ 避免残留误触发
+            TryDeleteFileQuietly(Path.Combine(userHome, "SKILL.md"));
+            TryDeleteDirectoryQuietly(Path.Combine(userHome, "references"));
+            TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board"));
         }
         catch (Exception ex)
         {
-            log($"[WARN] 同步 SKILL.md / references / AGENTS.md 失败：{ex.Message}");
+            log($"[WARN] 同步双角色 Skill 与 AGENTS.md 失败：{ex.Message}");
         }
     }
 

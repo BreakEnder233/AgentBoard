@@ -1,0 +1,11 @@
+{
+  "agentboard-env-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agentboard sync-env --hook-mode --quiet",
+        "timeout": 5
+      }
+    ]
+  }
+}

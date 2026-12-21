@@ -15,6 +15,11 @@ on:
         required: false
         default: ''
         type: string
+      no_aot:
+        description: 'Fallback CLI build to self-contained single-file instead of NativeAOT'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -66,6 +71,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           REPO_SLUG: ${{ github.repository }}
           INPUT_NOTES: ${{ github.event.inputs.release_notes }}
+          INPUT_NO_AOT: ${{ github.event.inputs.no_aot }}
         run: |
           $publishArgs = @(
             '-NoProfile',
@@ -76,6 +82,9 @@ jobs:
             '-OutputDir', 'dist',
             '-SkipTests'
           )
+          if ($env:INPUT_NO_AOT -eq 'true') {
+            $publishArgs += '-NoAot'
+          }
           if (-not [string]::IsNullOrWhiteSpace($env:INPUT_NOTES)) {
             $inputNotesPath = Join-Path $env:RUNNER_TEMP 'input-release-notes.md'
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -85,6 +94,27 @@ jobs:
           & pwsh @publishArgs
           if ($LASTEXITCODE -ne 0) {
             throw "PublishRelease.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+          $zipCheckPath = Join-Path 'dist' "AgentBoard-win-x64-v$env:RELEASE_VERSION.zip"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipCheckPath)
+          try {
+            $entryNames = @($archive.Entries | ForEach-Object { $_.FullName })
+            foreach ($requiredEntry in @(
+              'server/AgentBoard.Server.exe',
+              'cli/agentboard.exe',
+              'plugin/hooks.json',
+              'plugin/rules/AGENTS.md',
+              'plugin/skills/agent-board-orchestrator/SKILL.md',
+              'plugin/skills/agent-board-ops/SKILL.md'
+            )) {
+              if ($entryNames -notcontains $requiredEntry) {
+                throw "Release archive missing required entry: $requiredEntry"
+              }
+            }
+          } finally {
+            $archive.Dispose()
           }
 
           $manifestPath = Join-Path 'dist' 'manifest.json'

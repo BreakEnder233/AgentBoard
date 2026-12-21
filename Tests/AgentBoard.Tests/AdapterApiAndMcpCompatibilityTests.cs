@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -189,23 +190,77 @@ public sealed class AdapterApiAndMcpCompatibilityTests : IDisposable
         Assert.True(File.Exists(templatePath), $"找不到模板文件：{templatePath}");
 
         using JsonDocument templateDoc = JsonDocument.Parse(File.ReadAllText(templatePath));
-        JsonElement toolsObj = templateDoc.RootElement
+        JsonElement serverCfg = templateDoc.RootElement
             .GetProperty("mcpServers")
-            .GetProperty("agent-board")
-            .GetProperty("tools");
+            .GetProperty("agent-board");
+        List<string> templateArgs = serverCfg.GetProperty("args")
+            .EnumerateArray()
+            .Select(e => e.GetString() ?? string.Empty)
+            .ToList();
+        int mcpModeIdx = templateArgs.IndexOf("--mcp-mode");
+        Assert.True(mcpModeIdx >= 0 && mcpModeIdx + 1 < templateArgs.Count, "mcp_config.template.json 必须包含 --mcp-mode ui-only");
+        Assert.Equal("ui-only", templateArgs[mcpModeIdx + 1]);
 
+        JsonElement toolsObj = serverCfg.GetProperty("tools");
         List<string> templateToolNames = toolsObj.EnumerateObject().Select(p => p.Name).ToList();
-        Assert.Equal(eagerTools.Count, templateToolNames.Count);
-        foreach (string toolName in eagerTools)
-        {
-            Assert.True(toolsObj.TryGetProperty(toolName, out JsonElement toolCfg), $"mcp_config.template.json 缺少 tools.{toolName}");
-            Assert.True(toolCfg.TryGetProperty("eager", out JsonElement eagerEl) && eagerEl.GetBoolean(), $"mcp_config.template.json 中 tools.{toolName}.eager 必须为 true");
-        }
+        IReadOnlyList<string> uiOnlyEagerTools = McpToolCatalog.GetUiOnlyEagerToolNames();
+        Assert.Equal(uiOnlyEagerTools.Count, templateToolNames.Count);
+        Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], templateToolNames);
+        Assert.True(
+            toolsObj.GetProperty(McpToolCatalog.OPEN_BOARD_TOOL_NAME).TryGetProperty("eager", out JsonElement eagerEl) && eagerEl.GetBoolean(),
+            "mcp_config.template.json 中 tools.open_agent_board.eager 必须为 true");
 
         string installScriptPath = Path.Combine(repoRoot, "Install.ps1");
         string installScript = File.ReadAllText(installScriptPath);
         Assert.Contains("--print-mcp-tools", installScript, StringComparison.Ordinal);
+        Assert.Contains("--mcp-mode ui-only", installScript, StringComparison.Ordinal);
         Assert.Contains("eager = $true", installScript, StringComparison.Ordinal);
+    }
+
+    // 行为: AgentBoard/Server入口 --print-mcp-tools 默认输出 ui-only 仅 open_agent_board 且 --mcp-mode full 保留 20 个旧兼容工具
+    [Fact]
+    public void ServerEntryPoint_PrintMcpTools_DefaultsToUiOnly_AndSupportsFullCompatibilityMode()
+    {
+        string serverDll = typeof(McpToolCatalog).Assembly.Location;
+        Assert.True(File.Exists(serverDll), $"未找到编译产物：{serverDll}");
+
+        List<string> defaultTools = RunPrintMcpTools(serverDll, ["--print-mcp-tools"]);
+        Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], defaultTools);
+
+        List<string> uiOnlyTools = RunPrintMcpTools(serverDll, ["--print-mcp-tools", "--mcp-mode", "ui-only"]);
+        Assert.Equal([McpToolCatalog.OPEN_BOARD_TOOL_NAME], uiOnlyTools);
+
+        List<string> fullTools = RunPrintMcpTools(serverDll, ["--print-mcp-tools", "--mcp-mode", "full"]);
+        Assert.Equal(McpToolCatalog.GetEagerModelVisibleToolNames(), fullTools);
+    }
+
+    private static List<string> RunPrintMcpTools(string serverDll, IReadOnlyList<string> extraArgs)
+    {
+        ProcessStartInfo psi = new()
+        {
+            FileName = "dotnet",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.ArgumentList.Add(serverDll);
+        foreach (string arg in extraArgs)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using Process proc = Process.Start(psi)
+            ?? throw new InvalidOperationException("无法启动 dotnet 执行 --print-mcp-tools");
+        string stdout = proc.StandardOutput.ReadToEnd();
+        string stderr = proc.StandardError.ReadToEnd();
+        Assert.True(proc.WaitForExit(20_000), $"--print-mcp-tools 超时未退出：{stderr}");
+        Assert.Equal(0, proc.ExitCode);
+        List<string>? parsed = JsonSerializer.Deserialize<List<string>>(stdout.Trim());
+        Assert.NotNull(parsed);
+        return parsed!;
     }
 
     // 行为: AgentBoard/每个 MCP 工具 Schema 与全量工具声明总体积应控制在 Antigravity Eager 预算内，避免单工具过大或总量超限被静默丢弃

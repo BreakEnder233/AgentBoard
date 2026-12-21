@@ -49,11 +49,10 @@ if (args.Contains("--restart-server", StringComparer.OrdinalIgnoreCase))
 if (args.Contains("--print-eager-mcp-tools", StringComparer.OrdinalIgnoreCase) ||
     args.Contains("--print-mcp-tools", StringComparer.OrdinalIgnoreCase))
 {
-    string? printMcpModeRaw = ReadArgValue(args, "--mcp-mode");
-    IReadOnlyList<string> toolsToPrint = McpToolCatalog.TryParseExposureMode(printMcpModeRaw, out McpExposureMode parsedPrintMode) &&
-        parsedPrintMode == McpExposureMode.UiOnly
-            ? McpToolCatalog.GetUiOnlyEagerToolNames()
-            : McpToolCatalog.GetEagerModelVisibleToolNames();
+    McpExposureMode printMode = ResolveServerDefaultMcpMode(args);
+    IReadOnlyList<string> toolsToPrint = printMode == McpExposureMode.Full
+        ? McpToolCatalog.GetEagerModelVisibleToolNames()
+        : McpToolCatalog.GetUiOnlyEagerToolNames();
     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(toolsToPrint));
     Environment.Exit(0);
     return;

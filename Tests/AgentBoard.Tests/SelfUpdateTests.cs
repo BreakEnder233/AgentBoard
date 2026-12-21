@@ -147,12 +147,13 @@ public sealed class SelfUpdateTests : IDisposable
         Directory.CreateDirectory(staleRunnerDir);
         File.WriteAllText(Path.Combine(staleRunnerDir, "dummy.txt"), "old");
 
-        // 构造合法 zip 安装包
+        // 构造合法 zip 安装包（含 server/、cli/ 与新插件 hooks.json）
         byte[] validZipBytes = CreateZipBytes(new Dictionary<string, string>
         {
-            ["release-meta.json"] = """{"version":"0.5.0","commit":"222bbbb"}""",
+            ["release-meta.json"] = """{"version":"0.5.0","commit":"222bbbb","cliAot":true}""",
             ["server/AgentBoard.Server.exe"] = "fake-exe-payload",
-            ["SKILL.md"] = "# AgentBoard"
+            ["cli/agentboard.exe"] = "fake-cli-aot-payload",
+            ["plugin/hooks.json"] = """{"agentboard-env-sync":{"SessionStart":[{"type":"command","command":"agentboard sync-env --hook-mode --quiet","timeout":5}]}}"""
         });
         string validSha256 = Convert.ToHexString(SHA256.HashData(validZipBytes)).ToLowerInvariant();
 
@@ -270,6 +271,9 @@ public sealed class SelfUpdateTests : IDisposable
         Assert.True(Directory.Exists(extractedDir));
         Assert.True(File.Exists(Path.Combine(extractedDir, "server", "AgentBoard.Server.exe")));
         Assert.Equal("fake-exe-payload", File.ReadAllText(Path.Combine(extractedDir, "server", "AgentBoard.Server.exe")));
+        Assert.True(File.Exists(Path.Combine(extractedDir, "cli", "agentboard.exe")));
+        Assert.Equal("fake-cli-aot-payload", File.ReadAllText(Path.Combine(extractedDir, "cli", "agentboard.exe")));
+        Assert.True(File.Exists(Path.Combine(extractedDir, "plugin", "hooks.json")));
         Assert.True(Directory.Exists(stagingDir));
 
         // 4. SHA256 篡改时拒绝并清理临时文件

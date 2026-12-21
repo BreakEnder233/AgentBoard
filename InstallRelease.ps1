@@ -23,6 +23,8 @@ param(
     [string]$AntigravityPluginDir = (Join-Path $HOME '.gemini/config/plugins/agent-board'),
     [string]$DshProfileDir = (Join-Path $HOME '.dsh/profiles/desktop'),
     [switch]$SkipRestart,
+    [switch]$EnableLegacyMcp,
+    [switch]$SkipPathUpdate,
     [switch]$Uninstall
 )
 
@@ -253,6 +255,187 @@ function Resolve-PaseoCommandPath {
     return $null
 }
 
+function Set-DirectoryJunction {
+    param(
+        [string]$LinkPath,
+        [string]$TargetPath
+    )
+    $fullTarget = [System.IO.Path]::GetFullPath($TargetPath)
+    $parentDir = Split-Path -Parent $LinkPath
+    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir))
+    {
+        New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+    }
+
+    if (Test-Path -LiteralPath $LinkPath)
+    {
+        $item = Get-Item -LiteralPath $LinkPath -Force
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        {
+            Remove-JunctionSafely -JunctionPath $LinkPath
+        }
+        else
+        {
+            $displaced = "$LinkPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+            Move-Item -LiteralPath $LinkPath -Destination $displaced -Force
+        }
+    }
+
+    if ($env:OS -eq 'Windows_NT')
+    {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try
+        {
+            $mklinkOutput = (cmd /c mklink /J "`"$LinkPath`"" "`"$fullTarget`"" 2>&1 | Out-String).Trim()
+            $mklinkExit = $LASTEXITCODE
+        }
+        finally
+        {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($mklinkExit -ne 0)
+        {
+            throw "创建目录联接失败：$LinkPath -> $fullTarget`n$mklinkOutput"
+        }
+    }
+    else
+    {
+        New-Item -ItemType SymbolicLink -Path $LinkPath -Target $fullTarget -Force | Out-Null
+    }
+}
+
+function Ensure-UserPathContainsDirectory {
+    param([string]$DirectoryPath)
+    if ([string]::IsNullOrWhiteSpace($DirectoryPath)) { return }
+    $normalizedTarget = [System.IO.Path]::GetFullPath($DirectoryPath).TrimEnd('\', '/')
+    $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $entries = @()
+    if (-not [string]::IsNullOrWhiteSpace($currentUserPath))
+    {
+        $entries = @($currentUserPath.Split(';') | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+
+    $alreadyPresent = $false
+    foreach ($entry in $entries)
+    {
+        if ([string]::Equals($entry.TrimEnd('\', '/'), $normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase))
+        {
+            $alreadyPresent = $true
+            break
+        }
+    }
+
+    if (-not $alreadyPresent)
+    {
+        $updatedUserPath = if ($entries.Count -gt 0) { ($entries + $normalizedTarget) -join ';' } else { $normalizedTarget }
+        [Environment]::SetEnvironmentVariable('Path', $updatedUserPath, 'User')
+        Write-Host "  已将 CLI 目录写入当前用户 PATH：$normalizedTarget" -ForegroundColor Green
+    }
+
+    $procPath = [Environment]::GetEnvironmentVariable('Path', 'Process')
+    $procEntries = if (-not [string]::IsNullOrWhiteSpace($procPath)) { @($procPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
+    $inProc = $false
+    foreach ($entry in $procEntries)
+    {
+        if ([string]::Equals($entry.Trim().TrimEnd('\', '/'), $normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase))
+        {
+            $inProc = $true
+            break
+        }
+    }
+    if (-not $inProc)
+    {
+        $newProcPath = if ([string]::IsNullOrWhiteSpace($procPath)) { $normalizedTarget } else { "$normalizedTarget;$procPath" }
+        [Environment]::SetEnvironmentVariable('Path', $newProcPath, 'Process')
+    }
+}
+
+function Remove-DirectoryFromUserPath {
+    param([string]$DirectoryPath)
+    if ([string]::IsNullOrWhiteSpace($DirectoryPath)) { return }
+    $normalizedTarget = [System.IO.Path]::GetFullPath($DirectoryPath).TrimEnd('\', '/')
+    $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ([string]::IsNullOrWhiteSpace($currentUserPath)) { return }
+
+    $kept = @($currentUserPath.Split(';') |
+        ForEach-Object { $_.Trim() } |
+        Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and
+            (-not [string]::Equals($_.TrimEnd('\', '/'), $normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase))
+        })
+    $updatedUserPath = $kept -join ';'
+    if ($updatedUserPath -ne $currentUserPath)
+    {
+        [Environment]::SetEnvironmentVariable('Path', $updatedUserPath, 'User')
+        Write-Host "  已从当前用户 PATH 移除：$normalizedTarget" -ForegroundColor Green
+    }
+}
+
+function Sync-UserHomeSkillsAndRules {
+    param(
+        [string]$PluginRootDir,
+        [string]$TargetUserHome
+    )
+    $rulesSource = Join-Path $PluginRootDir 'rules\AGENTS.md'
+    if (Test-Path -LiteralPath $rulesSource -PathType Leaf)
+    {
+        Copy-Item -LiteralPath $rulesSource -Destination (Join-Path $TargetUserHome 'AGENTS.md') -Force
+    }
+
+    $userSkillsDir = Join-Path $TargetUserHome 'skills'
+    New-Item -ItemType Directory -Force -Path $userSkillsDir | Out-Null
+
+    foreach ($skillName in @('agent-board-orchestrator', 'agent-board-ops'))
+    {
+        $srcSkillDir = Join-Path $PluginRootDir "skills\$skillName"
+        $destSkillDir = Join-Path $userSkillsDir $skillName
+        if (Test-Path -LiteralPath $srcSkillDir -PathType Container)
+        {
+            if (Test-Path -LiteralPath $destSkillDir)
+            {
+                try { Remove-Item -LiteralPath $destSkillDir -Recurse -Force -ErrorAction Stop } catch {}
+            }
+            Copy-Item -LiteralPath $srcSkillDir -Destination $destSkillDir -Recurse -Force
+        }
+    }
+
+    foreach ($legacyPath in @(
+        (Join-Path $TargetUserHome 'SKILL.md'),
+        (Join-Path $TargetUserHome 'references'),
+        (Join-Path $userSkillsDir 'agent-board')
+    ))
+    {
+        if (Test-Path -LiteralPath $legacyPath)
+        {
+            try { Remove-Item -LiteralPath $legacyPath -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+}
+
+function Test-LegacyCliMcpRegistered {
+    param(
+        [string]$CliName,
+        [string[]]$ProbeArgs
+    )
+    if ($null -eq (Get-Command $CliName -ErrorAction SilentlyContinue)) { return $false }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try
+    {
+        $out = (& $CliName @ProbeArgs 2>$null | Out-String)
+        return ($LASTEXITCODE -eq 0 -and $out -match 'agent-board')
+    }
+    catch
+    {
+        return $false
+    }
+    finally
+    {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Get-AntigravityEagerMcpTools {
     param([string]$ServerExePath)
 
@@ -261,7 +444,7 @@ function Get-AntigravityEagerMcpTools {
     {
         try
         {
-            $rawJson = (& $ServerExePath --print-mcp-tools 2>$null | Out-String).Trim()
+            $rawJson = (& $ServerExePath --print-mcp-tools --mcp-mode ui-only 2>$null | Out-String).Trim()
             if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($rawJson))
             {
                 $parsed = $rawJson | ConvertFrom-Json
@@ -280,26 +463,7 @@ function Get-AntigravityEagerMcpTools {
     if ($toolNames.Count -eq 0)
     {
         $toolNames = @(
-            'open_agent_board',
-            'board_list_tasks',
-            'board_get_task',
-            'board_get_progress',
-            'board_create_task',
-            'board_create_task_batch',
-            'board_update_task',
-            'board_publish_task',
-            'board_submit_plan',
-            'board_start_implementation',
-            'board_run_tests',
-            'board_manage_governance',
-            'board_submit_for_merge',
-            'board_complete_task',
-            'board_wait_tasks',
-            'board_send_message',
-            'board_list_messages',
-            'board_manage_attachments',
-            'board_report_blocked',
-            'board_workflow_run'
+            'open_agent_board'
         )
     }
 
@@ -370,6 +534,21 @@ if ($Uninstall)
     if ((Test-Path -LiteralPath $dshInstallScript -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $DshProfileDir 'package.json')))
     {
         & $dshInstallScript -Action uninstall -ProfileDir $DshProfileDir
+    }
+
+    $binLinkUninstall = Join-Path $UserHome 'bin'
+    if (-not $SkipPathUpdate)
+    {
+        Remove-DirectoryFromUserPath -DirectoryPath $binLinkUninstall
+    }
+    if (Test-Path -LiteralPath $binLinkUninstall)
+    {
+        $binItem = Get-Item -LiteralPath $binLinkUninstall -Force
+        if ($binItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        {
+            Remove-JunctionSafely -JunctionPath $binLinkUninstall
+            Write-Host "  已移除 CLI 联接：$binLinkUninstall" -ForegroundColor Green
+        }
     }
 
     if (Test-Path -LiteralPath $currentLink)
@@ -490,28 +669,37 @@ elseif ($SkipRestart)
     Write-Host "[3/5] 已跳过服务停启（-SkipRestart）。" -ForegroundColor DarkGray
 }
 
-# --- 5. 更新稳定目录联接 ~/.agentboard/app/current -> releases/v<version> ---
+# --- 5. 更新稳定目录联接 ~/.agentboard/app/current -> releases/v<version>，以及 ~/.agentboard/bin -> current/cli ---
 Write-Host "[4/5] 切换当前版本联接并接入本机 Harness..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $appRoot | Out-Null
-Remove-JunctionSafely -JunctionPath $currentLink
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-try
-{
-    $mklinkOutput = (cmd /c mklink /J "`"$currentLink`"" "`"$releaseTargetDir`"" 2>&1 | Out-String).Trim()
-    $mklinkExit = $LASTEXITCODE
-}
-finally
-{
-    $ErrorActionPreference = $prevEap
-}
-if ($mklinkExit -ne 0)
-{
-    throw "创建目录联接失败：$currentLink -> $releaseTargetDir`n$mklinkOutput"
-}
+Set-DirectoryJunction -LinkPath $currentLink -TargetPath $releaseTargetDir
 
 $serverExe = [System.IO.Path]::GetFullPath((Join-Path $currentLink 'server\AgentBoard.Server.exe'))
 $serverExeSlash = $serverExe -replace '\\', '/'
+
+$cliCurrentDir = Join-Path $currentLink 'cli'
+$userBinLink = Join-Path $UserHome 'bin'
+if (Test-Path -LiteralPath $cliCurrentDir -PathType Container)
+{
+    Set-DirectoryJunction -LinkPath $userBinLink -TargetPath $cliCurrentDir
+    Write-Host "  已建立 CLI 原子联接：$userBinLink -> $cliCurrentDir" -ForegroundColor DarkGray
+    if (-not $SkipPathUpdate)
+    {
+        Ensure-UserPathContainsDirectory -DirectoryPath $userBinLink
+    }
+}
+
+# 落盘 ~/.agentboard/server-host.json 供 agentboard CLI 自动发现与拉起服务
+$serverHostPath = Join-Path $UserHome 'server-host.json'
+$serverHostObj = [ordered]@{
+    serverUrl            = $normalizedUrl
+    userHomeDirectory    = $UserHome
+    executablePath       = $serverExe
+    prefixArguments      = @()
+    installRootDirectory = $currentLink
+    installMode          = 'ReleaseBundle'
+}
+Write-Utf8NoBomFile -Path $serverHostPath -Content (($serverHostObj | ConvertTo-Json -Depth 6) + "`n")
 
 # --- 6. 生成无需 dotnet 的通用 MCP 配置片段与 SKILL.md ---
 $defaultUserHome = [System.IO.Path]::GetFullPath((Join-Path $HOME '.agentboard'))
@@ -542,27 +730,7 @@ $mcpSnippetObj = [ordered]@{
 }
 Write-Utf8NoBomFile -Path $mcpSnippetPath -Content (($mcpSnippetObj | ConvertTo-Json -Depth 10) + "`n")
 
-$skillSource = Join-Path $currentLink 'plugin\skills\agent-board\SKILL.md'
-if (Test-Path -LiteralPath $skillSource -PathType Leaf)
-{
-    Copy-Item -LiteralPath $skillSource -Destination (Join-Path $UserHome 'SKILL.md') -Force
-}
-$skillRefsSource = Join-Path $currentLink 'plugin\skills\agent-board\references'
-if (Test-Path -LiteralPath $skillRefsSource -PathType Container)
-{
-    $skillRefsDest = Join-Path $UserHome 'references'
-    if (Test-Path -LiteralPath $skillRefsDest)
-    {
-        try { Remove-Item -LiteralPath $skillRefsDest -Recurse -Force -ErrorAction Stop } catch {}
-    }
-    New-Item -ItemType Directory -Force -Path $skillRefsDest | Out-Null
-    Copy-Item -Path (Join-Path $skillRefsSource '*') -Destination $skillRefsDest -Recurse -Force
-}
-$rulesSource = Join-Path $currentLink 'plugin\rules\AGENTS.md'
-if (Test-Path -LiteralPath $rulesSource -PathType Leaf)
-{
-    Copy-Item -LiteralPath $rulesSource -Destination (Join-Path $UserHome 'AGENTS.md') -Force
-}
+Sync-UserHomeSkillsAndRules -PluginRootDir (Join-Path $currentLink 'plugin') -TargetUserHome $UserHome
 
 $syncScriptCurrent = Join-Path $currentLink 'SyncAntigravity.ps1'
 if (Test-Path -LiteralPath $syncScriptCurrent -PathType Leaf)
@@ -607,17 +775,29 @@ foreach ($h in $targetHarnesses)
             }
 
             $eagerTools = Get-AntigravityEagerMcpTools -ServerExePath $serverExe
+            $agStdioArgs = @(
+                '--mcp-stdio',
+                '--auto-start',
+                '--mcp-mode',
+                'ui-only',
+                '--server-url',
+                $normalizedUrl
+            )
+            if ($useCustomUserHome)
+            {
+                $agStdioArgs += @('--user-home', ($UserHome -replace '\\', '/'))
+            }
             $agMcpObj = [ordered]@{
                 mcpServers = [ordered]@{
                     'agent-board' = [ordered]@{
                         command = $serverExeSlash
-                        args    = $stdioArgs
+                        args    = $agStdioArgs
                         tools   = $eagerTools
                     }
                 }
             }
             Write-Utf8NoBomFile -Path (Join-Path $AntigravityPluginDir 'mcp_config.json') -Content (($agMcpObj | ConvertTo-Json -Depth 10) + "`n")
-            Write-Host "  [Antigravity] 已同步插件并生成零依赖 mcp_config.json（已启用 $($eagerTools.Count) 个工具 Eager 直载）=> $AntigravityPluginDir" -ForegroundColor Green
+            Write-Host "  [Antigravity] 已同步双 Skill、hooks.json 并生成 UI-Only mcp_config.json（Eager 工具：$($eagerTools.Keys -join ', ')）=> $AntigravityPluginDir" -ForegroundColor Green
         }
         'dsh' {
             $dshInstallScript = Join-Path $currentLink 'dsh-agent-board\InstallLocal.ps1'
@@ -664,53 +844,75 @@ foreach ($h in $targetHarnesses)
             }
         }
         'claude-code' {
-            if ($null -ne (Get-Command 'claude' -ErrorAction SilentlyContinue))
+            if ($EnableLegacyMcp)
             {
-                try
+                if ($null -ne (Get-Command 'claude' -ErrorAction SilentlyContinue))
                 {
-                    & claude mcp add --transport http agent-board "$normalizedUrl/mcp" 2>$null | Out-Null
-                    if ($LASTEXITCODE -eq 0)
+                    try
                     {
-                        Write-Host "  [Claude Code] 已自动注册 MCP 服务 agent-board => $normalizedUrl/mcp" -ForegroundColor Green
+                        & claude mcp add --transport http agent-board "$normalizedUrl/mcp" 2>$null | Out-Null
+                        if ($LASTEXITCODE -eq 0)
+                        {
+                            Write-Host "  [Claude Code] 已按兼容开关注册 MCP 服务 agent-board => $normalizedUrl/mcp" -ForegroundColor Green
+                        }
+                        else
+                        {
+                            Write-Host "  [Claude Code] MCP 项可能已存在，可按需运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor DarkGray
+                        }
                     }
-                    else
+                    catch
                     {
-                        Write-Host "  [Claude Code] MCP 项可能已存在，可按需运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor DarkGray
+                        Write-Host "  [Claude Code] 可手动运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Yellow
                     }
                 }
-                catch
+                else
                 {
-                    Write-Host "  [Claude Code] 可手动运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Yellow
+                    Write-Host "  [Claude Code] 未检测到 claude CLI，可稍后运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Yellow
                 }
             }
             else
             {
-                Write-Host "  [Claude Code] 未检测到 claude CLI，可稍后运行：claude mcp add --transport http agent-board $normalizedUrl/mcp" -ForegroundColor Yellow
+                Write-Host "  [Claude Code] 默认通过 agentboard CLI（$userBinLink）接入，已跳过 MCP 注册（如需兼容 MCP 请传 -EnableLegacyMcp）。" -ForegroundColor Green
+                if (Test-LegacyCliMcpRegistered -CliName 'claude' -ProbeArgs @('mcp', 'get', 'agent-board'))
+                {
+                    Write-Host "  [提示] 检测到 Claude Code 仍注册有旧版 MCP 服务 agent-board，建议清理：claude mcp remove agent-board" -ForegroundColor Yellow
+                }
             }
         }
         'codex' {
-            if ($null -ne (Get-Command 'codex' -ErrorAction SilentlyContinue))
+            if ($EnableLegacyMcp)
             {
-                try
+                if ($null -ne (Get-Command 'codex' -ErrorAction SilentlyContinue))
                 {
-                    & codex mcp add agent-board --url "$normalizedUrl/mcp" 2>$null | Out-Null
-                    if ($LASTEXITCODE -eq 0)
+                    try
                     {
-                        Write-Host "  [Codex] 已自动注册 MCP 服务 agent-board => $normalizedUrl/mcp" -ForegroundColor Green
+                        & codex mcp add agent-board --url "$normalizedUrl/mcp" 2>$null | Out-Null
+                        if ($LASTEXITCODE -eq 0)
+                        {
+                            Write-Host "  [Codex] 已按兼容开关注册 MCP 服务 agent-board => $normalizedUrl/mcp" -ForegroundColor Green
+                        }
+                        else
+                        {
+                            Write-Host "  [Codex] MCP 项可能已存在，可参考 $mcpSnippetPath 或运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor DarkGray
+                        }
                     }
-                    else
+                    catch
                     {
-                        Write-Host "  [Codex] MCP 项可能已存在，可参考 $mcpSnippetPath 或运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor DarkGray
+                        Write-Host "  [Codex] 可参考 $mcpSnippetPath 或手动运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor Yellow
                     }
                 }
-                catch
+                else
                 {
-                    Write-Host "  [Codex] 可参考 $mcpSnippetPath 或手动运行：codex mcp add agent-board --url $normalizedUrl/mcp" -ForegroundColor Yellow
+                    Write-Host "  [Codex] 未检测到 codex CLI，可参考 $mcpSnippetPath 手动接入。" -ForegroundColor Yellow
                 }
             }
             else
             {
-                Write-Host "  [Codex] 未检测到 codex CLI，可参考 $mcpSnippetPath 手动接入。" -ForegroundColor Yellow
+                Write-Host "  [Codex] 默认通过 agentboard CLI（$userBinLink）接入，已跳过 MCP 注册（如需兼容 MCP 请传 -EnableLegacyMcp）。" -ForegroundColor Green
+                if (Test-LegacyCliMcpRegistered -CliName 'codex' -ProbeArgs @('mcp', 'get', 'agent-board'))
+                {
+                    Write-Host "  [提示] 检测到 Codex 仍注册有旧版 MCP 服务 agent-board，建议清理：codex mcp remove agent-board" -ForegroundColor Yellow
+                }
             }
         }
         default {

@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Prompts;
@@ -280,42 +281,62 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         }
     }
 
-    // 行为: AgentBoard/全局规则AGENTS.md与主SKILL.md严守体积预算且references专题文件完整可索引
+    // 行为: AgentBoard/全局规则AGENTS.md与双角色Skill严守体积预算且hooks.json/安装/发版管线完整对齐CLI化契约
     [Fact]
     public void RulesAndSkillFiles_StayWithinSizeBudgets_AndReferenceFilesExist()
     {
         string repoRoot = LocateRepoRoot();
         string agentsPath = Path.Combine(repoRoot, "plugin", "rules", "AGENTS.md");
-        string skillPath = Path.Combine(repoRoot, "plugin", "skills", "agent-board", "SKILL.md");
-        string refsDir = Path.Combine(repoRoot, "plugin", "skills", "agent-board", "references");
+        string legacySkillDir = Path.Combine(repoRoot, "plugin", "skills", "agent-board");
+        string orchSkillPath = Path.Combine(repoRoot, "plugin", "skills", "agent-board-orchestrator", "SKILL.md");
+        string orchRefsDir = Path.Combine(repoRoot, "plugin", "skills", "agent-board-orchestrator", "references");
+        string opsSkillPath = Path.Combine(repoRoot, "plugin", "skills", "agent-board-ops", "SKILL.md");
+        string pluginJsonPath = Path.Combine(repoRoot, "plugin", "plugin.json");
+        string hooksJsonPath = Path.Combine(repoRoot, "plugin", "hooks.json");
         string installScriptPath = Path.Combine(repoRoot, "Install.ps1");
+        string installReleaseScriptPath = Path.Combine(repoRoot, "InstallRelease.ps1");
+        string publishReleaseScriptPath = Path.Combine(repoRoot, "PublishRelease.ps1");
+        string releaseWorkflowPath = Path.Combine(repoRoot, ".github", "workflows", "release.yml");
 
         Assert.True(File.Exists(agentsPath), $"缺少规则文件：{agentsPath}");
-        Assert.True(File.Exists(skillPath), $"缺少 Skill 文件：{skillPath}");
-        Assert.True(Directory.Exists(refsDir), $"缺少 references 目录：{refsDir}");
+        Assert.False(Directory.Exists(legacySkillDir), $"应已清理旧单体 Skill 目录：{legacySkillDir}");
+        Assert.True(File.Exists(orchSkillPath), $"缺少编排 Skill 文件：{orchSkillPath}");
+        Assert.True(Directory.Exists(orchRefsDir), $"缺少编排 references 目录：{orchRefsDir}");
+        Assert.True(File.Exists(opsSkillPath), $"缺少运维 Skill 文件：{opsSkillPath}");
+        Assert.True(File.Exists(pluginJsonPath), $"缺少 plugin.json：{pluginJsonPath}");
+        Assert.True(File.Exists(hooksJsonPath), $"缺少 hooks.json：{hooksJsonPath}");
 
+        // 1. AGENTS.md <= 1,200 B 且全部切为 agentboard CLI 语法
         byte[] agentsBytes = File.ReadAllBytes(agentsPath);
         string agentsText = Encoding.UTF8.GetString(agentsBytes);
-        Assert.True(agentsBytes.Length <= 1600, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 1600 bytes");
-        Assert.Contains("request_expand", agentsText);
-        Assert.Contains("board_run_tests", agentsText);
-        Assert.Contains("board_submit_for_merge", agentsText);
-        Assert.Contains("run_parent_audit", agentsText);
-        Assert.Contains("record_parent_audit", agentsText);
+        Assert.True(agentsBytes.Length <= 1200, $"plugin/rules/AGENTS.md 体积超限：{agentsBytes.Length} bytes > 1200 bytes");
+        Assert.Contains("agentboard", agentsText);
+        Assert.Contains("agent-board-orchestrator", agentsText);
+        Assert.Contains("agent-board-ops", agentsText);
+        Assert.Contains("open_agent_board", agentsText);
+        Assert.Contains("scope expand", agentsText);
+        Assert.Contains("test --wait", agentsText);
+        Assert.Contains("submit", agentsText);
+        Assert.Contains("audit run", agentsText);
+        Assert.Contains("audit record", agentsText);
+        Assert.Contains("wf advance", agentsText);
         Assert.Contains("[P0]", agentsText);
         Assert.Contains("[Nit]", agentsText);
         Assert.Contains("approval", agentsText);
+        Assert.DoesNotContain("board_", agentsText);
         Assert.DoesNotContain("git commit", agentsText);
-        Assert.DoesNotContain("单文件精确路径", agentsText);
-        Assert.DoesNotContain("直到全部问题清零", agentsText);
 
-        byte[] skillBytes = File.ReadAllBytes(skillPath);
-        string skillText = Encoding.UTF8.GetString(skillBytes);
-        Assert.True(skillBytes.Length <= 8000, $"plugin/skills/agent-board/SKILL.md 体积超限：{skillBytes.Length} bytes > 8000 bytes");
-        Assert.Contains("run_parent_audit", skillText);
-        Assert.Contains("docs-only", skillText);
-        Assert.Contains("switchedToWritableSession", skillText);
-        Assert.Contains("ScopePathMatcher", skillText);
+        // 2. agent-board-orchestrator/SKILL.md <= 4,200 B 且 references 全部切为 CLI 语法
+        byte[] orchBytes = File.ReadAllBytes(orchSkillPath);
+        string orchText = Encoding.UTF8.GetString(orchBytes);
+        Assert.True(orchBytes.Length <= 4200, $"agent-board-orchestrator/SKILL.md 体积超限：{orchBytes.Length} bytes > 4200 bytes");
+        Assert.Contains("name: agent-board-orchestrator", orchText);
+        Assert.Contains("agentboard", orchText);
+        Assert.Contains("audit run", orchText);
+        Assert.Contains("docs-only", orchText);
+        Assert.DoesNotContain("board_run_tests", orchText);
+        Assert.DoesNotContain("board_submit_for_merge", orchText);
+        Assert.DoesNotContain("--wait-task", orchText);
 
         string[] expectedRefs =
         [
@@ -325,36 +346,108 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         ];
         foreach (string refFile in expectedRefs)
         {
-            Assert.Contains($"./references/{refFile}", skillText);
-            string fullRefPath = Path.Combine(refsDir, refFile);
+            Assert.Contains($"./references/{refFile}", orchText);
+            string fullRefPath = Path.Combine(orchRefsDir, refFile);
             Assert.True(File.Exists(fullRefPath), $"缺少专题参考文件：{fullRefPath}");
             Assert.True(new FileInfo(fullRefPath).Length > 200, $"专题参考文件内容过空：{fullRefPath}");
+            string refContent = File.ReadAllText(fullRefPath, Encoding.UTF8);
+            Assert.Contains("agentboard", refContent);
+            Assert.DoesNotContain("board_run_tests", refContent);
+            Assert.DoesNotContain("board_create_task", refContent);
+            Assert.DoesNotContain("--wait-task", refContent);
         }
 
-        // Install.ps1 覆盖全部 5 大 Harness 并同步复制 SKILL.md / references/ / AGENTS.md 至 $UserHome，且 Eager 兜底工具集合与 McpToolCatalog 严格一致
+        // 3. agent-board-ops/SKILL.md <= 2,800 B 且覆盖 10 大运维领域
+        byte[] opsBytes = File.ReadAllBytes(opsSkillPath);
+        string opsText = Encoding.UTF8.GetString(opsBytes);
+        Assert.True(opsBytes.Length <= 2800, $"agent-board-ops/SKILL.md 体积超限：{opsBytes.Length} bytes > 2800 bytes");
+        Assert.Contains("name: agent-board-ops", opsText);
+        foreach (string opsCmd in new[]
+        {
+            "agentboard repo",
+            "agentboard adapter",
+            "agentboard model",
+            "agentboard tag",
+            "agentboard schedule",
+            "agentboard test",
+            "agentboard log",
+            "agentboard sync-env",
+            "Install.ps1",
+            "open_agent_board"
+        })
+        {
+            Assert.Contains(opsCmd, opsText);
+        }
+
+        // 4. plugin.json 清理过时重连文案 & hooks.json 仅注册 SessionStart
+        string pluginJsonText = File.ReadAllText(pluginJsonPath, Encoding.UTF8);
+        Assert.DoesNotContain("重新连接 Antigravity 到 AgentBoard", pluginJsonText);
+
+        string hooksJsonText = File.ReadAllText(hooksJsonPath, Encoding.UTF8);
+        using (JsonDocument hooksDoc = JsonDocument.Parse(hooksJsonText))
+        {
+            JsonElement syncHook = hooksDoc.RootElement.GetProperty("agentboard-env-sync");
+            Assert.False(syncHook.TryGetProperty("PreToolUse", out _), "hooks.json 严禁注册 PreToolUse");
+            JsonElement sessionStartArr = syncHook.GetProperty("SessionStart");
+            Assert.Equal(JsonValueKind.Array, sessionStartArr.ValueKind);
+            Assert.Contains(
+                sessionStartArr.EnumerateArray(),
+                item => item.TryGetProperty("command", out JsonElement cmdEl) &&
+                        string.Equals(cmdEl.GetString(), "agentboard sync-env --hook-mode --quiet", StringComparison.Ordinal));
+        }
+
+        // 5. Install.ps1 / InstallRelease.ps1 / PublishRelease.ps1 / release.yml / SyncAntigravity.ps1 对齐校验
         string installScript = File.ReadAllText(installScriptPath, Encoding.UTF8);
-        Assert.Contains("plugin\\skills\\agent-board\\references", installScript);
-        Assert.Contains("plugin\\rules\\AGENTS.md", installScript);
-        Assert.Contains("Join-Path $UserHome 'references'", installScript);
-        Assert.Contains("Join-Path $UserHome 'AGENTS.md'", installScript);
+        Assert.Contains("Sync-UserHomeSkillsAndRules", installScript);
+        Assert.Contains("agent-board-orchestrator", installScript);
+        Assert.Contains("agent-board-ops", installScript);
+        Assert.Contains("Src\\AgentBoard.Cli\\bin\\Release\\net10.0", installScript);
+        Assert.Contains("server-host.json", installScript);
+        Assert.Contains("Ensure-UserPathContainsDirectory", installScript);
+        Assert.Contains("'User'", installScript);
+        Assert.Contains("--mcp-mode", installScript);
+        Assert.Contains("ui-only", installScript);
+        Assert.Contains("EnableLegacyMcp", installScript);
+        Assert.Contains("claude mcp remove agent-board", installScript);
+        Assert.Contains("codex mcp remove agent-board", installScript);
         foreach (string harnessKey in new[] { "'antigravity'", "'dsh'", "'paseo'", "'claude-code'", "'codex'" })
         {
             Assert.Contains(harnessKey, installScript);
         }
 
-        string installReleaseScriptPath = Path.Combine(repoRoot, "InstallRelease.ps1");
         Assert.True(File.Exists(installReleaseScriptPath), $"缺少发行安装脚本：{installReleaseScriptPath}");
         string installReleaseScript = File.ReadAllText(installReleaseScriptPath, Encoding.UTF8);
-        Assert.Contains("plugin\\skills\\agent-board\\references", installReleaseScript);
-        Assert.Contains("plugin\\rules\\AGENTS.md", installReleaseScript);
-        Assert.Contains("Join-Path $UserHome 'references'", installReleaseScript);
-        Assert.Contains("Join-Path $UserHome 'AGENTS.md'", installReleaseScript);
+        Assert.Contains("Sync-UserHomeSkillsAndRules", installReleaseScript);
+        Assert.Contains("agent-board-orchestrator", installReleaseScript);
+        Assert.Contains("agent-board-ops", installReleaseScript);
+        Assert.Contains("Join-Path $currentLink 'cli'", installReleaseScript);
+        Assert.Contains("server-host.json", installReleaseScript);
+        Assert.Contains("Ensure-UserPathContainsDirectory", installReleaseScript);
+        Assert.Contains("--mcp-mode", installReleaseScript);
+        Assert.Contains("ui-only", installReleaseScript);
+        Assert.Contains("EnableLegacyMcp", installReleaseScript);
 
-        HashSet<string> expectedEager = new(McpToolCatalog.GetEagerModelVisibleToolNames(), StringComparer.Ordinal);
+        HashSet<string> expectedUiOnlyEager = new(McpToolCatalog.GetUiOnlyEagerToolNames(), StringComparer.Ordinal);
         HashSet<string> installEager = ExtractPowerShellFallbackEagerTools(installScript);
         HashSet<string> releaseEager = ExtractPowerShellFallbackEagerTools(installReleaseScript);
-        Assert.True(expectedEager.SetEquals(installEager), $"Install.ps1 兜底 Eager 工具集合漂移：{string.Join(",", installEager)}");
-        Assert.True(expectedEager.SetEquals(releaseEager), $"InstallRelease.ps1 兜底 Eager 工具集合漂移：{string.Join(",", releaseEager)}");
+        Assert.True(expectedUiOnlyEager.SetEquals(installEager), $"Install.ps1 兜底 Eager 工具集合漂移：{string.Join(",", installEager)}");
+        Assert.True(expectedUiOnlyEager.SetEquals(releaseEager), $"InstallRelease.ps1 兜底 Eager 工具集合漂移：{string.Join(",", releaseEager)}");
+
+        string publishScript = File.ReadAllText(publishReleaseScriptPath, Encoding.UTF8);
+        Assert.Contains("AgentBoard.Cli.csproj", publishScript);
+        Assert.Contains("-p:PublishAot=true", publishScript);
+        Assert.Contains("$NoAot", publishScript);
+
+        string releaseWorkflow = File.ReadAllText(releaseWorkflowPath, Encoding.UTF8);
+        Assert.Contains("PublishRelease.ps1", releaseWorkflow);
+        Assert.Contains("-NoAot", releaseWorkflow);
+        Assert.Contains("cli/agentboard.exe", releaseWorkflow);
+        Assert.Contains("plugin/hooks.json", releaseWorkflow);
+
+        string syncAntigravity = File.ReadAllText(Path.Combine(repoRoot, "SyncAntigravity.ps1"), Encoding.UTF8);
+        Assert.Contains("sync-env", syncAntigravity);
+        Assert.Contains("--force", syncAntigravity);
+        Assert.Contains("/api/adapters/antigravity/handshake", syncAntigravity);
     }
 
     private static HashSet<string> ExtractPowerShellFallbackEagerTools(string scriptContent)
@@ -636,40 +729,57 @@ public sealed class DeepGovernancePhase3PromptAndSkillSlimmingTests : IDisposabl
         return section.ToArray();
     }
 
-    // 行为: AgentBoard/UpdateApplier同步UserHome的SKILL.md时同步复制references目录并清理旧文件
+    // 行为: AgentBoard/UpdateApplier同步UserHome的双角色Skill与AGENTS.md并清理旧单体遗留文件
     [Fact]
     public void UpdateApplier_SyncUserHomeSkillFiles_CopiesSkillAndReferencesAndCleansStaleFiles()
     {
         string userHome = Path.Combine(_tempDir, "user-home");
         string currentLink = Path.Combine(_tempDir, "current");
-        string pluginSkillDir = Path.Combine(currentLink, "plugin", "skills", "agent-board");
-        string pluginRefsDir = Path.Combine(pluginSkillDir, "references");
+        string pluginOrchDir = Path.Combine(currentLink, "plugin", "skills", "agent-board-orchestrator");
+        string pluginOrchRefsDir = Path.Combine(pluginOrchDir, "references");
+        string pluginOpsDir = Path.Combine(currentLink, "plugin", "skills", "agent-board-ops");
         string pluginRulesDir = Path.Combine(currentLink, "plugin", "rules");
-        Directory.CreateDirectory(pluginRefsDir);
+        Directory.CreateDirectory(pluginOrchRefsDir);
+        Directory.CreateDirectory(pluginOpsDir);
         Directory.CreateDirectory(pluginRulesDir);
 
-        File.WriteAllText(Path.Combine(pluginSkillDir, "SKILL.md"), "# Thin Skill Index\n", Encoding.UTF8);
         File.WriteAllText(Path.Combine(pluginRulesDir, "AGENTS.md"), "# Hard Boundaries\n", Encoding.UTF8);
-        File.WriteAllText(Path.Combine(pluginRefsDir, "orchestration-guide.md"), "# Orchestration\n", Encoding.UTF8);
-        File.WriteAllText(Path.Combine(pluginRefsDir, "walkthrough-guide.md"), "# Walkthrough\n", Encoding.UTF8);
-        File.WriteAllText(Path.Combine(pluginRefsDir, "workflow-playbook.md"), "# Playbook\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginOrchDir, "SKILL.md"), "# Orchestrator Skill\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginOrchRefsDir, "orchestration-guide.md"), "# Orchestration\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginOrchRefsDir, "walkthrough-guide.md"), "# Walkthrough\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginOrchRefsDir, "workflow-playbook.md"), "# Playbook\n", Encoding.UTF8);
+        File.WriteAllText(Path.Combine(pluginOpsDir, "SKILL.md"), "# Ops Skill\n", Encoding.UTF8);
 
-        // 预放过期引用文件，验证同步会清空旧目录避免残留
-        string staleRefPath = Path.Combine(userHome, "references", "obsolete.md");
-        Directory.CreateDirectory(Path.GetDirectoryName(staleRefPath)!);
-        File.WriteAllText(staleRefPath, "stale", Encoding.UTF8);
+        // 预放旧单体 SKILL.md、references/ 与 skills/agent-board/ 以及过期引用文件，验证同步会全部清理
+        string legacyRootSkill = Path.Combine(userHome, "SKILL.md");
+        string legacyRootRef = Path.Combine(userHome, "references", "obsolete.md");
+        string legacySkillsSub = Path.Combine(userHome, "skills", "agent-board", "SKILL.md");
+        string staleOrchFile = Path.Combine(userHome, "skills", "agent-board-orchestrator", "stale.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacyRootRef)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(legacySkillsSub)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(staleOrchFile)!);
+        File.WriteAllText(legacyRootSkill, "legacy", Encoding.UTF8);
+        File.WriteAllText(legacyRootRef, "stale", Encoding.UTF8);
+        File.WriteAllText(legacySkillsSub, "legacy", Encoding.UTF8);
+        File.WriteAllText(staleOrchFile, "stale", Encoding.UTF8);
 
         List<string> logs = [];
         UpdateApplier.SyncUserHomeSkillFiles(userHome, currentLink, logs.Add);
 
-        Assert.True(File.Exists(Path.Combine(userHome, "SKILL.md")));
-        Assert.Contains("# Thin Skill Index", File.ReadAllText(Path.Combine(userHome, "SKILL.md"), Encoding.UTF8));
         Assert.True(File.Exists(Path.Combine(userHome, "AGENTS.md")));
         Assert.Contains("# Hard Boundaries", File.ReadAllText(Path.Combine(userHome, "AGENTS.md"), Encoding.UTF8));
-        Assert.True(File.Exists(Path.Combine(userHome, "references", "orchestration-guide.md")));
-        Assert.True(File.Exists(Path.Combine(userHome, "references", "walkthrough-guide.md")));
-        Assert.True(File.Exists(Path.Combine(userHome, "references", "workflow-playbook.md")));
-        Assert.False(File.Exists(staleRefPath));
+        Assert.True(File.Exists(Path.Combine(userHome, "skills", "agent-board-orchestrator", "SKILL.md")));
+        Assert.Contains("# Orchestrator Skill", File.ReadAllText(Path.Combine(userHome, "skills", "agent-board-orchestrator", "SKILL.md"), Encoding.UTF8));
+        Assert.True(File.Exists(Path.Combine(userHome, "skills", "agent-board-orchestrator", "references", "orchestration-guide.md")));
+        Assert.True(File.Exists(Path.Combine(userHome, "skills", "agent-board-orchestrator", "references", "walkthrough-guide.md")));
+        Assert.True(File.Exists(Path.Combine(userHome, "skills", "agent-board-orchestrator", "references", "workflow-playbook.md")));
+        Assert.True(File.Exists(Path.Combine(userHome, "skills", "agent-board-ops", "SKILL.md")));
+        Assert.Contains("# Ops Skill", File.ReadAllText(Path.Combine(userHome, "skills", "agent-board-ops", "SKILL.md"), Encoding.UTF8));
+
+        Assert.False(File.Exists(legacyRootSkill));
+        Assert.False(Directory.Exists(Path.Combine(userHome, "references")));
+        Assert.False(Directory.Exists(Path.Combine(userHome, "skills", "agent-board")));
+        Assert.False(File.Exists(staleOrchFile));
     }
 
     private static string LocateRepoRoot()

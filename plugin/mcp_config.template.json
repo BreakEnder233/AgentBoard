@@ -6,68 +6,13 @@
         "{{SERVER_DLL}}",
         "--mcp-stdio",
         "--auto-start",
+        "--mcp-mode",
+        "ui-only",
         "--server-url",
         "{{SERVER_URL}}"
       ],
       "tools": {
         "open_agent_board": {
-          "eager": true
-        },
-        "board_list_tasks": {
-          "eager": true
-        },
-        "board_get_task": {
-          "eager": true
-        },
-        "board_get_progress": {
-          "eager": true
-        },
-        "board_create_task": {
-          "eager": true
-        },
-        "board_create_task_batch": {
-          "eager": true
-        },
-        "board_update_task": {
-          "eager": true
-        },
-        "board_publish_task": {
-          "eager": true
-        },
-        "board_submit_plan": {
-          "eager": true
-        },
-        "board_start_implementation": {
-          "eager": true
-        },
-        "board_run_tests": {
-          "eager": true
-        },
-        "board_manage_governance": {
-          "eager": true
-        },
-        "board_submit_for_merge": {
-          "eager": true
-        },
-        "board_complete_task": {
-          "eager": true
-        },
-        "board_wait_tasks": {
-          "eager": true
-        },
-        "board_send_message": {
-          "eager": true
-        },
-        "board_list_messages": {
-          "eager": true
-        },
-        "board_manage_attachments": {
-          "eager": true
-        },
-        "board_report_blocked": {
-          "eager": true
-        },
-        "board_workflow_run": {
           "eager": true
         }
       }

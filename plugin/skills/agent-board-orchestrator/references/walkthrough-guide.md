@@ -1,17 +1,17 @@
 # Walkthrough 交付验收与编写规范
 
-> 本文为 `SKILL.md` 的专题参考文档，仅当仓库开启 Walkthrough 或工单显式要求 `requireWalkthrough=true` 时按需阅读。
+> 本文为 `agent-board-orchestrator/SKILL.md` 的专题参考文档，仅当仓库开启 Walkthrough 或工单显式要求 `requireWalkthrough=true` 时按需阅读。
 
 ## 一、强制开关与适用范围
 
-- **默认关闭**：未开启仓库级 Walkthrough 且工单未要求 `requireWalkthrough=true` 时，**不要编写或生成 Walkthrough**。用户可在看板「仓库与逐用户配置」或通过 `board_manage_repositories(action="update", repoId=..., requireWalkthrough=true|false)` 按仓库自行开关。
-- **多子单统筹模式**：大部分工作只需父单开启，并由统筹父单的 `[收尾]` 会话统一编写 Walkthrough；普通子单（`parentTaskId` 非空）默认不继承、不编写，方案阶段不写；仅极少数高复杂度子单显式传 `requireWalkthrough=true` 以及无子单的独立工单需要在最终关闭前编写。
-- **交付门禁**：启用 Walkthrough 的工单在关闭前（`board_submit_for_merge` 或 `board_complete_task`）必须将非空 Walkthrough 写入该工单专属存储空间并登记到 `walkthroughDocPath`（推荐 `walkthrough.md`）；路径越界或文件为空将被拒绝关闭（`board_cancel_task` 撤销不受限）。
+- **默认关闭**：未开启仓库级 Walkthrough 且工单未要求 `requireWalkthrough=true` 时，**不要编写或生成 Walkthrough**。用户可在看板「仓库与逐用户配置」或通过 `agentboard repo update <repoId> --require-walkthrough true|false` 按仓库自行开关。
+- **多子单统筹模式**：大部分工作只需父单开启，并由统筹父单的 `[收尾]` 会话统一编写 Walkthrough；普通子单（`parentTaskId` 非空）默认不继承、不编写，方案阶段不写；仅极少数高复杂度子单显式传 `--require-walkthrough true` 以及无子单的独立工单需要在最终关闭前编写。
+- **交付门禁**：启用 Walkthrough 的工单在关闭前（`agentboard submit` 或 `agentboard complete`）必须将非空 Walkthrough 写入该工单专属存储空间并登记到 `walkthroughDocPath`（推荐 `walkthrough.md`）；路径越界或文件为空将被拒绝关闭（`agentboard task cancel` 撤销不受限）。
 
 ## 二、标准写入方式（任选其一）
 
-1. 先调 `board_manage_attachments(action="write_text", taskId=<ID>, relativePath="walkthrough.md", content="...", markAsWalkthrough=true)`，再调 `board_submit_for_merge` 或 `board_complete_task`；
-2. 直接在 `board_submit_for_merge` / `board_complete_task` 中传入 `walkthroughDocPath="walkthrough.md"` 与 `walkthroughContent="..."`（系统自动落盘并登记字段）。
+1. 先调 `agentboard file write <ID> --relative-path walkthrough.md --content @walkthrough.md --mark-as-walkthrough`，再调 `agentboard submit` 或 `agentboard complete`；
+2. 直接在 `agentboard submit` / `agentboard complete` 中传入 `--walkthrough-path walkthrough.md --walkthrough-file walkthrough.md`（系统自动落盘并登记字段）。
 
 ## 三、高可读编写标准
 

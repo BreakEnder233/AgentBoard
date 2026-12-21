@@ -21,6 +21,7 @@ param(
     [string]$ReleaseNotesFile = '',
     [switch]$SkipTests,
     [switch]$SkipUiBuild,
+    [switch]$NoAot,
     [switch]$PushGitHub
 )
 
@@ -366,7 +367,7 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
 try
 {
-    Write-Host "[3/6] 自包含发布 AgentBoard.Server（$Rid）..." -ForegroundColor Cyan
+    Write-Host "[3/6] 自包含发布 AgentBoard.Server 与 CLI（$Rid，CLI AOT=$(-not $NoAot)）..." -ForegroundColor Cyan
     $serverCsproj = Join-Path $repoRoot 'Src\AgentBoard.Server\AgentBoard.Server.csproj'
     $stageServerDir = Join-Path $stageDir 'server'
     $informationalVersion = "$Version+$commit"
@@ -380,7 +381,42 @@ try
         -o $stageServerDir
     if ($LASTEXITCODE -ne 0)
     {
-        throw "dotnet publish 失败（exit=$LASTEXITCODE）。"
+        throw "dotnet publish AgentBoard.Server 失败（exit=$LASTEXITCODE）。"
+    }
+
+    $cliCsproj = Join-Path $repoRoot 'Src\AgentBoard.Cli\AgentBoard.Cli.csproj'
+    $stageCliDir = Join-Path $stageDir 'cli'
+    if ($NoAot)
+    {
+        & dotnet publish $cliCsproj `
+            -c Release `
+            -r $Rid `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:PublishAot=false `
+            "-p:Version=$Version" `
+            "-p:InformationalVersion=$informationalVersion" `
+            -o $stageCliDir
+    }
+    else
+    {
+        & dotnet publish $cliCsproj `
+            -c Release `
+            -r $Rid `
+            -p:PublishAot=true `
+            "-p:Version=$Version" `
+            "-p:InformationalVersion=$informationalVersion" `
+            -o $stageCliDir
+    }
+    if ($LASTEXITCODE -ne 0)
+    {
+        throw "dotnet publish AgentBoard.Cli 失败（exit=$LASTEXITCODE）。"
+    }
+
+    $cliBinName = if ($Rid -like 'win-*') { 'agentboard.exe' } else { 'agentboard' }
+    if (-not (Test-Path -LiteralPath (Join-Path $stageCliDir $cliBinName) -PathType Leaf))
+    {
+        throw "CLI 发布产物缺失：$(Join-Path $stageCliDir $cliBinName)"
     }
 
     # 确认 wwwroot 已存在于 server/wwwroot
@@ -416,6 +452,7 @@ try
         version     = $Version
         commit      = $commit
         rid         = $Rid
+        cliAot      = (-not $NoAot)
         builtAtUtc  = $builtAtUtc
         repoSlug    = $RepoSlug
     }

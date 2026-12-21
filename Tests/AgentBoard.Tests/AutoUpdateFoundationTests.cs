@@ -6,6 +6,7 @@ using AgentBoard.Core.Constants;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Services;
 using AgentBoard.Git.Services;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
@@ -247,5 +248,73 @@ public sealed class AutoUpdateFoundationTests : IDisposable
             Assert.False(psi.UseShellExecute);
             Assert.Contains("--daemon", psi.ArgumentList);
         }
+    }
+
+    // 行为: AgentBoard/UpdateApplier通过current和bin双Junction实现Server+CLI原子切换与回滚并同步server-host.json
+    [Fact]
+    public void UpdateApplier_CliBinJunction_AndServerHostJson_SwitchAndRollbackAtomically()
+    {
+        string userHome = Path.Combine(_tempRoot, "junction-home");
+        string appDir = Path.Combine(userHome, UserConfigConsts.APP_SUBDIR);
+        string releasesDir = Path.Combine(appDir, UpdateService.RELEASES_SUBDIR);
+        string currentLink = Path.Combine(appDir, UpdateService.CURRENT_SUBDIR);
+        string binLink = Path.Combine(userHome, "bin");
+
+        string v1Dir = Path.Combine(releasesDir, "v0.5.0");
+        string v2Dir = Path.Combine(releasesDir, "v0.6.0");
+        Directory.CreateDirectory(Path.Combine(v1Dir, "server"));
+        Directory.CreateDirectory(Path.Combine(v1Dir, "cli"));
+        Directory.CreateDirectory(Path.Combine(v2Dir, "server"));
+        Directory.CreateDirectory(Path.Combine(v2Dir, "cli"));
+
+        string cliExeName = OperatingSystem.IsWindows() ? "agentboard.exe" : "agentboard";
+        string srvExeName = OperatingSystem.IsWindows()
+            ? ServerHostCommandResolver.SERVER_EXE_NAME_WINDOWS
+            : ServerHostCommandResolver.SERVER_EXE_NAME_UNIX;
+
+        File.WriteAllText(Path.Combine(v1Dir, "server", srvExeName), "server-0.5.0");
+        File.WriteAllText(Path.Combine(v1Dir, "cli", cliExeName), "cli-0.5.0");
+        File.WriteAllText(Path.Combine(v2Dir, "server", srvExeName), "server-0.6.0");
+        File.WriteAllText(Path.Combine(v2Dir, "cli", cliExeName), "cli-0.6.0");
+
+        List<string> logs = [];
+
+        // 1. 初始激活 v0.5.0 并建立 bin -> current/cli Junction 与 server-host.json
+        UpdateApplier.SwitchCurrentDirectoryLink(currentLink, v1Dir, logs.Add);
+        UpdateApplier.EnsureCliBinDirectoryLink(userHome, currentLink, logs.Add);
+        UpdateApplier.WriteServerHostDescriptor(
+            userHome,
+            "http://127.0.0.1:18490/",
+            Path.Combine(currentLink, "server", srvExeName),
+            currentLink,
+            nameof(Enum_UpdateInstallMode.ReleaseBundle),
+            "boot-v1",
+            logs.Add);
+
+        Assert.True(File.GetAttributes(binLink).HasFlag(FileAttributes.ReparsePoint));
+        Assert.Equal("cli-0.5.0", File.ReadAllText(Path.Combine(binLink, cliExeName)));
+        Assert.Equal("server-0.5.0", File.ReadAllText(Path.Combine(currentLink, "server", srvExeName)));
+
+        string hostJsonPath = Path.Combine(userHome, ProtocolConsts.SERVER_HOST_FILE_NAME);
+        Assert.True(File.Exists(hostJsonPath));
+        ServerHostDescriptor? desc1 = JsonSerializer.Deserialize(
+            File.ReadAllText(hostJsonPath),
+            CliProtocolJsonContext.Default.ServerHostDescriptor);
+        Assert.NotNull(desc1);
+        Assert.Equal("http://127.0.0.1:18490", desc1!.ServerUrl);
+        Assert.Equal("ReleaseBundle", desc1.InstallMode);
+        Assert.Equal("boot-v1", desc1.BootId);
+
+        // 2. 原子切换 current -> v0.6.0，bin Junction 无需重建即同步指向 cli-0.6.0
+        UpdateApplier.SwitchCurrentDirectoryLink(currentLink, v2Dir, logs.Add);
+        UpdateApplier.EnsureCliBinDirectoryLink(userHome, currentLink, logs.Add);
+        Assert.Equal("cli-0.6.0", File.ReadAllText(Path.Combine(binLink, cliExeName)));
+        Assert.Equal("server-0.6.0", File.ReadAllText(Path.Combine(currentLink, "server", srvExeName)));
+
+        // 3. 回滚 current -> v0.5.0，Server 与 CLI 同步原子回退
+        UpdateApplier.SwitchCurrentDirectoryLink(currentLink, v1Dir, logs.Add);
+        UpdateApplier.EnsureCliBinDirectoryLink(userHome, currentLink, logs.Add);
+        Assert.Equal("cli-0.5.0", File.ReadAllText(Path.Combine(binLink, cliExeName)));
+        Assert.Equal("server-0.5.0", File.ReadAllText(Path.Combine(currentLink, "server", srvExeName)));
     }
 }
