@@ -569,7 +569,7 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         Assert.False(paseoAdapter.Launches[2].ReadOnlyMode);
         Assert.False(board.GetTaskDetail(parentTask.Id)!.Task.SessionLaunchedReadOnly);
 
-        // 4) 不支持原生只读模式的适配器（Antigravity）-> ReadOnlyMode=false，开工不强制切新会话
+        // 4) 不支持原生只读沙箱的适配器（Antigravity）-> 下发 InteractiveCli 激活降级只读提示，但 SessionLaunchedReadOnly=false 开工不强制切新会话
         TaskItem agPlan = board.CreateTask(new CreateTaskRequest
         {
             Title = "Antigravity方案单",
@@ -580,7 +580,7 @@ public sealed class EngineeringGuardsPhase2Tests : IDisposable
         TaskItem claimedAg = board.TryClaimNextQueuedTask(x => x.Id == agPlan.Id)!;
         await coordinator.DispatchClaimedTaskAsync(claimedAg, CancellationToken.None);
         Assert.Single(agAdapter.Launches);
-        Assert.False(agAdapter.Launches[0].ReadOnlyMode);
+        Assert.Equal(Enum_ReadOnlyModeKind.InteractiveCli, agAdapter.Launches[0].ReadOnlyModeKind);
         Assert.False(board.GetTaskDetail(agPlan.Id)!.Task.SessionLaunchedReadOnly);
 
         board.MarkPlanSubmitted(agPlan.Id, "AG方案", null, "# AG Plan", ["Docs/**"]);

@@ -7,13 +7,13 @@
     3. 不绑定 Antigravity：-Harness auto 会自动探测本机已安装的 Harness（Antigravity / DeepSeek Harness / Paseo / Claude Code / Codex）并仅接入已安装环境，同时生成通用 MCP 配置片段供任意客户端使用。
     4. 若后台服务已在线，自动执行局部排空与无锁腾挪，实现 0 秒停机热更新。
 .EXAMPLE
-    pwsh -File Tools/AgentBoard/Install.ps1
+    pwsh -File Install.ps1
 .EXAMPLE
-    pwsh -File Tools/AgentBoard/Install.ps1 -Harness dsh,claude-code -DefaultAdapter deepseek-harness
+    pwsh -File Install.ps1 -Harness dsh,claude-code -DefaultAdapter deepseek-harness
 .EXAMPLE
-    pwsh -File Tools/AgentBoard/Install.ps1 -RepoRoot D:\Workspace\MyRepo
+    pwsh -File Install.ps1 -RepoRoot D:\Workspace\MyRepo
 .EXAMPLE
-    pwsh -File Tools/AgentBoard/Install.ps1 -Uninstall
+    pwsh -File Install.ps1 -Uninstall
 #>
 [CmdletBinding()]
 param(
@@ -155,10 +155,10 @@ function Cleanup-UnlockedOldRuntimes {
 
 function Stop-AgentBoardDaemons {
     param([switch]$IncludeHelpers)
-    $running = Get-CimInstance Win32_Process -Filter "Name = 'dotnet.exe'" -ErrorAction SilentlyContinue |
+    $running = Get-CimInstance Win32_Process -Filter "Name = 'dotnet.exe' OR Name = 'AgentBoard.Server.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.CommandLine -and
-            $_.CommandLine -like '*AgentBoard.Server.dll*' -and
+            ($_.CommandLine -like '*AgentBoard.Server.dll*' -or $_.Name -ieq 'AgentBoard.Server.exe') -and
             ($IncludeHelpers -or $_.CommandLine -like '*--daemon*')
         }
     foreach ($proc in $running)
@@ -206,7 +206,13 @@ function Move-LockedRuntimeFiles {
             {
                 New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
             }
-            [System.IO.File]::Move($file.FullName, (Join-Path $backupDir $file.Name), $true)
+            $destBackupFile = Join-Path $backupDir $file.Name
+            if (Test-Path -LiteralPath $destBackupFile)
+            {
+                $destBackupFile = Join-Path $backupDir ("{0}.{1}" -f $file.Name, [Guid]::NewGuid().ToString('N').Substring(0, 6))
+            }
+            # 兼容 Windows PowerShell 5.1 (.NET Framework 4.x) 与 pwsh (.NET 8+)：仅使用 2 参数 Move 重载
+            [System.IO.File]::Move($file.FullName, $destBackupFile)
             $movedCount++
         }
     }
@@ -233,16 +239,8 @@ function Set-DirectoryJunction {
         $item = Get-Item -LiteralPath $LinkPath -Force
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
         {
-            if ($env:OS -eq 'Windows_NT')
-            {
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = 'Continue'
-                try { cmd /c rmdir "`"$LinkPath`"" 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
-            }
-            if (Test-Path -LiteralPath $LinkPath)
-            {
-                [System.IO.Directory]::Delete($LinkPath, $false)
-            }
+            # 直接删除重解析点本身（不递归删目标目录内容），避免 PS 5.1 下 cmd /c 含空格路径引号错乱
+            [System.IO.Directory]::Delete($LinkPath, $false)
         }
         else
         {
@@ -253,21 +251,7 @@ function Set-DirectoryJunction {
 
     if ($env:OS -eq 'Windows_NT')
     {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try
-        {
-            $mklinkOutput = (cmd /c mklink /J "`"$LinkPath`"" "`"$fullTarget`"" 2>&1 | Out-String).Trim()
-            $mklinkExit = $LASTEXITCODE
-        }
-        finally
-        {
-            $ErrorActionPreference = $prevEap
-        }
-        if ($mklinkExit -ne 0)
-        {
-            throw "创建目录联接失败：$LinkPath -> $fullTarget`n$mklinkOutput"
-        }
+        New-Item -ItemType Junction -Path $LinkPath -Target $fullTarget -Force | Out-Null
     }
     else
     {
@@ -279,6 +263,18 @@ function Ensure-UserPathContainsDirectory {
     param([string]$DirectoryPath)
     if ([string]::IsNullOrWhiteSpace($DirectoryPath)) { return }
     $normalizedTarget = [System.IO.Path]::GetFullPath($DirectoryPath).TrimEnd('\', '/')
+    if ($env:OS -ne 'Windows_NT')
+    {
+        $procSep = [System.IO.Path]::PathSeparator
+        $procPath = [Environment]::GetEnvironmentVariable('Path', 'Process')
+        $procEntries = if (-not [string]::IsNullOrWhiteSpace($procPath)) { @($procPath.Split($procSep) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
+        if ($procEntries -notcontains $normalizedTarget)
+        {
+            [Environment]::SetEnvironmentVariable('Path', $(if ($procEntries.Count -gt 0) { ($normalizedTarget + $procSep + ($procEntries -join $procSep)) } else { $normalizedTarget }), 'Process')
+            Write-Host "  提示：非 Windows 环境请将 CLI 目录加入 shell profile PATH：$normalizedTarget" -ForegroundColor Yellow
+        }
+        return
+    }
     $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $entries = @()
     if (-not [string]::IsNullOrWhiteSpace($currentUserPath))
@@ -518,13 +514,7 @@ if ($Uninstall)
         $binItem = Get-Item -LiteralPath $binLinkUninstall -Force
         if ($binItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
         {
-            if ($env:OS -eq 'Windows_NT')
-            {
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = 'Continue'
-                try { cmd /c rmdir "`"$binLinkUninstall`"" 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
-            }
-            if (Test-Path -LiteralPath $binLinkUninstall) { [System.IO.Directory]::Delete($binLinkUninstall, $false) }
+            [System.IO.Directory]::Delete($binLinkUninstall, $false)
             Write-Host "  已移除 CLI 联接：$binLinkUninstall" -ForegroundColor Green
         }
     }
@@ -884,6 +874,11 @@ try
                         Copy-Item -Path $item.FullName -Destination $destItemPath -Force
                     }
                 }
+                $legacyAgSkillDir = Join-Path $AntigravityPluginDir 'skills\agent-board'
+                if (Test-Path -LiteralPath $legacyAgSkillDir)
+                {
+                    try { Remove-Item -LiteralPath $legacyAgSkillDir -Recurse -Force -ErrorAction Stop } catch {}
+                }
 
                 $eagerTools = Get-AntigravityEagerMcpTools -ServerDllPath $serverDll
                 $agStdioArgs = @(
@@ -1075,9 +1070,10 @@ try
             throw "新版 AgentBoard.Server 在 12 秒内未响应 $normalizedUrl/api/board"
         }
 
-        if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_LS_ADDRESS) -and -not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CSRF_TOKEN))
+        $isInPaseoSession = (-not [string]::IsNullOrWhiteSpace($env:PASEO_AGENT_ID)) -or (-not [string]::IsNullOrWhiteSpace($env:PASEO_WORKSPACE_ID))
+        if ((-not $isInPaseoSession) -and (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_LS_ADDRESS)) -and (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CSRF_TOKEN)))
         {
-            & (Join-Path $agentBoardRoot 'SyncAntigravity.ps1') -ServerUrl $normalizedUrl
+            & (Join-Path $agentBoardRoot 'SyncAntigravity.ps1') -ServerUrl $normalizedUrl -UserHome $UserHome
         }
 
         if ($null -ne $prevRuntime -and $readyPayload.hasActiveRepository)

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -7,6 +8,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Adapters.Services;
+using AgentBoard.Cli;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
@@ -775,6 +777,134 @@ public sealed class AgentBoardCliEndToEndTests : IDisposable
         using TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    // 行为: AgentBoard/CLI空格布尔标志不反转且角色只收窄绝不提权且file-delete与Windows引号转义正确
+    [Fact]
+    public async Task CliAuditFixes_BoolFlagsRoleNarrowingAndWindowsQuoting_WorkEndToEnd()
+    {
+        // 1) ServerAutoStarter.QuoteWindowsArg 标准 CommandLineToArgvW 转义（保留含空格路径与 UNC 路径反斜杠）
+        Assert.Equal("\"C:\\Users\\My Name\\.agentboard\"", ServerAutoStarter.QuoteWindowsArg(@"C:\Users\My Name\.agentboard"));
+        Assert.Equal("\"\\\\server\\share\\my home\"", ServerAutoStarter.QuoteWindowsArg(@"\\server\share\my home"));
+        Assert.Equal("\"C:\\path with space\\\\\"", ServerAutoStarter.QuoteWindowsArg(@"C:\path with space\"));
+
+        string userHome = Path.Combine(_tempRoot, "home-audit-fixes");
+        Directory.CreateDirectory(userHome);
+        string repoRoot = Path.Combine(_tempRoot, "repo-audit-fixes");
+        Directory.CreateDirectory(repoRoot);
+        File.WriteAllText(Path.Combine(repoRoot, "README.md"), "# Audit Fixes\n", new UTF8Encoding(false));
+
+        await using FullTestServerHost host = await StartFullTestHostAsync(userHome);
+        await host.Manager.AddOrCreateRepositoryAsync(
+            repoRoot,
+            name: "AuditFixesRepo",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: true);
+
+        // 2) 空格分隔布尔标志：--auto-merge false --publish false 不得静默反转为 true
+        CliRunResult createRes = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "task", "create",
+                "--title", "Draft Parent",
+                "--execution-mode", "PlanOnly",
+                "--auto-merge", "false",
+                "--publish", "false"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, createRes.ExitCode);
+        using JsonDocument createDoc = JsonDocument.Parse(createRes.StdOut);
+        JsonElement createdTask = createDoc.RootElement.GetProperty("data");
+        long parentId = createdTask.GetProperty("id").GetInt64();
+        Assert.Equal("Draft", createdTask.GetProperty("status").GetString());
+        Assert.False(createdTask.GetProperty("autoMerge").GetBoolean());
+
+        // 3) 位置参数前导 # 容错（如 #1）
+        CliRunResult getByHashRes = await RunCliAsync(
+            ["--no-auto-start", "--no-sync-env", "task", "get", $"#{parentId}"],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, getByHashRes.ExitCode);
+
+        // 4) CLI 角色只收窄绝不提权：环境变量 AGENTBOARD_ROLE=worker 时，传入 --role ops 仍须被拒绝 (exit=5)
+        CliRunResult escalateRes = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "--role", "ops",
+                "task", "create", "--title", "Should Be Denied"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot,
+            extraEnv: new Dictionary<string, string?>
+            {
+                [ProtocolConsts.ENV_ROLE] = ProtocolConsts.ROLE_WORKER
+            });
+        Assert.Equal(CliExitCodes.Forbidden, escalateRes.ExitCode);
+
+        // 5) file write 支持 --mark-walkthrough 别名，且 file delete <taskId> --path <rel> 不受 AGENTBOARD_TASK_ID 错位误删
+        CliRunResult createOtherRes = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "task", "create", "--title", "Other Task", "--publish", "false"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, createOtherRes.ExitCode);
+        long otherTaskId = JsonDocument.Parse(createOtherRes.StdOut).RootElement.GetProperty("data").GetProperty("id").GetInt64();
+
+        CliRunResult writeParent = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "file", "write", parentId.ToString(CultureInfo.InvariantCulture),
+                "--relative-path", "notes.md", "--content", "parent-note", "--mark-walkthrough"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, writeParent.ExitCode);
+
+        CliRunResult writeOther = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "file", "write", otherTaskId.ToString(CultureInfo.InvariantCulture),
+                "--relative-path", "notes.md", "--content", "other-note"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, writeOther.ExitCode);
+
+        CliRunResult delParent = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "file", "delete", parentId.ToString(CultureInfo.InvariantCulture), "--path", "notes.md"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot,
+            extraEnv: new Dictionary<string, string?>
+            {
+                [ProtocolConsts.ENV_TASK_ID] = otherTaskId.ToString(CultureInfo.InvariantCulture)
+            });
+        Assert.Equal(CliExitCodes.Success, delParent.ExitCode);
+
+        // 确认 otherTaskId 的 notes.md 完好无损，未被误删
+        CliRunResult readOther = await RunCliAsync(
+            [
+                "--no-auto-start", "--no-sync-env",
+                "file", "read", otherTaskId.ToString(CultureInfo.InvariantCulture), "--path", "notes.md"
+            ],
+            host.BaseUrl,
+            userHome,
+            workingDirectory: repoRoot);
+        Assert.Equal(CliExitCodes.Success, readOther.ExitCode);
+        Assert.Contains("other-note", readOther.StdOut, StringComparison.Ordinal);
     }
 
     private static async Task<FullTestServerHost> StartFullTestHostAsync(string userHome)

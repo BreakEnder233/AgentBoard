@@ -108,24 +108,6 @@ internal partial class CliJsonContext : JsonSerializerContext
 
 internal static class CliJson
 {
-    public static readonly JsonSerializerOptions Compact = CreateOptions(indented: false);
-    public static readonly JsonSerializerOptions Pretty = CreateOptions(indented: true);
-
-    private static JsonSerializerOptions CreateOptions(bool indented)
-    {
-        return new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            PropertyNameCaseInsensitive = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            WriteIndented = indented,
-            TypeInfoResolver = JsonTypeInfoResolver.Combine(CliJsonContext.Default, CliProtocolJsonContext.Default)
-        };
-    }
-
-    public static JsonSerializerOptions GetOptions(bool pretty) => pretty ? Pretty : Compact;
-
     public static string Serialize<T>(T value, JsonTypeInfo<T> typeInfo, bool pretty = false)
     {
         using MemoryStream ms = new();

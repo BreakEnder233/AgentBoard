@@ -112,11 +112,11 @@ internal static class CliHelpText
             case "audit":
                 Console.WriteLine("用法:");
                 Console.WriteLine("  agentboard gov get [taskId]");
-                Console.WriteLine("  agentboard gov check-scope [taskId] [--base-ref R]");
+                Console.WriteLine("  agentboard gov check-scope [taskId] --paths <p1,p2>");
                 Console.WriteLine("  agentboard gov request-expand [taskId] --paths <p1,p2> [--reason <r|@file>]   (别名: scope expand)");
                 Console.WriteLine("  agentboard gov record-review [taskId] --verdict Passed|NeedsChanges|Blocked [--summary <s|@file>] [--findings ...]");
-                Console.WriteLine("  agentboard gov approve-expand|reject-expand [taskId] [--pending-revision-id N] ...");
-                Console.WriteLine("  agentboard gov run-parent-audit [taskId] [--base-ref R]                       (别名: audit run)");
+                Console.WriteLine("  agentboard gov approve-expand|reject-expand [taskId] [--pending-revision-id N] [--from-task-id <parentId>] ...");
+                Console.WriteLine("  agentboard gov run-parent-audit [taskId]                                       (别名: audit run)");
                 Console.WriteLine("  agentboard gov record-parent-audit [taskId] --verdict Passed|NeedsChanges|Blocked --auditor-id A [--findings ...] (别名: audit record)");
                 Console.WriteLine("  agentboard gov export-report [taskId] [--output-path P] [--write-walkthrough-skeleton]");
                 Console.WriteLine("  agentboard gov grant-scale-waiver [taskId] [--reason R] [--max-added-test-methods N] [--max-added-test-lines N] [--allow-unbounded]");

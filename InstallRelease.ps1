@@ -196,20 +196,8 @@ function Remove-JunctionSafely {
     $item = Get-Item -LiteralPath $JunctionPath -Force
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
     {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try
-        {
-            cmd /c rmdir "`"$JunctionPath`"" 2>$null | Out-Null
-        }
-        finally
-        {
-            $ErrorActionPreference = $prevEap
-        }
-        if (Test-Path -LiteralPath $JunctionPath)
-        {
-            [System.IO.Directory]::Delete($JunctionPath, $false)
-        }
+        # 直接删除重解析点本身（绝不递归删目标内容），兼容 PS 5.1/7 及含空格路径
+        [System.IO.Directory]::Delete($JunctionPath, $false)
     }
     else
     {
@@ -217,8 +205,37 @@ function Remove-JunctionSafely {
     }
 }
 
+function Move-LockedReleaseFiles {
+    param(
+        [string]$TargetDir,
+        [string]$OldRuntimeRoot
+    )
+    if (-not (Test-Path -LiteralPath $TargetDir)) { return }
+    $backupDir = Join-Path $OldRuntimeRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
+    foreach ($file in @(Get-ChildItem -LiteralPath $TargetDir -File -Recurse -ErrorAction SilentlyContinue))
+    {
+        try
+        {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+        }
+        catch
+        {
+            if (-not (Test-Path -LiteralPath $backupDir))
+            {
+                New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+            }
+            $destFile = Join-Path $backupDir ("{0}.{1}" -f $file.Name, [Guid]::NewGuid().ToString('N').Substring(0, 6))
+            [System.IO.File]::Move($file.FullName, $destFile)
+        }
+    }
+}
+
 function Copy-PackageDirectory {
-    param([string]$SourceDir, [string]$DestDir)
+    param(
+        [string]$SourceDir,
+        [string]$DestDir,
+        [string]$OldRuntimeRoot = ''
+    )
 
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
     foreach ($item in @(Get-ChildItem -LiteralPath $SourceDir -Force))
@@ -228,9 +245,30 @@ function Copy-PackageDirectory {
         {
             if (Test-Path -LiteralPath $targetItem)
             {
-                Remove-Item -LiteralPath $targetItem -Recurse -Force
+                try
+                {
+                    Remove-Item -LiteralPath $targetItem -Recurse -Force -ErrorAction Stop
+                }
+                catch
+                {
+                    if (-not [string]::IsNullOrWhiteSpace($OldRuntimeRoot))
+                    {
+                        Move-LockedReleaseFiles -TargetDir $targetItem -OldRuntimeRoot $OldRuntimeRoot
+                    }
+                    else
+                    {
+                        throw
+                    }
+                }
             }
-            Copy-Item -LiteralPath $item.FullName -Destination $targetItem -Recurse -Force
+            if (Test-Path -LiteralPath $targetItem)
+            {
+                Copy-Item -Path (Join-Path $item.FullName '*') -Destination $targetItem -Recurse -Force
+            }
+            else
+            {
+                Copy-Item -LiteralPath $item.FullName -Destination $targetItem -Recurse -Force
+            }
         }
         else
         {
@@ -283,21 +321,7 @@ function Set-DirectoryJunction {
 
     if ($env:OS -eq 'Windows_NT')
     {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try
-        {
-            $mklinkOutput = (cmd /c mklink /J "`"$LinkPath`"" "`"$fullTarget`"" 2>&1 | Out-String).Trim()
-            $mklinkExit = $LASTEXITCODE
-        }
-        finally
-        {
-            $ErrorActionPreference = $prevEap
-        }
-        if ($mklinkExit -ne 0)
-        {
-            throw "创建目录联接失败：$LinkPath -> $fullTarget`n$mklinkOutput"
-        }
+        New-Item -ItemType Junction -Path $LinkPath -Target $fullTarget -Force | Out-Null
     }
     else
     {
@@ -309,6 +333,18 @@ function Ensure-UserPathContainsDirectory {
     param([string]$DirectoryPath)
     if ([string]::IsNullOrWhiteSpace($DirectoryPath)) { return }
     $normalizedTarget = [System.IO.Path]::GetFullPath($DirectoryPath).TrimEnd('\', '/')
+    if ($env:OS -ne 'Windows_NT')
+    {
+        $procSep = [System.IO.Path]::PathSeparator
+        $procPath = [Environment]::GetEnvironmentVariable('Path', 'Process')
+        $procEntries = if (-not [string]::IsNullOrWhiteSpace($procPath)) { @($procPath.Split($procSep) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
+        if ($procEntries -notcontains $normalizedTarget)
+        {
+            [Environment]::SetEnvironmentVariable('Path', $(if ($procEntries.Count -gt 0) { ($normalizedTarget + $procSep + ($procEntries -join $procSep)) } else { $normalizedTarget }), 'Process')
+            Write-Host "  提示：非 Windows 环境请将 CLI 目录加入 shell profile PATH：$normalizedTarget" -ForegroundColor Yellow
+        }
+        return
+    }
     $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $entries = @()
     if (-not [string]::IsNullOrWhiteSpace($currentUserPath))
@@ -650,7 +686,15 @@ if (-not $isSameSourceDir)
 
     Write-Host "[2/5] 部署发行包至 $releaseTargetDir ..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $releasesRoot | Out-Null
-    Copy-PackageDirectory -SourceDir $packageRoot -DestDir $releaseTargetDir
+    $releaseOldRuntimeRoot = Join-Path $appRoot '.old-runtime'
+    if (Test-Path -LiteralPath $releaseOldRuntimeRoot)
+    {
+        foreach ($oldDir in @(Get-ChildItem -LiteralPath $releaseOldRuntimeRoot -Directory -ErrorAction SilentlyContinue))
+        {
+            try { Remove-Item -LiteralPath $oldDir.FullName -Recurse -Force -ErrorAction Stop } catch {}
+        }
+    }
+    Copy-PackageDirectory -SourceDir $packageRoot -DestDir $releaseTargetDir -OldRuntimeRoot $releaseOldRuntimeRoot
 }
 else
 {
@@ -772,6 +816,11 @@ foreach ($h in $targetHarnesses)
                 {
                     Copy-Item -LiteralPath $item.FullName -Destination $destItemPath -Force
                 }
+            }
+            $legacyAgSkillDir = Join-Path $AntigravityPluginDir 'skills\agent-board'
+            if (Test-Path -LiteralPath $legacyAgSkillDir)
+            {
+                try { Remove-Item -LiteralPath $legacyAgSkillDir -Recurse -Force -ErrorAction Stop } catch {}
             }
 
             $eagerTools = Get-AntigravityEagerMcpTools -ServerExePath $serverExe
@@ -961,11 +1010,12 @@ if (-not $SkipRestart)
         throw "新版 AgentBoard.Server 在 12 秒内未响应 $normalizedUrl/api/board"
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_LS_ADDRESS) -and -not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CSRF_TOKEN))
+    $isInPaseoSession = (-not [string]::IsNullOrWhiteSpace($env:PASEO_AGENT_ID)) -or (-not [string]::IsNullOrWhiteSpace($env:PASEO_WORKSPACE_ID))
+    if ((-not $isInPaseoSession) -and (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_LS_ADDRESS)) -and (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_CSRF_TOKEN)))
     {
         if (Test-Path -LiteralPath $syncScriptCurrent -PathType Leaf)
         {
-            & $syncScriptCurrent -ServerUrl $normalizedUrl
+            & $syncScriptCurrent -ServerUrl $normalizedUrl -UserHome $UserHome
         }
     }
 

@@ -673,7 +673,7 @@ public sealed class MultiRepoMcpDispatcher
                 explicitRepoOverride: explicitRepoId);
             IRepoMcpToolExecutor executor = targetContext.McpDispatcher;
             McpToolExecutionResult execResult = await executor
-                .ExecuteToolAsync(toolName, args, new McpToolCallContext(boundTaskId), cancellationToken)
+                .ExecuteToolAsync(toolName, args, new McpToolCallContext(boundTaskId, context.Channel), cancellationToken)
                 .ConfigureAwait(false);
             sw.Stop();
 
@@ -1272,6 +1272,11 @@ public sealed class MultiRepoMcpDispatcher
 
     private static (string Code, int HttpStatus) ClassifyToolExecutionError(McpToolExecutionResult execResult)
     {
+        if (!string.IsNullOrWhiteSpace(execResult.ErrorCode) && execResult.SuggestedHttpStatusCode is >= 400 and < 600)
+        {
+            return (execResult.ErrorCode, execResult.SuggestedHttpStatusCode.Value);
+        }
+
         if (execResult.StructuredContent is not null)
         {
             try

@@ -400,6 +400,14 @@ try
     }
     else
     {
+        if ($env:OS -eq 'Windows_NT' -and $null -eq (Get-Command 'vswhere.exe' -ErrorAction SilentlyContinue))
+        {
+            $vsInstallerDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+            if (Test-Path -LiteralPath (Join-Path $vsInstallerDir 'vswhere.exe'))
+            {
+                $env:PATH = "$vsInstallerDir;$env:PATH"
+            }
+        }
         & dotnet publish $cliCsproj `
             -c Release `
             -r $Rid `

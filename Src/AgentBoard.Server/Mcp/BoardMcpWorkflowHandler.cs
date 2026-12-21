@@ -1472,7 +1472,7 @@ public sealed class BoardMcpWorkflowHandler
             && !string.Equals(carrierRaw.Trim(), "SessionLocal", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException(
-                $"[SESSION_LOCAL_ONLY] board_workflow_run(start) 仅支持 session_local 载体，不支持 '{carrierRaw}'。");
+                $"[SESSION_LOCAL_ONLY] `agentboard wf start` 仅支持 session_local 载体，不支持 '{carrierRaw}'。");
         }
 
         string workflowId = McpJsonArgReader.RequireString(args, "workflowId").Trim();

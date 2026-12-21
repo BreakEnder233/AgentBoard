@@ -58,13 +58,15 @@ internal sealed class ResolvedCliContext
         long? taskId = options.TaskId ?? TryParsePositiveLong(
             Environment.GetEnvironmentVariable(ProtocolConsts.ENV_TASK_ID));
 
-        string? role = FirstNonEmpty(
-            options.Role,
-            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ROLE));
+        // 角色/策略只收窄绝不提权：同时存在环境变量与命令行参数时取最窄权限；
+        // 若任一来源为未知策略值，保留未知值交给服务端返回 403 CLI_ROLE_FORBIDDEN。
+        string? role = ResolveNarrowestRoleConstraint(
+            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ROLE),
+            options.Role);
 
-        string? toolProfile = FirstNonEmpty(
-            options.ToolProfile,
-            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_TOOL_PROFILE));
+        string? toolProfile = ResolveNarrowestRoleConstraint(
+            Environment.GetEnvironmentVariable(ProtocolConsts.ENV_TOOL_PROFILE),
+            options.ToolProfile);
 
         // 会话反查优先级：AGENTBOARD_SESSION_ID > PASEO_AGENT_ID > ANTIGRAVITY_CONVERSATION_ID
         string? sessionId = FirstNonEmpty(
@@ -264,6 +266,41 @@ internal sealed class ResolvedCliContext
         }
 
         return req;
+    }
+
+    public static string? ResolveNarrowestRoleConstraint(params string?[] candidates)
+    {
+        string? chosen = null;
+        int chosenRank = int.MaxValue;
+        foreach (string? raw in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string trimmed = raw.Trim();
+            int rank = trimmed.ToLowerInvariant() switch
+            {
+                ProtocolConsts.ROLE_WORKER => 1,
+                ProtocolConsts.ROLE_ORCHESTRATOR => 2,
+                ProtocolConsts.ROLE_OPS or "full" or "default" or "all" => 3,
+                _ => 0
+            };
+            // rank=0 表示未知非法策略，直接返回让服务端 fail-closed 403 拒绝，禁止被其他来源覆盖绕过。
+            if (rank == 0)
+            {
+                return trimmed;
+            }
+
+            if (rank < chosenRank)
+            {
+                chosenRank = rank;
+                chosen = trimmed;
+            }
+        }
+
+        return chosen;
     }
 
     public static string? FirstNonEmpty(params string?[] candidates)

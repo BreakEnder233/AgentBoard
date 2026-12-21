@@ -738,17 +738,7 @@ public static class McpStdioBridge
     }
 
     internal static bool IsSafeAsciiHeaderValue(string value)
-    {
-        foreach (char c in value)
-        {
-            if (c < 0x20 || c > 0x7E)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+        => ProtocolConsts.IsSafeAsciiHeaderValue(value);
 
     private static async Task DiscoverPrimaryRootAsync(
         TextWriter stdout,

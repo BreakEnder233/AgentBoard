@@ -459,7 +459,7 @@ public static class TaskPromptBuilder
             string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
             sb.AppendLine();
             sb.AppendLine("## Walkthrough 交付硬性要求（未填写禁止关闭）");
-            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`agentboard file write{ctxFlags} --relative-path walkthrough.md --mark-walkthrough`，或在交卷/关闭时传 `--walkthrough-path` / `--walkthrough-file`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
+            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`agentboard file write{ctxFlags} --relative-path walkthrough.md --mark-as-walkthrough`，或在交卷/关闭时传 `--walkthrough-path` / `--walkthrough-file`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
         }
 
         List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();
@@ -630,10 +630,10 @@ public static class TaskPromptBuilder
 
         if (task.ParentTaskId.HasValue)
         {
-            string expandCmd = $"agentboard scope expand{ctxFlags} --paths \"...\"";
+            string expandCmd = $"agentboard scope expand{ctxFlags} --paths \"...\" --reason \"...\"";
             string waitCmd = $"agentboard collab wait{ctxFlags}";
             string blockCmd = $"agentboard block{ctxFlags} --reason \"...\"";
-            sb.AppendLine($"4. **扩范围/阻塞**：严禁跳过父单找人工；先 `{expandCmd}` 或联系父单 `#{task.ParentTaskId.Value}`，再 `{waitCmd}`；仅不可恢复时 `{blockCmd}`。");
+            sb.AppendLine($"4. **扩范围**：严禁跳过父单找人工；先 `{expandCmd}` 或问父单 `#{task.ParentTaskId.Value}`，再 `{waitCmd}`；无解时 `{blockCmd}`。");
         }
         else
         {

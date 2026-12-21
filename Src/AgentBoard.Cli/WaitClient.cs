@@ -169,11 +169,7 @@ internal static class WaitClient
         {
             try
             {
-                List<KeyValuePair<string, string>>? extraQuery = !string.IsNullOrWhiteSpace(effectiveRepo)
-                    ? [new KeyValuePair<string, string>(ProtocolConsts.QUERY_REPO, effectiveRepo)]
-                    : null;
-
-                using HttpRequestMessage req = context.BuildContextRequest(HttpMethod.Get, route, effectiveRepo, extraQuery: extraQuery);
+                using HttpRequestMessage req = context.BuildContextRequest(HttpMethod.Get, route, effectiveRepo);
                 using HttpResponseMessage response = await httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 

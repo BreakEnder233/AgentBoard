@@ -11,20 +11,27 @@ import {
 const MAX_PERSISTED_SESSIONS = 1000;
 const READ_ONLY_PROMPT_MARKER = '[READ-ONLY MODE]';
 const READ_ONLY_PROMPT_PREFIX = `${READ_ONLY_PROMPT_MARKER} 当前处于只读审查模式：严禁修改、新建或删除工作区内的任何文件，严禁执行写入或提交命令。`;
+const INTERACTIVE_CLI_READ_ONLY_PROMPT_PREFIX = `${READ_ONLY_PROMPT_MARKER} 当前处于只读规划/交互模式（InteractiveCli）：严禁修改、新建或删除代码仓库内的任何源码文件，仅允许读取代码及通过 \`agentboard\` CLI 与看板通信（服务端将强校验工作区零改动）。`;
 
 /**
  * 为只读会话统一前置只读约束（避免重复叠加）。
  * @param {string} prompt
  * @param {boolean} isReadOnly
+ * @param {string} [readOnlyModeKind]
  */
-function applyReadOnlyPromptGuard(prompt, isReadOnly) {
-  if (!isReadOnly || typeof prompt !== 'string' || !prompt.trim()) {
+function applyReadOnlyPromptGuard(prompt, isReadOnly, readOnlyModeKind) {
+  const normalizedKind = typeof readOnlyModeKind === 'string' ? readOnlyModeKind.trim() : '';
+  const effectiveReadOnly = Boolean(isReadOnly) || (normalizedKind !== '' && normalizedKind !== 'None');
+  if (!effectiveReadOnly || typeof prompt !== 'string' || !prompt.trim()) {
     return prompt;
   }
   if (prompt.trimStart().startsWith(READ_ONLY_PROMPT_MARKER)) {
     return prompt;
   }
-  return `${READ_ONLY_PROMPT_PREFIX}\n\n${prompt}`;
+  const prefix = normalizedKind === 'InteractiveCli'
+    ? INTERACTIVE_CLI_READ_ONLY_PROMPT_PREFIX
+    : READ_ONLY_PROMPT_PREFIX;
+  return `${prefix}\n\n${prompt}`;
 }
 const EXITED_STATUS_SET = new Set([
   'archived',
@@ -597,8 +604,12 @@ export function createDshBridge(ctx, options = {}) {
       model,
       worktreePath,
       readOnlyMode,
+      readOnlyModeKind,
     } = payload;
-    const isReadOnly = Boolean(readOnlyMode);
+    const normalizedReadOnlyKind = typeof readOnlyModeKind === 'string' && readOnlyModeKind.trim()
+      ? readOnlyModeKind.trim()
+      : (readOnlyMode ? 'StrictNoNetwork' : 'None');
+    const isReadOnly = Boolean(readOnlyMode) || normalizedReadOnlyKind !== 'None';
 
     // DSH 约束：workspaceId 与 cwd 只能二选一，这里仅在有 worktreePath 时传 cwd
     const createArgs = typeof worktreePath === 'string' && worktreePath.trim()
@@ -616,6 +627,7 @@ export function createDshBridge(ctx, options = {}) {
     const finalTitle = typeof sessionTitle === 'string' ? sessionTitle.trim() : '';
     recordTaskSession(taskId, sessionId, finalTitle, {
       readOnlyMode: isReadOnly,
+      readOnlyModeKind: normalizedReadOnlyKind,
       archived: false,
       cancelling: false,
     });
@@ -632,7 +644,7 @@ export function createDshBridge(ctx, options = {}) {
 
     if (typeof prompt === 'string' && prompt.trim() && typeof controller.prompt === 'function') {
       // Safe downgrade: DSH controller.create 仅接收 { cwd } 而无 OS 只读沙箱开关，只读模式附加显式只读约束并在服务端校验工作区指纹。
-      const effectivePrompt = applyReadOnlyPromptGuard(prompt, isReadOnly);
+      const effectivePrompt = applyReadOnlyPromptGuard(prompt, isReadOnly, normalizedReadOnlyKind);
       await controller.prompt({
         requestId: crypto.randomUUID(),
         sessionId,
@@ -859,8 +871,9 @@ export function createDshBridge(ctx, options = {}) {
       throw err;
     }
 
-    const isReadOnly = Boolean(sessionMeta.get(id)?.readOnlyMode);
-    const effectiveText = applyReadOnlyPromptGuard(text, isReadOnly);
+    const meta = sessionMeta.get(id);
+    const isReadOnly = Boolean(meta?.readOnlyMode);
+    const effectiveText = applyReadOnlyPromptGuard(text, isReadOnly, meta?.readOnlyModeKind);
 
     try {
       await controller.prompt({

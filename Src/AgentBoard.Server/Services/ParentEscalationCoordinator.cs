@@ -860,6 +860,59 @@ public sealed class ParentEscalationCoordinator
             }
         }
 
+        // 反向扫描平衡花括号 JSON 对象（兼容单行输出中同时包含多段 JSON 的场景）
+        for (int end = trimmed.Length - 1; end >= 0; end--)
+        {
+            if (trimmed[end] != '}')
+            {
+                continue;
+            }
+
+            int braceDepth = 0;
+            bool inString = false;
+            for (int start = end; start >= 0; start--)
+            {
+                char ch = trimmed[start];
+                if (ch == '"')
+                {
+                    int bs = 0;
+                    for (int k = start - 1; k >= 0 && trimmed[k] == '\\'; k--)
+                    {
+                        bs++;
+                    }
+
+                    if ((bs & 1) == 0)
+                    {
+                        inString = !inString;
+                    }
+                }
+
+                if (inString)
+                {
+                    continue;
+                }
+
+                if (ch == '}')
+                {
+                    braceDepth++;
+                }
+                else if (ch == '{')
+                {
+                    braceDepth--;
+                    if (braceDepth == 0)
+                    {
+                        if (TryParseArbiterJsonDocument(trimmed[start..(end + 1)], depth, out decision, out reason))
+                        {
+                            return true;
+                        }
+
+                        end = start;
+                        break;
+                    }
+                }
+            }
+        }
+
         int firstBrace = trimmed.IndexOf('{');
         int lastBrace = trimmed.LastIndexOf('}');
         if (firstBrace >= 0 && lastBrace > firstBrace &&
@@ -1046,23 +1099,23 @@ public sealed class ParentEscalationCoordinator
         {
             sb.AppendLine("1. 基于上方预打包上下文与兄弟冲突预检审慎评估：勿盲目放开配置/预算/基线权限，优先指导子单合并用例、精简改动或拆分任务。");
             sb.AppendLine("2. 执行裁决：");
-            sb.AppendLine($"   - 同意：`agentboard gov approve-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task {parent.Id} --approval-text \"...\"{repoFlag}`");
-            sb.AppendLine($"   - 驳回并给替代方案：`agentboard gov reject-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task {parent.Id} --reason \"...\"{repoFlag}`");
+            sb.AppendLine($"   - 同意：`agentboard gov approve-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task-id {parent.Id} --approval-text \"...\"{repoFlag}`");
+            sb.AppendLine($"   - 驳回并给替代方案：`agentboard gov reject-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task-id {parent.Id} --reason \"...\"{repoFlag}`");
         }
         else if (string.Equals(escalation.EscalationKind, "ChildQuestion", StringComparison.OrdinalIgnoreCase))
         {
             sb.AppendLine("1. 基于上方预打包请示原文与范围摘要评估回复：若涉 `ExcludedScopes` 黑名单（不可直接移除），指导兼容过渡方案或明确边界。");
-            sb.AppendLine($"2. 裁决回复：`agentboard msg send {escalation.ChildTaskId} --from-task {parent.Id} --kind Reply -m \"...\"{repoFlag}`（按需配合 `agentboard gov approve-expand`/`reject-expand` 或 `agentboard task create`）。");
+            sb.AppendLine($"2. 裁决回复：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Reply -m \"...\"{repoFlag}`（按需配合 `agentboard gov approve-expand`/`reject-expand` 或 `agentboard task create`）。");
         }
         else if (string.Equals(escalation.EscalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase))
         {
             sb.AppendLine("1. 基于上方预打包改动与失败状态核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
-            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
+            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
         }
         else
         {
             sb.AppendLine("1. 基于上方预打包状态与改动摘要核查失败根因，区分可修复问题与任务拆分边界调整。");
-            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
+            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task-id {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
         }
         sb.AppendLine($"3. 按需补查：关键上下文已内联，仅信息不足时再执行 `agentboard msg list {parent.Id} --unread{repoFlag}` / `agentboard task commits {escalation.ChildTaskId}{repoFlag}` / `agentboard task progress {escalation.ChildTaskId}{repoFlag}`。");
         sb.AppendLine("4. 仅做评估调度，**禁止修改主仓库代码**；确需人工拍板时在回复中列明权衡后结束本轮。");

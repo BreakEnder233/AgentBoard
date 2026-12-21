@@ -479,6 +479,67 @@ steps:
         return (resp, doc.RootElement.Clone());
     }
 
+    // 行为: AgentBoard/服务端角色门禁汇总Query与Header全部候选并取最窄权限且附件与wait端点复用5级多仓路由
+    [Fact]
+    public async Task CliAndAuxEndpoints_EnforceNarrowestRoleAcrossQueryAndHeader_AndFiveTierRouting()
+    {
+        string userHome = Path.Combine(_tempRoot, "home-five-tier");
+        Directory.CreateDirectory(userHome);
+        await using CliTestServerHost host = await StartTestHostAsync(userHome);
+
+        string repoA = Path.Combine(_tempRoot, "repo-five-tier-a");
+        string repoB = Path.Combine(_tempRoot, "repo-five-tier-b");
+        string unregistered = Path.Combine(_tempRoot, "repo-unregistered");
+        Directory.CreateDirectory(repoA);
+        Directory.CreateDirectory(repoB);
+        Directory.CreateDirectory(Path.Combine(unregistered, ".git"));
+
+        BoardRepositorySummary infoA = await host.Manager.AddOrCreateRepositoryAsync(
+            repoA,
+            name: "RepoFiveTierA",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: true);
+        BoardRepositorySummary infoB = await host.Manager.AddOrCreateRepositoryAsync(
+            repoB,
+            name: "RepoFiveTierB",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: false);
+        BoardRepositoryContext ctxB = host.Manager.ResolveRequiredContext(infoB.Id);
+        TaskItem taskB = ctxB.BoardService.CreateTask(new CreateTaskRequest { Title = "RepoB Task", PublishImmediately = false });
+
+        // 1) Header=worker + Query=?role=ops 必须仍按最窄权限 worker 拦截（不可由 Query 覆写提权）
+        using HttpRequestMessage escalateReq = new(HttpMethod.Post, $"{ProtocolConsts.ROUTE_CLI_INVOKE}?role=ops");
+        escalateReq.Headers.Add(ProtocolConsts.HEADER_ROLE, ProtocolConsts.ROLE_WORKER);
+        escalateReq.Content = new StringContent(
+            JsonSerializer.Serialize(new { tool = "board_create_task", args = new { title = "Denied" }, repoId = infoA.Id }),
+            Encoding.UTF8,
+            "application/json");
+        using HttpResponseMessage escalateResp = await host.Client.SendAsync(escalateReq);
+        Assert.Equal(HttpStatusCode.Forbidden, escalateResp.StatusCode);
+        Assert.Contains(CliErrorCodes.CLI_ROLE_FORBIDDEN, await escalateResp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        // 2) /api/attachments 按 X-AgentBoard-Cwd 路由到非激活仓 repoB
+        using MultipartFormDataContent uploadForm = new();
+        uploadForm.Add(new ByteArrayContent("hello-b"u8.ToArray()), "file", "hello.txt");
+        uploadForm.Add(new StringContent(taskB.Id.ToString()), "taskId");
+        using HttpRequestMessage uploadBReq = new(HttpMethod.Post, ProtocolConsts.ROUTE_ATTACHMENTS) { Content = uploadForm };
+        uploadBReq.Headers.Add(ProtocolConsts.HEADER_CWD, repoB);
+        using HttpResponseMessage uploadBResp = await host.Client.SendAsync(uploadBReq);
+        Assert.Equal(HttpStatusCode.Created, uploadBResp.StatusCode);
+        Assert.Single(ctxB.AttachmentService.GetTaskAttachments(taskB.Id));
+
+        // 3) /api/attachments 在未登记项目目录下返回 409 UNREGISTERED_WORKSPACE_REPO（绝不静默上传到激活仓 A）
+        using MultipartFormDataContent unregForm = new();
+        unregForm.Add(new ByteArrayContent("blocked"u8.ToArray()), "file", "blocked.txt");
+        using HttpRequestMessage unregReq = new(HttpMethod.Post, ProtocolConsts.ROUTE_ATTACHMENTS) { Content = unregForm };
+        unregReq.Headers.Add(ProtocolConsts.HEADER_CWD, unregistered);
+        using HttpResponseMessage unregResp = await host.Client.SendAsync(unregReq);
+        Assert.Equal(HttpStatusCode.Conflict, unregResp.StatusCode);
+        Assert.Contains(CliErrorCodes.UNREGISTERED_WORKSPACE_REPO, await unregResp.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
     private static async Task<CliTestServerHost> StartTestHostAsync(string userHome)
     {
         UserBoardConfigStore userConfigStore = new(userHome);
@@ -514,6 +575,7 @@ steps:
         WebApplication app = builder.Build();
         app.MapCliApi();
         app.MapMcpEndpoints();
+        app.MapAttachmentApi();
         await app.StartAsync();
 
         UpdateService updateService = app.Services.GetRequiredService<UpdateService>();

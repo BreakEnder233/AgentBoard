@@ -5,6 +5,7 @@
 [CmdletBinding()]
 param(
     [string]$RepoRoot = '',
+    [string]$UserHome = '',
     [string]$PluginTargetDir = (Join-Path $HOME '.gemini/config/plugins/agent-board'),
     [string]$ServerUrl = '',
     [string]$Harness = 'auto',
@@ -13,7 +14,9 @@ param(
     [switch]$ForceDuringMerge,
     [int]$MergeDrainTimeoutSeconds = 0,
     [switch]$ForceRestartAll,
-    [int]$ReconnectWaitSeconds = 15
+    [int]$ReconnectWaitSeconds = 15,
+    [switch]$EnableLegacyMcp,
+    [switch]$SkipPathUpdate
 )
 
 $forward = @{
@@ -23,11 +26,14 @@ $forward = @{
     ReconnectWaitSeconds = $ReconnectWaitSeconds
 }
 if (-not [string]::IsNullOrWhiteSpace($RepoRoot)) { $forward.RepoRoot = $RepoRoot }
+if (-not [string]::IsNullOrWhiteSpace($UserHome)) { $forward.UserHome = $UserHome }
 if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) { $forward.ServerUrl = $ServerUrl }
 if ($SkipUiBuild) { $forward.SkipUiBuild = $true }
 if ($SkipRestart) { $forward.SkipRestart = $true }
 if ($ForceDuringMerge) { $forward.ForceDuringMerge = $true }
 if ($ForceRestartAll) { $forward.ForceRestartAll = $true }
+if ($EnableLegacyMcp) { $forward.EnableLegacyMcp = $true }
+if ($SkipPathUpdate) { $forward.SkipPathUpdate = $true }
 
 & (Join-Path $PSScriptRoot 'Install.ps1') @forward
 exit $LASTEXITCODE

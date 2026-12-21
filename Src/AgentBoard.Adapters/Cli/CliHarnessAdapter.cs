@@ -377,14 +377,16 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            if (_sessionMcpBindings.TryGetValue(trimmedId, out (long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl) binding))
+            string bindingSessionId = !string.IsNullOrWhiteSpace(entryKey) ? entryKey : trimmedId;
+            if (_sessionMcpBindings.TryGetValue(bindingSessionId, out (long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl) binding) ||
+                _sessionMcpBindings.TryGetValue(trimmedId, out binding))
             {
-                ApplyAgentBoardEnvironment(startInfo, binding.TaskId, binding.RepositoryId, binding.ToolProfile, trimmedId, binding.ServerUrl);
+                ApplyAgentBoardEnvironment(startInfo, binding.TaskId, binding.RepositoryId, binding.ToolProfile, bindingSessionId, binding.ServerUrl);
             }
             else if (persistedEntry?.TaskId is long persistedTaskId)
             {
-                _sessionMcpBindings[trimmedId] = (persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, persistedEntry.ServerUrl);
-                ApplyAgentBoardEnvironment(startInfo, persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, trimmedId, persistedEntry.ServerUrl);
+                _sessionMcpBindings[bindingSessionId] = (persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, persistedEntry.ServerUrl);
+                ApplyAgentBoardEnvironment(startInfo, persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, bindingSessionId, persistedEntry.ServerUrl);
             }
             else
             {

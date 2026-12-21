@@ -55,15 +55,15 @@ public sealed partial class TaskGovernanceService
     };
     private static readonly string[] DefaultReadOnlyScanIgnorePatterns =
     [
-        ".git/**",
-        ".svn/**",
-        ".hg/**",
+        "**/.git/**",
+        "**/.svn/**",
+        "**/.hg/**",
         ".agentboard/**",
         ".agentboard-worktrees/**",
-        "bin/**",
-        "obj/**",
-        "node_modules/**",
-        ".vs/**"
+        "**/bin/**",
+        "**/obj/**",
+        "**/node_modules/**",
+        "**/.vs/**"
     ];
     private readonly ConcurrentDictionary<string, ReadOnlyWorkspaceBaseline> _readOnlyBaselines = new(StringComparer.Ordinal);
 
@@ -775,7 +775,7 @@ public sealed partial class TaskGovernanceService
 
             if (string.IsNullOrWhiteSpace(approvalText))
             {
-                throw new InvalidOperationException("通过 MCP 批准扩范围必须提供非空的 approvalText（审批依据/用户或父单裁决原文）。");
+                throw new InvalidOperationException("通过 CLI/MCP 批准扩范围必须提供非空的 approvalText（审批依据/用户或父单裁决原文）。");
             }
         }
 
@@ -2122,7 +2122,7 @@ public sealed partial class TaskGovernanceService
                 ?
                 [
                     "优先保留黑名单不动，采用兼容方案或留待后续子单处理",
-                    $"如确因跨模块编译或契约破坏需统筹裁决，请执行 `agentboard msg send {task.ParentTaskId.Value} --from-task {task.Id} --kind Question -m \"说明命中黑名单的文件与原因\"` 请示父单（服务端会自动唤醒父单设计师），随后执行 `agentboard collab wait {task.Id} --reason \"等待父单裁决\"`"
+                    $"如确因跨模块编译或契约破坏需统筹裁决，请执行 `agentboard msg send {task.ParentTaskId.Value} --from-task-id {task.Id} --kind Question -m \"说明命中黑名单的文件与原因\"` 请示父单（服务端会自动唤醒父单设计师），随后执行 `agentboard collab wait {task.Id} --reason \"等待父单裁决\"`"
                 ]
                 :
                 [
@@ -2949,6 +2949,149 @@ public sealed partial class TaskGovernanceService
         }
     }
 
+    /// <summary>
+    /// 清理指定工单名下的全部只读基线缓存与磁盘文件（工单取消/终结时调用，防止 readonly-baselines 残留）。
+    /// </summary>
+    public void ClearTaskReadOnlyBaselines(long taskId)
+    {
+        ClearReadOnlyWorkspaceBaseline($"plan:{taskId}");
+        foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines)
+        {
+            if (kv.Value.TaskId == taskId)
+            {
+                ClearReadOnlyWorkspaceBaseline(kv.Key);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(_config.DataDirectory))
+        {
+            return;
+        }
+
+        string dir = Path.Combine(_config.DataDirectory, "readonly-baselines");
+        if (!Directory.Exists(dir))
+        {
+            return;
+        }
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+            {
+                try
+                {
+                    string json = File.ReadAllText(file, Encoding.UTF8);
+                    ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+                    if (loaded is not null && loaded.TaskId == taskId)
+                    {
+                        _readOnlyBaselines.TryRemove(loaded.ScopeKey, out _);
+                        File.Delete(file);
+                    }
+                }
+                catch
+                {
+                    // 忽略单个损坏或锁定文件
+                }
+            }
+        }
+        catch
+        {
+            // 忽略目录枚举异常
+        }
+    }
+
+    /// <summary>
+    /// 当其他合法工单合入主干并推进主仓库工作树后，刷新共享主仓上的活跃只读基线，
+    /// 避免并发 PlanOnly / Workflow(read_only) 会话被误拦 READ_ONLY_WORKSPACE_MUTATED。
+    /// </summary>
+    public int RefreshSharedMainReadOnlyBaselines(string mainDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(mainDirectory) || !Directory.Exists(mainDirectory))
+        {
+            return 0;
+        }
+
+        string fullMain = Path.GetFullPath(mainDirectory.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        // 合并内存与磁盘上的活跃只读基线（覆盖服务端重启场景）
+        Dictionary<string, ReadOnlyWorkspaceBaseline> targets = new(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, ReadOnlyWorkspaceBaseline> kv in _readOnlyBaselines)
+        {
+            string baseDir = Path.GetFullPath(kv.Value.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(baseDir, fullMain, cmp))
+            {
+                targets[kv.Key] = kv.Value;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_config.DataDirectory))
+        {
+            string dir = Path.Combine(_config.DataDirectory, "readonly-baselines");
+            if (Directory.Exists(dir))
+            {
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+                    {
+                        try
+                        {
+                            string json = File.ReadAllText(file, Encoding.UTF8);
+                            ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+                            if (loaded is null || string.IsNullOrWhiteSpace(loaded.TargetDirectory))
+                            {
+                                continue;
+                            }
+
+                            string baseDir = Path.GetFullPath(loaded.TargetDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                            if (string.Equals(baseDir, fullMain, cmp))
+                            {
+                                targets.TryAdd(loaded.ScopeKey, loaded);
+                            }
+                        }
+                        catch
+                        {
+                            // 忽略损坏基线文件
+                        }
+                    }
+                }
+                catch
+                {
+                    // 忽略枚举异常
+                }
+            }
+        }
+
+        if (targets.Count == 0)
+        {
+            return 0;
+        }
+
+        (string gitHeadSig, Dictionary<string, string> fileHashes, string fingerprint) =
+            CaptureReadOnlyDirectorySnapshot(fullMain);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        foreach ((string scopeKey, ReadOnlyWorkspaceBaseline existing) in targets)
+        {
+            ReadOnlyWorkspaceBaseline refreshed = new()
+            {
+                ScopeKey = scopeKey,
+                TaskId = existing.TaskId,
+                TargetDirectory = existing.TargetDirectory,
+                VcsKind = existing.VcsKind,
+                IsolationMode = existing.IsolationMode,
+                GitHeadSignature = gitHeadSig,
+                TreeFingerprint = fingerprint,
+                FileHashes = new Dictionary<string, string>(fileHashes, StringComparer.OrdinalIgnoreCase),
+                CapturedAtUtc = now
+            };
+            _readOnlyBaselines[scopeKey] = refreshed;
+            TryPersistReadOnlyBaseline(refreshed);
+        }
+
+        return targets.Count;
+    }
+
     private (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) CaptureReadOnlyDirectorySnapshot(string targetDir)
     {
         if (!Directory.Exists(targetDir))
@@ -3104,14 +3247,80 @@ public sealed partial class TaskGovernanceService
             }
 
             string refRel = headContent["ref:".Length..].Trim();
-            string refPath = Path.Combine(gitDir, refRel.Replace('/', Path.DirectorySeparatorChar));
-            string refVal = File.Exists(refPath) ? File.ReadAllText(refPath, Encoding.UTF8).Trim() : "<unborn>";
-            return $"{headContent}={refVal}";
+            string? refVal = TryResolveGitRefValue(gitDir, refRel);
+            return $"{headContent}={refVal ?? "<unborn>"}";
         }
         catch
         {
             return string.Empty;
         }
+    }
+
+    private static string? TryResolveGitRefValue(string gitDir, string refRel)
+    {
+        string normalizedRel = refRel.Replace('/', Path.DirectorySeparatorChar);
+        string directRefPath = Path.Combine(gitDir, normalizedRel);
+        if (File.Exists(directRefPath))
+        {
+            return File.ReadAllText(directRefPath, Encoding.UTF8).Trim();
+        }
+
+        // Git Worktree 场景：通过 commondir 定位公共 .git 目录（含 refs/ 与 packed-refs）
+        string commonDir = gitDir;
+        string commonDirFile = Path.Combine(gitDir, "commondir");
+        if (File.Exists(commonDirFile))
+        {
+            string rawCommon = File.ReadAllText(commonDirFile, Encoding.UTF8).Trim();
+            if (!string.IsNullOrWhiteSpace(rawCommon))
+            {
+                string candidate = Path.IsPathRooted(rawCommon)
+                    ? rawCommon
+                    : Path.GetFullPath(Path.Combine(gitDir, rawCommon));
+                if (Directory.Exists(candidate))
+                {
+                    commonDir = candidate;
+                }
+            }
+        }
+
+        if (!string.Equals(commonDir, gitDir, StringComparison.OrdinalIgnoreCase))
+        {
+            string commonRefPath = Path.Combine(commonDir, normalizedRel);
+            if (File.Exists(commonRefPath))
+            {
+                return File.ReadAllText(commonRefPath, Encoding.UTF8).Trim();
+            }
+        }
+
+        // packed-refs 场景（git gc / git pack-refs 后引用存放在 packed-refs 中）
+        string packedRefsPath = Path.Combine(commonDir, "packed-refs");
+        if (File.Exists(packedRefsPath))
+        {
+            string expectedRef = refRel.Replace('\\', '/');
+            foreach (string rawLine in File.ReadLines(packedRefsPath, Encoding.UTF8))
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0 || line[0] == '#' || line[0] == '^')
+                {
+                    continue;
+                }
+
+                int spIdx = line.IndexOf(' ');
+                if (spIdx <= 0 || spIdx + 1 >= line.Length)
+                {
+                    continue;
+                }
+
+                string sha = line[..spIdx].Trim();
+                string name = line[(spIdx + 1)..].Trim();
+                if (string.Equals(name, expectedRef, StringComparison.Ordinal))
+                {
+                    return sha;
+                }
+            }
+        }
+
+        return null;
     }
 
     private static void AddRelativeSubdirIgnore(List<string> patterns, string rootDir, string? candidateDir)

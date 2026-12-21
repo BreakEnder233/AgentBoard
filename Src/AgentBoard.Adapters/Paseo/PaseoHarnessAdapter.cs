@@ -878,7 +878,7 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             return null;
         }
 
-        foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events" })
+        foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events", "timeline" })
         {
             if (element.TryGetProperty(listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
             {
@@ -901,15 +901,12 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
         foreach (string nestedKey in new[] { "message", "item", "payload", "data", "entry" })
         {
-            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind == JsonValueKind.Object)
+            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
-                if (IsAssistantLogEntry(nestedEl))
+                string? nestedText = ExtractLastAssistantTextFromElement(nestedEl);
+                if (!string.IsNullOrWhiteSpace(nestedText))
                 {
-                    string? nestedText = ExtractMessageTextPayload(nestedEl);
-                    if (!string.IsNullOrWhiteSpace(nestedText))
-                    {
-                        return nestedText;
-                    }
+                    return nestedText;
                 }
             }
         }

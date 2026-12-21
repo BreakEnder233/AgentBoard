@@ -5,10 +5,10 @@
 ## 一键安装与更新（仅需一个脚本）
 
 ```powershell
-pwsh -File Tools/AgentBoard/Install.ps1
+pwsh -File Install.ps1
 ```
 
-> 若系统仅安装了 Windows PowerShell 5.1，也可以直接运行：`powershell -ExecutionPolicy Bypass -File Tools/AgentBoard/Install.ps1`
+> 若系统仅安装了 Windows PowerShell 5.1，也可以直接运行：`powershell -ExecutionPolicy Bypass -File Install.ps1`
 
 脚本会自动完成：
 1. 在用户目录初始化逐用户配置 `~/.agentboard/user-config.json`（**不修改也不污染任何 Git 仓库**，方便直接分享本目录给同事）。
@@ -20,16 +20,16 @@ pwsh -File Tools/AgentBoard/Install.ps1
 
 ```powershell
 # 仅启动核心服务，不自动接入任何 Harness 插件
-pwsh -File Tools/AgentBoard/Install.ps1 -Harness none
+pwsh -File Install.ps1 -Harness none
 
 # 显式指定要接入的 Harness 及默认执行环境
-pwsh -File Tools/AgentBoard/Install.ps1 -Harness dsh,claude-code -DefaultAdapter deepseek-harness
+pwsh -File Install.ps1 -Harness dsh,claude-code -DefaultAdapter deepseek-harness
 
 # 安装并顺便登记/打开某个本地 Git 仓库
-pwsh -File Tools/AgentBoard/Install.ps1 -RepoRoot D:\Workspace\MyProject
+pwsh -File Install.ps1 -RepoRoot D:\Workspace\MyProject
 
 # 卸载本地插件链接（保留 ~/.agentboard 历史数据）
-pwsh -File Tools/AgentBoard/Install.ps1 -Uninstall
+pwsh -File Install.ps1 -Uninstall
 ```
 
 ## 多仓库隔离与无仓库启动

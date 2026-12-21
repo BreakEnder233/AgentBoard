@@ -743,7 +743,23 @@ public static class UpdateApplier
 
         string fullTarget = Path.GetFullPath(targetDirectory);
 
-        if (Directory.Exists(currentLinkPath))
+        // 先通过 lstat (LinkTarget) 识别悬空符号链接/Junction，防止 Linux/macOS 下 Directory.Exists 对悬空软链返回 false 导致 CreateSymbolicLink 抛 IOException
+        DirectoryInfo linkDirInfo = new(currentLinkPath);
+        FileInfo linkFileInfo = new(currentLinkPath);
+        bool isExistingLink = linkDirInfo.LinkTarget is not null || linkFileInfo.LinkTarget is not null;
+
+        if (isExistingLink)
+        {
+            try
+            {
+                Directory.Delete(currentLinkPath, recursive: false);
+            }
+            catch
+            {
+                File.Delete(currentLinkPath);
+            }
+        }
+        else if (Directory.Exists(currentLinkPath))
         {
             FileAttributes attrs = File.GetAttributes(currentLinkPath);
             if (attrs.HasFlag(FileAttributes.ReparsePoint))
@@ -895,6 +911,12 @@ public static class UpdateApplier
                         TryDeleteDirectoryQuietly(destSub);
                         CopyDirectoryRecursive(subDir, destSub);
                     }
+
+                    // 显式清理旧单体 skills/agent-board 目录，避免部分文件被锁定时与双 Skill 并存
+                    if (Directory.Exists(Path.Combine(pluginSource, "skills", "agent-board-orchestrator")))
+                    {
+                        TryDeleteDirectoryQuietly(Path.Combine(agPluginDir, "skills", "agent-board"));
+                    }
                 }
 
                 IReadOnlyList<string> eagerTools = await QueryEagerMcpToolsAsync(stableExePath, log).ConfigureAwait(false);
@@ -1016,13 +1038,44 @@ public static class UpdateApplier
 
     public static void EnsureCliBinDirectoryLink(string userHome, string currentLink, Action<string> log)
     {
-        string cliDir = Path.Combine(currentLink, "cli");
+        string cliDir = Path.GetFullPath(Path.Combine(currentLink, "cli"));
+        string binLink = Path.Combine(userHome, "bin");
+        DirectoryInfo binInfo = new(binLink);
+        bool isExistingLink = binInfo.LinkTarget is not null ||
+            (Directory.Exists(binLink) && File.GetAttributes(binLink).HasFlag(FileAttributes.ReparsePoint));
+
         if (!Directory.Exists(cliDir))
         {
+            // 回滚至不含 cli/ 的旧版本时，主动清理悬空 ~/.agentboard/bin 联接
+            if (isExistingLink)
+            {
+                try
+                {
+                    Directory.Delete(binLink, recursive: false);
+                    log($"目标版本无 cli/ 目录，已清理悬空 CLI bin 链接：{binLink}");
+                }
+                catch
+                {
+                    // 忽略清理异常
+                }
+            }
+
             return;
         }
 
-        string binLink = Path.Combine(userHome, "bin");
+        // 若 bin 链接已指向稳定目标 <userHome>/app/current/cli，无需删重建，避免并发空窗
+        if (isExistingLink && !string.IsNullOrWhiteSpace(binInfo.LinkTarget))
+        {
+            string resolvedExisting = Path.IsPathRooted(binInfo.LinkTarget)
+                ? Path.GetFullPath(binInfo.LinkTarget)
+                : Path.GetFullPath(Path.Combine(Path.GetDirectoryName(binLink) ?? userHome, binInfo.LinkTarget));
+            if (UserBoardConfigStore.PathsEqual(resolvedExisting, cliDir))
+            {
+                log($"CLI bin 链接已指向稳定路径，无需重建：{binLink} -> {cliDir}");
+                return;
+            }
+        }
+
         log($"联动 CLI bin 链接：{binLink} -> {cliDir}");
         SwitchCurrentDirectoryLink(binLink, cliDir, log);
     }
@@ -1079,6 +1132,7 @@ public static class UpdateApplier
 
             string userSkillsDir = Path.Combine(userHome, "skills");
             Directory.CreateDirectory(userSkillsDir);
+            int syncedModernSkills = 0;
             foreach (string skillName in new[] { "agent-board-orchestrator", "agent-board-ops" })
             {
                 string srcSkillDir = Path.Combine(currentLink, "plugin", "skills", skillName);
@@ -1090,13 +1144,31 @@ public static class UpdateApplier
                 string destSkillDir = Path.Combine(userSkillsDir, skillName);
                 TryDeleteDirectoryQuietly(destSkillDir);
                 CopyDirectoryRecursive(srcSkillDir, destSkillDir);
+                syncedModernSkills++;
                 log($"已同步 Skill {skillName} 至用户目录。");
             }
 
-            // 清理旧单体 SKILL.md、references/ 与 skills/agent-board/ 避免残留误触发
-            TryDeleteFileQuietly(Path.Combine(userHome, "SKILL.md"));
-            TryDeleteDirectoryQuietly(Path.Combine(userHome, "references"));
-            TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board"));
+            if (syncedModernSkills > 0)
+            {
+                // 清理旧单体 SKILL.md、references/ 与 skills/agent-board/ 避免残留误触发
+                TryDeleteFileQuietly(Path.Combine(userHome, "SKILL.md"));
+                TryDeleteDirectoryQuietly(Path.Combine(userHome, "references"));
+                TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board"));
+            }
+            else
+            {
+                // 回滚兼容：若旧版发行包仅包含旧单体 skills/agent-board，则恢复旧 Skill 并清理新版双 Skill
+                string legacySkillDir = Path.Combine(currentLink, "plugin", "skills", "agent-board");
+                if (Directory.Exists(legacySkillDir))
+                {
+                    string destLegacy = Path.Combine(userSkillsDir, "agent-board");
+                    TryDeleteDirectoryQuietly(destLegacy);
+                    CopyDirectoryRecursive(legacySkillDir, destLegacy);
+                    TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board-orchestrator"));
+                    TryDeleteDirectoryQuietly(Path.Combine(userSkillsDir, "agent-board-ops"));
+                    log("检测到旧版发行包布局，已回滚恢复旧单体 Skill agent-board。");
+                }
+            }
         }
         catch (Exception ex)
         {

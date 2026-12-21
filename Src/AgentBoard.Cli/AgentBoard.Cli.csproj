@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AgentBoard.Protocol\AgentBoard.Protocol.csproj" />
+    <InternalsVisibleTo Include="AgentBoard.Tests" />
   </ItemGroup>
 
 </Project>

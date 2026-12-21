@@ -4560,7 +4560,7 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         else
         {
             sb.AppendLine(
-                $"完成本步骤后请执行 `agentboard wf advance {run.RunId} --token \"{run.CurrentStepToken}\" -m \"本步产出摘要\"{repoFlag}`（如产出关键文档或审查报告，请附带 `--artifact` / `--verdict`）。");
+                $"完成本步骤后请执行 `agentboard wf advance {run.RunId} --token \"{run.CurrentStepToken}\" -m \"本步产出摘要\"{repoFlag}`（如产出关键文档或审查报告，请附带 `--artifact-path` / `--verdict`）。");
         }
 
         return sb.ToString().TrimEnd();

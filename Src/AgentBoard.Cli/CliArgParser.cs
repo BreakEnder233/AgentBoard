@@ -73,13 +73,25 @@ internal sealed class ParsedCommandArgs
                     continue;
                 }
 
-                // 布尔/标志选项（-stdin 结尾或无后继非选项值）
+                // 布尔/标志选项（-stdin 结尾或无后继显式布尔值）
                 if (inlineValue is not null)
                 {
                     parsed.AddOption(key, inlineValue);
                 }
-                else if (IsKnownFlagOnlyOption(key) ||
-                         i + 1 >= rawArgs.Length ||
+                else if (IsKnownFlagOnlyOption(key))
+                {
+                    if (!key.EndsWith("-stdin", StringComparison.OrdinalIgnoreCase) &&
+                        i + 1 < rawArgs.Length &&
+                        IsExplicitBoolLiteral(rawArgs[i + 1]))
+                    {
+                        parsed.AddOption(key, rawArgs[++i]);
+                    }
+                    else
+                    {
+                        parsed.AddOption(key, "true");
+                    }
+                }
+                else if (i + 1 >= rawArgs.Length ||
                          LooksLikeNextOption(rawArgs[i + 1]))
                 {
                     parsed.AddOption(key, "true");
@@ -135,7 +147,13 @@ internal sealed class ParsedCommandArgs
             case "task":
             case "task-id":
                 string rawTask = RequireOptionValue(key, inlineValue, rawArgs, ref index);
-                if (!long.TryParse(rawTask, NumberStyles.Integer, CultureInfo.InvariantCulture, out long tid) || tid <= 0)
+                string normalizedTask = rawTask.Trim();
+                if (normalizedTask.StartsWith('#') && normalizedTask.Length > 1)
+                {
+                    normalizedTask = normalizedTask[1..];
+                }
+
+                if (!long.TryParse(normalizedTask, NumberStyles.Integer, CultureInfo.InvariantCulture, out long tid) || tid <= 0)
                 {
                     throw new CliUsageException($"--{key} 需要正整数工单 ID，实际收到：{rawTask}");
                 }
@@ -212,6 +230,12 @@ internal sealed class ParsedCommandArgs
                !string.Equals(inlineValue.Trim(), "0", StringComparison.Ordinal);
     }
 
+    private static bool IsExplicitBoolLiteral(string token)
+    {
+        return string.Equals(token, "true", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(token, "false", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsKnownFlagOnlyOption(string key)
     {
         if (key.EndsWith("-stdin", StringComparison.OrdinalIgnoreCase))
@@ -228,7 +252,8 @@ internal sealed class ParsedCommandArgs
                 or "publish-immediately" or "publish-drafts" or "auto-merge" or "no-auto-merge"
                 or "require-walkthrough" or "require-parent-audit-round" or "unread" or "unread-only"
                 or "mark-read" or "no-mark-read" or "ack-all" or "overwrite" or "replace-all"
-                or "mark-as-plan" or "mark-as-walkthrough" or "include-messages" or "raw"
+                or "mark-as-plan" or "mark-plan" or "mark-as-walkthrough" or "mark-walkthrough"
+                or "include-messages" or "raw"
                 or "read-content" or "quiet" or "auto-start" or "hook-mode" or "no-browser"
                 or "include-subtasks" or "sync-in-background" or "wait-for-session-sync"
                 or "unarchive" or "diff-stat" or "no-diff-stat" or "cleanup-worktree"
@@ -512,7 +537,13 @@ internal sealed class ParsedCommandArgs
             return null;
         }
 
-        return long.TryParse(Positionals[index].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long val) && val > 0
+        string token = Positionals[index].Trim();
+        if (token.StartsWith('#') && token.Length > 1)
+        {
+            token = token[1..];
+        }
+
+        return long.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out long val) && val > 0
             ? val
             : null;
     }

@@ -30,7 +30,10 @@ internal static class ServerAutoStarter
         ProtocolConsts.ENV_REPO_ID,
         ProtocolConsts.ENV_ROLE,
         ProtocolConsts.ENV_TOOL_PROFILE,
-        ProtocolConsts.ENV_SESSION_ID
+        ProtocolConsts.ENV_SESSION_ID,
+        ProtocolConsts.ENV_SERVER_URL,
+        ProtocolConsts.ENV_ANTIGRAVITY_CONVERSATION_ID,
+        ProtocolConsts.ENV_ANTIGRAVITY_ROOT_CONVERSATION_ID
     ];
 
     public static async Task<bool> IsServerAliveAsync(
@@ -603,7 +606,7 @@ internal static class ServerAutoStarter
         }
     }
 
-    private static string QuoteWindowsArg(string arg)
+    internal static string QuoteWindowsArg(string arg)
     {
         if (string.IsNullOrEmpty(arg))
         {
@@ -625,6 +628,41 @@ internal static class ServerAutoStarter
             return arg;
         }
 
-        return "\"" + arg.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+        // 标准 Windows CommandLineToArgvW 转义规则：
+        // 仅加倍紧邻双引号或位于闭合引号之前的连续反斜杠，保留 UNC 与普通路径中的反斜杠。
+        System.Text.StringBuilder sb = new(arg.Length + 8);
+        sb.Append('"');
+        int pendingBackslashes = 0;
+        foreach (char c in arg)
+        {
+            if (c == '\\')
+            {
+                pendingBackslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', pendingBackslashes * 2 + 1);
+                sb.Append('"');
+                pendingBackslashes = 0;
+            }
+            else
+            {
+                if (pendingBackslashes > 0)
+                {
+                    sb.Append('\\', pendingBackslashes);
+                    pendingBackslashes = 0;
+                }
+
+                sb.Append(c);
+            }
+        }
+
+        if (pendingBackslashes > 0)
+        {
+            sb.Append('\\', pendingBackslashes * 2);
+        }
+
+        sb.Append('"');
+        return sb.ToString();
     }
 }

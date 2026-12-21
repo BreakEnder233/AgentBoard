@@ -364,24 +364,29 @@ internal static class CommandRouter
 
         bool wait = args.GetBool("wait") ?? false;
         CliInvokeCallResult res = await client.InvokeToolAsync("board_run_tests", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
-        if (!wait || res.ExitCode != CliExitCodes.Success || res.Response?.Ok != true)
+        if (res.ExitCode != CliExitCodes.Success || res.Response?.Ok != true)
         {
             return PrintInvokeResult(res, context);
         }
 
         if (res.Response.Data is JsonElement data && data.ValueKind == JsonValueKind.Object)
         {
-            // 命中 docs-only 短路：直接同步输出并秒返 0
-            if (data.TryGetProperty("skipped", out JsonElement skippedEl) && skippedEl.ValueKind == JsonValueKind.True)
-            {
-                return PrintInvokeResult(res, context);
-            }
-
-            // 命中合并冲突预检阻断：直接同步输出并秒返冲突退出码 4
+            // 命中合并冲突预检阻断：无论是否带 --wait 均同步输出并返回冲突退出码 4
             if (data.TryGetProperty("blockedByMergeConflict", out JsonElement conflictEl) && conflictEl.ValueKind == JsonValueKind.True)
             {
                 PrintInvokeResult(res, context);
                 return CliExitCodes.ConflictOrGovernanceGate;
+            }
+
+            if (!wait)
+            {
+                return PrintInvokeResult(res, context);
+            }
+
+            // 命中 docs-only 短路：直接同步输出并秒返 0
+            if (data.TryGetProperty("skipped", out JsonElement skippedEl) && skippedEl.ValueKind == JsonValueKind.True)
+            {
+                return PrintInvokeResult(res, context);
             }
 
             string? runId = data.TryGetProperty("runId", out JsonElement ridEl) && ridEl.ValueKind == JsonValueKind.String
@@ -428,7 +433,7 @@ internal static class CommandRouter
 
         bool wait = args.GetBool("wait") ?? false;
         CliInvokeCallResult res = await client.InvokeToolAsync("board_submit_for_merge", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
-        if (!wait || res.ExitCode != CliExitCodes.Success || res.Response?.Ok != true)
+        if (res.ExitCode != CliExitCodes.Success || res.Response?.Ok != true)
         {
             return PrintInvokeResult(res, context);
         }
@@ -439,6 +444,11 @@ internal static class CommandRouter
             {
                 PrintInvokeResult(res, context);
                 return CliExitCodes.ConflictOrGovernanceGate;
+            }
+
+            if (!wait)
+            {
+                return PrintInvokeResult(res, context);
             }
 
             string? status = data.TryGetProperty("status", out JsonElement stEl) && stEl.ValueKind == JsonValueKind.String
@@ -616,7 +626,7 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "allowUnbounded", args.GetBool("allow-unbounded"));
         ParsedCommandArgs.SetIfNotNull(payload, "pendingRevisionId", args.GetLong("pending-revision-id", "revision-id"));
         ParsedCommandArgs.SetIfNotNull(payload, "approvalText", args.GetText("approval-text"));
-        ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id", "from-task"));
         ParsedCommandArgs.SetIfNotNull(payload, "planVersion", args.GetInt("plan-version"));
         ParsedCommandArgs.SetIfNotNull(payload, "verdict", args.GetRawString("verdict"));
         ParsedCommandArgs.SetIfNotNull(payload, "auditorId", args.GetRawString("auditor-id", "auditor"));
@@ -663,7 +673,7 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "content", args.GetText("content", "summary", "message"));
                 ParsedCommandArgs.SetIfNotNull(payload, "attachmentIds", args.GetStringList("attachment-ids"));
                 ParsedCommandArgs.SetIfNotNull(payload, "attachmentPaths", args.GetStringList("attachment-paths", "attachments"));
-                ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id", "from-task"));
                 ParsedCommandArgs.SetIfNotNull(payload, "fromSessionId", args.GetRawString("from-session-id"));
                 ParsedCommandArgs.SetIfNotNull(payload, "senderRole", args.GetRawString("sender-role"));
                 ParsedCommandArgs.SetIfNotNull(payload, "kind", args.GetRawString("kind"));
@@ -699,13 +709,15 @@ internal static class CommandRouter
         string sub = args.Positionals[1].Trim().ToLowerInvariant();
         if (sub == "upload")
         {
-            string? localPath = args.GetRawString("file", "local-path") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            string? explicitFile = args.GetRawString("file", "local-path");
+            string? localPath = explicitFile ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
             if (string.IsNullOrWhiteSpace(localPath))
             {
                 throw new CliUsageException("用法：agentboard file upload <localPath> [taskId] [--relative-path P] [--caption C] [--overwrite]");
             }
 
-            long? taskId = args.OptionalTaskId(3, context);
+            int taskPosIdx = explicitFile is not null ? 2 : 3;
+            long? taskId = args.OptionalTaskId(taskPosIdx, context);
             (int exitCode, string rawBody, int statusCode) = await client.UploadAttachmentMultipartAsync(
                 localPath,
                 taskId,
@@ -743,13 +755,13 @@ internal static class CommandRouter
             }
 
             string? outPath = args.GetRawString("out", "output-path");
-            (int exitCode, string? savedPath, long bytesWritten, string? errBody) = await client
+            (int exitCode, int statusCode, string? savedPath, long bytesWritten, string? errBody) = await client
                 .DownloadAttachmentAsync(attachmentId, outPath, ct)
                 .ConfigureAwait(false);
 
             if (exitCode != CliExitCodes.Success)
             {
-                PrintRawError(context, "file download", exitCode == CliExitCodes.NotFound ? 404 : 500, errBody ?? "下载附件失败");
+                PrintRawError(context, "file download", statusCode, errBody ?? "下载附件失败");
                 return exitCode;
             }
 
@@ -790,8 +802,9 @@ internal static class CommandRouter
 
             case "import":
                 payload["action"] = "import_path";
-                string? importPath = args.GetRawString("local-path", "file") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
-                targetTaskId = args.OptionalTaskId(3, context);
+                string? explicitImportPath = args.GetRawString("local-path", "file");
+                string? importPath = explicitImportPath ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+                targetTaskId = args.OptionalTaskId(explicitImportPath is not null ? 2 : 3, context);
                 ParsedCommandArgs.SetIfNotNull(payload, "localPath", importPath);
                 ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
                 ParsedCommandArgs.SetIfNotNull(payload, "messageId", args.GetLong("message-id"));
@@ -806,9 +819,9 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
                 ParsedCommandArgs.SetIfNotNull(payload, "relativePath", args.GetRawString("relative-path", "path"));
                 ParsedCommandArgs.SetIfNotNull(payload, "content", args.GetText("content"));
-                ParsedCommandArgs.SetIfNotNull(payload, "overwrite", args.GetBool("overwrite"));
-                ParsedCommandArgs.SetIfNotNull(payload, "markAsPlan", args.GetBool("mark-as-plan"));
-                ParsedCommandArgs.SetIfNotNull(payload, "markAsWalkthrough", args.GetBool("mark-as-walkthrough"));
+                ParsedCommandArgs.SetIfNotNull(payload, "caption", args.GetText("caption"));
+                ParsedCommandArgs.SetIfNotNull(payload, "markAsPlan", args.GetBool("mark-as-plan", "mark-plan"));
+                ParsedCommandArgs.SetIfNotNull(payload, "markAsWalkthrough", args.GetBool("mark-as-walkthrough", "mark-walkthrough"));
                 break;
 
             case "edit":
@@ -820,8 +833,7 @@ internal static class CommandRouter
                 ParsedCommandArgs.SetIfNotNull(payload, "newText", args.GetText("new-text"));
                 ParsedCommandArgs.SetIfNotNull(payload, "replaceAll", args.GetBool("replace-all"));
                 ParsedCommandArgs.SetIfNotNull(payload, "appendText", args.GetText("append-text"));
-                ParsedCommandArgs.SetIfNotNull(payload, "markAsPlan", args.GetBool("mark-as-plan"));
-                ParsedCommandArgs.SetIfNotNull(payload, "markAsWalkthrough", args.GetBool("mark-as-walkthrough"));
+                ParsedCommandArgs.SetIfNotNull(payload, "caption", args.GetText("caption"));
                 break;
 
             case "read":
@@ -837,11 +849,22 @@ internal static class CommandRouter
 
             case "delete":
                 payload["action"] = "delete";
-                string? delId = args.GetRawString("attachment-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
-                targetTaskId = args.OptionalTaskId(3, context);
+                string? delRelPath = args.GetRawString("relative-path", "path");
+                string? explicitDelId = args.GetRawString("attachment-id");
+                string? delId;
+                if (!string.IsNullOrWhiteSpace(delRelPath) && string.IsNullOrWhiteSpace(explicitDelId))
+                {
+                    delId = null;
+                    targetTaskId = args.OptionalTaskId(2, context);
+                }
+                else
+                {
+                    delId = explicitDelId ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+                    targetTaskId = args.OptionalTaskId(explicitDelId is not null ? 2 : 3, context);
+                }
                 ParsedCommandArgs.SetIfNotNull(payload, "attachmentId", delId);
                 ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
-                ParsedCommandArgs.SetIfNotNull(payload, "relativePath", args.GetRawString("relative-path", "path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "relativePath", delRelPath);
                 break;
 
             case "open-folder":
@@ -966,7 +989,7 @@ internal static class CommandRouter
             ParsedCommandArgs.SetIfNotNull(payload, "verdict", args.GetRawString("verdict"));
             ParsedCommandArgs.SetIfNotNull(payload, "summary", args.GetText("summary", "message"));
             ParsedCommandArgs.SetIfNotNull(payload, "output", args.GetText("output"));
-            ParsedCommandArgs.SetIfNotNull(payload, "artifactPath", args.GetRawString("artifact-path"));
+            ParsedCommandArgs.SetIfNotNull(payload, "artifactPath", args.GetRawString("artifact-path", "artifact"));
             ParsedCommandArgs.SetIfNotNull(payload, "artifacts", args.GetJsonNode("artifacts"));
             ParsedCommandArgs.SetIfNotNull(payload, "fields", args.GetJsonNode("fields"));
             ParsedCommandArgs.SetIfNotNull(payload, "succeeded", args.GetBool("succeeded"));
@@ -1001,22 +1024,35 @@ internal static class CommandRouter
         };
 
         payload["action"] = manageAction;
+        string? wfRunId = null;
         if (manageAction == "export_trace")
         {
-            ParsedCommandArgs.SetIfNotNull(payload, "runId", args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+            wfRunId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            ParsedCommandArgs.SetIfNotNull(payload, "runId", wfRunId);
         }
         else if (manageAction is "get" or "delete" or "simulate" or "validate" or "preview_graph" or "save" or "analytics")
         {
             ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
         }
 
+        string? wfScope = args.GetRawString("scope");
+        long? explicitWfTaskId = args.GetLong("task-id") ?? args.Global.TaskId;
+        // 仅在 task_worktree 写操作或未提供 runId 的 export_trace 时回退环境变量 AGENTBOARD_TASK_ID，
+        // 避免工单会话内执行 wf trace wfl_xxx / wf trace wft_subtask / wf list --layer global 被错误注入当前 taskId。
+        long? wfTaskId = explicitWfTaskId ??
+            (((manageAction is "save" or "delete") && string.Equals(wfScope, "task_worktree", StringComparison.OrdinalIgnoreCase)) ||
+             (manageAction == "export_trace" && string.IsNullOrWhiteSpace(wfRunId))
+                ? context.TaskId
+                : null);
+
         ParsedCommandArgs.SetIfNotNull(payload, "yamlContent", args.GetText("yaml", "yaml-content"));
         ParsedCommandArgs.SetIfNotNull(payload, "definition", args.GetJsonNode("definition"));
         ParsedCommandArgs.SetIfNotNull(payload, "expectedSourceSha256", args.GetRawString("expected-sha256", "expected-source-sha256"));
         ParsedCommandArgs.SetIfNotNull(payload, "layer", args.GetRawString("layer"));
         ParsedCommandArgs.SetIfNotNull(payload, "kind", args.GetRawString("kind"));
-        ParsedCommandArgs.SetIfNotNull(payload, "scope", args.GetRawString("scope"));
-        ParsedCommandArgs.SetIfNotNull(payload, "taskId", args.GetLong("task-id") ?? context.TaskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "scope", wfScope);
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", wfTaskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "tag", args.GetRawString("tag"));
         ParsedCommandArgs.SetIfNotNull(payload, "budgetBytes", args.GetInt("budget-bytes"));
         ParsedCommandArgs.SetIfNotNull(payload, "includeShadowed", args.GetBool("include-shadowed"));
         ParsedCommandArgs.SetIfNotNull(payload, "carrier", args.GetRawString("carrier"));
@@ -1307,7 +1343,10 @@ internal static class CommandRouter
 
         if (sub is "switch" or "remove" or "update")
         {
-            ParsedCommandArgs.SetIfNotNull(payload, "repoId", args.GetRawString("target-repo-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+            ParsedCommandArgs.SetIfNotNull(
+                payload,
+                "repoId",
+                args.GetRawString("target-repo-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null) ?? args.Global.Repo);
         }
         else if (sub is "add" or "create")
         {
@@ -1316,6 +1355,8 @@ internal static class CommandRouter
 
         ParsedCommandArgs.SetIfNotNull(payload, "name", args.GetText("name"));
         ParsedCommandArgs.SetIfNotNull(payload, "baseBranch", args.GetRawString("base-branch"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultAdapter", args.GetRawString("default-adapter"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultModel", args.GetRawString("default-model"));
         ParsedCommandArgs.SetIfNotNull(payload, "createDirectory", args.GetBool("create-directory"));
         ParsedCommandArgs.SetIfNotNull(payload, "initializeGit", args.GetBool("initialize-git"));
         ParsedCommandArgs.SetIfNotNull(payload, "createInitialCommit", args.GetBool("create-initial-commit"));
@@ -1355,7 +1396,6 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "serverHost", args.GetRawString("server-host"));
         ParsedCommandArgs.SetIfNotNull(payload, "serverPort", args.GetInt("server-port"));
         ParsedCommandArgs.SetIfNotNull(payload, "updateFeedUrl", args.GetRawString("update-feed-url"));
-        ParsedCommandArgs.SetIfNotNull(payload, "mode", args.GetRawString("mode"));
 
         return PrintInvokeResult(await client.InvokeToolAsync("board_manage_repositories", payload, ct).ConfigureAwait(false), context);
     }
@@ -1379,6 +1419,7 @@ internal static class CommandRouter
             case "browse":
                 payload["action"] = "browse_fs";
                 ParsedCommandArgs.SetIfNotNull(payload, "path", args.GetRawString("path") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+                ParsedCommandArgs.SetIfNotNull(payload, "mode", args.GetRawString("mode"));
                 ParsedCommandArgs.SetIfNotNull(payload, "includeHidden", args.GetBool("include-hidden"));
                 break;
 
@@ -1557,7 +1598,8 @@ internal static class CommandRouter
         ParsedCommandArgs.SetIfNotNull(payload, "level", args.GetRawString("level"));
         ParsedCommandArgs.SetIfNotNull(payload, "category", args.GetRawString("category"));
         ParsedCommandArgs.SetIfNotNull(payload, "search", args.GetRawString("search"));
-        ParsedCommandArgs.SetIfNotNull(payload, "taskId", args.GetLong("task-id") ?? context.TaskId);
+        // 仅使用显式 --task-id / --task 过滤日志，避免工单会话中静默丢弃全局服务端日志
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", args.GetLong("task-id") ?? args.Global.TaskId);
         ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
         ParsedCommandArgs.SetIfNotNull(payload, "afterId", args.GetLong("after-id"));
         ParsedCommandArgs.SetIfNotNull(payload, "kind", args.GetRawString("kind"));

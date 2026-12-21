@@ -132,7 +132,12 @@ public static class BoardApiEndpoints
             HttpContext httpContext,
             BoardRepositoryManager repoManager) =>
         {
-            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(httpContext, repoManager);
+            if (routing.HasError)
+            {
+                return Results.Conflict(routing.ErrorPayload ?? new { error = routing.ErrorMessage, code = routing.ErrorCode });
+            }
+
             if (ctx is null)
             {
                 return Results.Conflict(new { error = "当前未选择任何 Git 仓库。", code = "NO_ACTIVE_REPOSITORY" });
@@ -189,7 +194,12 @@ public static class BoardApiEndpoints
             HttpContext httpContext,
             BoardRepositoryManager repoManager) =>
         {
-            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(httpContext, repoManager);
+            if (routing.HasError)
+            {
+                return Results.Conflict(routing.ErrorPayload ?? new { error = routing.ErrorMessage, code = routing.ErrorCode });
+            }
+
             if (ctx is null)
             {
                 return Results.Conflict(new { error = "当前未选择任何 Git 仓库。", code = "NO_ACTIVE_REPOSITORY" });
@@ -767,9 +777,13 @@ public static class BoardApiEndpoints
             BoardChangeNotifier notifier) =>
             ExecuteSafe(() =>
             {
-                connectionStore.Update(request.LsAddress, request.CsrfToken, request.ProjectId, request.EnvironmentId, request.Models);
-                notifier.NotifyChanged("antigravity_handshake");
-                return Results.Ok(new { connected = true, lsAddress = request.LsAddress, projectId = request.ProjectId });
+                bool changed = connectionStore.Update(request.LsAddress, request.CsrfToken, request.ProjectId, request.EnvironmentId, request.Models);
+                if (changed)
+                {
+                    notifier.NotifyChanged("antigravity_handshake");
+                }
+
+                return Results.Ok(new { connected = true, changed, lsAddress = request.LsAddress, projectId = request.ProjectId });
             }));
 
         app.MapPost(ServerConsts.ROUTE_ANTIGRAVITY_PROBE, async (

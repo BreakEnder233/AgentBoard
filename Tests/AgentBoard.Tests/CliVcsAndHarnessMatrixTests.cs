@@ -673,6 +673,64 @@ public sealed class CliVcsAndHarnessMatrixTests : IDisposable
         public string BuildSessionOpenHint(string sessionId) => sessionId;
     }
 
+    // 行为: AgentBoard/只读工作区基线忽略嵌套构建产物并解析packed-refs且主干合法合入后可安全刷新基线
+    [Fact]
+    public void ReadOnlyBaseline_IgnoresNestedBuildDirs_HandlesPackedRefs_AndRefreshesOnMainMerge()
+    {
+        string repoDir = Path.Combine(_tempRoot, "ro-nested-packed");
+        string dataDir = Path.Combine(_tempRoot, "ro-nested-packed-data");
+        Directory.CreateDirectory(repoDir);
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(Path.Combine(repoDir, "Src", "App", "obj"));
+        Directory.CreateDirectory(Path.Combine(repoDir, "McpAppUi", "node_modules", "pkg"));
+        Directory.CreateDirectory(Path.Combine(repoDir, ".git"));
+        File.WriteAllText(Path.Combine(repoDir, "Src", "App", "Program.cs"), "Console.WriteLine(1);");
+        File.WriteAllText(Path.Combine(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+        File.WriteAllText(Path.Combine(repoDir, ".git", "packed-refs"), "# pack-refs\n1111111111111111111111111111111111111111 refs/heads/main\n");
+
+        BoardProjectConfig config = new()
+        {
+            RepositoryId = "repo-ro-nested",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            VcsKind = Enum_VcsKind.Git,
+            WorkspaceIsolationMode = Enum_WorkspaceIsolationMode.Isolated
+        };
+        string dbPath = Path.Combine(dataDir, "board.db");
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardChangeNotifier notifier = new();
+        TaskAttachmentService att = new(new SqliteTaskAttachmentRepository(dbPath), taskRepo, config, notifier);
+        TaskStorageService storage = new(taskRepo, config, notifier, att);
+        TaskGovernanceService gov = new(taskRepo, govRepo, config, storage, notifier);
+
+        ReadOnlyWorkspaceBaseline baseline = gov.RecordReadOnlyWorkspaceBaseline(10, "plan:10", repoDir);
+        Assert.Contains("1111111111111111111111111111111111111111", baseline.GitHeadSignature, StringComparison.Ordinal);
+
+        // 1) 嵌套 obj/ 与 node_modules/ 内文件变动不得误报 READ_ONLY_WORKSPACE_MUTATED
+        File.WriteAllText(Path.Combine(repoDir, "Src", "App", "obj", "cache.tmp"), "build-noise");
+        File.WriteAllText(Path.Combine(repoDir, "McpAppUi", "node_modules", "pkg", "index.js"), "module.exports={};");
+        ReadOnlyWorkspaceVerificationResult noiseCheck = gov.VerifyReadOnlyWorkspaceUntampered(10, "plan:10", throwOnViolation: false);
+        Assert.True(noiseCheck.Passed);
+
+        // 2) packed-refs 发生未授权 HEAD 前进应被检出
+        File.WriteAllText(Path.Combine(repoDir, ".git", "packed-refs"), "# pack-refs\n2222222222222222222222222222222222222222 refs/heads/main\n");
+        ReadOnlyWorkspaceVerificationResult headMutated = gov.VerifyReadOnlyWorkspaceUntampered(10, "plan:10", throwOnViolation: false);
+        Assert.False(headMutated.Passed);
+        Assert.True(headMutated.GitHeadChanged);
+
+        // 3) 合法合入主干后调用 RefreshSharedMainReadOnlyBaselines 刷新基线 -> 规划会话不误报
+        File.WriteAllText(Path.Combine(repoDir, "Src", "App", "Program.cs"), "Console.WriteLine(2);");
+        int refreshed = gov.RefreshSharedMainReadOnlyBaselines(repoDir);
+        Assert.Equal(1, refreshed);
+        Assert.True(gov.VerifyReadOnlyWorkspaceUntampered(10, "plan:10", throwOnViolation: false).Passed);
+
+        // 4) 刷新后只读会话自身再改源码仍立即拦截
+        File.WriteAllText(Path.Combine(repoDir, "Src", "App", "Program.cs"), "Console.WriteLine(999);");
+        Assert.Throws<GovernanceGateException>(() => gov.EnsureReadOnlyWorkspaceUntampered(10, "plan:10"));
+    }
+
     private sealed class StubReadOnlyVcsProvider(VcsCapabilities caps) : IVcsWorkspaceProvider
     {
         public VcsCapabilities Capabilities { get; } = caps;

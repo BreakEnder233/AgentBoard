@@ -139,6 +139,10 @@ internal sealed class BoardApiClient : IDisposable
 
         string fileName = Path.GetFileName(fullPath);
         string contentType = string.IsNullOrWhiteSpace(mimeType) ? GuessMimeType(fileName) : mimeType.Trim();
+        if (!MediaTypeHeaderValue.TryParse(contentType, out MediaTypeHeaderValue? parsedMediaType))
+        {
+            throw new CliUsageException($"--mime-type 格式无效：{contentType}");
+        }
 
         using HttpResponseMessage response = await SendWithAutoStartAsync(
             () =>
@@ -146,7 +150,7 @@ internal sealed class BoardApiClient : IDisposable
                 MultipartFormDataContent form = new();
                 FileStream fs = new(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024, useAsync: true);
                 StreamContent fileContent = new(fs);
-                fileContent.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+                fileContent.Headers.ContentType = new MediaTypeHeaderValue(parsedMediaType.MediaType!);
                 form.Add(fileContent, "file", fileName);
 
                 long? effectiveTaskId = taskId is > 0 ? taskId : _context.TaskId;
@@ -200,7 +204,7 @@ internal sealed class BoardApiClient : IDisposable
     /// <summary>
     /// 流式下载附件 GET /api/attachments/{attachmentId}?download=true。
     /// </summary>
-    public async Task<(int ExitCode, string? SavedPath, long BytesWritten, string? ErrorBody)> DownloadAttachmentAsync(
+    public async Task<(int ExitCode, int StatusCode, string? SavedPath, long BytesWritten, string? ErrorBody)> DownloadAttachmentAsync(
         string attachmentId,
         string? outputPath,
         CancellationToken cancellationToken)
@@ -213,10 +217,11 @@ internal sealed class BoardApiClient : IDisposable
                 extraQuery: [new KeyValuePair<string, string>("download", "true")]),
             cancellationToken).ConfigureAwait(false);
 
+        int statusCode = (int)response.StatusCode;
         if (!response.IsSuccessStatusCode)
         {
             string err = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            return (CliExitCodes.FromHttpStatusAndErrorCode((int)response.StatusCode), null, 0, err);
+            return (CliExitCodes.FromHttpStatusAndErrorCode(statusCode), statusCode, null, 0, err);
         }
 
         string? bootId = AntigravityEnvSync.TryReadBootIdHeader(response);
@@ -236,14 +241,14 @@ internal sealed class BoardApiClient : IDisposable
             await using Stream src = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             await using FileStream dst = new(fullOut, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 64 * 1024, useAsync: true);
             await src.CopyToAsync(dst, cancellationToken).ConfigureAwait(false);
-            return (CliExitCodes.Success, fullOut, dst.Length, null);
+            return (CliExitCodes.Success, statusCode, fullOut, dst.Length, null);
         }
 
         await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await using Stream stdout = Console.OpenStandardOutput();
         await stream.CopyToAsync(stdout, cancellationToken).ConfigureAwait(false);
         await stdout.FlushAsync(cancellationToken).ConfigureAwait(false);
-        return (CliExitCodes.Success, null, 0, null);
+        return (CliExitCodes.Success, statusCode, null, 0, null);
     }
 
     private async Task<HttpResponseMessage> SendWithAutoStartAsync(

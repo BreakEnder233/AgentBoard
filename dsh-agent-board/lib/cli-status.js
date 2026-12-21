@@ -129,8 +129,11 @@ function defaultRunVersionCommand(cliPath, platform, timeoutMs) {
   return new Promise((resolve, reject) => {
     const isBatch = platform === 'win32' && /\.(cmd|bat)$/i.test(cliPath);
     const cmd = isBatch ? 'cmd.exe' : cliPath;
-    const args = isBatch ? ['/d', '/s', '/c', `"${cliPath}" --version`] : ['--version'];
-    execFile(cmd, args, { timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+    const args = isBatch ? ['/d', '/s', '/c', `""${cliPath}" --version"`] : ['--version'];
+    const execOptions = isBatch
+      ? { timeout: timeoutMs, windowsHide: true, windowsVerbatimArguments: true }
+      : { timeout: timeoutMs, windowsHide: true };
+    execFile(cmd, args, execOptions, (err, stdout, stderr) => {
       if (err) {
         const detail = String(stderr || err.message || err).trim();
         reject(new Error(detail || '执行 --version 失败'));

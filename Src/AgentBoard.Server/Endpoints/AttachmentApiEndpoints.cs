@@ -16,7 +16,13 @@ public static class AttachmentApiEndpoints
             BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(httpContext, repoManager);
+                if (routing.HasError)
+                {
+                    return Results.Conflict(routing.ErrorPayload ?? new { code = routing.ErrorCode, error = routing.ErrorMessage });
+                }
+
+                ctx ??= repoManager.ResolveRequiredContext(routing.RepoSelector);
                 return Results.Ok(ctx.AttachmentService.GetTaskAttachments(taskId));
             }));
 
@@ -26,7 +32,16 @@ public static class AttachmentApiEndpoints
             CancellationToken cancellationToken) =>
             await BoardApiEndpoints.ExecuteSafeAsync(async () =>
             {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(
+                    httpContext,
+                    repoManager,
+                    requireRegisteredWorkspaceCwd: true);
+                if (routing.HasError)
+                {
+                    return Results.Conflict(routing.ErrorPayload ?? new { code = routing.ErrorCode, error = routing.ErrorMessage });
+                }
+
+                ctx ??= repoManager.ResolveRequiredContext(routing.RepoSelector);
                 if (httpContext.Request.HasFormContentType)
                 {
                     IFormCollection form = await httpContext.Request.ReadFormAsync(cancellationToken).ConfigureAwait(false);
@@ -90,7 +105,16 @@ public static class AttachmentApiEndpoints
             BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(
+                    httpContext,
+                    repoManager,
+                    requireRegisteredWorkspaceCwd: true);
+                if (routing.HasError)
+                {
+                    return Results.Conflict(routing.ErrorPayload ?? new { code = routing.ErrorCode, error = routing.ErrorMessage });
+                }
+
+                ctx ??= repoManager.ResolveRequiredContext(routing.RepoSelector);
                 TaskAttachment created = ctx.AttachmentService.ImportFromLocalPath(
                     request.LocalPath,
                     request.TaskId,
@@ -108,7 +132,13 @@ public static class AttachmentApiEndpoints
             BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(httpContext, repoManager);
+                if (routing.HasError)
+                {
+                    return Results.Conflict(routing.ErrorPayload ?? new { code = routing.ErrorCode, error = routing.ErrorMessage });
+                }
+
+                ctx ??= repoManager.ResolveRequiredContext(routing.RepoSelector);
                 (TaskAttachment meta, byte[] bytes) = ctx.AttachmentService.ReadAttachmentBytes(attachmentId);
                 httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
                 httpContext.Response.Headers["Cache-Control"] = "private, max-age=3600";
@@ -137,7 +167,16 @@ public static class AttachmentApiEndpoints
             BoardRepositoryManager repoManager) =>
             BoardApiEndpoints.ExecuteSafe(() =>
             {
-                BoardRepositoryContext ctx = RepoRequestResolver.ResolveRequired(httpContext, repoManager);
+                var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(
+                    httpContext,
+                    repoManager,
+                    requireRegisteredWorkspaceCwd: true);
+                if (routing.HasError)
+                {
+                    return Results.Conflict(routing.ErrorPayload ?? new { code = routing.ErrorCode, error = routing.ErrorMessage });
+                }
+
+                ctx ??= repoManager.ResolveRequiredContext(routing.RepoSelector);
                 bool deleted = ctx.AttachmentService.DeleteAttachment(attachmentId);
                 if (!deleted)
                 {

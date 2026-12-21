@@ -724,10 +724,15 @@ public static class WorkflowApiEndpoints
             {
                 if (normalizedRunId.StartsWith(WorkflowCoordinator.TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
-                    string? repoSelector = RepoRequestResolver.ExtractRepoSelector(httpContext);
-                    BoardRepositoryContext? ctx = !string.IsNullOrWhiteSpace(repoSelector)
-                        ? repoManager.TryGetContext(repoSelector)
-                        : repoManager.FindContextOwningWorkflowRun(normalizedRunId) ?? repoManager.TryGetContext(null);
+                    var (routedCtx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(httpContext, repoManager);
+                    if (routing.HasError)
+                    {
+                        return Results.Conflict(routing.ErrorPayload ?? new { error = routing.ErrorMessage, code = routing.ErrorCode });
+                    }
+
+                    BoardRepositoryContext? ctx = !string.IsNullOrWhiteSpace(routing.RepoSelector)
+                        ? routedCtx
+                        : repoManager.FindContextOwningWorkflowRun(normalizedRunId) ?? routedCtx;
 
                     if (ctx is null)
                     {

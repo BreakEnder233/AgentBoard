@@ -160,21 +160,10 @@ internal static class AntigravityEnvSync
 
         try
         {
-            // 探测服务端存活与当前 BootId
+            // 探测服务端存活与当前 BootId（hook-mode 下已由外层 1.4s CTS 约束超时）
             (bool alive, string? serverBootId) = await ProbeServerBootIdAsync(httpClient, normalizedServer, ct).ConfigureAwait(false);
-            if (!alive && autoStart && !hookMode)
+            if (!alive && autoStart)
             {
-                bool started = await ServerAutoStarter
-                    .EnsureServerRunningAsync(httpClient, normalizedServer, context.UserHomeDirectory, ct)
-                    .ConfigureAwait(false);
-                if (started)
-                {
-                    (alive, serverBootId) = await ProbeServerBootIdAsync(httpClient, normalizedServer, ct).ConfigureAwait(false);
-                }
-            }
-            else if (!alive && autoStart && hookMode)
-            {
-                // hook-mode 下在 1.4s 预算内尝试轻量拉起，绝不超时阻塞
                 bool started = await ServerAutoStarter
                     .EnsureServerRunningAsync(httpClient, normalizedServer, context.UserHomeDirectory, ct)
                     .ConfigureAwait(false);

@@ -11,6 +11,7 @@ using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 using AgentBoard.Core.Services;
 using AgentBoard.Core.Vcs;
+using AgentBoard.Protocol;
 using AgentBoard.Server.Constants;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Services;
@@ -276,9 +277,9 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 "board_run_tests" => await _testHandler.HandleRunTestsAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
                 "board_get_test_queue" => await _testHandler.HandleGetTestQueueAsync(args, cancellationToken).ConfigureAwait(false),
                 "board_get_logs" => HandleGetLogs(args),
-                "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
+                "board_manage_governance" => await HandleManageGovernanceAsync(args, cancellationToken, defaultTaskId, context.Channel).ConfigureAwait(false),
                 "board_get_progress" => await HandleGetProgressAsync(args, cancellationToken, defaultTaskId).ConfigureAwait(false),
-                "board_search_knowledge" => HandleSearchKnowledge(args),
+                "board_search_knowledge" => HandleSearchKnowledge(args, context.Channel),
                 _ => throw new KeyNotFoundException($"未知工具：{toolName}")
             };
 
@@ -302,16 +303,28 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
             return new McpToolExecutionResult(
                 JsonSerializer.Serialize(errorPayload, BoardJsonOptions.McpCompact),
                 errorPayload,
-                IsError: true);
+                IsError: true,
+                ErrorCode: gex.Code,
+                SuggestedHttpStatusCode: StatusCodes.Status409Conflict);
         }
         catch (Exception ex)
         {
             sw.Stop();
             _logger.LogWarning(ex, "MCP 工具 {ToolName} 调用失败（耗时 {ElapsedMs}ms）：{Message}", toolName, sw.ElapsedMilliseconds, ex.Message);
+            (string errCode, int httpStatus) = ex switch
+            {
+                KeyNotFoundException => (CliErrorCodes.NOT_FOUND, StatusCodes.Status404NotFound),
+                ArgumentException or FormatException or JsonException => (CliErrorCodes.INVALID_ARGUMENTS, StatusCodes.Status400BadRequest),
+                UnauthorizedAccessException => (CliErrorCodes.CLI_ROLE_FORBIDDEN, StatusCodes.Status403Forbidden),
+                InvalidOperationException => (CliErrorCodes.GOVERNANCE_GATE, StatusCodes.Status409Conflict),
+                _ => (CliErrorCodes.INTERNAL_ERROR, StatusCodes.Status500InternalServerError)
+            };
             return new McpToolExecutionResult(
                 $"调用 {toolName} 失败：{ex.Message}",
                 StructuredContent: null,
-                IsError: true);
+                IsError: true,
+                ErrorCode: errCode,
+                SuggestedHttpStatusCode: httpStatus);
         }
     }
 
@@ -1146,13 +1159,18 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         };
     }
 
-    private async Task<object> HandleManageGovernanceAsync(JsonElement args, CancellationToken cancellationToken, long? defaultTaskId = null)
+    private async Task<object> HandleManageGovernanceAsync(
+        JsonElement args,
+        CancellationToken cancellationToken,
+        long? defaultTaskId = null,
+        ToolInvocationChannel channel = ToolInvocationChannel.Mcp)
     {
         if (_governanceService is null)
         {
             throw new InvalidOperationException("当前仓库未启用治理账本服务。");
         }
 
+        string agentChannelSource = channel == ToolInvocationChannel.Cli ? "agent:cli" : "agent:mcp";
         long taskId = McpJsonArgReader.RequireLong(args, "taskId", defaultTaskId);
         string action = (McpJsonArgReader.GetString(args, "action") ?? "get").Trim().ToLowerInvariant();
         switch (action)
@@ -1201,7 +1219,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 string? approvalText = McpJsonArgReader.GetString(args, "approvalText");
                 long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
+                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
                 string approvedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
                 var (revision, newlyAdded) = _governanceService.ApproveExpandScope(
                     taskId,
@@ -1231,7 +1249,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     ?? string.Empty;
                 long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                string rejectionSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
+                string rejectionSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
                 string rejectedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent";
                 TaskScopeRevision revision = _governanceService.RejectExpandScope(
                     taskId,
@@ -1303,7 +1321,9 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     ? McpJsonArgReader.GetStringList(args, "findings")
                     : null;
                 string reviewer = McpJsonArgReader.GetString(args, "reviewer") ?? "agent";
-                // 安全约束：MCP 通道始终钳制 reviewerRole 为 "agent"，人工审阅仅由看板 UI 签发。
+                // 安全约束：CLI/MCP 通道始终钳制 reviewerRole 为 "agent"，人工审阅仅由看板 UI 签发。
+                string? reportContent = McpJsonArgReader.GetString(args, "reportContent")
+                    ?? McpJsonArgReader.GetString(args, "summary");
                 return _governanceService.RecordReview(
                     taskId,
                     verdict,
@@ -1311,7 +1331,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     fingerprint,
                     candidateFiles,
                     McpJsonArgReader.GetString(args, "reportPath"),
-                    McpJsonArgReader.GetString(args, "reportContent"),
+                    reportContent,
                     findings,
                     reviewer,
                     reviewerRole: "agent");
@@ -1475,8 +1495,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 bool allowUnbounded = McpJsonArgReader.GetBool(args, "allowUnbounded") ?? false;
                 long? fromTaskId = McpJsonArgReader.GetLong(args, "fromTaskId")
                     ?? (defaultTaskId.HasValue && defaultTaskId.Value > 0 ? defaultTaskId.Value : null);
-                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : "agent:mcp";
-                string grantedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : "agent:mcp";
+                string approvalSource = fromTaskId.HasValue ? $"agent:parent_task:{fromTaskId.Value}" : agentChannelSource;
+                string grantedBy = fromTaskId.HasValue ? $"task:#{fromTaskId.Value}" : agentChannelSource;
                 TaskScaleWaiver waiver = _governanceService.GrantScaleWaiver(
                     taskId,
                     reason,
@@ -1528,13 +1548,14 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         return _progressService.BuildProgress(taskId, budgetBytes, liveChangedPaths, liveFingerprint, latestVerifyStatus);
     }
 
-    private object HandleSearchKnowledge(JsonElement args)
+    private object HandleSearchKnowledge(JsonElement args, ToolInvocationChannel channel = ToolInvocationChannel.Mcp)
     {
         if (_knowledgeService is null)
         {
             throw new InvalidOperationException("仓库知识检索服务未启用。");
         }
 
+        string createdBy = channel == ToolInvocationChannel.Cli ? "agent:cli" : "agent:mcp";
         string action = (McpJsonArgReader.GetString(args, "action") ?? "search").Trim().ToLowerInvariant();
         switch (action)
         {
@@ -1560,7 +1581,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     Category = category,
                     SourceTaskId = sourceTaskId,
                     Tags = [.. tags],
-                    CreatedBy = "agent:mcp"
+                    CreatedBy = createdBy
                 });
                 return new { lesson = created };
             }

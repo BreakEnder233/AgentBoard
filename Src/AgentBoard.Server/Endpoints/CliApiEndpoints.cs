@@ -118,9 +118,15 @@ public static class CliApiEndpoints
                     message: message);
             }
 
-            // 2. 角色只收窄绝不提权（X-AgentBoard-Role / X-AgentBoard-Tool-Profile / Query role / profile）。
+            // 2. 角色只收窄绝不提权：同时收集 Header 与 Query 全部 role/profile 候选值，取最窄权限且任一非法即 403 拒绝。
             McpRequestContext reqCtx = BoardRequestContextResolver.ExtractRequestContext(httpContext.Request);
-            (string? effectiveRole, string? roleParseError) = ResolveNarrowestRole(reqCtx.Role, reqCtx.ToolProfile);
+            List<string?> roleCandidates = [];
+            foreach (string? v in httpContext.Request.Headers[ProtocolConsts.HEADER_ROLE]) { roleCandidates.Add(v); }
+            foreach (string? v in httpContext.Request.Query[ProtocolConsts.QUERY_ROLE]) { roleCandidates.Add(v); }
+            foreach (string? v in httpContext.Request.Headers[ProtocolConsts.HEADER_TOOL_PROFILE]) { roleCandidates.Add(v); }
+            foreach (string? v in httpContext.Request.Query[ProtocolConsts.QUERY_PROFILE]) { roleCandidates.Add(v); }
+
+            (string? effectiveRole, string? roleParseError) = ResolveNarrowestRole([.. roleCandidates]);
             if (!string.IsNullOrWhiteSpace(roleParseError))
             {
                 return BuildErrorResult(
@@ -189,21 +195,26 @@ public static class CliApiEndpoints
     }
 
     internal static (string? EffectiveRole, string? ErrorMessage) ResolveNarrowestRole(string? rawRole, string? rawProfile)
+        => ResolveNarrowestRole([rawRole, rawProfile]);
+
+    internal static (string? EffectiveRole, string? ErrorMessage) ResolveNarrowestRole(params string?[] candidates)
     {
-        int? rankA = ParseRoleRank(rawRole, out string? errA);
-        if (errA is not null)
+        // rank 越小权限越窄（worker=1 < orchestrator=2 < unrestricted/ops=3）；同时提供多个来源时只取更窄权限，绝不提权。
+        int effectiveRank = 3;
+        foreach (string? raw in candidates)
         {
-            return (null, errA);
+            int? rank = ParseRoleRank(raw, out string? err);
+            if (err is not null)
+            {
+                return (null, err);
+            }
+
+            if (rank.HasValue && rank.Value < effectiveRank)
+            {
+                effectiveRank = rank.Value;
+            }
         }
 
-        int? rankB = ParseRoleRank(rawProfile, out string? errB);
-        if (errB is not null)
-        {
-            return (null, errB);
-        }
-
-        // rank 越小权限越窄（worker=1 < orchestrator=2 < unrestricted/ops=3）；同时提供两者时只取更窄权限，绝不提权。
-        int effectiveRank = Math.Min(rankA ?? 3, rankB ?? 3);
         return effectiveRank switch
         {
             1 => (ProtocolConsts.ROLE_WORKER, null),

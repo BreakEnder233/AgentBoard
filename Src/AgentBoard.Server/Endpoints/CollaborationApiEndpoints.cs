@@ -99,7 +99,12 @@ public static class CollaborationApiEndpoints
             HttpContext httpContext,
             BoardRepositoryManager repoManager) =>
         {
-            BoardRepositoryContext? ctx = RepoRequestResolver.ResolveOptional(httpContext, repoManager);
+            var (ctx, routing) = RepoRequestResolver.ResolveWithFiveTierRouting(httpContext, repoManager);
+            if (routing.HasError)
+            {
+                return Results.Conflict(routing.ErrorPayload ?? new { error = routing.ErrorMessage, code = routing.ErrorCode });
+            }
+
             if (ctx is null)
             {
                 return Results.Conflict(new { error = "当前未选择任何 Git 仓库。", code = "NO_ACTIVE_REPOSITORY" });

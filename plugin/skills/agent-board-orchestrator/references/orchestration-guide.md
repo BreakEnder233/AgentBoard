@@ -18,27 +18,27 @@
    - `agentboard task create --title "..." --description-file desc.md --shared-context-file context.md --execution-mode PlanOnly --auto-merge false --publish false --tag-ids <t1,t2>`
    - `--shared-context-file`（或 `--shared-context`）自动落盘至父单 `context.md`（建议 2~6 KB，只写高密度模块地图、核心调用链与公共契约），派发子单时以字节级一致前缀注入首轮 Prompt，省去子单重复调研并最大化 Prefix Cache 命中。
 2. **批量创建子单（精准指针、范围、粒度与模型分级）**：
-   - 通过 `agentboard task create-batch --input batch.json`（JSON 中设 `parentTaskId: #P`、`publishImmediately: false`，配 `dependsOnTempKeys` 与 `existingDependencyIds`）统一创建在父单下。
+   - 通过 `agentboard task create-batch --input batch.json`（JSON 中设 `parentTaskId: <parentId>`、`publishImmediately: false`，配 `dependsOnTempKeys` 与 `existingDependencyIds`）统一创建在父单下。
    - **上下文指针 `contextRefs`**：推荐 3~8 条（`path:start-end | 说明`、`path#Symbol | 说明`、`path | 说明`），覆盖待改代码与受影响测试；服务端派发切出最新工作区时实时切片内联（支持字节预算保护与重叠行合并），无需在 `description` 手抄大片代码。
    - **范围路径声明**（适用 `allowedScopes` / `excludedScopes` / `proposedScopes` / `approvedScopes` / `scope expand --paths`）：
      - 推荐使用仓库根相对路径（单文件如 `Src/Foo/Bar.cs`，目录如 `Src/Foo/**` 或 `Src/Foo/`，支持 `*`/`**`/`?` 通配符）；
      - `ScopePathMatcher` 会自动将已存在目录归一化补 `/**`，并自动将严格位于当前仓库或 Worktree 内的绝对路径转为相对路径（仓库外路径与 `..` 穿越仍严格拦截）。
    - **拆单粒度与模型分级**：共享同一批核心文件、强串行的小改动优先合并；按复杂度分级指定 `model`（核心架构用高阶档位，常规/文档/小改动用 `flash` 或更轻档位）。
    - **旧测试影响面**：改既有行为/接口的子单须在 `description` 注明受影响旧测试目录或 `// 行为:` 标注；大跨度重构可在末尾单拆“跨模块回归测试修复与全量验证”子单。
-3. **父单前置依赖设为全部子单**：调 `agentboard task update #P --dependency-ids <C1,C2,...>`（含父单自身外部前置依赖）。
-4. **登记原设计师会话**：调 `agentboard session bind-wait #P --session-id <当前会话ID>`（默认 `wakeExistingSession=false`），便于归档父单时一并归档；仅短时等待需唤醒当前原会话时才传 `--wake-existing` 并后台运行返回的等待命令。
-5. **发布全部子单与父单**：先逐一 `agentboard task publish <C>` 发布所有子单，再 `agentboard task publish #P` 发布父单（自动进入 `Blocked` 不占槽）；除非用户明确要求存草稿或存在待拍板冲突，不要停留在草稿状态。
+3. **父单前置依赖设为全部子单**：调 `agentboard task update <parentId> --dependency-ids <C1,C2,...>`（含父单自身外部前置依赖）。
+4. **登记原设计师会话**：调 `agentboard session bind-wait <parentId> --session-id <当前会话ID>`（默认 `wakeExistingSession=false`），便于归档父单时一并归档；仅短时等待需唤醒当前原会话时才传 `--wake-existing` 并后台运行返回的等待命令。
+5. **发布全部子单与父单**：先逐一 `agentboard task publish <C>` 发布所有子单，再 `agentboard task publish <parentId>` 发布父单（自动进入 `Blocked` 不占槽）；除非用户明确要求存草稿或存在待拍板冲突，不要停留在草稿状态。
 6. **直接汇报并结束本轮**：无需长挂等待进程。全部子单终结后看板自动拉起干净的 `[#P][收尾]` 会话并注入所有子单提交与交付摘要。
 
 ## 三、父单收尾前独立审计轮次（`RequireParentAuditRound`）
 
-- 仓库默认开启 `RequireParentAuditRound`：当父单存在有效（非 `Cancelled`）子单时，`[#P][收尾]` 关闭前优先调用托管审计命令 `agentboard audit run #P`（等价于 `agentboard gov run-parent-audit #P`）——服务端按全 VCS 中立 Diff（支持 Git / SVN / Directory）自动生成唯一 `auditorId`，以只读模式拉起独立审查会话（覆盖全 5 大 Harness）、校验工作区未篡改并落盘报告至 `audits/round-<n>.md`。
-- 若目标适配器不可用可降级手工审计：每轮派遣**全新**独立只读子代理审查后调用 `agentboard audit record #P --verdict <Passed|NeedsChanges|Blocked> --auditor-id <本轮唯一ID> --findings <...> --summary "..." --report-content @report.md`（严禁复用历史 `auditorId`）。
+- 仓库默认开启 `RequireParentAuditRound`：当父单存在有效（非 `Cancelled`）子单时，`[#P][收尾]` 关闭前优先调用托管审计命令 `agentboard audit run <parentId>`（等价于 `agentboard gov run-parent-audit <parentId>`）——服务端按全 VCS 中立 Diff（支持 Git / SVN / Directory）自动生成唯一 `auditorId`，以只读模式拉起独立审查会话（覆盖全 5 大 Harness）、校验工作区未篡改并落盘报告至 `audits/round-<n>.md`。
+- 若目标适配器不可用可降级手工审计：每轮派遣**全新**独立只读子代理审查后调用 `agentboard audit record <parentId> --verdict <Passed|NeedsChanges|Blocked> --auditor-id <本轮唯一ID> --findings <...> --summary "..." --report-content @report.md`（严禁复用历史 `auditorId`）。
 - **分轮次硬收敛门禁（`MaxParentAuditRounds`，默认 3）**：
   - **R1**：全量审查跨子单集成、旧测试回归、技术债与程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[P3]`/`[Nit]`/`[Info]`/`[Minor]` 含 `[P2-1]` 等带编号前缀均不阻塞）；
   - **R2**：仅增量核查上轮阻塞项闭环及 R1 整改引入的新回归；
   - **终审上限轮（如 R3）**：仅真 `[P0]`（崩溃/数据损坏/安全绕过/死锁/功能回归）阻塞并自动转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 记入报告并放行 `Passed`，物理禁止 R4+ 无限循环。
-- **`[收尾]` 整改与测试**：若父单需修改代码整改，经 `agentboard plan start #P` 获取隔离目录，跑全量测试**必须**走 `agentboard test --wait` 托管队列（勿在终端并发裸跑）。
+- **`[收尾]` 整改与测试**：若父单需修改代码整改，经 `agentboard plan start <parentId>` 获取隔离目录，跑全量测试**必须**走 `agentboard test --wait` 托管队列（勿在终端并发裸跑）。
 
 ## 四、低耗监控、预打包仲裁、外部会话与定时建单
 

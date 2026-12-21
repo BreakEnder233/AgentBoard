@@ -311,10 +311,27 @@ public sealed class AutoUpdateFoundationTests : IDisposable
         Assert.Equal("cli-0.6.0", File.ReadAllText(Path.Combine(binLink, cliExeName)));
         Assert.Equal("server-0.6.0", File.ReadAllText(Path.Combine(currentLink, "server", srvExeName)));
 
-        // 3. 回滚 current -> v0.5.0，Server 与 CLI 同步原子回退
+        // 3. 回滚 current -> v0.5.0，Server 与 CLI 同步原子回退（bin 指向稳定 current/cli 时幂等跳过重建）
         UpdateApplier.SwitchCurrentDirectoryLink(currentLink, v1Dir, logs.Add);
         UpdateApplier.EnsureCliBinDirectoryLink(userHome, currentLink, logs.Add);
         Assert.Equal("cli-0.5.0", File.ReadAllText(Path.Combine(binLink, cliExeName)));
         Assert.Equal("server-0.5.0", File.ReadAllText(Path.Combine(currentLink, "server", srvExeName)));
+        Assert.Contains(logs, l => l.Contains("无需重建", StringComparison.Ordinal));
+
+        // 4. 回滚至不含 cli/ 的旧版本 v0.4.0：清理悬空 bin 链接并恢复旧单体 agent-board Skill
+        string v0Dir = Path.Combine(releasesDir, "v0.4.0");
+        Directory.CreateDirectory(Path.Combine(v0Dir, "server"));
+        Directory.CreateDirectory(Path.Combine(v0Dir, "plugin", "skills", "agent-board"));
+        File.WriteAllText(Path.Combine(v0Dir, "plugin", "skills", "agent-board", "SKILL.md"), "legacy-skill");
+        Directory.CreateDirectory(Path.Combine(userHome, "skills", "agent-board-orchestrator"));
+        File.WriteAllText(Path.Combine(userHome, "skills", "agent-board-orchestrator", "SKILL.md"), "modern-skill");
+
+        UpdateApplier.SwitchCurrentDirectoryLink(currentLink, v0Dir, logs.Add);
+        UpdateApplier.EnsureCliBinDirectoryLink(userHome, currentLink, logs.Add);
+        UpdateApplier.SyncUserHomeSkillFiles(userHome, currentLink, logs.Add);
+
+        Assert.False(Directory.Exists(binLink));
+        Assert.True(File.Exists(Path.Combine(userHome, "skills", "agent-board", "SKILL.md")));
+        Assert.False(Directory.Exists(Path.Combine(userHome, "skills", "agent-board-orchestrator")));
     }
 }

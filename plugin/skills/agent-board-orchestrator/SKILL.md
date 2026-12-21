@@ -20,7 +20,7 @@ description: 使用 agentboard CLI 统筹研发流程：冲突排查、批量建
 2. **多任务 6 步法**：
    - 草稿父单：`agentboard task create --title "..." --description-file desc.md --execution-mode PlanOnly --auto-merge false --publish false --shared-context-file context.md`（2~6 KB 底稿命中 Prefix Cache）；
    - 批量子单：`agentboard task create-batch --input batch.json`（分级选 `model`，精准填 `contextRefs`、`allowedScopes`、`excludedScopes`）；
-   - 绑依赖与会话：`agentboard task update #P --dependency-ids C1,C2` 及 `agentboard session bind-wait #P --session-id <ID>`；
+   - 绑依赖与会话：`agentboard task update <parentId> --dependency-ids C1,C2` 及 `agentboard session bind-wait <parentId> --session-id <ID>`；
    - 逐一 `agentboard task publish <id>` 发布，汇报后结束本轮（子单全终结自动拉起 `[收尾]`）。
 3. **Walkthrough**：默认关闭；仅启用 `requireWalkthrough=true` 时编写。
 

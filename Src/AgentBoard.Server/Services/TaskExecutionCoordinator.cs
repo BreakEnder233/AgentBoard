@@ -474,10 +474,12 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 task.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
                 detail.Subtasks.Count == 0 &&
                 _boardService.Config.EnforceReadOnlyInPlanOnly;
+            // sessionLaunchedReadOnly 标识适配器是否以只读沙箱启动；
+            // ReadOnlyModeKind 直接由 PlanOnly 叶子属性决定，使 Antigravity / RemoteBridge(DSH) 的只读提示降级守卫同步生效。
             bool launchReadOnly =
                 isPlanOnlyLeaf &&
                 adapter.Capabilities.SupportsReadOnlyLaunchMode;
-            Enum_ReadOnlyModeKind readOnlyModeKind = launchReadOnly
+            Enum_ReadOnlyModeKind readOnlyModeKind = isPlanOnlyLeaf
                 ? Enum_ReadOnlyModeKind.InteractiveCli
                 : Enum_ReadOnlyModeKind.None;
 
@@ -725,6 +727,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 "工单已由人工手动标记完成，关联活跃工作流运行已同步安全取消。");
         }
         string hashText = string.IsNullOrWhiteSpace(resolvedHash) ? "-" : resolvedHash[..Math.Min(12, resolvedHash.Length)];
+        _governanceService?.ClearTaskReadOnlyBaselines(taskId);
         _mergeWaitHub?.NotifyMerged(
             taskId,
             resolvedHash,
@@ -1169,6 +1172,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
 
         foreach (TaskItem item in cancelledTasks)
         {
+            _governanceService?.ClearTaskReadOnlyBaselines(item.Id);
             _workflowCoordinator?.CancelActiveRunForTask(item.Id, reason ?? "工单已撤销");
             _wakeHub.NotifyCancelled(item.Id, reason ?? "工单已撤销");
             if (!(item.Status == Enum_TaskStatus.Waiting && item.WaitKind == Enum_WaitKind.WorkflowApproval))
@@ -1541,6 +1545,9 @@ public sealed class TaskExecutionCoordinator : IDisposable
         string cleanupSuffix = worktreeCleaned ? "分支与 Worktree 已自动清理" : "Worktree 清理出现警告，请留意事件日志";
         string mergedMessage = $"工单 #{task.Id} 已正式合入 {baseBranch}（提交：{shortCommit}），{cleanupSuffix}，任务已完成。";
 
+        _governanceService?.ClearTaskReadOnlyBaselines(task.Id);
+        // 合法合入主干后同步推进共享主仓上的活跃只读基线，避免并发 PlanOnly / Workflow(read_only) 被误判篡改
+        _governanceService?.RefreshSharedMainReadOnlyBaselines(_boardService.Config.RepositoryRoot);
         bool wokeWaiter = _mergeWaitHub?.NotifyMerged(task.Id, mergedCommitHash, baseBranch, mergedMessage) == true;
         bool updatedMetadata = false;
 
@@ -1780,7 +1787,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             if (scalePolicy.BlockOnViolation)
                             {
                                 List<string> suggestions = detail.Task.ParentTaskId.HasValue
-                                    ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", guardResult.Violations)}\""]
+                                    ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task-id {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", guardResult.Violations)}\""]
                                     : [$"请经看板 UI 人工授予定量豁免（/api/tasks/{detail.Task.Id}/governance/grant-scale-waiver），或精简/拆分新增测试规模。"];
                                 throw new GovernanceGateException(
                                     "TEST_SCALE_POLICY_VIOLATION",
@@ -2031,21 +2038,29 @@ public sealed class TaskExecutionCoordinator : IDisposable
         return await _gitManager.CleanupOrphanWorktreesAsync(selected, deleteBranches, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
+    public async Task<FastForwardMainResult> ForceFastForwardLocalMainAsync(
         bool cleanUntracked,
         CancellationToken cancellationToken)
     {
         if (_gitManager is null)
         {
-            return Task.FromResult(new FastForwardMainResult
+            return new FastForwardMainResult
             {
                 Succeeded = true,
                 BaseBranch = _boardService.Config.BaseBranch,
                 Message = "当前仓库为非 Git 模式，无需快进本地主分支。"
-            });
+            };
         }
 
-        return _gitManager.ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken);
+        FastForwardMainResult result = await _gitManager
+            .ForceFastForwardLocalMainAsync(cleanUntracked, cancellationToken)
+            .ConfigureAwait(false);
+        if (result.Succeeded)
+        {
+            _governanceService?.RefreshSharedMainReadOnlyBaselines(_boardService.Config.RepositoryRoot);
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -2736,7 +2751,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
             bool launchReadOnly =
                 isPlanOnlyLeaf &&
                 adapter.Capabilities.SupportsReadOnlyLaunchMode;
-            Enum_ReadOnlyModeKind readOnlyModeKind = launchReadOnly
+            Enum_ReadOnlyModeKind readOnlyModeKind = isPlanOnlyLeaf
                 ? Enum_ReadOnlyModeKind.InteractiveCli
                 : Enum_ReadOnlyModeKind.None;
 

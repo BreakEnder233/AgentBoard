@@ -311,6 +311,7 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
         Assert.Contains("AGENTBOARD_SERVER_URL", paseoBoardTs, StringComparison.Ordinal);
         Assert.Contains("handleAgentPermissionBefore", paseoBoardTs, StringComparison.Ordinal);
         Assert.Contains("agentboard_source", paseoBoardTs, StringComparison.Ordinal);
+        Assert.Contains("[&;|><`\\r\\n\\0]", paseoBoardTs, StringComparison.Ordinal);
         Assert.DoesNotContain("injectAgentBoardMcp", paseoBoardTs, StringComparison.Ordinal);
         Assert.DoesNotContain("AGENTBOARD_MCP_SERVER_NAME", paseoBoardTs, StringComparison.Ordinal);
         Assert.DoesNotContain("url: `${serverUrl}/mcp", paseoBoardTs, StringComparison.Ordinal);
@@ -568,7 +569,7 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
                 resEl.GetProperty("structuredContent").GetProperty("code").GetString());
             string errText = resEl.GetProperty("content")[0].GetProperty("text").GetString()!;
             Assert.Contains("UNREGISTERED_WORKSPACE_REPO", errText, StringComparison.Ordinal);
-            Assert.Contains("board_manage_repositories", errText, StringComparison.Ordinal);
+            Assert.Contains("agentboard repo add", errText, StringComparison.Ordinal);
         }
 
         // 6b) X-AgentBoard-Root-Session 仅可用于反查 repoId，严禁用于隐式绑定写 taskId

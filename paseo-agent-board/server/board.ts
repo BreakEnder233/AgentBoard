@@ -66,7 +66,9 @@ import type {
 } from "../shared/board";
 
 const DEFAULT_AGENTBOARD_URL = "http://127.0.0.1:18490";
-const FORBIDDEN_SHELL_METACHAR_RE = /&&|\|\||[;|><`\r\n]|\$\(/;
+// 严禁任何 Shell 控制/链接/重定向/换行/NUL 字符（包含单个 `&`，防 cmd.exe / POSIX sh 命令注入）
+const FORBIDDEN_SHELL_METACHAR_RE = /[&;|><`\r\n\0]|\$\(/;
+const SHELL_PERMISSION_TOOL_NAME_RE = /(?:^|[:._-])(?:bash|sh|zsh|shell|terminal|exec|command|cmd|powershell|pwsh|run_command)(?:$|[:._-])/i;
 const MAX_AGENT_SOURCE_CACHE = 2000;
 
 declare const process: {
@@ -155,7 +157,9 @@ export async function injectAgentBoardContext({ request }: { request: PluginSess
     nextEnv.PATH = mergedPath;
   }
 
-  nextEnv.AGENTBOARD_SERVER_URL = getServerUrl();
+  if (!nextEnv.AGENTBOARD_SERVER_URL?.trim()) {
+    nextEnv.AGENTBOARD_SERVER_URL = getServerUrl();
+  }
 
   const sessionId = request.agentId?.trim();
   if (sessionId) {
@@ -172,12 +176,12 @@ export async function injectAgentBoardContext({ request }: { request: PluginSess
     nextEnv.AGENTBOARD_TASK_ID = taskId;
   }
 
-  const role = labels.agentboard_role?.trim();
+  const profile = labels.agentboard_profile?.trim();
+  const role = labels.agentboard_role?.trim() || profile;
   if (role) {
     nextEnv.AGENTBOARD_ROLE = role;
   }
 
-  const profile = labels.agentboard_profile?.trim();
   if (profile) {
     nextEnv.AGENTBOARD_TOOL_PROFILE = profile;
   }
@@ -264,6 +268,12 @@ function extractShellCommandFromPermissionRequest(request: PermissionRequestPayl
     return request.detail.type === "shell" && typeof request.detail.command === "string"
       ? request.detail.command
       : null;
+  }
+  const toolName = typeof (request as { name?: unknown }).name === "string"
+    ? ((request as { name?: string }).name ?? "").trim()
+    : "";
+  if (toolName && !SHELL_PERMISSION_TOOL_NAME_RE.test(toolName)) {
+    return null;
   }
   if (request.input && typeof request.input.command === "string") {
     return request.input.command;

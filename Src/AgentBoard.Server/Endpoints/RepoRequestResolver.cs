@@ -14,19 +14,22 @@ internal static class RepoRequestResolver
 
     public static string? ExtractRepoSelector(HttpContext httpContext)
     {
-        if (httpContext.Request.Query.TryGetValue(ProtocolConsts.QUERY_REPO, out StringValues repo) && !string.IsNullOrWhiteSpace(repo))
+        string? repo = httpContext.Request.Query[ProtocolConsts.QUERY_REPO].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(repo))
         {
-            return repo.ToString().Trim();
+            return repo.Trim();
         }
 
-        if (httpContext.Request.Query.TryGetValue(ProtocolConsts.QUERY_REPO_ID, out StringValues repoId) && !string.IsNullOrWhiteSpace(repoId))
+        string? repoId = httpContext.Request.Query[ProtocolConsts.QUERY_REPO_ID].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(repoId))
         {
-            return repoId.ToString().Trim();
+            return repoId.Trim();
         }
 
-        if (httpContext.Request.Headers.TryGetValue(HEADER_REPO, out StringValues header) && !string.IsNullOrWhiteSpace(header))
+        string? header = httpContext.Request.Headers[HEADER_REPO].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(header))
         {
-            return header.ToString().Trim();
+            return header.Trim();
         }
 
         return null;
@@ -40,6 +43,31 @@ internal static class RepoRequestResolver
     public static BoardRepositoryContext? ResolveOptional(HttpContext httpContext, BoardRepositoryManager manager)
     {
         return manager.TryGetContext(ExtractRepoSelector(httpContext));
+    }
+
+    /// <summary>
+    /// 使用 5 级多仓路由（显式 Query/Header -> X-AgentBoard-Session -> X-AgentBoard-Root-Session -> X-AgentBoard-Cwd -> 全局激活仓）
+    /// 解析 HTTP 请求对应的仓库上下文，供 /api/attachments* 与 /wait* 端点复用。
+    /// </summary>
+    public static (BoardRepositoryContext? Context, RepoRoutingResolution Routing) ResolveWithFiveTierRouting(
+        HttpContext httpContext,
+        BoardRepositoryManager manager,
+        bool requireRegisteredWorkspaceCwd = false)
+    {
+        McpRequestContext reqCtx = BoardRequestContextResolver.ExtractRequestContext(httpContext.Request);
+        RepoRoutingResolution routing = BoardRequestContextResolver.ResolveRepoRouting(
+            manager,
+            args: default,
+            session: null,
+            requestContext: reqCtx,
+            requireRegisteredWorkspaceCwd: requireRegisteredWorkspaceCwd);
+        if (routing.HasError)
+        {
+            return (null, routing);
+        }
+
+        BoardRepositoryContext? ctx = manager.TryGetContext(routing.RepoSelector);
+        return (ctx, routing);
     }
 }
 
@@ -179,7 +207,7 @@ public static class BoardRequestContextResolver
             if (requireRegisteredWorkspaceCwd && !IsGenericNonProjectCwd(clientCwd, repoManager.UserConfigStore.UserHomeDirectory))
             {
                 string message =
-                    $"当前工作目录 '{clientCwd}' 未登记到 AgentBoard，已拦截防止误操作其他激活仓库。请显式传入 repoId，或先调用 board_manage_repositories(action=\"add\", path=\"{clientCwd}\") 登记该仓库。";
+                    $"当前工作目录 '{clientCwd}' 未登记到 AgentBoard，已拦截防止误操作其他激活仓库。请显式传入 --repo <repoId>，或先执行 agentboard repo add \"{clientCwd}\" 登记该仓库。";
                 return new RepoRoutingResolution(
                     RepoSelector: null,
                     ErrorCode: CliErrorCodes.UNREGISTERED_WORKSPACE_REPO,
@@ -191,8 +219,8 @@ public static class BoardRequestContextResolver
                         message,
                         suggestedActions = new[]
                         {
-                            $"board_manage_repositories(action=\"add\", path=\"{clientCwd}\")",
-                            "在工具参数中显式传入目标仓库 repoId"
+                            $"agentboard repo add \"{clientCwd}\"",
+                            "在命令或工具参数中显式传入目标仓库 --repo <repoId>"
                         }
                     });
             }
