@@ -33,12 +33,28 @@ public static class ProtocolConsts
     public const string ROUTE_CLI_INVOKE = "/api/cli/invoke";
     public const string ROUTE_MCP = "/mcp";
     public const string ROUTE_BOARD = "/api/board";
+    public const string ROUTE_SYSTEM_STATUS = "/api/system/status";
     public const string ROUTE_ATTACHMENTS = "/api/attachments";
     public const string ROUTE_ANTIGRAVITY_HANDSHAKE = "/api/adapters/antigravity/handshake";
 
+    // 默认连接与用户目录文件契约
+    public const string DEFAULT_HOST = "127.0.0.1";
+    public const int DEFAULT_PORT = 18490;
+    public const string USER_CONFIG_FILE_NAME = "user-config.json";
+    public const string SERVER_HOST_FILE_NAME = "server-host.json";
+    public const string LIFECYCLE_STATE_FILE_NAME = "lifecycle-state.json";
+    public const string DAEMON_START_LOCK_FILE_NAME = ".daemon-start.lock";
+    public const string AG_ENV_SYNC_CACHE_FILE_NAME = ".ag-env-sync.json";
+    public const string UPDATES_SUBDIR = "updates";
+    public const string UPDATING_LOCK_FILE_NAME = "updating.lock";
+    public const string LIFECYCLE_ACTION_RESTARTING = "Restarting";
+    public const string LIFECYCLE_ACTION_SHUTTING_DOWN = "ShuttingDown";
+
     // 环境变量常量
     public const string ENV_SERVER_URL = "AGENTBOARD_SERVER_URL";
+    public const string ENV_SERVER_BIN = "AGENTBOARD_SERVER_BIN";
     public const string ENV_USER_HOME = "AGENTBOARD_USER_HOME";
+    public const string ENV_HOME = "AGENTBOARD_HOME";
     public const string ENV_REPO_ID = "AGENTBOARD_REPO_ID";
     public const string ENV_TASK_ID = "AGENTBOARD_TASK_ID";
     public const string ENV_SESSION_ID = "AGENTBOARD_SESSION_ID";

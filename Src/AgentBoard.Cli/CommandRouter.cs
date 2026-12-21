@@ -1,0 +1,1691 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBoard.Protocol;
+
+namespace AgentBoard.Cli;
+
+internal static class CommandRouter
+{
+    public static async Task<int> ExecuteAsync(ParsedCommandArgs args, CancellationToken cancellationToken)
+    {
+        if (args.Global.VersionRequested && args.Positionals.Count == 0)
+        {
+            return PrintVersion(args.Global);
+        }
+
+        if (args.Positionals.Count == 0)
+        {
+            string? helpRole = args.Global.Role ?? Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ROLE);
+            CliHelpText.PrintHelp(helpRole);
+            return args.Global.HelpRequested ? CliExitCodes.Success : CliExitCodes.InvalidArguments;
+        }
+
+        string cmd = args.Positionals[0].Trim().ToLowerInvariant();
+        if (cmd is "help" or "-h" or "--help")
+        {
+            string? topic = args.Positionals.Count > 1 ? args.Positionals[1] : null;
+            string? helpRole = args.Global.Role ?? Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ROLE);
+            CliHelpText.PrintHelp(helpRole, topic);
+            return CliExitCodes.Success;
+        }
+
+        if (args.Global.HelpRequested)
+        {
+            string? helpRole = args.Global.Role ?? Environment.GetEnvironmentVariable(ProtocolConsts.ENV_ROLE);
+            CliHelpText.PrintHelp(helpRole, cmd);
+            return CliExitCodes.Success;
+        }
+
+        if (cmd == "version")
+        {
+            return PrintVersion(args.Global);
+        }
+
+        ResolvedCliContext context = ResolvedCliContext.Resolve(args.Global);
+        using BoardApiClient client = new(context);
+
+        return cmd switch
+        {
+            "status" => await HandleStatusAsync(client, context, cancellationToken).ConfigureAwait(false),
+            "sync-env" => await HandleSyncEnvAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "open" => await HandleOpenAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "raw" => await HandleRawAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "wait" => await HandleWaitAsync(context, args, cancellationToken).ConfigureAwait(false),
+
+            // Worker 核心与短别名
+            "test" => await HandleTestAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "submit" => await HandleSubmitAsync(client, context, args, taskPositionalIndex: 1, cancellationToken).ConfigureAwait(false),
+            "complete" => await HandleCompleteAsync(client, context, args, taskPositionalIndex: 1, cancellationToken).ConfigureAwait(false),
+            "block" => await HandleBlockAsync(client, context, args, taskPositionalIndex: 1, cancellationToken).ConfigureAwait(false),
+            "plan" => await HandlePlanAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "gov" => await HandleGovernanceAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "scope" => await HandleScopeAliasAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "audit" => await HandleAuditAliasAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "msg" => await HandleMessageAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "file" => await HandleFileAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "collab" => await HandleCollabAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "wf" => await HandleWorkflowAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+
+            // Orchestrator & Ops 领域命令
+            "task" => await HandleTaskAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "session" => await HandleSessionAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "kb" => await HandleKnowledgeAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "repo" => await HandleRepoAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "config" => await HandleConfigAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "fs" => await HandleFsAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "adapter" => await HandleAdapterAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "model" => await HandleModelAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "tag" => await HandleTagAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "schedule" => await HandleScheduleAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "log" => await HandleLogAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+            "analytics" => await HandleAnalyticsAsync(client, context, args, cancellationToken).ConfigureAwait(false),
+
+            _ => throw new CliUsageException($"未知子命令：'{args.Positionals[0]}'。请运行 `agentboard help` 查看可用命令。")
+        };
+    }
+
+    private static int PrintVersion(CliRuntimeOptions global)
+    {
+        string version = CliVersionInfo.GetVersion();
+        if (global.TextOutput)
+        {
+            Console.WriteLine($"agentboard {version} ({RuntimeInformation.FrameworkDescription})");
+            return CliExitCodes.Success;
+        }
+
+        VersionInfoDto dto = new()
+        {
+            Name = "agentboard",
+            Version = version,
+            Runtime = RuntimeInformation.FrameworkDescription
+        };
+        Console.WriteLine(CliJson.Serialize(dto, CliJsonContext.Default.VersionInfoDto, global.Pretty));
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleStatusAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        CancellationToken ct)
+    {
+        (int exitCode, string rawBody, int statusCode) = await client.GetSystemStatusAsync(ct).ConfigureAwait(false);
+        if (exitCode != CliExitCodes.Success)
+        {
+            PrintRawError(context, "status", statusCode, rawBody);
+            return exitCode;
+        }
+
+        if (context.TextOutput)
+        {
+            try
+            {
+                SystemStatusLiteDto? status = JsonSerializer.Deserialize(rawBody, CliJsonContext.Default.SystemStatusLiteDto);
+                if (status is not null)
+                {
+                    Console.WriteLine($"AgentBoard Server {status.Version} ({status.ServerUrl}) | PID={status.Pid} | BootId={status.BootId} | Repos={status.LoadedRepositoryCount} | Running={status.RunningTaskCount}");
+                    return CliExitCodes.Success;
+                }
+            }
+            catch { }
+
+            Console.WriteLine(rawBody);
+            return CliExitCodes.Success;
+        }
+
+        PrintRawJsonElement(rawBody, context.Pretty);
+        return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleSyncEnvAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        bool quiet = args.GetBool("quiet") ?? false;
+        bool force = args.GetBool("force") ?? false;
+        bool hookMode = args.GetBool("hook-mode") ?? false;
+        bool autoStart = args.GetBool("auto-start") ?? false;
+
+        (int exitCode, SyncEnvResultDto result) = await AntigravityEnvSync
+            .RunExplicitSyncAsync(client.HttpClient, context, force, autoStart, hookMode, ct)
+            .ConfigureAwait(false);
+
+        if (hookMode)
+        {
+            Console.WriteLine("{}");
+            return CliExitCodes.Success;
+        }
+
+        if (quiet && exitCode == CliExitCodes.Success)
+        {
+            return CliExitCodes.Success;
+        }
+
+        if (context.TextOutput)
+        {
+            TextWriter target = exitCode == CliExitCodes.Success ? Console.Out : Console.Error;
+            target.WriteLine($"[sync-env] status={result.Status}{(string.IsNullOrWhiteSpace(result.Reason) ? string.Empty : $" | {result.Reason}")}");
+            return exitCode;
+        }
+
+        string json = CliJson.Serialize(result, CliJsonContext.Default.SyncEnvResultDto, context.Pretty);
+        (exitCode == CliExitCodes.Success ? Console.Out : Console.Error).WriteLine(json);
+        return exitCode;
+    }
+
+    private static async Task<int> HandleOpenAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        bool noBrowser = args.GetBool("no-browser") ?? false;
+        CliInvokeCallResult res = await client.InvokeToolAsync("open_agent_board", args.CreateArgsBuilder(), ct).ConfigureAwait(false);
+        if (res.ExitCode == CliExitCodes.Success && !noBrowser)
+        {
+            string url = context.ServerBaseUrl;
+            if (res.Response?.Data is JsonElement data &&
+                data.ValueKind == JsonValueKind.Object &&
+                data.TryGetProperty("boardUrl", out JsonElement urlEl) &&
+                urlEl.ValueKind == JsonValueKind.String &&
+                !string.IsNullOrWhiteSpace(urlEl.GetString()))
+            {
+                url = urlEl.GetString()!;
+            }
+
+            TryOpenBrowser(url);
+        }
+
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandleRawAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2 || string.IsNullOrWhiteSpace(args.Positionals[1]))
+        {
+            throw new CliUsageException("用法：agentboard raw <toolName> [--input <file|->] [--args <json|@file>]");
+        }
+
+        string toolName = args.Positionals[1].Trim();
+        JsonObject payload = args.CreateArgsBuilder();
+        JsonNode? explicitArgs = args.GetJsonNode("args");
+        if (explicitArgs is JsonObject explicitObj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kv in explicitObj)
+            {
+                payload[kv.Key] = kv.Value?.DeepClone();
+            }
+        }
+        else if (args.Positionals.Count >= 3)
+        {
+            string rawInline = args.ResolveAtFileOrLiteral(args.Positionals[2], "args");
+            JsonNode? parsedNode;
+            try
+            {
+                parsedNode = JsonNode.Parse(rawInline);
+            }
+            catch (JsonException ex)
+            {
+                throw new CliUsageException($"raw 工具参数 JSON 解析失败：{ex.Message}");
+            }
+
+            if (parsedNode is not JsonObject inlineObj)
+            {
+                throw new CliUsageException("raw 工具参数必须是 JSON 对象。");
+            }
+
+            foreach (KeyValuePair<string, JsonNode?> kv in inlineObj)
+            {
+                payload[kv.Key] = kv.Value?.DeepClone();
+            }
+        }
+
+        CliInvokeCallResult res = await client.InvokeToolAsync(toolName, payload, ct).ConfigureAwait(false);
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandleWaitAsync(
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard wait <test|collab|merge|task|wf-step> ...");
+        }
+
+        string kind = args.Positionals[1].Trim().ToLowerInvariant();
+        switch (kind)
+        {
+            case "test":
+            {
+                string? runId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+                if (string.IsNullOrWhiteSpace(runId))
+                {
+                    throw new CliUsageException("用法：agentboard wait test <runId>");
+                }
+
+                return await WaitClient.RunTestWaitAsync(context, runId, ct).ConfigureAwait(false);
+            }
+
+            case "collab":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                return await WaitClient.RunCollaborationWaitAsync(context, taskId, ct).ConfigureAwait(false);
+            }
+
+            case "merge":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                return await WaitClient.RunMergeWaitAsync(context, taskId, ct).ConfigureAwait(false);
+            }
+
+            case "task":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                return await WaitClient.RunTaskDispatchWaitAsync(context, taskId, ct).ConfigureAwait(false);
+            }
+
+            case "wf-step":
+            {
+                string? runId = args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+                string? execId = args.GetRawString("execution-id", "exec-id") ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null);
+                if (!string.IsNullOrWhiteSpace(runId) && string.IsNullOrWhiteSpace(execId))
+                {
+                    int sep = runId.IndexOf(':', StringComparison.Ordinal);
+                    if (sep > 0 && sep < runId.Length - 1)
+                    {
+                        execId = runId[(sep + 1)..].Trim();
+                        runId = runId[..sep].Trim();
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(runId) || string.IsNullOrWhiteSpace(execId))
+                {
+                    throw new CliUsageException("用法：agentboard wait wf-step <runId> <executionId>");
+                }
+
+                return await WaitClient.RunWorkflowStepWaitAsync(context, runId, execId, ct).ConfigureAwait(false);
+            }
+
+            default:
+                throw new CliUsageException($"不支持的 wait 子类型：'{kind}'（支持 test | collab | merge | task | wf-step）。");
+        }
+    }
+
+    private static async Task<int> HandleTestAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string? sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : null;
+        if (sub is "queue" or "profiler" or "smart-preview" or "smart-generate")
+        {
+            JsonObject q = args.CreateArgsBuilder();
+            q["action"] = sub switch
+            {
+                "queue" => "queue",
+                "profiler" => "profiler",
+                "smart-preview" => "preview_smart_test",
+                "smart-generate" => "generate_smart_test",
+                _ => "queue"
+            };
+            ParsedCommandArgs.SetIfNotNull(q, "runId", args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+            ParsedCommandArgs.SetIfNotNull(q, "top", args.GetInt("top"));
+            ParsedCommandArgs.SetIfNotNull(q, "changedPaths", args.GetStringList("changed-paths", "paths"));
+            ParsedCommandArgs.SetIfNotNull(q, "preset", args.GetRawString("preset"));
+            ParsedCommandArgs.SetIfNotNull(q, "forceFull", args.GetBool("force-full"));
+            ParsedCommandArgs.SetIfNotNull(q, "writeFile", args.GetBool("write-file"));
+            ParsedCommandArgs.SetIfNotNull(q, "outputPath", args.GetRawString("output-path", "out"));
+            CliInvokeCallResult qRes = await client.InvokeToolAsync("board_get_test_queue", q, ct).ConfigureAwait(false);
+            return PrintInvokeResult(qRes, context);
+        }
+
+        // 支持 `agentboard test run [taskId] ...` 以及短别名 `agentboard test [taskId] --wait`
+        int taskPosIdx = string.Equals(sub, "run", StringComparison.Ordinal) ? 2 : 1;
+        JsonObject payload = args.CreateArgsBuilder();
+        long? taskId = args.OptionalTaskId(taskPosIdx, context);
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "verifyPreset", args.GetRawString("preset", "verify-preset"));
+        ParsedCommandArgs.SetIfNotNull(payload, "filter", args.GetRawString("filter"));
+        ParsedCommandArgs.SetIfNotNull(payload, "testTarget", args.GetRawString("target", "test-target"));
+        ParsedCommandArgs.SetIfNotNull(payload, "fastSlot", args.GetBool("fast-slot"));
+        ParsedCommandArgs.SetIfNotNull(payload, "skipConflictPrecheck", args.GetBool("skip-conflict-precheck"));
+        ParsedCommandArgs.SetIfNotNull(payload, "forceRun", args.GetBool("force", "force-run"));
+
+        bool wait = args.GetBool("wait") ?? false;
+        CliInvokeCallResult res = await client.InvokeToolAsync("board_run_tests", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
+        if (!wait || res.ExitCode != CliExitCodes.Success || res.Response?.Ok != true)
+        {
+            return PrintInvokeResult(res, context);
+        }
+
+        if (res.Response.Data is JsonElement data && data.ValueKind == JsonValueKind.Object)
+        {
+            // 命中 docs-only 短路：直接同步输出并秒返 0
+            if (data.TryGetProperty("skipped", out JsonElement skippedEl) && skippedEl.ValueKind == JsonValueKind.True)
+            {
+                return PrintInvokeResult(res, context);
+            }
+
+            // 命中合并冲突预检阻断：直接同步输出并秒返冲突退出码 4
+            if (data.TryGetProperty("blockedByMergeConflict", out JsonElement conflictEl) && conflictEl.ValueKind == JsonValueKind.True)
+            {
+                PrintInvokeResult(res, context);
+                return CliExitCodes.ConflictOrGovernanceGate;
+            }
+
+            string? runId = data.TryGetProperty("runId", out JsonElement ridEl) && ridEl.ValueKind == JsonValueKind.String
+                ? ridEl.GetString()
+                : null;
+            if (!string.IsNullOrWhiteSpace(runId))
+            {
+                int pos = data.TryGetProperty("queuePosition", out JsonElement posEl) && posEl.TryGetInt32(out int p) ? p : 0;
+                string preset = data.TryGetProperty("verifyPreset", out JsonElement prEl) && prEl.ValueKind == JsonValueKind.String
+                    ? (prEl.GetString() ?? "default")
+                    : "default";
+
+                // 立即输出并刷新 1 行排队回执，确保外层日志实时可见且支持断线后 re-attach
+                Console.Out.WriteLine($"[AgentBoard] queued runId={runId} pos={pos} preset={preset} (re-attach: agentboard wait test {runId})");
+                Console.Out.Flush();
+
+                return await WaitClient
+                    .RunTestWaitAsync(context, runId, ct, res.Response.Meta?.RepoId)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandleSubmitAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        int taskPositionalIndex,
+        CancellationToken ct)
+    {
+        JsonObject payload = args.CreateArgsBuilder();
+        long? taskId = args.OptionalTaskId(taskPositionalIndex, context);
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "summary", args.GetText("summary", "message"));
+        ParsedCommandArgs.SetIfNotNull(payload, "acknowledgeMessages", args.GetBool("ack", "acknowledge-messages"));
+        ParsedCommandArgs.SetIfNotNull(payload, "skipTestCheck", args.GetBool("skip-test-check"));
+        ParsedCommandArgs.SetIfNotNull(payload, "walkthroughDocPath", args.GetRawString("walkthrough-path", "walkthrough-doc-path"));
+        ParsedCommandArgs.SetIfNotNull(payload, "walkthroughContent", args.GetText("walkthrough", "walkthrough-content"));
+        ParsedCommandArgs.SetIfNotNull(payload, "selfReviewSummary", args.GetText("self-review", "self-review-summary"));
+        ParsedCommandArgs.SetIfNotNull(payload, "reviewFindings", args.GetStringList(splitCommas: false, "findings", "review-findings"));
+        ParsedCommandArgs.SetIfNotNull(payload, "unresolved", args.GetStringList(splitCommas: false, "unresolved"));
+
+        bool wait = args.GetBool("wait") ?? false;
+        CliInvokeCallResult res = await client.InvokeToolAsync("board_submit_for_merge", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
+        if (!wait || res.ExitCode != CliExitCodes.Success || res.Response?.Ok != true)
+        {
+            return PrintInvokeResult(res, context);
+        }
+
+        if (res.Response.Data is JsonElement data && data.ValueKind == JsonValueKind.Object)
+        {
+            if (data.TryGetProperty("blockedByUnreadMessages", out JsonElement blkEl) && blkEl.ValueKind == JsonValueKind.True)
+            {
+                PrintInvokeResult(res, context);
+                return CliExitCodes.ConflictOrGovernanceGate;
+            }
+
+            string? status = data.TryGetProperty("status", out JsonElement stEl) && stEl.ValueKind == JsonValueKind.String
+                ? stEl.GetString()
+                : null;
+            long resolvedId = data.TryGetProperty("id", out JsonElement idEl) && idEl.TryGetInt64(out long tid)
+                ? tid
+                : (taskId ?? res.Response.Meta?.BoundTaskId ?? 0);
+
+            if (resolvedId > 0 && string.Equals(status, "MergeQueued", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Out.WriteLine($"[AgentBoard] queued merge taskId={resolvedId} (re-attach: agentboard wait merge {resolvedId})");
+                Console.Out.Flush();
+                return await WaitClient
+                    .RunMergeWaitAsync(context, resolvedId, ct, res.Response.Meta?.RepoId)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandleCompleteAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        int taskPositionalIndex,
+        CancellationToken ct)
+    {
+        JsonObject payload = args.CreateArgsBuilder();
+        long? taskId = args.OptionalTaskId(taskPositionalIndex, context);
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "summary", args.GetText("summary", "message"));
+        ParsedCommandArgs.SetIfNotNull(payload, "commitHash", args.GetRawString("commit-hash", "commit"));
+        ParsedCommandArgs.SetIfNotNull(payload, "walkthroughDocPath", args.GetRawString("walkthrough-path", "walkthrough-doc-path"));
+        ParsedCommandArgs.SetIfNotNull(payload, "walkthroughContent", args.GetText("walkthrough", "walkthrough-content"));
+        CliInvokeCallResult res = await client.InvokeToolAsync("board_complete_task", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandleBlockAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        int taskPositionalIndex,
+        CancellationToken ct)
+    {
+        JsonObject payload = args.CreateArgsBuilder();
+        long? taskId = args.OptionalTaskId(taskPositionalIndex, context);
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason", "summary", "message"));
+        CliInvokeCallResult res = await client.InvokeToolAsync("board_report_blocked", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandlePlanAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard plan <submit|start> [taskId] ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        long? taskId = args.OptionalTaskId(2, context);
+        JsonObject payload = args.CreateArgsBuilder();
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+
+        switch (sub)
+        {
+            case "submit":
+                ParsedCommandArgs.SetIfNotNull(payload, "summary", args.GetText("summary", "message"));
+                ParsedCommandArgs.SetIfNotNull(payload, "planDocPath", args.GetRawString("doc", "plan-doc-path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "planContent", args.GetText("plan", "plan-content"));
+                ParsedCommandArgs.SetIfNotNull(payload, "proposedScopes", args.GetStringList("scopes", "proposed-scopes"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_submit_plan", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+
+            case "start":
+                ParsedCommandArgs.SetIfNotNull(payload, "approvedScopes", args.GetStringList("scopes", "approved-scopes"));
+                ParsedCommandArgs.SetIfNotNull(payload, "approvalText", args.GetText("approval-text"));
+                ParsedCommandArgs.SetIfNotNull(payload, "expectedPlanSha256", args.GetRawString("plan-sha256", "expected-plan-sha256"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_start_implementation", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+
+            default:
+                throw new CliUsageException($"不支持的 plan 子命令：'{sub}'（支持 submit | start）。");
+        }
+    }
+
+    private static async Task<int> HandleScopeAliasAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2 || !string.Equals(args.Positionals[1], "expand", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CliUsageException("用法：agentboard scope expand [taskId] --paths <p1,p2> [--reason <r|@file>]");
+        }
+
+        return await InvokeGovernanceActionAsync(client, context, args, "request_expand", taskPosIdx: 2, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> HandleAuditAliasAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard audit <run|record> [taskId] ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        string action = sub switch
+        {
+            "run" => "run_parent_audit",
+            "record" => "record_parent_audit",
+            _ => throw new CliUsageException($"不支持的 audit 子命令：'{sub}'（支持 run | record）。")
+        };
+
+        return await InvokeGovernanceActionAsync(client, context, args, action, taskPosIdx: 2, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> HandleGovernanceAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard gov <get|check-scope|request-expand|record-review|approve-expand|reject-expand|run-parent-audit|record-parent-audit|export-report|grant-scale-waiver> [taskId] ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        string action = sub switch
+        {
+            "get" => "get",
+            "check-scope" or "check_scope" => "check_scope",
+            "request-expand" or "request_expand" => "request_expand",
+            "approve-expand" or "approve_expand" => "approve_expand",
+            "reject-expand" or "reject_expand" => "reject_expand",
+            "record-review" or "record_review" => "record_review",
+            "run-parent-audit" or "run_parent_audit" => "run_parent_audit",
+            "record-parent-audit" or "record_parent_audit" => "record_parent_audit",
+            "export-report" or "export_report" => "export_report",
+            "grant-scale-waiver" or "grant_scale_waiver" => "grant_scale_waiver",
+            _ => throw new CliUsageException($"不支持的 gov 动作：'{sub}'。")
+        };
+
+        return await InvokeGovernanceActionAsync(client, context, args, action, taskPosIdx: 2, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> InvokeGovernanceActionAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        string action,
+        int taskPosIdx,
+        CancellationToken ct)
+    {
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = action;
+        long? taskId = args.OptionalTaskId(taskPosIdx, context);
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "paths", args.GetStringList("paths", "scopes"));
+        ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason"));
+        ParsedCommandArgs.SetIfNotNull(payload, "maxAddedTestMethods", args.GetInt("max-added-test-methods"));
+        ParsedCommandArgs.SetIfNotNull(payload, "maxAddedTestLines", args.GetInt("max-added-test-lines"));
+        ParsedCommandArgs.SetIfNotNull(payload, "maxTotalAddedTestFiles", args.GetInt("max-total-added-test-files"));
+        ParsedCommandArgs.SetIfNotNull(payload, "allowUnbounded", args.GetBool("allow-unbounded"));
+        ParsedCommandArgs.SetIfNotNull(payload, "pendingRevisionId", args.GetLong("pending-revision-id", "revision-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "approvalText", args.GetText("approval-text"));
+        ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "planVersion", args.GetInt("plan-version"));
+        ParsedCommandArgs.SetIfNotNull(payload, "verdict", args.GetRawString("verdict"));
+        ParsedCommandArgs.SetIfNotNull(payload, "auditorId", args.GetRawString("auditor-id", "auditor"));
+        ParsedCommandArgs.SetIfNotNull(payload, "summary", args.GetText("summary", "message"));
+        ParsedCommandArgs.SetIfNotNull(payload, "baseRef", args.GetRawString("base-ref"));
+        ParsedCommandArgs.SetIfNotNull(payload, "candidateFingerprint", args.GetRawString("candidate-fingerprint", "fingerprint"));
+        ParsedCommandArgs.SetIfNotNull(payload, "auditedCommitHash", args.GetRawString("audited-commit-hash", "commit-hash"));
+        ParsedCommandArgs.SetIfNotNull(payload, "reportPath", args.GetRawString("report-path"));
+        ParsedCommandArgs.SetIfNotNull(payload, "reportContent", args.GetText("report-content", "report"));
+        ParsedCommandArgs.SetIfNotNull(payload, "findings", args.GetStringList(splitCommas: false, "findings"));
+        ParsedCommandArgs.SetIfNotNull(payload, "reviewer", args.GetRawString("reviewer"));
+        ParsedCommandArgs.SetIfNotNull(payload, "outputPath", args.GetRawString("output-path", "out"));
+        ParsedCommandArgs.SetIfNotNull(payload, "writeWalkthroughSkeleton", args.GetBool("write-walkthrough-skeleton"));
+
+        CliInvokeCallResult res = await client.InvokeToolAsync("board_manage_governance", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandleMessageAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard msg <send|list> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        JsonObject payload = args.CreateArgsBuilder();
+
+        switch (sub)
+        {
+            case "send":
+            {
+                long? targetTaskId = args.GetLong("target-task-id", "to") ?? args.TryParsePositionalLong(2);
+                if (targetTaskId is null or <= 0 && !payload.ContainsKey("targetTaskId"))
+                {
+                    throw new CliUsageException("用法：agentboard msg send <targetTaskId> -m <content|@file> [--kind Instruction|Question|Reply|Notice]");
+                }
+
+                ParsedCommandArgs.SetIfNotNull(payload, "targetTaskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "content", args.GetText("content", "summary", "message"));
+                ParsedCommandArgs.SetIfNotNull(payload, "attachmentIds", args.GetStringList("attachment-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "attachmentPaths", args.GetStringList("attachment-paths", "attachments"));
+                ParsedCommandArgs.SetIfNotNull(payload, "fromTaskId", args.GetLong("from-task-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "fromSessionId", args.GetRawString("from-session-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "senderRole", args.GetRawString("sender-role"));
+                ParsedCommandArgs.SetIfNotNull(payload, "kind", args.GetRawString("kind"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_send_message", payload, ct).ConfigureAwait(false), context);
+            }
+
+            case "list":
+            {
+                long? taskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "unreadOnly", args.GetBool("unread", "unread-only"));
+                ParsedCommandArgs.SetIfNotNull(payload, "markRead", args.GetBool("mark-read"));
+                ParsedCommandArgs.SetIfNotNull(payload, "ackAll", args.GetBool("ack-all"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_list_messages", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            default:
+                throw new CliUsageException($"不支持的 msg 子命令：'{sub}'（支持 send | list）。");
+        }
+    }
+
+    private static async Task<int> HandleFileAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard file <list|import|upload|write|edit|read|download|delete|open-folder> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        if (sub == "upload")
+        {
+            string? localPath = args.GetRawString("file", "local-path") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            if (string.IsNullOrWhiteSpace(localPath))
+            {
+                throw new CliUsageException("用法：agentboard file upload <localPath> [taskId] [--relative-path P] [--caption C] [--overwrite]");
+            }
+
+            long? taskId = args.OptionalTaskId(3, context);
+            (int exitCode, string rawBody, int statusCode) = await client.UploadAttachmentMultipartAsync(
+                localPath,
+                taskId,
+                args.GetLong("message-id"),
+                args.GetText("caption"),
+                args.GetRawString("relative-path", "path"),
+                args.GetBool("overwrite") ?? false,
+                args.GetRawString("mime-type"),
+                ct).ConfigureAwait(false);
+
+            if (exitCode != CliExitCodes.Success)
+            {
+                PrintRawError(context, "file upload", statusCode, rawBody);
+                return exitCode;
+            }
+
+            if (context.TextOutput)
+            {
+                Console.WriteLine(rawBody);
+            }
+            else
+            {
+                PrintRawJsonElement(rawBody, context.Pretty);
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        if (sub == "download")
+        {
+            string? attachmentId = args.GetRawString("attachment-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+            if (string.IsNullOrWhiteSpace(attachmentId))
+            {
+                throw new CliUsageException("用法：agentboard file download <attachmentId> [--out <localPath>]");
+            }
+
+            string? outPath = args.GetRawString("out", "output-path");
+            (int exitCode, string? savedPath, long bytesWritten, string? errBody) = await client
+                .DownloadAttachmentAsync(attachmentId, outPath, ct)
+                .ConfigureAwait(false);
+
+            if (exitCode != CliExitCodes.Success)
+            {
+                PrintRawError(context, "file download", exitCode == CliExitCodes.NotFound ? 404 : 500, errBody ?? "下载附件失败");
+                return exitCode;
+            }
+
+            if (savedPath is not null)
+            {
+                if (context.TextOutput)
+                {
+                    Console.WriteLine($"已下载附件 {attachmentId} 到 {savedPath}（{bytesWritten} 字节）");
+                }
+                else
+                {
+                    JsonObject obj = new()
+                    {
+                        ["ok"] = true,
+                        ["attachmentId"] = attachmentId,
+                        ["savedPath"] = savedPath,
+                        ["bytes"] = bytesWritten
+                    };
+                    Console.WriteLine(CliJson.SerializeNode(obj, context.Pretty));
+                }
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        JsonObject payload = args.CreateArgsBuilder();
+        long? targetTaskId = null;
+
+        switch (sub)
+        {
+            case "list":
+                payload["action"] = "list";
+                targetTaskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "messageId", args.GetLong("message-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "includeMessages", args.GetBool("include-messages"));
+                break;
+
+            case "import":
+                payload["action"] = "import_path";
+                string? importPath = args.GetRawString("local-path", "file") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+                targetTaskId = args.OptionalTaskId(3, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "localPath", importPath);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "messageId", args.GetLong("message-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "relativePath", args.GetRawString("relative-path", "path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "caption", args.GetText("caption"));
+                ParsedCommandArgs.SetIfNotNull(payload, "overwrite", args.GetBool("overwrite"));
+                break;
+
+            case "write":
+                payload["action"] = "write_text";
+                targetTaskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "relativePath", args.GetRawString("relative-path", "path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "content", args.GetText("content"));
+                ParsedCommandArgs.SetIfNotNull(payload, "overwrite", args.GetBool("overwrite"));
+                ParsedCommandArgs.SetIfNotNull(payload, "markAsPlan", args.GetBool("mark-as-plan"));
+                ParsedCommandArgs.SetIfNotNull(payload, "markAsWalkthrough", args.GetBool("mark-as-walkthrough"));
+                break;
+
+            case "edit":
+                payload["action"] = "edit_text";
+                targetTaskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "relativePath", args.GetRawString("relative-path", "path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "oldText", args.GetText("old-text"));
+                ParsedCommandArgs.SetIfNotNull(payload, "newText", args.GetText("new-text"));
+                ParsedCommandArgs.SetIfNotNull(payload, "replaceAll", args.GetBool("replace-all"));
+                ParsedCommandArgs.SetIfNotNull(payload, "appendText", args.GetText("append-text"));
+                ParsedCommandArgs.SetIfNotNull(payload, "markAsPlan", args.GetBool("mark-as-plan"));
+                ParsedCommandArgs.SetIfNotNull(payload, "markAsWalkthrough", args.GetBool("mark-as-walkthrough"));
+                break;
+
+            case "read":
+                bool readRaw = (args.GetBool("raw", "read-content") ?? false);
+                payload["action"] = readRaw ? "read_content" : "read_text";
+                targetTaskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "relativePath", args.GetRawString("relative-path", "path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "attachmentId", args.GetRawString("attachment-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "startLine", args.GetInt("start-line"));
+                ParsedCommandArgs.SetIfNotNull(payload, "endLine", args.GetInt("end-line"));
+                break;
+
+            case "delete":
+                payload["action"] = "delete";
+                string? delId = args.GetRawString("attachment-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null);
+                targetTaskId = args.OptionalTaskId(3, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "attachmentId", delId);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "relativePath", args.GetRawString("relative-path", "path"));
+                break;
+
+            case "open-folder":
+                payload["action"] = "open_folder";
+                targetTaskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", targetTaskId);
+                break;
+
+            default:
+                throw new CliUsageException($"不支持的 file 子命令：'{sub}'。");
+        }
+
+        CliInvokeCallResult res = await client.InvokeToolAsync("board_manage_attachments", payload, ct, taskIdOverride: targetTaskId).ConfigureAwait(false);
+        return PrintInvokeResult(res, context);
+    }
+
+    private static async Task<int> HandleCollabAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard collab <wait|wake> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        JsonObject payload = args.CreateArgsBuilder();
+
+        switch (sub)
+        {
+            case "wait":
+            {
+                long? callerTaskId = args.OptionalTaskId(2, context, "caller-task-id");
+                ParsedCommandArgs.SetIfNotNull(payload, "callerTaskId", callerTaskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "targetTaskIds", args.GetLongList("targets", "target-task-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "mode", args.GetRawString("mode"));
+                ParsedCommandArgs.SetIfNotNull(payload, "timeoutSeconds", args.GetInt("timeout", "timeout-seconds"));
+                ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason"));
+
+                bool block = args.GetBool("block") ?? false;
+                CliInvokeCallResult res = await client.InvokeToolAsync("board_wait_tasks", payload, ct, taskIdOverride: callerTaskId).ConfigureAwait(false);
+                if (!block || res.ExitCode != CliExitCodes.Success || res.Response?.Ok != true)
+                {
+                    return PrintInvokeResult(res, context);
+                }
+
+                long waitId = callerTaskId ?? res.Response.Meta?.BoundTaskId ?? 0;
+                if (res.Response.Data is JsonElement data &&
+                    data.ValueKind == JsonValueKind.Object &&
+                    data.TryGetProperty("id", out JsonElement idEl) &&
+                    idEl.TryGetInt64(out long parsedId) &&
+                    parsedId > 0)
+                {
+                    waitId = parsedId;
+                }
+
+                if (waitId <= 0)
+                {
+                    return PrintInvokeResult(res, context);
+                }
+
+                Console.Out.WriteLine($"[AgentBoard] waiting collab taskId={waitId} (re-attach: agentboard wait collab {waitId})");
+                Console.Out.Flush();
+                return await WaitClient
+                    .RunCollaborationWaitAsync(context, waitId, ct, res.Response.Meta?.RepoId)
+                    .ConfigureAwait(false);
+            }
+
+            case "wake":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                payload["taskId"] = taskId;
+                ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason"));
+                CliInvokeCallResult res = await client.InvokeToolAsync("board_force_wake", payload, ct, taskIdOverride: taskId).ConfigureAwait(false);
+                return PrintInvokeResult(res, context);
+            }
+
+            default:
+                throw new CliUsageException($"不支持的 collab 子命令：'{sub}'（支持 wait | wake）。");
+        }
+    }
+
+    private static async Task<int> HandleWorkflowAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard wf <start|status|prompt|advance|cancel|list|get|validate|parse|serialize|save|delete|preview|trace|skills|schema|simulate|analytics> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        JsonObject payload = args.CreateArgsBuilder();
+
+        // 运行态 5 动作 -> board_workflow_run
+        if (sub is "start" or "status" or "prompt" or "current-prompt" or "advance" or "cancel")
+        {
+            payload["action"] = sub switch
+            {
+                "prompt" or "current-prompt" => "current_prompt",
+                _ => sub
+            };
+
+            if (sub == "start")
+            {
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+            }
+            else
+            {
+                ParsedCommandArgs.SetIfNotNull(payload, "runId", args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+            }
+
+            ParsedCommandArgs.SetIfNotNull(payload, "carrier", args.GetRawString("carrier"));
+            ParsedCommandArgs.SetIfNotNull(payload, "inputs", args.GetJsonNode("inputs"));
+            ParsedCommandArgs.SetIfNotNull(payload, "stepToken", args.GetRawString("step-token", "token"));
+            ParsedCommandArgs.SetIfNotNull(payload, "stepId", args.GetRawString("step-id"));
+            ParsedCommandArgs.SetIfNotNull(payload, "branchName", args.GetRawString("branch", "branch-name"));
+            ParsedCommandArgs.SetIfNotNull(payload, "verdict", args.GetRawString("verdict"));
+            ParsedCommandArgs.SetIfNotNull(payload, "summary", args.GetText("summary", "message"));
+            ParsedCommandArgs.SetIfNotNull(payload, "output", args.GetText("output"));
+            ParsedCommandArgs.SetIfNotNull(payload, "artifactPath", args.GetRawString("artifact-path"));
+            ParsedCommandArgs.SetIfNotNull(payload, "artifacts", args.GetJsonNode("artifacts"));
+            ParsedCommandArgs.SetIfNotNull(payload, "fields", args.GetJsonNode("fields"));
+            ParsedCommandArgs.SetIfNotNull(payload, "succeeded", args.GetBool("succeeded"));
+            ParsedCommandArgs.SetIfNotNull(payload, "error", args.GetText("error"));
+            ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason"));
+            ParsedCommandArgs.SetIfNotNull(payload, "sessionId", args.GetRawString("session-id"));
+            ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
+            ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));
+            ParsedCommandArgs.SetIfNotNull(payload, "activeOnly", args.GetBool("active-only", "active"));
+            ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+
+            return PrintInvokeResult(await client.InvokeToolAsync("board_workflow_run", payload, ct).ConfigureAwait(false), context);
+        }
+
+        // 模板与治理态 13 动作 -> board_manage_workflows
+        string manageAction = sub switch
+        {
+            "list" => "list",
+            "get" => "get",
+            "validate" => "validate",
+            "parse" => "parse",
+            "serialize" => "serialize",
+            "save" => "save",
+            "delete" => "delete",
+            "preview" or "preview-graph" => "preview_graph",
+            "trace" or "export-trace" => "export_trace",
+            "skills" or "list-skills" => "list_skills",
+            "schema" or "describe-schema" => "describe_schema",
+            "simulate" => "simulate",
+            "analytics" => "analytics",
+            _ => throw new CliUsageException($"不支持的 wf 子命令：'{sub}'。")
+        };
+
+        payload["action"] = manageAction;
+        if (manageAction == "export_trace")
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "runId", args.GetRawString("run-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        }
+        else if (manageAction is "get" or "delete" or "simulate" or "validate" or "preview_graph" or "save" or "analytics")
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        }
+
+        ParsedCommandArgs.SetIfNotNull(payload, "yamlContent", args.GetText("yaml", "yaml-content"));
+        ParsedCommandArgs.SetIfNotNull(payload, "definition", args.GetJsonNode("definition"));
+        ParsedCommandArgs.SetIfNotNull(payload, "expectedSourceSha256", args.GetRawString("expected-sha256", "expected-source-sha256"));
+        ParsedCommandArgs.SetIfNotNull(payload, "layer", args.GetRawString("layer"));
+        ParsedCommandArgs.SetIfNotNull(payload, "kind", args.GetRawString("kind"));
+        ParsedCommandArgs.SetIfNotNull(payload, "scope", args.GetRawString("scope"));
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", args.GetLong("task-id") ?? context.TaskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "budgetBytes", args.GetInt("budget-bytes"));
+        ParsedCommandArgs.SetIfNotNull(payload, "includeShadowed", args.GetBool("include-shadowed"));
+        ParsedCommandArgs.SetIfNotNull(payload, "carrier", args.GetRawString("carrier"));
+        ParsedCommandArgs.SetIfNotNull(payload, "inputs", args.GetJsonNode("inputs"));
+        ParsedCommandArgs.SetIfNotNull(payload, "scriptedOutcomes", args.GetJsonNode("scripted-outcomes"));
+        ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_manage_workflows", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleTaskAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard task <list|get|progress|create|create-batch|update|publish|cancel|archive|commits|submit|complete|block> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        switch (sub)
+        {
+            case "submit":
+                return await HandleSubmitAsync(client, context, args, taskPositionalIndex: 2, ct).ConfigureAwait(false);
+            case "complete":
+                return await HandleCompleteAsync(client, context, args, taskPositionalIndex: 2, ct).ConfigureAwait(false);
+            case "block":
+                return await HandleBlockAsync(client, context, args, taskPositionalIndex: 2, ct).ConfigureAwait(false);
+        }
+
+        JsonObject payload = args.CreateArgsBuilder();
+        switch (sub)
+        {
+            case "list":
+                ParsedCommandArgs.SetIfNotNull(payload, "status", args.GetRawString("status"));
+                ParsedCommandArgs.SetIfNotNull(payload, "activeOnly", args.GetBool("active", "active-only"));
+                ParsedCommandArgs.SetIfNotNull(payload, "fromUtc", args.GetRawString("from-utc"));
+                ParsedCommandArgs.SetIfNotNull(payload, "toUtc", args.GetRawString("to-utc"));
+                ParsedCommandArgs.SetIfNotNull(payload, "filterTerminalOnly", args.GetBool("terminal-only", "filter-terminal-only"));
+                ParsedCommandArgs.SetIfNotNull(payload, "search", args.GetRawString("search"));
+                ParsedCommandArgs.SetIfNotNull(payload, "tagIds", args.GetLongList("tag-ids", "tags"));
+                ParsedCommandArgs.SetIfNotNull(payload, "includeChildTags", args.GetBool("include-child-tags"));
+                ParsedCommandArgs.SetIfNotNull(payload, "parentTaskId", args.GetLong("parent-task-id", "parent"));
+                ParsedCommandArgs.SetIfNotNull(payload, "includeArchived", args.GetBool("include-archived"));
+                ParsedCommandArgs.SetIfNotNull(payload, "archivedOnly", args.GetBool("archived-only"));
+                ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+                ParsedCommandArgs.SetIfNotNull(payload, "offset", args.GetInt("offset"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_list_tasks", payload, ct).ConfigureAwait(false), context);
+
+            case "get":
+            {
+                long? taskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "includeFull", args.GetBool("full", "include-full"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_get_task", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            case "progress":
+            {
+                long? taskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "budgetBytes", args.GetInt("budget-bytes"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_get_progress", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            case "create":
+                ParsedCommandArgs.SetIfNotNull(payload, "title", args.GetText("title"));
+                ParsedCommandArgs.SetIfNotNull(payload, "description", args.GetText("description"));
+                ParsedCommandArgs.SetIfNotNull(payload, "parentTaskId", args.GetLong("parent-task-id", "parent"));
+                ParsedCommandArgs.SetIfNotNull(payload, "priority", args.GetInt("priority"));
+                ParsedCommandArgs.SetIfNotNull(payload, "executionMode", args.GetRawString("execution-mode", "mode"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowInputs", args.GetJsonNode("workflow-inputs"));
+                ParsedCommandArgs.SetIfNotNull(payload, "autoMerge", args.GetBool("auto-merge"));
+                ParsedCommandArgs.SetIfNotNull(payload, "requireWalkthrough", args.GetBool("require-walkthrough"));
+                ParsedCommandArgs.SetIfNotNull(payload, "dependencyIds", args.GetLongList("dependency-ids", "deps"));
+                ParsedCommandArgs.SetIfNotNull(payload, "tagIds", args.GetLongList("tag-ids", "tags"));
+                ParsedCommandArgs.SetIfNotNull(payload, "attachmentIds", args.GetStringList("attachment-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "attachmentPaths", args.GetStringList("attachment-paths"));
+                ParsedCommandArgs.SetIfNotNull(payload, "contextRefs", args.GetStringList("context-refs"));
+                ParsedCommandArgs.SetIfNotNull(payload, "excludedScopes", args.GetStringList("excluded-scopes"));
+                ParsedCommandArgs.SetIfNotNull(payload, "allowedScopes", args.GetStringList("allowed-scopes"));
+                ParsedCommandArgs.SetIfNotNull(payload, "sharedContextContent", args.GetText("shared-context", "shared-context-content"));
+                ParsedCommandArgs.SetIfNotNull(payload, "publishImmediately", args.GetBool("publish", "publish-immediately"));
+                ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
+                ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));
+                ParsedCommandArgs.SetIfNotNull(payload, "verifyPreset", args.GetRawString("verify-preset", "preset"));
+                ParsedCommandArgs.SetIfNotNull(payload, "baseBranchOverride", args.GetRawString("base-branch", "base-branch-override"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_create_task", payload, ct).ConfigureAwait(false), context);
+
+            case "create-batch":
+                ParsedCommandArgs.SetIfNotNull(payload, "tasks", args.GetJsonNode("tasks"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_create_task_batch", payload, ct).ConfigureAwait(false), context);
+
+            case "update":
+            {
+                long? taskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskIds", args.GetLongList("task-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "title", args.GetText("title"));
+                ParsedCommandArgs.SetIfNotNull(payload, "description", args.GetText("description"));
+                ParsedCommandArgs.SetIfNotNull(payload, "parentTaskId", args.GetLong("parent-task-id", "parent"));
+                ParsedCommandArgs.SetIfNotNull(payload, "clearParentTaskId", args.GetBool("clear-parent-task-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "priority", args.GetInt("priority"));
+                ParsedCommandArgs.SetIfNotNull(payload, "executionMode", args.GetRawString("execution-mode", "mode"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowId", args.GetBool("clear-workflow-id"));
+                ParsedCommandArgs.SetIfNotNull(payload, "workflowInputs", args.GetJsonNode("workflow-inputs"));
+                ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowInputs", args.GetBool("clear-workflow-inputs"));
+                ParsedCommandArgs.SetIfNotNull(payload, "autoMerge", args.GetBool("auto-merge"));
+                ParsedCommandArgs.SetIfNotNull(payload, "requireWalkthrough", args.GetBool("require-walkthrough"));
+                ParsedCommandArgs.SetIfNotNull(payload, "walkthroughDocPath", args.GetRawString("walkthrough-doc-path", "walkthrough-path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "clearWalkthroughDocPath", args.GetBool("clear-walkthrough-doc-path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "planDocPath", args.GetRawString("plan-doc-path"));
+                ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
+                ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));
+                ParsedCommandArgs.SetIfNotNull(payload, "useDefaultModel", args.GetBool("use-default-model"));
+                ParsedCommandArgs.SetIfNotNull(payload, "verifyPreset", args.GetRawString("verify-preset", "preset"));
+                ParsedCommandArgs.SetIfNotNull(payload, "baseBranchOverride", args.GetRawString("base-branch", "base-branch-override"));
+                ParsedCommandArgs.SetIfNotNull(payload, "clearBaseBranchOverride", args.GetBool("clear-base-branch-override"));
+                ParsedCommandArgs.SetIfNotNull(payload, "dependencyIds", args.GetLongList("dependency-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "addDependencyIds", args.GetLongList("add-dependency-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "removeDependencyIds", args.GetLongList("remove-dependency-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "tagIds", args.GetLongList("tag-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "addTagIds", args.GetLongList("add-tag-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "removeTagIds", args.GetLongList("remove-tag-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "attachmentIds", args.GetStringList("attachment-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "addAttachmentPaths", args.GetStringList("add-attachment-paths"));
+                ParsedCommandArgs.SetIfNotNull(payload, "removeAttachmentIds", args.GetStringList("remove-attachment-ids"));
+                ParsedCommandArgs.SetIfNotNull(payload, "contextRefs", args.GetStringList("context-refs"));
+                ParsedCommandArgs.SetIfNotNull(payload, "excludedScopes", args.GetStringList("excluded-scopes"));
+                ParsedCommandArgs.SetIfNotNull(payload, "allowedScopes", args.GetStringList("allowed-scopes"));
+                ParsedCommandArgs.SetIfNotNull(payload, "sharedContextContent", args.GetText("shared-context", "shared-context-content"));
+                ParsedCommandArgs.SetIfNotNull(payload, "publishDrafts", args.GetBool("publish-drafts"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_update_task", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            case "publish":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                payload["taskId"] = taskId;
+                return PrintInvokeResult(await client.InvokeToolAsync("board_publish_task", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            case "cancel":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                payload["taskId"] = taskId;
+                ParsedCommandArgs.SetIfNotNull(payload, "cascadePolicy", args.GetRawString("cascade", "cascade-policy"));
+                ParsedCommandArgs.SetIfNotNull(payload, "cleanupWorktree", args.GetBool("cleanup-worktree"));
+                ParsedCommandArgs.SetIfNotNull(payload, "reason", args.GetText("reason"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_cancel_task", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            case "archive":
+            {
+                long? taskId = args.OptionalTaskId(2, context);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskId", taskId);
+                ParsedCommandArgs.SetIfNotNull(payload, "taskIds", args.GetLongList("task-ids"));
+                bool? archived = args.GetBool("archived");
+                if (args.GetBool("unarchive") == true)
+                {
+                    archived = false;
+                }
+
+                ParsedCommandArgs.SetIfNotNull(payload, "archived", archived);
+                ParsedCommandArgs.SetIfNotNull(payload, "includeSubtasks", args.GetBool("include-subtasks"));
+                ParsedCommandArgs.SetIfNotNull(payload, "syncInBackground", args.GetBool("sync-in-background"));
+                ParsedCommandArgs.SetIfNotNull(payload, "waitForSessionSync", args.GetBool("wait-for-session-sync"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_archive_task", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            case "commits":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                payload["taskId"] = taskId;
+                ParsedCommandArgs.SetIfNotNull(payload, "maxCommits", args.GetInt("max-commits"));
+                ParsedCommandArgs.SetIfNotNull(payload, "includeDiffStat", args.GetBool("diff-stat", "include-diff-stat"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_inspect_task_commits", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            default:
+                throw new CliUsageException($"不支持的 task 子命令：'{sub}'。");
+        }
+    }
+
+    private static async Task<int> HandleSessionAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard session <attach|bind-wait|switch-new> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        JsonObject payload = args.CreateArgsBuilder();
+
+        switch (sub)
+        {
+            case "attach":
+                ParsedCommandArgs.SetIfNotNull(payload, "sessionId", args.GetRawString("session-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+                ParsedCommandArgs.SetIfNotNull(payload, "title", args.GetText("title"));
+                ParsedCommandArgs.SetIfNotNull(payload, "description", args.GetText("description"));
+                ParsedCommandArgs.SetIfNotNull(payload, "priority", args.GetInt("priority"));
+                ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
+                ParsedCommandArgs.SetIfNotNull(payload, "autoCompleteOnIdlePush", args.GetBool("auto-complete-on-idle-push"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_attach_session", payload, ct).ConfigureAwait(false), context);
+
+            case "bind-wait":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                payload["taskId"] = taskId;
+                ParsedCommandArgs.SetIfNotNull(payload, "sessionId", args.GetRawString("session-id") ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null));
+                ParsedCommandArgs.SetIfNotNull(payload, "sessionTitle", args.GetText("session-title", "title"));
+                ParsedCommandArgs.SetIfNotNull(payload, "wakeExistingSession", args.GetBool("wake-existing", "wake-existing-session"));
+                return PrintInvokeResult(await client.InvokeToolAsync("board_bind_wait_session", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            case "switch-new":
+            {
+                long taskId = args.RequireTaskId(2, context);
+                payload["taskId"] = taskId;
+                return PrintInvokeResult(await client.InvokeToolAsync("board_switch_to_new_session", payload, ct, taskIdOverride: taskId).ConfigureAwait(false), context);
+            }
+
+            default:
+                throw new CliUsageException($"不支持的 session 子命令：'{sub}'（支持 attach | bind-wait | switch-new）。");
+        }
+    }
+
+    private static async Task<int> HandleKnowledgeAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard kb <search|record|list|reindex> ...");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub switch
+        {
+            "search" => "search",
+            "record" or "record-lesson" => "record_lesson",
+            "list" or "list-lessons" => "list_lessons",
+            "reindex" => "reindex",
+            _ => throw new CliUsageException($"不支持的 kb 子命令：'{sub}'（支持 search | record | list | reindex）。")
+        };
+
+        if (sub == "search")
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "query", args.GetText("query") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        }
+
+        ParsedCommandArgs.SetIfNotNull(payload, "sourceKind", args.GetRawString("source-kind"));
+        ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+        ParsedCommandArgs.SetIfNotNull(payload, "title", args.GetText("title"));
+        ParsedCommandArgs.SetIfNotNull(payload, "content", args.GetText("content"));
+        ParsedCommandArgs.SetIfNotNull(payload, "category", args.GetRawString("category"));
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", args.GetLong("task-id") ?? context.TaskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "tags", args.GetStringList("tags"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_search_knowledge", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleRepoAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "list";
+        if (sub is not ("list" or "add" or "create" or "update" or "switch" or "remove"))
+        {
+            throw new CliUsageException($"不支持的 repo 子命令：'{sub}'（支持 list | add | create | update | switch | remove）。");
+        }
+
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub;
+
+        if (sub is "switch" or "remove" or "update")
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "repoId", args.GetRawString("target-repo-id") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        }
+        else if (sub is "add" or "create")
+        {
+            ParsedCommandArgs.SetIfNotNull(payload, "path", args.GetRawString("path") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        }
+
+        ParsedCommandArgs.SetIfNotNull(payload, "name", args.GetText("name"));
+        ParsedCommandArgs.SetIfNotNull(payload, "baseBranch", args.GetRawString("base-branch"));
+        ParsedCommandArgs.SetIfNotNull(payload, "createDirectory", args.GetBool("create-directory"));
+        ParsedCommandArgs.SetIfNotNull(payload, "initializeGit", args.GetBool("initialize-git"));
+        ParsedCommandArgs.SetIfNotNull(payload, "createInitialCommit", args.GetBool("create-initial-commit"));
+        ParsedCommandArgs.SetIfNotNull(payload, "activate", args.GetBool("activate"));
+        ParsedCommandArgs.SetIfNotNull(payload, "requireWalkthrough", args.GetBool("require-walkthrough"));
+        ParsedCommandArgs.SetIfNotNull(payload, "requireParentAuditRound", args.GetBool("require-parent-audit-round"));
+        ParsedCommandArgs.SetIfNotNull(payload, "vcsKind", args.GetRawString("vcs-kind"));
+        ParsedCommandArgs.SetIfNotNull(payload, "workspaceIsolationMode", args.GetRawString("workspace-isolation-mode", "isolation"));
+        ParsedCommandArgs.SetIfNotNull(payload, "scopeEnforcement", args.GetRawString("scope-enforcement"));
+        ParsedCommandArgs.SetIfNotNull(payload, "reviewPolicy", args.GetRawString("review-policy"));
+        ParsedCommandArgs.SetIfNotNull(payload, "allowAgentSelfExpandScope", args.GetBool("allow-agent-self-expand-scope"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultAllowedScopes", args.GetStringList("default-allowed-scopes"));
+        ParsedCommandArgs.SetIfNotNull(payload, "force", args.GetBool("force"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_manage_repositories", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleConfigAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "get";
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub switch
+        {
+            "get" => "get_user_config",
+            "set" or "update" => "update_user_config",
+            _ => throw new CliUsageException($"不支持的 config 子命令：'{sub}'（支持 get | set）。")
+        };
+
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultAdapter", args.GetRawString("default-adapter"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultModel", args.GetRawString("default-model"));
+        ParsedCommandArgs.SetIfNotNull(payload, "modelTiers", args.GetJsonNode("model-tiers"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultWorktreeRoot", args.GetRawString("default-worktree-root"));
+        ParsedCommandArgs.SetIfNotNull(payload, "serverHost", args.GetRawString("server-host"));
+        ParsedCommandArgs.SetIfNotNull(payload, "serverPort", args.GetInt("server-port"));
+        ParsedCommandArgs.SetIfNotNull(payload, "updateFeedUrl", args.GetRawString("update-feed-url"));
+        ParsedCommandArgs.SetIfNotNull(payload, "mode", args.GetRawString("mode"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_manage_repositories", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleFsAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        if (args.Positionals.Count < 2)
+        {
+            throw new CliUsageException("用法：agentboard fs <browse [path] | mkdir <parentPath> <folderName>>");
+        }
+
+        string sub = args.Positionals[1].Trim().ToLowerInvariant();
+        JsonObject payload = args.CreateArgsBuilder();
+
+        switch (sub)
+        {
+            case "browse":
+                payload["action"] = "browse_fs";
+                ParsedCommandArgs.SetIfNotNull(payload, "path", args.GetRawString("path") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+                ParsedCommandArgs.SetIfNotNull(payload, "includeHidden", args.GetBool("include-hidden"));
+                break;
+
+            case "mkdir":
+                payload["action"] = "create_dir";
+                ParsedCommandArgs.SetIfNotNull(payload, "parentPath", args.GetRawString("parent-path") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+                ParsedCommandArgs.SetIfNotNull(payload, "folderName", args.GetRawString("folder-name", "name") ?? (args.Positionals.Count > 3 ? args.Positionals[3] : null));
+                break;
+
+            default:
+                throw new CliUsageException($"不支持的 fs 子命令：'{sub}'（支持 browse | mkdir）。");
+        }
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_manage_repositories", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleAdapterAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "list";
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub switch
+        {
+            "list" => "list",
+            "probe" => "probe",
+            "connect" => "connect",
+            "refresh-models" or "refresh_models" => "refresh_models",
+            _ => throw new CliUsageException($"不支持的 adapter 子命令：'{sub}'（支持 list | probe | connect | refresh-models）。")
+        };
+
+        ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        ParsedCommandArgs.SetIfNotNull(payload, "address", args.GetRawString("address"));
+        ParsedCommandArgs.SetIfNotNull(payload, "token", args.GetRawString("token"));
+        ParsedCommandArgs.SetIfNotNull(payload, "lsAddress", args.GetRawString("ls-address"));
+        ParsedCommandArgs.SetIfNotNull(payload, "csrfToken", args.GetRawString("csrf-token"));
+        ParsedCommandArgs.SetIfNotNull(payload, "projectId", args.GetRawString("project-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "environmentId", args.GetRawString("environment-id"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_manage_adapter", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleModelAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "list";
+        if (sub is not ("list" or "save" or "delete"))
+        {
+            throw new CliUsageException($"不支持的 model 子命令：'{sub}'（支持 list | save | delete）。");
+        }
+
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub;
+        ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
+        ParsedCommandArgs.SetIfNotNull(payload, "modelId", args.GetRawString("model-id", "model") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        ParsedCommandArgs.SetIfNotNull(payload, "displayName", args.GetText("display-name"));
+        ParsedCommandArgs.SetIfNotNull(payload, "description", args.GetText("description"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_list_models", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleTagAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "list";
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub switch
+        {
+            "list" => "list",
+            "create" => "create",
+            "update" => "update",
+            "delete" => "delete",
+            "seed-defaults" or "seed_defaults" => "seed_defaults",
+            _ => throw new CliUsageException($"不支持的 tag 子命令：'{sub}'（支持 list | create | update | delete | seed-defaults）。")
+        };
+
+        ParsedCommandArgs.SetIfNotNull(payload, "tagId", args.GetLong("tag-id") ?? args.TryParsePositionalLong(2));
+        ParsedCommandArgs.SetIfNotNull(payload, "name", args.GetText("name"));
+        ParsedCommandArgs.SetIfNotNull(payload, "parentId", args.GetLong("parent-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearParentId", args.GetBool("clear-parent-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "color", args.GetRawString("color"));
+        ParsedCommandArgs.SetIfNotNull(payload, "description", args.GetText("description"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultModel", args.GetRawString("default-model"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearDefaultModel", args.GetBool("clear-default-model"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultVerifyPreset", args.GetRawString("default-verify-preset"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearDefaultVerifyPreset", args.GetBool("clear-default-verify-preset"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultRequireWalkthrough", args.GetBool("default-require-walkthrough"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearDefaultRequireWalkthrough", args.GetBool("clear-default-require-walkthrough"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultWorkflowId", args.GetRawString("default-workflow-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearDefaultWorkflowId", args.GetBool("clear-default-workflow-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "defaultWorkflowInputs", args.GetJsonNode("default-workflow-inputs"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearDefaultWorkflowInputs", args.GetBool("clear-default-workflow-inputs"));
+        ParsedCommandArgs.SetIfNotNull(payload, "promptHint", args.GetText("prompt-hint"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearPromptHint", args.GetBool("clear-prompt-hint"));
+        ParsedCommandArgs.SetIfNotNull(payload, "sortOrder", args.GetInt("sort-order"));
+        ParsedCommandArgs.SetIfNotNull(payload, "policy", args.GetRawString("policy"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_manage_tags", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleScheduleAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "list";
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub switch
+        {
+            "list" => "list",
+            "create" => "create",
+            "update" => "update",
+            "delete" => "delete",
+            "toggle" => "toggle",
+            "trigger-now" or "trigger_now" => "trigger_now",
+            "clear-warning" or "clear_warning" => "clear_warning",
+            _ => throw new CliUsageException($"不支持的 schedule 子命令：'{sub}'。")
+        };
+
+        ParsedCommandArgs.SetIfNotNull(payload, "scheduleId", args.GetLong("schedule-id") ?? args.TryParsePositionalLong(2));
+        ParsedCommandArgs.SetIfNotNull(payload, "name", args.GetText("name"));
+        ParsedCommandArgs.SetIfNotNull(payload, "enabled", args.GetBool("enabled"));
+        ParsedCommandArgs.SetIfNotNull(payload, "scheduleKind", args.GetRawString("schedule-kind", "kind"));
+        ParsedCommandArgs.SetIfNotNull(payload, "intervalMinutes", args.GetInt("interval-minutes"));
+        ParsedCommandArgs.SetIfNotNull(payload, "cronExpression", args.GetRawString("cron", "cron-expression"));
+        ParsedCommandArgs.SetIfNotNull(payload, "taskTitleTemplate", args.GetText("task-title-template", "title"));
+        ParsedCommandArgs.SetIfNotNull(payload, "taskDescription", args.GetText("task-description", "description"));
+        ParsedCommandArgs.SetIfNotNull(payload, "priority", args.GetInt("priority"));
+        ParsedCommandArgs.SetIfNotNull(payload, "executionMode", args.GetRawString("execution-mode", "mode"));
+        ParsedCommandArgs.SetIfNotNull(payload, "workflowId", args.GetRawString("workflow-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowId", args.GetBool("clear-workflow-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "workflowInputs", args.GetJsonNode("workflow-inputs"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearWorkflowInputs", args.GetBool("clear-workflow-inputs"));
+        ParsedCommandArgs.SetIfNotNull(payload, "autoMerge", args.GetBool("auto-merge"));
+        ParsedCommandArgs.SetIfNotNull(payload, "requireWalkthrough", args.GetBool("require-walkthrough"));
+        ParsedCommandArgs.SetIfNotNull(payload, "walkthroughDocPath", args.GetRawString("walkthrough-doc-path"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearWalkthroughDocPath", args.GetBool("clear-walkthrough-doc-path"));
+        ParsedCommandArgs.SetIfNotNull(payload, "planDocPath", args.GetRawString("plan-doc-path"));
+        ParsedCommandArgs.SetIfNotNull(payload, "adapterName", args.GetRawString("adapter", "adapter-name"));
+        ParsedCommandArgs.SetIfNotNull(payload, "model", args.GetRawString("model"));
+        ParsedCommandArgs.SetIfNotNull(payload, "verifyPreset", args.GetRawString("verify-preset", "preset"));
+        ParsedCommandArgs.SetIfNotNull(payload, "tagIds", args.GetLongList("tag-ids", "tags"));
+        ParsedCommandArgs.SetIfNotNull(payload, "publishImmediately", args.GetBool("publish", "publish-immediately"));
+        ParsedCommandArgs.SetIfNotNull(payload, "precheckCommand", args.GetText("precheck-command"));
+        ParsedCommandArgs.SetIfNotNull(payload, "clearPrecheckCommand", args.GetBool("clear-precheck-command"));
+        ParsedCommandArgs.SetIfNotNull(payload, "precheckTimeoutSeconds", args.GetInt("precheck-timeout-seconds"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_manage_schedules", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleLogAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "recent";
+        JsonObject payload = args.CreateArgsBuilder();
+        payload["action"] = sub switch
+        {
+            "recent" => "recent",
+            "files" => "files",
+            "read" or "read-file" => "read_file",
+            _ => throw new CliUsageException($"不支持的 log 子命令：'{sub}'（支持 recent | files | read）。")
+        };
+
+        ParsedCommandArgs.SetIfNotNull(payload, "level", args.GetRawString("level"));
+        ParsedCommandArgs.SetIfNotNull(payload, "category", args.GetRawString("category"));
+        ParsedCommandArgs.SetIfNotNull(payload, "search", args.GetRawString("search"));
+        ParsedCommandArgs.SetIfNotNull(payload, "taskId", args.GetLong("task-id") ?? context.TaskId);
+        ParsedCommandArgs.SetIfNotNull(payload, "limit", args.GetInt("limit"));
+        ParsedCommandArgs.SetIfNotNull(payload, "afterId", args.GetLong("after-id"));
+        ParsedCommandArgs.SetIfNotNull(payload, "kind", args.GetRawString("kind"));
+        ParsedCommandArgs.SetIfNotNull(payload, "file", args.GetRawString("file") ?? (args.Positionals.Count > 2 ? args.Positionals[2] : null));
+        ParsedCommandArgs.SetIfNotNull(payload, "tailLines", args.GetInt("tail-lines", "tail"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_get_logs", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static async Task<int> HandleAnalyticsAsync(
+        BoardApiClient client,
+        ResolvedCliContext context,
+        ParsedCommandArgs args,
+        CancellationToken ct)
+    {
+        string sub = args.Positionals.Count > 1 ? args.Positionals[1].Trim().ToLowerInvariant() : "timeline";
+        if (sub != "timeline")
+        {
+            throw new CliUsageException($"不支持的 analytics 子命令：'{sub}'（支持 timeline）。");
+        }
+
+        JsonObject payload = args.CreateArgsBuilder();
+        ParsedCommandArgs.SetIfNotNull(payload, "fromUtc", args.GetRawString("from-utc"));
+        ParsedCommandArgs.SetIfNotNull(payload, "toUtc", args.GetRawString("to-utc"));
+        ParsedCommandArgs.SetIfNotNull(payload, "tagIds", args.GetLongList("tag-ids", "tags"));
+        ParsedCommandArgs.SetIfNotNull(payload, "includeChildTags", args.GetBool("include-child-tags"));
+        ParsedCommandArgs.SetIfNotNull(payload, "includeArchived", args.GetBool("include-archived"));
+
+        return PrintInvokeResult(await client.InvokeToolAsync("board_get_timeline", payload, ct).ConfigureAwait(false), context);
+    }
+
+    private static int PrintInvokeResult(CliInvokeCallResult res, ResolvedCliContext context)
+    {
+        if (res.Response is not null)
+        {
+            if (context.TextOutput)
+            {
+                if (res.Response.Ok)
+                {
+                    if (!string.IsNullOrWhiteSpace(res.Response.Text))
+                    {
+                        Console.WriteLine(res.Response.Text);
+                    }
+                    else if (res.Response.Data.HasValue)
+                    {
+                        Console.WriteLine(CliJson.SerializeElement(res.Response.Data.Value, pretty: true));
+                    }
+                }
+                else
+                {
+                    string code = res.Response.Error?.Code ?? CliErrorCodes.INTERNAL_ERROR;
+                    string msg = res.Response.Error?.Message ?? res.RawBody;
+                    Console.Error.WriteLine($"[{code}] {msg}");
+                }
+
+                return res.ExitCode;
+            }
+
+            string json = CliJson.Serialize(res.Response, CliProtocolJsonContext.Default.CliInvokeResponse, context.Pretty);
+            (res.ExitCode == CliExitCodes.Success ? Console.Out : Console.Error).WriteLine(json);
+            return res.ExitCode;
+        }
+
+        PrintRawError(context, string.Empty, res.HttpStatusCode, res.RawBody);
+        return res.ExitCode;
+    }
+
+    private static void PrintRawJsonElement(string rawJson, bool pretty)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(rawJson);
+            Console.WriteLine(CliJson.SerializeElement(doc.RootElement, pretty));
+        }
+        catch
+        {
+            Console.WriteLine(rawJson);
+        }
+    }
+
+    private static void PrintRawError(ResolvedCliContext context, string tool, int statusCode, string rawBody)
+    {
+        if (context.TextOutput)
+        {
+            Console.Error.WriteLine($"HTTP {statusCode}: {rawBody}");
+            return;
+        }
+
+        CliInvokeResponse err = new()
+        {
+            Ok = false,
+            Tool = tool,
+            Error = new CliErrorPayload
+            {
+                Code = statusCode switch
+                {
+                    400 => CliErrorCodes.INVALID_ARGUMENTS,
+                    403 => CliErrorCodes.CLI_TOOL_FORBIDDEN,
+                    404 => CliErrorCodes.NOT_FOUND,
+                    409 => CliErrorCodes.CONFLICT,
+                    _ => CliErrorCodes.INTERNAL_ERROR
+                },
+                Message = string.IsNullOrWhiteSpace(rawBody) ? $"HTTP {statusCode}" : rawBody
+            }
+        };
+        Console.Error.WriteLine(CliJson.Serialize(err, CliProtocolJsonContext.Default.CliInvokeResponse, context.Pretty));
+    }
+
+    private static void TryOpenBrowser(string url)
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                Process.Start("open", url);
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                Process.Start("xdg-open", url);
+            }
+        }
+        catch
+        {
+            // 无桌面环境下忽略打开浏览器失败
+        }
+    }
+}
