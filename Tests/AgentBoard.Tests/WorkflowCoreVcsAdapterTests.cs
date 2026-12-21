@@ -920,6 +920,9 @@ public sealed class WorkflowCoreVcsAdapterTests : IDisposable
         Assert.DoesNotContain("board_complete_task", prompt, StringComparison.Ordinal);
         Assert.DoesNotContain("board_start_implementation", prompt, StringComparison.Ordinal);
         Assert.DoesNotContain("board_run_tests", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("agentboard plan submit", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("agentboard submit", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("agentboard test run", prompt, StringComparison.Ordinal);
 
         Assert.Equal("[#77][Flow] 实现新功能", TaskPromptBuilder.BuildSessionTitle(task));
         Assert.Equal("[#77][Flow:plan_review/review] 实现新功能", TaskPromptBuilder.BuildWorkflowStepSessionTitle(task, "plan_review/review"));

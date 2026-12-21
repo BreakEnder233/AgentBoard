@@ -366,7 +366,7 @@ public static class GitWorkspaceHookGuard
             "      ;;",
             "  esac",
             "  if is_protected \"$target_branch\"; then",
-            "    echo \"[AgentBoard Git Guard] 禁止直接推送保护分支 '$target_branch'（remote: $1）。请改用 board_submit_for_merge 交由合并队列验证并合入。\" >&2",
+            "    echo \"[AgentBoard Git Guard] 禁止直接推送保护分支 '$target_branch'（remote: $1）。请改用 agentboard submit 交由合并队列验证并合入。\" >&2",
             "    exit 1",
             "  fi",
             "done",

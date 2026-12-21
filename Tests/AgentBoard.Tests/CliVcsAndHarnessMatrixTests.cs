@@ -1,0 +1,731 @@
+using System.Diagnostics;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using AgentBoard.Adapters.Abstractions;
+using AgentBoard.Adapters.Cli;
+using AgentBoard.Adapters.Constants;
+using AgentBoard.Adapters.Models;
+using AgentBoard.Adapters.Paseo;
+using AgentBoard.Adapters.RemoteBridge;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Enums;
+using AgentBoard.Core.Models;
+using AgentBoard.Core.Services;
+using AgentBoard.Core.Storage;
+using AgentBoard.Core.Vcs;
+using AgentBoard.Git.Services;
+using AgentBoard.Server.Services;
+using AgentBoard.Workflow.Dsl;
+using AgentBoard.Workflow.Engine;
+using AgentBoard.Workflow.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace AgentBoard.Tests;
+
+/// <summary>
+/// S4 矩阵验证测试：
+/// 1) 5 大 Harness 两级只读沙箱（StrictNoNetwork / InteractiveCli）与环境变量透传；
+/// 2) Paseo awaiting_permission 状态映射、codex InteractiveCli 跳过 --mode plan 与 logs assistant 摘要提取；
+/// 3) FastScopeArbiter 在 Codex -s read-only 禁写文件时通过会话摘要 JSONL/Verdict 成功裁决；
+/// 4) 6-VCS 模式（Git/SVN/Directory × Isolated/InPlaceBackup）PlanOnly 与 Workflow(read_only) 只读工作区零篡改强校验门禁；
+/// 5) ServerHostCommandResolver 优先输出 agentboard wait 命令并保留 --wait-* 兼容路径。
+/// </summary>
+public sealed class CliVcsAndHarnessMatrixTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public CliVcsAndHarnessMatrixTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"ab-s4-matrix-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+        }
+        catch
+        {
+            // 忽略临时目录句柄延迟释放
+        }
+    }
+
+    // 行为: AgentBoard/Codex与ClaudeCode两级只读沙箱参数与写模式/Resume参数及环境变量PATH注入精确生效
+    [Fact]
+    public async Task CliHarnesses_CodexAndClaudeCode_TwoTierReadOnlySandboxAndEnvironmentInjection()
+    {
+        // 1) Codex：写模式 + Resume 显式传 workspace-write + network_access=true；StrictNoNetwork 传 -s read-only；InteractiveCli 走 workspace-write+network_access
+        CliHarnessProfile codexProfile = CliHarnessProfile.CreateCodexProfile();
+        CliHarnessAdapter codexAdapter = new(codexProfile);
+
+        IReadOnlyList<string> codexWrite = codexAdapter.BuildEffectiveLaunchTemplates(codexProfile.ArgumentTemplates, "gpt-5.4", Enum_ReadOnlyModeKind.None);
+        IReadOnlyList<string> codexResume = codexAdapter.BuildEffectiveLaunchTemplates(codexProfile.ResumeArgumentTemplates, "gpt-5.4", Enum_ReadOnlyModeKind.None);
+        IReadOnlyList<string> codexStrict = codexAdapter.BuildEffectiveLaunchTemplates(codexProfile.ArgumentTemplates, "gpt-5.4", Enum_ReadOnlyModeKind.StrictNoNetwork);
+        IReadOnlyList<string> codexInteractive = codexAdapter.BuildEffectiveLaunchTemplates(codexProfile.ArgumentTemplates, "gpt-5.4", Enum_ReadOnlyModeKind.InteractiveCli);
+
+        Assert.Contains("-s", codexWrite);
+        Assert.Contains("workspace-write", codexWrite);
+        Assert.Contains("sandbox_workspace_write.network_access=true", codexWrite);
+        Assert.Contains("workspace-write", codexResume);
+        Assert.Contains("sandbox_workspace_write.network_access=true", codexResume);
+
+        Assert.Contains("-s", codexStrict);
+        Assert.Contains("read-only", codexStrict);
+        Assert.DoesNotContain("workspace-write", codexStrict);
+
+        Assert.Contains("workspace-write", codexInteractive);
+        Assert.Contains("sandbox_workspace_write.network_access=true", codexInteractive);
+        Assert.True(codexProfile.PrependInteractiveReadOnlyPromptNotice);
+
+        // 2) Claude Code：写模式追加 --allowedTools "Bash(agentboard *)"；StrictNoNetwork 禁写且仅放只读工具与 git 只读；InteractiveCli 另加 Bash(agentboard *)
+        CliHarnessProfile claudeProfile = CliHarnessProfile.CreateClaudeCodeProfile();
+        CliHarnessAdapter claudeAdapter = new(claudeProfile);
+
+        IReadOnlyList<string> claudeWrite = claudeAdapter.BuildEffectiveLaunchTemplates(claudeProfile.ArgumentTemplates, "sonnet", Enum_ReadOnlyModeKind.None);
+        IReadOnlyList<string> claudeStrict = claudeAdapter.BuildEffectiveLaunchTemplates(claudeProfile.ArgumentTemplates, "sonnet", Enum_ReadOnlyModeKind.StrictNoNetwork);
+        IReadOnlyList<string> claudeInteractive = claudeAdapter.BuildEffectiveLaunchTemplates(claudeProfile.ArgumentTemplates, "sonnet", Enum_ReadOnlyModeKind.InteractiveCli);
+
+        Assert.Contains("--allowedTools", claudeWrite);
+        Assert.Contains("Bash(agentboard *)", claudeWrite);
+
+        Assert.Contains("--permission-mode", claudeStrict);
+        Assert.Contains("dontAsk", claudeStrict);
+        Assert.Contains("--disallowedTools", claudeStrict);
+        Assert.Contains("Edit", claudeStrict);
+        Assert.Contains("Write", claudeStrict);
+        Assert.Contains("NotebookEdit", claudeStrict);
+        Assert.Contains("Bash(git diff*)", claudeStrict);
+        Assert.DoesNotContain("Bash(agentboard *)", claudeStrict);
+
+        Assert.Contains("--permission-mode", claudeInteractive);
+        Assert.Contains("dontAsk", claudeInteractive);
+        Assert.Contains("Bash(git show*)", claudeInteractive);
+        Assert.Contains("Bash(agentboard *)", claudeInteractive);
+
+        // 3) ApplyAgentBoardEnvironment 注入 AGENTBOARD_ROLE / TOOL_PROFILE / SESSION_ID / SERVER_URL 并在 PATH 前置 ~/.agentboard/bin
+        ProcessStartInfo psi = new();
+        CliHarnessAdapter.ApplyAgentBoardEnvironment(
+            psi,
+            taskId: 49,
+            repositoryId: "repo-s4",
+            toolProfile: AdapterConsts.TOOL_PROFILE_WORKER,
+            sessionId: "sess-cli-49",
+            serverUrl: "http://127.0.0.1:46321");
+
+        Assert.Equal("49", psi.Environment[AdapterConsts.ENV_AGENTBOARD_TASK_ID]);
+        Assert.Equal("repo-s4", psi.Environment[AdapterConsts.ENV_AGENTBOARD_REPO_ID]);
+        Assert.Equal(AdapterConsts.TOOL_PROFILE_WORKER, psi.Environment[AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE]);
+        Assert.Equal(AdapterConsts.TOOL_PROFILE_WORKER, psi.Environment[AdapterConsts.ENV_AGENTBOARD_ROLE]);
+        Assert.Equal("sess-cli-49", psi.Environment[AdapterConsts.ENV_AGENTBOARD_SESSION_ID]);
+        Assert.Equal("http://127.0.0.1:46321", psi.Environment[AdapterConsts.ENV_AGENTBOARD_SERVER_URL]);
+
+        string? pathVal = psi.Environment.FirstOrDefault(kv => string.Equals(kv.Key, "PATH", StringComparison.OrdinalIgnoreCase)).Value;
+        Assert.False(string.IsNullOrWhiteSpace(pathVal));
+        string expectedBin = Path.Combine(UserBoardConfigStore.ResolveUserHomeDirectory(), "bin");
+        Assert.StartsWith(expectedBin, pathVal!, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+        // 4) 使用轻量 .cmd/.sh 脚本验证真实子进程拉起（严禁冷启动 powershell.exe）在 InteractiveCli 下透传环境变量与只读提示前缀
+        string captureFile = Path.Combine(_tempRoot, "codex-capture.txt");
+        string stubExe = CreateLightweightCaptureScript("stub-codex", captureFile);
+        CliHarnessProfile stubCodexProfile = CliHarnessProfile.CreateCodexProfile(executable: stubExe);
+        CliHarnessAdapter realStubAdapter = new(stubCodexProfile, _tempRoot);
+        TaskItem sampleTask = new() { Id = 49, Title = "MatrixTask", Model = "gpt-5.4" };
+
+        AdapterLaunchResult launched = await realStubAdapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = sampleTask,
+            SessionTitle = "[#49][Plan] MatrixTask",
+            Prompt = "plan body",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = _tempRoot,
+            WorktreePath = _tempRoot,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli,
+            RepositoryId = "repo-s4",
+            ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+            ServerUrl = "http://127.0.0.1:49999"
+        }, CancellationToken.None);
+
+        string captured = await WaitForFileTextAsync(captureFile, TimeSpan.FromSeconds(15));
+        Assert.Contains("ROLE=worker", captured, StringComparison.Ordinal);
+        Assert.Contains("PROFILE=worker", captured, StringComparison.Ordinal);
+        Assert.Contains($"SID={launched.SessionId}", captured, StringComparison.Ordinal);
+        Assert.Contains("URL=http://127.0.0.1:49999", captured, StringComparison.Ordinal);
+        Assert.Contains("workspace-write", captured, StringComparison.Ordinal);
+        Assert.Contains("InteractiveCli", captured, StringComparison.Ordinal);
+    }
+
+    // 行为: AgentBoard/Paseo透传AGENTBOARD环境变量、Codex交互只读跳过--mode plan、awaiting_permission映射Running且终态经paseo logs提取assistant摘要
+    [Fact]
+    public async Task PaseoHarness_EnvPassthrough_CodexInteractiveReadOnly_AwaitingPermissionAndLogsSummary()
+    {
+        CapturingPaseoRunner runner = new();
+        PaseoHarnessAdapter adapter = new(runner, _tempRoot);
+        TaskItem task = new() { Id = 55, Title = "Paseo两级只读", Model = "codex/gpt-5.4" };
+
+        // 1) provider == codex + InteractiveCli -> 跳过 --mode plan，追加只读 Prompt 前缀并透传 --env AGENTBOARD_*
+        runner.Enqueue(new PaseoCliResult(0, """{"agentId":"ag_codex_plan"}""", string.Empty));
+        AdapterLaunchResult resCodexInteractive = await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = task,
+            SessionTitle = "[#55][Plan] CodexInteractive",
+            Prompt = "制定方案",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = _tempRoot,
+            WorktreePath = _tempRoot,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli,
+            RepositoryId = "repo-paseo",
+            ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+            ServerUrl = "http://127.0.0.1:46321"
+        }, CancellationToken.None);
+
+        Assert.Equal("ag_codex_plan", resCodexInteractive.SessionId);
+        IReadOnlyList<string> interactiveArgs = runner.Invocations[^1];
+        Assert.DoesNotContain("--mode", interactiveArgs);
+        Assert.Contains("AGENTBOARD_TASK_ID=55", interactiveArgs);
+        Assert.Contains("AGENTBOARD_REPO_ID=repo-paseo", interactiveArgs);
+        Assert.Contains("AGENTBOARD_ROLE=worker", interactiveArgs);
+        Assert.Contains("AGENTBOARD_TOOL_PROFILE=worker", interactiveArgs);
+        Assert.Contains("AGENTBOARD_SERVER_URL=http://127.0.0.1:46321", interactiveArgs);
+        Assert.Contains("read_only_kind=interactive_cli", interactiveArgs);
+        Assert.Contains("[只读模式（InteractiveCli）]", interactiveArgs[^1]);
+
+        // 2) provider == codex + StrictNoNetwork -> 保留 --mode plan
+        runner.Enqueue(new PaseoCliResult(0, """{"agentId":"ag_codex_strict"}""", string.Empty));
+        await adapter.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = task,
+            SessionTitle = "[#55][DiffReview]",
+            Prompt = "审查 diff",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            RepositoryRoot = _tempRoot,
+            WorktreePath = _tempRoot,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
+            RepositoryId = "repo-paseo"
+        }, CancellationToken.None);
+
+        IReadOnlyList<string> strictArgs = runner.Invocations[^1];
+        int modeIdx = strictArgs.ToList().IndexOf("--mode");
+        Assert.True(modeIdx >= 0 && strictArgs[modeIdx + 1] == AdapterConsts.PASEO_READ_ONLY_MODE);
+
+        // 3) awaiting_permission / permission 映射为 Running，不再误判为已完成 Idle
+        Assert.Equal(Enum_SessionRunState.Running, PaseoHarnessAdapter.MapAgentStatus("awaiting_permission"));
+        Assert.Equal(Enum_SessionRunState.Running, PaseoHarnessAdapter.MapAgentStatus("permission"));
+        Assert.Equal(Enum_SessionRunState.Idle, PaseoHarnessAdapter.MapAgentStatus("idle"));
+
+        // 4) 会话进入 Idle 时经 paseo logs <sessionId> --json 提取最后一条 assistant 文本填入 Summary 供 ReviewVerdictJsonParser 解析
+        runner.Enqueue(new PaseoCliResult(0, """{"agent":{"status":"idle","title":"[#55][DiffReview]"}}""", string.Empty));
+        runner.Enqueue(new PaseoCliResult(0, """
+            {"entries":[
+              {"role":"user","text":"review"},
+              {"role":"assistant","text":"first draft"},
+              {"role":"assistant","content":[{"type":"text","text":"```json\n{\"verdict\":\"Passed\",\"summary\":\"paseo log verdict ok\",\"findings\":[]}\n```"}]}
+            ]}
+            """, string.Empty));
+
+        AdapterSessionStatus status = await adapter.GetSessionStatusAsync("ag_codex_strict", CancellationToken.None);
+        Assert.Equal(Enum_SessionRunState.Idle, status.RunState);
+        Assert.True(ReviewVerdictJsonParser.TryLoadFromFileOrSummary(null, status.Summary, out ParsedReviewVerdict parsed));
+        Assert.Equal(Enum_ReviewVerdict.Passed, parsed.Verdict);
+        Assert.Equal("paseo log verdict ok", parsed.Summary);
+    }
+
+    // 行为: AgentBoard/FastScopeArbiter在Codex只读沙箱禁写文件时从会话输出JSONL与Verdict摘要兜底解析并完成裁决
+    [Fact]
+    public async Task FastScopeArbiter_ParsesDecisionFromSummary_WhenReadOnlySandboxBlocksFileWrite()
+    {
+        string repoDir = Path.Combine(_tempRoot, "arbiter-ro-repo");
+        Directory.CreateDirectory(repoDir);
+        string dbPath = Path.Combine(_tempRoot, "arbiter-ro.db");
+
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = "repo-arbiter-ro",
+            RepositoryRoot = repoDir,
+            DataDirectory = Path.Combine(_tempRoot, "arbiter-ro-data"),
+            AllowAgentSelfExpandScope = false,
+            AllowGuardedTestAutoExpand = false,
+            EnableFastScopeArbiter = true,
+            FastScopeArbiterTimeoutSeconds = 5,
+            DefaultAdapter = "designer",
+            UserModelTiers = new UserModelTiersConfig
+            {
+                Flash = new UserModelTierConfig { AdapterName = "codex-ro", Model = "gpt-5.4-mini" }
+            }
+        };
+
+        BoardChangeNotifier notifier = new();
+        TaskAttachmentService att = new(new SqliteTaskAttachmentRepository(dbPath), taskRepo, cfg, notifier);
+        TaskStorageService storage = new(taskRepo, cfg, notifier, att);
+        TaskMessageService msg = new(taskRepo, new SqliteTaskMessageRepository(dbPath), notifier);
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storage, notifier, msg);
+        TaskBoardService board = new(taskRepo, cfg, notifier, null, null, msg, new BoardRuntimeController(cfg, notifier), null, att, storage, gov);
+
+        SummaryOnlyArbiterAdapter codexRoAdapter = new("codex-ro")
+        {
+            SummaryToReturn = """{"type":"item.completed","item":{"text":"{\"decision\":\"approve\",\"reason\":\"Codex -s read-only stdout verdict\"}"}}"""
+        };
+        SummaryOnlyArbiterAdapter designerAdapter = new("designer");
+        ParentEscalationCoordinator escalation = new(
+            board,
+            new HarnessAdapterRegistry([codexRoAdapter, designerAdapter]),
+            new CollaborationWaitHub(board, msg, notifier),
+            new SessionWakeHub(notifier),
+            NullLogger<ParentEscalationCoordinator>.Instance,
+            msg,
+            gov,
+            storage);
+
+        TaskItem parent = board.CreateTask(new CreateTaskRequest { Title = "父单", AdapterName = "designer", PublishImmediately = true });
+        TaskItem child = board.CreateTask(new CreateTaskRequest
+        {
+            Title = "子单",
+            ParentTaskId = parent.Id,
+            AllowedScopes = ["Src/A.cs"],
+            PublishImmediately = true
+        });
+        var (rev, autoApproved, _) = gov.RequestExpandScope(child.Id, ["Src/B.cs"], "辅助方法");
+        Assert.False(autoApproved);
+
+        bool handled = await escalation.TryWakeParentDesignerAsync(new ParentEscalationEvent
+        {
+            ParentTaskId = parent.Id,
+            ChildTaskId = child.Id,
+            ChildTaskTitle = child.Title,
+            EscalationKind = "ScopeExpandPending",
+            PendingScopeRevisionId = rev.Id,
+            RequestedPaths = ["Src/B.cs"],
+            Reason = "辅助方法"
+        }, CancellationToken.None);
+
+        Assert.True(handled);
+        Assert.Empty(designerAdapter.Launches);
+        AdapterLaunchRequest req = Assert.Single(codexRoAdapter.Launches);
+        Assert.Equal(Enum_ReadOnlyModeKind.StrictNoNetwork, req.ReadOnlyModeKind);
+        Assert.Equal(Enum_ScopeRevisionStatus.Approved, govRepo.GetScopeRevisions(child.Id).Single(r => r.Id == rev.Id).Status);
+
+        // 同时验证 ReviewVerdictJsonParser 兜底格式（{"verdict":"NeedsChanges","summary":"..."}）也可映射为 reject
+        Assert.True(ParentEscalationCoordinator.TryParseArbiterDecision(
+            Path.Combine(_tempRoot, "missing.json"),
+            """{"verdict":"NeedsChanges","summary":"存在边界冲突"}""",
+            out string? mappedDecision,
+            out string? mappedReason));
+        Assert.Equal("reject", mappedDecision);
+        Assert.Equal("存在边界冲突", mappedReason);
+    }
+
+    // 行为: AgentBoard/6大VCS与隔离模式组合下PlanOnly与Workflow只读步骤启用工作区树指纹零篡改强校验门禁
+    [Theory]
+    [InlineData(Enum_VcsKind.Git, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Git, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    [InlineData(Enum_VcsKind.Svn, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Svn, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    [InlineData(Enum_VcsKind.Directory, Enum_WorkspaceIsolationMode.Isolated)]
+    [InlineData(Enum_VcsKind.Directory, Enum_WorkspaceIsolationMode.InPlaceBackup)]
+    public async Task SixVcsModes_ReadOnlyWorkspaceZeroTamperGate_BlocksMutatedPlanSubmitAndWorkflowAdvance(
+        Enum_VcsKind vcsKind,
+        Enum_WorkspaceIsolationMode isolationMode)
+    {
+        string caseDir = Path.Combine(_tempRoot, $"vcs-{vcsKind}-{isolationMode}");
+        string repoDir = Path.Combine(caseDir, "repo");
+        string dataDir = Path.Combine(caseDir, "data");
+        Directory.CreateDirectory(Path.Combine(repoDir, "Src"));
+        Directory.CreateDirectory(dataDir);
+
+        string sourceFile = Path.Combine(repoDir, "Src", "Feature.cs");
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 1; }\n", Encoding.UTF8);
+
+        if (vcsKind == Enum_VcsKind.Git)
+        {
+            Directory.CreateDirectory(Path.Combine(repoDir, ".git", "refs", "heads"));
+            await File.WriteAllTextAsync(Path.Combine(repoDir, ".git", "HEAD"), "ref: refs/heads/main\n", Encoding.UTF8);
+            await File.WriteAllTextAsync(Path.Combine(repoDir, ".git", "refs", "heads", "main"), "1111111111111111111111111111111111111111\n", Encoding.UTF8);
+        }
+        else if (vcsKind == Enum_VcsKind.Svn)
+        {
+            Directory.CreateDirectory(Path.Combine(repoDir, ".svn"));
+            await File.WriteAllTextAsync(Path.Combine(repoDir, ".svn", "entries"), "12\n", Encoding.UTF8);
+        }
+
+        BoardProjectConfig cfg = new()
+        {
+            RepositoryId = $"repo-{vcsKind}-{isolationMode}",
+            RepositoryName = "SixVcsRepo",
+            RepositoryRoot = repoDir,
+            DataDirectory = dataDir,
+            VcsKind = vcsKind,
+            WorkspaceIsolationMode = isolationMode,
+            EnforceReadOnlyInPlanOnly = true,
+            DefaultAdapter = "fake-ro"
+        };
+
+        string dbPath = Path.Combine(dataDir, "board.db");
+        SqliteTaskRepository taskRepo = new(dbPath);
+        taskRepo.Initialize();
+        SqliteTaskGovernanceRepository govRepo = new(taskRepo);
+        BoardChangeNotifier notifier = new();
+        TaskAttachmentService att = new(new SqliteTaskAttachmentRepository(dbPath), taskRepo, cfg, notifier);
+        TaskStorageService storage = new(taskRepo, cfg, notifier, att);
+        TaskGovernanceService gov = new(taskRepo, govRepo, cfg, storage, notifier);
+        TaskBoardService board = new(taskRepo, cfg, notifier, attachmentService: att, storageService: storage, governanceService: gov);
+
+        // 1) PlanOnly 基线记录 -> 篡改源码后 MarkPlanSubmitted 必须拒绝 READ_ONLY_WORKSPACE_MUTATED
+        TaskItem planTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = $"Plan-{vcsKind}-{isolationMode}",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            PublishImmediately = true
+        });
+        board.TryClaimNextQueuedTask(t => t.Id == planTask.Id);
+        gov.RecordReadOnlyWorkspaceBaseline(planTask.Id, $"plan:{planTask.Id}", repoDir, vcsKind, isolationMode);
+
+        // 篡改源码文件 + 新增未授权文件
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 999; }\n", Encoding.UTF8);
+        string rogueFile = Path.Combine(repoDir, "Src", "Rogue.cs");
+        await File.WriteAllTextAsync(rogueFile, "// unauthorized\n", Encoding.UTF8);
+
+        GovernanceGateException planEx = Assert.Throws<GovernanceGateException>(() =>
+            board.MarkPlanSubmitted(planTask.Id, "提交方案", "plan.md", "# Plan", ["Src/Feature.cs"]));
+        Assert.Equal("READ_ONLY_WORKSPACE_MUTATED", planEx.Code);
+        Assert.Contains("Src/Feature.cs", planEx.OutOfScopeFiles);
+        Assert.Contains("Src/Rogue.cs", planEx.OutOfScopeFiles);
+        Assert.Equal(Enum_TaskStatus.Planning, board.GetTaskDetail(planTask.Id)!.Task.Status);
+
+        // 还原源码文件（仅在工单存储空间保留 plan.md） -> 成功提交
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 1; }\n", Encoding.UTF8);
+        File.Delete(rogueFile);
+        TaskItem submittedPlan = board.MarkPlanSubmitted(planTask.Id, "干净提交方案", "plan.md", "# Clean Plan", ["Src/Feature.cs"]);
+        Assert.Equal(Enum_TaskStatus.PlanReady, submittedPlan.Status);
+
+        // 2) Workflow(read_only) 步骤：记录基线 -> 篡改源码后 AdvanceFromAgentAsync 返回 READ_ONLY_WORKSPACE_MUTATED；还原后顺利推进
+        SqliteWorkflowRunRepository wfRepo = new(taskRepo);
+        wfRepo.Initialize();
+        SummaryOnlyArbiterAdapter fakeAdapter = new("fake-ro");
+        HarnessAdapterRegistry registry = new([fakeAdapter]);
+        VcsCapabilities caps = (vcsKind switch
+        {
+            Enum_VcsKind.Svn => VcsCapabilities.SvnDefault,
+            Enum_VcsKind.Directory => VcsCapabilities.DirectoryDefault,
+            _ => VcsCapabilities.GitDefault
+        }).WithIsolationMode(isolationMode, "matrix");
+        StubReadOnlyVcsProvider vcsStub = new(caps);
+        SessionWakeHub wakeHub = new(notifier);
+        TaskExecutionCoordinator taskCoord = new(board, null, registry, wakeHub, NullLogger<TaskExecutionCoordinator>.Instance, vcsProvider: vcsStub, governanceService: gov);
+        ProcessRunner procRunner = new();
+        TaskDeliveryGateService gateService = new(board, vcsStub, gov, testQueueService: null, storageService: storage);
+        WorkflowWaitHub wfWaitHub = new();
+        AdapterPromptProfileResolver profileResolver = new(registry, board);
+        WorkflowCoordinator wfCoord = new(
+            board,
+            wfRepo,
+            vcsStub,
+            registry,
+            profileResolver,
+            gateService,
+            wfWaitHub,
+            procRunner,
+            Path.Combine(caseDir, "wf-global"),
+            NullLogger<WorkflowCoordinator>.Instance,
+            governanceService: gov,
+            storageService: storage);
+        wfCoord.AttachTaskCoordinator(taskCoord);
+
+        TaskItem wfTask = board.CreateTask(new CreateTaskRequest
+        {
+            Title = $"WF-{vcsKind}-{isolationMode}",
+            ExecutionMode = Enum_ExecutionMode.Workflow,
+            WorkflowId = "builtin:plan-review-implement",
+            AdapterName = "fake-ro",
+            PublishImmediately = true
+        });
+        TaskItem claimedWf = board.TryClaimNextQueuedTask(t => t.Id == wfTask.Id)!;
+        WorkflowTaskOperationResult started = await wfCoord.DispatchClaimedWorkflowTaskAsync(claimedWf, CancellationToken.None);
+        Assert.True(started.Succeeded, string.Join("; ", started.Diagnostics.Select(d => $"{d.Code}:{d.Message}")));
+        Assert.NotNull(started.Run);
+        AdapterLaunchRequest wfLaunch = Assert.Single(fakeAdapter.Launches);
+        Assert.Equal(Enum_ReadOnlyModeKind.InteractiveCli, wfLaunch.ReadOnlyModeKind);
+        Assert.Contains("agentboard wf advance", wfLaunch.Prompt);
+        Assert.DoesNotContain("board_workflow_run", wfLaunch.Prompt);
+
+        // 篡改源码文件 -> WorkflowCoordinator 拒绝推进
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 777; }\n", Encoding.UTF8);
+        WorkflowTaskOperationResult blockedAdvance = await wfCoord.AdvanceFromAgentAsync(
+            started.Run!.RunId,
+            new WorkflowAdvanceRequest
+            {
+                StepToken = started.Run.CurrentStepToken!,
+                Summary = "尝试篡改后推进"
+            },
+            CancellationToken.None);
+        Assert.False(blockedAdvance.Succeeded);
+        Assert.Contains(blockedAdvance.Diagnostics, d => d.Code == "READ_ONLY_WORKSPACE_MUTATED");
+
+        // 还原源码 -> 允许正常推进
+        await File.WriteAllTextAsync(sourceFile, "public class Feature { public int V => 1; }\n", Encoding.UTF8);
+        storage.WriteTextDocument(wfTask.Id, "plan.md", "# Workflow Plan\n", "plan");
+        WorkflowTaskOperationResult okAdvance = await wfCoord.AdvanceFromAgentAsync(
+            started.Run.RunId,
+            new WorkflowAdvanceRequest
+            {
+                StepToken = started.Run.CurrentStepToken!,
+                Summary = "干净只读推进",
+                ArtifactPath = "plan.md"
+            },
+            CancellationToken.None);
+        Assert.True(okAdvance.Succeeded, string.Join("; ", okAdvance.Diagnostics.Select(d => $"{d.Code}:{d.Message}")));
+    }
+
+    // 行为: AgentBoard/RemoteBridge载荷透传两级只读与角色信息、AdapterLaunchRequest向后兼容映射及ServerHostCommandResolver双轨wait命令
+    [Fact]
+    public async Task RemoteBridgePayload_LaunchRequestCompatibility_AndServerHostWaitCommand()
+    {
+        // 1) AdapterLaunchRequest 向后兼容映射
+        TaskItem t = new() { Id = 1, Title = "Compat" };
+        AdapterLaunchRequest legacyTrue = new() { Task = t, SessionTitle = "s", Prompt = "p", ExecutionMode = Enum_ExecutionMode.PlanOnly, ReadOnlyMode = true };
+        Assert.Equal(Enum_ReadOnlyModeKind.StrictNoNetwork, legacyTrue.ReadOnlyModeKind);
+        Assert.True(legacyTrue.ReadOnlyMode);
+
+        AdapterLaunchRequest explicitInteractive = new() { Task = t, SessionTitle = "s", Prompt = "p", ExecutionMode = Enum_ExecutionMode.PlanOnly, ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli };
+        Assert.True(explicitInteractive.ReadOnlyMode);
+        Assert.Equal(Enum_ReadOnlyModeKind.InteractiveCli, explicitInteractive.ReadOnlyModeKind);
+
+        // 2) 5 大 Harness SupportsPerSessionContextBinding 矩阵
+        Assert.True(HarnessPromptProfile.Antigravity.SupportsPerSessionContextBinding);
+        Assert.True(HarnessPromptProfile.Paseo.SupportsPerSessionContextBinding);
+        Assert.True(HarnessPromptProfile.ClaudeCode.SupportsPerSessionContextBinding);
+        Assert.True(HarnessPromptProfile.Codex.SupportsPerSessionContextBinding);
+        Assert.False(HarnessPromptProfile.RemoteBridge.SupportsPerSessionContextBinding);
+        Assert.False(HarnessPromptProfile.Generic.SupportsPerSessionContextBinding);
+
+        // 3) RemoteBridge 载荷包含 readOnlyModeKind / role / repositoryId / serverUrl
+        string? capturedBody = null;
+        using HttpClient httpClient = new(new StubHttpHandler(body => capturedBody = body));
+        RemoteBridgeHarnessAdapter bridge = new(
+            new RemoteBridgeRegistration
+            {
+                AdapterName = "dsh-test",
+                DisplayName = "DSH Test",
+                BaseUrl = "http://127.0.0.1:49876"
+            },
+            new StubHttpClientFactory(httpClient));
+        await bridge.LaunchSessionAsync(new AdapterLaunchRequest
+        {
+            Task = t,
+            SessionTitle = "[#1][Plan] DSH",
+            Prompt = "plan",
+            ExecutionMode = Enum_ExecutionMode.PlanOnly,
+            ReadOnlyModeKind = Enum_ReadOnlyModeKind.InteractiveCli,
+            RepositoryId = "repo-dsh",
+            ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
+            ServerUrl = "http://127.0.0.1:46321"
+        }, CancellationToken.None);
+
+        Assert.NotNull(capturedBody);
+        using JsonDocument bodyDoc = JsonDocument.Parse(capturedBody!);
+        Assert.True(bodyDoc.RootElement.GetProperty("readOnlyMode").GetBoolean());
+        Assert.Equal("InteractiveCli", bodyDoc.RootElement.GetProperty("readOnlyModeKind").GetString());
+        Assert.Equal("repo-dsh", bodyDoc.RootElement.GetProperty("repositoryId").GetString());
+        Assert.Equal("worker", bodyDoc.RootElement.GetProperty("role").GetString());
+        Assert.Equal("http://127.0.0.1:46321", bodyDoc.RootElement.GetProperty("serverUrl").GetString());
+
+        // 4) ServerHostCommandResolver 优先输出 agentboard wait ...，同时保留 preferCli:false 走 --wait-* 兼容格式
+        string cliTestWait = ServerHostCommandResolver.FormatWaitCommand("test", ["run-99"], "http://127.0.0.1:46321", "repo-1");
+        Assert.Equal("agentboard wait test run-99 --repo repo-1 --server http://127.0.0.1:46321", cliTestWait);
+
+        string cliWfWait = ServerHostCommandResolver.FormatWaitCommand("wf-step", ["wft_1", "exec_2"], "http://127.0.0.1:46321", "repo-1");
+        Assert.Equal("agentboard wait wf-step wft_1 exec_2 --repo repo-1 --server http://127.0.0.1:46321", cliWfWait);
+
+        string legacyTestWait = ServerHostCommandResolver.FormatWaitCommand("test", ["run-99"], "http://127.0.0.1:46321", "repo-1", preferCli: false);
+        Assert.Contains("--wait-test run-99", legacyTestWait);
+        Assert.Contains("--repo-id repo-1", legacyTestWait);
+    }
+
+    private string CreateLightweightCaptureScript(string name, string captureFile)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            string path = Path.Combine(_tempRoot, $"{name}.cmd");
+            string content =
+                "@echo off\r\n" +
+                $"echo ROLE=%AGENTBOARD_ROLE%>\"{captureFile}\"\r\n" +
+                $"echo PROFILE=%AGENTBOARD_TOOL_PROFILE%>>\"{captureFile}\"\r\n" +
+                $"echo SID=%AGENTBOARD_SESSION_ID%>>\"{captureFile}\"\r\n" +
+                $"echo URL=%AGENTBOARD_SERVER_URL%>>\"{captureFile}\"\r\n" +
+                $"echo ARGS=%*>>\"{captureFile}\"\r\n" +
+                $"findstr \"^\" >>\"{captureFile}\"\r\n" +
+                $"echo END_CAPTURE>>\"{captureFile}\"\r\n" +
+                "exit /b 0\r\n";
+            File.WriteAllText(path, content, Encoding.ASCII);
+            return path;
+        }
+        else
+        {
+            string path = Path.Combine(_tempRoot, $"{name}.sh");
+            string content =
+                "#!/bin/sh\n" +
+                $"printf 'ROLE=%s\\nPROFILE=%s\\nSID=%s\\nURL=%s\\nARGS=%s\\n' \"$AGENTBOARD_ROLE\" \"$AGENTBOARD_TOOL_PROFILE\" \"$AGENTBOARD_SESSION_ID\" \"$AGENTBOARD_SERVER_URL\" \"$*\" > \"{captureFile}\"\n" +
+                $"cat >> \"{captureFile}\"\n" +
+                $"printf '\\nEND_CAPTURE\\n' >> \"{captureFile}\"\n" +
+                "exit 0\n";
+            File.WriteAllText(path, content, new UTF8Encoding(false));
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return path;
+        }
+    }
+
+    private static async Task<string> WaitForFileTextAsync(string filePath, TimeSpan timeout)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (File.Exists(filePath))
+            {
+                try
+                {
+                    string text = await File.ReadAllTextAsync(filePath, Encoding.UTF8);
+                    if (!string.IsNullOrWhiteSpace(text) && text.Contains("END_CAPTURE", StringComparison.Ordinal))
+                    {
+                        return text;
+                    }
+                }
+                catch
+                {
+                    // 等待子进程释放写入句柄
+                }
+            }
+
+            await Task.Delay(30);
+        }
+
+        throw new TimeoutException($"等待捕获文件超时：{filePath}");
+    }
+
+    private sealed class CapturingPaseoRunner : IPaseoCliRunner
+    {
+        private readonly Queue<PaseoCliResult> _queue = new();
+        public List<IReadOnlyList<string>> Invocations { get; } = [];
+        public bool IsCliInstalled => true;
+        public bool SupportsDirectMultiLineArgs => true;
+        public string? ResolvedCliPath => "paseo";
+
+        public void Enqueue(PaseoCliResult result) => _queue.Enqueue(result);
+
+        public Task<PaseoCliResult> RunAsync(IReadOnlyList<string> arguments, string? workingDirectory, CancellationToken cancellationToken)
+        {
+            Invocations.Add(arguments.ToList());
+            return Task.FromResult(_queue.Count > 0 ? _queue.Dequeue() : new PaseoCliResult(0, "{}", string.Empty));
+        }
+    }
+
+    private sealed class SummaryOnlyArbiterAdapter(string name) : IHarnessAdapter
+    {
+        public string Name { get; } = name;
+        public bool IsAvailable => true;
+        public string StatusSummary => "ready";
+        public string SummaryToReturn { get; set; } = string.Empty;
+        public List<AdapterLaunchRequest> Launches { get; } = [];
+        public HarnessCapabilities Capabilities { get; } = new()
+        {
+            DisplayName = name,
+            PromptProfile = HarnessPromptProfile.Codex
+        };
+
+        public IReadOnlyList<AdapterModelOption> GetBuiltInModels() => [];
+
+        public Task<AdapterLaunchResult> LaunchSessionAsync(AdapterLaunchRequest request, CancellationToken cancellationToken)
+        {
+            Launches.Add(request);
+            return Task.FromResult(new AdapterLaunchResult
+            {
+                SessionId = $"{Name}-sess-{Launches.Count}",
+                SessionTitle = request.SessionTitle
+            });
+        }
+
+        public Task<AdapterSessionStatus> GetSessionStatusAsync(string sessionId, CancellationToken cancellationToken)
+            => Task.FromResult(new AdapterSessionStatus
+            {
+                RunState = Enum_SessionRunState.Exited,
+                Summary = SummaryToReturn
+            });
+
+        public Task<bool> SendPromptToSessionAsync(string sessionId, string prompt, CancellationToken cancellationToken)
+            => Task.FromResult(false);
+
+        public Task<bool> CancelSessionAsync(string sessionId, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+
+        public Task<bool> ArchiveSessionAsync(string sessionId, bool archived, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+
+        public Task<bool> MarkSessionMergedAsync(string sessionId, long taskId, string? currentTitle, string mergedCommitHash, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+
+        public string BuildSessionOpenHint(string sessionId) => sessionId;
+    }
+
+    private sealed class StubReadOnlyVcsProvider(VcsCapabilities caps) : IVcsWorkspaceProvider
+    {
+        public VcsCapabilities Capabilities { get; } = caps;
+
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken)
+            => Task.FromResult<string?>("base-0001");
+
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken)
+            => throw new NotSupportedException("ReadOnly step must not allocate isolated workspace");
+
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlySet<string>?>(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken)
+            => Task.FromResult(new VcsCandidateSnapshot { BaselineId = "base-0001", Fingerprint = "fp-base", IsClean = true });
+
+        public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken)
+            => Task.FromResult<byte[]?>(null);
+
+        public Task<VcsApplyResult> ApplyToBaselineAsync(
+            TaskItem task,
+            VcsCandidateSnapshot? expectedSubmittedCandidate,
+            Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard,
+            CancellationToken cancellationToken)
+            => Task.FromResult(new VcsApplyResult { Succeeded = true, DeliveredRef = "base-0001" });
+
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken)
+            => Task.FromResult(false);
+    }
+
+    private sealed class StubHttpClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
+    }
+
+    private sealed class StubHttpHandler(Action<string> onBody) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string body = request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            onBody(body);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"sessionId":"dsh-sess-1"}""", Encoding.UTF8, "application/json")
+            };
+        }
+    }
+}

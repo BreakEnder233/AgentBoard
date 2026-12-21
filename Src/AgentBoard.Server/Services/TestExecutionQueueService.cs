@@ -702,7 +702,7 @@ public sealed class TestExecutionQueueService : ITestSlotCoordinator, ITestFailu
             IsAllowed: false,
             HeadTreeHash: treeHash,
             RecommendedPreset: recommendedPreset,
-            BlockReason: $"提交前校验未通过：当前提交（tree {treeHash[..Math.Min(12, treeHash.Length)]}）尚未通过任何托管测试预设。请先调用 board_run_tests(taskId={task.Id}, verifyPreset=\"{recommendedPreset}\")（或默认预设）验证并修复受影响的旧测试后再提交。");
+            BlockReason: $"提交前校验未通过：当前提交（tree {treeHash[..Math.Min(12, treeHash.Length)]}）尚未通过任何托管测试预设。请先执行 `agentboard test run {task.Id} --preset \"{recommendedPreset}\" --wait`（或默认预设）验证并修复受影响的旧测试后再提交。");
     }
 
     public void RecordExternalVerifyStepResult(long taskId, TestRunStepResult stepResult)

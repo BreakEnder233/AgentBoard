@@ -643,6 +643,27 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 ?? currentExecSnapshot.Model
                 ?? detail.Task.Model;
 
+            // 6-VCS InteractiveCli 只读步骤零篡改强校验：严禁在 read_only 步骤改动源码树。
+            if (currentStep.Workspace == WorkflowWorkspaceMode.ReadOnly && _governanceService is not null)
+            {
+                string roScopeKey = $"wf:{initialRun.RunId}:{initialRun.CurrentExecutionId}";
+                ReadOnlyWorkspaceVerificationResult roCheck = _governanceService.VerifyReadOnlyWorkspaceUntampered(
+                    taskId,
+                    roScopeKey,
+                    throwOnViolation: false);
+                if (!roCheck.Passed)
+                {
+                    return BuildOperationFailure(
+                        initialRun,
+                        graph,
+                        "READ_ONLY_WORKSPACE_MUTATED",
+                        roCheck.ViolationMessage ?? $"只读工作流步骤 '{currentStep.Id}' 检测到源码树发生未授权篡改，已拒绝推进。",
+                        currentStep.Id);
+                }
+
+                _governanceService.ClearReadOnlyWorkspaceBaseline(roScopeKey);
+            }
+
             // 若当前 agent 步骤配置了退出门禁（exitConditions），在执行 governanceBridge 与状态机推进前先做确定性拦截。
             if (currentStep.Kind == WorkflowStepKind.Agent && currentStep.ExitConditions is { Checks.Count: > 0 } exitConds)
             {
@@ -2009,7 +2030,17 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 _ => !string.IsNullOrWhiteSpace(worktreePath) ? worktreePath : _boardService.Config.RepositoryRoot
             };
 
-            string stepActionFooter = BuildStepAdvanceInstruction(run, step);
+            if (step.Workspace == WorkflowWorkspaceMode.ReadOnly)
+            {
+                _governanceService?.RecordReadOnlyWorkspaceBaseline(
+                    task.Id,
+                    $"wf:{run.RunId}:{exec.ExecutionId}",
+                    effectiveWorkingDir,
+                    _vcsProvider.Capabilities.VcsKind,
+                    _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
+            }
+
+            string stepActionFooter = BuildStepAdvanceInstruction(run, step, promptProfile);
             string stepBodyPrompt = string.IsNullOrWhiteSpace(resumeContextFooter)
                 ? $"{composed.FullPrompt}\n\n{stepActionFooter}"
                 : $"{composed.FullPrompt}\n\n## 休眠断点续跑摘要\n{resumeContextFooter}\n\n{stepActionFooter}";
@@ -2158,7 +2189,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
                 RepositoryId = _boardService.Config.RepositoryId,
                 WorktreePath = effectiveWorkingDir,
                 ModelOverride = targetModelOverride,
-                ReadOnlyMode = step.Workspace == WorkflowWorkspaceMode.ReadOnly,
+                ReadOnlyModeKind = step.Workspace == WorkflowWorkspaceMode.ReadOnly
+                    ? Enum_ReadOnlyModeKind.InteractiveCli
+                    : Enum_ReadOnlyModeKind.None,
                 PromptTempDirectory = detail.StorageDirPath,
                 Tags = [AdapterConsts.TAG_AGENT_BOARD, $"task-{task.Id}", "workflow", $"wf-step-{step.LocalStepId}"]
             };
@@ -4508,22 +4541,26 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
         };
     }
 
-    private string BuildStepAdvanceInstruction(WorkflowRunRecord run, CompiledWorkflowStep step)
+    private string BuildStepAdvanceInstruction(
+        WorkflowRunRecord run,
+        CompiledWorkflowStep step,
+        HarnessPromptProfile? promptProfile = null)
     {
-        string repoArg = string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
+        HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
+        string repoFlag = profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId)
             ? string.Empty
-            : $", repoId=\"{_boardService.Config.RepositoryId}\"";
+            : $" --repo {_boardService.Config.RepositoryId}";
         StringBuilder sb = new();
         sb.AppendLine("### 步骤完成回传约定");
         if (step.Kind == WorkflowStepKind.Decision)
         {
             sb.AppendLine(
-                $"完成决策后请调用 `board_workflow_run(action=\"advance\", runId=\"{run.RunId}\", stepToken=\"{run.CurrentStepToken}\", branchName=\"<所选分支>\", summary=\"决策摘要\"{repoArg})`。");
+                $"完成决策后请执行 `agentboard wf advance {run.RunId} --token \"{run.CurrentStepToken}\" --branch \"<所选分支>\" -m \"决策摘要\"{repoFlag}`。");
         }
         else
         {
             sb.AppendLine(
-                $"完成本步骤后请调用 `board_workflow_run(action=\"advance\", runId=\"{run.RunId}\", stepToken=\"{run.CurrentStepToken}\", summary=\"本步产出摘要\"{repoArg})`（如产出关键文档或审查报告，请附带 `artifactPath` / `verdict`）。");
+                $"完成本步骤后请执行 `agentboard wf advance {run.RunId} --token \"{run.CurrentStepToken}\" -m \"本步产出摘要\"{repoFlag}`（如产出关键文档或审查报告，请附带 `--artifact` / `--verdict`）。");
         }
 
         return sb.ToString().TrimEnd();
@@ -4910,23 +4947,9 @@ public sealed class WorkflowCoordinator : IWorkflowMergeObserver, IDisposable
 
     public static string BuildWaitWorkflowStepCommand(string runId, string executionId, string? repoId = null)
     {
-        string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
-            ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        List<string> args =
-        [
-            "--wait-workflow-step",
-            runId,
-            "--execution-id",
-            executionId,
-            "--server-url",
-            serverUrl
-        ];
-        if (!string.IsNullOrWhiteSpace(repoId))
-        {
-            args.Add("--repo-id");
-            args.Add(repoId);
-        }
-
-        return ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. args]);
+        return ServerHostCommandResolver.FormatWaitCommand(
+            "wf-step",
+            [runId, executionId],
+            repoId: repoId);
     }
 }

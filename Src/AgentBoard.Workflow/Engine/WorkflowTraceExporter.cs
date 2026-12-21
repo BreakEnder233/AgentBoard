@@ -586,7 +586,7 @@ public static class WorkflowTraceExporter
             hints.Add($"共采集 {artifacts.Count} 项产物，可用于定义工作流 steps[].outputs 与 check.artifactPath。");
         }
 
-        hints.Add("沉淀流程标准闭环：编写 YAML → board_manage_workflows(validate) → preview_graph → save(scope=\"global\"|\"repo\"|\"task_worktree\")。");
+        hints.Add("沉淀流程标准闭环：编写 YAML → `agentboard wf validate` → `agentboard wf preview` → `agentboard wf save --scope global|repo|task_worktree`。");
         return hints;
     }
 

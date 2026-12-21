@@ -1,3 +1,4 @@
+using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
 using AgentBoard.Core.Models;
 
@@ -13,8 +14,13 @@ public sealed class CliHarnessProfile
     public IReadOnlyList<string> StdinResumeArgumentTemplates { get; init; } = [];
     public string? ModelArgumentFlag { get; init; }
     public int ModelFlagInsertIndex { get; init; }
+    public IReadOnlyList<string> WriteModeExtraArguments { get; init; } = [];
+    public int WriteModeFlagInsertIndex { get; init; }
+    public IReadOnlyList<string> StrictReadOnlyExtraArguments { get; init; } = [];
+    public IReadOnlyList<string> InteractiveReadOnlyExtraArguments { get; init; } = [];
     public IReadOnlyList<string> ReadOnlyExtraArguments { get; init; } = [];
     public int ReadOnlyFlagInsertIndex { get; init; }
+    public bool PrependInteractiveReadOnlyPromptNotice { get; init; }
     public IReadOnlyDictionary<string, string>? ModelAliasMap { get; init; }
     public IReadOnlyList<AdapterModelOption> BuiltInModels { get; init; } = [];
     public Func<CancellationToken, Task<IReadOnlyList<AdapterModelOption>>>? DynamicModelDiscoverer { get; init; }
@@ -33,4 +39,77 @@ public sealed class CliHarnessProfile
     public bool SupportsSessionResume =>
         (UseGuidSessionId || CaptureNativeSessionIdFromOutput) &&
         (ResumeArgumentTemplates.Count > 0 || StdinResumeArgumentTemplates.Count > 0);
+
+    public static CliHarnessProfile CreateClaudeCodeProfile(
+        string? sessionIdStorePath = null,
+        string executable = "claude") => new()
+    {
+        Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
+        Executable = executable,
+        ArgumentTemplates = ["--session-id", "{sessionId}", "-p", "{prompt}"],
+        ResumeArgumentTemplates = ["--resume", "{sessionId}", "-p", "{prompt}"],
+        StdinArgumentTemplates = ["--session-id", "{sessionId}", "-p"],
+        StdinResumeArgumentTemplates = ["--resume", "{sessionId}", "-p"],
+        ModelArgumentFlag = "--model",
+        ModelFlagInsertIndex = 0,
+        WriteModeExtraArguments = ["--allowedTools", "Bash(agentboard *)"],
+        WriteModeFlagInsertIndex = 0,
+        StrictReadOnlyExtraArguments =
+        [
+            "--permission-mode", "dontAsk",
+            "--disallowedTools", "Edit", "Write", "NotebookEdit",
+            "--allowedTools", "Read", "Glob", "Grep", "LS",
+            "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)"
+        ],
+        InteractiveReadOnlyExtraArguments =
+        [
+            "--permission-mode", "dontAsk",
+            "--disallowedTools", "Edit", "Write", "NotebookEdit",
+            "--allowedTools", "Read", "Glob", "Grep", "LS",
+            "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
+            "Bash(agentboard *)"
+        ],
+        ReadOnlyExtraArguments =
+        [
+            "--permission-mode", "dontAsk",
+            "--disallowedTools", "Edit", "Write", "NotebookEdit",
+            "--allowedTools", "Read", "Glob", "Grep", "LS",
+            "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)"
+        ],
+        ReadOnlyFlagInsertIndex = 0,
+        ModelAliasMap = CliModelDiscovery.BuildClaudeCodeAliasMap(),
+        BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
+        DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverClaudeCodeModelsAsync(cancellationToken: ct),
+        UseGuidSessionId = true,
+        SessionIdStorePath = sessionIdStorePath,
+        OpenHintTemplate = "claude --resume {sessionId}",
+        PromptProfile = HarnessPromptProfile.ClaudeCode
+    };
+
+    public static CliHarnessProfile CreateCodexProfile(
+        string? sessionIdStorePath = null,
+        string executable = "codex") => new()
+    {
+        Name = AdapterConsts.ADAPTER_CODEX,
+        Executable = executable,
+        ArgumentTemplates = ["exec", "--json", "{prompt}"],
+        ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
+        StdinArgumentTemplates = ["exec", "--json", "-"],
+        StdinResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "-"],
+        ModelArgumentFlag = "-m",
+        ModelFlagInsertIndex = 1,
+        WriteModeExtraArguments = ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"],
+        WriteModeFlagInsertIndex = 1,
+        StrictReadOnlyExtraArguments = ["-s", "read-only"],
+        InteractiveReadOnlyExtraArguments = ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"],
+        ReadOnlyExtraArguments = ["-s", "read-only"],
+        ReadOnlyFlagInsertIndex = 1,
+        PrependInteractiveReadOnlyPromptNotice = true,
+        BuiltInModels = CliModelDiscovery.BuildCodexBuiltInModels(),
+        DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverCodexModelsAsync(cancellationToken: ct),
+        CaptureNativeSessionIdFromOutput = true,
+        SessionIdStorePath = sessionIdStorePath,
+        OpenHintTemplate = "codex resume {sessionId}",
+        PromptProfile = HarnessPromptProfile.Codex
+    };
 }

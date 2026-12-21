@@ -8,6 +8,9 @@ using System.Text.RegularExpressions;
 using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Configuration;
+using AgentBoard.Core.Constants;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Cli;
@@ -36,7 +39,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     private readonly CliHarnessProfile _profile;
     private readonly ConcurrentDictionary<string, Process> _runningProcesses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionWorkingDirs = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (long TaskId, string? RepositoryId, string? ToolProfile)> _sessionMcpBindings = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl)> _sessionMcpBindings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, AdapterSessionUsage> _sessionUsage = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _sessionLastOutput = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _stdoutDrainTasks = new(StringComparer.Ordinal);
@@ -214,11 +217,17 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 : (!string.IsNullOrWhiteSpace(_fallbackWorkingDir) ? _fallbackWorkingDir : Directory.GetCurrentDirectory()));
 
         string? resolvedModel = ResolveLaunchModel(request.EffectiveModel);
-        IReadOnlyList<string> effectiveDirectTemplates = BuildEffectiveLaunchTemplates(_profile.ArgumentTemplates, resolvedModel, request.ReadOnlyMode);
-        IReadOnlyList<string> effectiveStdinTemplates = BuildEffectiveLaunchTemplates(_profile.StdinArgumentTemplates, resolvedModel, request.ReadOnlyMode);
+        Enum_ReadOnlyModeKind readOnlyModeKind = request.ReadOnlyModeKind;
+        string effectivePrompt = readOnlyModeKind == Enum_ReadOnlyModeKind.InteractiveCli &&
+            _profile.PrependInteractiveReadOnlyPromptNotice &&
+            !request.Prompt.StartsWith("[只读", StringComparison.Ordinal)
+            ? $"[只读模式（InteractiveCli）] 严禁修改、新建或删除代码仓库内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}"
+            : request.Prompt;
+        IReadOnlyList<string> effectiveDirectTemplates = BuildEffectiveLaunchTemplates(_profile.ArgumentTemplates, resolvedModel, readOnlyModeKind);
+        IReadOnlyList<string> effectiveStdinTemplates = BuildEffectiveLaunchTemplates(_profile.StdinArgumentTemplates, resolvedModel, readOnlyModeKind);
 
         bool useStdin = ShouldUseStdin(
-            request.Prompt,
+            effectivePrompt,
             effectiveDirectTemplates,
             effectiveStdinTemplates,
             resolvedExe,
@@ -237,11 +246,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        ApplyAgentBoardMcpEnvironment(startInfo, request.Task.Id, request.RepositoryId, request.ToolProfile);
+        ApplyAgentBoardEnvironment(startInfo, request.Task.Id, request.RepositoryId, request.ToolProfile, sessionId, request.ServerUrl);
 
         foreach (string template in templates)
         {
-            startInfo.ArgumentList.Add(ExpandTemplate(template, request.Prompt, resolvedModel, workingDir, sessionId));
+            startInfo.ArgumentList.Add(ExpandTemplate(template, effectivePrompt, resolvedModel, workingDir, sessionId));
         }
 
         Process process = new() { StartInfo = startInfo, EnableRaisingEvents = false };
@@ -249,16 +258,17 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         (int? startedPid, DateTimeOffset? processStartTimeUtc) = TryCaptureProcessIdentity(process);
         _runningProcesses[sessionId] = process;
         _sessionWorkingDirs[sessionId] = workingDir;
-        _sessionMcpBindings[sessionId] = (request.Task.Id, request.RepositoryId, request.ToolProfile);
+        _sessionMcpBindings[sessionId] = (request.Task.Id, request.RepositoryId, request.ToolProfile, request.ServerUrl);
         RecordSessionLaunchMetadata(
             sessionId,
             nativeSessionId: _profile.CaptureNativeSessionIdFromOutput ? null : sessionId,
             workingDir,
             resolvedModel,
-            request.ReadOnlyMode,
+            readOnlyModeKind,
             request.Task.Id,
             request.RepositoryId,
             request.ToolProfile,
+            request.ServerUrl,
             startedPid,
             processStartTimeUtc);
 
@@ -282,7 +292,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         {
             try
             {
-                await WriteUtf8PromptToStdinAsync(process, request.Prompt, cancellationToken).ConfigureAwait(false);
+                await WriteUtf8PromptToStdinAsync(process, effectivePrompt, cancellationToken).ConfigureAwait(false);
             }
             catch
             {
@@ -332,16 +342,16 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         TryFindSessionEntry(trimmedId, effectiveResumeSessionId, out string entryKey, out PersistedNativeSessionEntry? persistedEntry);
         string workingDir = ResolveResumeWorkingDirectory(trimmedId, persistedEntry);
         string? resolvedModel = persistedEntry?.ResolvedModel;
-        bool readOnlyMode = persistedEntry?.ReadOnlyMode ?? false;
+        Enum_ReadOnlyModeKind readOnlyModeKind = persistedEntry?.EffectiveReadOnlyModeKind ?? Enum_ReadOnlyModeKind.None;
 
         IReadOnlyList<string> effectiveDirectResumeTemplates = BuildEffectiveLaunchTemplates(
             _profile.ResumeArgumentTemplates,
             resolvedModel,
-            readOnlyMode);
+            readOnlyModeKind);
         IReadOnlyList<string> effectiveStdinResumeTemplates = BuildEffectiveLaunchTemplates(
             _profile.StdinResumeArgumentTemplates,
             resolvedModel,
-            readOnlyMode);
+            readOnlyModeKind);
 
         bool useStdin = ShouldUseStdin(
             prompt,
@@ -367,21 +377,24 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            if (_sessionMcpBindings.TryGetValue(trimmedId, out (long TaskId, string? RepositoryId, string? ToolProfile) binding))
+            if (_sessionMcpBindings.TryGetValue(trimmedId, out (long TaskId, string? RepositoryId, string? ToolProfile, string? ServerUrl) binding))
             {
-                ApplyAgentBoardMcpEnvironment(startInfo, binding.TaskId, binding.RepositoryId, binding.ToolProfile);
+                ApplyAgentBoardEnvironment(startInfo, binding.TaskId, binding.RepositoryId, binding.ToolProfile, trimmedId, binding.ServerUrl);
             }
             else if (persistedEntry?.TaskId is long persistedTaskId)
             {
-                _sessionMcpBindings[trimmedId] = (persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile);
-                ApplyAgentBoardMcpEnvironment(startInfo, persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile);
+                _sessionMcpBindings[trimmedId] = (persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, persistedEntry.ServerUrl);
+                ApplyAgentBoardEnvironment(startInfo, persistedTaskId, persistedEntry.RepositoryId, persistedEntry.ToolProfile, trimmedId, persistedEntry.ServerUrl);
             }
             else
             {
                 // 防止服务端重启后未命中内存与持久化绑定表时继承宿主进程残留的 AGENTBOARD_* 环境变量导致跨仓串台。
                 startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_TASK_ID);
                 startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_REPO_ID);
+                startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_ROLE);
                 startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE);
+                startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_SESSION_ID);
+                PrependAgentBoardBinToPath(startInfo);
             }
 
             foreach (string template in templates)
@@ -843,10 +856,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         string? nativeSessionId,
         string workingDir,
         string? resolvedModel,
-        bool readOnlyMode,
+        Enum_ReadOnlyModeKind readOnlyModeKind,
         long taskId,
         string? repositoryId,
         string? toolProfile,
+        string? serverUrl,
         int? pid,
         DateTimeOffset? processStartTimeUtc)
     {
@@ -869,10 +883,12 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             }
 
             entry.ResolvedModel = NormalizeOptionalString(resolvedModel);
-            entry.ReadOnlyMode = readOnlyMode;
+            entry.ReadOnlyMode = readOnlyModeKind != Enum_ReadOnlyModeKind.None;
+            entry.ReadOnlyModeKind = readOnlyModeKind;
             entry.TaskId = taskId;
             entry.RepositoryId = NormalizeOptionalString(repositoryId);
             entry.ToolProfile = NormalizeOptionalString(toolProfile);
+            entry.ServerUrl = NormalizeOptionalString(serverUrl);
             entry.Pid = pid;
             entry.ProcessStartTimeUtc = processStartTimeUtc;
             entry.UpdatedAtUtc = DateTimeOffset.UtcNow;
@@ -1036,9 +1052,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         WorkingDirectory = source.WorkingDirectory,
         ResolvedModel = source.ResolvedModel,
         ReadOnlyMode = source.ReadOnlyMode,
+        ReadOnlyModeKind = source.ReadOnlyModeKind,
         TaskId = source.TaskId,
         RepositoryId = source.RepositoryId,
         ToolProfile = source.ToolProfile,
+        ServerUrl = source.ServerUrl,
         Pid = source.Pid,
         ProcessStartTimeUtc = source.ProcessStartTimeUtc,
         UpdatedAtUtc = source.UpdatedAtUtc
@@ -1120,12 +1138,14 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     string? normalizedModel = NormalizeOptionalString(entry.ResolvedModel);
                     string? normalizedRepoId = NormalizeOptionalString(entry.RepositoryId);
                     string? normalizedToolProfile = NormalizeOptionalString(entry.ToolProfile);
+                    string? normalizedServerUrl = NormalizeOptionalString(entry.ServerUrl);
                     int? normalizedPid = entry.Pid is > 0 ? entry.Pid : null;
+                    Enum_ReadOnlyModeKind effectiveReadOnlyKind = entry.EffectiveReadOnlyModeKind;
 
                     if (string.IsNullOrEmpty(normalizedNative) &&
                         normalizedWorkingDir is null &&
                         normalizedModel is null &&
-                        !entry.ReadOnlyMode &&
+                        effectiveReadOnlyKind == Enum_ReadOnlyModeKind.None &&
                         !entry.TaskId.HasValue &&
                         normalizedPid is null)
                     {
@@ -1138,10 +1158,12 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                         NativeSessionId = normalizedNative,
                         WorkingDirectory = normalizedWorkingDir,
                         ResolvedModel = normalizedModel,
-                        ReadOnlyMode = entry.ReadOnlyMode,
+                        ReadOnlyMode = effectiveReadOnlyKind != Enum_ReadOnlyModeKind.None,
+                        ReadOnlyModeKind = effectiveReadOnlyKind,
                         TaskId = entry.TaskId,
                         RepositoryId = normalizedRepoId,
                         ToolProfile = normalizedToolProfile,
+                        ServerUrl = normalizedServerUrl,
                         Pid = normalizedPid,
                         ProcessStartTimeUtc = normalizedPid.HasValue ? entry.ProcessStartTimeUtc : null,
                         UpdatedAtUtc = entry.UpdatedAtUtc == default ? DateTimeOffset.UtcNow : entry.UpdatedAtUtc
@@ -1152,7 +1174,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                     }
                     if (entry.TaskId is long persistedTaskId)
                     {
-                        _sessionMcpBindings.TryAdd(normalizedKey, (persistedTaskId, normalizedRepoId, normalizedToolProfile));
+                        _sessionMcpBindings.TryAdd(normalizedKey, (persistedTaskId, normalizedRepoId, normalizedToolProfile, normalizedServerUrl));
                     }
                 }
 
@@ -1435,12 +1457,18 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         public string? WorkingDirectory { get; set; }
         public string? ResolvedModel { get; set; }
         public bool ReadOnlyMode { get; set; }
+        public Enum_ReadOnlyModeKind? ReadOnlyModeKind { get; set; }
         public long? TaskId { get; set; }
         public string? RepositoryId { get; set; }
         public string? ToolProfile { get; set; }
+        public string? ServerUrl { get; set; }
         public int? Pid { get; set; }
         public DateTimeOffset? ProcessStartTimeUtc { get; set; }
         public DateTimeOffset UpdatedAtUtc { get; set; }
+
+        [JsonIgnore]
+        public Enum_ReadOnlyModeKind EffectiveReadOnlyModeKind =>
+            ReadOnlyModeKind ?? (ReadOnlyMode ? Enum_ReadOnlyModeKind.StrictNoNetwork : Enum_ReadOnlyModeKind.None);
     }
 
     private sealed class PersistedNativeSessionStore
@@ -1599,10 +1627,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         return trimmed;
     }
 
-    private IReadOnlyList<string> BuildEffectiveLaunchTemplates(
+    internal IReadOnlyList<string> BuildEffectiveLaunchTemplates(
         IReadOnlyList<string> baseTemplates,
         string? resolvedModel,
-        bool readOnlyMode)
+        Enum_ReadOnlyModeKind readOnlyModeKind)
     {
         if (baseTemplates.Count == 0)
         {
@@ -1610,10 +1638,28 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         List<string> result = [.. BuildTemplatesWithModelFlag(baseTemplates, resolvedModel)];
-        if (readOnlyMode && _profile.ReadOnlyExtraArguments.Count > 0)
+        if (readOnlyModeKind == Enum_ReadOnlyModeKind.None)
+        {
+            if (_profile.WriteModeExtraArguments.Count > 0)
+            {
+                int insertIndex = Math.Clamp(_profile.WriteModeFlagInsertIndex, 0, result.Count);
+                result.InsertRange(insertIndex, _profile.WriteModeExtraArguments);
+            }
+
+            return result;
+        }
+
+        IReadOnlyList<string> roArgs = readOnlyModeKind switch
+        {
+            Enum_ReadOnlyModeKind.InteractiveCli when _profile.InteractiveReadOnlyExtraArguments.Count > 0 => _profile.InteractiveReadOnlyExtraArguments,
+            Enum_ReadOnlyModeKind.StrictNoNetwork when _profile.StrictReadOnlyExtraArguments.Count > 0 => _profile.StrictReadOnlyExtraArguments,
+            _ => _profile.ReadOnlyExtraArguments
+        };
+
+        if (roArgs.Count > 0)
         {
             int insertIndex = Math.Clamp(_profile.ReadOnlyFlagInsertIndex, 0, result.Count);
-            result.InsertRange(insertIndex, _profile.ReadOnlyExtraArguments);
+            result.InsertRange(insertIndex, roArgs);
         }
 
         return result;
@@ -1671,11 +1717,13 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
     }
 
-    private static void ApplyAgentBoardMcpEnvironment(
+    internal static void ApplyAgentBoardEnvironment(
         ProcessStartInfo startInfo,
         long taskId,
         string? repositoryId,
-        string? toolProfile)
+        string? toolProfile,
+        string? sessionId = null,
+        string? serverUrl = null)
     {
         startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_TASK_ID] = taskId.ToString(CultureInfo.InvariantCulture);
 
@@ -1690,12 +1738,78 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
         if (!string.IsNullOrWhiteSpace(toolProfile))
         {
-            startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE] = toolProfile.Trim();
+            string normalizedRole = toolProfile.Trim();
+            startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE] = normalizedRole;
+            startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_ROLE] = normalizedRole;
         }
         else
         {
             startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE);
+            startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_ROLE);
         }
+
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_SESSION_ID] = sessionId.Trim();
+        }
+        else
+        {
+            startInfo.Environment.Remove(AdapterConsts.ENV_AGENTBOARD_SESSION_ID);
+        }
+
+        string effectiveServerUrl = ResolveAgentBoardServerUrl(serverUrl);
+        startInfo.Environment[AdapterConsts.ENV_AGENTBOARD_SERVER_URL] = effectiveServerUrl;
+
+        PrependAgentBoardBinToPath(startInfo);
+    }
+
+    internal static string ResolveAgentBoardServerUrl(string? explicitServerUrl = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitServerUrl))
+        {
+            return explicitServerUrl.Trim().TrimEnd('/');
+        }
+
+        string? envUrl = Environment.GetEnvironmentVariable(AdapterConsts.ENV_AGENTBOARD_SERVER_URL);
+        if (!string.IsNullOrWhiteSpace(envUrl))
+        {
+            return envUrl.Trim().TrimEnd('/');
+        }
+
+        return $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
+    }
+
+    internal static void PrependAgentBoardBinToPath(ProcessStartInfo startInfo, string? userHomeOverride = null)
+    {
+        string userHome = UserBoardConfigStore.ResolveUserHomeDirectory(userHomeOverride);
+        string binDir = Path.Combine(userHome, "bin");
+        string pathKey = "PATH";
+        string? existingPath = null;
+
+        foreach (string key in startInfo.Environment.Keys)
+        {
+            if (string.Equals(key, "PATH", StringComparison.OrdinalIgnoreCase))
+            {
+                pathKey = key;
+                existingPath = startInfo.Environment[key];
+                break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(existingPath))
+        {
+            startInfo.Environment[pathKey] = binDir;
+            return;
+        }
+
+        StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string[] segments = existingPath.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length > 0 && string.Equals(segments[0].Trim(), binDir, cmp))
+        {
+            return;
+        }
+
+        startInfo.Environment[pathKey] = $"{binDir}{Path.PathSeparator}{existingPath}";
     }
 
     private static void TryKillProcess(Process process)

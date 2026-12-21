@@ -183,7 +183,7 @@ public sealed class TestExecutionQueueTests : IDisposable
 
         using JsonDocument runResp = await CallToolAsync(mcp, "board_run_tests", new { taskId = task.Id, verifyPreset = "default" });
         string runId = runResp.RootElement.GetProperty("runId").GetString()!;
-        Assert.Contains($"--wait-test {runId}", runResp.RootElement.GetProperty("waitTestCommand").GetString());
+        Assert.Contains($"agentboard wait test {runId}", runResp.RootElement.GetProperty("waitTestCommand").GetString());
 
         TestRunRecord? completed = await _testQueue.WaitForCompletionAsync(runId, CancellationToken.None);
         Assert.NotNull(completed);

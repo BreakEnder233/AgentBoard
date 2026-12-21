@@ -118,7 +118,7 @@ public static class TaskPromptBuilder
 
         if (!task.ParentTaskId.HasValue)
         {
-            AppendCollaborationInstructions(sb, task, profile);
+            AppendCollaborationInstructions(sb, task, config, profile);
         }
 
         return sb.ToString();
@@ -222,8 +222,9 @@ public static class TaskPromptBuilder
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
         string baseBranch = string.IsNullOrWhiteSpace(config?.BaseBranch) ? "main" : config.BaseBranch.Trim();
-        string runTestsArgs = BuildTaskToolArgs(task.Id, profile);
-        string submitArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
+        string ctxFlags = BuildCliContextFlags(task.Id, config?.RepositoryId, profile);
+        string runTestsCmd = $"agentboard test run{ctxFlags} --wait";
+        string submitCmd = $"agentboard submit{ctxFlags} -m \"...\"";
         MergeFailureDiagnostics effectiveDiag = diagnostics ?? MergeFailureDiagnosticsExtractor.Extract(
             failureKind,
             failureReason,
@@ -232,9 +233,9 @@ public static class TaskPromptBuilder
         StringBuilder sb = new();
 
         sb.AppendLine($"工单 **#{task.Id}：{task.Title}** 合并验证失败，请修复后重新交卷。");
-        if (!profile.SupportsPerSessionMcpBinding && !string.IsNullOrWhiteSpace(config?.RepositoryId))
+        if (!profile.SupportsPerSessionContextBinding && !string.IsNullOrWhiteSpace(config?.RepositoryId))
         {
-            sb.AppendLine($"- 仓库：{config.RepositoryName}（repoId=\"{config.RepositoryId.Trim()}\"）");
+            sb.AppendLine($"- 仓库：{config.RepositoryName}（--repo {config.RepositoryId.Trim()}）");
         }
 
         string branchPart = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(task.BranchName)
@@ -278,15 +279,15 @@ public static class TaskPromptBuilder
 
         if (failureKind == Enum_MergeFailureKind.PushRejected)
         {
-            sb.AppendLine($"2. 远端推进导致推送被拒（非代码失败）：无代码改动时**无需重跑 `board_run_tests`**，直接调 `board_submit_for_merge({submitArgs})` 重新入队复用测试；若已改代码则先调 `board_run_tests({runTestsArgs})` 通过后再交卷。");
+            sb.AppendLine($"2. 远端推进导致推送被拒（非代码失败）：无代码改动时**无需重跑 `agentboard test run`**，直接执行 `{submitCmd}` 重新入队复用测试；若已改代码则先执行 `{runTestsCmd}` 通过后再交卷。");
         }
         else if (!vcs.SupportsLocalCommit)
         {
-            sb.AppendLine($"2. 非 Git 模式（无需 `git` 命令）：依据上方诊断修复后直接调 `board_run_tests({runTestsArgs})`（纯文档自动短路），通过后调 `board_submit_for_merge({submitArgs})` 结束本轮。");
+            sb.AppendLine($"2. 非 Git 模式（无需 `git` 命令）：依据上方诊断修复后直接执行 `{runTestsCmd}`（纯文档自动短路），通过后执行 `{submitCmd}` 结束本轮。");
         }
         else
         {
-            sb.AppendLine($"2. 依据上方诊断解决冲突或修复问题后，直接调 `board_run_tests({runTestsArgs})`（服务端自动按范围提交并短路纯文档测试），通过后调 `board_submit_for_merge({submitArgs})` 结束本轮。");
+            sb.AppendLine($"2. 依据上方诊断解决冲突或修复问题后，直接执行 `{runTestsCmd}`（服务端自动按范围提交并短路纯文档测试），通过后执行 `{submitCmd}` 结束本轮。");
         }
 
         return sb.ToString();
@@ -321,10 +322,10 @@ public static class TaskPromptBuilder
         BoardProjectConfig config,
         HarnessPromptProfile profile)
     {
-        string repoIdMeta = !profile.SupportsPerSessionMcpBinding && !string.IsNullOrWhiteSpace(config.RepositoryId)
-            ? $"repoId=\"{config.RepositoryId.Trim()}\", "
+        string repoMeta = !profile.SupportsPerSessionContextBinding && !string.IsNullOrWhiteSpace(config.RepositoryId)
+            ? $"--repo {config.RepositoryId.Trim()}, "
             : string.Empty;
-        sb.AppendLine($"- 仓库：{config.RepositoryName}（{repoIdMeta}主分支：`{config.BaseBranch}`）");
+        sb.AppendLine($"- 仓库：{config.RepositoryName}（{repoMeta}主分支：`{config.BaseBranch}`）");
     }
 
     private static void AppendOptionalMetaLine(
@@ -349,7 +350,7 @@ public static class TaskPromptBuilder
         if (vcs.UsesInPlaceWorkspace)
         {
             string reason = string.IsNullOrWhiteSpace(vcs.IsolationModeReason) ? string.Empty : $"（{vcs.IsolationModeReason}）";
-            parts.Add($"隔离策略：**原地受影响文件备份**{reason}");
+            parts.Add($"隔离：**原地备份**{reason}");
         }
 
         if (parts.Count > 0)
@@ -364,7 +365,7 @@ public static class TaskPromptBuilder
 
         if (requiresParentAudit)
         {
-            sb.AppendLine($"- 父单独立审计：【必填】收尾前须经 `run_parent_audit` 分轮收敛至 `Passed`（上限 {config.MaxParentAuditRounds} 轮）");
+            sb.AppendLine($"- 父单独立审计：【必填】收尾前须经 `agentboard audit run` 分轮收敛至 `Passed`（上限 {config.MaxParentAuditRounds} 轮）");
         }
     }
 
@@ -429,7 +430,7 @@ public static class TaskPromptBuilder
         if (showStorageSection && !string.IsNullOrWhiteSpace(detail.StorageDirPath))
         {
             sb.AppendLine();
-            sb.AppendLine($"- **工单存储空间**：`{detail.StorageDirPath}`（独立于代码工作区、归档保留，可用 `board_manage_attachments` 或文件工具读写相对路径文档与 `./assets/` 图片）。");
+            sb.AppendLine($"- **工单存储空间**：`{detail.StorageDirPath}`（独立于代码工作区、归档保留，可用 `agentboard file` 或文件工具读写相对路径文档与 `./assets/` 图片）。");
             HashSet<string> listedAttachmentIds = detail.Attachments.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
             List<TaskStorageFileInfo> unshownFiles = detail.WorkspaceFiles
                 .Where(f => string.IsNullOrEmpty(f.AttachmentId) || !listedAttachmentIds.Contains(f.AttachmentId))
@@ -455,10 +456,10 @@ public static class TaskPromptBuilder
 
         if (shouldPromptWalkthrough)
         {
-            string wtWriteArgs = BuildActionToolArgs("write_text", task.Id, profile, "relativePath=\"walkthrough.md\"", "markAsWalkthrough=true");
+            string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
             sb.AppendLine();
             sb.AppendLine("## Walkthrough 交付硬性要求（未填写禁止关闭）");
-            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`board_manage_attachments({wtWriteArgs})`，或在交卷/关闭时传 `walkthroughDocPath` / `walkthroughContent`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
+            sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`agentboard file write{ctxFlags} --relative-path walkthrough.md --mark-walkthrough`，或在交卷/关闭时传 `--walkthrough-path` / `--walkthrough-file`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
         }
 
         List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();
@@ -509,9 +510,11 @@ public static class TaskPromptBuilder
         bool hasPreloadedContext = false)
     {
         TaskItem task = detail.Task;
-        string startImplArgs = BuildTaskToolArgs(task.Id, profile);
-        string submitArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
-        string completeArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
+        string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+        string startImplCmd = $"agentboard plan start{ctxFlags}";
+        string testCmd = $"agentboard test run{ctxFlags} --wait";
+        string submitCmd = $"agentboard submit{ctxFlags} -m \"...\"";
+        string completeCmd = $"agentboard complete{ctxFlags} -m \"...\"";
         if (detail.Subtasks.Count > 0)
         {
             sb.AppendLine("## 全部子工单交付汇总");
@@ -547,20 +550,20 @@ public static class TaskPromptBuilder
             sb.AppendLine(requiresParentAudit
                 ? "1. 全部子单已终结；须先完成上方独立审计并登记 `Passed`，再验收汇总并按需编写 Walkthrough。"
                 : "1. 全部子单已终结；请按总目标验收成果并向用户简明汇报。");
-            sb.AppendLine($"2. 无需改代码时直接调 `board_complete_task({completeArgs})` 结束父单。");
+            sb.AppendLine($"2. 无需改代码时直接执行 `{completeCmd}` 结束父单。");
             string nonGitNote = vcs.SupportsLocalCommit ? string.Empty : "（无需 `git` 命令）";
-            sb.AppendLine($"3. 需改仓库文件时先调 `board_start_implementation({startImplArgs})` 获取隔离目录，改完直接调 `board_run_tests` / `board_submit_for_merge({submitArgs})`（服务端自动按范围提交并短路纯文档测试，勿终端裸跑全量测试）{nonGitNote}。");
+            sb.AppendLine($"3. 需改仓库文件时先执行 `{startImplCmd}` 获取隔离目录，改完执行 `{testCmd}` / `{submitCmd}`（服务端自动按范围提交并短路纯文档测试，勿终端裸跑全量测试）{nonGitNote}。");
             return;
         }
 
-        string submitPlanArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"", "planDocPath=\"plan.md\"", "proposedScopes=[...]");
+        string submitPlanCmd = $"agentboard plan submit{ctxFlags} -m \"...\" --doc plan.md --scopes \"...\"";
         sb.AppendLine("## 执行要求（仅制定方案模式）");
         sb.AppendLine(profile.SupportsReadOnlyLaunchMode && config.EnforceReadOnlyInPlanOnly
-            ? "1. **只读出方案**（当前会话由运行环境启用原生只读保护），勿修改仓库文件。"
-            : "1. **只读出方案**，严禁修改仓库文件。");
+            ? "1. **只读出方案**（已启用只读保护与服务端树指纹强校验），严禁修改仓库源码。"
+            : "1. **只读出方案**（服务端树指纹强校验），严禁修改仓库源码。");
         string preloadClause = hasPreloadedContext ? "优先复用预加载上下文与切片，避免全仓盲扫；" : string.Empty;
-        sb.AppendLine($"2. {preloadClause}方案写清步骤、涉及文件（同步传 `proposedScopes`）、边界风险、**受本次修改影响的既有测试范围**与验证计划。");
-        sb.AppendLine($"3. 完成后调 `board_submit_plan({submitPlanArgs})` 并停等审批；获批后调 `board_start_implementation({startImplArgs})` 进入开发交付。");
+        sb.AppendLine($"2. {preloadClause}方案写清步骤、涉及文件（同步传 `--scopes`）、边界风险、**受本次修改影响的既有测试范围**与验证计划。");
+        sb.AppendLine($"3. 完成后执行 `{submitPlanCmd}` 并停等审批；获批后执行 `{startImplCmd}` 进入开发交付。");
     }
 
     private static void AppendAutoImplementInstructions(
@@ -579,8 +582,9 @@ public static class TaskPromptBuilder
         bool asyncSubmitEligible = config.EnableAsyncSubmitVerification &&
             task.AutoMerge &&
             config.ReviewPolicy != Enum_ReviewPolicy.RequiredHuman;
-        string runTestsArgs = BuildTaskToolArgs(task.Id, profile);
-        string submitArgs = BuildTaskToolArgs(task.Id, profile, "summary=\"...\"");
+        string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+        string runTestsCmd = $"agentboard test run{ctxFlags} --wait";
+        string submitCmd = $"agentboard submit{ctxFlags} -m \"...\"";
 
         sb.AppendLine("## 执行要求（自动开发模式）");
 
@@ -588,16 +592,16 @@ public static class TaskPromptBuilder
         {
             if (vcs.UsesInPlaceWorkspace)
             {
-                sb.AppendLine($"1. **工作区（原地局部备份模式）**：直接在 `{worktreePath}`（分支 `{branchName}`）内修改批准范围文件，勿切分支（受保护文件与范围提交由服务端托管）。");
+                sb.AppendLine($"1. **工作区（原地局部备份模式）**：在 `{worktreePath}`（分支 `{branchName}`）内修改批准范围文件，勿切分支（范围提交由服务端托管）。");
             }
             else
             {
-                sb.AppendLine($"1. **工作区**：仅在 `{worktreePath}`（分支 `{branchName}`）内开发，严禁改动主目录 `{config.RepositoryRoot}`（主干保护与范围提交由服务端托管）。");
+                sb.AppendLine($"1. **工作区**：仅在 `{worktreePath}`（分支 `{branchName}`）内开发，严禁改动主目录 `{config.RepositoryRoot}`（范围提交由服务端托管）。");
             }
         }
         else if (vcs.UsesInPlaceWorkspace)
         {
-            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 原地受影响文件备份模式）**：直接在 `{worktreePath}` 内修改批准范围文件（无需 `git` 命令；扩范围须先获批备份）。");
+            sb.AppendLine($"1. **工作区（{vcs.VcsKind} 原地受影响文件备份模式）**：在 `{worktreePath}` 内修改批准范围文件（无需 `git` 命令；扩范围先获批）。");
         }
         else
         {
@@ -608,32 +612,33 @@ public static class TaskPromptBuilder
 
         if (asyncSubmitEligible)
         {
-            sb.AppendLine($"3. **Submit-and-Exit 异步交付**：改完直接调 `board_submit_for_merge({submitArgs})`（服务端自动按范围提交并后台验证交付），提交成功即汇报结束本轮。");
+            sb.AppendLine($"3. **Submit-and-Exit 异步交付**：改完直接执行 `{submitCmd}`（服务端自动按范围提交并后台验证交付），提交成功即结束本轮。");
         }
         else if (task.AutoMerge)
         {
             string mergeTail = config.RequireWaitMergeAfterSubmit
-                ? "并按 `waitMergeCommand` 后台等待合入。"
+                ? "（加 `--wait` 等合入）。"
                 : config.ReviewPolicy == Enum_ReviewPolicy.Agent && !config.IndependentDiffReview.Enabled
-                    ? "（`ReviewPolicy=Agent` 自动内联自审）即可汇报结束本轮。"
-                    : "即可汇报结束本轮。";
-            sb.AppendLine($"3. **测试与交卷**：改完直接调 `board_run_tests({runTestsArgs})`{presetHint}（自动按范围提交并短路纯文档测试，按返回 `waitTestCommand` 后台等待，勿终端并发跑全量测试）；通过后调 `board_submit_for_merge({submitArgs})`{mergeTail}");
+                    ? "（`ReviewPolicy=Agent` 自动内联自审）即可结束本轮。"
+                    : "即可结束本轮。";
+            sb.AppendLine($"3. **测试与交卷**：改完执行 `{runTestsCmd}`{presetHint}（自动按范围提交并短路纯文档测试，勿终端裸跑全量测试）；通过后执行 `{submitCmd}`{mergeTail}");
         }
         else
         {
-            sb.AppendLine($"3. **测试与交卷（AutoMerge=false）**：改完直接调 `board_run_tests({runTestsArgs})`{presetHint}（自动按范围提交并短路纯文档测试）；通过后调 `board_submit_for_merge({submitArgs})` 校验范围与测试验证记录并保留隔离目录。");
+            sb.AppendLine($"3. **测试与交卷（AutoMerge=false）**：改完执行 `{runTestsCmd}`{presetHint}（自动按范围提交并短路纯文档测试）；通过后执行 `{submitCmd}` 校验并保留隔离目录。");
         }
 
         if (task.ParentTaskId.HasValue)
         {
-            string expandArgs = BuildActionToolArgs("request_expand", task.Id, profile, "paths=[...]");
-            string waitArgs = BuildWaitTaskArgs(task.Id, "[]", profile);
-            sb.AppendLine($"4. **扩范围/阻塞**：**严禁直接跳过父单找人工介入**；先调 `board_manage_governance({expandArgs})` 或向父单 `#{task.ParentTaskId.Value}` 发消息，再调 `board_wait_tasks({waitArgs})` 等裁决；仅环境不可恢复时调 `board_report_blocked`。");
+            string expandCmd = $"agentboard scope expand{ctxFlags} --paths \"...\"";
+            string waitCmd = $"agentboard collab wait{ctxFlags}";
+            string blockCmd = $"agentboard block{ctxFlags} --reason \"...\"";
+            sb.AppendLine($"4. **扩范围/阻塞**：严禁跳过父单找人工；先 `{expandCmd}` 或联系父单 `#{task.ParentTaskId.Value}`，再 `{waitCmd}`；仅不可恢复时 `{blockCmd}`。");
         }
         else
         {
-            string blockedArgs = BuildTaskToolArgs(task.Id, profile, "reason=\"...\"");
-            sb.AppendLine($"4. **阻塞**：无法决断时调 `board_report_blocked({blockedArgs})` 通知人工。");
+            string blockCmd = $"agentboard block{ctxFlags} --reason \"...\"";
+            sb.AppendLine($"4. **阻塞**：无法决断时 `{blockCmd}` 通知人工。");
         }
 
         if (hasPreloadedContext)
@@ -672,15 +677,16 @@ public static class TaskPromptBuilder
                 sb.AppendLine($"  - ... 等共 {task.AllowedScopes.Count} 项");
             }
 
-            string expandArgs = BuildActionToolArgs("request_expand", task.Id, profile, "paths=[...]", "reason=\"...\"");
+            string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+            string expandCmd = $"agentboard scope expand{ctxFlags} --paths \"...\" --reason \"...\"";
             string waitTail = includeLegacySubmitHints && task.ParentTaskId.HasValue
-                ? $"；待审批时调 `board_wait_tasks({BuildWaitTaskArgs(task.Id, "[]", profile)})` 等待父单 `#{task.ParentTaskId.Value}` 裁决。"
+                ? $"；待审批时执行 `agentboard collab wait{ctxFlags}` 等待父单 `#{task.ParentTaskId.Value}` 裁决。"
                 : "。";
-            sb.AppendLine($"- 严禁越界强改；扩范围调 `board_manage_governance({expandArgs})`{waitTail}");
+            sb.AppendLine($"- 严禁越界强改；扩范围执行 `{expandCmd}`{waitTail}");
         }
         else if (config.ScopeEnforcement == Enum_ScopeEnforcementMode.RequireScope)
         {
-            sb.AppendLine("- **强制范围校验（RequireScope）**：修改代码前须通过方案审批或 `request_expand` 获得批准路径。");
+            sb.AppendLine("- **强制范围校验（RequireScope）**：修改代码前须通过方案审批或 `agentboard scope expand` 获得批准路径。");
         }
 
         if (needsHumanReviewHint)
@@ -784,14 +790,15 @@ public static class TaskPromptBuilder
     private static void AppendCollaborationInstructions(
         StringBuilder sb,
         TaskItem task,
+        BoardProjectConfig config,
         HarnessPromptProfile profile)
     {
-        string waitArgs = BuildWaitTaskArgs(task.Id, "[...]", profile);
-        string listMsgArgs = BuildTaskToolArgs(task.Id, profile);
+        string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+        string repoFlag = BuildCliRepoFlag(config.RepositoryId, profile);
         sb.AppendLine();
         sb.AppendLine("## 跨工单协同（按需）");
-        sb.AppendLine($"- 拆子单先 `board_list_tasks(activeOnly=true)` 排冲突，再 `board_create_task(parentTaskId={task.Id}, ...)`；需等待时调 `board_wait_tasks({waitArgs})`（自动释放槽位）。");
-        sb.AppendLine($"- 查提交用 `board_inspect_task_commits`；信箱协调调 `board_send_message` / `board_list_messages({listMsgArgs})`（附件用{FormatFileReadToolInline(profile)}读取）。");
+        sb.AppendLine($"- 拆子单先 `agentboard task list --active{repoFlag}` 排冲突，再 `agentboard task create --parent {task.Id}{repoFlag}`；需等待时执行 `agentboard collab wait{ctxFlags} --targets <ids>`（自动释放槽位）。");
+        sb.AppendLine($"- 查提交用 `agentboard task commits <id>{repoFlag}`；信箱协调执行 `agentboard msg send <id>{repoFlag}` / `agentboard msg list{ctxFlags}`（附件用{FormatFileReadToolInline(profile)}读取）。");
     }
 
     private static void AppendParentAuditInstructions(
@@ -801,21 +808,25 @@ public static class TaskPromptBuilder
         HarnessPromptProfile profile)
     {
         TaskItem task = detail.Task;
-        string runAuditArgs = BuildActionToolArgs("run_parent_audit", task.Id, profile);
+        string ctxFlags = BuildCliContextFlags(task.Id, config.RepositoryId, profile);
+        string auditRunCmd = $"agentboard audit run{ctxFlags}";
+        string auditRecordCmd = $"agentboard audit record{ctxFlags} --verdict Passed";
+        string planStartCmd = $"agentboard plan start{ctxFlags}";
+        string testRunCmd = $"agentboard test run{ctxFlags} --wait";
         string auditGuidance = string.IsNullOrWhiteSpace(profile.AuditSubagentGuidance)
             ? HarnessPromptProfile.Generic.AuditSubagentGuidance
             : profile.AuditSubagentGuidance.Trim();
 
         sb.AppendLine("## 父单验收前独立审计轮次（强制门禁）");
-        sb.AppendLine($"1. **优先托管只读审计**：调 `board_manage_governance({runAuditArgs})`（服务端按 VCS 中立 Diff 自动执行，零 `git` 依赖；降级手工审计须每轮派全新只读子代理并调 `record_parent_audit`：{auditGuidance}）。");
+        sb.AppendLine($"1. **优先托管只读审计**：执行 `{auditRunCmd}`（服务端按 VCS 中立 Diff 自动执行，零 `git` 依赖；降级手工审计须每轮派全新只读子代理并执行 `{auditRecordCmd}`：{auditGuidance}）。");
         sb.AppendLine($"2. **分轮次收敛（`MaxParentAuditRounds={config.MaxParentAuditRounds}`）**：R1 全量核查集成回归、清理技术债与不干净的程序边界（`[P0]`/`[P1]` 阻塞，`[P2]`/`[Nit]` 不阻塞）；R2 增量复核上轮阻塞项与新回归；达上限轮仅真 `[P0]` 阻塞并转 `Blocked` 升级人工，非 `[P0]` 自动降级 `[Nit]` 放行 `Passed`。");
-        sb.AppendLine("3. **整改与测试**：`[收尾]` 需改代码时经 `board_start_implementation` 获取隔离目录，跑全量验证须走 `board_run_tests` 托管队列（勿终端裸跑）后再复审，达成 `Passed` 方可收尾关闭。");
+        sb.AppendLine($"3. **整改与测试**：`[收尾]` 需改代码时经 `{planStartCmd}` 获取隔离目录，跑全量验证须走 `{testRunCmd}` 托管队列（勿终端裸跑）后再复审，达成 `Passed` 方可收尾关闭。");
         if (detail.Governance is { ParentAuditRoundCount: > 0 } govSummary)
         {
             string preview = govSummary.LatestParentAuditFindings.Count > 0
                 ? $"；遗留：{string.Join("；", govSummary.LatestParentAuditFindings.Take(4))}"
                 : string.Empty;
-            sb.AppendLine($"4. **当前审计进度**：已完成第 {govSummary.ParentAuditRoundCount}/{config.MaxParentAuditRounds} 轮（结论 `{govSummary.LatestParentAuditVerdict}`，阻塞 {govSummary.LatestParentAuditBlockingCount} 项{preview}），继续调用 `run_parent_audit` 增量复审。");
+            sb.AppendLine($"4. **当前审计进度**：已完成第 {govSummary.ParentAuditRoundCount}/{config.MaxParentAuditRounds} 轮（结论 `{govSummary.LatestParentAuditVerdict}`，阻塞 {govSummary.LatestParentAuditBlockingCount} 项{preview}），继续执行 `{auditRunCmd}` 增量复审。");
         }
         sb.AppendLine();
     }
@@ -849,59 +860,25 @@ public static class TaskPromptBuilder
             : (vcs.SupportsLocalCommit ? "保留任务分支待验收" : "保留隔离目录待验收");
     }
 
-    private static string BuildTaskToolArgs(
-        long taskId,
-        HarnessPromptProfile profile,
-        params string[] extraArgs)
+    private static string BuildCliContextFlags(long taskId, string? repoId, HarnessPromptProfile profile)
     {
-        List<string> parts = [];
-        if (!profile.SupportsPerSessionMcpBinding)
+        if (profile.SupportsPerSessionContextBinding)
         {
-            parts.Add($"taskId={taskId}");
+            return string.Empty;
         }
 
-        foreach (string arg in extraArgs)
-        {
-            if (!string.IsNullOrWhiteSpace(arg))
-            {
-                parts.Add(arg);
-            }
-        }
-
-        return string.Join(", ", parts);
+        string repoPart = string.IsNullOrWhiteSpace(repoId) ? string.Empty : $" --repo {repoId.Trim()}";
+        return $" --task {taskId}{repoPart}";
     }
 
-    private static string BuildActionToolArgs(
-        string action,
-        long taskId,
-        HarnessPromptProfile profile,
-        params string[] extraArgs)
+    private static string BuildCliRepoFlag(string? repoId, HarnessPromptProfile profile)
     {
-        List<string> parts = [$"action=\"{action}\""];
-        if (!profile.SupportsPerSessionMcpBinding)
+        if (profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(repoId))
         {
-            parts.Add($"taskId={taskId}");
+            return string.Empty;
         }
 
-        foreach (string arg in extraArgs)
-        {
-            if (!string.IsNullOrWhiteSpace(arg))
-            {
-                parts.Add(arg);
-            }
-        }
-
-        return string.Join(", ", parts);
-    }
-
-    private static string BuildWaitTaskArgs(
-        long callerTaskId,
-        string targetTaskIdsExpr,
-        HarnessPromptProfile profile)
-    {
-        return profile.SupportsPerSessionMcpBinding
-            ? $"targetTaskIds={targetTaskIdsExpr}"
-            : $"callerTaskId={callerTaskId}, targetTaskIds={targetTaskIdsExpr}";
+        return $" --repo {repoId.Trim()}";
     }
 
     private static string FormatFileReadToolDescription(HarnessPromptProfile profile)

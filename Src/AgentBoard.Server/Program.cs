@@ -311,47 +311,10 @@ builder.Services.AddSingleton<IHarnessAdapter>(sp =>
     new PaseoHarnessAdapter(sp.GetRequiredService<IPaseoCliRunner>()));
 
 builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
-    new CliHarnessProfile
-    {
-        Name = AdapterConsts.ADAPTER_CLAUDE_CODE,
-        Executable = "claude",
-        ArgumentTemplates = ["--session-id", "{sessionId}", "-p", "{prompt}"],
-        ResumeArgumentTemplates = ["--resume", "{sessionId}", "-p", "{prompt}"],
-        StdinArgumentTemplates = ["--session-id", "{sessionId}", "-p"],
-        StdinResumeArgumentTemplates = ["--resume", "{sessionId}", "-p"],
-        ModelArgumentFlag = "--model",
-        ModelFlagInsertIndex = 0,
-        ReadOnlyExtraArguments = ["--permission-mode", "plan"],
-        ReadOnlyFlagInsertIndex = 0,
-        ModelAliasMap = CliModelDiscovery.BuildClaudeCodeAliasMap(),
-        BuiltInModels = CliModelDiscovery.BuildClaudeCodeBuiltInModels(),
-        DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverClaudeCodeModelsAsync(cancellationToken: ct),
-        UseGuidSessionId = true,
-        SessionIdStorePath = claudeSessionMapPath,
-        OpenHintTemplate = "claude --resume {sessionId}",
-        PromptProfile = AgentBoard.Adapters.Models.HarnessPromptProfile.ClaudeCode
-    }));
+    CliHarnessProfile.CreateClaudeCodeProfile(sessionIdStorePath: claudeSessionMapPath)));
 
 builder.Services.AddSingleton<IHarnessAdapter>(_ => new CliHarnessAdapter(
-    new CliHarnessProfile
-    {
-        Name = AdapterConsts.ADAPTER_CODEX,
-        Executable = "codex",
-        ArgumentTemplates = ["exec", "--json", "{prompt}"],
-        ResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "{prompt}"],
-        StdinArgumentTemplates = ["exec", "--json", "-"],
-        StdinResumeArgumentTemplates = ["exec", "resume", "{sessionId}", "-"],
-        ModelArgumentFlag = "-m",
-        ModelFlagInsertIndex = 1,
-        ReadOnlyExtraArguments = ["-s", "read-only"],
-        ReadOnlyFlagInsertIndex = 1,
-        BuiltInModels = CliModelDiscovery.BuildCodexBuiltInModels(),
-        DynamicModelDiscoverer = ct => CliModelDiscovery.DiscoverCodexModelsAsync(cancellationToken: ct),
-        CaptureNativeSessionIdFromOutput = true,
-        SessionIdStorePath = codexSessionMapPath,
-        OpenHintTemplate = "codex resume {sessionId}",
-        PromptProfile = AgentBoard.Adapters.Models.HarnessPromptProfile.Codex
-    }));
+    CliHarnessProfile.CreateCodexProfile(sessionIdStorePath: codexSessionMapPath)));
 
 builder.Services.AddSingleton<HarnessAdapterRegistry>();
 builder.Services.AddSingleton<BoardRepositoryManager>();

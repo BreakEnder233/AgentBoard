@@ -53,7 +53,7 @@ internal static class VcsPrepareCandidateScopeValidator
             : (eval.MissingRequiredScope ? "SCOPE_REQUIRED" : "SCOPE_VIOLATION");
         List<string> actions = eval.ExcludedViolations.Count > 0
             ? ["回退黑名单文件改动（ExcludedScopes 不可申请扩大）"]
-            : ["回退越界文件改动", $"board_manage_governance(action=\"request_expand\", taskId={task.Id}, paths=[...], reason=\"...\")"];
+            : ["回退越界文件改动", $"agentboard scope expand {task.Id} --paths \"...\" --reason \"...\""];
 
         throw new GovernanceGateException(
             code,

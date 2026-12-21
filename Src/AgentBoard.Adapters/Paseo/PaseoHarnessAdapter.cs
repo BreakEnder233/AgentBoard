@@ -5,6 +5,7 @@ using AgentBoard.Adapters.Abstractions;
 using AgentBoard.Adapters.Cli;
 using AgentBoard.Adapters.Constants;
 using AgentBoard.Adapters.Models;
+using AgentBoard.Core.Enums;
 using AgentBoard.Core.Models;
 
 namespace AgentBoard.Adapters.Paseo;
@@ -137,7 +138,10 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
         try
         {
             (string provider, string model) = _modelResolver.ResolveProviderAndModelForLaunch(request.EffectiveModel);
-            string paseoMode = request.ReadOnlyMode ? AdapterConsts.PASEO_READ_ONLY_MODE : AdapterConsts.PASEO_DEFAULT_MODE;
+            Enum_ReadOnlyModeKind readOnlyKind = request.ReadOnlyModeKind;
+            bool isCodexInteractiveReadOnly =
+                readOnlyKind == Enum_ReadOnlyModeKind.InteractiveCli &&
+                string.Equals(provider, AdapterConsts.ADAPTER_CODEX, StringComparison.OrdinalIgnoreCase);
 
             List<string> args =
             [
@@ -145,10 +149,20 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 "--no-wait",
                 "--json",
                 "--provider", provider,
-                "--model", model,
-                "--mode", paseoMode,
-                "--title", request.SessionTitle
+                "--model", model
             ];
+
+            if (!isCodexInteractiveReadOnly)
+            {
+                string paseoMode = readOnlyKind != Enum_ReadOnlyModeKind.None
+                    ? AdapterConsts.PASEO_READ_ONLY_MODE
+                    : AdapterConsts.PASEO_DEFAULT_MODE;
+                args.Add("--mode");
+                args.Add(paseoMode);
+            }
+
+            args.Add("--title");
+            args.Add(request.SessionTitle);
 
             if (!string.IsNullOrWhiteSpace(taskWorkspaceId))
             {
@@ -160,6 +174,24 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 args.Add("--cwd");
                 args.Add(request.ReadOnlyMode ? effectiveWorkingDir : repoWorkingDir);
             }
+
+            args.Add("--env");
+            args.Add($"{AdapterConsts.ENV_AGENTBOARD_TASK_ID}={request.Task.Id}");
+            if (!string.IsNullOrWhiteSpace(request.RepositoryId))
+            {
+                args.Add("--env");
+                args.Add($"{AdapterConsts.ENV_AGENTBOARD_REPO_ID}={request.RepositoryId.Trim()}");
+            }
+            if (!string.IsNullOrWhiteSpace(request.ToolProfile))
+            {
+                string normalizedRole = request.ToolProfile.Trim();
+                args.Add("--env");
+                args.Add($"{AdapterConsts.ENV_AGENTBOARD_ROLE}={normalizedRole}");
+                args.Add("--env");
+                args.Add($"{AdapterConsts.ENV_AGENTBOARD_TOOL_PROFILE}={normalizedRole}");
+            }
+            args.Add("--env");
+            args.Add($"{AdapterConsts.ENV_AGENTBOARD_SERVER_URL}={CliHarnessAdapter.ResolveAgentBoardServerUrl(request.ServerUrl)}");
 
             args.Add("--label");
             args.Add($"{AdapterConsts.PASEO_SOURCE_LABEL_KEY}={AdapterConsts.PASEO_SOURCE_LABEL_VALUE}");
@@ -178,7 +210,9 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             if (request.ReadOnlyMode)
             {
                 args.Add("--label");
-                args.Add("read_only=true");
+                args.Add($"{AdapterConsts.PASEO_READ_ONLY_LABEL_KEY}=true");
+                args.Add("--label");
+                args.Add($"{AdapterConsts.PASEO_READ_ONLY_KIND_LABEL_KEY}={(readOnlyKind == Enum_ReadOnlyModeKind.InteractiveCli ? "interactive_cli" : "strict_no_network")}");
             }
 
             foreach (string tag in request.Tags.Where(static t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -187,22 +221,45 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
                 args.Add($"tag={tag.Trim()}");
             }
 
+            string effectivePrompt = isCodexInteractiveReadOnly &&
+                !request.Prompt.StartsWith("[只读", StringComparison.Ordinal)
+                ? $"[只读模式（InteractiveCli）] 严禁修改、新建或删除工作区内的任何源码文件，仅允许读取代码、向工单存储空间写入文档并调用 agentboard CLI；服务端将在提交/推进前强校验工作区树指纹。\n\n{request.Prompt}"
+                : request.Prompt;
+
             bool usePromptFile = CliCommandLineGuard.ExceedsDirectArgLimit(
-                request.Prompt,
+                effectivePrompt,
                 args,
                 isWindowsCmdWrapper: !_cliRunner.SupportsDirectMultiLineArgs);
 
             string initialPrompt;
             if (usePromptFile)
             {
-                writtenPromptFile = await WriteSingleTurnPromptFileAsync(request, cancellationToken).ConfigureAwait(false);
+                AdapterLaunchRequest promptFileRequest = string.Equals(effectivePrompt, request.Prompt, StringComparison.Ordinal)
+                    ? request
+                    : new AdapterLaunchRequest
+                    {
+                        Task = request.Task,
+                        SessionTitle = request.SessionTitle,
+                        Prompt = effectivePrompt,
+                        ExecutionMode = request.ExecutionMode,
+                        RepositoryRoot = request.RepositoryRoot,
+                        WorktreePath = request.WorktreePath,
+                        ModelOverride = request.ModelOverride,
+                        ReadOnlyModeKind = request.ReadOnlyModeKind,
+                        PromptTempDirectory = request.PromptTempDirectory,
+                        RepositoryId = request.RepositoryId,
+                        ToolProfile = request.ToolProfile,
+                        ServerUrl = request.ServerUrl,
+                        Tags = request.Tags
+                    };
+                writtenPromptFile = await WriteSingleTurnPromptFileAsync(promptFileRequest, cancellationToken).ConfigureAwait(false);
                 // 保持单行，避免 Windows .cmd 封装层截断多行参数；仅需一轮直接读取文件并开始执行。
                 string safeTitle = request.SessionTitle.Replace('\r', ' ').Replace('\n', ' ');
                 initialPrompt = $"工单 #{request.Task.Id}（{safeTitle}）完整任务指令已写入：{writtenPromptFile} 。请立即使用文件读取工具读取该文件全部内容并严格按指令直接开始执行，无需等待后续消息或回复就绪确认。";
             }
             else
             {
-                initialPrompt = request.Prompt;
+                initialPrompt = effectivePrompt;
             }
 
             args.Add(initialPrompt);
@@ -292,7 +349,24 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
             };
         }
 
-        return ParseInspectStatus(sessionId, result.StdOut);
+        AdapterSessionStatus parsed = ParseInspectStatus(sessionId, result.StdOut);
+        if (parsed.RunState is Enum_SessionRunState.Idle or Enum_SessionRunState.Exited)
+        {
+            string? assistantText = await TryFetchLastAssistantLogTextAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(assistantText))
+            {
+                return new AdapterSessionStatus
+                {
+                    RunState = parsed.RunState,
+                    Title = parsed.Title,
+                    Summary = assistantText,
+                    OpenHint = parsed.OpenHint,
+                    UpdateTimeUtc = parsed.UpdateTimeUtc
+                };
+            }
+        }
+
+        return parsed;
     }
 
     public async Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken)
@@ -701,12 +775,245 @@ public sealed class PaseoHarnessAdapter : IHarnessAdapter, IProbeableHarnessAdap
 
         return rawStatus.Trim().ToLowerInvariant() switch
         {
-            "running" or "working" or "busy" or "starting" or "pending" or "initializing" or "active" => Enum_SessionRunState.Running,
-            "idle" or "ready" or "waiting" or "awaiting_permission" or "permission" => Enum_SessionRunState.Idle,
+            // awaiting_permission / permission 表示会话仍处于活跃执行/等待权限确认中，严禁误判为已完成 Idle。
+            "running" or "working" or "busy" or "starting" or "pending" or "initializing" or "active"
+                or "awaiting_permission" or "permission" => Enum_SessionRunState.Running,
+            "idle" or "ready" or "waiting" => Enum_SessionRunState.Idle,
             "cancelling" or "stopping" or "interrupting" => Enum_SessionRunState.Cancelling,
             "archived" or "closed" or "exited" or "stopped" or "completed" or "error" or "failed" => Enum_SessionRunState.Exited,
             _ => Enum_SessionRunState.Unknown
         };
+    }
+
+    private async Task<string?> TryFetchLastAssistantLogTextAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            PaseoCliResult logsResult = await _cliRunner
+                .RunAsync(["logs", sessionId.Trim(), "--json"], workingDirectory: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (!logsResult.IsSuccess || string.IsNullOrWhiteSpace(logsResult.StdOut))
+            {
+                return null;
+            }
+
+            return ExtractLastAssistantTextFromLogs(logsResult.StdOut);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static string? ExtractLastAssistantTextFromLogs(string rawLogs)
+    {
+        if (string.IsNullOrWhiteSpace(rawLogs))
+        {
+            return null;
+        }
+
+        string trimmed = rawLogs.Trim();
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            string? fromDoc = ExtractLastAssistantTextFromElement(doc.RootElement);
+            if (!string.IsNullOrWhiteSpace(fromDoc))
+            {
+                return fromDoc;
+            }
+        }
+        catch
+        {
+            // 兼容 JSONL 多行事件流。
+        }
+
+        if (trimmed.IndexOf('\n') >= 0)
+        {
+            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length < 2 || line[0] != '{' || line[^1] != '}')
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using JsonDocument lineDoc = JsonDocument.Parse(line);
+                    string? found = ExtractLastAssistantTextFromElement(lineDoc.RootElement);
+                    if (!string.IsNullOrWhiteSpace(found))
+                    {
+                        return found;
+                    }
+                }
+                catch
+                {
+                    // 忽略非 JSON 行。
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ExtractLastAssistantTextFromElement(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            for (int i = element.GetArrayLength() - 1; i >= 0; i--)
+            {
+                string? found = ExtractLastAssistantTextFromElement(element[i]);
+                if (!string.IsNullOrWhiteSpace(found))
+                {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (string listKey in new[] { "entries", "logs", "messages", "items", "events" })
+        {
+            if (element.TryGetProperty(listKey, out JsonElement listEl) && listEl.ValueKind == JsonValueKind.Array)
+            {
+                string? found = ExtractLastAssistantTextFromElement(listEl);
+                if (!string.IsNullOrWhiteSpace(found))
+                {
+                    return found;
+                }
+            }
+        }
+
+        if (IsAssistantLogEntry(element))
+        {
+            string? direct = ExtractMessageTextPayload(element);
+            if (!string.IsNullOrWhiteSpace(direct))
+            {
+                return direct;
+            }
+        }
+
+        foreach (string nestedKey in new[] { "message", "item", "payload", "data", "entry" })
+        {
+            if (element.TryGetProperty(nestedKey, out JsonElement nestedEl) && nestedEl.ValueKind == JsonValueKind.Object)
+            {
+                if (IsAssistantLogEntry(nestedEl))
+                {
+                    string? nestedText = ExtractMessageTextPayload(nestedEl);
+                    if (!string.IsNullOrWhiteSpace(nestedText))
+                    {
+                        return nestedText;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsAssistantLogEntry(JsonElement obj)
+    {
+        string? role = TryGetString(obj, "role") ?? TryGetString(obj, "sender") ?? TryGetString(obj, "author");
+        if (!string.IsNullOrWhiteSpace(role) &&
+            role.Trim().Equals("assistant", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string? type = TryGetString(obj, "type") ?? TryGetString(obj, "kind") ?? TryGetString(obj, "event");
+        if (!string.IsNullOrWhiteSpace(type))
+        {
+            string normalized = type.Trim().ToLowerInvariant();
+            if (normalized is "assistant" or "assistant_message" or "agent_message" or "assistant.message" or "message.assistant")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? ExtractMessageTextPayload(JsonElement obj)
+    {
+        string? directText = TryGetString(obj, "text");
+        if (!string.IsNullOrWhiteSpace(directText))
+        {
+            return directText.Trim();
+        }
+
+        if (obj.TryGetProperty("content", out JsonElement contentEl))
+        {
+            string? fromContent = ExtractTextFromContentElement(contentEl);
+            if (!string.IsNullOrWhiteSpace(fromContent))
+            {
+                return fromContent;
+            }
+        }
+
+        if (obj.TryGetProperty("parts", out JsonElement partsEl))
+        {
+            string? fromParts = ExtractTextFromContentElement(partsEl);
+            if (!string.IsNullOrWhiteSpace(fromParts))
+            {
+                return fromParts;
+            }
+        }
+
+        string? directMessage = TryGetString(obj, "message");
+        if (!string.IsNullOrWhiteSpace(directMessage))
+        {
+            return directMessage.Trim();
+        }
+
+        return null;
+    }
+
+    private static string? ExtractTextFromContentElement(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            string? s = el.GetString();
+            return string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+        }
+
+        if (el.ValueKind == JsonValueKind.Array)
+        {
+            List<string> chunks = [];
+            foreach (JsonElement item in el.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    string? s = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                    {
+                        chunks.Add(s.Trim());
+                    }
+                }
+                else if (item.ValueKind == JsonValueKind.Object)
+                {
+                    string? chunk = TryGetString(item, "text") ?? TryGetString(item, "content");
+                    if (!string.IsNullOrWhiteSpace(chunk))
+                    {
+                        chunks.Add(chunk.Trim());
+                    }
+                }
+            }
+
+            return chunks.Count > 0 ? string.Join("\n", chunks) : null;
+        }
+
+        if (el.ValueKind == JsonValueKind.Object)
+        {
+            return (TryGetString(el, "text") ?? TryGetString(el, "content"))?.Trim();
+        }
+
+        return null;
     }
 
     internal static string? ExtractAgentId(string json)

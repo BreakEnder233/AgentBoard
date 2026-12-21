@@ -348,12 +348,17 @@ public sealed class RemoteBridgeHarnessAdapter : IHarnessAdapter, IProbeableHarn
         Dictionary<string, object?> payload = new()
         {
             ["taskId"] = request.Task.Id,
+            ["repositoryId"] = request.RepositoryId,
+            ["toolProfile"] = request.ToolProfile,
+            ["role"] = request.ToolProfile,
+            ["serverUrl"] = AgentBoard.Adapters.Cli.CliHarnessAdapter.ResolveAgentBoardServerUrl(request.ServerUrl),
             ["sessionTitle"] = request.SessionTitle,
             ["prompt"] = request.Prompt,
             ["model"] = request.EffectiveModel,
             ["executionMode"] = request.ExecutionMode.ToString(),
             ["worktreePath"] = request.WorktreePath,
             ["readOnlyMode"] = request.ReadOnlyMode,
+            ["readOnlyModeKind"] = request.ReadOnlyModeKind.ToString(),
             ["tags"] = request.Tags
         };
 

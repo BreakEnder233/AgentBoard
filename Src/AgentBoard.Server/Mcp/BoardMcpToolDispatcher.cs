@@ -573,7 +573,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         {
             detail = compactDetail,
             compact = true,
-            hint = "默认返回紧凑详情（仅含未读消息与最近 5 条事件，省略 StageSpans）；传 includeFull=true 可查看完整历史，或调用 board_get_progress 获取更精简进度。",
+            hint = "默认返回紧凑详情（仅含未读消息与最近 5 条事件，省略 StageSpans）；传 --full 可查看完整历史，或执行 `agentboard task progress` 获取更精简进度。",
             sessionOpenHint = openHint,
             liveSessionState = liveStatus?.RunState.ToString(),
             waiterConnected = _wakeHub.HasActiveWaiter(taskId),
@@ -609,16 +609,10 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         }
 
         TaskItem updated = _boardService.BindWaitingSession(taskId, sessionId, sessionTitle);
-        string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
-            ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        List<string> waitArgs = ["--wait-task", updated.Id.ToString(CultureInfo.InvariantCulture), "--server-url", serverUrl];
-        if (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId))
-        {
-            waitArgs.Add("--repo-id");
-            waitArgs.Add(_boardService.Config.RepositoryId);
-        }
-
-        string waitCommand = ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. waitArgs]);
+        string waitCommand = ServerHostCommandResolver.FormatWaitCommand(
+            "task",
+            [updated.Id.ToString(CultureInfo.InvariantCulture)],
+            repoId: _boardService.Config.RepositoryId);
         HarnessPromptProfile waitProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
 
         return new
@@ -1029,8 +1023,8 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         string implInstruction = switchedToWritableSession
             ? $"方案已获批，因当前会话运行在只读方案模式（PlanOnly ReadOnly），服务端已自动拉起全新的可写开发会话（{updated.SessionTitle ?? $"[#{updated.Id}][Dev]"}，SessionId={updated.SessionId}，工作区 {updated.WorktreePath}）。请勿在当前只读会话继续写代码，直接向用户简明汇报并结束本轮即可。"
             : _boardService.Config.RequireWaitMergeAfterSubmit
-                ? $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...)，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}。{walkthroughNote}"
-                : $"请仅{workAction}，随后调用 board_submit_for_merge(taskId={updated.Id}, summary=...) 送入交付队列即可结束本轮（如遇问题看板会自动拉起修复会话）。{walkthroughNote}";
+                ? $"请仅{workAction}，随后执行 `agentboard submit {updated.Id} -m \"...\"`，拿到返回的 waitMergeCommand 后请{implProfile.WaitCommandGuidance}。{walkthroughNote}"
+                : $"请仅{workAction}，随后执行 `agentboard submit {updated.Id} -m \"...\"` 送入交付队列即可结束本轮（如遇问题看板会自动拉起修复会话）。{walkthroughNote}";
 
         return new
         {
@@ -1076,7 +1070,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                     id = taskId,
                     blockedByUnreadMessages = true,
                     unreadInstructions = unackedInstructions,
-                    message = "检测到发给本工单的未确认紧急指令，已暂缓提交。请先阅读上述指令并确认是否需要调整；确认无误后带 acknowledgeMessages=true 再次调用 board_submit_for_merge。"
+                    message = "检测到发给本工单的未确认紧急指令，已暂缓提交。请先阅读上述指令并确认是否需要调整；确认无误后带 `--ack` 重新执行 `agentboard submit`。"
                 };
             }
 
@@ -1111,16 +1105,10 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
         {
             if (_boardService.Config.RequireWaitMergeAfterSubmit && !asyncVerificationQueued)
             {
-                string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
-                    ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-                List<string> waitMergeArgs = ["--wait-merge", updated.Id.ToString(CultureInfo.InvariantCulture), "--server-url", serverUrl];
-                if (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId))
-                {
-                    waitMergeArgs.Add("--repo-id");
-                    waitMergeArgs.Add(_boardService.Config.RepositoryId);
-                }
-
-                waitMergeCommand = ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. waitMergeArgs]);
+                waitMergeCommand = ServerHostCommandResolver.FormatWaitCommand(
+                    "merge",
+                    [updated.Id.ToString(CultureInfo.InvariantCulture)],
+                    repoId: _boardService.Config.RepositoryId);
                 HarnessPromptProfile mergeProfile = _promptProfileResolver.ResolveForAdapter(updated.AdapterName);
                 instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
                     mergeProfile,
@@ -1198,7 +1186,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 string? nextStepHint = autoApproved
                     ? null
                     : escalatedToParentTaskId.HasValue
-                        ? $"已自动通知父工单 #{escalatedToParentTaskId.Value} 的设计师会话评估此申请。请调用 board_wait_tasks(callerTaskId={taskId}, targetTaskIds=[], reason=\"等待父单设计师裁决扩范围申请 #{revision.Id}\") 释放并发槽并等待裁决回复，不要直接调用 board_report_blocked 标记失败。"
+                        ? $"已自动通知父工单 #{escalatedToParentTaskId.Value} 的设计师会话评估此申请。请执行 `agentboard collab wait {taskId} --reason \"等待父单设计师裁决扩范围申请 #{revision.Id}\"` 释放并发槽并等待裁决回复，不要直接执行 `agentboard block` 标记失败。"
                         : "扩范围申请已进入待审批状态，请等待审批或按指引处理。";
                 return new { autoApproved, newlyAddedPaths = newlyAdded, revision, escalatedToParentTaskId, nextStepHint };
             }
@@ -1405,13 +1393,13 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
 
                 string nextStepHint = round.Verdict == Enum_ReviewVerdict.Passed
                     ? (autoConvergedAtCap
-                        ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入审计报告并自动收敛放行 Passed。现在可进行父单收尾（board_complete_task 或 board_submit_for_merge）。"
-                        : "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并调用 board_complete_task 或 board_submit_for_merge 关闭父单）。")
+                        ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且无真 [P0] 阻塞项，非 [P0] 建议已降级为 [Nit] 记入审计报告并自动收敛放行 Passed。现在可进行父单收尾（`agentboard complete` 或 `agentboard submit`）。"
+                        : "独立审计已达成共识。现在可进行父单收尾（如按需编写 Walkthrough，并执行 `agentboard complete` 或 `agentboard submit` 关闭父单）。")
                     : escalatedToHuman
                         ? (auditRoundCapReached
                             ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且存在未解真 [P0] 阻塞项（阻塞项={round.BlockingFindingsCount}），已自动暂停（Failed）并升级人工拍板，物理禁止进入第 {round.RoundNumber + 1} 轮无限循环。"
                             : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计被标为 Blocked（阻塞项={round.BlockingFindingsCount}），已自动暂停（Failed）并升级人工拍板。")
-                        : $"第 {round.RoundNumber}/{maxRounds} 轮审计未达成共识（{round.Verdict}，阻塞项={round.BlockingFindingsCount}）。请由父单修正阻塞问题（[收尾] 改代码跑全量测试请走 board_run_tests 托管队列），修正后调用 board_manage_governance(action=\"run_parent_audit\", taskId={taskId}) 或派遣新的独立子代理仅针对增量改动（{incrementalDiffHint}）复审。";
+                        : $"第 {round.RoundNumber}/{maxRounds} 轮审计未达成共识（{round.Verdict}，阻塞项={round.BlockingFindingsCount}）。请由父单修正阻塞问题（[收尾] 改代码跑全量测试请走 `agentboard test run --wait` 托管队列），修正后执行 `agentboard audit run {taskId}` 或派遣新的独立子代理仅针对增量改动（{incrementalDiffHint}）复审。";
                 return new
                 {
                     auditRound = round,
@@ -1661,7 +1649,7 @@ public sealed class BoardMcpToolDispatcher : IRepoMcpToolExecutor
                 : !TaskStateMachine.IsTerminal(task.Status)))
         {
             throw new InvalidOperationException(
-                $"[WORKFLOW_MANAGED_TASK] 工单 #{taskId} 正由活跃工作流运行 {task.WorkflowRunId} 编排，禁止 AI 直接调用旧生命周期工具 {toolName}；请通过 board_workflow_run(action=\"advance\") 推进。");
+                $"[WORKFLOW_MANAGED_TASK] 工单 #{taskId} 正由活跃工作流运行 {task.WorkflowRunId} 编排，禁止 AI 直接调用旧生命周期操作 {toolName}；请通过 `agentboard wf advance {task.WorkflowRunId}` 推进。");
         }
     }
 

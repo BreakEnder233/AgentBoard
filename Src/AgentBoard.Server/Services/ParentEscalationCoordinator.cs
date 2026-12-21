@@ -518,7 +518,7 @@ public sealed class ParentEscalationCoordinator
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = _boardService.Config.RepositoryRoot,
                 ModelOverride = string.IsNullOrWhiteSpace(arbiterModel) ? null : arbiterModel,
-                ReadOnlyMode = true,
+                ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
                 PromptTempDirectory = storageDir,
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
@@ -528,7 +528,7 @@ public sealed class ParentEscalationCoordinator
 
             while (!timeoutCts.IsCancellationRequested)
             {
-                if (TryParseArbiterDecision(outputJsonPath, out string? decision, out string? reason))
+                if (TryParseArbiterDecision(outputJsonPath, lastStatus?.Summary, out string? decision, out string? reason))
                 {
                     return await ApplyArbiterDecisionAsync(parent, escalation, pendingRevisionId, decision!, reason, cancellationToken).ConfigureAwait(false);
                 }
@@ -536,7 +536,7 @@ public sealed class ParentEscalationCoordinator
                 lastStatus = await arbiterAdapter
                     .GetSessionStatusAsync(launchedSessionId, timeoutCts.Token)
                     .ConfigureAwait(false);
-                if (TryParseArbiterDecision(outputJsonPath, out decision, out reason))
+                if (TryParseArbiterDecision(outputJsonPath, lastStatus.Summary, out decision, out reason))
                 {
                     return await ApplyArbiterDecisionAsync(parent, escalation, pendingRevisionId, decision!, reason, cancellationToken).ConfigureAwait(false);
                 }
@@ -549,7 +549,7 @@ public sealed class ParentEscalationCoordinator
                 await Task.Delay(150, timeoutCts.Token).ConfigureAwait(false);
             }
 
-            if (TryParseArbiterDecision(outputJsonPath, out string? finalDecision, out string? finalReason))
+            if (TryParseArbiterDecision(outputJsonPath, lastStatus?.Summary, out string? finalDecision, out string? finalReason))
             {
                 return await ApplyArbiterDecisionAsync(parent, escalation, pendingRevisionId, finalDecision!, finalReason, cancellationToken).ConfigureAwait(false);
             }
@@ -719,7 +719,7 @@ public sealed class ParentEscalationCoordinator
         }
 
         sb.AppendLine();
-        sb.AppendLine($"你处于只读评估模式，禁止修改仓库代码或调用审批工具。请仅评估是否安全允许该扩范围请求，并将严格 JSON 写入 `{outputJsonPath}`：");
+        sb.AppendLine($"你处于只读评估模式，禁止修改仓库代码或调用审批命令。请仅评估是否安全允许该扩范围请求，将严格 JSON 写入 `{outputJsonPath}`（或在只读禁写沙箱中直接在最终回复输出下方严格 JSON 代码块）：");
         sb.AppendLine("```json");
         sb.AppendLine("{\"decision\":\"approve|reject|escalate\",\"reason\":\"一句话裁决依据\"}");
         sb.AppendLine("```");
@@ -727,49 +727,235 @@ public sealed class ParentEscalationCoordinator
         return sb.ToString();
     }
 
-    private static bool TryParseArbiterDecision(string jsonPath, out string? decision, out string? reason)
+    public static bool TryParseArbiterDecision(
+        string jsonPath,
+        string? statusSummary,
+        out string? decision,
+        out string? reason)
     {
         decision = null;
         reason = null;
-        if (!File.Exists(jsonPath))
+
+        if (!string.IsNullOrWhiteSpace(jsonPath) && File.Exists(jsonPath))
+        {
+            try
+            {
+                string raw = File.ReadAllText(jsonPath, Encoding.UTF8);
+                if (TryParseArbiterDecisionText(raw, depth: 0, out decision, out reason))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // 回退解析会话输出摘要。
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(statusSummary) &&
+            TryParseArbiterDecisionText(statusSummary, depth: 0, out decision, out reason))
+        {
+            return true;
+        }
+
+        if (ReviewVerdictJsonParser.TryLoadFromFileOrSummary(jsonPath, statusSummary, out ParsedReviewVerdict parsed))
+        {
+            decision = parsed.Verdict switch
+            {
+                Enum_ReviewVerdict.Passed => "approve",
+                Enum_ReviewVerdict.NeedsChanges => "reject",
+                Enum_ReviewVerdict.Blocked => "escalate",
+                _ => null
+            };
+            if (!string.IsNullOrWhiteSpace(decision))
+            {
+                reason = string.IsNullOrWhiteSpace(parsed.Summary)
+                    ? (parsed.Findings.Count > 0 ? string.Join("；", parsed.Findings) : null)
+                    : parsed.Summary;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static readonly string[] ArbiterEnvelopeProperties =
+        ["item", "result", "message", "content", "text", "output", "response"];
+
+    private static bool TryParseArbiterDecisionText(string? rawText, int depth, out string? decision, out string? reason)
+    {
+        decision = null;
+        reason = null;
+        if (depth > ReviewVerdictJsonParser.MaxParseDepth || string.IsNullOrWhiteSpace(rawText))
         {
             return false;
         }
 
+        string trimmed = rawText.Trim();
+        if (trimmed.StartsWith('{') && trimmed.EndsWith('}') &&
+            TryParseArbiterJsonDocument(trimmed, depth, out decision, out reason))
+        {
+            return true;
+        }
+
+        // 反向扫描 fenced 代码块
+        List<(int Start, int End)> fences = [];
+        int searchPos = 0;
+        while (searchPos < trimmed.Length)
+        {
+            int openIdx = trimmed.IndexOf("```", searchPos, StringComparison.Ordinal);
+            if (openIdx < 0)
+            {
+                break;
+            }
+
+            int afterOpen = openIdx + 3;
+            int newlineIdx = trimmed.IndexOf('\n', afterOpen);
+            int inlineCloseIdx = trimmed.IndexOf("```", afterOpen, StringComparison.Ordinal);
+            if (inlineCloseIdx >= 0 && (newlineIdx < 0 || inlineCloseIdx < newlineIdx))
+            {
+                fences.Add((afterOpen, inlineCloseIdx));
+                searchPos = inlineCloseIdx + 3;
+                continue;
+            }
+
+            if (newlineIdx < 0)
+            {
+                break;
+            }
+
+            int contentStart = newlineIdx + 1;
+            int closeIdx = trimmed.IndexOf("```", contentStart, StringComparison.Ordinal);
+            if (closeIdx < 0)
+            {
+                break;
+            }
+
+            fences.Add((contentStart, closeIdx));
+            searchPos = closeIdx + 3;
+        }
+
+        for (int i = fences.Count - 1; i >= 0; i--)
+        {
+            string block = trimmed[fences[i].Start..fences[i].End].Trim();
+            if (!string.IsNullOrWhiteSpace(block) &&
+                TryParseArbiterDecisionText(block, depth + 1, out decision, out reason))
+            {
+                return true;
+            }
+        }
+
+        // 反向扫描 JSONL 事件流（兼容 Codex exec --json / Claude stream-json）
+        if (trimmed.IndexOf('\n') >= 0)
+        {
+            string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length >= 2 && line[0] == '{' && line[^1] == '}' &&
+                    TryParseArbiterJsonDocument(line, depth, out decision, out reason))
+                {
+                    return true;
+                }
+            }
+        }
+
+        int firstBrace = trimmed.IndexOf('{');
+        int lastBrace = trimmed.LastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace &&
+            TryParseArbiterJsonDocument(trimmed[firstBrace..(lastBrace + 1)], depth, out decision, out reason))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseArbiterJsonDocument(string jsonText, int depth, out string? decision, out string? reason)
+    {
+        decision = null;
+        reason = null;
         try
         {
-            string raw = File.ReadAllText(jsonPath, Encoding.UTF8);
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                return false;
-            }
-
-            using JsonDocument doc = JsonDocument.Parse(raw);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
-                !doc.RootElement.TryGetProperty("decision", out JsonElement decEl) ||
-                decEl.ValueKind != JsonValueKind.String)
-            {
-                return false;
-            }
-
-            string? parsedDecision = decEl.GetString()?.Trim().ToLowerInvariant();
-            if (parsedDecision is not ("approve" or "reject" or "escalate"))
-            {
-                return false;
-            }
-
-            decision = parsedDecision;
-            if (doc.RootElement.TryGetProperty("reason", out JsonElement reasonEl) &&
-                reasonEl.ValueKind == JsonValueKind.String)
-            {
-                reason = reasonEl.GetString();
-            }
-            return true;
+            using JsonDocument doc = JsonDocument.Parse(jsonText);
+            return TryExtractArbiterDecisionFromElement(doc.RootElement, depth, out decision, out reason);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool TryExtractArbiterDecisionFromElement(JsonElement element, int depth, out string? decision, out string? reason)
+    {
+        decision = null;
+        reason = null;
+        if (depth > ReviewVerdictJsonParser.MaxParseDepth)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            return TryParseArbiterDecisionText(element.GetString(), depth + 1, out decision, out reason);
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            for (int i = element.GetArrayLength() - 1; i >= 0; i--)
+            {
+                if (TryExtractArbiterDecisionFromElement(element[i], depth + 1, out decision, out reason))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, "decision", StringComparison.OrdinalIgnoreCase) &&
+                prop.Value.ValueKind == JsonValueKind.String)
+            {
+                string? parsedDecision = prop.Value.GetString()?.Trim().ToLowerInvariant();
+                if (parsedDecision is "approve" or "reject" or "escalate")
+                {
+                    decision = parsedDecision;
+                    foreach (JsonProperty rProp in element.EnumerateObject())
+                    {
+                        if ((string.Equals(rProp.Name, "reason", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(rProp.Name, "summary", StringComparison.OrdinalIgnoreCase)) &&
+                            rProp.Value.ValueKind == JsonValueKind.String)
+                        {
+                            reason = rProp.Value.GetString();
+                            break;
+                        }
+                    }
+
+                    return true;
+                }
+            }
+        }
+
+        foreach (string envProp in ArbiterEnvelopeProperties)
+        {
+            foreach (JsonProperty prop in element.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, envProp, StringComparison.OrdinalIgnoreCase) &&
+                    TryExtractArbiterDecisionFromElement(prop.Value, depth + 1, out decision, out reason))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public static bool ShouldAutoWakeDesigner(string? escalationKind) =>
@@ -827,9 +1013,9 @@ public sealed class ParentEscalationCoordinator
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         string repoId = _boardService.Config.RepositoryId;
-        string repoArg = profile.SupportsPerSessionMcpBinding || string.IsNullOrWhiteSpace(repoId)
+        string repoFlag = profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(repoId)
             ? string.Empty
-            : $", repoId=\"{repoId}\"";
+            : $" --repo {repoId}";
         StringBuilder sb = new();
         sb.AppendLine($"[父单设计师仲裁] 父单 #{parent.Id}《{parent.Title}》← 子单 #{escalation.ChildTaskId}《{escalation.ChildTaskTitle}》（{FormatKindLabel(escalation.EscalationKind)}）");
         sb.AppendLine($"- 摘要：{escalation.Summary}");
@@ -859,26 +1045,26 @@ public sealed class ParentEscalationCoordinator
         if (escalation.PendingScopeRevisionId.HasValue)
         {
             sb.AppendLine("1. 基于上方预打包上下文与兄弟冲突预检审慎评估：勿盲目放开配置/预算/基线权限，优先指导子单合并用例、精简改动或拆分任务。");
-            sb.AppendLine($"2. 执行裁决（子单若已 Failed 裁决后补调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`）：");
-            sb.AppendLine($"   - 同意：`board_manage_governance(action=\"approve_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, approvalText=\"...\"{repoArg})`");
-            sb.AppendLine($"   - 驳回并给替代方案：`board_manage_governance(action=\"reject_expand\", taskId={escalation.ChildTaskId}, pendingRevisionId={escalation.PendingScopeRevisionId.Value}, fromTaskId={parent.Id}, reason=\"...\"{repoArg})`");
+            sb.AppendLine("2. 执行裁决：");
+            sb.AppendLine($"   - 同意：`agentboard gov approve-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task {parent.Id} --approval-text \"...\"{repoFlag}`");
+            sb.AppendLine($"   - 驳回并给替代方案：`agentboard gov reject-expand {escalation.ChildTaskId} --revision-id {escalation.PendingScopeRevisionId.Value} --from-task {parent.Id} --reason \"...\"{repoFlag}`");
         }
         else if (string.Equals(escalation.EscalationKind, "ChildQuestion", StringComparison.OrdinalIgnoreCase))
         {
             sb.AppendLine("1. 基于上方预打包请示原文与范围摘要评估回复：若涉 `ExcludedScopes` 黑名单（不可直接移除），指导兼容过渡方案或明确边界。");
-            sb.AppendLine($"2. 裁决回复：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Reply\", content=\"...\"{repoArg})`（按需配合 `approve_expand`/`reject_expand` 或 `board_create_task`）。");
+            sb.AppendLine($"2. 裁决回复：`agentboard msg send {escalation.ChildTaskId} --from-task {parent.Id} --kind Reply -m \"...\"{repoFlag}`（按需配合 `agentboard gov approve-expand`/`reject-expand` 或 `agentboard task create`）。");
         }
         else if (string.Equals(escalation.EscalationKind, "DeliveryVerificationFailed", StringComparison.OrdinalIgnoreCase))
         {
             sb.AppendLine("1. 基于上方预打包改动与失败状态核查交付校验失败（未评审改动、范围/黑名单违规或快照不一致），勿盲目重试。");
-            sb.AppendLine($"2. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，必要时调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
+            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
         }
         else
         {
             sb.AppendLine("1. 基于上方预打包状态与改动摘要核查失败根因，区分可修复问题与任务拆分边界调整。");
-            sb.AppendLine($"2. 修复指导：`board_send_message(targetTaskId={escalation.ChildTaskId}, fromTaskId={parent.Id}, kind=\"Instruction\", content=\"...\"{repoArg})`，若已 Failed 则调 `board_retry_task(taskId={escalation.ChildTaskId}{repoArg})`。");
+            sb.AppendLine($"2. 修复指导：`agentboard msg send {escalation.ChildTaskId} --from-task {parent.Id} --kind Instruction -m \"...\"{repoFlag}`。");
         }
-        sb.AppendLine($"3. 按需补查：关键上下文已内联，仅信息不足时再调 `board_list_messages(taskId={parent.Id}, unreadOnly=true{repoArg})` / `board_inspect_task_commits(taskId={escalation.ChildTaskId}{repoArg})` / `board_get_progress(taskId={escalation.ChildTaskId}{repoArg})`。");
+        sb.AppendLine($"3. 按需补查：关键上下文已内联，仅信息不足时再执行 `agentboard msg list {parent.Id} --unread{repoFlag}` / `agentboard task commits {escalation.ChildTaskId}{repoFlag}` / `agentboard task progress {escalation.ChildTaskId}{repoFlag}`。");
         sb.AppendLine("4. 仅做评估调度，**禁止修改主仓库代码**；确需人工拍板时在回复中列明权衡后结束本轮。");
         return sb.ToString();
     }
@@ -1197,9 +1383,9 @@ public sealed class ParentEscalationCoordinator
 
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         string repoId = _boardService.Config.RepositoryId;
-        string repoArg = profile.SupportsPerSessionMcpBinding || string.IsNullOrWhiteSpace(repoId)
+        string repoFlag = profile.SupportsPerSessionContextBinding || string.IsNullOrWhiteSpace(repoId)
             ? string.Empty
-            : $", repoId=\"{repoId}\"";
+            : $" --repo {repoId}";
         StringBuilder sb = new();
         sb.AppendLine($"[AgentBoard 会话唤醒] 工单 #{task.Id}《{task.Title}》");
         sb.AppendLine($"- 原因：{reason}");
@@ -1252,10 +1438,10 @@ public sealed class ParentEscalationCoordinator
 
         if (truncated)
         {
-            string listMsgArgs = profile.SupportsPerSessionMcpBinding
-                ? "unreadOnly=true"
-                : $"taskId={task.Id}, unreadOnly=true{repoArg}";
-            sb.AppendLine($"请按需调 `board_list_messages({listMsgArgs})` 查看完整未读消息并继续推进。");
+            string listMsgCmd = profile.SupportsPerSessionContextBinding
+                ? "agentboard msg list --unread"
+                : $"agentboard msg list {task.Id} --unread{repoFlag}";
+            sb.AppendLine($"请按需执行 `{listMsgCmd}` 查看完整未读消息并继续推进。");
         }
         else if (unreadCount > 0)
         {

@@ -27,29 +27,33 @@ public sealed class HarnessCapabilitiesAndPromptTests
             RemoteName = "upstream"
         };
 
-        // 默认不传 PromptProfile 时应回退到通用 Profile（SupportsPerSessionMcpBinding=false），头部紧凑保留 repoId 且不输出多行加粗警告。
+        // 默认不传 PromptProfile 时应回退到通用 Profile（SupportsPerSessionContextBinding=false），头部紧凑保留 --repo 且不输出多行加粗警告。
         string defaultPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1");
         Assert.DoesNotContain("invoke_subagent", defaultPrompt);
         Assert.DoesNotContain("read_file", defaultPrompt);
         Assert.DoesNotContain("多仓库精准定位", defaultPrompt);
         Assert.DoesNotContain("WaitMsBeforeAsync", defaultPrompt);
-        Assert.Contains("repoId=\"sample-repo-12345678\"", defaultPrompt);
+        Assert.Contains("--repo sample-repo-12345678", defaultPrompt);
+        Assert.Contains("--task 42", defaultPrompt);
+        Assert.DoesNotContain("board_", defaultPrompt);
         Assert.Contains("文件读取工具", defaultPrompt);
 
-        // Antigravity：文件读取工具提示为 read_file，SupportsPerSessionMcpBinding=false 保留紧凑 repoId，首轮不再重复 WaitMsBeforeAsync/NotificationTimeoutSeconds 说教。
+        // Antigravity：文件读取工具提示为 read_file，SupportsPerSessionContextBinding=true 省略 --repo/--task，首轮不再重复 WaitMsBeforeAsync/NotificationTimeoutSeconds 说教。
         string antigravityPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Antigravity);
         Assert.Contains("read_file", antigravityPrompt);
-        Assert.Contains("repoId=\"sample-repo-12345678\"", antigravityPrompt);
+        Assert.True(HarnessPromptProfile.Antigravity.SupportsPerSessionContextBinding);
+        Assert.DoesNotContain("--repo sample-repo-12345678", antigravityPrompt);
+        Assert.DoesNotContain("--task 42", antigravityPrompt);
         Assert.DoesNotContain("WaitMsBeforeAsync=500", antigravityPrompt);
         Assert.DoesNotContain("NotificationTimeoutSeconds", antigravityPrompt);
         Assert.DoesNotContain("多仓库精准定位", antigravityPrompt);
 
-        // Paseo：SupportsPerSessionMcpBinding=true 完全省略 repoId，且不泄漏 Antigravity 工具名。
+        // Paseo：SupportsPerSessionContextBinding=true 完全省略 --repo/--task，且不泄漏 Antigravity 工具名。
         string paseoPrompt = TaskPromptBuilder.BuildInitialPrompt(detail, config, "D:/wt/1", "task/1", promptProfile: HarnessPromptProfile.Paseo);
         Assert.DoesNotContain("invoke_subagent", paseoPrompt);
         Assert.DoesNotContain("read_file", paseoPrompt);
         Assert.DoesNotContain("NotificationTimeoutSeconds", paseoPrompt);
-        Assert.DoesNotContain("repoId", paseoPrompt);
+        Assert.DoesNotContain("--repo", paseoPrompt);
         Assert.True(HarnessPromptProfile.Paseo.SupportsSubagentDelegation);
 
         // Generic：不泄漏特定宿主工具与等待参数。
@@ -87,11 +91,12 @@ public sealed class HarnessCapabilitiesAndPromptTests
         Assert.DoesNotContain("NotificationTimeoutSeconds", genericRetry);
         Assert.DoesNotContain("git fetch", genericRetry);
         Assert.DoesNotContain("git status", genericRetry);
+        Assert.DoesNotContain("board_", genericRetry);
         Assert.Contains("基线：`develop`", genericRetry);
-        Assert.Contains("repoId=\"sample-repo-12345678\"", genericRetry);
-        Assert.Contains("taskId=42", genericRetry);
-        Assert.Contains("board_run_tests", genericRetry);
-        Assert.Contains("board_submit_for_merge", genericRetry);
+        Assert.Contains("--repo sample-repo-12345678", genericRetry);
+        Assert.Contains("--task 42", genericRetry);
+        Assert.Contains("agentboard test run", genericRetry);
+        Assert.Contains("agentboard submit", genericRetry);
 
         string paseoRetry = TaskPromptBuilder.BuildMergeRetryPrompt(
             detail.Task,
@@ -100,14 +105,14 @@ public sealed class HarnessCapabilitiesAndPromptTests
             Enum_MergeFailureKind.RebaseConflict,
             HarnessPromptProfile.Paseo,
             config);
-        Assert.DoesNotContain("repoId", paseoRetry);
-        Assert.DoesNotContain("taskId=", paseoRetry);
+        Assert.DoesNotContain("--repo", paseoRetry);
+        Assert.DoesNotContain("--task", paseoRetry);
         Assert.DoesNotContain("WaitMsBeforeAsync", paseoRetry);
         Assert.DoesNotContain("git fetch", paseoRetry);
         Assert.DoesNotContain("git rebase", paseoRetry);
         Assert.Contains("## 冲突文件与冲突块预诊断", paseoRetry);
         Assert.Contains("`Src/App.cs`", paseoRetry);
-        Assert.Contains("board_run_tests()", paseoRetry);
+        Assert.Contains("agentboard test run --wait", paseoRetry);
     }
 
     // 行为: AgentBoard/内置适配器能力声明与扩展接口隔离
@@ -198,17 +203,18 @@ public sealed class HarnessCapabilitiesAndPromptTests
             RequireParentAuditRound = true
         };
 
-        // 1. 开启开关且存在有效子单时，各 Harness 生成托管 run_parent_audit + 各自降级独立子代理审计指引、技术债/程序边界审查要求、分轮收敛与子单改动文件预览
+        // 1. 开启开关且存在有效子单时，各 Harness 生成托管 agentboard audit run + 各自降级独立子代理审计指引、技术债/程序边界审查要求、分轮收敛与子单改动文件预览
         string agPrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.Antigravity);
         Assert.Contains("父单验收前独立审计轮次", agPrompt);
-        Assert.Contains("run_parent_audit", agPrompt);
+        Assert.Contains("agentboard audit run", agPrompt);
         Assert.Contains("MaxParentAuditRounds", agPrompt);
-        Assert.Contains("board_run_tests", agPrompt);
+        Assert.Contains("agentboard test run", agPrompt);
         Assert.Contains("清理技术债", agPrompt);
         Assert.Contains("不干净的程序边界", agPrompt);
-        Assert.Contains("record_parent_audit", agPrompt);
+        Assert.Contains("agentboard audit record", agPrompt);
         Assert.Contains("invoke_subagent", agPrompt);
         Assert.Contains("Src/Core/Engine.cs", agPrompt);
+        Assert.DoesNotContain("board_", agPrompt);
 
         foreach (HarnessPromptProfile nonAgProfile in new[]
         {
@@ -220,9 +226,10 @@ public sealed class HarnessCapabilitiesAndPromptTests
         {
             string prompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: nonAgProfile);
             Assert.Contains("父单验收前独立审计轮次", prompt);
-            Assert.Contains("record_parent_audit", prompt);
+            Assert.Contains("agentboard audit record", prompt);
             Assert.Contains("严禁复用历史轮次的子代理", prompt);
             Assert.DoesNotContain("invoke_subagent", prompt);
+            Assert.DoesNotContain("board_", prompt);
         }
 
         string claudePrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, enabledConfig, null, null, promptProfile: HarnessPromptProfile.ClaudeCode);
@@ -244,7 +251,7 @@ public sealed class HarnessCapabilitiesAndPromptTests
         };
         string disabledPrompt = TaskPromptBuilder.BuildInitialPrompt(parentDetail, disabledConfig, null, null, promptProfile: HarnessPromptProfile.Antigravity);
         Assert.DoesNotContain("父单验收前独立审计轮次", disabledPrompt);
-        Assert.DoesNotContain("record_parent_audit", disabledPrompt);
+        Assert.DoesNotContain("agentboard audit record", disabledPrompt);
 
         // 3. 普通叶子子单（无子单）与仅含 Cancelled 子单的父单，不输出父单独立审计章节
         TaskDetailSnapshot leafDetail = new()
@@ -259,7 +266,7 @@ public sealed class HarnessCapabilitiesAndPromptTests
         };
         string leafPrompt = TaskPromptBuilder.BuildInitialPrompt(leafDetail, enabledConfig, "D:/wt/101", "task/t-101", promptProfile: HarnessPromptProfile.Antigravity);
         Assert.DoesNotContain("父单验收前独立审计轮次", leafPrompt);
-        Assert.DoesNotContain("record_parent_audit", leafPrompt);
+        Assert.DoesNotContain("agentboard audit record", leafPrompt);
 
         TaskDetailSnapshot cancelledOnlyDetail = new()
         {

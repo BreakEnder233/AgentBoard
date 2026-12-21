@@ -19,11 +19,14 @@ public static class AdapterConsts
     public const string PASEO_MERGED_LABEL_KEY = "agentboard_merged";
     public const string PASEO_REPO_LABEL_KEY = "agentboard_repo";
     public const string PASEO_PROFILE_LABEL_KEY = "agentboard_profile";
+    public const string PASEO_READ_ONLY_LABEL_KEY = "read_only";
+    public const string PASEO_READ_ONLY_KIND_LABEL_KEY = "read_only_kind";
     public const string ENV_AGENTBOARD_REPO_ID = "AGENTBOARD_REPO_ID";
     public const string ENV_AGENTBOARD_TASK_ID = "AGENTBOARD_TASK_ID";
     public const string ENV_AGENTBOARD_SESSION_ID = "AGENTBOARD_SESSION_ID";
     public const string ENV_AGENTBOARD_ROLE = "AGENTBOARD_ROLE";
     public const string ENV_AGENTBOARD_TOOL_PROFILE = "AGENTBOARD_TOOL_PROFILE";
+    public const string ENV_AGENTBOARD_SERVER_URL = "AGENTBOARD_SERVER_URL";
     public const string ENV_AGENTBOARD_MCP_MODE = "AGENTBOARD_MCP_MODE";
     public const string TOOL_PROFILE_WORKER = "worker";
     public const string TOOL_PROFILE_ORCHESTRATOR = "orchestrator";

@@ -125,7 +125,7 @@ public sealed class TaskDeliveryGateService
                 task.Id,
                 reason,
                 candidateFingerprint: check.HeadTreeHash,
-                suggestedActions: [$"board_run_tests(taskId={task.Id}, verifyPreset=\"{preset}\")"]);
+                suggestedActions: [$"agentboard test run {task.Id} --preset \"{preset}\" --wait"]);
         }
     }
 

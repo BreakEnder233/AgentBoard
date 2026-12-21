@@ -130,7 +130,7 @@ public sealed class ParentIndependentAuditService
                 auditorId,
                 sessionId: null,
                 unavailableMsg,
-                $"可降级为手工派遣全新独立子代理审查后调用 board_manage_governance(action=\"record_parent_audit\", taskId={parentTaskId}, auditorId=\"<唯一ID>\", verdict=...)。");
+                $"可降级为手工派遣全新独立子代理审查后执行 `agentboard audit record {parentTaskId} --auditor-id <唯一ID> --verdict Passed|NeedsChanges`。");
         }
 
         if (!adapter.IsAvailable)
@@ -143,7 +143,7 @@ public sealed class ParentIndependentAuditService
                 auditorId,
                 sessionId: null,
                 unavailableMsg,
-                $"适配器 '{targetAdapterName}' 当前不可用；可降级为手工派遣全新独立子代理审查后调用 board_manage_governance(action=\"record_parent_audit\", taskId={parentTaskId}, auditorId=\"<唯一ID>\", verdict=...)。");
+                $"适配器 '{targetAdapterName}' 当前不可用；可降级为手工派遣全新独立子代理审查后执行 `agentboard audit record {parentTaskId} --auditor-id <唯一ID> --verdict Passed|NeedsChanges`。");
         }
 
         // 2) 采集审前工作区指纹/状态（Git 隔离工作区先按配置自动暂存提交范围内改动，确保 ..HEAD Diff 与指纹一致）
@@ -193,7 +193,7 @@ public sealed class ParentIndependentAuditService
                 auditorId,
                 sessionId: null,
                 $"父工单 #{parentTaskId} 的隔离工作区存在未提交改动（{dirtyPreview}），无法基于 HEAD 生成准确的增量审计 Diff。",
-                $"请先在父工单隔离工作区提交改动（或启用 AutoStageInScopeChangesOnVerifyOrSubmit）后再重新调用 board_manage_governance(action=\"run_parent_audit\", taskId={parentTaskId})。");
+                $"请先在父工单隔离工作区提交改动（或启用 AutoStageInScopeChangesOnVerifyOrSubmit）后再重新执行 `agentboard audit run {parentTaskId}`。");
         }
 
         string? preParentCandidateFp = string.IsNullOrWhiteSpace(preWorktree?.Fingerprint) ? null : preWorktree.Fingerprint;
@@ -247,7 +247,7 @@ public sealed class ParentIndependentAuditService
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = hasParentWorktree ? parent.WorktreePath! : _boardService.Config.RepositoryRoot,
                 ModelOverride = string.IsNullOrWhiteSpace(resolvedModel) ? null : resolvedModel,
-                ReadOnlyMode = true,
+                ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
                 PromptTempDirectory = storageDir,
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
@@ -375,7 +375,7 @@ public sealed class ParentIndependentAuditService
                 auditorId,
                 launched?.SessionId,
                 failReason,
-                $"可重试 board_manage_governance(action=\"run_parent_audit\", taskId={parentTaskId})，或降级为手工派遣子代理后调用 record_parent_audit。");
+                $"可重试 `agentboard audit run {parentTaskId}`，或降级为手工派遣子代理后执行 `agentboard audit record {parentTaskId}`。");
         }
 
         // 8) 确定本轮审计基线/提交标识并保存非 Git 增量快照（供下一轮 R2+ 增量 Diff 对比）
@@ -553,10 +553,9 @@ public sealed class ParentIndependentAuditService
         string verdictRelativePath = $"audits/{Path.GetFileName(verdictFilePath)}";
         sb.AppendLine();
         sb.AppendLine("## 输出严格 JSON 裁决");
-        sb.AppendLine($"请通过以下任一只读安全通道输出严格 JSON 裁决（严禁修改代码仓库文件，不要调用审批/合入/治理写入工具；如父单 `[收尾]` 后续需要改代码跑全量测试，应提示父单走 `board_run_tests` 托管队列而非终端裸跑）：");
+        sb.AppendLine($"请通过以下任一只读安全通道输出严格 JSON 裁决（严禁修改代码仓库文件，不要调用审批/合入/治理写入命令；如父单 `[收尾]` 后续需要改代码跑全量测试，应提示父单走 `agentboard test run --wait` 托管队列而非终端裸跑）：");
         sb.AppendLine($"1. 直接写入工单存储路径 `{verdictFilePath}`；");
-        sb.AppendLine($"2. 若当前处于只读文件沙箱（如 Paseo `--mode plan` / Claude Code `--permission-mode plan` / Codex `-s read-only`），调用 `board_manage_attachments(action=\"write_text\", taskId={parent.Id}, relativePath=\"{verdictRelativePath}\", content=\"<下方JSON>\")` 写入工单独立存储区（不触碰代码仓）；");
-        sb.AppendLine("3. 或直接在最终回复正文输出下方严格 JSON 代码块（CLI 会话退出后将自动从输出中解析）。");
+        sb.AppendLine($"2. 若处于严格只读禁写沙箱（如 Codex `-s read-only` / Claude Code `--permission-mode dontAsk` / Paseo `--mode plan`），直接在最终回复正文输出下方严格 JSON 代码块（会话结束后将自动从输出中解析；若可联网也可执行 `agentboard file write {parent.Id} --relative-path \"{verdictRelativePath}\" --content \"<下方JSON>\"` 写入工单独立存储区）。");
         sb.AppendLine("```json");
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges" | "Blocked", "summary": "一句话总结本轮审查结论", "findings": ["[P1] 文件路径:行号 具体缺陷说明", "[Nit] 可选改进建议"]}""");
         sb.AppendLine("```");
@@ -997,8 +996,8 @@ public sealed class ParentIndependentAuditService
         if (round.Verdict == Enum_ReviewVerdict.Passed)
         {
             return autoConvergedAtCap
-                ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且无真 [P0]，非 [P0] 建议已降级为 [Nit] 记入审计报告（{round.ReportPath}）并自动放行 Passed。现在可收尾关闭父单（board_complete_task 或 board_submit_for_merge）。"
-                : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达成共识 Passed（报告：{round.ReportPath}）。现在可进行父单收尾（按需编写 Walkthrough 后调用 board_complete_task 或 board_submit_for_merge 关闭父单）。";
+                ? $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达上限且无真 [P0]，非 [P0] 建议已降级为 [Nit] 记入审计报告（{round.ReportPath}）并自动放行 Passed。现在可收尾关闭父单（`agentboard complete` 或 `agentboard submit`）。"
+                : $"第 {round.RoundNumber}/{maxRounds} 轮独立审计已达成共识 Passed（报告：{round.ReportPath}）。现在可进行父单收尾（按需编写 Walkthrough 后执行 `agentboard complete` 或 `agentboard submit` 关闭父单）。";
         }
 
         if (escalatedToHuman || round.Verdict == Enum_ReviewVerdict.Blocked)
@@ -1011,7 +1010,7 @@ public sealed class ParentIndependentAuditService
         string diffHint = vcs.SupportsLocalCommit && !string.IsNullOrWhiteSpace(round.AuditedCommitHash)
             ? $"git diff {round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)]}..HEAD"
             : $"相对上轮基线（{(string.IsNullOrWhiteSpace(round.AuditedCommitHash) ? "上轮快照" : round.AuditedCommitHash[..Math.Min(12, round.AuditedCommitHash.Length)])}）的增量改动（非 Git 模式无需 git 命令）";
-        return $"第 {round.RoundNumber}/{maxRounds} 轮独立审计未通过（{round.Verdict}，阻塞项={round.BlockingFindingsCount}，报告：{round.ReportPath}）。请由父单修复阻塞项（在 `[收尾]` 修改代码跑全量测试须走 `board_run_tests` 托管队列而非终端裸跑），修复后再调 `board_manage_governance(action=\"run_parent_audit\", taskId={parentTaskId})` 自动针对增量改动（{diffHint}）复审。";
+        return $"第 {round.RoundNumber}/{maxRounds} 轮独立审计未通过（{round.Verdict}，阻塞项={round.BlockingFindingsCount}，报告：{round.ReportPath}）。请由父单修复阻塞项（在 `[收尾]` 修改代码跑全量测试须走 `agentboard test run --wait` 托管队列而非终端裸跑），修复后再执行 `agentboard audit run {parentTaskId}` 自动针对增量改动（{diffHint}）复审。";
     }
 
     private static ParentIndependentAuditResult BuildFailureResult(

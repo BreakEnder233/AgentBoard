@@ -756,6 +756,7 @@ public sealed class Phase2TestScaleAndArbiterTests : IDisposable
         Assert.Empty(designerAdapter.Launches);
         AdapterLaunchRequest reqA = Assert.Single(flashAdapter.Launches);
         Assert.True(reqA.ReadOnlyMode);
+        Assert.Equal(Enum_ReadOnlyModeKind.StrictNoNetwork, reqA.ReadOnlyModeKind);
         Assert.Equal(repoDir, reqA.WorktreePath);
         Assert.Equal("flash-m", reqA.ModelOverride);
         Assert.Contains("Src/SiblingModule/**", reqA.Prompt);

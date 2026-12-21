@@ -725,7 +725,7 @@ public sealed class TaskBoardService
                 if (!preExecution)
                 {
                     throw new InvalidOperationException(
-                        $"工单 #{taskId} 已进入规划/执行阶段（{task.Status}），不能直接通过 board_update_task 放宽 AllowedScopes；请调用 board_manage_governance(action=\"request_expand\") 申请扩范围。");
+                        $"工单 #{taskId} 已进入规划/执行阶段（{task.Status}），不能直接通过 `agentboard task update` 放宽 AllowedScopes；请执行 `agentboard scope expand {taskId} --paths \"...\" --reason \"...\"` 申请扩范围。");
                 }
 
                 normalizedUpdatedAllowedScopes = TaskGovernanceService.ValidateAndNormalizeScopePatterns(request.AllowedScopes, _config.RepositoryRoot, task.WorktreePath);
@@ -2160,6 +2160,9 @@ public sealed class TaskBoardService
             EnsureNotActiveWorkflowLegacyLifecycle(preCheck, "提交方案");
         }
 
+        // 6-VCS InteractiveCli 只读工作区零篡改强校验：在提交方案前验证源码树与派发前基线完全一致。
+        _governanceService?.EnsureReadOnlyWorkspaceUntampered(taskId, $"plan:{taskId}");
+
         string? resolvedPlanPath = string.IsNullOrWhiteSpace(planDocPath) ? null : planDocPath.Trim();
         if (!string.IsNullOrWhiteSpace(planContent))
         {
@@ -2207,6 +2210,7 @@ public sealed class TaskBoardService
             updated = task;
         }
 
+        _governanceService?.ClearReadOnlyWorkspaceBaseline($"plan:{updated.Id}");
         _governanceService?.NotifyParentEscalation(updated, $"子工单 #{updated.Id}《{updated.Title}》已提交方案（v{updated.CurrentPlanVersion}），进入 PlanReady 等待审阅批准。");
         _notifier.NotifyChanged($"task_plan_ready:{updated.Id}");
         return updated;

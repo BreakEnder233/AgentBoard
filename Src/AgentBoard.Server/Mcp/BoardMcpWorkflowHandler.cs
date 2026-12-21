@@ -187,7 +187,7 @@ public sealed class BoardMcpWorkflowHandler
                 if (runId.StartsWith(TaskBoundRunIdPrefix, StringComparison.Ordinal))
                 {
                     throw new InvalidOperationException(
-                        "[SESSION_LOCAL_ONLY] board_workflow_run(cancel) 仅限 session_local（wfl_*）运行；取消工单工作流请使用 board_cancel_task。");
+                        "[SESSION_LOCAL_ONLY] `agentboard wf cancel` 仅限 session_local（wfl_*）运行；取消工单工作流请使用 `agentboard task cancel`。");
                 }
 
                 if (!runId.StartsWith(SessionLocalWorkflowService.SessionLocalRunIdPrefix, StringComparison.Ordinal))
@@ -444,7 +444,7 @@ public sealed class BoardMcpWorkflowHandler
             if (scopeCheck.IsViolation)
             {
                 throw new InvalidOperationException(
-                    $"[SCOPE_VIOLATION] 目标路径 '{targetRelativePath}' 超出工单 #{taskId.Value} 批准修改范围（AllowedScopes）或命中黑名单（ExcludedScopes），请先调用 board_manage_governance(action=\"request_expand\") 申请扩范围。");
+                    $"[SCOPE_VIOLATION] 目标路径 '{targetRelativePath}' 超出工单 #{taskId.Value} 批准修改范围（AllowedScopes）或命中黑名单（ExcludedScopes），请先执行 `agentboard scope expand {taskId.Value} --paths \"...\"` 申请扩范围。");
             }
 
             worktreeRoot = detail.Task.WorktreePath;
@@ -1463,7 +1463,7 @@ public sealed class BoardMcpWorkflowHandler
         if (McpJsonArgReader.GetLong(args, "taskId").HasValue)
         {
             throw new InvalidOperationException(
-                "[SESSION_LOCAL_ONLY] board_workflow_run(start) 仅支持轻量 session_local 运行（禁止绑定 taskId）；如需启动工单工作流，请使用 board_create_task。");
+                "[SESSION_LOCAL_ONLY] `agentboard wf start` 仅支持轻量 session_local 运行（禁止绑定 taskId）；如需启动工单工作流，请使用 `agentboard task create`。");
         }
 
         string? carrierRaw = McpJsonArgReader.GetString(args, "carrier") ?? McpJsonArgReader.GetString(args, "carrierKind");

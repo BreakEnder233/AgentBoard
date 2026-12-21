@@ -39,7 +39,7 @@ steps:
       目标说明：
       {{task.description}}
 
-      请调用 `board_get_task` / `board_list_tasks(parentTaskId={{task.id}})` / `board_inspect_task_commits` 核对全部子单提交、交付摘要与跨模块边界，整理一份结构化的汇总与自检报告写入运行存储目录的 `wrapup-summary.md`（供下一步独立审计审阅）。
+      请执行 `agentboard task get {{task.id}}` / `agentboard task list --parent {{task.id}}` / `agentboard task commits <子单ID>` 核对全部子单提交、交付摘要与跨模块边界，整理一份结构化的汇总与自检报告写入运行存储目录的 `wrapup-summary.md`（供下一步独立审计审阅）。
     outputs:
       - path: wrapup-summary.md
         required: true

@@ -466,7 +466,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         board.BindWorktreeLocation(c1.Id, l1.BranchName, l1.WorktreePath, l1.BaseCommitHash);
         string devPrompt = TaskPromptBuilder.BuildInitialPrompt(board.GetTaskDetail(c1.Id)!, config, l1.WorktreePath, l1.BranchName);
         Assert.Contains("Submit-and-Exit", devPrompt);
-        Assert.DoesNotContain("board_manage_governance(action=\"record_review\"", devPrompt);
+        Assert.DoesNotContain("board_", devPrompt);
 
         await CommitFileAsync(l1.WorktreePath, "src/feature1.txt", "clean v1\n", "feat1");
 
@@ -480,7 +480,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         await coordinator.ProcessMergeAsync(board.GetTaskDetail(c1.Id)!.Task, CancellationToken.None);
         TaskDetailSnapshot merged1 = board.GetTaskDetail(c1.Id)!;
         Assert.Equal(Enum_TaskStatus.Done, merged1.Task.Status);
-        Assert.Contains(reviewAdapter.LaunchHistory, r => r.ReadOnlyMode && r.Task.Id == c1.Id);
+        Assert.Contains(reviewAdapter.LaunchHistory, r => r.ReadOnlyMode && r.ReadOnlyModeKind == Enum_ReadOnlyModeKind.StrictNoNetwork && r.Task.Id == c1.Id);
         Assert.Equal(Enum_ReviewVerdict.Passed, merged1.Task.LatestReviewVerdict);
         string mainHeadAfterT1 = await GetGitHeadAsync(mainRepo);
 
@@ -650,11 +650,12 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         Assert.Equal("commit-r1-999999", r1.GetProperty("auditedCommitHash").GetString());
         Assert.False(r1.GetProperty("auditRoundCapReached").GetBoolean());
 
-        // 验证 R2+ 收尾提示词零 git diff 硬编码并引导调用托管 run_parent_audit 增量复审
+        // 验证 R2+ 收尾提示词零 git diff 硬编码并引导执行托管 agentboard audit run 增量复审
         TaskDetailSnapshot afterR1 = board.GetTaskDetail(parent.Id)!;
         string r2Prompt = TaskPromptBuilder.BuildInitialPrompt(afterR1, config, null, null);
         Assert.DoesNotContain("git diff", r2Prompt);
-        Assert.Contains("run_parent_audit", r2Prompt);
+        Assert.Contains("agentboard audit run", r2Prompt);
+        Assert.DoesNotContain("board_", r2Prompt);
         Assert.Contains("已完成第 1/2 轮", r2Prompt);
         Assert.Contains("[P1] 边界缺少校验", r2Prompt);
         Assert.Contains("MaxParentAuditRounds=2", r2Prompt);

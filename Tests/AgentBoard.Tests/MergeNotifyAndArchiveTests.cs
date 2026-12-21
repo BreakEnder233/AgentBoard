@@ -102,7 +102,7 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
         });
 
         string? waitCmd = submitResp.RootElement.GetProperty("waitMergeCommand").GetString();
-        Assert.Contains($"--wait-merge {task.Id}", waitCmd);
+        Assert.Contains($"agentboard wait merge {task.Id}", waitCmd);
 
         Task<MergeOutcomeSignal> waitTask = _mergeWaitHub.WaitForMergeOutcomeAsync(task.Id, CancellationToken.None);
         Assert.True(_mergeWaitHub.HasActiveWaiter(task.Id));
@@ -586,12 +586,12 @@ public sealed class MergeNotifyAndArchiveTests : IDisposable
 
         string pushRejectedPrompt = AgentBoard.Adapters.Prompts.TaskPromptBuilder.BuildMergeRetryPrompt(
             task, "推送被拒", "non-fast-forward", Enum_MergeFailureKind.PushRejected);
-        Assert.Contains("无需重跑 `board_run_tests`", pushRejectedPrompt);
+        Assert.Contains("无需重跑 `agentboard test run`", pushRejectedPrompt);
 
         string verifyFailedPrompt = AgentBoard.Adapters.Prompts.TaskPromptBuilder.BuildMergeRetryPrompt(
             task, "测试失败", "Assert failed", Enum_MergeFailureKind.VerifyFailed);
-        Assert.DoesNotContain("无需重跑 `board_run_tests`", verifyFailedPrompt);
-        Assert.Contains("board_run_tests(taskId=121)", verifyFailedPrompt);
+        Assert.DoesNotContain("无需重跑 `agentboard test run`", verifyFailedPrompt);
+        Assert.Contains("agentboard test run --task 121 --wait", verifyFailedPrompt);
     }
 
     private TaskItem CreateRunningTask(string title, string sessionId)

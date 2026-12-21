@@ -27,6 +27,7 @@ public sealed class HarnessCapabilities
 
     public HarnessPromptProfile PromptProfile { get; init; } = HarnessPromptProfile.Generic;
     public bool SupportsPerSessionMcpBinding => PromptProfile.SupportsPerSessionMcpBinding;
+    public bool SupportsPerSessionContextBinding => PromptProfile.SupportsPerSessionContextBinding;
     public bool SupportsReadOnlyLaunchMode => PromptProfile.SupportsReadOnlyLaunchMode;
 
     public static HarnessCapabilities CreateDefault(string adapterName)

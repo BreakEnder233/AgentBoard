@@ -96,7 +96,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         Assert.True(woke);
         Assert.Single(adapter.SentPrompts);
         Assert.Equal("designer-session-001", adapter.SentPrompts[0].SessionId);
-        Assert.Contains("reject_expand", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.Contains("agentboard gov reject-expand", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
         Assert.Empty(adapter.LaunchedRequests);
 
         // 施工子单不允许自审自身扩范围申请
@@ -227,7 +227,8 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         Assert.Single(adapter.SentPrompts);
         Assert.Equal("designer-session-001", adapter.SentPrompts[0].SessionId);
         Assert.Contains("交付校验失败", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
-        Assert.Contains("board_inspect_task_commits", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.Contains("agentboard task commits", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("board_", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
 
         // 验证合并失败超上限（MergeFailed）与非阻塞失败（ChildFailed）同样纳入自动唤醒白名单，而普通 Notice 不触发自动唤醒
         TaskItem childMerge = board.CreateTask(new CreateTaskRequest
@@ -287,11 +288,11 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
             PublishImmediately = true
         });
 
-        // 1) 黑名单拦截应给出通过 board_send_message 请示父单的指引
+        // 1) 黑名单拦截应给出通过 agentboard msg send 请示父单的指引
         GovernanceGateException excludedEx = Assert.Throws<GovernanceGateException>(() =>
             gov.RequestExpandScope(child.Id, ["Godot/galaxy-box/scripts/Editor/Studio/EditorStudioWorkflowHelper.cs"], "唯一编译引用"));
         Assert.Equal("EXCLUDED_SCOPE_FORBIDDEN", excludedEx.Code);
-        Assert.Contains(excludedEx.SuggestedActions, a => a.Contains($"board_send_message(targetTaskId={parent.Id}", StringComparison.Ordinal));
+        Assert.Contains(excludedEx.SuggestedActions, a => a.Contains($"agentboard msg send {parent.Id}", StringComparison.Ordinal));
 
         // 2) 即使父单挂着 SessionWakeHub（--wait-task，仅听依赖完成、不听信箱），也不能吞掉子单请示升级
         using CancellationTokenSource wakeCts = new();
@@ -324,8 +325,8 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         Assert.Single(adapter.SentPrompts);
         Assert.Equal("designer-session-404", adapter.SentPrompts[0].SessionId);
         Assert.Contains("协作请示消息", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
-        Assert.Contains($"board_list_messages(taskId={parent.Id}", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
-        Assert.Contains("kind=\"Reply\"", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.Contains($"agentboard msg list {parent.Id}", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
+        Assert.Contains("--kind Reply", adapter.SentPrompts[0].Prompt, StringComparison.Ordinal);
 
         wakeCts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sessionWaitTask);
@@ -454,7 +455,7 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
         using JsonDocument reqPayload = JsonDocument.Parse(reqText);
         Assert.False(reqPayload.RootElement.GetProperty("autoApproved").GetBoolean());
         Assert.Equal(parent.Id, reqPayload.RootElement.GetProperty("escalatedToParentTaskId").GetInt64());
-        Assert.Contains("board_wait_tasks", reqPayload.RootElement.GetProperty("nextStepHint").GetString(), StringComparison.Ordinal);
+        Assert.Contains("agentboard collab wait", reqPayload.RootElement.GetProperty("nextStepHint").GetString(), StringComparison.Ordinal);
         long pendingId = reqPayload.RootElement.GetProperty("revision").GetProperty("id").GetInt64();
 
         string rejectRpc = JsonSerializer.Serialize(new
@@ -518,9 +519,10 @@ public sealed class ParentEscalationAndScopeRejectTests : IDisposable
             branchName: "agent/task-391",
             vcsCapabilities: VcsCapabilities.GitDefault);
 
-        Assert.Contains("严禁直接跳过父单找人工介入", prompt, StringComparison.Ordinal);
-        Assert.Contains("board_wait_tasks(callerTaskId=391", prompt, StringComparison.Ordinal);
+        Assert.Contains("严禁跳过父单找人工", prompt, StringComparison.Ordinal);
+        Assert.Contains("agentboard collab wait --task 391", prompt, StringComparison.Ordinal);
         Assert.Contains("父单 `#390`", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("board_", prompt, StringComparison.Ordinal);
     }
 
     [Fact]

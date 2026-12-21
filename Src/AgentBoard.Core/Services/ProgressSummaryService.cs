@@ -183,9 +183,9 @@ public sealed class ProgressSummaryService
             summary.RecentEvents.RemoveAt(summary.RecentEvents.Count - 1);
             summary.OmittedEventsCount = Math.Max(0, totalEventCount - summary.RecentEvents.Count);
             summary.Truncated = true;
-            if (!summary.Pointers.Contains("board_get_timeline"))
+            if (!summary.Pointers.Contains("agentboard analytics timeline"))
             {
-                summary.Pointers.Add("board_get_timeline");
+                summary.Pointers.Add("agentboard analytics timeline");
             }
         }
 
@@ -283,14 +283,14 @@ public sealed class ProgressSummaryService
 
     private static List<string> BuildPointers(long taskId, bool hasSubtasks, bool hasOmittedEvents)
     {
-        List<string> pointers = [$"board_get_task(taskId={taskId})"];
+        List<string> pointers = [$"agentboard task get {taskId}"];
         if (hasOmittedEvents)
         {
-            pointers.Add("board_get_timeline");
+            pointers.Add("agentboard analytics timeline");
         }
         if (hasSubtasks)
         {
-            pointers.Add($"board_list_tasks(parentTaskId={taskId})");
+            pointers.Add($"agentboard task list --parent {taskId}");
         }
         return pointers;
     }

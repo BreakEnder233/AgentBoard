@@ -132,8 +132,9 @@ public sealed class OldTestLocatorAndSubmitGateTests : IDisposable
 
         Assert.Contains("同步定位并更新受影响的旧测试", devPrompt);
         Assert.Contains("affected", devPrompt);
-        Assert.Contains("board_run_tests", devPrompt);
-        Assert.Contains("与测试验证记录", devPrompt);
+        Assert.Contains("agentboard test run", devPrompt);
+        Assert.Contains("agentboard submit", devPrompt);
+        Assert.DoesNotContain("board_", devPrompt);
     }
 
     [Theory]
@@ -186,7 +187,7 @@ public sealed class OldTestLocatorAndSubmitGateTests : IDisposable
         if (!expectedAllowed)
         {
             Assert.Equal("affected", result.RecommendedPreset);
-            Assert.Contains("board_run_tests", result.BlockReason);
+            Assert.Contains("agentboard test run", result.BlockReason);
         }
     }
 

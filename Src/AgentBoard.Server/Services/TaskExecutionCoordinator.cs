@@ -470,11 +470,29 @@ public sealed class TaskExecutionCoordinator : IDisposable
             }
 
             IHarnessAdapter adapter = _adapterRegistry.Resolve(task.AdapterName);
-            bool launchReadOnly =
+            bool isPlanOnlyLeaf =
                 task.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
                 detail.Subtasks.Count == 0 &&
-                _boardService.Config.EnforceReadOnlyInPlanOnly &&
+                _boardService.Config.EnforceReadOnlyInPlanOnly;
+            bool launchReadOnly =
+                isPlanOnlyLeaf &&
                 adapter.Capabilities.SupportsReadOnlyLaunchMode;
+            Enum_ReadOnlyModeKind readOnlyModeKind = launchReadOnly
+                ? Enum_ReadOnlyModeKind.InteractiveCli
+                : Enum_ReadOnlyModeKind.None;
+
+            if (isPlanOnlyLeaf)
+            {
+                string baselineDir = !string.IsNullOrWhiteSpace(worktreePath) && Directory.Exists(worktreePath)
+                    ? worktreePath
+                    : _boardService.Config.RepositoryRoot;
+                _governanceService?.RecordReadOnlyWorkspaceBaseline(
+                    task.Id,
+                    $"plan:{task.Id}",
+                    baselineDir,
+                    _vcsProvider.Capabilities.VcsKind,
+                    _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
+            }
 
             List<string> tags =
             [
@@ -495,7 +513,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = worktreePath,
                 ModelOverride = effectiveLaunchModel,
-                ReadOnlyMode = launchReadOnly,
+                ReadOnlyModeKind = readOnlyModeKind,
                 PromptTempDirectory = detail.StorageDirPath,
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = ResolveLaunchToolProfile(task.ExecutionMode, detail.Subtasks.Count > 0, task.ParentTaskId.HasValue),
@@ -1762,7 +1780,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                             if (scalePolicy.BlockOnViolation)
                             {
                                 List<string> suggestions = detail.Task.ParentTaskId.HasValue
-                                    ? [$"board_send_message(targetTaskId={detail.Task.ParentTaskId.Value}, fromTaskId={detail.Task.Id}, kind=\"Question\", content=\"申请测试体量豁免：{string.Join("；", guardResult.Violations)}\")"]
+                                    ? [$"agentboard msg send {detail.Task.ParentTaskId.Value} --from-task {detail.Task.Id} --kind Question -m \"申请测试体量豁免：{string.Join("；", guardResult.Violations)}\""]
                                     : [$"请经看板 UI 人工授予定量豁免（/api/tasks/{detail.Task.Id}/governance/grant-scale-waiver），或精简/拆分新增测试规模。"];
                                 throw new GovernanceGateException(
                                     "TEST_SCALE_POLICY_VIOLATION",
@@ -2711,11 +2729,29 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 _vcsProvider.Capabilities);
             string resumePrompt = $"{basePrompt}\n\n## 休眠断点续跑摘要\n{checkpointSummary}";
 
-            bool launchReadOnly =
+            bool isPlanOnlyLeaf =
                 restored.ExecutionMode == Enum_ExecutionMode.PlanOnly &&
                 latestDetail.Subtasks.Count == 0 &&
-                _boardService.Config.EnforceReadOnlyInPlanOnly &&
+                _boardService.Config.EnforceReadOnlyInPlanOnly;
+            bool launchReadOnly =
+                isPlanOnlyLeaf &&
                 adapter.Capabilities.SupportsReadOnlyLaunchMode;
+            Enum_ReadOnlyModeKind readOnlyModeKind = launchReadOnly
+                ? Enum_ReadOnlyModeKind.InteractiveCli
+                : Enum_ReadOnlyModeKind.None;
+
+            if (isPlanOnlyLeaf)
+            {
+                string baselineDir = !string.IsNullOrWhiteSpace(worktreePath) && Directory.Exists(worktreePath)
+                    ? worktreePath
+                    : _boardService.Config.RepositoryRoot;
+                _governanceService?.RecordReadOnlyWorkspaceBaseline(
+                    restored.Id,
+                    $"plan:{restored.Id}",
+                    baselineDir,
+                    _vcsProvider.Capabilities.VcsKind,
+                    _vcsProvider.Capabilities.UsesInPlaceWorkspace ? Enum_WorkspaceIsolationMode.InPlaceBackup : Enum_WorkspaceIsolationMode.Isolated);
+            }
 
             string baseTitle = TaskPromptBuilder.BuildSessionTitle(latestDetail);
             string resumeTitle = baseTitle.Contains("[续跑]", StringComparison.Ordinal)
@@ -2731,7 +2767,7 @@ public sealed class TaskExecutionCoordinator : IDisposable
                 RepositoryRoot = _boardService.Config.RepositoryRoot,
                 WorktreePath = worktreePath,
                 ModelOverride = ResolveEffectiveLaunchModel(latestDetail.Task, adapter),
-                ReadOnlyMode = launchReadOnly,
+                ReadOnlyModeKind = readOnlyModeKind,
                 PromptTempDirectory = latestDetail.StorageDirPath,
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = ResolveLaunchToolProfile(

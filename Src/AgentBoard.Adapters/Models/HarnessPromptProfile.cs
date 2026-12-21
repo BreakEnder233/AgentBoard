@@ -7,9 +7,22 @@ namespace AgentBoard.Adapters.Models;
 /// </summary>
 public sealed class HarnessPromptProfile
 {
+    private bool? _supportsPerSessionContextBinding;
+
     public string FileReadToolHint { get; init; } = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC;
     public bool SupportsSubagentDelegation { get; init; }
     public bool SupportsPerSessionMcpBinding { get; init; }
+
+    /// <summary>
+    /// 当前运行环境是否支持基于会话环境变量（如 ANTIGRAVITY_CONVERSATION_ID / PASEO_AGENT_ID / AGENTBOARD_SESSION_ID）
+    /// 由服务端自动反查并绑定 (repoId, taskId)；为 true 时提示词可省略 CLI 命令中的 --task / --repo 冗余参数。
+    /// </summary>
+    public bool SupportsPerSessionContextBinding
+    {
+        get => _supportsPerSessionContextBinding ?? SupportsPerSessionMcpBinding;
+        init => _supportsPerSessionContextBinding = value;
+    }
+
     public bool SupportsReadOnlyLaunchMode { get; init; }
     public bool SupportsInterruptWithoutArchive { get; init; }
     public bool SupportsSessionResume { get; init; }
@@ -23,6 +36,7 @@ public sealed class HarnessPromptProfile
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_ANTIGRAVITY,
         SupportsSubagentDelegation = true,
         SupportsPerSessionMcpBinding = false,
+        SupportsPerSessionContextBinding = true,
         SupportsReadOnlyLaunchMode = false,
         SupportsInterruptWithoutArchive = false,
         SupportsSessionResume = false,
@@ -37,6 +51,7 @@ public sealed class HarnessPromptProfile
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
         SupportsPerSessionMcpBinding = true,
+        SupportsPerSessionContextBinding = true,
         SupportsReadOnlyLaunchMode = true,
         SupportsInterruptWithoutArchive = true,
         SupportsSessionResume = true,
@@ -51,6 +66,7 @@ public sealed class HarnessPromptProfile
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
         SupportsPerSessionMcpBinding = true,
+        SupportsPerSessionContextBinding = true,
         SupportsReadOnlyLaunchMode = true,
         SupportsInterruptWithoutArchive = true,
         SupportsSessionResume = true,
@@ -65,6 +81,7 @@ public sealed class HarnessPromptProfile
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
         SupportsPerSessionMcpBinding = true,
+        SupportsPerSessionContextBinding = true,
         SupportsReadOnlyLaunchMode = true,
         SupportsInterruptWithoutArchive = true,
         SupportsSessionResume = true,
@@ -79,6 +96,7 @@ public sealed class HarnessPromptProfile
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = true,
         SupportsPerSessionMcpBinding = false,
+        SupportsPerSessionContextBinding = false,
         SupportsReadOnlyLaunchMode = false,
         SupportsInterruptWithoutArchive = true,
         SupportsSessionResume = true,
@@ -93,6 +111,7 @@ public sealed class HarnessPromptProfile
         FileReadToolHint = AdapterConsts.PROMPT_FILE_READ_TOOL_GENERIC,
         SupportsSubagentDelegation = false,
         SupportsPerSessionMcpBinding = false,
+        SupportsPerSessionContextBinding = false,
         SupportsReadOnlyLaunchMode = false,
         SupportsInterruptWithoutArchive = false,
         SupportsSessionResume = false,

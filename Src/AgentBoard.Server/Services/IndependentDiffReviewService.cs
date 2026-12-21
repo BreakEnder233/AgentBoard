@@ -116,7 +116,7 @@ public sealed class IndependentDiffReviewService
                     ? task.WorktreePath
                     : _boardService.Config.RepositoryRoot,
                 ModelOverride = resolvedModel,
-                ReadOnlyMode = true,
+                ReadOnlyModeKind = Enum_ReadOnlyModeKind.StrictNoNetwork,
                 PromptTempDirectory = storageDir,
                 RepositoryId = _boardService.Config.RepositoryId,
                 ToolProfile = AdapterConsts.TOOL_PROFILE_WORKER,
@@ -397,7 +397,7 @@ public sealed class IndependentDiffReviewService
         sb.AppendLine(diffSummary);
         sb.AppendLine();
         sb.AppendLine("## 输出结论要求");
-        sb.AppendLine($"请重点检查正确性、回归风险、未覆盖边界与测试缺口，并将 JSON 结论写入 `{verdictFilePath}`（或直接调用 `board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=...)`）：");
+        sb.AppendLine($"请重点检查正确性、回归风险、未覆盖边界与测试缺口，将严格 JSON 写入 `{verdictFilePath}`（或直接在最终回复输出下方 JSON 代码块；若具备联网权限也可执行 `agentboard gov record-review {task.Id} --verdict Passed|NeedsChanges`）：");
         sb.AppendLine("```json");
         sb.AppendLine("""{"verdict": "Passed" | "NeedsChanges", "summary": "简述结论", "findings": ["阻塞问题1"]}""");
         sb.AppendLine("```");

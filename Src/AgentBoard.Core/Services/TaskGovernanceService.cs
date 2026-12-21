@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentBoard.Core.Configuration;
 using AgentBoard.Core.Constants;
@@ -9,6 +11,30 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 
 namespace AgentBoard.Core.Services;
+
+public sealed class ReadOnlyWorkspaceBaseline
+{
+    public string ScopeKey { get; set; } = string.Empty;
+    public long TaskId { get; set; }
+    public string TargetDirectory { get; set; } = string.Empty;
+    public Enum_VcsKind VcsKind { get; set; }
+    public Enum_WorkspaceIsolationMode IsolationMode { get; set; }
+    public string GitHeadSignature { get; set; } = string.Empty;
+    public string TreeFingerprint { get; set; } = string.Empty;
+    public Dictionary<string, string> FileHashes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public DateTimeOffset CapturedAtUtc { get; set; }
+}
+
+public sealed record ReadOnlyWorkspaceVerificationResult(
+    bool Passed,
+    bool HadBaseline,
+    string? BaselineFingerprint,
+    string? CurrentFingerprint,
+    bool GitHeadChanged,
+    IReadOnlyList<string> AddedPaths,
+    IReadOnlyList<string> ModifiedPaths,
+    IReadOnlyList<string> DeletedPaths,
+    string? ViolationMessage);
 
 /// <summary>
 /// 研发过程治理账本与三大门禁核心服务：
@@ -22,6 +48,24 @@ public sealed partial class TaskGovernanceService
     public const string AGENT_CLI_APPROVAL_SOURCE = "agent:cli";
 
     private static readonly AsyncLocal<string?> AmbientAgentApprovalSource = new();
+    private static readonly JsonSerializerOptions ReadOnlyBaselineJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+    private static readonly string[] DefaultReadOnlyScanIgnorePatterns =
+    [
+        ".git/**",
+        ".svn/**",
+        ".hg/**",
+        ".agentboard/**",
+        ".agentboard-worktrees/**",
+        "bin/**",
+        "obj/**",
+        "node_modules/**",
+        ".vs/**"
+    ];
+    private readonly ConcurrentDictionary<string, ReadOnlyWorkspaceBaseline> _readOnlyBaselines = new(StringComparer.Ordinal);
 
     /// <summary>
     /// 判断审批渠道是否属于人工 UI 渠道（严格白名单：仅 user:ui；agent:cli / agent:mcp / agent:parent_task:* 等一律归类为非人工通道）。
@@ -374,7 +418,7 @@ public sealed partial class TaskGovernanceService
                     "PLAN_MODIFIED",
                     task.Id,
                     $"方案已变更，请重新提交方案后再开工（已提交指纹 {oldShort}，当前 {curShort}）。",
-                    suggestedActions: ["board_submit_plan"]);
+                    suggestedActions: [$"agentboard plan submit {task.Id} -m \"更新后的方案摘要\""]);
             }
 
             if (!string.IsNullOrWhiteSpace(expectedPlanSha256) &&
@@ -384,7 +428,7 @@ public sealed partial class TaskGovernanceService
                     "PLAN_MODIFIED",
                     task.Id,
                     "方案已变更（期望指纹与当前方案不一致），请重新审阅并提交方案。",
-                    suggestedActions: ["board_submit_plan"]);
+                    suggestedActions: [$"agentboard plan submit {task.Id} -m \"更新后的方案摘要\""]);
             }
         }
 
@@ -401,7 +445,7 @@ public sealed partial class TaskGovernanceService
                 "SCOPE_REQUIRED",
                 task.Id,
                 $"仓库开启了强制范围校验（RequireScope），工单 #{task.Id} 开工前必须至少批准一条允许改动路径。",
-                suggestedActions: ["board_submit_plan", "board_approve_plan"]);
+                suggestedActions: [$"agentboard plan submit {task.Id} -m \"...\" --scopes \"...\"", "请在看板 UI 审批方案与允许范围"]);
         }
 
         return (resolvedScopes, latestPlan?.Id);
@@ -557,7 +601,7 @@ public sealed partial class TaskGovernanceService
 
         List<string> actions = eval.ExcludedViolations.Count > 0
             ? ["回退黑名单文件改动（ExcludedScopes 不可申请扩大）"]
-            : ["回退越界文件改动", $"board_manage_governance(action=\"request_expand\", taskId={task.Id}, paths=[...], reason=\"...\")"];
+            : ["回退越界文件改动", $"agentboard scope expand {task.Id} --paths \"...\" --reason \"...\""];
 
         throw new GovernanceGateException(
             eval.ExcludedViolations.Count > 0 ? "EXCLUDED_SCOPE_VIOLATION" : (eval.MissingRequiredScope ? "SCOPE_REQUIRED" : "SCOPE_VIOLATION"),
@@ -1035,7 +1079,7 @@ public sealed partial class TaskGovernanceService
                 suggestedActions:
                 [
                     "修复所有阻塞级自检问题并重新提交验证",
-                    $"board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"NeedsChanges\", summary=\"记录待修复阻塞项\")"
+                    $"agentboard gov record-review {task.Id} --verdict NeedsChanges -m \"记录待修复阻塞项\""
                 ]);
         }
 
@@ -1108,7 +1152,7 @@ public sealed partial class TaskGovernanceService
                 task.Id,
                 $"仓库评审策略为 {_config.ReviewPolicy}，工单 #{task.Id} 交卷前必须先完成评审并记录通过结论。",
                 candidateFingerprint: currentCandidateFingerprint,
-                suggestedActions: [$"board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"Passed\")"]);
+                suggestedActions: [$"agentboard gov record-review {task.Id} --verdict Passed"]);
         }
 
         if (latest.Verdict != Enum_ReviewVerdict.Passed)
@@ -1118,7 +1162,7 @@ public sealed partial class TaskGovernanceService
                 task.Id,
                 $"工单 #{task.Id} 最近评审结论为 {latest.Verdict}（非 Passed），不能交卷。",
                 candidateFingerprint: currentCandidateFingerprint,
-                suggestedActions: [$"修复评审意见后重新调用 board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"Passed\")"]);
+                suggestedActions: [$"修复评审意见后重新执行 agentboard gov record-review {task.Id} --verdict Passed"]);
         }
 
         if (!string.Equals(latest.CandidateFingerprint, currentCandidateFingerprint, StringComparison.OrdinalIgnoreCase))
@@ -1130,7 +1174,7 @@ public sealed partial class TaskGovernanceService
                 task.Id,
                 $"工单 #{task.Id} 在评审通过后出现了新改动，旧评审已失效（已评审指纹 {reviewedShort}，当前指纹 {currentShort}），请针对最新候选版本重新评审。",
                 candidateFingerprint: currentCandidateFingerprint,
-                suggestedActions: [$"board_manage_governance(action=\"record_review\", taskId={task.Id}, verdict=\"Passed\")"]);
+                suggestedActions: [$"agentboard gov record-review {task.Id} --verdict Passed"]);
         }
 
         if (_config.ReviewPolicy == Enum_ReviewPolicy.RequiredHuman &&
@@ -1661,7 +1705,7 @@ public sealed partial class TaskGovernanceService
                 task.Id,
                 $"仓库已开启父单独立审计轮次（RequireParentAuditRound=true），父工单 #{task.Id} 收尾前必须派遣独立子代理审查完整改动（清理技术债与不干净的程序边界）并达成共识。",
                 candidateFingerprint: currentFingerprint,
-                suggestedActions: [$"调用 board_manage_governance(action=\"run_parent_audit\", taskId={task.Id}) 或派遣独立子代理后调用 record_parent_audit(verdict=\"Passed\")"]);
+                suggestedActions: [$"执行 agentboard audit run {task.Id} 或派遣独立子代理后执行 agentboard audit record {task.Id} --verdict Passed"]);
         }
 
         if (latest.Verdict == Enum_ReviewVerdict.Blocked)
@@ -1681,7 +1725,7 @@ public sealed partial class TaskGovernanceService
                 task.Id,
                 $"父工单 #{task.Id} 第 {latest.RoundNumber} 轮独立审计结论为 {latest.Verdict}（非 Passed），尚未达成共识，禁止收尾。请由父单修正阻塞问题并派遣新的独立子代理重新审查。",
                 candidateFingerprint: currentFingerprint,
-                suggestedActions: [$"修正阻塞项后调用 board_manage_governance(action=\"run_parent_audit\", taskId={task.Id}) 或派新子代理调 record_parent_audit(verdict=\"Passed\")"]);
+                suggestedActions: [$"修正阻塞项后执行 agentboard audit run {task.Id} 或派新子代理执行 agentboard audit record {task.Id} --verdict Passed"]);
         }
 
         if (!string.Equals(latest.AggregateFingerprint, currentFingerprint, StringComparison.OrdinalIgnoreCase))
@@ -1693,7 +1737,7 @@ public sealed partial class TaskGovernanceService
                 task.Id,
                 $"父工单 #{task.Id} 在第 {latest.RoundNumber} 轮独立审计通过后出现了新的子单交付或父单改动，旧共识已失效（已审计指纹 {auditedShort}，当前指纹 {currentShort}），必须派遣新的独立子代理重新审查直到达成共识。",
                 candidateFingerprint: currentFingerprint,
-                suggestedActions: [$"调用 board_manage_governance(action=\"run_parent_audit\", taskId={task.Id}) 或派新子代理复审最新改动"]);
+                suggestedActions: [$"执行 agentboard audit run {task.Id} 或派新子代理复审最新改动"]);
         }
     }
 
@@ -2078,7 +2122,7 @@ public sealed partial class TaskGovernanceService
                 ?
                 [
                     "优先保留黑名单不动，采用兼容方案或留待后续子单处理",
-                    $"如确因跨模块编译或契约破坏需统筹裁决，请调用 board_send_message(targetTaskId={task.ParentTaskId.Value}, fromTaskId={task.Id}, kind=\"Question\", content=\"说明命中黑名单的文件与原因\") 请示父单（服务端会自动唤醒父单设计师），随后调用 board_wait_tasks(callerTaskId={task.Id}, targetTaskIds=[], reason=\"等待父单裁决\")"
+                    $"如确因跨模块编译或契约破坏需统筹裁决，请执行 `agentboard msg send {task.ParentTaskId.Value} --from-task {task.Id} --kind Question -m \"说明命中黑名单的文件与原因\"` 请示父单（服务端会自动唤醒父单设计师），随后执行 `agentboard collab wait {task.Id} --reason \"等待父单裁决\"`"
                 ]
                 :
                 [
@@ -2728,6 +2772,446 @@ public sealed partial class TaskGovernanceService
         }
 
         return cumulative;
+    }
+
+    public ReadOnlyWorkspaceBaseline RecordReadOnlyWorkspaceBaseline(
+        long taskId,
+        string scopeKey,
+        string targetDirectory,
+        Enum_VcsKind? vcsKindOverride = null,
+        Enum_WorkspaceIsolationMode? isolationModeOverride = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(scopeKey);
+        string resolvedDir = !string.IsNullOrWhiteSpace(targetDirectory)
+            ? Path.GetFullPath(targetDirectory.Trim())
+            : Path.GetFullPath(_config.RepositoryRoot);
+        Enum_VcsKind vcsKind = vcsKindOverride ?? _config.VcsKind;
+        Enum_WorkspaceIsolationMode isolationMode = isolationModeOverride ?? _config.WorkspaceIsolationMode;
+
+        (string gitHeadSig, Dictionary<string, string> fileHashes, string fingerprint) =
+            CaptureReadOnlyDirectorySnapshot(resolvedDir);
+
+        ReadOnlyWorkspaceBaseline baseline = new()
+        {
+            ScopeKey = scopeKey.Trim(),
+            TaskId = taskId,
+            TargetDirectory = resolvedDir,
+            VcsKind = vcsKind,
+            IsolationMode = isolationMode,
+            GitHeadSignature = gitHeadSig,
+            TreeFingerprint = fingerprint,
+            FileHashes = fileHashes,
+            CapturedAtUtc = DateTimeOffset.UtcNow
+        };
+
+        _readOnlyBaselines[baseline.ScopeKey] = baseline;
+        TryPersistReadOnlyBaseline(baseline);
+        return baseline;
+    }
+
+    public ReadOnlyWorkspaceVerificationResult VerifyReadOnlyWorkspaceUntampered(
+        long taskId,
+        string scopeKey,
+        bool throwOnViolation = true)
+    {
+        if (string.IsNullOrWhiteSpace(scopeKey))
+        {
+            return new ReadOnlyWorkspaceVerificationResult(true, false, null, null, false, [], [], [], null);
+        }
+
+        string normalizedKey = scopeKey.Trim();
+        ReadOnlyWorkspaceBaseline? baseline = TryLoadReadOnlyBaseline(normalizedKey);
+        if (baseline is null || string.IsNullOrWhiteSpace(baseline.TargetDirectory) || !Directory.Exists(baseline.TargetDirectory))
+        {
+            return new ReadOnlyWorkspaceVerificationResult(true, false, null, null, false, [], [], [], null);
+        }
+
+        (string currentGitHead, Dictionary<string, string> currentHashes, string currentFingerprint) =
+            CaptureReadOnlyDirectorySnapshot(baseline.TargetDirectory);
+
+        if (string.Equals(baseline.TreeFingerprint, currentFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            return new ReadOnlyWorkspaceVerificationResult(
+                Passed: true,
+                HadBaseline: true,
+                BaselineFingerprint: baseline.TreeFingerprint,
+                CurrentFingerprint: currentFingerprint,
+                GitHeadChanged: false,
+                AddedPaths: [],
+                ModifiedPaths: [],
+                DeletedPaths: [],
+                ViolationMessage: null);
+        }
+
+        List<string> added = [];
+        List<string> modified = [];
+        List<string> deleted = [];
+        foreach ((string path, string curHash) in currentHashes)
+        {
+            if (!baseline.FileHashes.TryGetValue(path, out string? baseHash))
+            {
+                added.Add(path);
+            }
+            else if (!string.Equals(baseHash, curHash, StringComparison.OrdinalIgnoreCase))
+            {
+                modified.Add(path);
+            }
+        }
+
+        foreach (string basePath in baseline.FileHashes.Keys)
+        {
+            if (!currentHashes.ContainsKey(basePath))
+            {
+                deleted.Add(basePath);
+            }
+        }
+
+        added.Sort(StringComparer.OrdinalIgnoreCase);
+        modified.Sort(StringComparer.OrdinalIgnoreCase);
+        deleted.Sort(StringComparer.OrdinalIgnoreCase);
+
+        bool gitHeadChanged = !string.Equals(baseline.GitHeadSignature, currentGitHead, StringComparison.Ordinal);
+        List<string> details = [];
+        if (added.Count > 0)
+        {
+            details.Add($"新增({added.Count}): {string.Join("、", added.Take(8))}");
+        }
+        if (modified.Count > 0)
+        {
+            details.Add($"修改({modified.Count}): {string.Join("、", modified.Take(8))}");
+        }
+        if (deleted.Count > 0)
+        {
+            details.Add($"删除({deleted.Count}): {string.Join("、", deleted.Take(8))}");
+        }
+        if (gitHeadChanged)
+        {
+            details.Add("Git HEAD 引用发生变更");
+        }
+
+        string baseShort = baseline.TreeFingerprint[..Math.Min(12, baseline.TreeFingerprint.Length)];
+        string curShort = currentFingerprint[..Math.Min(12, currentFingerprint.Length)];
+        string detailSummary = details.Count > 0 ? string.Join("；", details) : "目录指纹不一致";
+        string message =
+            $"只读工作区零篡改门禁拦截（READ_ONLY_WORKSPACE_MUTATED）：工单 #{taskId} 在只读规划/步骤期间检测到源码树发生未授权改动" +
+            $"（VCS={baseline.VcsKind}/{baseline.IsolationMode}，基线指纹={baseShort} -> 当前指纹={curShort}；{detailSummary}）。" +
+            "严禁在只读阶段修改代码仓库文件，请还原工作区改动（仅在工单存储空间保留方案/报告文档）后重试。";
+
+        if (throwOnViolation)
+        {
+            List<string> violatedPaths = added.Concat(modified).Concat(deleted).Take(32).ToList();
+            throw new GovernanceGateException(
+                "READ_ONLY_WORKSPACE_MUTATED",
+                taskId,
+                message,
+                outOfScopeFiles: violatedPaths,
+                candidateFingerprint: currentFingerprint,
+                suggestedActions: ["还原工作区中所有未授权源码改动（保留工单存储空间中的方案/报告文档）后重试提交"]);
+        }
+
+        return new ReadOnlyWorkspaceVerificationResult(
+            Passed: false,
+            HadBaseline: true,
+            BaselineFingerprint: baseline.TreeFingerprint,
+            CurrentFingerprint: currentFingerprint,
+            GitHeadChanged: gitHeadChanged,
+            AddedPaths: added,
+            ModifiedPaths: modified,
+            DeletedPaths: deleted,
+            ViolationMessage: message);
+    }
+
+    public void EnsureReadOnlyWorkspaceUntampered(long taskId, string scopeKey)
+    {
+        _ = VerifyReadOnlyWorkspaceUntampered(taskId, scopeKey, throwOnViolation: true);
+    }
+
+    public void ClearReadOnlyWorkspaceBaseline(string scopeKey)
+    {
+        if (string.IsNullOrWhiteSpace(scopeKey))
+        {
+            return;
+        }
+
+        string normalizedKey = scopeKey.Trim();
+        _readOnlyBaselines.TryRemove(normalizedKey, out _);
+        string? filePath = ResolveReadOnlyBaselineFilePath(normalizedKey);
+        if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+        {
+            try
+            {
+                File.Delete(filePath);
+            }
+            catch
+            {
+                // 忽略清理异常
+            }
+        }
+    }
+
+    private (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) CaptureReadOnlyDirectorySnapshot(string targetDir)
+    {
+        if (!Directory.Exists(targetDir))
+        {
+            return (string.Empty, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), "missing-dir");
+        }
+
+        string fullRoot = Path.GetFullPath(targetDir);
+        string gitHeadSig = ReadGitHeadSignature(fullRoot);
+        List<string> ignorePatterns = [.. DefaultReadOnlyScanIgnorePatterns];
+        if (_config.VcsIgnorePatterns is { Count: > 0 })
+        {
+            ignorePatterns.AddRange(_config.VcsIgnorePatterns);
+        }
+
+        AddRelativeSubdirIgnore(ignorePatterns, fullRoot, _config.DataDirectory);
+        AddRelativeSubdirIgnore(ignorePatterns, fullRoot, _config.WorktreeRoot);
+        ScopePathMatcher.ScopeRuleSet ignoreRules = ScopePathMatcher.Compile(ignorePatterns);
+
+        List<(string RelPath, string FullPath)> files = [];
+        int maxFiles = Math.Max(5_000, _config.SnapshotMaxFiles);
+        Stack<string> pendingDirs = new();
+        pendingDirs.Push(fullRoot);
+
+        while (pendingDirs.Count > 0 && files.Count < maxFiles)
+        {
+            string currentDir = pendingDirs.Pop();
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(currentDir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string subDir in subDirs)
+            {
+                string relDir = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullRoot, subDir), allowTrailingSlash: true);
+                if (string.IsNullOrEmpty(relDir))
+                {
+                    continue;
+                }
+
+                string dirProbe = relDir.EndsWith('/') ? relDir : relDir + "/";
+                if (ignoreRules.IsMatch(dirProbe) || ignoreRules.IsMatch(dirProbe + "_"))
+                {
+                    continue;
+                }
+
+                pendingDirs.Push(subDir);
+            }
+
+            IEnumerable<string> dirFiles;
+            try
+            {
+                dirFiles = Directory.EnumerateFiles(currentDir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (string file in dirFiles)
+            {
+                if (files.Count >= maxFiles)
+                {
+                    break;
+                }
+
+                string relFile = ScopePathMatcher.NormalizePath(Path.GetRelativePath(fullRoot, file), allowTrailingSlash: false);
+                if (string.IsNullOrEmpty(relFile) || ignoreRules.IsMatch(relFile))
+                {
+                    continue;
+                }
+
+                files.Add((relFile, file));
+            }
+        }
+
+        files.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.RelPath, b.RelPath));
+        string[] hashes = new string[files.Count];
+        if (files.Count > 0)
+        {
+            Parallel.For(
+                0,
+                files.Count,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) },
+                i =>
+                {
+                    try
+                    {
+                        hashes[i] = ComputeFileSha256(files[i].FullPath);
+                    }
+                    catch
+                    {
+                        hashes[i] = "<unreadable>";
+                    }
+                });
+        }
+
+        Dictionary<string, string> map = new(files.Count, StringComparer.OrdinalIgnoreCase);
+        StringBuilder sb = new();
+        sb.Append("HEAD:").Append(gitHeadSig).Append('\n');
+        for (int i = 0; i < files.Count; i++)
+        {
+            map[files[i].RelPath] = hashes[i];
+            sb.Append(files[i].RelPath).Append(':').Append(hashes[i]).Append('\n');
+        }
+
+        string fingerprint = ComputeBytesSha256(Encoding.UTF8.GetBytes(sb.ToString()));
+        return (gitHeadSig, map, fingerprint);
+    }
+
+    private static string ReadGitHeadSignature(string rootDir)
+    {
+        try
+        {
+            string dotGitPath = Path.Combine(rootDir, ".git");
+            string? gitDir = null;
+            if (Directory.Exists(dotGitPath))
+            {
+                gitDir = dotGitPath;
+            }
+            else if (File.Exists(dotGitPath))
+            {
+                string pointer = File.ReadAllText(dotGitPath, Encoding.UTF8).Trim();
+                if (pointer.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawTarget = pointer["gitdir:".Length..].Trim();
+                    gitDir = Path.IsPathRooted(rawTarget)
+                        ? rawTarget
+                        : Path.GetFullPath(Path.Combine(rootDir, rawTarget));
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(gitDir) || !Directory.Exists(gitDir))
+            {
+                return string.Empty;
+            }
+
+            string headFile = Path.Combine(gitDir, "HEAD");
+            if (!File.Exists(headFile))
+            {
+                return string.Empty;
+            }
+
+            string headContent = File.ReadAllText(headFile, Encoding.UTF8).Trim();
+            if (!headContent.StartsWith("ref:", StringComparison.OrdinalIgnoreCase))
+            {
+                return headContent;
+            }
+
+            string refRel = headContent["ref:".Length..].Trim();
+            string refPath = Path.Combine(gitDir, refRel.Replace('/', Path.DirectorySeparatorChar));
+            string refVal = File.Exists(refPath) ? File.ReadAllText(refPath, Encoding.UTF8).Trim() : "<unborn>";
+            return $"{headContent}={refVal}";
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static void AddRelativeSubdirIgnore(List<string> patterns, string rootDir, string? candidateDir)
+    {
+        if (string.IsNullOrWhiteSpace(candidateDir))
+        {
+            return;
+        }
+
+        try
+        {
+            string fullCandidate = Path.GetFullPath(candidateDir.Trim());
+            string normalizedRoot = rootDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!fullCandidate.StartsWith(normalizedRoot, cmp))
+            {
+                return;
+            }
+
+            string rel = ScopePathMatcher.NormalizePath(Path.GetRelativePath(rootDir, fullCandidate), allowTrailingSlash: false);
+            if (!string.IsNullOrWhiteSpace(rel) && !rel.StartsWith("..", StringComparison.Ordinal))
+            {
+                patterns.Add($"{rel}/**");
+            }
+        }
+        catch
+        {
+            // 忽略无效路径
+        }
+    }
+
+    private ReadOnlyWorkspaceBaseline? TryLoadReadOnlyBaseline(string scopeKey)
+    {
+        if (_readOnlyBaselines.TryGetValue(scopeKey, out ReadOnlyWorkspaceBaseline? cached))
+        {
+            return cached;
+        }
+
+        string? filePath = ResolveReadOnlyBaselineFilePath(scopeKey);
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(filePath, Encoding.UTF8);
+            ReadOnlyWorkspaceBaseline? loaded = JsonSerializer.Deserialize<ReadOnlyWorkspaceBaseline>(json, ReadOnlyBaselineJsonOptions);
+            if (loaded is not null)
+            {
+                loaded.FileHashes = new Dictionary<string, string>(loaded.FileHashes ?? [], StringComparer.OrdinalIgnoreCase);
+                _readOnlyBaselines[scopeKey] = loaded;
+            }
+            return loaded;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void TryPersistReadOnlyBaseline(ReadOnlyWorkspaceBaseline baseline)
+    {
+        string? filePath = ResolveReadOnlyBaselineFilePath(baseline.ScopeKey);
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string? dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            string json = JsonSerializer.Serialize(baseline, ReadOnlyBaselineJsonOptions);
+            File.WriteAllText(filePath, json, Encoding.UTF8);
+        }
+        catch
+        {
+            // 内存缓存已生效，磁盘落盘失败不阻塞派发。
+        }
+    }
+
+    private string? ResolveReadOnlyBaselineFilePath(string scopeKey)
+    {
+        if (string.IsNullOrWhiteSpace(_config.DataDirectory))
+        {
+            return null;
+        }
+
+        string safeName = Regex.Replace(scopeKey, @"[^A-Za-z0-9._-]+", "_");
+        if (safeName.Length > 96)
+        {
+            safeName = $"{safeName[..64]}_{ComputeBytesSha256(Encoding.UTF8.GetBytes(scopeKey))[..12]}";
+        }
+
+        return Path.Combine(_config.DataDirectory, "readonly-baselines", $"{safeName}.json");
     }
 
     private sealed class ScopeRuleSetProxy(IReadOnlyList<string> patterns)

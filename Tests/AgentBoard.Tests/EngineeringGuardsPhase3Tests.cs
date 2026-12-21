@@ -292,10 +292,10 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         Assert.Contains(longInstruction, wakePrompt);
         Assert.Contains("spec-note.txt", wakePrompt);
         Assert.Contains("附件[文件]", wakePrompt);
-        Assert.DoesNotContain("board_list_messages(taskId=", wakePrompt);
+        Assert.DoesNotContain("agentboard msg list", wakePrompt);
         Assert.Empty(msg.GetMessages(task.Id, unreadOnly: true));
 
-        // 3) 超过 4KB UTF-8 预算 -> 截断并提示按需调用 board_list_messages(unreadOnly=true)，且保留未读状态
+        // 3) 超过 4KB UTF-8 预算 -> 截断并提示按需执行 agentboard msg list --unread，且保留未读状态
         msg.SendMessage(task.Id, new SendTaskMessageRequest
         {
             SenderRole = Enum_MessageSenderRole.User,
@@ -313,7 +313,7 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         Assert.True(sentBig);
         string bigPrompt = okAdapter.SentPrompts[1].Prompt;
         Assert.Contains("超过 4KB 预算已截断", bigPrompt);
-        Assert.Contains($"board_list_messages(taskId={task.Id}, unreadOnly=true", bigPrompt);
+        Assert.Contains($"agentboard msg list {task.Id} --unread", bigPrompt);
         Assert.Equal(2, msg.GetMessages(task.Id, unreadOnly: true).Count);
     }
 
@@ -779,10 +779,11 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         Assert.Equal(1, r1.GetProperty("blockingFindingsCount").GetInt32());
         Assert.Equal("audits/round-1.md", r1.GetProperty("reportPath").GetString());
         Assert.DoesNotContain("git diff", r1.GetProperty("nextStepHint").GetString()!);
-        Assert.Contains("board_run_tests", r1.GetProperty("nextStepHint").GetString()!);
+        Assert.Contains("agentboard test run", r1.GetProperty("nextStepHint").GetString()!);
 
         Assert.Single(dirAuditLaunches);
         Assert.True(dirAuditLaunches[0].ReadOnlyMode);
+        Assert.Equal(Enum_ReadOnlyModeKind.StrictNoNetwork, dirAuditLaunches[0].ReadOnlyModeKind);
         Assert.Contains("Round 1 / 3", dirAuditLaunches[0].Prompt);
         Assert.Contains("严禁将“纯测试增强 / 极罕见语言语法长尾 / 代码风格洁癖”标为 `[P1]` 阻塞项", dirAuditLaunches[0].Prompt);
         Assert.Contains("Src/Alpha.cs", dirAuditLaunches[0].Prompt);
@@ -871,7 +872,7 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
         ParentIndependentAuditResult unavailRes = await unavailSvc.RunAuditRoundAsync(gParent.Id, CancellationToken.None);
         Assert.False(unavailRes.Succeeded);
         Assert.Equal("PARENT_AUDIT_ADAPTER_UNAVAILABLE", unavailRes.FailureCode);
-        Assert.Contains("record_parent_audit", unavailRes.NextStepHint);
+        Assert.Contains("agentboard audit record", unavailRes.NextStepHint);
 
         // C.2 只读审计期间篡改工作区文件 -> 必须拦截 READ_ONLY_AUDIT_MUTATED_WORKSPACE 且不入账
         ScriptedHarnessAdapter tamperAdapter = new("fake-git-audit", sendPromptResult: true, onLaunch: req =>
@@ -1180,7 +1181,8 @@ public sealed class EngineeringGuardsPhase3Tests : IDisposable
             string.IsNullOrWhiteSpace(codexLaunches[0].ModelOverride) ||
             string.Equals(codexLaunches[0].ModelOverride, "auto", StringComparison.OrdinalIgnoreCase),
             $"未配置 Flash 时 Codex 不应收到字面 flash，实际为：{codexLaunches[0].ModelOverride}");
-        Assert.Contains("board_manage_attachments(action=\"write_text\"", codexLaunches[0].Prompt);
+        Assert.Contains("agentboard file write", codexLaunches[0].Prompt);
+        Assert.DoesNotContain("board_", codexLaunches[0].Prompt);
 
         // 配置 UserModelTiers.Flash 后 R1 使用配置的 Flash 模型
         tierCfg.UserModelTiers.Flash = new UserModelTierConfig { AdapterName = AdapterConsts.ADAPTER_CODEX, Model = "gpt-5-codex-mini" };

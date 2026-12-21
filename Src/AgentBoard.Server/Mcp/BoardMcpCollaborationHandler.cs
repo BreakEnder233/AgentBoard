@@ -149,16 +149,10 @@ internal sealed class BoardMcpCollaborationHandler
         string? reason = McpJsonArgReader.GetString(args, "reason");
 
         TaskItem updated = _boardService.BeginWaitingForTasks(callerTaskId, targetTaskIds, mode, timeoutSeconds, reason);
-        string serverUrl = Environment.GetEnvironmentVariable("AGENTBOARD_SERVER_URL")
-            ?? $"http://{BoardCoreConsts.DEFAULT_HOST}:{BoardCoreConsts.DEFAULT_PORT}";
-        List<string> waitArgs = ["--wait-collab", updated.Id.ToString(CultureInfo.InvariantCulture), "--server-url", serverUrl];
-        if (!string.IsNullOrWhiteSpace(_boardService.Config.RepositoryId))
-        {
-            waitArgs.Add("--repo-id");
-            waitArgs.Add(_boardService.Config.RepositoryId);
-        }
-
-        string waitCommand = ServerHostCommandResolver.ResolveCurrent().FormatCommandLine([.. waitArgs]);
+        string waitCommand = ServerHostCommandResolver.FormatWaitCommand(
+            "collab",
+            [updated.Id.ToString(CultureInfo.InvariantCulture)],
+            repoId: _boardService.Config.RepositoryId);
         HarnessPromptProfile profile = _promptProfileResolver?.ResolveForAdapter(updated.AdapterName) ?? HarnessPromptProfile.Generic;
         string instruction = AdapterPromptProfileResolver.BuildWaitCommandInstruction(
             profile,
@@ -225,7 +219,7 @@ internal sealed class BoardMcpCollaborationHandler
         string deliveryNote = waiterActive
             ? "消息已写入工单信箱，目标会话正处于等待监听中，将实时唤醒接收。"
             : parentAutoWakeTriggered
-                ? $"消息已写入父单 #{targetTaskId} 信箱，服务端将自动唤醒父单设计师会话进行裁决；如需等待回复请调用 board_wait_tasks。"
+                ? $"消息已写入父单 #{targetTaskId} 信箱，服务端将自动唤醒父单设计师会话进行裁决；如需等待回复请执行 `agentboard collab wait`。"
                 : "消息已持久化到工单信箱，目标会话在调用看板工具、提交合并前或等待超时唤醒时会自动收到（若目标处于离线 Waiting 或收到人工指令，服务端将尝试直接追发唤醒）；看板界面也会高亮未读提醒。";
 
         return new
