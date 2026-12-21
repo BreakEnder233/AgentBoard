@@ -894,7 +894,7 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
         IWorkflowRunRepository repo,
         string runId,
         string expectedStepId,
-        int timeoutMs = 5000)
+        int timeoutMs = 15000)
     {
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
         while (DateTimeOffset.UtcNow < deadline)
@@ -902,7 +902,16 @@ public sealed class WorkflowTaskRuntimeIntegrationTests : IDisposable
             WorkflowRunRecord? run = repo.GetRun(runId);
             if (run is not null && string.Equals(run.CurrentStepId, expectedStepId, StringComparison.Ordinal))
             {
-                return run;
+                // 等待当前步骤执行记录完成会话拉起并落库 SessionId，避免抢在 LaunchSessionAsync 完成前推进触发 REVIEWER_SESSION_MISSING
+                WorkflowStepExecutionRecord? exec = !string.IsNullOrWhiteSpace(run.CurrentExecutionId)
+                    ? repo.GetStepExecution(run.CurrentExecutionId)
+                    : null;
+                if (exec is not null &&
+                    exec.Status == WorkflowStepExecutionStatus.Running &&
+                    !string.IsNullOrWhiteSpace(exec.SessionId))
+                {
+                    return run;
+                }
             }
 
             await Task.Delay(30).ConfigureAwait(false);

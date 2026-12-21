@@ -918,7 +918,7 @@ public sealed class LargeRepoInPlaceBackupTests : IDisposable
         CommandExecutionResult initRes = await RunGitAsync(runner, repoDir, ["init", "-b", "main"]);
         if (!initRes.Succeeded)
         {
-            await RunGitAsync(runner, repoDir, ["init"]);
+            await RunGitAsync(runner, repoDir, ["init"]); // ci-guard: allow-bare-init (fallback followed by symbolic-ref)
             await RunGitAsync(runner, repoDir, ["symbolic-ref", "HEAD", "refs/heads/main"]);
         }
 

@@ -137,7 +137,7 @@ public sealed class SystemControlTests : IDisposable
         // 重启中禁止同时发起关闭
         Assert.Throws<InvalidOperationException>(() => svc.RequestShutdown());
 
-        await Task.Delay(350);
+        await WaitUntilCountAsync(() => Volatile.Read(ref stopCount), expected: 1);
         Assert.Equal(1, Volatile.Read(ref stopCount));
     }
 
@@ -211,7 +211,7 @@ public sealed class SystemControlTests : IDisposable
         Assert.True(ServerLifecycleStateHelper.TryReadActiveState(userHome, out ServerLifecycleStateInfo? shutdownState));
         Assert.Equal(ServerLifecycleStateHelper.ACTION_SHUTTING_DOWN, shutdownState!.Action);
 
-        await Task.Delay(350);
+        await WaitUntilCountAsync(() => Volatile.Read(ref stopCalled), expected: 1);
         Assert.Equal(1, Volatile.Read(ref stopCalled));
     }
 
@@ -266,8 +266,22 @@ public sealed class SystemControlTests : IDisposable
         }
 
         Assert.Equal(1, Volatile.Read(ref restartLaunched));
-        await Task.Delay(350);
+        await WaitUntilCountAsync(() => Volatile.Read(ref stopCalled), expected: 1);
         Assert.Equal(1, Volatile.Read(ref stopCalled));
+    }
+
+    private static async Task WaitUntilCountAsync(Func<int> getter, int expected, int timeoutMs = 5000)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (getter() >= expected)
+            {
+                return;
+            }
+
+            await Task.Delay(25).ConfigureAwait(false);
+        }
     }
 
     private (UserBoardConfigStore Store, BoardRepositoryManager Manager, UpdateService UpdateService) CreateCoreServices(string userHome)

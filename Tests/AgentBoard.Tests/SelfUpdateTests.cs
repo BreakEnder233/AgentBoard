@@ -596,7 +596,12 @@ public sealed class SelfUpdateTests : IDisposable
             Assert.Equal(HttpStatusCode.Accepted, validResp.StatusCode);
         }
 
-        await Task.Delay(300);
+        DateTimeOffset stopDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (!app.Lifetime.ApplicationStopping.IsCancellationRequested && DateTimeOffset.UtcNow < stopDeadline)
+        {
+            await Task.Delay(25);
+        }
+
         Assert.True(app.Lifetime.ApplicationStopping.IsCancellationRequested);
     }
 

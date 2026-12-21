@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            Directory.Build.props
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            McpAppUi/package-lock.json
+            paseo-agent-board/package-lock.json
+
+      - name: Run .NET unit tests (Debug)
+        run: dotnet test AgentBoard.sln -c Debug --nologo
+
+      - name: Run dsh-agent-board tests
+        working-directory: dsh-agent-board
+        run: node --test
+
+      - name: Typecheck paseo-agent-board
+        working-directory: paseo-agent-board
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+
+      - name: Build McpAppUi frontend
+        working-directory: McpAppUi
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build

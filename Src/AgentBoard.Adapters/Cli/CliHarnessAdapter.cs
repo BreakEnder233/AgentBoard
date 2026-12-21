@@ -646,11 +646,15 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         }
 
         string trimmed = sessionId.Trim();
-        if (_nativeSessionEntries.TryGetValue(trimmed, out PersistedNativeSessionEntry? entry) &&
-            !string.IsNullOrWhiteSpace(entry.NativeSessionId))
+        // 获取 _sessionStoreLock 以确保返回 true 时对应的 PersistNativeSessionStoreCore 磁盘写入已完成（消除重启读取竞态）
+        lock (_sessionStoreLock)
         {
-            nativeSessionId = entry.NativeSessionId;
-            return true;
+            if (_nativeSessionEntries.TryGetValue(trimmed, out PersistedNativeSessionEntry? entry) &&
+                !string.IsNullOrWhiteSpace(entry.NativeSessionId))
+            {
+                nativeSessionId = entry.NativeSessionId;
+                return true;
+            }
         }
 
         return false;
@@ -1112,7 +1116,25 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
         try
         {
-            string json = File.ReadAllText(storePath);
+            string? json = null;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    json = File.ReadAllText(storePath);
+                    break;
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    Thread.Sleep(20);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return;
+            }
+
             using JsonDocument doc = JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
