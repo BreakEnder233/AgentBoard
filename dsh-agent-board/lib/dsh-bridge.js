@@ -930,12 +930,55 @@ export function createDshBridge(ctx, options = {}) {
       }
     }
 
-    const inputTokens = Number(rawUsage?.inputTokens ?? rawUsage?.input_tokens ?? rawUsage?.promptTokens ?? 0) || 0;
-    const outputTokens = Number(rawUsage?.outputTokens ?? rawUsage?.output_tokens ?? rawUsage?.completionTokens ?? 0) || 0;
-    const cachedTokens = Number(rawUsage?.cachedTokens ?? rawUsage?.cached_tokens ?? rawUsage?.cacheReadInputTokens ?? 0) || 0;
-    const estimatedCostUsd = Number(rawUsage?.estimatedCostUsd ?? rawUsage?.costUsd ?? rawUsage?.totalCostUsd ?? 0) || 0;
-    const durationMs = Number(rawUsage?.durationMs ?? rawUsage?.duration_ms ?? 0) || 0;
-    const model = String(rawUsage?.model || state?.model || '').trim();
+    const usageObj = (rawUsage && typeof rawUsage.usage === 'object' && rawUsage.usage !== null)
+      ? rawUsage.usage
+      : rawUsage;
+    const rawInputTokens = Math.max(0, Number(
+      usageObj?.inputTokens ?? usageObj?.input_tokens ?? usageObj?.promptTokens ?? usageObj?.prompt_tokens ?? usageObj?.promptTokenCount ?? 0,
+    ) || 0);
+    const outputTokens = Math.max(0, Number(
+      usageObj?.outputTokens ?? usageObj?.output_tokens ?? usageObj?.completionTokens ?? usageObj?.completion_tokens ?? usageObj?.candidatesTokenCount ?? 0,
+    ) || 0);
+    const cachedTokens = Math.max(0, Number(
+      usageObj?.cachedTokens ?? usageObj?.cached_tokens ?? usageObj?.cachedInputTokens ?? usageObj?.cached_input_tokens ??
+      usageObj?.cacheReadInputTokens ?? usageObj?.cache_read_input_tokens ?? usageObj?.cachedContentTokenCount ?? 0,
+    ) || 0);
+    const cacheCreationTokens = Math.max(0, Number(
+      usageObj?.cacheCreationInputTokens ?? usageObj?.cache_creation_input_tokens ?? 0,
+    ) || 0);
+
+    const explicitIncludesCached = typeof usageObj?.inputTokensIncludesCached === 'boolean'
+      ? usageObj.inputTokensIncludesCached
+      : (typeof usageObj?.input_tokens_includes_cached === 'boolean'
+        ? usageObj.input_tokens_includes_cached
+        : (typeof rawUsage?.inputTokensIncludesCached === 'boolean'
+          ? rawUsage.inputTokensIncludesCached
+          : (typeof rawUsage?.input_tokens_includes_cached === 'boolean' ? rawUsage.input_tokens_includes_cached : null)));
+
+    const hasAnthropicExclusive = usageObj != null && (
+      typeof usageObj.cache_read_input_tokens === 'number' ||
+      typeof usageObj.cache_creation_input_tokens === 'number' ||
+      typeof usageObj.cacheCreationInputTokens === 'number'
+    );
+    const hasCamelCacheRead = usageObj != null && typeof usageObj.cacheReadInputTokens === 'number';
+
+    let inputTokens = rawInputTokens;
+    if (explicitIncludesCached === false || (explicitIncludesCached !== true && hasAnthropicExclusive)) {
+      inputTokens += cachedTokens + cacheCreationTokens;
+    } else if (cachedTokens > inputTokens) {
+      inputTokens = hasCamelCacheRead && explicitIncludesCached !== true
+        ? inputTokens + cachedTokens
+        : cachedTokens;
+    }
+
+    const estimatedCostUsd = Math.max(0, Number(
+      usageObj?.estimatedCostUsd ?? usageObj?.estimated_cost_usd ?? usageObj?.costUsd ?? usageObj?.cost_usd ??
+      usageObj?.totalCostUsd ?? usageObj?.total_cost_usd ?? rawUsage?.estimatedCostUsd ?? rawUsage?.totalCostUsd ?? 0,
+    ) || 0);
+    const durationMs = Math.max(0, Number(
+      usageObj?.durationMs ?? usageObj?.duration_ms ?? usageObj?.elapsedMs ?? usageObj?.elapsed_ms ?? rawUsage?.durationMs ?? rawUsage?.duration_ms ?? 0,
+    ) || 0);
+    const model = String(usageObj?.model || rawUsage?.model || state?.model || '').trim();
     const hasUsage = inputTokens > 0 || outputTokens > 0 || cachedTokens > 0 || estimatedCostUsd > 0;
 
     return {
@@ -945,6 +988,7 @@ export function createDshBridge(ctx, options = {}) {
       inputTokens,
       outputTokens,
       cachedTokens,
+      inputTokensIncludesCached: true,
       estimatedCostUsd,
       durationMs,
     };

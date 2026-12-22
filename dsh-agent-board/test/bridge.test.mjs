@@ -1215,4 +1215,79 @@ test('dsh-bridge: 只读会话追发消息（含重启重载持久化后）自�
   }
 });
 
+test('dsh-bridge: getSessionUsage 归一化 Anthropic 互斥字段并恒守 0 <= cachedTokens <= inputTokens', async () => {
+  let currentUsagePayload = null;
+  const sessionController = {
+    async getUsage() {
+      return currentUsagePayload;
+    },
+    async state() {
+      return { running: false, model: 'claude-sonnet-4' };
+    },
+  };
+  const ctx = {
+    get: (k) => (k === 'sessionController' ? sessionController : null),
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  const bridge = createDshBridge(ctx, { persist: false });
+
+  // 1) Anthropic 原生 snake_case 互斥字段：input = raw(120) + cacheRead(2400) + cacheCreation(600) = 3120
+  currentUsagePayload = {
+    model: 'claude-sonnet-4',
+    input_tokens: 120,
+    output_tokens: 150,
+    cache_read_input_tokens: 2400,
+    cache_creation_input_tokens: 600,
+    total_cost_usd: 0.018,
+    duration_ms: 2100,
+  };
+  const anthropicSnake = await bridge.getSessionUsage('u-1');
+  assert.equal(anthropicSnake.supported, true);
+  assert.equal(anthropicSnake.inputTokens, 3120);
+  assert.equal(anthropicSnake.cachedTokens, 2400);
+  assert.equal(anthropicSnake.outputTokens, 150);
+  assert.equal(anthropicSnake.inputTokensIncludesCached, true);
+  assert.ok(anthropicSnake.cachedTokens >= 0 && anthropicSnake.cachedTokens <= anthropicSnake.inputTokens);
+
+  // 2) Anthropic camelCase 含 cacheCreationInputTokens
+  currentUsagePayload = {
+    model: 'claude-opus-4',
+    inputTokens: 80,
+    outputTokens: 90,
+    cacheReadInputTokens: 1000,
+    cacheCreationInputTokens: 200,
+  };
+  const anthropicCamel = await bridge.getSessionUsage('u-2');
+  assert.equal(anthropicCamel.inputTokens, 1280);
+  assert.equal(anthropicCamel.cachedTokens, 1000);
+  assert.equal(anthropicCamel.inputTokensIncludesCached, true);
+
+  // 3) 显式标记 inputTokensIncludesCached: true 时禁止二次叠加
+  currentUsagePayload = {
+    model: 'claude-sonnet-4',
+    input_tokens: 3120,
+    output_tokens: 150,
+    cache_read_input_tokens: 2400,
+    cache_creation_input_tokens: 600,
+    inputTokensIncludesCached: true,
+  };
+  const preNormalized = await bridge.getSessionUsage('u-3');
+  assert.equal(preNormalized.inputTokens, 3120);
+  assert.equal(preNormalized.cachedTokens, 2400);
+  assert.equal(preNormalized.inputTokensIncludesCached, true);
+
+  // 4) DeepSeek / OpenAI 包含口径保持原值
+  currentUsagePayload = {
+    model: 'deepseek/deepseek-reasoner',
+    inputTokens: 2000,
+    outputTokens: 300,
+    cachedTokens: 1500,
+  };
+  const inclusive = await bridge.getSessionUsage('u-4');
+  assert.equal(inclusive.inputTokens, 2000);
+  assert.equal(inclusive.cachedTokens, 1500);
+  assert.equal(inclusive.inputTokensIncludesCached, true);
+});
+
+
 

@@ -125,7 +125,8 @@ public static class TaskPromptBuilder
     }
 
     /// <summary>
-    /// 构造工作流步骤的初始提示词：复用父单共享前缀、预水合上下文、范围/附件/存储空间与前置交付记录，
+    /// 构造工作流步骤的初始提示词：按 Prompt Prefix Cache 友好顺序分层（顶部稳定前缀区：共享父单上下文、仓/任务目标、
+    /// 治理/范围、预水合上下文、稳定工作流前缀；底部易变后缀区：WorkspaceFiles、未读消息、工作区边界、stepId 及步骤易变正文），
     /// 同时彻底剥离传统 PlanOnly / AutoImplement 的手工生命周期流转指令，由工作流引擎统一编排。
     /// </summary>
     public static string BuildWorkflowStepInitialPrompt(
@@ -139,7 +140,9 @@ public static class TaskPromptBuilder
         IReadOnlyList<string>? tagPromptHints = null,
         HarnessPromptProfile? promptProfile = null,
         HydratedContextPack? hydratedContext = null,
-        VcsCapabilities? vcsCapabilities = null)
+        VcsCapabilities? vcsCapabilities = null,
+        string? stableWorkflowPrefix = null,
+        string? readOnlyWorkingDir = null)
     {
         HarnessPromptProfile profile = promptProfile ?? HarnessPromptProfile.Generic;
         VcsCapabilities vcs = ResolveEffectiveVcsCapabilities(vcsCapabilities, config);
@@ -148,18 +151,13 @@ public static class TaskPromptBuilder
         bool hasSharedParentPrefix = parentCtx is not null && !string.IsNullOrWhiteSpace(parentCtx.SharedContextInlineContent);
         StringBuilder sb = new();
 
+        // === 1. 顶部稳定前缀区（跨步骤字节级一致，最大化 Prompt Prefix Cache 命中）===
         if (hasSharedParentPrefix && parentCtx is not null)
         {
             AppendSharedParentPrefix(sb, parentCtx, config, profile);
         }
 
-        bool isReadOnlyStep = string.Equals(workspaceMode, "read_only", StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(workspaceMode, "readonly", StringComparison.OrdinalIgnoreCase) ||
-                              string.IsNullOrWhiteSpace(worktreePath);
-        bool shouldShowStorage = !string.IsNullOrWhiteSpace(detail.StorageDirPath) &&
-            (isReadOnlyStep || detail.Attachments.Count > 0 || detail.WorkspaceFiles.Count > 0);
-
-        sb.AppendLine($"你正在执行工作流工单 **#{task.Id}：{task.Title}** 的步骤 **`{stepId}`**（Workflow：`{task.WorkflowId ?? "未指定"}`，优先级：{task.Priority}）。");
+        sb.AppendLine($"你正在执行工作流工单 **#{task.Id}：{task.Title}**（Workflow：`{task.WorkflowId ?? "未指定"}`，优先级：{task.Priority}）。");
         if (!hasSharedParentPrefix)
         {
             AppendRepositoryHeaderLine(sb, config, profile);
@@ -167,24 +165,53 @@ public static class TaskPromptBuilder
 
         AppendOptionalMetaLine(sb, detail, config, vcs, shouldPromptWalkthrough: false, requiresParentAudit: false);
 
-        AppendCommonContextSections(
+        AppendWorkflowStableContextSections(
             sb,
             detail,
             config,
             profile,
             hasSharedParentPrefix,
             hydratedContext,
-            tagPromptHints,
-            includeLegacySubmitHints: false,
-            showStorageSection: shouldShowStorage,
-            shouldPromptWalkthrough: false,
-            includeMessageAttachments: false);
+            tagPromptHints);
+
+        if (!string.IsNullOrWhiteSpace(stableWorkflowPrefix))
+        {
+            sb.AppendLine();
+            sb.AppendLine(stableWorkflowPrefix.Trim());
+        }
+
+        // === 2. 底部易变后缀区（WorkspaceFiles / 未读消息 / 工作区边界 / stepId / 步骤正文）===
+        bool isReadOnlyStep = string.Equals(workspaceMode, "read_only", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(workspaceMode, "readonly", StringComparison.OrdinalIgnoreCase) ||
+                              string.IsNullOrWhiteSpace(worktreePath);
+        bool shouldShowStorage = !string.IsNullOrWhiteSpace(detail.StorageDirPath) &&
+            (isReadOnlyStep || detail.Attachments.Count > 0 || detail.WorkspaceFiles.Count > 0);
+
+        if (shouldShowStorage)
+        {
+            AppendStorageAndWorkspaceFilesSection(sb, detail);
+        }
+
+        AppendUnreadMessagesSection(sb, detail, profile, includeMessageAttachments: false);
 
         sb.AppendLine();
         sb.AppendLine("## 工作流执行与工作区边界");
         if (isReadOnlyStep)
         {
-            sb.AppendLine($"- 工作区：**只读（read_only）**，仓库根 `{config.RepositoryRoot}`；严禁改源码，文档与产物写入工单存储空间。");
+            if (!string.IsNullOrWhiteSpace(readOnlyWorkingDir))
+            {
+                string targetReadOnlyDir = readOnlyWorkingDir.Trim();
+                string branchPart = string.IsNullOrWhiteSpace(branchName) ? string.Empty : $"（分支 `{branchName}`）";
+                string repoRootNote = !string.IsNullOrWhiteSpace(config.RepositoryRoot) &&
+                    !string.Equals(targetReadOnlyDir.TrimEnd('\\', '/'), config.RepositoryRoot.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+                    ? $"（主仓库根 `{config.RepositoryRoot}`）"
+                    : string.Empty;
+                sb.AppendLine($"- 工作区：**只读（read_only）**，请直接只读审阅隔离工作区目录 `{targetReadOnlyDir}`{branchPart}{repoRootNote}；严禁改源码，文档与产物写入工单存储空间。");
+            }
+            else
+            {
+                sb.AppendLine($"- 工作区：**只读（read_only）**，仓库根 `{config.RepositoryRoot}`；严禁改源码，文档与产物写入工单存储空间。");
+            }
         }
         else
         {
@@ -199,7 +226,7 @@ public static class TaskPromptBuilder
             }
         }
 
-        sb.AppendLine("- 生命周期由工作流引擎统一编排；专注完成当前步骤后简明汇报并结束本轮。");
+        sb.AppendLine($"- 当前步骤：**`{stepId}`**；生命周期由工作流引擎统一编排，专注完成当前步骤后简明汇报并结束本轮。");
 
         sb.AppendLine();
         sb.AppendLine($"## 当前工作流步骤指令（{stepId}）");
@@ -429,29 +456,7 @@ public static class TaskPromptBuilder
 
         if (showStorageSection && !string.IsNullOrWhiteSpace(detail.StorageDirPath))
         {
-            sb.AppendLine();
-            sb.AppendLine($"- **工单存储空间**：`{detail.StorageDirPath}`（独立于代码工作区、归档保留，可用 `agentboard file` 或文件工具读写相对路径文档与 `./assets/` 图片）。");
-            HashSet<string> listedAttachmentIds = detail.Attachments.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
-            List<TaskStorageFileInfo> unshownFiles = detail.WorkspaceFiles
-                .Where(f => string.IsNullOrEmpty(f.AttachmentId) || !listedAttachmentIds.Contains(f.AttachmentId))
-                .ToList();
-            if (unshownFiles.Count > 0)
-            {
-                foreach (TaskStorageFileInfo file in unshownFiles)
-                {
-                    string roleBadge = file.Role switch
-                    {
-                        "walkthrough" => "Walkthrough",
-                        "plan" => "方案文档",
-                        "markdown" => "Markdown",
-                        "image" => "图片",
-                        "text" => "文本",
-                        _ => "文件"
-                    };
-                    string captionPart = string.IsNullOrWhiteSpace(file.Caption) ? string.Empty : $"（{file.Caption}）";
-                    sb.AppendLine($"  - [{roleBadge}] `{file.RelativePath}`（{FormatFileSize(file.SizeBytes)}）{captionPart} — `{file.StoragePath}`");
-                }
-            }
+            AppendStorageAndWorkspaceFilesSection(sb, detail);
         }
 
         if (shouldPromptWalkthrough)
@@ -462,26 +467,74 @@ public static class TaskPromptBuilder
             sb.AppendLine($"- 关闭前须将非空 `walkthrough.md` 写入工单存储空间（`agentboard file write{ctxFlags} --relative-path walkthrough.md --mark-as-walkthrough`，或在交卷/关闭时传 `--walkthrough-path` / `--walkthrough-file`）；先给核心结论、附改动对照表与实测结果，图片放 `./assets/`。");
         }
 
-        List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();
-        if (unreadMessages.Count > 0)
+        AppendUnreadMessagesSection(sb, detail, profile, includeMessageAttachments);
+
+        if (tagPromptHints is not null && tagPromptHints.Count > 0)
         {
             sb.AppendLine();
-            sb.AppendLine("## 工单信箱未读消息（启动时已附带）");
-            foreach (TaskMessage msg in unreadMessages)
+            sb.AppendLine("## 工单类型附加指引");
+            foreach (string hint in tagPromptHints)
             {
-                string sender = msg.SenderRole == Enum_MessageSenderRole.User
-                    ? "用户"
-                    : msg.FromTaskId.HasValue ? $"工单 #{msg.FromTaskId.Value}" : msg.SenderRole.ToString();
-                string contentText = string.IsNullOrWhiteSpace(msg.Content) ? "（仅附带附件）" : msg.Content;
-                sb.AppendLine($"- [消息#{msg.Id}][{msg.Kind}][{sender}] {contentText}");
-                if (includeMessageAttachments)
-                {
-                    foreach (TaskAttachment att in msg.Attachments)
-                    {
-                        string kindTag = att.IsImage ? "图片" : "文件";
-                        sb.AppendLine($"  - 附件[{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}）— `{att.StoragePath}`（用{FormatFileReadToolInline(profile)}读取）");
-                    }
-                }
+                sb.AppendLine($"- {hint}");
+            }
+        }
+
+        if (detail.Prerequisites.Count > 0)
+        {
+            AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
+        }
+    }
+
+    /// <summary>
+    /// 写入工作流步骤顶部稳定前缀上下文：任务目标 + 父单参考 + 治理/范围 + 排除区 + 附件 + 标签指引 + 前置交付 + 预水合上下文。
+    /// 严禁包含 WorkspaceFiles、未读消息或 stepId 等易变内容，确保跨步骤字节级稳定以命中 Prompt Prefix Cache。
+    /// </summary>
+    private static void AppendWorkflowStableContextSections(
+        StringBuilder sb,
+        TaskDetailSnapshot detail,
+        BoardProjectConfig config,
+        HarnessPromptProfile profile,
+        bool hasSharedParentPrefix,
+        HydratedContextPack? hydratedContext,
+        IReadOnlyList<string>? tagPromptHints)
+    {
+        TaskItem task = detail.Task;
+        ParentContextSnapshot? parentCtx = detail.ParentContext;
+
+        sb.AppendLine();
+        sb.AppendLine("## 任务需求");
+        sb.AppendLine(string.IsNullOrWhiteSpace(task.Description) ? "（无额外描述，请按标题与代码上下文处理）" : task.Description);
+
+        if (!hasSharedParentPrefix && parentCtx is not null && parentCtx.ReferenceFiles.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"## 父单参考文档与资源（父单 #{parentCtx.ParentTaskId}）");
+            AppendParentReferenceFiles(sb, parentCtx, profile);
+        }
+
+        AppendGovernanceSection(sb, task, config, profile, includeLegacySubmitHints: false);
+
+        if (task.ExcludedScopes.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 已排除区域（禁止翻查或改动）");
+            foreach (string scope in task.ExcludedScopes)
+            {
+                sb.AppendLine($"- `{scope}`");
+            }
+        }
+
+        if (detail.Attachments.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 工单附件与参考图");
+            sb.AppendLine($"- 请使用{FormatFileReadToolDescription(profile)}读取对应绝对路径：");
+            foreach (TaskAttachment att in detail.Attachments)
+            {
+                string kindTag = att.IsImage ? "图片" : "文件";
+                string relPart = string.IsNullOrWhiteSpace(att.RelativePath) ? string.Empty : $"，相对路径：`{att.RelativePath}`";
+                string captionPart = string.IsNullOrWhiteSpace(att.Caption) ? string.Empty : $"（{att.Caption}）";
+                sb.AppendLine($"- [{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}，{att.MimeType}{relPart}）{captionPart} — `{att.StoragePath}`");
             }
         }
 
@@ -498,6 +551,75 @@ public static class TaskPromptBuilder
         if (detail.Prerequisites.Count > 0)
         {
             AppendPrerequisiteHandoffsSection(sb, detail.Prerequisites, profile);
+        }
+
+        if (hydratedContext is not null && hydratedContext.HasContent)
+        {
+            AppendHydratedContextSection(sb, hydratedContext, profile);
+        }
+    }
+
+    private static void AppendStorageAndWorkspaceFilesSection(StringBuilder sb, TaskDetailSnapshot detail)
+    {
+        if (string.IsNullOrWhiteSpace(detail.StorageDirPath))
+        {
+            return;
+        }
+
+        sb.AppendLine();
+        sb.AppendLine($"- **工单存储空间**：`{detail.StorageDirPath}`（独立于代码工作区、归档保留，可用 `agentboard file` 或文件工具读写相对路径文档与 `./assets/` 图片）。");
+        HashSet<string> listedAttachmentIds = detail.Attachments.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+        List<TaskStorageFileInfo> unshownFiles = detail.WorkspaceFiles
+            .Where(f => string.IsNullOrEmpty(f.AttachmentId) || !listedAttachmentIds.Contains(f.AttachmentId))
+            .ToList();
+        if (unshownFiles.Count > 0)
+        {
+            foreach (TaskStorageFileInfo file in unshownFiles)
+            {
+                string roleBadge = file.Role switch
+                {
+                    "walkthrough" => "Walkthrough",
+                    "plan" => "方案文档",
+                    "markdown" => "Markdown",
+                    "image" => "图片",
+                    "text" => "文本",
+                    _ => "文件"
+                };
+                string captionPart = string.IsNullOrWhiteSpace(file.Caption) ? string.Empty : $"（{file.Caption}）";
+                sb.AppendLine($"  - [{roleBadge}] `{file.RelativePath}`（{FormatFileSize(file.SizeBytes)}）{captionPart} — `{file.StoragePath}`");
+            }
+        }
+    }
+
+    private static void AppendUnreadMessagesSection(
+        StringBuilder sb,
+        TaskDetailSnapshot detail,
+        HarnessPromptProfile profile,
+        bool includeMessageAttachments)
+    {
+        List<TaskMessage> unreadMessages = detail.Messages.Where(m => m.ReadAtUtc is null).ToList();
+        if (unreadMessages.Count == 0)
+        {
+            return;
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("## 工单信箱未读消息（启动时已附带）");
+        foreach (TaskMessage msg in unreadMessages)
+        {
+            string sender = msg.SenderRole == Enum_MessageSenderRole.User
+                ? "用户"
+                : msg.FromTaskId.HasValue ? $"工单 #{msg.FromTaskId.Value}" : msg.SenderRole.ToString();
+            string contentText = string.IsNullOrWhiteSpace(msg.Content) ? "（仅附带附件）" : msg.Content;
+            sb.AppendLine($"- [消息#{msg.Id}][{msg.Kind}][{sender}] {contentText}");
+            if (includeMessageAttachments)
+            {
+                foreach (TaskAttachment att in msg.Attachments)
+                {
+                    string kindTag = att.IsImage ? "图片" : "文件";
+                    sb.AppendLine($"  - 附件[{kindTag}] `{att.FileName}`（{FormatFileSize(att.SizeBytes)}）— `{att.StoragePath}`（用{FormatFileReadToolInline(profile)}读取）");
+                }
+            }
         }
     }
 

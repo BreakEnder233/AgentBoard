@@ -730,7 +730,8 @@ public sealed class Phase3StorageKnowledgeAndLedgerTests : IDisposable
             """;
         AdapterSessionUsage? claudeParsed = CliHarnessAdapter.TryParseCliUsageOutput(AdapterConsts.ADAPTER_CLAUDE_CODE, "cl-1", claudeNdjson);
         Assert.NotNull(claudeParsed);
-        Assert.Equal(750, claudeParsed!.InputTokens);
+        // Anthropic 互斥字段归一化：总提示输入 = rawInput(750) + cacheRead(400) = 1150，恒满足 0 <= CachedTokens <= InputTokens
+        Assert.Equal(1150, claudeParsed!.InputTokens);
         Assert.Equal(180, claudeParsed.OutputTokens);
         Assert.Equal(400, claudeParsed.CachedTokens);
         Assert.Equal(0.015m, claudeParsed.EstimatedCostUsd);

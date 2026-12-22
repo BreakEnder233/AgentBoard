@@ -24,6 +24,8 @@ public interface IHarnessAdapter
         Task.FromResult<AdapterSubagentActivity?>(null);
     Task<AdapterSessionUsage?> GetSessionUsageAsync(string sessionId, CancellationToken cancellationToken) =>
         Task.FromResult<AdapterSessionUsage?>(null);
+    Task<AdapterSessionUsage?> WaitForSessionExitAndUsageAsync(string sessionId, CancellationToken cancellationToken) =>
+        GetSessionUsageAsync(sessionId, cancellationToken);
     Task<bool> MarkSessionMergedAsync(string sessionId, long taskId, string? currentTitle, string mergedCommitHash, CancellationToken cancellationToken) => Task.FromResult(false);
     string BuildSessionOpenHint(string sessionId);
 }

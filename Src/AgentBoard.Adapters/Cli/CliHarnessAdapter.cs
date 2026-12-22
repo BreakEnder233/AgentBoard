@@ -22,7 +22,7 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     private const int MAX_CLI_STDOUT_CAPTURE_BYTES = 32 * 1024;
     private const int MAX_CLI_USAGE_CACHE_ENTRIES = 500;
     private const int MAX_PERSISTED_NATIVE_SESSION_ENTRIES = 500;
-    private const int MAX_CAPTURED_LINE_CHARS = 16 * 1024;
+    private const int MAX_CAPTURED_LINE_CHARS = 512 * 1024;
     private const int MAX_CLI_LAST_OUTPUT_CHARS = 16384;
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions SessionMapJsonOptions = new()
@@ -52,6 +52,11 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
     private bool _hasSucceededDiscovery;
     private DateTimeOffset? _lastFailedDiscoveryUtc;
     private bool _discoveryInFlight;
+
+    /// <summary>
+    /// 当托管 CLI 子进程输出流排空并退出后触发（携带最新用量快照，供异步 Token Backfill 订阅）。
+    /// </summary>
+    public event Action<string, AdapterSessionUsage?>? SessionProcessExited;
 
     public CliHarnessAdapter(CliHarnessProfile profile, string fallbackWorkingDir = "")
     {
@@ -585,17 +590,72 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         string key = sessionId.Trim();
         if (_stdoutDrainTasks.TryGetValue(key, out Task? drainTask) && !drainTask.IsCompleted)
         {
+            bool processStillRunning = _runningProcesses.TryGetValue(key, out Process? proc) && !IsProcessExitedSafe(proc);
+            // 若子进程仍在运行（例如卡在 wf advance 等待服务端返回）且流式回调已实时捕获用量，
+            // 仅做极短等待即刻返回实时快照，避免 500ms 阻塞；进程已退出或尚无实时快照时等待至多 500ms 排空尾行。
+            TimeSpan waitBudget = processStillRunning && _sessionUsage.ContainsKey(key)
+                ? TimeSpan.FromMilliseconds(25)
+                : TimeSpan.FromMilliseconds(500);
             try
             {
-                await drainTask.WaitAsync(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+                await drainTask.WaitAsync(waitBudget, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {
-                // 进程尚未完全关闭 stdout 时降级读取已有用量或返回 null。
+                // 进程尚未完全关闭 stdout 时降级读取已有实时用量或返回 null。
             }
         }
 
         return _sessionUsage.TryGetValue(key, out AdapterSessionUsage? usage) ? usage : null;
+    }
+
+    public async Task<AdapterSessionUsage?> WaitForSessionExitAndUsageAsync(
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        string key = sessionId.Trim();
+        if (_stdoutDrainTasks.TryGetValue(key, out Task? drainTask) && !drainTask.IsCompleted)
+        {
+            await drainTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_runningProcesses.TryGetValue(key, out Process? process))
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                // 进程句柄已被回收，视作已退出。
+            }
+        }
+
+        return _sessionUsage.TryGetValue(key, out AdapterSessionUsage? usage) ? usage : null;
+    }
+
+    private static bool IsProcessExitedSafe(Process process)
+    {
+        try
+        {
+            return process.HasExited;
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            return true;
+        }
     }
 
     internal void TryRecordSessionUsage(string sessionId, AdapterSessionUsage usage)
@@ -605,6 +665,27 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             return;
         }
 
+        EnsureUsageCacheCapacity(sessionId);
+
+        _sessionUsage.AddOrUpdate(
+            sessionId,
+            usage,
+            (_, existing) => AdapterUsageParser.CombineSessionUsage(sessionId, existing, usage));
+    }
+
+    private void SetSessionUsageSnapshot(string sessionId, AdapterSessionUsage usage)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || usage is null)
+        {
+            return;
+        }
+
+        EnsureUsageCacheCapacity(sessionId);
+        _sessionUsage[sessionId] = usage;
+    }
+
+    private void EnsureUsageCacheCapacity(string sessionId)
+    {
         if (_sessionUsage.Count >= MAX_CLI_USAGE_CACHE_ENTRIES && !_sessionUsage.ContainsKey(sessionId))
         {
             foreach (string staleKey in _sessionUsage.Keys.Take(MAX_CLI_USAGE_CACHE_ENTRIES / 2))
@@ -614,22 +695,6 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
                 _stdoutDrainTasks.TryRemove(staleKey, out _);
             }
         }
-
-        _sessionUsage.AddOrUpdate(
-            sessionId,
-            usage,
-            (_, existing) => new AdapterSessionUsage
-            {
-                SessionId = sessionId,
-                AdapterName = !string.IsNullOrWhiteSpace(usage.AdapterName) ? usage.AdapterName : existing.AdapterName,
-                Model = !string.IsNullOrWhiteSpace(usage.Model) ? usage.Model : existing.Model,
-                InputTokens = existing.InputTokens + usage.InputTokens,
-                OutputTokens = existing.OutputTokens + usage.OutputTokens,
-                CachedTokens = existing.CachedTokens + usage.CachedTokens,
-                EstimatedCostUsd = existing.EstimatedCostUsd + usage.EstimatedCostUsd,
-                DurationMs = existing.DurationMs + usage.DurationMs,
-                Source = usage.Source
-            });
     }
 
     internal static AdapterSessionUsage? TryParseCliUsageOutput(string adapterName, string sessionId, string? outputText)
@@ -1320,7 +1385,10 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
 
     private void TrackStdoutDrain(string sessionId, Process process, int? startedPid, string? entryKey = null)
     {
-        Task drainTask = DrainStdoutForUsageAsync(process, _profile.Name, sessionId, startedPid, entryKey ?? sessionId);
+        AdapterSessionUsage? baselineUsage = _sessionUsage.TryGetValue(sessionId, out AdapterSessionUsage? existing)
+            ? existing
+            : null;
+        Task drainTask = DrainStdoutForUsageAsync(process, _profile.Name, sessionId, startedPid, entryKey ?? sessionId, baselineUsage);
         _stdoutDrainTasks[sessionId] = drainTask;
     }
 
@@ -1329,28 +1397,57 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
         string adapterName,
         string sessionId,
         int? startedPid,
-        string entryKey)
+        string entryKey,
+        AdapterSessionUsage? baselineUsage)
     {
+        AdapterUsageParser.CliUsageStreamAccumulator streamAccumulator = new(adapterName, sessionId);
         try
         {
-            Action<string>? onLine = _profile.CaptureNativeSessionIdFromOutput
-                ? line => TryCaptureNativeSessionIdFromOutputLine(sessionId, line)
-                : null;
-            Task<string?> stdoutTask = ReadTailTextAsync(process.StandardOutput.BaseStream, onLine);
-            Task<string?> stderrTask = ReadTailTextAsync(process.StandardError.BaseStream, onLine);
+            void OnOutputLine(string line)
+            {
+                if (_profile.CaptureNativeSessionIdFromOutput)
+                {
+                    TryCaptureNativeSessionIdFromOutputLine(sessionId, line);
+                }
+
+                if (streamAccumulator.TryProcessLine(line, out AdapterSessionUsage? processUsage, out string? unpackedResult))
+                {
+                    if (processUsage is not null)
+                    {
+                        AdapterSessionUsage combined = AdapterUsageParser.CombineSessionUsage(sessionId, baselineUsage, processUsage);
+                        SetSessionUsageSnapshot(sessionId, combined);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(unpackedResult))
+                    {
+                        TryRecordSessionLastOutput(sessionId, unpackedResult);
+                    }
+                }
+            }
+
+            Task<string?> stdoutTask = ReadTailTextAsync(process.StandardOutput.BaseStream, OnOutputLine);
+            Task<string?> stderrTask = ReadTailTextAsync(process.StandardError.BaseStream, OnOutputLine);
             string?[] texts = await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
 
-            string? primaryText = !string.IsNullOrWhiteSpace(texts[0]) ? texts[0] : texts[1];
+            string? unpackedFinalText = streamAccumulator.UnpackedResultText;
+            string? primaryText = !string.IsNullOrWhiteSpace(unpackedFinalText)
+                ? unpackedFinalText
+                : (!string.IsNullOrWhiteSpace(texts[0]) ? texts[0] : texts[1]);
             if (!string.IsNullOrWhiteSpace(primaryText))
             {
                 TryRecordSessionLastOutput(sessionId, primaryText);
             }
 
-            AdapterSessionUsage? parsed = TryParseCliUsageOutput(adapterName, sessionId, texts[0])
-                ?? TryParseCliUsageOutput(adapterName, sessionId, texts[1]);
-            if (parsed is not null)
+            // EOF 若流式已采集到结构化用量，严禁再用 tail 二次解析叠加
+            if (!streamAccumulator.HasStructuredUsage)
             {
-                TryRecordSessionUsage(sessionId, parsed);
+                AdapterSessionUsage? parsed = TryParseCliUsageOutput(adapterName, sessionId, texts[0])
+                    ?? TryParseCliUsageOutput(adapterName, sessionId, texts[1]);
+                if (parsed is not null)
+                {
+                    AdapterSessionUsage combined = AdapterUsageParser.CombineSessionUsage(sessionId, baselineUsage, parsed);
+                    SetSessionUsageSnapshot(sessionId, combined);
+                }
             }
         }
         catch
@@ -1376,6 +1473,18 @@ public sealed class CliHarnessAdapter : IHarnessAdapter, IModelRefreshableHarnes
             catch
             {
                 // 进程可能仍被子句柄占用或已被异步释放，留待后续自然回收。
+            }
+
+            try
+            {
+                AdapterSessionUsage? finalUsage = _sessionUsage.TryGetValue(sessionId, out AdapterSessionUsage? latest)
+                    ? latest
+                    : null;
+                SessionProcessExited?.Invoke(sessionId, finalUsage);
+            }
+            catch
+            {
+                // 忽略外部订阅回调异常，防止影响后台排空任务收尾。
             }
         }
     }
