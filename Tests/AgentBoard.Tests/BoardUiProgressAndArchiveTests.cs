@@ -467,6 +467,20 @@ public sealed class BoardUiProgressAndArchiveTests : IDisposable
         Assert.Contains("已休眠", paseoPrimitives);
     }
 
+    // 行为: AgentBoard/McpBoardTransport维护pinnedRepoId与displayedRepoId并在非全局工具调用时透传外层repoId
+    [Fact]
+    public void McpTransport_TracksAndForwardsRepoIdForBoardUiCall()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string mcpTransportPath = Path.Combine(repoRoot, "McpAppUi", "src", "mcpTransport.ts");
+        string mcpTransport = File.ReadAllText(mcpTransportPath);
+
+        Assert.Contains("pinnedRepoId", mcpTransport);
+        Assert.Contains("displayedRepoId", mcpTransport);
+        Assert.Contains("GLOBAL_NO_REPO_TOOLS", mcpTransport);
+        Assert.Contains("callArgs.repoId", mcpTransport);
+    }
+
     private TaskItem CreateAndRunTask(string title, int priority = 50)
     {
         TaskItem created = _boardService.CreateTask(new CreateTaskRequest

@@ -152,17 +152,62 @@ function extractStructured<T>(result: ToolResultLike): T {
 
 export class McpBoardTransport implements BoardTransport {
   readonly mode = 'mcp' as const;
+  private static readonly GLOBAL_NO_REPO_TOOLS = new Set<string>([
+    'board_manage_repositories',
+    'board_manage_performance_plans',
+    'board_manage_update',
+    'board_manage_system'
+  ]);
   private readonly app = new App({ name: 'AgentBoard', version: '0.2.0' }, {});
   private readonly blobUrlCache = new Map<string, string>();
   private readonly pendingBlobRequests = new Map<string, Promise<string>>();
+  private pinnedRepoId: string | null = null;
+  private displayedRepoId: string | null = null;
   private pollIntervalId: number | undefined;
   private liveChangeHandler: (() => void) | null = null;
   private autoSyncStopped = false;
 
-  private async callTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  private syncDisplayedRepoFromPayload(payload: BoardPayload | null | undefined): void {
+    if (!payload) return;
+    this.displayedRepoId =
+      payload.hasActiveRepository !== false &&
+      typeof payload.activeRepositoryId === 'string' &&
+      payload.activeRepositoryId.trim()
+        ? payload.activeRepositoryId.trim()
+        : null;
+    if (
+      this.pinnedRepoId &&
+      Array.isArray(payload.repositories) &&
+      !payload.repositories.some(r => r.id === this.pinnedRepoId)
+    ) {
+      this.pinnedRepoId = null;
+    }
+  }
+
+  private async callTool<T>(
+    name: string,
+    args: Record<string, unknown> = {},
+    options?: { repoId?: string | null; omitRepoId?: boolean }
+  ): Promise<T> {
+    let effectiveRepoId: string | undefined;
+    if (options?.omitRepoId) {
+      effectiveRepoId = undefined;
+    } else if (options?.repoId !== undefined) {
+      effectiveRepoId = options.repoId?.trim() || undefined;
+    } else if (
+      !McpBoardTransport.GLOBAL_NO_REPO_TOOLS.has(name) &&
+      !(typeof args.repoId === 'string' && args.repoId.trim())
+    ) {
+      effectiveRepoId = this.pinnedRepoId ?? this.displayedRepoId ?? undefined;
+    }
+
+    const callArgs: Record<string, unknown> = { tool: name, args };
+    if (effectiveRepoId) {
+      callArgs.repoId = effectiveRepoId;
+    }
     const result = await this.app.callServerTool({
       name: 'board_ui_call',
-      arguments: { tool: name, args }
+      arguments: callArgs
     });
     return extractStructured<T>(result as ToolResultLike);
   }
@@ -172,13 +217,18 @@ export class McpBoardTransport implements BoardTransport {
     onLiveChange: () => void,
     onStatusText: (text: string) => void
   ): Promise<void> {
-    this.app.ontoolinput = () => {
+    this.app.ontoolinput = (params) => {
+      const args = params?.arguments;
+      if (args && typeof args === 'object' && typeof args.repoId === 'string' && args.repoId.trim()) {
+        this.pinnedRepoId = args.repoId.trim();
+      }
       onStatusText('已收到工具调用，正在同步看板工单数据...');
     };
 
     this.app.ontoolresult = (result) => {
       try {
         const payload = extractStructured<BoardPayload>(result as ToolResultLike);
+        this.syncDisplayedRepoFromPayload(payload);
         onInitialPayload(payload);
       } catch {
         onLiveChange();
@@ -236,8 +286,29 @@ export class McpBoardTransport implements BoardTransport {
     this.startPollTimer();
   }
 
-  getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
-    return this.callTool<BoardPayload>('board_get_snapshot', filterParams);
+  async getSnapshot(filterParams: Record<string, unknown>): Promise<BoardPayload> {
+    try {
+      const payload = await this.callTool<BoardPayload>(
+        'board_get_snapshot',
+        filterParams,
+        this.pinnedRepoId ? { repoId: this.pinnedRepoId } : { omitRepoId: true }
+      );
+      this.syncDisplayedRepoFromPayload(payload);
+      return payload;
+    } catch (err) {
+      const structured = err as McpStructuredError;
+      if (
+        this.pinnedRepoId &&
+        (structured?.code === 'NOT_FOUND' || (structured?.message || '').includes('找不到指定仓库'))
+      ) {
+        this.pinnedRepoId = null;
+        this.displayedRepoId = null;
+        const fallback = await this.callTool<BoardPayload>('board_get_snapshot', filterParams, { omitRepoId: true });
+        this.syncDisplayedRepoFromPayload(fallback);
+        return fallback;
+      }
+      throw err;
+    }
   }
 
   async listArchivedTasks(params: { search?: string; limit: number; offset: number }): Promise<ArchivedTasksPage> {
@@ -815,11 +886,19 @@ export class McpBoardTransport implements BoardTransport {
     return this.callTool<RepositoriesListResponse>('board_manage_repositories', { action: 'list' });
   }
 
-  addOrCreateRepository(payload: AddOrCreateRepositoryPayload): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
-    return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
+  async addOrCreateRepository(payload: AddOrCreateRepositoryPayload): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    const res = await this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
       action: payload.createDirectory ? 'create' : 'add',
       ...payload
     });
+    if (payload.activate !== false) {
+      const nextRepoId = res.activeRepositoryId ?? res.repository?.id ?? null;
+      if (nextRepoId) {
+        this.pinnedRepoId = nextRepoId;
+        this.displayedRepoId = nextRepoId;
+      }
+    }
+    return res;
   }
 
   updateRepositorySettings(
@@ -833,19 +912,31 @@ export class McpBoardTransport implements BoardTransport {
     });
   }
 
-  switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
-    return this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
+  async switchRepository(repoId: string): Promise<RepositoriesListResponse & { repository: BoardRepositorySummary }> {
+    const res = await this.callTool<RepositoriesListResponse & { repository: BoardRepositorySummary }>('board_manage_repositories', {
       action: 'switch',
       repoId
     });
+    const nextRepoId = res.activeRepositoryId ?? res.repository?.id ?? repoId;
+    this.pinnedRepoId = nextRepoId?.trim() || null;
+    this.displayedRepoId = this.pinnedRepoId;
+    return res;
   }
 
-  removeRepository(repoId: string, force = false): Promise<RepositoriesListResponse & { removed: boolean }> {
-    return this.callTool<RepositoriesListResponse & { removed: boolean }>('board_manage_repositories', {
+  async removeRepository(repoId: string, force = false): Promise<RepositoriesListResponse & { removed: boolean }> {
+    const res = await this.callTool<RepositoriesListResponse & { removed: boolean }>('board_manage_repositories', {
       action: 'remove',
       repoId,
       force
     });
+    if (this.pinnedRepoId === repoId || this.displayedRepoId === repoId || !res.activeRepositoryId) {
+      const nextRepoId = typeof res.activeRepositoryId === 'string' && res.activeRepositoryId.trim()
+        ? res.activeRepositoryId.trim()
+        : null;
+      this.pinnedRepoId = nextRepoId;
+      this.displayedRepoId = nextRepoId;
+    }
+    return res;
   }
 
   updateUserConfig(payload: UpdateUserConfigPayload): Promise<UserBoardConfigPayload> {

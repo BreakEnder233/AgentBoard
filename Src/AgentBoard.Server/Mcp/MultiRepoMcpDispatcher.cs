@@ -445,6 +445,9 @@ public sealed class MultiRepoMcpDispatcher
                 requireRegisteredWorkspaceCwd: false,
                 explicitRepoOverride: explicitRepoId);
             string? softRepoSelector = softRouting.RepoSelector;
+            // Cli 与直连 Mcp 通道必须严格拦截未登记工作区 cwd 防止跨仓误操作；
+            // McpAppUi（board_ui_call，已受 SupportsMcpAppUi 与 40 工具静态白名单门禁保护）操作当前 UI 展示的激活仓（与 open_agent_board / board_get_snapshot / Web UI 一致）。
+            bool enforceRegisteredWorkspaceCwd = context.Channel != ToolInvocationChannel.McpAppUi;
 
             // 2. 看板入口与快照（无仓库模式也必须正常返回；若显式指定了不存在的 repoId 则明确报错）。
             if (string.Equals(toolName, McpToolCatalog.OPEN_BOARD_TOOL_NAME, StringComparison.Ordinal))
@@ -521,7 +524,7 @@ public sealed class MultiRepoMcpDispatcher
                         args,
                         session,
                         requestContext,
-                        requireRegisteredWorkspaceCwd: true,
+                        requireRegisteredWorkspaceCwd: enforceRegisteredWorkspaceCwd,
                         explicitRepoOverride: explicitRepoId);
                     if (strictModelsRouting.HasError)
                     {
@@ -572,7 +575,7 @@ public sealed class MultiRepoMcpDispatcher
                         args,
                         session,
                         requestContext,
-                        requireRegisteredWorkspaceCwd: true,
+                        requireRegisteredWorkspaceCwd: enforceRegisteredWorkspaceCwd,
                         explicitRepoOverride: explicitRepoId);
                     if (strictWfRouting.HasError)
                     {
@@ -599,7 +602,7 @@ public sealed class MultiRepoMcpDispatcher
                         args,
                         session,
                         requestContext,
-                        requireRegisteredWorkspaceCwd: true,
+                        requireRegisteredWorkspaceCwd: enforceRegisteredWorkspaceCwd,
                         explicitRepoOverride: explicitRepoId);
                     if (strictRunRouting.HasError)
                     {
@@ -655,7 +658,7 @@ public sealed class MultiRepoMcpDispatcher
                 args,
                 session,
                 requestContext,
-                requireRegisteredWorkspaceCwd: true,
+                requireRegisteredWorkspaceCwd: enforceRegisteredWorkspaceCwd,
                 explicitRepoOverride: explicitRepoId);
             if (strictRouting.HasError)
             {

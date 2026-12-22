@@ -323,6 +323,29 @@ public static class BoardRequestContextResolver
         return targetContext.TryResolveTaskIdBySessionOrWorkspace(boundAdapterSessionId, clientCwd);
     }
 
+    private static readonly string[] HarnessPluginRelativeSubdirs =
+    [
+        ".agentboard",
+        Path.Combine(".gemini", "config", "plugins"),
+        Path.Combine(".gemini", "antigravity"),
+        Path.Combine(".gemini", "antigravity-cli"),
+        Path.Combine(".claude", "plugins"),
+        Path.Combine(".codex", "plugins"),
+        Path.Combine(".paseo", "plugins"),
+        Path.Combine(".dsh", "profiles")
+    ];
+
+    private static readonly string[] HarnessPluginSlashMarkers =
+    [
+        "/.gemini/config/plugins",
+        "/.gemini/antigravity",
+        "/.gemini/antigravity-cli",
+        "/.claude/plugins",
+        "/.codex/plugins",
+        "/.paseo/plugins",
+        "/.dsh/profiles"
+    ];
+
     public static bool IsGenericNonProjectCwd(string? rawCwd, string? userHomeDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(rawCwd))
@@ -390,7 +413,103 @@ public static class BoardRequestContextResolver
             }
         }
 
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        // 严禁将 Path.GetTempPath() 作为前缀（单测会在 temp 下创建未登记项目目录），仅对自有安装/用户数据目录与各 Harness 插件目录做前缀匹配。
+        if (IsSameOrSubPath(normalized, userHomeDirectory, comparison) ||
+            IsSameOrSubPath(normalized, AppContext.BaseDirectory, comparison))
+        {
+            return true;
+        }
+
+        string? userHomeParent = null;
+        if (!string.IsNullOrWhiteSpace(userHomeDirectory))
+        {
+            try
+            {
+                string normalizedUserHome = UserBoardConfigStore.NormalizeRepositoryPath(userHomeDirectory);
+                userHomeParent = Path.GetDirectoryName(normalizedUserHome);
+            }
+            catch
+            {
+                userHomeParent = null;
+            }
+        }
+
+        string?[] homeRoots =
+        [
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetEnvironmentVariable("HOME"),
+            userHomeParent
+        ];
+
+        foreach (string? homeRoot in homeRoots)
+        {
+            if (string.IsNullOrWhiteSpace(homeRoot))
+            {
+                continue;
+            }
+
+            foreach (string relativeSubdir in HarnessPluginRelativeSubdirs)
+            {
+                try
+                {
+                    string candidatePrefix = Path.Combine(homeRoot, relativeSubdir);
+                    if (IsSameOrSubPath(normalized, candidatePrefix, comparison))
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // 忽略异常环境路径
+                }
+            }
+        }
+
+        string slashPath = normalized.Replace('\\', '/');
+        foreach (string marker in HarnessPluginSlashMarkers)
+        {
+            if (slashPath.EndsWith(marker, comparison) ||
+                slashPath.Contains(marker + "/", comparison))
+            {
+                return true;
+            }
+        }
+
         return false;
+    }
+
+    private static bool IsSameOrSubPath(string normalizedCandidate, string? rawPrefix, StringComparison comparison)
+    {
+        if (string.IsNullOrWhiteSpace(rawPrefix))
+        {
+            return false;
+        }
+
+        try
+        {
+            string normalizedPrefix = UserBoardConfigStore.NormalizeRepositoryPath(rawPrefix);
+            string? prefixRoot = Path.GetPathRoot(normalizedPrefix);
+            if (!string.IsNullOrWhiteSpace(prefixRoot) &&
+                UserBoardConfigStore.PathsEqual(normalizedPrefix, prefixRoot))
+            {
+                return false;
+            }
+
+            if (UserBoardConfigStore.PathsEqual(normalizedCandidate, normalizedPrefix))
+            {
+                return true;
+            }
+
+            return normalizedCandidate.StartsWith(normalizedPrefix + Path.DirectorySeparatorChar, comparison);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static long? TryParsePositiveLong(string? raw)

@@ -352,6 +352,154 @@ steps:
         Assert.False(BoardRequestAuditMiddleware.IsSlowRequestExemptPath("/api/board"));
     }
 
+    // 行为: AgentBoard/board_ui_call在插件目录与未登记cwd下均放行UI交互且支持外层repoId精准路由，同时直连MCP在未登记cwd下仍严格拦截
+    [Fact]
+    public async Task BoardUiCall_AllowsUiOperationsUnderPluginAndUnregisteredCwd_WhileDirectMcpStillRejects()
+    {
+        string userHome = Path.Combine(_tempRoot, "home-ui-cwd");
+        string repoAPath = CreateDirectoryRepo("ui-cwd-repo-a");
+        string repoBPath = CreateDirectoryRepo("ui-cwd-repo-b");
+        string fakeProfile = Path.Combine(_tempRoot, "fake-profile");
+        string pluginDir = Path.Combine(fakeProfile, ".gemini", "config", "plugins", "agent-board");
+        string unregisteredDir = Path.Combine(_tempRoot, "unregistered-app");
+        Directory.CreateDirectory(pluginDir);
+        Directory.CreateDirectory(Path.Combine(unregisteredDir, ".git"));
+
+        await using UiTestServerHost host = await StartTestHostAsync(userHome, McpExposureMode.UiOnly);
+
+        BoardRepositorySummary repoA = await host.Manager.AddOrCreateRepositoryAsync(
+            repoAPath,
+            name: "UiCwdRepoA",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: true);
+        BoardRepositorySummary repoB = await host.Manager.AddOrCreateRepositoryAsync(
+            repoBPath,
+            name: "UiCwdRepoB",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: false);
+
+        TaskItem taskA = host.Manager.ResolveRequiredContext(repoA.Id).BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "UI_DETAIL_MARKER_TASK",
+            PublishImmediately = true
+        });
+        TaskItem taskB = host.Manager.ResolveRequiredContext(repoB.Id).BoardService.CreateTask(new CreateTaskRequest
+        {
+            Title = "REPO_B_DETAIL_MARKER_TASK",
+            PublishImmediately = true
+        });
+
+        // 1) 插件目录与未登记目录的 UI 会话：open_agent_board 与 board_ui_call(board_get_task) 均成功返回 RepoA 工单详情
+        foreach (string cwd in new[] { pluginDir, unregisteredDir })
+        {
+            using HttpResponseMessage uiInit = await PostMcpAsync(
+                host.Client,
+                BuildInitializeJson(supportsMcpAppUi: true, clientName: "antigravity-ui"),
+                sessionId: null,
+                cwd: cwd);
+            string uiSessionId = Assert.Single(uiInit.Headers.GetValues(McpSessionStore.SESSION_HEADER_NAME));
+
+            JsonElement openRes = await CallToolRawResultAsync(
+                host.Client,
+                uiSessionId,
+                McpToolCatalog.OPEN_BOARD_TOOL_NAME,
+                new { },
+                cwd: cwd);
+            Assert.False(openRes.GetProperty("isError").GetBoolean());
+
+            JsonElement detailRes = await CallToolRawResultAsync(
+                host.Client,
+                uiSessionId,
+                McpToolCatalog.UI_CALL_TOOL_NAME,
+                new { tool = "board_get_task", args = new { taskId = taskA.Id, includeFull = true } },
+                cwd: cwd);
+            Assert.False(detailRes.GetProperty("isError").GetBoolean());
+            Assert.Contains("UI_DETAIL_MARKER_TASK", detailRes.GetProperty("content")[0].GetProperty("text").GetString()!, StringComparison.Ordinal);
+        }
+
+        // 2) 未登记目录下经 board_ui_call 调用原本带严格检查的工具（list_models save / manage_workflows get repo / workflow_run task_bound）不报 UNREGISTERED_WORKSPACE_REPO
+        using HttpResponseMessage unregUiInit = await PostMcpAsync(
+            host.Client,
+            BuildInitializeJson(supportsMcpAppUi: true, clientName: "antigravity-ui"),
+            sessionId: null,
+            cwd: unregisteredDir);
+        string unregUiSessionId = Assert.Single(unregUiInit.Headers.GetValues(McpSessionStore.SESSION_HEADER_NAME));
+
+        object[] uiStrictToolCalls =
+        [
+            new { tool = "board_list_models", args = new { action = "save", adapterName = AdapterConsts.ADAPTER_PASEO, modelId = "ui-test-m1", displayName = "UI Test M1" } },
+            new { tool = "board_manage_workflows", args = new { action = "get", workflowId = "repo:demo" } },
+            new { tool = "board_workflow_run", args = new { action = "status", carrier = "task_bound" } }
+        ];
+        foreach (object uiCallArgs in uiStrictToolCalls)
+        {
+            JsonElement res = await CallToolRawResultAsync(
+                host.Client,
+                unregUiSessionId,
+                McpToolCatalog.UI_CALL_TOOL_NAME,
+                uiCallArgs,
+                cwd: unregisteredDir);
+            Assert.DoesNotContain(CliErrorCodes.UNREGISTERED_WORKSPACE_REPO, res.GetRawText(), StringComparison.Ordinal);
+        }
+
+        // 3) 即使宿主 cwd 指向 RepoA，board_ui_call 外层显式 repoId=RepoB 仍精准路由到 RepoB
+        using HttpResponseMessage repoAUiInit = await PostMcpAsync(
+            host.Client,
+            BuildInitializeJson(supportsMcpAppUi: true, clientName: "antigravity-ui"),
+            sessionId: null,
+            cwd: repoAPath);
+        string repoAUiSessionId = Assert.Single(repoAUiInit.Headers.GetValues(McpSessionStore.SESSION_HEADER_NAME));
+
+        JsonElement repoBDetail = await CallToolRawResultAsync(
+            host.Client,
+            repoAUiSessionId,
+            McpToolCatalog.UI_CALL_TOOL_NAME,
+            new { tool = "board_get_task", args = new { taskId = taskB.Id, includeFull = true }, repoId = repoB.Id },
+            cwd: repoAPath);
+        Assert.False(repoBDetail.GetProperty("isError").GetBoolean());
+        Assert.Contains("REPO_B_DETAIL_MARKER_TASK", repoBDetail.GetProperty("content")[0].GetProperty("text").GetString()!, StringComparison.Ordinal);
+
+        // 4) 直连 MCP (?mode=full, ToolInvocationChannel.Mcp)：未登记项目目录仍严格拦截 UNREGISTERED_WORKSPACE_REPO
+        using HttpResponseMessage directUnregInit = await PostMcpAsync(
+            host.Client,
+            BuildInitializeJson(supportsMcpAppUi: false, clientName: "direct-ai"),
+            sessionId: null,
+            querySuffix: "?mode=full",
+            cwd: unregisteredDir);
+        string directUnregSessionId = Assert.Single(directUnregInit.Headers.GetValues(McpSessionStore.SESSION_HEADER_NAME));
+
+        JsonElement directUnregRes = await CallToolRawResultAsync(
+            host.Client,
+            directUnregSessionId,
+            "board_get_task",
+            new { taskId = taskA.Id, includeFull = true },
+            querySuffix: "?mode=full",
+            cwd: unregisteredDir);
+        Assert.True(directUnregRes.GetProperty("isError").GetBoolean());
+        Assert.Equal(CliErrorCodes.UNREGISTERED_WORKSPACE_REPO, directUnregRes.GetProperty("structuredContent").GetProperty("code").GetString());
+
+        // 5) 直连 MCP (?mode=full)：插件目录被识别为通用非项目目录，安全回退激活仓 RepoA
+        using HttpResponseMessage directPluginInit = await PostMcpAsync(
+            host.Client,
+            BuildInitializeJson(supportsMcpAppUi: false, clientName: "direct-ai"),
+            sessionId: null,
+            querySuffix: "?mode=full",
+            cwd: pluginDir);
+        string directPluginSessionId = Assert.Single(directPluginInit.Headers.GetValues(McpSessionStore.SESSION_HEADER_NAME));
+
+        JsonElement directPluginRes = await CallToolRawResultAsync(
+            host.Client,
+            directPluginSessionId,
+            "board_get_task",
+            new { taskId = taskA.Id, includeFull = true },
+            querySuffix: "?mode=full",
+            cwd: pluginDir);
+        Assert.False(directPluginRes.GetProperty("isError").GetBoolean());
+        Assert.Contains("UI_DETAIL_MARKER_TASK", directPluginRes.GetProperty("content")[0].GetProperty("text").GetString()!, StringComparison.Ordinal);
+    }
+
     private string CreateDirectoryRepo(string name)
     {
         string path = Path.Combine(_tempRoot, name);
@@ -390,15 +538,36 @@ steps:
         HttpClient client,
         string jsonBody,
         string? sessionId,
-        string querySuffix = "")
+        string querySuffix = "",
+        string? cwd = null)
     {
-        using HttpRequestMessage req = new(HttpMethod.Post, $"{ServerConsts.ROUTE_MCP}{querySuffix}")
+        string targetUri = $"{ServerConsts.ROUTE_MCP}{querySuffix}";
+        bool sendCwdAsHeader = false;
+        if (!string.IsNullOrWhiteSpace(cwd))
+        {
+            if (ProtocolConsts.IsSafeAsciiHeaderValue(cwd))
+            {
+                sendCwdAsHeader = true;
+            }
+            else
+            {
+                string sep = targetUri.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+                targetUri = $"{targetUri}{sep}{ProtocolConsts.QUERY_CWD}={Uri.EscapeDataString(cwd)}";
+            }
+        }
+
+        using HttpRequestMessage req = new(HttpMethod.Post, targetUri)
         {
             Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
         };
         if (!string.IsNullOrWhiteSpace(sessionId))
         {
             req.Headers.Add(McpSessionStore.SESSION_HEADER_NAME, sessionId);
+        }
+
+        if (sendCwdAsHeader)
+        {
+            req.Headers.TryAddWithoutValidation(McpSessionStore.CWD_HEADER_NAME, cwd!);
         }
 
         return await client.SendAsync(req);
@@ -422,7 +591,9 @@ steps:
         HttpClient client,
         string? sessionId,
         string toolName,
-        object arguments)
+        object arguments,
+        string querySuffix = "",
+        string? cwd = null)
     {
         string body = JsonSerializer.Serialize(new
         {
@@ -432,7 +603,7 @@ steps:
             @params = new { name = toolName, arguments }
         }, WebJsonOptions);
 
-        using HttpResponseMessage resp = await PostMcpAsync(client, body, sessionId);
+        using HttpResponseMessage resp = await PostMcpAsync(client, body, sessionId, querySuffix, cwd);
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
         using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
         return doc.RootElement.GetProperty("result").Clone();

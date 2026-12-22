@@ -18,6 +18,7 @@ using AgentBoard.Core.Storage;
 using AgentBoard.Core.Vcs;
 using AgentBoard.Git.Services;
 using AgentBoard.Git.Vcs;
+using AgentBoard.Server.Endpoints;
 using AgentBoard.Server.Logging;
 using AgentBoard.Server.Mcp;
 using AgentBoard.Server.Services;
@@ -941,6 +942,78 @@ public sealed class DeepGovernancePhase2RoutingAndEagerTests : IDisposable
                 reviewFindings: ["[P0] 未校验权限绕过"]));
         Assert.Equal("REVIEW_NOT_PASSED", blockEx.Code);
         Assert.Empty(govSvc.GetGovernanceDetail(govTask.Id).Reviews);
+    }
+
+    // 行为: AgentBoard/IsGenericNonProjectCwd识别全部5大Harness插件与用户数据子目录、遵守路径分隔符边界且显式登记仓库优先匹配
+    [Fact]
+    public async Task GenericNonProjectCwd_RecognizesAllHarnessPluginDirs_RespectsBoundaries_AndRegisteredRepoWins()
+    {
+        string fakeProfile = Path.Combine(_tempRoot, "fake-user");
+        string fakeUserHome = Path.Combine(fakeProfile, ".agentboard");
+
+        string[] genericPluginAndRuntimeDirs =
+        [
+            Path.Combine(fakeProfile, ".gemini", "config", "plugins", "agent-board"),
+            Path.Combine(fakeProfile, ".gemini", "config", "plugins"),
+            Path.Combine(fakeProfile, ".gemini", "antigravity-cli", "builtin"),
+            Path.Combine(fakeProfile, ".claude", "plugins", "agent-board"),
+            Path.Combine(fakeProfile, ".codex", "plugins", "agent-board"),
+            Path.Combine(fakeProfile, ".paseo", "plugins", "paseo-agent-board"),
+            Path.Combine(fakeProfile, ".dsh", "profiles", "desktop"),
+            Path.Combine(fakeUserHome, "bin"),
+            Path.Combine(fakeUserHome, "app", "current")
+        ];
+
+        foreach (string dir in genericPluginAndRuntimeDirs)
+        {
+            Assert.True(
+                BoardRequestContextResolver.IsGenericNonProjectCwd(dir, fakeUserHome),
+                $"预期识别为通用非项目目录：{dir}");
+        }
+
+        // 边界相似名与普通未登记项目目录不得误判为通用目录
+        string[] projectLikeDirs =
+        [
+            Path.Combine(fakeProfile, ".gemini", "config", "plugins-custom-repo"),
+            Path.Combine(_tempRoot, "my-normal-app")
+        ];
+        foreach (string dir in projectLikeDirs)
+        {
+            Assert.False(
+                BoardRequestContextResolver.IsGenericNonProjectCwd(dir, fakeUserHome),
+                $"不应误判为通用非项目目录：{dir}");
+        }
+
+        // 若某插件子目录被显式登记为仓库，ResolveRepoRouting 仍优先命中该已登记仓库（先匹配仓库再判定通用目录）
+        string activeRepoPath = Path.Combine(_tempRoot, "active-repo");
+        string registeredPluginRepoPath = Path.Combine(fakeProfile, ".gemini", "config", "plugins", "registered-plugin");
+        Directory.CreateDirectory(activeRepoPath);
+        Directory.CreateDirectory(registeredPluginRepoPath);
+
+        (BoardRepositoryManager manager, _) = CreateManagerAndDispatcher(fakeUserHome);
+        manager.InitializeFromStartup(explicitRepoPath: null);
+        await manager.AddOrCreateRepositoryAsync(
+            activeRepoPath,
+            name: "ActiveRepo",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: true);
+        BoardRepositorySummary pluginRepo = await manager.AddOrCreateRepositoryAsync(
+            registeredPluginRepoPath,
+            name: "RegisteredPluginRepo",
+            vcsKind: Enum_VcsKind.Directory,
+            workspaceIsolationMode: Enum_WorkspaceIsolationMode.Isolated,
+            activate: false);
+
+        Assert.Equal(pluginRepo.Id, manager.TryResolveRepoIdByWorkspacePath(registeredPluginRepoPath));
+        RepoRoutingResolution routing = BoardRequestContextResolver.ResolveRepoRouting(
+            manager,
+            args: default,
+            session: null,
+            requestContext: new McpRequestContext(ClientCwd: registeredPluginRepoPath),
+            requireRegisteredWorkspaceCwd: true);
+        Assert.False(routing.HasError);
+        Assert.Equal(pluginRepo.Id, routing.RepoSelector);
     }
 
     private static async Task<string> CallToolTextAsync(
