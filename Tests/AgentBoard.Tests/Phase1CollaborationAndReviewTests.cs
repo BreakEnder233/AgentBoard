@@ -975,7 +975,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         string worktree1 = afterStep1.WorktreePath!;
         Assert.False(string.IsNullOrWhiteSpace(worktree1));
 
-        // 推进至 read_only(session: reuse) -> 严禁复用 writable s1，必须新开 ReadOnlyMode=true 且 cwd=RepositoryRoot
+        // 推进至 read_only(session: reuse) -> 严禁复用 writable s1，必须新开 ReadOnlyMode=true 且直接只读观察活跃隔离工作区 worktree1
         WorkflowRunRecord run1 = wfRepo.GetRun(afterStep1.WorkflowRunId!)!;
         WorkflowTaskOperationResult advToReview = await wfCoord.AdvanceFromAgentAsync(run1.RunId, new WorkflowAdvanceRequest
         {
@@ -986,7 +986,7 @@ public sealed class Phase1CollaborationAndReviewTests : IDisposable
         Assert.Empty(adapter.SentFollowups);
         Assert.Equal(2, adapter.Launches.Count);
         Assert.True(adapter.Launches[1].ReadOnlyMode);
-        Assert.Equal(repoDir, adapter.Launches[1].WorktreePath);
+        Assert.Equal(worktree1, adapter.Launches[1].WorktreePath);
         TaskItem afterStep2 = board.GetTaskDetail(t1.Id)!.Task;
         string s2 = afterStep2.SessionId!;
         Assert.NotEqual(s1, s2);
