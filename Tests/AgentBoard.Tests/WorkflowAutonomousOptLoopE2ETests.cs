@@ -127,8 +127,9 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         Assert.NotEmpty(preview.Nodes);
         Assert.NotEmpty(preview.Edges);
         Assert.StartsWith("flowchart TD", preview.Mermaid, StringComparison.Ordinal);
-        Assert.Contains("plan_review", preview.SubflowDomains.Select(d => d.DomainId));
-        Assert.Contains("code_review", preview.SubflowDomains.Select(d => d.DomainId));
+        Assert.NotNull(preview.SubflowDomains);
+        Assert.Contains("plan_review", preview.SubflowDomains!.Select(d => d.DomainId));
+        Assert.Contains("code_review", preview.SubflowDomains!.Select(d => d.DomainId));
 
         // describe_schema < 12 KB 体积红线
         WorkflowSchemaDescription schema = WorkflowSchemaDescriber.Describe(new WorkflowSchemaContext
@@ -356,7 +357,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Enum_ReviewPolicy.Agent,
             requireTestBeforeSubmit: true,
             scopeEnforcement: Enum_ScopeEnforcementMode.RequireScope,
-            new StubVcsProvider(VcsCapabilities.ForGit(Enum_WorkspaceIsolationMode.Worktree)));
+            new StubVcsProvider(VcsCapabilities.GitDefault));
 
         TaskDetailSnapshot scopedTask = MakeTaskDetail(new TaskItem
         {
@@ -392,7 +393,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Enum_ReviewPolicy.RequiredHuman,
             requireTestBeforeSubmit: true,
             scopeEnforcement: Enum_ScopeEnforcementMode.Off,
-            new StubVcsProvider(VcsCapabilities.ForGit(Enum_WorkspaceIsolationMode.Worktree)));
+            new StubVcsProvider(VcsCapabilities.GitDefault));
 
         TaskDetailSnapshot humanDefault = MakeTaskDetail(new TaskItem { Id = 104, Title = "人工终审（默认）", VerifyPreset = "default" });
         Assert.Contains(
@@ -415,7 +416,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
             Enum_ReviewPolicy.RequiredHuman,
             requireTestBeforeSubmit: true,
             scopeEnforcement: Enum_ScopeEnforcementMode.RequireScope,
-            new StubVcsProvider(VcsCapabilities.ForSvn(Enum_WorkspaceIsolationMode.InPlaceBackup)));
+            new StubVcsProvider(VcsCapabilities.SvnDefault.WithIsolationMode(Enum_WorkspaceIsolationMode.InPlaceBackup)));
 
         TaskDetailSnapshot svnTask = MakeTaskDetail(new TaskItem
         {
@@ -457,7 +458,7 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         };
 
         SqliteTaskRepository repo = new(Path.Combine(dataDir, "board.db"));
-        TaskBoardService board = new(repo, cfg);
+        TaskBoardService board = new(repo, cfg, new BoardChangeNotifier());
         return new TaskDeliveryGateService(board, vcsProvider);
     }
 
@@ -466,10 +467,12 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
         return new TaskDetailSnapshot
         {
             Task = task,
+            Prerequisites = [],
+            Dependents = [],
             Messages = [],
             Attachments = [],
             Subtasks = [],
-            Timeline = []
+            Events = []
         };
     }
 
@@ -489,22 +492,14 @@ public sealed class WorkflowAutonomousOptLoopE2ETests : IDisposable
     private sealed class StubVcsProvider(VcsCapabilities capabilities) : IVcsWorkspaceProvider
     {
         public VcsCapabilities Capabilities { get; } = capabilities;
-        public Task EnsureBaseBranchReadyAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task<string> ResolveCurrentBranchAsync(CancellationToken cancellationToken) => Task.FromResult("main");
-        public Task<string> ResolveBaseRevisionAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult("base-rev");
-        public Task<WorkspaceIsolationResult> AcquireIsolationAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task<WorkspaceIsolationResult?> TryGetExistingIsolationAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult<WorkspaceIsolationResult?>(null);
-        public Task ReleaseIsolationAsync(TaskItem task, CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(false);
-        public Task<WorkspaceCandidateSnapshot> InspectCandidateAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task<TaskCommitInspection> InspectTaskCommitAsync(TaskItem task, string? baseBranch, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task<VcsChangedFilesResult> ListChangedFilesAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task<IReadOnlyList<VcsChangedFile>> GetChangedFilesDetailAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task<string?> GetFileDiffAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) => Task.FromResult<string?>(null);
+        public Task<string?> GetBaselineIdAsync(bool refreshRemote, CancellationToken cancellationToken) => Task.FromResult<string?>("base-rev");
+        public Task<VcsWorkspaceLease> IsolateAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
+        public Task ReleaseIsolationAsync(TaskItem task, bool deleteBranch, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<IReadOnlySet<string>?> ListChangedPathsAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult<IReadOnlySet<string>?>(new HashSet<string>());
+        public Task<VcsCandidateSnapshot> CaptureCandidateAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(new VcsCandidateSnapshot());
         public Task<byte[]?> ExportBytesAsync(TaskItem task, string relativePath, CancellationToken cancellationToken) => Task.FromResult<byte[]?>(null);
-        public Task<byte[]?> ExportBaselineBytesAsync(TaskItem task, string relativePath, string? baselineRefOverride, CancellationToken cancellationToken) => Task.FromResult<byte[]?>(null);
-        public Task<VcsAutoCommitResult> AutoCommitChangesAsync(TaskItem task, IReadOnlyList<string>? scopedPaths, string commitMessage, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task<VcsIntegrateResult> IntegrateCandidateAsync(TaskItem task, string? targetBranchOverride, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task<VcsRollbackResult> RollbackWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => throw new NotImplementedException();
+        public Task<VcsApplyResult> ApplyToBaselineAsync(TaskItem task, VcsCandidateSnapshot? expectedSubmittedCandidate, Func<VcsPreCommitGuardContext, Task<string?>>? preCommitGuard, CancellationToken cancellationToken) => Task.FromResult(new VcsApplyResult { Succeeded = true });
+        public Task<bool> VerifyCleanAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> HasActiveWorkspaceAsync(TaskItem task, CancellationToken cancellationToken) => Task.FromResult(false);
     }
 }
