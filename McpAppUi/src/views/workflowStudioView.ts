@@ -624,6 +624,9 @@ export function createWorkflowStudioView(
         }
       }
       if (delSet.has(d.entry)) d.entry = d.steps[0]?.id || '';
+      if (d.budgets?.onBudgetExceeded && delSet.has(d.budgets.onBudgetExceeded)) {
+        d.budgets = { ...d.budgets, onBudgetExceeded: undefined };
+      }
     }, '删除选中步骤', { nextSelection: [] });
     for (const id of delSet) delete danglingByStep[id];
   };
@@ -645,6 +648,7 @@ export function createWorkflowStudioView(
 
     const titleMap: Record<string, string> = {
       agent: '执行步骤',
+      parallel: '并行只读评审',
       approval: '人工审批',
       verify: '自动化验证',
       decision: '分支决策',
@@ -661,6 +665,26 @@ export function createWorkflowStudioView(
       newStep.workspace = 'isolated';
       newStep.session = 'fresh';
       newStep.prompt = '请完成本步骤任务并汇报结果。';
+    } else if (kind === 'parallel') {
+      newStep.joinMode = 'all';
+      newStep.parallelBranches = [
+        {
+          id: 'reviewer_a',
+          title: '独立评审 A',
+          workspace: 'read_only',
+          session: 'fresh',
+          prompt: '请独立审查当前变更并输出审查报告。',
+          outputs: [{ path: 'review-a.md', required: true }]
+        },
+        {
+          id: 'reviewer_b',
+          title: '独立评审 B',
+          workspace: 'read_only',
+          session: 'fresh',
+          prompt: '请从独立视角审查当前变更并输出审查报告。',
+          outputs: [{ path: 'review-b.md', required: true }]
+        }
+      ];
     } else if (kind === 'verify') {
       newStep.mode = 'test_queue';
       newStep.verifyPreset = 'default';
@@ -683,7 +707,7 @@ export function createWorkflowStudioView(
         const anchor = d.steps.find(s => s.id === anchorId);
         if (anchor) {
           const ak = normalizeStepKind(anchor.kind);
-          if (ak === 'agent' && !anchor.next) anchor.next = newId;
+          if ((ak === 'agent' || ak === 'parallel') && !anchor.next) anchor.next = newId;
           else if (ak === 'approval' && !anchor.onApprove) anchor.onApprove = newId;
           else if ((ak === 'verify' || ak === 'publish') && !anchor.onPass) anchor.onPass = newId;
         }
@@ -1242,6 +1266,7 @@ export function createWorkflowStudioView(
               <select id="wfAddStepSel" class="wf-add-step-sel" title="向画布新增步骤节点">
                 <option value="">+ 添加节点…</option>
                 <option value="agent">🤖 Agent 步骤</option>
+                <option value="parallel">⑂ Parallel 并行只读扇出</option>
                 <option value="approval">🛡 Approval 审批</option>
                 <option value="verify">✓ Verify 验证</option>
                 <option value="decision">❖ Decision 决策</option>

@@ -46,6 +46,8 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  WorkflowAnalyticsPayload,
+  WorkflowAnalyticsQueryParams,
   WorkflowDefinition,
   WorkflowDeletePayload,
   WorkflowItemPayload,
@@ -486,6 +488,17 @@ export class McpBoardTransport implements BoardTransport {
 
   getWorkflowSchema(): Promise<WorkflowSchemaDescription> {
     return this.callTool<WorkflowSchemaDescription>('board_manage_workflows', { action: 'describe_schema' });
+  }
+
+  getWorkflowAnalytics(params: WorkflowAnalyticsQueryParams = {}): Promise<WorkflowAnalyticsPayload> {
+    return this.callTool<WorkflowAnalyticsPayload>('board_manage_workflows', {
+      action: 'analytics',
+      ...(params.workflowId ? { workflowId: params.workflowId } : {}),
+      ...(params.runId ? { runId: params.runId } : {}),
+      ...(params.includeRounds !== undefined ? { includeRounds: params.includeRounds } : {}),
+      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      ...(params.carrier ? { carrier: params.carrier } : {})
+    });
   }
 
   listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {

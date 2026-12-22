@@ -1372,9 +1372,24 @@ export interface WorkflowDefinitionInputSpec {
   description?: string | null;
 }
 
+export interface WorkflowContextPrefixSpec {
+  files?: string[];
+  maxBytes?: number | null;
+  includeMissingHint?: boolean | null;
+}
+
+export interface WorkflowBudgetsSpec {
+  maxTotalTokens?: string | number | null;
+  maxEstimatedCostUsd?: string | number | null;
+  onBudgetExceeded?: string | null;
+}
+
 export interface WorkflowKnowledgeSpec {
   enabled?: boolean | null;
   sourceKind?: string | null;
+  category?: string | null;
+  scope?: string | null;
+  mode?: string | null;
   maxItems?: number | null;
   maxBytes?: number | null;
   query?: string | null;
@@ -1405,6 +1420,7 @@ export interface WorkflowCheckItemSpec {
   pathScope?: string | null;
   nonEmpty?: boolean | null;
   minBytes?: number | null;
+  maxBytes?: number | null;
   containsRegex?: string | null;
   notContainsRegex?: string | null;
   verdictField?: string | null;
@@ -1412,7 +1428,10 @@ export interface WorkflowCheckItemSpec {
   failValues?: string[];
   maxBlockingFindings?: number | null;
   againstStepId?: string | null;
+  stepIds?: string[];
+  requireDistinctReviewers?: boolean | null;
   requireCandidateMatch?: boolean | null;
+  requireCandidateMatchMode?: string | boolean | null;
   verifyPreset?: string | null;
   expression?: string | null;
 }
@@ -1440,7 +1459,31 @@ export interface WorkflowDecisionBranch {
   target: string;
   role?: string;
   countsTowardLoop?: boolean | null;
+  startsNewRound?: boolean;
   description?: string | null;
+}
+
+export interface WorkflowParallelBranchDefinition {
+  id: string;
+  title?: string | null;
+  description?: string | null;
+  when?: string | null;
+  workspace?: string | null;
+  session?: string | null;
+  sessionLocalFallback?: string | null;
+  adapter?: string | null;
+  model?: string | null;
+  prompt?: string | null;
+  promptFile?: string | null;
+  skills?: string[];
+  knowledge?: WorkflowKnowledgeSpec | null;
+  evidenceKind?: string | null;
+  governanceBridge?: string | null;
+  governanceBridgeEnabled?: string | null;
+  outputs?: WorkflowArtifactSpec[];
+  exitConditions?: WorkflowExitConditionsSpec | null;
+  includeDiff?: string | null;
+  diffMaxBytes?: number | null;
 }
 
 export interface WorkflowStepDefinition {
@@ -1451,6 +1494,13 @@ export interface WorkflowStepDefinition {
   when?: string | null;
   maxIterations?: number | null;
   onMaxIterations?: string | null;
+  checkpoint?: string | null;
+  checkpointLabel?: string | null;
+  includeDiff?: string | null;
+  diffMaxBytes?: number | null;
+  resourceLock?: string | null;
+  joinMode?: string | null;
+  parallelBranches?: WorkflowParallelBranchDefinition[];
   workspace?: string | null;
   session?: string | null;
   sessionLocalFallback?: string | null;
@@ -1512,6 +1562,8 @@ export interface WorkflowDefinition {
   maxTotalSteps?: number | null;
   inputs?: Record<string, WorkflowDefinitionInputSpec>;
   exits?: string[];
+  contextPrefix?: WorkflowContextPrefixSpec | null;
+  budgets?: WorkflowBudgetsSpec | null;
   defaults?: WorkflowDefaultsSpec | null;
   steps: WorkflowStepDefinition[];
 }
@@ -1633,6 +1685,11 @@ export interface WorkflowGraphPreviewNode {
   governanceBridge?: string;
   inDegree?: number;
   outDegree?: number;
+  joinMode?: string | null;
+  parallelBranchIds?: string[] | null;
+  checkpoint?: string | null;
+  includeDiff?: string | null;
+  resourceLock?: string | null;
 }
 
 export type WorkflowGraphNode = WorkflowGraphPreviewNode;
@@ -1649,6 +1706,7 @@ export interface WorkflowGraphPreviewEdge {
   sourceSubflowExit?: string | null;
   isTerminalTarget?: boolean;
   maxIterations?: number | null;
+  startsNewRound?: boolean;
 }
 
 export interface WorkflowGraphLoopBoundary {
@@ -1687,6 +1745,18 @@ export interface WorkflowGraphPreview {
   edgeCount?: number;
   subflowDomainCount?: number;
   loopBoundaryCount?: number;
+  budgets?: {
+    maxTotalTokens?: number | null;
+    maxTotalTokensTemplate?: string | null;
+    maxEstimatedCostUsd?: number | null;
+    maxEstimatedCostUsdTemplate?: string | null;
+    onBudgetExceeded?: string | null;
+  } | null;
+  contextPrefix?: {
+    files?: string[];
+    maxBytes?: number;
+    includeMissingHint?: boolean;
+  } | null;
 }
 
 export interface WorkflowPreviewGraphPayload {
@@ -1730,6 +1800,21 @@ export interface WorkflowValidatePayload {
   preview?: WorkflowGraphPreview | null;
 }
 
+export interface WorkflowActiveParallelBranch {
+  branchId: string;
+  compiledBranchId: string;
+  executionId: string;
+  stepToken?: string | null;
+  status: string;
+  sessionId?: string | null;
+  adapterName?: string | null;
+  model?: string | null;
+  verdict?: string | null;
+  error?: string | null;
+  startedAtUtc?: string;
+  endedAtUtc?: string | null;
+}
+
 export interface WorkflowRunSummary {
   runId: string;
   carrierKind: string;
@@ -1748,6 +1833,15 @@ export interface WorkflowRunSummary {
   totalStepsExecuted: number;
   stepGlobalAttempts: Record<string, number>;
   loopDomainIterations: Record<string, number>;
+  activeParallelBranches?: WorkflowActiveParallelBranch[];
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  totalCachedTokens?: number;
+  totalEstimatedCostUsd?: number;
+  budgetExceededTriggered?: boolean;
+  currentRound?: number;
+  roundStartCheckpointId?: string | null;
+  lastCheckpointId?: string | null;
   storageDirPath?: string | null;
   outcomeSummary?: string | null;
   lastError?: string | null;
@@ -1763,6 +1857,9 @@ export interface WorkflowStepExecutionSummary {
   stepKind: string;
   subflowInstanceId?: string | null;
   subflowDomainId?: string | null;
+  parentExecutionId?: string | null;
+  parallelBranchId?: string | null;
+  roundIndex?: number;
   globalAttempt: number;
   loopIteration: number;
   status: string;
@@ -1777,6 +1874,9 @@ export interface WorkflowStepExecutionSummary {
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
+  estimatedCostUsd?: number;
+  beforeCheckpointId?: string | null;
+  afterCheckpointId?: string | null;
   error?: string | null;
   startedAtUtc: string;
   endedAtUtc?: string | null;
@@ -1832,4 +1932,82 @@ export interface WorkflowRunDetailPayload {
   currentPrompt?: WorkflowCurrentPromptPayload | null;
   pendingApproval?: WorkflowPendingApprovalPayload | null;
   executions: WorkflowStepExecutionSummary[];
+}
+
+export interface WorkflowAnalyticsQueryParams {
+  workflowId?: string;
+  runId?: string;
+  includeRounds?: boolean;
+  limit?: number;
+  carrier?: 'all' | 'task_bound' | 'session_local' | string;
+}
+
+export interface WorkflowStepAnalyticsItem {
+  stepId: string;
+  stepKind: string;
+  runCount: number;
+  executionCount: number;
+  completedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  passCount: number;
+  passRate: number;
+  averageAttempts: number;
+  loopTriggerCount: number;
+  loopTriggerRate: number;
+  maxIterationsHitCount: number;
+  escalationCount: number;
+  escalationRate: number;
+  totalAdvanceRejections: number;
+  averageDurationSeconds?: number | null;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalEstimatedCostUsd: number;
+}
+
+export interface WorkflowModelUsageSummaryItem {
+  adapterName: string;
+  model: string;
+  stepExecutionCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface WorkflowRoundAnalyticsItem {
+  roundIndex: number;
+  stepExecutionCount: number;
+  durationSeconds?: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  estimatedCostUsd: number;
+  cacheHitRate?: number | null;
+  metrics: Record<string, number>;
+  metricDeltas: Record<string, number>;
+  metricGainPerMillionTokens: Record<string, number | null>;
+  startCheckpointId?: string | null;
+  endCheckpointId?: string | null;
+}
+
+export interface WorkflowAnalyticsPayload {
+  workflowIdFilter?: string | null;
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  escalatedRuns: number;
+  cancelledRuns: number;
+  activeRuns: number;
+  completionRate: number;
+  escalationRate: number;
+  averageDurationSeconds?: number | null;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  totalEstimatedCostUsd: number;
+  steps: WorkflowStepAnalyticsItem[];
+  modelUsage: WorkflowModelUsageSummaryItem[];
+  rounds?: WorkflowRoundAnalyticsItem[] | null;
 }

@@ -44,6 +44,8 @@ import type {
   UpdateStatusPayload,
   UpdateUserConfigPayload,
   UserBoardConfigPayload,
+  WorkflowAnalyticsPayload,
+  WorkflowAnalyticsQueryParams,
   WorkflowDefinition,
   WorkflowDeletePayload,
   WorkflowItemPayload,
@@ -117,6 +119,7 @@ export interface BoardTransport {
   deleteWorkflow(workflowId: string, layer?: 'global' | 'repo'): Promise<WorkflowDeletePayload>;
   listSkills(params?: { layer?: string; includeShadowed?: boolean; tag?: string }): Promise<WorkflowSkillListPayload>;
   getWorkflowSchema(): Promise<WorkflowSchemaDescription>;
+  getWorkflowAnalytics(params?: WorkflowAnalyticsQueryParams): Promise<WorkflowAnalyticsPayload>;
   listWorkflowRuns(params?: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number }): Promise<WorkflowRunListPayload>;
   startSessionLocalWorkflow(payload: { workflowId: string; inputs?: Record<string, string>; sessionId?: string; adapterName?: string; model?: string }): Promise<{ succeeded: boolean; run?: import('./types').WorkflowRunSummary; currentPrompt?: import('./types').WorkflowCurrentPromptPayload | null }>;
   cancelSessionLocalWorkflow(runId: string, reason?: string): Promise<unknown>;
@@ -503,6 +506,16 @@ export class WebBoardTransport implements BoardTransport {
 
   getWorkflowSchema(): Promise<WorkflowSchemaDescription> {
     return apiJson<WorkflowSchemaDescription>('/api/workflows/schema');
+  }
+
+  getWorkflowAnalytics(params: WorkflowAnalyticsQueryParams = {}): Promise<WorkflowAnalyticsPayload> {
+    return apiJson<WorkflowAnalyticsPayload>(`/api/workflows/analytics${toQueryString({
+      workflowId: params.workflowId,
+      runId: params.runId,
+      includeRounds: params.includeRounds !== undefined ? String(params.includeRounds) : undefined,
+      limit: params.limit,
+      carrier: params.carrier
+    })}`);
   }
 
   listWorkflowRuns(params: { carrier?: 'session_local' | 'task_bound'; activeOnly?: boolean; limit?: number } = {}): Promise<WorkflowRunListPayload> {

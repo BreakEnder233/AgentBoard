@@ -534,6 +534,7 @@
 
 /* 步骤类型配色条 */
 .wf-kind-agent { border-left-color: var(--info); }
+.wf-kind-parallel { border-left-color: var(--cyan); border-right: 3px solid color-mix(in srgb, var(--purple) 65%, var(--cyan)); }
 .wf-kind-approval { border-left-color: var(--warn); }
 .wf-kind-verify { border-left-color: var(--cyan); }
 .wf-kind-decision { border-left-color: var(--purple); }
@@ -638,6 +639,177 @@
 .wf-chip-branch { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 38%, transparent); }
 .wf-chip-loop { color: var(--orange); border-color: color-mix(in srgb, var(--orange) 42%, transparent); }
 .wf-chip-tel { color: var(--info); border-color: transparent; }
+.wf-chip-join { color: var(--cyan); background: color-mix(in srgb, var(--cyan) 14%, transparent); border-color: color-mix(in srgb, var(--cyan) 36%, transparent); }
+.wf-chip-cp { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); border-color: color-mix(in srgb, var(--ok) 32%, transparent); }
+.wf-chip-diff { color: var(--purple); background: color-mix(in srgb, var(--purple) 12%, transparent); border-color: color-mix(in srgb, var(--purple) 32%, transparent); }
+.wf-chip-lock { color: var(--warn-fg); background: color-mix(in srgb, var(--warn) 14%, transparent); border-color: color-mix(in srgb, var(--warn) 36%, transparent); }
+
+/* Parallel 节点内部多分支状态条 */
+.wf-parallel-branches {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 3px;
+  padding-top: 3px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.wf-parallel-branch-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 5px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 10px;
+  line-height: 1.3;
+}
+.wf-parallel-branch-row.is-done {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border-subtle));
+  background: color-mix(in srgb, var(--ok) 9%, var(--surface-subtle));
+}
+.wf-parallel-branch-row.is-running {
+  border-color: color-mix(in srgb, var(--info) 55%, var(--border-subtle));
+  background: color-mix(in srgb, var(--info) 11%, var(--surface-subtle));
+}
+.wf-parallel-branch-row.is-failed {
+  border-color: color-mix(in srgb, var(--err) 55%, var(--border-subtle));
+  background: color-mix(in srgb, var(--err) 11%, var(--surface-subtle));
+}
+.wf-parallel-branch-dot {
+  flex-shrink: 0;
+  font-size: 9.5px;
+}
+.wf-parallel-branch-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.wf-parallel-branch-meta {
+  flex-shrink: 0;
+  font-size: 9px;
+  color: var(--text-muted);
+}
+
+/* Inspector 并行分支折叠编辑器 */
+.wf-parallel-branch-editor {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.wf-parallel-branch-editor > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  list-style: none;
+  background: var(--surface-2);
+}
+.wf-parallel-branch-editor > summary::-webkit-details-marker { display: none; }
+.wf-parallel-branch-body {
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* ==================== 分轮 Token / Cache / Cost / KPI 收益账本 ==================== */
+.wf-analytics-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wf-analytics-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wf-analytics-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wf-analytics-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.wf-analytics-stat strong {
+  color: var(--text);
+  font-family: var(--font-mono);
+}
+.wf-analytics-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.wf-analytics-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  min-width: 520px;
+}
+.wf-analytics-table th,
+.wf-analytics-table td {
+  padding: 5px 7px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: top;
+}
+.wf-analytics-table th {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--surface);
+  white-space: nowrap;
+}
+.wf-analytics-table tr:last-child td {
+  border-bottom: 0;
+}
+.wf-kpi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin: 1px 3px 1px 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.wf-kpi-delta.is-pos { color: var(--ok); font-weight: 600; }
+.wf-kpi-delta.is-neg { color: var(--err); font-weight: 600; }
+.wf-parallel-active-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--cyan) 35%, var(--border));
+  background: color-mix(in srgb, var(--cyan) 7%, var(--surface-subtle));
+}
 .wf-esc-badge {
   font-size: 9.5px;
   padding: 1px 5px;

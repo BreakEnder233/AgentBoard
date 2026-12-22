@@ -161,12 +161,18 @@ function collectReferencedInputNames(steps: WorkflowStepDefinition[]): Set<strin
   while ((m = templateRe.exec(raw)) !== null) {
     names.add(m[1]);
   }
-  for (const s of steps) {
-    if (!s.when) continue;
+  const scanWhen = (expr?: string | null) => {
+    if (!expr) return;
     const whenRe = /\binputs\.([a-zA-Z0-9_-]+)/g;
     let wm: RegExpExecArray | null;
-    while ((wm = whenRe.exec(s.when)) !== null) {
+    while ((wm = whenRe.exec(expr)) !== null) {
       names.add(wm[1]);
+    }
+  };
+  for (const s of steps) {
+    scanWhen(s.when);
+    for (const pb of s.parallelBranches || []) {
+      scanWhen(pb.when);
     }
   }
   return names;
@@ -258,13 +264,25 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function rewriteStepIdRef(ref: string, renameMap: Record<string, string>): string {
+  if (renameMap[ref]) return renameMap[ref];
+  const slashIdx = ref.indexOf('/');
+  if (slashIdx > 0) {
+    const prefix = ref.slice(0, slashIdx);
+    if (renameMap[prefix]) {
+      return `${renameMap[prefix]}${ref.slice(slashIdx)}`;
+    }
+  }
+  return ref;
+}
+
 function rewriteStepTemplateStrings<T>(obj: T, renameMap: Record<string, string>): T {
   const renamedOldIds = Object.keys(renameMap).filter(oldId => renameMap[oldId] !== oldId);
   if (renamedOldIds.length === 0) return obj;
   // 按长度降序替换避免前缀互相干扰
   renamedOldIds.sort((a, b) => b.length - a.length);
-  const pattern = new RegExp(`(\\{\\{\\s*steps\\.)(${renamedOldIds.map(escapeRegExp).join('|')})(\\.|\\s*\\}\\})`, 'g');
-  const bareExprPattern = new RegExp(`(\\bsteps\\.)(${renamedOldIds.map(escapeRegExp).join('|')})(\\.)`, 'g');
+  const pattern = new RegExp(`(\\{\\{\\s*steps\\.)(${renamedOldIds.map(escapeRegExp).join('|')})(\\.|\\/|\\s*\\}\\})`, 'g');
+  const bareExprPattern = new RegExp(`(\\bsteps\\.)(${renamedOldIds.map(escapeRegExp).join('|')})(\\.|\\/)`, 'g');
   const walk = (val: unknown, key?: string): unknown => {
     if (typeof val === 'string') {
       let next = val.replace(pattern, (_m, p1: string, oldId: string, p3: string) => `${p1}${renameMap[oldId] || oldId}${p3}`);
@@ -273,12 +291,17 @@ function rewriteStepTemplateStrings<T>(obj: T, renameMap: Record<string, string>
       }
       return next;
     }
-    if (Array.isArray(val)) return val.map(item => walk(item));
+    if (Array.isArray(val)) {
+      if (key === 'stepIds') {
+        return val.map(item => (typeof item === 'string' ? rewriteStepIdRef(item, renameMap) : walk(item)));
+      }
+      return val.map(item => walk(item));
+    }
     if (val && typeof val === 'object') {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(val)) {
-        if (k === 'againstStepId' && typeof v === 'string' && renameMap[v]) {
-          out[k] = renameMap[v];
+        if (k === 'againstStepId' && typeof v === 'string') {
+          out[k] = rewriteStepIdRef(v, renameMap);
         } else {
           out[k] = walk(v, k);
         }
@@ -404,7 +427,7 @@ export function smartPasteWorkflowNodes(
     const anchor = nextDef.steps.find(s => s.id === options.anchorStepId);
     if (anchor) {
       const ak = normalizeStepKind(anchor.kind);
-      if (ak === 'agent') {
+      if (ak === 'agent' || ak === 'parallel') {
         anchor.next = firstEntryNewId;
         anchoredFrom = anchor.id;
       } else if (ak === 'approval') {
@@ -493,10 +516,14 @@ export function extractSubflowDefinition(
       step.exits = mappedExits;
     }
     if (Array.isArray(step.branches)) {
-      step.branches = step.branches.map(b => ({
-        ...b,
-        target: mapOrExit('decisionBranch', b.target, b.name) || ensureExit(b.name || 'done')
-      }));
+      step.branches = step.branches.map(b => {
+        const nextBranch = {
+          ...b,
+          target: mapOrExit('decisionBranch', b.target, b.name) || ensureExit(b.name || 'done')
+        };
+        delete nextBranch.startsNewRound;
+        return nextBranch;
+      });
     }
     return step;
   });
@@ -532,6 +559,9 @@ export function renameStepIdCascade(
   const map = { [oldId]: trimmed };
   const next = rewriteStepTemplateStrings(cloneDeep(def), map);
   if (next.entry === oldId) next.entry = trimmed;
+  if (next.budgets?.onBudgetExceeded === oldId) {
+    next.budgets = { ...next.budgets, onBudgetExceeded: trimmed };
+  }
   for (const s of next.steps || []) {
     if (s.id === oldId) s.id = trimmed;
     if (s.next === oldId) s.next = trimmed;

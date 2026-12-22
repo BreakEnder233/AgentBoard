@@ -1,5 +1,6 @@
 import type { BoardTransport } from '../transport';
 import type {
+  WorkflowAnalyticsPayload,
   WorkflowInputSpec,
   WorkflowLibrarySummary,
   WorkflowPendingApprovalPayload,
@@ -16,7 +17,8 @@ import {
   getWorkflowStepStatusMeta,
   loadWorkflowCatalog,
   loadWorkflowInputs,
-  renderWorkflowOptionsHtml
+  renderWorkflowOptionsHtml,
+  renderWorkflowRoundAnalyticsHtml
 } from '../utils/workflowUi';
 import { buildDagFromPreview } from '../utils/dagLayout';
 import { createWorkflowDagCanvas, type WorkflowDagCanvasController } from './workflowDagCanvas';
@@ -75,6 +77,8 @@ export function createSessionLocalWorkflowDrawer(
   let approvalCache = new Map<string, WorkflowPendingApprovalPayload>();
   let approvalErrorMap = new Map<string, string>();
   let approvalDraftByRun = new Map<string, string>();
+  let analyticsCache = new Map<string, WorkflowAnalyticsPayload>();
+  let analyticsErrorMap = new Map<string, string>();
   let previewCache = new Map<string, WorkflowValidatePayload>();
   let launchCatalog: WorkflowLibrarySummary[] = [];
   let launchInputSpecs: WorkflowInputSpec[] = [];
@@ -206,6 +210,8 @@ export function createSessionLocalWorkflowDrawer(
     const approvalKey = getApprovalKey(run.runId, selectedDetail);
     const pendingApproval = selectedDetail.pendingApproval || approvalCache.get(approvalKey) || null;
     const approvalErr = approvalErrorMap.get(approvalKey);
+    const runAnalytics = analyticsCache.get(run.runId);
+    const runAnalyticsErr = analyticsErrorMap.get(run.runId);
     const preview = previewCache.get(run.workflowId);
     const statusMeta = getWorkflowRunStatusMeta(run.status);
     const maxSteps = selectedDetail.maxTotalSteps || preview?.preview?.maxTotalSteps || 50;
@@ -230,6 +236,9 @@ export function createSessionLocalWorkflowDrawer(
       approvalNonce: pendingApproval?.approvalNonce || '',
       requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
       approvalErr,
+      analyticsRounds: runAnalytics?.rounds?.length ?? -1,
+      analyticsTokens: runAnalytics ? `${runAnalytics.totalInputTokens}:${runAnalytics.totalOutputTokens}:${runAnalytics.totalCachedTokens}:${runAnalytics.totalEstimatedCostUsd}` : '',
+      analyticsErr: runAnalyticsErr || '',
       promptStep: currentPrompt?.stepId,
       promptText: currentPrompt?.fullPrompt || currentPrompt?.prompt || '',
       viewMode: localWfViewMode
@@ -275,8 +284,11 @@ export function createSessionLocalWorkflowDrawer(
     // Step progress pills
     const latestExecByStep = new Map(executions.map(e => [e.stepId, e]));
     const nodes = preview?.preview?.nodes?.length
-      ? preview.preview.nodes.map(n => ({ id: n.id, label: n.label || n.id, kind: n.kind }))
-      : executions.reduce<Array<{ id: string; label: string; kind: string }>>((acc, ex) => {
+      ? preview.preview.nodes.map(n => ({ id: n.id, label: n.label || n.id, kind: n.kind, parallelBranchIds: n.parallelBranchIds }))
+      : executions.reduce<Array<{ id: string; label: string; kind: string; parallelBranchIds?: string[] | null }>>((acc, ex) => {
+          if (ex.stepId.includes('/') && acc.some(item => item.id === ex.stepId.split('/')[0])) {
+            return acc;
+          }
           if (!acc.some(item => item.id === ex.stepId)) {
             acc.push({ id: ex.stepId, label: ex.stepId, kind: ex.stepKind });
           }
@@ -289,17 +301,33 @@ export function createSessionLocalWorkflowDrawer(
           const isCur = run.currentStepId === n.id;
           let st = ex?.status || 'Pending';
           if (isCur && isApprovalWait) st = 'WaitingApproval';
+          else if (isCur && run.status === 'WaitingVerify' && (!ex || ex.status === 'Pending' || ex.status === 'Running')) st = 'WaitingVerify';
+          else if (isCur && run.status === 'WaitingMerge' && (!ex || ex.status === 'Pending' || ex.status === 'Running')) st = 'WaitingMerge';
           else if (isCur && run.status === 'Running' && (!ex || ex.status === 'Pending')) st = 'Running';
           const sm = getWorkflowStepStatusMeta(st);
           const iter = ex && (ex.globalAttempt > 1 || ex.loopIteration > 0)
             ? `<span class="wf-step-iter">#${ex.globalAttempt}${ex.loopIteration > 0 ? `/L${ex.loopIteration}` : ''}</span>`
             : '';
+          let parallelBadge = '';
+          if (n.kind.toLowerCase() === 'parallel') {
+            const branchIds = n.parallelBranchIds?.length
+              ? n.parallelBranchIds
+              : [...new Set(executions.filter(e => e.stepId.startsWith(`${n.id}/`)).map(e => e.stepId))];
+            if (branchIds.length > 0) {
+              const doneCnt = branchIds.filter(bid => {
+                const be = latestExecByStep.get(bid);
+                return be && (be.status === 'Completed' || be.status === 'Done' || be.status === 'Skipped');
+              }).length;
+              parallelBadge = `<span class="wf-step-iter">⑂${doneCnt}/${branchIds.length}</span>`;
+            }
+          }
           return `
             ${idx > 0 ? '<span class="wf-step-arrow">→</span>' : ''}
             <div class="wf-step-pill ${sm.cls}${isCur ? ' is-current' : ''}">
               <span>${sm.icon}</span>
               <span class="wf-step-name">${esc(n.label)}</span>
               <span class="wf-step-kind">${esc(n.kind)}</span>
+              ${parallelBadge}
               ${iter}
             </div>
           `;
@@ -377,12 +405,38 @@ export function createSessionLocalWorkflowDrawer(
         </div>
         <div class="wf-exec-list">${execRowsHtml || '<div class="text-faint" style="font-size:11.5px;">暂无执行记录</div>'}</div>
       </div>
+
+      ${renderWorkflowRoundAnalyticsHtml(runAnalytics, {
+        loading: !runAnalytics && !runAnalyticsErr,
+        error: runAnalyticsErr,
+        refreshBtnId: 'wfLocalRefreshAnalyticsBtn',
+        budgetExceededTriggered: run.budgetExceededTriggered
+      })}
     `;
 
     document.getElementById('wfLocalToggleGraphBtn')?.addEventListener('click', () => {
       localWfViewMode = localWfViewMode === 'graph' ? 'strip' : 'graph';
       delete detailHostEl.dataset.wfLocalSig;
       renderDetail();
+    });
+
+    document.getElementById('wfLocalRefreshAnalyticsBtn')?.addEventListener('click', () => {
+      void transport.getWorkflowAnalytics({ runId: run.runId, includeRounds: true })
+        .then(res => {
+          analyticsCache.set(run.runId, res);
+          analyticsErrorMap.delete(run.runId);
+          if (selectedRunId === run.runId) {
+            delete detailHostEl.dataset.wfLocalSig;
+            renderDetail();
+          }
+        })
+        .catch(err => {
+          analyticsErrorMap.set(run.runId, (err as Error).message);
+          if (selectedRunId === run.runId) {
+            delete detailHostEl.dataset.wfLocalSig;
+            renderDetail();
+          }
+        });
     });
 
     if (useGraphView && preview?.preview) {
@@ -507,6 +561,18 @@ export function createSessionLocalWorkflowDrawer(
           previewCache.set(detail.run.workflowId, pv);
         } catch {
           // ignore preview load failure
+        }
+      }
+
+      try {
+        const analytics = await transport.getWorkflowAnalytics({ runId, includeRounds: true });
+        if (selectedRunId === runId) {
+          analyticsCache.set(runId, analytics);
+          analyticsErrorMap.delete(runId);
+        }
+      } catch (err) {
+        if (selectedRunId === runId) {
+          analyticsErrorMap.set(runId, (err as Error).message);
         }
       }
 
@@ -641,6 +707,8 @@ export function createSessionLocalWorkflowDrawer(
       approvalCache.clear();
       approvalErrorMap.clear();
       approvalDraftByRun.clear();
+      analyticsCache.clear();
+      analyticsErrorMap.clear();
       selectedRunId = null;
       selectedDetail = null;
       runs = [];

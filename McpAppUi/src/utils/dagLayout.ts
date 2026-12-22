@@ -23,6 +23,15 @@ export interface DagEscapeBadge {
   kind: 'max_iter' | 'escalate' | 'fail';
 }
 
+export interface DagParallelBranchPreview {
+  id: string;
+  compiledId: string;
+  title?: string | null;
+  model?: string | null;
+  adapter?: string | null;
+  when?: string | null;
+}
+
 export interface DagNodeData {
   id: string;
   label: string;
@@ -40,6 +49,12 @@ export interface DagNodeData {
   targetBranch?: string | null;
   when?: string | null;
   uses?: string | null;
+  joinMode?: string | null;
+  parallelBranches?: DagParallelBranchPreview[];
+  parallelBranchIds?: string[];
+  checkpoint?: string | null;
+  includeDiff?: string | null;
+  resourceLock?: string | null;
   maxIterations?: number | null;
   onMaxIterations?: string | null;
   subflowDomainId?: string | null;
@@ -63,6 +78,7 @@ export interface DagEdgeData {
   isLoopEdge: boolean;
   isBoundedLoopEdge?: boolean;
   maxIterations?: number | null;
+  startsNewRound?: boolean;
 }
 
 export interface DagGraphInput {
@@ -111,7 +127,7 @@ export interface DagLayoutResult {
 
 export function normalizeStepKind(raw?: string | null): string {
   const s = (raw || 'agent').trim().toLowerCase();
-  if (s === 'approval' || s === 'verify' || s === 'decision' || s === 'deliver' || s === 'publish' || s === 'subflow') {
+  if (s === 'approval' || s === 'verify' || s === 'decision' || s === 'deliver' || s === 'publish' || s === 'subflow' || s === 'parallel') {
     return s;
   }
   return 'agent';
@@ -143,6 +159,9 @@ function edgeLabelForKind(kind: string, branchName?: string | null, exitName?: s
     case 'onMaxIterations':
     case 'OnMaxIterations':
       return '超限';
+    case 'onBudgetExceeded':
+    case 'OnBudgetExceeded':
+      return '超预算';
     case 'Skip':
     case 'skip':
       return '跳过';
@@ -207,7 +226,8 @@ export function buildDagFromDefinition(
     kind: string,
     branchName?: string | null,
     decisionRole?: string | null,
-    exitName?: string | null
+    exitName?: string | null,
+    startsNewRound = false
   ) => {
     const t = (target || '').trim();
     if (!t) return;
@@ -250,13 +270,24 @@ export function buildDagFromDefinition(
       isHappy,
       isFail,
       isLoopEdge: false,
-      maxIterations: node.maxIterations
+      maxIterations: node.maxIterations,
+      startsNewRound
     });
   };
 
   for (const step of steps) {
     const kind = normalizeStepKind(step.kind);
     const effectiveMode = (step.mode || '').trim().toLowerCase();
+    const parallelBranches: DagParallelBranchPreview[] | undefined = kind === 'parallel'
+      ? (step.parallelBranches || []).map(b => ({
+          id: b.id,
+          compiledId: `${step.id}/${b.id}`,
+          title: b.title || null,
+          model: b.model || def.defaults?.model || null,
+          adapter: b.adapter || def.defaults?.adapter || null,
+          when: b.when || null
+        }))
+      : undefined;
     const node: DagNodeData = {
       id: step.id,
       label: step.title?.trim() || step.id,
@@ -274,6 +305,12 @@ export function buildDagFromDefinition(
       targetBranch: step.targetBranch || null,
       when: step.when || null,
       uses: step.uses || null,
+      joinMode: kind === 'parallel' ? (step.joinMode || 'all') : null,
+      parallelBranches,
+      parallelBranchIds: parallelBranches?.map(b => b.compiledId),
+      checkpoint: step.checkpoint && step.checkpoint.toLowerCase() !== 'none' ? step.checkpoint : null,
+      includeDiff: step.includeDiff && step.includeDiff.toLowerCase() !== 'none' ? step.includeDiff : null,
+      resourceLock: step.resourceLock?.trim() || null,
       maxIterations: step.maxIterations ?? null,
       onMaxIterations: step.onMaxIterations || null,
       escapeBadges: [],
@@ -285,7 +322,7 @@ export function buildDagFromDefinition(
     if (step.onMaxIterations) {
       pushEdgeOrEscape(node, step.id, step.onMaxIterations, 'onMaxIterations');
     }
-    if (kind === 'agent') {
+    if (kind === 'agent' || kind === 'parallel') {
       pushEdgeOrEscape(node, step.id, step.next, 'next');
     } else if (kind === 'approval') {
       pushEdgeOrEscape(node, step.id, step.onApprove, 'onApprove');
@@ -295,7 +332,7 @@ export function buildDagFromDefinition(
       pushEdgeOrEscape(node, step.id, step.onFail, 'onFail');
     } else if (kind === 'decision') {
       for (const b of step.branches || []) {
-        pushEdgeOrEscape(node, step.id, b.target, 'decisionBranch', b.name, b.role);
+        pushEdgeOrEscape(node, step.id, b.target, 'decisionBranch', b.name, b.role, null, Boolean(b.startsNewRound));
       }
     } else if (kind === 'deliver') {
       pushEdgeOrEscape(node, step.id, step.onMergeFail, 'onMergeFail');
@@ -399,6 +436,24 @@ export function buildDagFromPreview(
     const defStep = defStepMap.get(pn.id) || (pn.localStepId ? defStepMap.get(pn.localStepId) : undefined);
     const kind = normalizeStepKind(pn.kind);
     const domain = pn.subflowDomainId ? domainMap.get(pn.subflowDomainId) : undefined;
+    const defBranchMap = new Map((defStep?.parallelBranches || []).map(b => [b.id, b]));
+    const previewBranchIds = pn.parallelBranchIds && pn.parallelBranchIds.length > 0
+      ? pn.parallelBranchIds
+      : (defStep?.parallelBranches || []).map(b => `${pn.id}/${b.id}`);
+    const parallelBranches: DagParallelBranchPreview[] | undefined = kind === 'parallel'
+      ? previewBranchIds.map(cid => {
+          const shortId = cid.includes('/') ? cid.slice(cid.lastIndexOf('/') + 1) : cid;
+          const db = defBranchMap.get(shortId);
+          return {
+            id: shortId,
+            compiledId: cid,
+            title: db?.title || null,
+            model: db?.model || def?.defaults?.model || null,
+            adapter: db?.adapter || def?.defaults?.adapter || null,
+            when: db?.when || null
+          };
+        })
+      : undefined;
     const node: DagNodeData = {
       id: pn.id,
       label: pn.title || pn.label || pn.localStepId || pn.id,
@@ -415,6 +470,12 @@ export function buildDagFromPreview(
       publishMode: pn.publishMode || null,
       targetBranch: defStep?.targetBranch || null,
       when: pn.when || defStep?.when || null,
+      joinMode: kind === 'parallel' ? (pn.joinMode || defStep?.joinMode || 'all') : null,
+      parallelBranches,
+      parallelBranchIds: kind === 'parallel' ? previewBranchIds : undefined,
+      checkpoint: pn.checkpoint || (defStep?.checkpoint && defStep.checkpoint.toLowerCase() !== 'none' ? defStep.checkpoint : null),
+      includeDiff: pn.includeDiff || (defStep?.includeDiff && defStep.includeDiff.toLowerCase() !== 'none' ? defStep.includeDiff : null),
+      resourceLock: pn.resourceLock || defStep?.resourceLock || null,
       maxIterations: pn.maxIterations ?? null,
       onMaxIterations: pn.onMaxIterations || null,
       subflowDomainId: pn.subflowDomainId || null,
@@ -434,11 +495,13 @@ export function buildDagFromPreview(
     const fromNode = nodeMap.get(pe.fromStepId);
     if (!fromNode) continue;
     const kindLower = (pe.kind || '').toLowerCase();
-    if (kindLower === 'onmaxiterations' || isBuiltinTerminalTarget(pe.toStepId)) {
+    if (kindLower === 'onmaxiterations' || kindLower === 'onbudgetexceeded' || isBuiltinTerminalTarget(pe.toStepId)) {
       const target = pe.toStepId;
       const lbl = kindLower === 'onmaxiterations'
         ? `超限→${target}`
-        : `${edgeLabelForKind(pe.kind, pe.branchName, pe.sourceSubflowExit) || pe.kind}→${target}`;
+        : kindLower === 'onbudgetexceeded'
+          ? `超预算→${target}`
+          : `${edgeLabelForKind(pe.kind, pe.branchName, pe.sourceSubflowExit) || pe.kind}→${target}`;
       if (!fromNode.escapeBadges.some(b => b.label === lbl)) {
         fromNode.escapeBadges.push({
           label: lbl,
@@ -462,7 +525,8 @@ export function buildDagFromPreview(
       isFail,
       isLoopEdge: Boolean(pe.isLoopEdge),
       isBoundedLoopEdge: Boolean(pe.isBoundedLoopEdge),
-      maxIterations: pe.maxIterations ?? fromNode.maxIterations
+      maxIterations: pe.maxIterations ?? fromNode.maxIterations,
+      startsNewRound: Boolean(pe.startsNewRound)
     });
   }
 
@@ -495,10 +559,18 @@ function estimateNodeHeight(node: DagNodeData): number {
     node.verifyMode ||
     node.deliverMode ||
     node.publishMode ||
+    node.joinMode ||
+    node.checkpoint ||
+    node.includeDiff ||
+    node.resourceLock ||
     node.uses ||
     node.when
   );
-  if (hasBadges) h += 20;
+  if (hasBadges) h += 22;
+  if (node.kind === 'parallel') {
+    const branchCount = Math.min(6, node.parallelBranches?.length || node.parallelBranchIds?.length || 0);
+    if (branchCount > 0) h += branchCount * 20 + 10;
+  }
   if (node.escapeBadges.length > 0 || node.danglingEdges.length > 0) h += 20;
   return h;
 }

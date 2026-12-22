@@ -9,6 +9,7 @@ import type {
   TaskDetailPayload,
   TaskItem,
   TaskStorageFileInfo,
+  WorkflowAnalyticsPayload,
   WorkflowGraphPreviewNode,
   WorkflowPendingApprovalPayload,
   WorkflowRetryMode,
@@ -31,7 +32,11 @@ import {
   shortHash,
   showToast
 } from '../utils';
-import { formatShortWorkflowRef } from '../utils/workflowUi';
+import {
+  formatShortWorkflowRef,
+  getWorkflowStepStatusMeta,
+  renderWorkflowRoundAnalyticsHtml
+} from '../utils/workflowUi';
 import { topoSortSiblings } from '../utils/topoSort';
 import {
   bindAttachmentInteractions,
@@ -77,6 +82,9 @@ let msgUploadingCount = 0;
 
 const workflowRunCache = new Map<string, WorkflowRunDetailPayload>();
 const workflowRunLastFetchAt = new Map<string, number>();
+const workflowAnalyticsCache = new Map<string, WorkflowAnalyticsPayload>();
+const workflowAnalyticsError = new Map<string, string>();
+const workflowAnalyticsLastFetchAt = new Map<string, number>();
 const workflowPreviewCache = new Map<string, WorkflowValidatePayload>();
 const workflowApprovalCache = new Map<string, WorkflowPendingApprovalPayload>();
 const workflowApprovalError = new Map<string, string>();
@@ -127,6 +135,9 @@ export function clearDetailDrawerCaches(): void {
   pendingMsgAttachmentsByTask.clear();
   workflowRunCache.clear();
   workflowRunLastFetchAt.clear();
+  workflowAnalyticsCache.clear();
+  workflowAnalyticsError.clear();
+  workflowAnalyticsLastFetchAt.clear();
   workflowPreviewCache.clear();
   workflowApprovalCache.clear();
   workflowApprovalError.clear();
@@ -1642,24 +1653,6 @@ function renderSourceSchedulePrecheckHtml(schedule: ScheduledTaskItem | null | u
   `;
 }
 
-function getStepStatusMeta(status: string): { icon: string; cls: string; label: string } {
-  switch (status) {
-    case 'Completed':
-    case 'Done':
-      return { icon: '✓', cls: 'is-done', label: '已完成' };
-    case 'Running':
-      return { icon: '●', cls: 'is-running', label: '执行中' };
-    case 'WaitingApproval':
-      return { icon: '⏳', cls: 'is-approval', label: '待审批' };
-    case 'Failed':
-      return { icon: '✕', cls: 'is-failed', label: '失败' };
-    case 'Cancelled':
-      return { icon: '⊘', cls: 'is-cancelled', label: '已中止' };
-    default:
-      return { icon: '○', cls: 'is-pending', label: '待执行' };
-  }
-}
-
 function renderWorkflowStepProgressHtml(
   task: TaskItem,
   wfRun: WorkflowRunDetailPayload | undefined,
@@ -1672,18 +1665,20 @@ function renderWorkflowStepProgressHtml(
     latestExecByStep.set(ex.stepId, ex);
   }
 
-  const orderedNodes: Array<{ id: string; label: string; kind: string }> = [];
+  const orderedNodes: Array<{ id: string; label: string; kind: string; parallelBranchIds?: string[] | null }> = [];
   if (preview?.nodes?.length) {
     for (const node of preview.nodes) {
       orderedNodes.push({
         id: node.id,
         label: node.label || node.id,
-        kind: node.kind || 'step'
+        kind: node.kind || 'step',
+        parallelBranchIds: node.parallelBranchIds
       });
     }
   } else {
     const seen = new Set<string>();
     for (const ex of executions) {
+      if (ex.stepId.includes('/') && seen.has(ex.stepId.split('/')[0])) continue;
       if (seen.has(ex.stepId)) continue;
       seen.add(ex.stepId);
       orderedNodes.push({
@@ -1718,27 +1713,81 @@ function renderWorkflowStepProgressHtml(
     let derivedStatus = ex?.status || 'Pending';
     if (isCurrent && task.status === 'Waiting' && task.waitKind === 'WorkflowApproval') {
       derivedStatus = 'WaitingApproval';
-    } else if (isCurrent && (runStatus === 'Running' || runStatus === 'WaitingVerify' || task.status === 'Running')) {
+    } else if (isCurrent && runStatus === 'WaitingVerify') {
+      if (!ex || ex.status === 'Pending' || ex.status === 'Running' || ex.status === 'WaitingVerify') {
+        derivedStatus = 'WaitingVerify';
+      }
+    } else if (isCurrent && runStatus === 'WaitingMerge') {
+      if (!ex || ex.status === 'Pending' || ex.status === 'Running' || ex.status === 'WaitingMerge') {
+        derivedStatus = 'WaitingMerge';
+      }
+    } else if (isCurrent && (runStatus === 'Running' || task.status === 'Running')) {
       if (!ex || ex.status === 'Pending' || ex.status === 'Running') {
         derivedStatus = 'Running';
       }
     }
-    const meta = getStepStatusMeta(derivedStatus);
+    const meta = getWorkflowStepStatusMeta(derivedStatus);
     const iterText = ex && (ex.globalAttempt > 1 || ex.loopIteration > 0)
       ? `<span class="wf-step-iter">#${ex.globalAttempt}${ex.loopIteration > 0 ? `/L${ex.loopIteration}` : ''}</span>`
       : '';
+    let parallelBadge = '';
+    if (node.kind.toLowerCase() === 'parallel') {
+      const branchIds = node.parallelBranchIds?.length
+        ? node.parallelBranchIds
+        : [...new Set(executions.filter(e => e.stepId.startsWith(`${node.id}/`)).map(e => e.stepId))];
+      if (branchIds.length > 0) {
+        const doneCount = branchIds.filter(bid => {
+          const be = latestExecByStep.get(bid);
+          return be && (be.status === 'Completed' || be.status === 'Done' || be.status === 'Skipped');
+        }).length;
+        parallelBadge = `<span class="wf-step-iter">⑂${doneCount}/${branchIds.length}</span>`;
+      }
+    }
     return `
       ${idx > 0 ? '<span class="wf-step-arrow" aria-hidden="true">→</span>' : ''}
       <div class="wf-step-pill ${meta.cls}${isCurrent ? ' is-current' : ''}" title="${esc(`${node.id} (${node.kind}) · ${meta.label}`)}">
         <span class="wf-step-icon">${meta.icon}</span>
         <span class="wf-step-name">${esc(node.label)}</span>
         <span class="wf-step-kind">${esc(node.kind)}</span>
+        ${parallelBadge}
         ${iterText}
       </div>
     `;
   }).join('');
 
   return `<div class="wf-progress-strip">${pillsHtml}</div>`;
+}
+
+function renderActiveParallelBranchesHtml(wfRun: WorkflowRunDetailPayload | undefined): string {
+  if (!wfRun?.run) return '';
+  const activeBranches = wfRun.run.activeParallelBranches || [];
+  const currentStepId = wfRun.run.currentStepId || '';
+  const executions = Array.isArray(wfRun.executions) ? wfRun.executions : [];
+  const currentBranchExecs = currentStepId
+    ? executions.filter(e => e.stepId.startsWith(`${currentStepId}/`))
+    : [];
+
+  if (activeBranches.length === 0 && currentBranchExecs.length === 0) {
+    return '';
+  }
+
+  const rows = activeBranches.length > 0
+    ? activeBranches.map(ab => {
+        const sm = getWorkflowStepStatusMeta(ab.status);
+        return `<span class="tag ${sm.cls}" title="${esc(`${ab.compiledBranchId}${ab.sessionId ? ` · 会话 ${ab.sessionId}` : ''}${ab.error ? ` · ${ab.error}` : ''}`)}">${sm.icon} ⑂ ${esc(ab.branchId)}${ab.model ? ` (${esc(ab.model)})` : ''}${ab.sessionId ? ` · ${esc(ab.sessionId.slice(0, 6))}` : ''}</span>`;
+      })
+    : currentBranchExecs.map(ex => {
+        const sm = getWorkflowStepStatusMeta(ex.status);
+        const brName = ex.stepId.slice(currentStepId.length + 1);
+        return `<span class="tag ${sm.cls}" title="${esc(`${ex.stepId} · ${sm.label}`)}">${sm.icon} ⑂ ${esc(brName)}${ex.model ? ` (${esc(ex.model)})` : ''}${ex.verdict ? ` · ${esc(ex.verdict)}` : ''}</span>`;
+      });
+
+  return `
+    <div class="wf-parallel-active-strip">
+      <span class="text-muted" style="font-size:11px;font-weight:600;">并行分支状态：</span>
+      ${rows.join('')}
+    </div>
+  `;
 }
 
 function renderWorkflowLoopRecordsHtml(
@@ -1761,7 +1810,7 @@ function renderWorkflowLoopRecordsHtml(
   }
 
   const rowsHtml = executions.slice(-12).reverse().map(ex => {
-    const meta = getStepStatusMeta(ex.status);
+    const meta = getWorkflowStepStatusMeta(ex.status);
     const edgeText = ex.transitionEdgeKind ? `边:${ex.transitionEdgeKind}` : '';
     const verdictText = ex.verdict ? `结论:${ex.verdict}` : '';
     const nextText = ex.nextStepId ? `→ ${ex.nextStepId}` : '';
@@ -1815,6 +1864,8 @@ function renderWorkflowDetailSlot(
 
   const runId = task.workflowRunId || '';
   const wfRun = runId ? workflowRunCache.get(runId) : undefined;
+  const wfAnalytics = runId ? workflowAnalyticsCache.get(runId) : undefined;
+  const wfAnalyticsErr = runId ? workflowAnalyticsError.get(runId) : undefined;
   const wfExecutions = Array.isArray(wfRun?.executions) ? wfRun.executions : [];
   const preview = task.workflowId ? workflowPreviewCache.get(task.workflowId) : undefined;
   const isApprovalWait = task.status === 'Waiting' && task.waitKind === 'WorkflowApproval';
@@ -1834,6 +1885,9 @@ function renderWorkflowDetailSlot(
     runStatus: wfRun?.run?.status,
     currentStepId: wfRun?.run?.currentStepId,
     currentExecutionId: wfRun?.run?.currentExecutionId,
+    currentRound: wfRun?.run?.currentRound,
+    budgetExceeded: wfRun?.run?.budgetExceededTriggered,
+    activeBranches: wfRun?.run?.activeParallelBranches?.map(b => `${b.branchId}:${b.status}:${b.sessionId || ''}`),
     totalSteps: wfRun?.run?.totalStepsExecuted,
     maxSteps,
     execLen: wfExecutions.length,
@@ -1844,6 +1898,9 @@ function renderWorkflowDetailSlot(
     approvalNonce: pendingApproval?.approvalNonce || '',
     requireNoteOnReject: Boolean(pendingApproval?.requireNoteOnReject),
     approvalErr,
+    analyticsRounds: wfAnalytics?.rounds?.length ?? -1,
+    analyticsTokens: wfAnalytics ? `${wfAnalytics.totalInputTokens}:${wfAnalytics.totalOutputTokens}:${wfAnalytics.totalCachedTokens}:${wfAnalytics.totalEstimatedCostUsd}` : '',
+    analyticsErr: wfAnalyticsErr || '',
     viewMode: detailWfViewMode
   });
 
@@ -1895,8 +1952,17 @@ function renderWorkflowDetailSlot(
 
   const totalExecuted = wfRun?.run?.totalStepsExecuted ?? 0;
   const runStatusText = wfRun?.run?.status || (task.workflowRunId ? '加载中…' : '待启动');
+  const currentRound = wfRun?.run?.currentRound ?? (wfAnalytics?.rounds?.length || 0);
   const canRenderGraph = Boolean(preview?.preview?.nodes?.length);
   const useGraphView = canRenderGraph && detailWfViewMode === 'graph';
+  const analyticsHtml = runId
+    ? renderWorkflowRoundAnalyticsHtml(wfAnalytics, {
+        loading: !wfAnalytics && !wfAnalyticsErr,
+        error: wfAnalyticsErr,
+        refreshBtnId: 'actWfRefreshAnalytics',
+        budgetExceededTriggered: wfRun?.run?.budgetExceededTriggered
+      })
+    : '';
 
   host.innerHTML = `
     ${approvalCardHtml}
@@ -1908,13 +1974,16 @@ function renderWorkflowDetailSlot(
             <code>${esc(task.workflowId || 'Workflow')}</code>
             · 状态 <strong>${esc(runStatusText)}</strong>
             · 步数 ${totalExecuted}/${maxSteps}
+            ${currentRound > 0 ? ` · 轮次 <strong>R${currentRound}</strong>` : ''}
             ${wfRun?.run?.currentStepId ? ` · 当前 <code>${esc(wfRun.run.currentStepId)}</code>` : ''}
           </span>
           ${canRenderGraph ? `<button type="button" class="btn btn-xs" id="actWfToggleViewMode" title="切换交互式运行态图与精简步骤条">${useGraphView ? '精简条' : '图视图'}</button>` : ''}
         </div>
       </div>
       ${useGraphView ? '<div id="detailWfGraphHost"></div>' : renderWorkflowStepProgressHtml(task, wfRun, preview)}
+      ${renderActiveParallelBranchesHtml(wfRun)}
       ${renderWorkflowLoopRecordsHtml(wfRun, preview)}
+      ${analyticsHtml}
     </div>
   `;
 
@@ -1922,6 +1991,28 @@ function renderWorkflowDetailSlot(
     detailWfViewMode = detailWfViewMode === 'graph' ? 'strip' : 'graph';
     delete host.dataset.wfSig;
     renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+  });
+
+  document.getElementById('actWfRefreshAnalytics')?.addEventListener('click', () => {
+    if (!runId) return;
+    workflowAnalyticsLastFetchAt.delete(runId);
+    workflowAnalyticsError.delete(runId);
+    void transport.getWorkflowAnalytics({ runId, includeRounds: true })
+      .then(res => {
+        workflowAnalyticsCache.set(runId, res);
+        workflowAnalyticsLastFetchAt.set(runId, Date.now());
+        if (mountedTaskId === task.id) {
+          delete host.dataset.wfSig;
+          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+        }
+      })
+      .catch(err => {
+        workflowAnalyticsError.set(runId, (err as Error).message);
+        if (mountedTaskId === task.id) {
+          delete host.dataset.wfSig;
+          renderWorkflowDetailSlot(payload, transport, callbacks, _ctx, _sessionOpenHint);
+        }
+      });
   });
 
   if (useGraphView && preview?.preview) {
@@ -2094,6 +2185,30 @@ async function hydrateWorkflowData(
             })
             .catch(() => false)
             .finally(() => { workflowFetchInFlight.delete(key); })
+        );
+      }
+    }
+
+    const cachedAnalytics = workflowAnalyticsCache.get(runId);
+    const lastAnalyticsAt = workflowAnalyticsLastFetchAt.get(runId) || 0;
+    const shouldRefreshAnalytics = !cachedAnalytics || (!isTerminalTask && Date.now() - lastAnalyticsAt > 5000);
+    if (shouldRefreshAnalytics) {
+      const aKey = `analytics:${runId}`;
+      if (!workflowFetchInFlight.has(aKey)) {
+        workflowFetchInFlight.add(aKey);
+        workflowAnalyticsLastFetchAt.set(runId, Date.now());
+        tasks.push(
+          transport.getWorkflowAnalytics({ runId, includeRounds: true })
+            .then(res => {
+              workflowAnalyticsCache.set(runId, res);
+              workflowAnalyticsError.delete(runId);
+              return true;
+            })
+            .catch(err => {
+              workflowAnalyticsError.set(runId, (err as Error).message);
+              return true;
+            })
+            .finally(() => { workflowFetchInFlight.delete(aKey); })
         );
       }
     }

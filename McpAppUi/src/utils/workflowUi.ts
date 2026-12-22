@@ -1,6 +1,11 @@
 import type { BoardTransport } from '../transport';
-import type { WorkflowInputSpec, WorkflowLibrarySummary } from '../types';
-import { esc } from '../utils';
+import type {
+  WorkflowAnalyticsPayload,
+  WorkflowInputSpec,
+  WorkflowLibrarySummary,
+  WorkflowRoundAnalyticsItem
+} from '../types';
+import { esc, formatDuration } from '../utils';
 
 function stripYamlQuotes(raw: string): string {
   const s = raw.trim();
@@ -256,4 +261,200 @@ export async function loadWorkflowInputs(
   }
   workflowInputsCache.set(workflowId, parsed);
   return parsed;
+}
+
+function formatCompactTokens(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return '—';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function formatUsd(cost: number | null | undefined): string {
+  if (cost == null || !Number.isFinite(cost)) return '—';
+  if (cost === 0) return '$0.00';
+  if (cost < 0.01) return `$${cost.toFixed(4)}`;
+  return `$${cost.toFixed(3)}`;
+}
+
+function formatPercentOrDash(ratio: number | null | undefined): string {
+  if (ratio == null || !Number.isFinite(ratio)) return '—';
+  return `${(ratio * 100).toFixed(1)}%`;
+}
+
+function formatMetricNumber(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '—';
+  const abs = Math.abs(v);
+  if (abs === 0) return '0';
+  if (abs >= 1000) return v.toFixed(1);
+  if (abs >= 10) return v.toFixed(2);
+  return Number(v.toFixed(4)).toString();
+}
+
+function formatSignedDelta(v: number | null | undefined): { text: string; cls: string } {
+  if (v == null || !Number.isFinite(v)) return { text: '—', cls: '' };
+  const sign = v > 0 ? '+' : '';
+  const cls = v > 0 ? 'is-pos' : v < 0 ? 'is-neg' : '';
+  return { text: `${sign}${formatMetricNumber(v)}`, cls };
+}
+
+function renderRoundKpiCell(round: WorkflowRoundAnalyticsItem): string {
+  const keys = Array.from(new Set([
+    ...Object.keys(round.metrics || {}),
+    ...Object.keys(round.metricDeltas || {})
+  ]));
+  if (keys.length === 0) return '<span class="text-faint">—</span>';
+  return keys.map(k => {
+    const val = round.metrics?.[k];
+    const delta = round.metricDeltas?.[k];
+    const deltaInfo = delta !== undefined ? formatSignedDelta(delta) : null;
+    return `<span class="wf-kpi-chip">${esc(k)}=${esc(formatMetricNumber(val))}${
+      deltaInfo ? ` <span class="wf-kpi-delta ${deltaInfo.cls}">(${esc(deltaInfo.text)})</span>` : ''
+    }</span>`;
+  }).join('');
+}
+
+function renderRoundGainCell(round: WorkflowRoundAnalyticsItem): string {
+  const entries = Object.entries(round.metricGainPerMillionTokens || {});
+  if (entries.length === 0) return '<span class="text-faint">—</span>';
+  return entries.map(([k, gain]) => {
+    if (gain == null || !Number.isFinite(gain)) {
+      return `<span class="wf-kpi-chip">${esc(k)}: —</span>`;
+    }
+    const deltaInfo = formatSignedDelta(gain);
+    return `<span class="wf-kpi-chip">${esc(k)}: <span class="wf-kpi-delta ${deltaInfo.cls}">${esc(deltaInfo.text)}/1M</span></span>`;
+  }).join('');
+}
+
+/**
+ * 渲染工作流分轮 Token / Cache 命中率 / 估算成本 / KPI 增量与单位百万 Token 收益账本面板。
+ */
+export function renderWorkflowRoundAnalyticsHtml(
+  analytics: WorkflowAnalyticsPayload | null | undefined,
+  opts: {
+    loading?: boolean;
+    error?: string | null;
+    refreshBtnId?: string;
+    budgetExceededTriggered?: boolean;
+  } = {}
+): string {
+  const refreshBtn = opts.refreshBtnId
+    ? `<button type="button" class="btn btn-ghost btn-xs" id="${esc(opts.refreshBtnId)}" title="刷新分轮 Token/KPI 账本">↻ 刷新账本</button>`
+    : '';
+
+  if (opts.error) {
+    return `
+      <div class="wf-analytics-box">
+        <div class="wf-analytics-head">
+          <strong>分轮 Token / Cache / KPI 账本</strong>
+          ${refreshBtn}
+        </div>
+        <div class="text-faint" style="font-size:11.5px;">读取账本失败：${esc(opts.error)}</div>
+      </div>
+    `;
+  }
+
+  if (!analytics) {
+    return `
+      <div class="wf-analytics-box">
+        <div class="wf-analytics-head">
+          <strong>分轮 Token / Cache / KPI 账本</strong>
+          ${refreshBtn}
+        </div>
+        <div class="text-faint" style="font-size:11.5px;">${opts.loading ? '正在加载分轮 Token 与 KPI 收益账本…' : '暂无账本统计数据。'}</div>
+      </div>
+    `;
+  }
+
+  const rounds = Array.isArray(analytics.rounds) ? analytics.rounds : [];
+  const overallCacheHit = analytics.totalInputTokens > 0
+    ? analytics.totalCachedTokens / analytics.totalInputTokens
+    : null;
+  const totalTokens = (analytics.totalInputTokens || 0) + (analytics.totalOutputTokens || 0);
+
+  const summaryHtml = `
+    <div class="wf-analytics-summary">
+      <span class="wf-analytics-stat" title="输入 ${analytics.totalInputTokens} / 输出 ${analytics.totalOutputTokens}">
+        总 Token <strong>${esc(formatCompactTokens(totalTokens))}</strong>
+        <span class="text-faint">(${esc(formatCompactTokens(analytics.totalInputTokens))} in / ${esc(formatCompactTokens(analytics.totalOutputTokens))} out)</span>
+      </span>
+      <span class="wf-analytics-stat" title="缓存命中 Token: ${analytics.totalCachedTokens}">
+        Cache 命中 <strong>${esc(formatPercentOrDash(overallCacheHit))}</strong>
+        ${analytics.totalCachedTokens > 0 ? `<span class="text-faint">(${esc(formatCompactTokens(analytics.totalCachedTokens))})</span>` : ''}
+      </span>
+      <span class="wf-analytics-stat">
+        估算成本 <strong>${esc(formatUsd(analytics.totalEstimatedCostUsd))}</strong>
+      </span>
+      <span class="wf-analytics-stat">
+        轮次 <strong>${rounds.length}</strong>
+      </span>
+      ${opts.budgetExceededTriggered ? '<span class="tag tag-warn">⚠ 已触发预算上限</span>' : ''}
+    </div>
+  `;
+
+  const tableHtml = rounds.length > 0
+    ? `
+      <div class="wf-analytics-table-wrap">
+        <table class="wf-analytics-table">
+          <thead>
+            <tr>
+              <th>轮次</th>
+              <th>步骤</th>
+              <th>耗时</th>
+              <th>Input / Output</th>
+              <th>Cache 命中率</th>
+              <th>估算成本</th>
+              <th>KPI 指标 / 增量</th>
+              <th>单位 1M Token 收益</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rounds.map(r => {
+              const cpTitle = [
+                r.startCheckpointId ? `起:${r.startCheckpointId}` : '',
+                r.endCheckpointId ? `止:${r.endCheckpointId}` : ''
+              ].filter(Boolean).join(' · ');
+              const durText = r.durationSeconds != null && Number.isFinite(r.durationSeconds)
+                ? formatDuration(r.durationSeconds)
+                : '—';
+              return `
+                <tr>
+                  <td class="mono" title="${esc(cpTitle || `第 ${r.roundIndex} 轮`)}">
+                    <strong>R${r.roundIndex}</strong>
+                    ${cpTitle ? '<span class="text-faint" style="font-size:10px;display:block;">📌 CP</span>' : ''}
+                  </td>
+                  <td class="mono">${r.stepExecutionCount}</td>
+                  <td class="mono">${esc(durText)}</td>
+                  <td class="mono" title="输入 ${r.inputTokens} / 输出 ${r.outputTokens}">${esc(formatCompactTokens(r.inputTokens))} / ${esc(formatCompactTokens(r.outputTokens))}</td>
+                  <td class="mono" title="缓存 ${r.cachedTokens} / 总输入 ${r.inputTokens}">${esc(formatPercentOrDash(r.cacheHitRate))}${r.cachedTokens > 0 ? ` <span class="text-faint">(${esc(formatCompactTokens(r.cachedTokens))})</span>` : ''}</td>
+                  <td class="mono">${esc(formatUsd(r.estimatedCostUsd))}</td>
+                  <td>${renderRoundKpiCell(r)}</td>
+                  <td>${renderRoundGainCell(r)}</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    `
+    : '<div class="text-faint" style="font-size:11.5px;">暂无分轮明细（步骤完成并上报 Token 或指标后将自动生成分轮账本）。</div>';
+
+  const modelUsageHtml = Array.isArray(analytics.modelUsage) && analytics.modelUsage.length > 0
+    ? `<div class="wf-analytics-summary" style="margin-top:2px;">
+        <span class="text-faint" style="font-size:10.5px;">分模型消耗：</span>
+        ${analytics.modelUsage.map(m => `<span class="tag mono" title="${esc(`${m.adapterName}/${m.model} · ${m.stepExecutionCount} 步 · cache ${m.cachedTokens}`)}">${esc(m.model)}: ${esc(formatCompactTokens(m.inputTokens + m.outputTokens))} · ${esc(formatUsd(m.estimatedCostUsd))}</span>`).join('')}
+      </div>`
+    : '';
+
+  return `
+    <div class="wf-analytics-box">
+      <div class="wf-analytics-head">
+        <strong>分轮 Token / Cache / KPI 账本</strong>
+        ${refreshBtn}
+      </div>
+      ${summaryHtml}
+      ${tableHtml}
+      ${modelUsageHtml}
+    </div>
+  `;
 }

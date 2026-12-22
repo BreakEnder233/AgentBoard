@@ -5,6 +5,7 @@ import type {
 } from '../types';
 import { copyTextWithToast, esc, formatDuration, formatTime } from '../utils';
 import { normalizeTierKey } from './modelSelector';
+import { getWorkflowStepStatusMeta } from '../utils/workflowUi';
 import {
   computeDagLayout,
   type DagDirection,
@@ -61,6 +62,7 @@ export interface WorkflowDagCanvasController {
 
 const KIND_META: Record<string, { icon: string; label: string; cls: string }> = {
   agent: { icon: '🤖', label: 'Agent', cls: 'wf-kind-agent' },
+  parallel: { icon: '⑂', label: '并行', cls: 'wf-kind-parallel' },
   approval: { icon: '🛡', label: '审批', cls: 'wf-kind-approval' },
   verify: { icon: '✓', label: '验证', cls: 'wf-kind-verify' },
   decision: { icon: '❖', label: '决策', cls: 'wf-kind-decision' },
@@ -88,6 +90,7 @@ function getPortsForKind(kind: string): Array<{ portKind: string; label: string;
       return [{ portKind: 'onMergeFail', label: '合入失败', cls: 'is-fail' }];
     case 'subflow':
       return [{ portKind: 'subflowExit', label: '出口', cls: 'is-happy' }];
+    case 'parallel':
     default:
       return [{ portKind: 'next', label: '下一步', cls: 'is-happy' }];
   }
@@ -109,6 +112,19 @@ function formatTokensShort(n: number): string {
   return String(n);
 }
 
+interface RuntimeParallelBranchState {
+  branchId: string;
+  compiledId: string;
+  title?: string | null;
+  status: string;
+  icon: string;
+  cls: string;
+  model?: string | null;
+  adapter?: string | null;
+  sessionId?: string | null;
+  verdict?: string | null;
+}
+
 function computeRuntimeNodeMeta(
   node: PositionedDagNode,
   overlay: RuntimeGraphOverlayData
@@ -119,8 +135,13 @@ function computeRuntimeNodeMeta(
   loopText: string;
   telemetryText: string;
   isCurrent: boolean;
+  parallelSummary?: string;
+  parallelBranches?: RuntimeParallelBranchState[];
 } {
   const execs = overlay.executions.filter(e => e.stepId === node.id);
+  const childExecs = node.kind === 'parallel'
+    ? overlay.executions.filter(e => e.stepId.startsWith(`${node.id}/`))
+    : [];
   const latest = execs[execs.length - 1];
   const run = overlay.run;
   const isCurrent = Boolean(run?.currentStepId && run.currentStepId === node.id && !run.isTerminal);
@@ -172,6 +193,61 @@ function computeRuntimeNodeMeta(
     statusLabel = '已中止';
   }
 
+  // 并行分支实时状态与多会话进度
+  let parallelSummary: string | undefined;
+  let parallelBranches: RuntimeParallelBranchState[] | undefined;
+  if (node.kind === 'parallel') {
+    const activeByCompiled = new Map(
+      (run?.activeParallelBranches || []).map(ab => [ab.compiledBranchId, ab])
+    );
+    const latestBranchExecById = new Map<string, WorkflowStepExecutionSummary>();
+    for (const ce of childExecs) {
+      latestBranchExecById.set(ce.stepId, ce);
+    }
+
+    const declared = node.parallelBranches && node.parallelBranches.length > 0
+      ? node.parallelBranches
+      : [...new Set([
+          ...(node.parallelBranchIds || []),
+          ...childExecs.map(e => e.stepId),
+          ...(run?.activeParallelBranches || [])
+            .filter(ab => ab.compiledBranchId.startsWith(`${node.id}/`))
+            .map(ab => ab.compiledBranchId)
+        ])].map(cid => ({
+          id: cid.includes('/') ? cid.slice(cid.lastIndexOf('/') + 1) : cid,
+          compiledId: cid,
+          title: null as string | null,
+          model: null as string | null,
+          adapter: null as string | null
+        }));
+
+    if (declared.length > 0) {
+      parallelBranches = declared.map(br => {
+        const active = activeByCompiled.get(br.compiledId);
+        const bex = latestBranchExecById.get(br.compiledId);
+        const brStatus = active?.status || bex?.status || (isCurrent ? 'Pending' : 'Pending');
+        const sm = getWorkflowStepStatusMeta(brStatus);
+        return {
+          branchId: br.id,
+          compiledId: br.compiledId,
+          title: br.title,
+          status: brStatus,
+          icon: sm.icon,
+          cls: sm.cls,
+          model: active?.model || bex?.model || br.model || null,
+          adapter: active?.adapterName || bex?.adapterName || br.adapter || null,
+          sessionId: active?.sessionId || null,
+          verdict: active?.verdict || bex?.verdict || null
+        };
+      });
+      const doneCnt = parallelBranches.filter(b => b.status === 'Completed' || b.status === 'Done' || b.status === 'Skipped').length;
+      const runCnt = parallelBranches.filter(b => b.status === 'Running').length;
+      parallelSummary = runCnt > 0
+        ? `⑂ ${doneCnt}/${parallelBranches.length} (运行:${runCnt})`
+        : `⑂ ${doneCnt}/${parallelBranches.length}`;
+    }
+  }
+
   // 循环实测计数 ↺ 2/3
   let loopCount = 0;
   if (run?.loopDomainIterations) {
@@ -189,7 +265,7 @@ function computeRuntimeNodeMeta(
     loopText = `↺ ×${attempts}`;
   }
 
-  // 耗时与 Token
+  // 耗时与 Token（含并行子分支汇总）
   const parts: string[] = [];
   if (latest?.startedAtUtc) {
     const startMs = new Date(latest.startedAtUtc).getTime();
@@ -197,10 +273,20 @@ function computeRuntimeNodeMeta(
     const sec = Math.max(0, (endMs - startMs) / 1000);
     if (Number.isFinite(sec)) parts.push(formatDuration(sec));
   }
-  const totalTok = execs.reduce((s, e) => s + (e.inputTokens || 0) + (e.outputTokens || 0), 0);
+  const allRelevantExecs = [...execs, ...childExecs];
+  const totalTok = allRelevantExecs.reduce((s, e) => s + (e.inputTokens || 0) + (e.outputTokens || 0), 0);
   if (totalTok > 0) parts.push(`${formatTokensShort(totalTok)} tok`);
 
-  return { statusCls, statusIcon, statusLabel, loopText, telemetryText: parts.join(' · '), isCurrent };
+  return {
+    statusCls,
+    statusIcon,
+    statusLabel,
+    loopText,
+    telemetryText: parts.join(' · '),
+    isCurrent,
+    parallelSummary,
+    parallelBranches
+  };
 }
 
 export function createWorkflowDagCanvas(
@@ -399,7 +485,13 @@ export function createWorkflowDagCanvas(
       rtDetailEl.classList.add('hidden');
       return;
     }
-    const execs = runtimeOverlay.executions.filter(e => e.stepId === stepId).slice().reverse();
+    const execs = runtimeOverlay.executions
+      .filter(e => e.stepId === stepId || (node.kind === 'parallel' && e.stepId.startsWith(`${stepId}/`)))
+      .slice()
+      .reverse();
+    const activeBranchByExecId = new Map(
+      (runtimeOverlay.run?.activeParallelBranches || []).map(ab => [ab.executionId, ab])
+    );
     const isActivePrompt = runtimeOverlay.currentPrompt?.stepId === stepId && !runtimeOverlay.run?.isTerminal;
     const km = KIND_META[node.kind] || KIND_META.agent;
 
@@ -409,12 +501,19 @@ export function createWorkflowDagCanvas(
             ? formatDuration(Math.max(0, ((ex.endedAtUtc ? new Date(ex.endedAtUtc).getTime() : Date.now()) - new Date(ex.startedAtUtc).getTime()) / 1000))
             : '-';
           const tok = (ex.inputTokens || 0) + (ex.outputTokens || 0);
+          const isBranchExec = ex.stepId !== stepId && ex.stepId.startsWith(`${stepId}/`);
+          const branchLabel = isBranchExec ? ex.stepId.slice(stepId.length + 1) : (ex.parallelBranchId || '');
+          const activeBr = activeBranchByExecId.get(ex.executionId);
+          const sm = getWorkflowStepStatusMeta(ex.status);
           return `
             <div class="wf-rt-attempt">
               <div class="wf-rt-attempt-head">
+                ${branchLabel ? `<span class="tag tag-wf mono">⑂ ${esc(branchLabel)}</span>` : ''}
                 <span class="tag">#${ex.globalAttempt}${ex.loopIteration > 0 ? ` / 环#${ex.loopIteration}` : ''}</span>
-                <span class="tag">${esc(ex.status)}</span>
+                <span class="tag ${sm.cls}">${sm.icon} ${esc(sm.label)}</span>
+                ${ex.adapterName ? `<span class="tag">${esc(ex.adapterName)}</span>` : ''}
                 ${ex.model ? `<span class="tag mono">${esc(ex.model)}</span>` : ''}
+                ${activeBr?.sessionId ? `<span class="tag mono" title="会话 ID: ${esc(activeBr.sessionId)}">sess:${esc(activeBr.sessionId.slice(0, 8))}</span>` : ''}
                 ${ex.verdict ? `<span class="tag tag-plan">结论: ${esc(ex.verdict)}</span>` : ''}
                 ${ex.nextStepId ? `<span class="tag">→ ${esc(ex.nextStepId)}</span>` : ''}
                 <span class="text-faint" style="margin-left:auto;">${esc(dur)}${tok > 0 ? ` · ${formatTokensShort(tok)} tok` : ''} · ${esc(formatTime(ex.startedAtUtc))}</span>
@@ -514,9 +613,12 @@ export function createWorkflowDagCanvas(
         isRtActive ? 'is-runtime-active' : ''
       ].filter(Boolean).join(' ');
 
-      const labelText = edge.isLoopEdge && edge.maxIterations
+      const baseLabel = edge.isLoopEdge && edge.maxIterations
         ? `${edge.label || '回环'} ≤${edge.maxIterations}`
         : edge.label;
+      const labelText = edge.startsNewRound
+        ? `${baseLabel ? `${baseLabel} · ` : ''}↻新轮`
+        : baseLabel;
       const pillW = labelText ? Math.max(32, labelText.length * 10 + 14) : 0;
       const labelSvg = labelText
         ? `<g class="wf-edge-label-g" transform="translate(${edge.labelX.toFixed(1)}, ${edge.labelY.toFixed(1)})">
@@ -573,12 +675,48 @@ export function createWorkflowDagCanvas(
       if (node.verifyMode) metaChips.push(`<span class="wf-chip">${esc(node.verifyMode)}</span>`);
       if (node.publishMode) metaChips.push(`<span class="wf-chip wf-chip-branch">${esc(node.publishMode)}</span>`);
       if (node.deliverMode) metaChips.push(`<span class="wf-chip wf-chip-branch">${esc(node.deliverMode)}</span>`);
+      if (node.kind === 'parallel' && node.joinMode) {
+        metaChips.push(`<span class="wf-chip wf-chip-join" title="并行汇合策略">join:${esc(node.joinMode)}</span>`);
+      }
+      if (rt?.parallelSummary) {
+        metaChips.push(`<span class="wf-chip wf-chip-tel" title="并行分支进度">${esc(rt.parallelSummary)}</span>`);
+      }
+      if (node.checkpoint) {
+        metaChips.push(`<span class="wf-chip wf-chip-cp" title="检查点策略: ${esc(node.checkpoint)}">📌 ${esc(node.checkpoint)}</span>`);
+      }
+      if (node.includeDiff) {
+        metaChips.push(`<span class="wf-chip wf-chip-diff" title="自动注入 Diff: ${esc(node.includeDiff)}">Δ ${esc(node.includeDiff)}</span>`);
+      }
+      if (node.resourceLock) {
+        metaChips.push(`<span class="wf-chip wf-chip-lock" title="宿主资源锁: ${esc(node.resourceLock)}">🔒 ${esc(node.resourceLock)}</span>`);
+      }
       if (node.targetBranch) metaChips.push(`<span class="wf-chip wf-chip-branch" title="目标分支">⎇ ${esc(node.targetBranch)}</span>`);
       if (node.uses) metaChips.push(`<span class="wf-chip wf-chip-subflow" title="${esc(node.uses)}">uses:${esc(node.uses.replace(/^(builtin|global|repo):/i, ''))}</span>`);
       if (node.when) metaChips.push(`<span class="wf-chip" title="when: ${esc(node.when)}">when</span>`);
       if (node.maxIterations && !rt?.loopText) metaChips.push(`<span class="wf-chip wf-chip-loop" title="最大循环次数">↺≤${node.maxIterations}</span>`);
       if (rt?.loopText) metaChips.push(`<span class="wf-chip wf-chip-loop">${esc(rt.loopText)}</span>`);
       if (rt?.telemetryText) metaChips.push(`<span class="wf-chip wf-chip-tel">${esc(rt.telemetryText)}</span>`);
+
+      let parallelBranchesHtml = '';
+      if (node.kind === 'parallel') {
+        if (rt?.parallelBranches && rt.parallelBranches.length > 0) {
+          parallelBranchesHtml = `<div class="wf-parallel-branches">${rt.parallelBranches.map(br => `
+            <div class="wf-parallel-branch-row ${br.cls}" title="${esc(`${br.compiledId}${br.sessionId ? ` · 会话 ${br.sessionId}` : ''}${br.verdict ? ` · 结论 ${br.verdict}` : ''}`)}">
+              <span class="wf-parallel-branch-dot">${br.icon}</span>
+              <span class="wf-parallel-branch-name mono">${esc(br.branchId)}</span>
+              ${br.verdict ? `<span class="wf-parallel-branch-meta">${esc(br.verdict)}</span>` : br.model ? `<span class="wf-parallel-branch-meta">${esc(br.model.length > 10 ? `${br.model.slice(0, 9)}…` : br.model)}</span>` : ''}
+            </div>
+          `).join('')}</div>`;
+        } else if (node.parallelBranches && node.parallelBranches.length > 0) {
+          parallelBranchesHtml = `<div class="wf-parallel-branches">${node.parallelBranches.map(br => `
+            <div class="wf-parallel-branch-row" title="${esc(`${br.id}${br.title ? ` (${br.title})` : ''}${br.model ? ` · ${br.model}` : ''}`)}">
+              <span class="wf-parallel-branch-dot">⑂</span>
+              <span class="wf-parallel-branch-name mono">${esc(br.id)}</span>
+              ${br.model ? `<span class="wf-parallel-branch-meta">${esc(br.model.length > 10 ? `${br.model.slice(0, 9)}…` : br.model)}</span>` : ''}
+            </div>
+          `).join('')}</div>`;
+        }
+      }
 
       const alerts: string[] = [];
       for (const eb of node.escapeBadges) {
@@ -616,6 +754,7 @@ export function createWorkflowDagCanvas(
           </div>
           <div class="wf-node-id mono">${esc(node.id)} <span class="wf-node-kind-lbl">· ${esc(km.label)}</span></div>
           ${metaChips.length > 0 ? `<div class="wf-node-chips">${metaChips.join('')}</div>` : ''}
+          ${parallelBranchesHtml}
           ${alerts.length > 0 ? `<div class="wf-node-alerts">${alerts.join('')}</div>` : ''}
           ${portsHtml}
         </div>

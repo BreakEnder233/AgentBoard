@@ -1043,10 +1043,17 @@ function renderHorizontalCard(
   const wfRunStatus = ctx.boardState.workflowRunStatusByTaskId?.[String(t.id)];
   const sessionActivity = ctx.sessionActivities[String(t.id)];
   const isWorkflowVerifyPhase = isWorkflowTask && (wfRunStatus === 'WaitingVerify' || sessionActivity?.kind === 'WaitingTest');
+  const isWorkflowMergePhase = isWorkflowTask && (wfRunStatus === 'WaitingMerge' || sessionActivity?.kind === 'WaitingMerge');
   const isWorkflowServerPhase = isWorkflowTask && (
     isWorkflowApproval
     || isWorkflowVerifyPhase
+    || isWorkflowMergePhase
     || wfRunStatus === 'WaitingApproval'
+    || wfRunStatus === 'WaitingVerify'
+    || wfRunStatus === 'WaitingMerge'
+    || sessionActivity?.kind === 'WaitingTest'
+    || sessionActivity?.kind === 'WaitingMerge'
+    || sessionActivity?.kind === 'WaitingDispatch'
     || (t.status === 'Running' && !t.sessionId)
   );
   const isStale = (isWorkflowServerPhase || isUserPaused) ? false : ctx.staleSet.has(t.id);
@@ -1183,6 +1190,8 @@ function renderHorizontalCard(
     badges.push(`<span class="tag tag-wf" title="工作流：${esc(t.workflowId || 'Workflow')}${t.workflowRunId ? ` (${esc(t.workflowRunId)})` : ''}">WF:${esc(shortRef)}</span>`);
     if (isWorkflowVerifyPhase) {
       badges.push('<span class="tag tag-plan">Verify步骤</span>');
+    } else if (isWorkflowMergePhase) {
+      badges.push('<span class="tag tag-plan">Merge步骤</span>');
     } else if (!isWorkflowApproval && t.workflowRunId && t.status === 'Running' && !t.sessionId) {
       badges.push('<span class="tag">流程调度中</span>');
     }
