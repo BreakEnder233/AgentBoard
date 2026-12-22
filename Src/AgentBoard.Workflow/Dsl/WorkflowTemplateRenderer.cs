@@ -17,6 +17,12 @@ public static class WorkflowTemplateRenderer
         "run.id",
         "run.storageDir",
         "run.workflowId",
+        "run.round",
+        "run.totalTokens",
+        "run.estimatedCostUsd",
+        "run.cacheHitRate",
+        "run.roundStartCheckpointId",
+        "run.lastCheckpointId",
         "harness.auditSubagentGuidance",
         "harness.subagentGuidance",
         "task.id",
@@ -222,6 +228,12 @@ public sealed class WorkflowTemplateContext
     public string RunId { get; init; } = string.Empty;
     public string WorkflowId { get; init; } = string.Empty;
     public string StorageDir { get; init; } = string.Empty;
+    public int RunRound { get; init; } = 1;
+    public long RunTotalTokens { get; init; }
+    public decimal RunEstimatedCostUsd { get; init; }
+    public double RunCacheHitRate { get; init; }
+    public string RunRoundStartCheckpointId { get; init; } = string.Empty;
+    public string RunLastCheckpointId { get; init; } = string.Empty;
     public string StepId { get; init; } = string.Empty;
     public string StepLocalId { get; init; } = string.Empty;
     public string SubflowInstanceId { get; init; } = string.Empty;
@@ -265,6 +277,25 @@ public sealed class WorkflowTemplateContext
                 return true;
             case "run.workflowId":
                 value = WorkflowId;
+                return true;
+            case "run.round":
+                value = Math.Max(1, RunRound).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            case "run.totalTokens":
+                value = Math.Max(0L, RunTotalTokens).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            case "run.estimatedCostUsd":
+                value = Math.Max(0m, RunEstimatedCostUsd).ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            case "run.cacheHitRate":
+                value = (double.IsFinite(RunCacheHitRate) ? Math.Clamp(RunCacheHitRate, 0d, 1d) : 0d)
+                    .ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
+                return true;
+            case "run.roundStartCheckpointId":
+                value = RunRoundStartCheckpointId ?? string.Empty;
+                return true;
+            case "run.lastCheckpointId":
+                value = RunLastCheckpointId ?? string.Empty;
                 return true;
             case "harness.auditSubagentGuidance":
                 value = AuditSubagentGuidance;

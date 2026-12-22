@@ -218,12 +218,20 @@ public sealed class WorkflowPhase4SkillsAiPrimitivesKnowledgeTests : IDisposable
         Assert.Contains("{{unclosed_brace", composed.FullPrompt);
         Assert.Equal(["repo:literal-sample", "builtin:code-review"], composed.SkillsUsed);
 
-        // 验证 Skill 严格位于 StepToken / 期望产物 / 退出门禁条件之下
+        // 验证 Prefix Cache 分层顺序：
+        // 1) StablePrefix 含防覆盖声明与 defaults.skills（literal-sample），位于 StepToken 之前
+        Assert.Contains("工作流稳定上下文前缀", composed.StablePrefix);
+        Assert.Contains("repo:literal-sample", composed.StablePrefix);
+        Assert.Contains("{{inputs.secret}}", composed.StablePrefix);
+        // 2) VolatileStepPrompt 含步级独有 Skill（builtin:code-review），严格位于 StepToken / 期望产物 / 退出门禁条件之下
+        int idxStable = composed.FullPrompt.IndexOf("工作流稳定上下文前缀", StringComparison.Ordinal);
         int idxToken = composed.FullPrompt.IndexOf("StepToken", StringComparison.Ordinal);
         int idxOutputs = composed.FullPrompt.IndexOf("期望产物", StringComparison.Ordinal);
         int idxExit = composed.FullPrompt.IndexOf("退出门禁条件", StringComparison.Ordinal);
-        int idxSkills = composed.FullPrompt.IndexOf("挂载领域技能", StringComparison.Ordinal);
-        Assert.True(idxToken >= 0 && idxOutputs > idxToken && idxExit > idxOutputs && idxSkills > idxExit);
+        int idxStepSkills = composed.FullPrompt.IndexOf("挂载领域技能", StringComparison.Ordinal);
+        Assert.True(idxStable >= 0 && idxToken > idxStable && idxOutputs > idxToken && idxExit > idxOutputs && idxStepSkills > idxExit);
+        Assert.Contains("builtin:code-review", composed.VolatileStepPrompt);
+        Assert.DoesNotContain("repo:literal-sample", composed.VolatileStepPrompt);
 
         // 修改 Skill 文件内容后重新编译，复合 SHA-256 必须改变
         WriteSkill(Path.Combine(repoRoot, ".agentboard", "skills"), "literal-sample", "Literal Sample", literalBody + " v2");
@@ -292,8 +300,8 @@ public sealed class WorkflowPhase4SkillsAiPrimitivesKnowledgeTests : IDisposable
         Assert.False(totalRes.Succeeded);
         Assert.Contains(totalRes.Diagnostics, d => d.Code == "SKILL_TOTAL_SIZE_EXCEEDED");
 
-        // 4. 单步超过 5 个 Skill 被拒（defaults 2 + step 4 = 6）
-        for (int i = 1; i <= 6; i++)
+        // 4. 单步超过 8 个 Skill（WorkflowLimits.MaxSkillsPerStep）被拒（defaults 2 + step 7 = 9）
+        for (int i = 1; i <= 9; i++)
         {
             WriteSkill(repoSkillRoot, $"s{i}", $"S{i}", $"body {i}");
         }
@@ -306,7 +314,7 @@ public sealed class WorkflowPhase4SkillsAiPrimitivesKnowledgeTests : IDisposable
             steps:
               - id: work
                 kind: agent
-                skills: [s3, s4, s5, s6]
+                skills: [s3, s4, s5, s6, s7, s8, s9]
                 prompt: "work"
                 next: done
               - id: done

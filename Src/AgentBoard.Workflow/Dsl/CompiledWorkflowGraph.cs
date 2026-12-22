@@ -18,6 +18,8 @@ public sealed class CompiledWorkflowGraph
     public int MaxTotalSteps { get; set; } = WorkflowLimits.DefaultMaxTotalSteps;
     public Dictionary<string, WorkflowInputSpec> Inputs { get; set; } = new(StringComparer.Ordinal);
     public List<string> Exits { get; set; } = [];
+    public CompiledWorkflowContextPrefix? ContextPrefix { get; set; }
+    public CompiledWorkflowBudgets? Budgets { get; set; }
     public List<CompiledWorkflowStep> Steps { get; set; } = [];
     public Dictionary<string, CompiledSubflowDomain> SubflowDomains { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, CompiledWorkflowSkill> Skills { get; set; } = new(StringComparer.Ordinal);
@@ -25,10 +27,55 @@ public sealed class CompiledWorkflowGraph
     public bool HasCommandVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.Command);
     public bool HasCheckPresetVerify => Steps.Any(s => s.Kind == WorkflowStepKind.Verify && s.VerifyMode == WorkflowVerifyMode.CheckPreset);
     public bool HasPublish => Steps.Any(s => s.Kind == WorkflowStepKind.Publish);
+    public bool HasParallel => Steps.Any(s => s.Kind == WorkflowStepKind.Parallel);
 
     public CompiledWorkflowStep? FindStep(string stepId)
     {
         return Steps.FirstOrDefault(s => string.Equals(s.Id, stepId, StringComparison.Ordinal));
+    }
+
+    public CompiledWorkflowParallelBranch? FindBranch(string compiledBranchId)
+    {
+        if (string.IsNullOrWhiteSpace(compiledBranchId))
+        {
+            return null;
+        }
+
+        foreach (CompiledWorkflowStep step in Steps)
+        {
+            if (step.ParallelBranches.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                if (string.Equals(branch.CompiledBranchId, compiledBranchId, StringComparison.Ordinal))
+                {
+                    return branch;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public CompiledWorkflowStep? FindParentStepOfBranch(string compiledBranchId)
+    {
+        if (string.IsNullOrWhiteSpace(compiledBranchId))
+        {
+            return null;
+        }
+
+        foreach (CompiledWorkflowStep step in Steps)
+        {
+            if (step.ParallelBranches.Any(b => string.Equals(b.CompiledBranchId, compiledBranchId, StringComparison.Ordinal)))
+            {
+                return step;
+            }
+        }
+
+        return null;
     }
 
     public CompiledWorkflowStep GetStepRequired(string stepId)
@@ -77,7 +124,12 @@ public sealed class CompiledWorkflowGraph
             InDegree: inDegrees.GetValueOrDefault(step.Id),
             OutDegree: step.OutgoingEdges.Count,
             PublishMode: step.PublishMode,
-            When: step.When)).ToList();
+            When: step.When,
+            JoinMode: step.Kind == WorkflowStepKind.Parallel ? step.JoinMode : null,
+            ParallelBranchIds: step.ParallelBranches.Count > 0 ? step.ParallelBranches.Select(b => b.CompiledBranchId).ToList() : null,
+            Checkpoint: step.Checkpoint != WorkflowCheckpointMode.None ? step.Checkpoint : null,
+            IncludeDiff: step.IncludeDiff != WorkflowDiffMode.None ? step.IncludeDiff : null,
+            ResourceLock: step.ResourceLock)).ToList();
 
         List<WorkflowGraphPreviewEdge> edges = [];
         foreach (CompiledWorkflowStep step in Steps)
@@ -96,7 +148,8 @@ public sealed class CompiledWorkflowGraph
                     SourceSubflowExit: edge.SourceSubflowExit,
                     IsTerminalTarget: WorkflowTargets.IsBuiltinTerminal(edge.ToStepId)
                         || (FindStep(edge.ToStepId)?.Kind == WorkflowStepKind.Deliver),
-                    MaxIterations: edge.IsBoundedLoopEdge ? step.MaxIterations : null));
+                    MaxIterations: edge.IsBoundedLoopEdge ? step.MaxIterations : null,
+                    StartsNewRound: edge.StartsNewRound));
             }
         }
 
@@ -159,7 +212,9 @@ public sealed class CompiledWorkflowGraph
             NodeCount: nodes.Count,
             EdgeCount: edges.Count,
             SubflowDomainCount: subflowDomains.Count,
-            LoopBoundaryCount: loops.Count);
+            LoopBoundaryCount: loops.Count,
+            Budgets: Budgets,
+            ContextPrefix: ContextPrefix);
     }
 
     public string ToMermaidFlowchart()
@@ -212,6 +267,7 @@ public sealed class CompiledWorkflowGraph
                 WorkflowStepKind.Deliver => $"{alias}[[\"{label}\"]]",
                 WorkflowStepKind.Publish => $"{alias}[/\"{label}\"/]",
                 WorkflowStepKind.Verify => $"{alias}{{{{\"{label}\"}}}}",
+                WorkflowStepKind.Parallel => $"{alias}[[\"{label}\"]]",
                 _ => $"{alias}[\"{label}\"]"
             };
             sb.Append(indent).AppendLine(shape);
@@ -285,6 +341,10 @@ public sealed class CompiledWorkflowGraph
                 {
                     edgeLabel += $" [loop<={step.MaxIterations.Value}]";
                 }
+                if (edge.StartsNewRound)
+                {
+                    edgeLabel += " [new round]";
+                }
                 if (edge.CrossesSubflowExit && !string.IsNullOrWhiteSpace(edge.SourceSubflowExit))
                 {
                     edgeLabel += $" [exit:{edge.SourceSubflowExit}]";
@@ -352,6 +412,7 @@ public sealed class CompiledWorkflowGraph
             WorkflowStepKind.Verify => $"verify/{step.VerifyMode}",
             WorkflowStepKind.Deliver => $"deliver/{step.DeliverMode}",
             WorkflowStepKind.Publish => $"publish/{step.PublishMode}",
+            WorkflowStepKind.Parallel => $"parallel/{step.JoinMode}({string.Join(",", step.ParallelBranches.Select(b => b.BranchId))})",
             _ => step.Kind.ToString().ToLowerInvariant()
         };
 
@@ -487,6 +548,17 @@ public sealed class CompiledWorkflowStep
     public int? MaxIterations { get; set; }
     public string? OnMaxIterations { get; set; }
 
+    // Checkpoints, diff injection & host resource lock
+    public WorkflowCheckpointMode Checkpoint { get; set; } = WorkflowCheckpointMode.None;
+    public string? CheckpointLabel { get; set; }
+    public WorkflowDiffMode IncludeDiff { get; set; } = WorkflowDiffMode.None;
+    public int DiffMaxBytes { get; set; } = WorkflowLimits.DefaultDiffMaxBytes;
+    public string? ResourceLock { get; set; }
+
+    // Parallel fan-out properties
+    public WorkflowParallelJoinMode JoinMode { get; set; } = WorkflowParallelJoinMode.All;
+    public List<CompiledWorkflowParallelBranch> ParallelBranches { get; set; } = [];
+
     // Agent properties
     public WorkflowWorkspaceMode Workspace { get; set; } = WorkflowWorkspaceMode.Inherit;
     public WorkflowSessionMode Session { get; set; } = WorkflowSessionMode.Reuse;
@@ -495,6 +567,9 @@ public sealed class CompiledWorkflowStep
     public string? Model { get; set; }
     public string? Prompt { get; set; }
     public List<string> SkillRefs { get; set; } = [];
+    public List<string> DefaultSkillRefs { get; set; } = [];
+    public List<string> DynamicSkillRefTemplates { get; set; } = [];
+    public List<string> DefaultDynamicSkillRefTemplates { get; set; } = [];
     public CompiledWorkflowKnowledgeConfig? Knowledge { get; set; }
     public WorkflowEvidenceKind EvidenceKind { get; set; } = WorkflowEvidenceKind.None;
     public WorkflowGovernanceBridge GovernanceBridge { get; set; } = WorkflowGovernanceBridge.None;
@@ -560,10 +635,97 @@ public sealed class CompiledWorkflowSkill
     public string Content { get; set; } = string.Empty;
 }
 
+public sealed class CompiledWorkflowContextPrefix
+{
+    public List<string> Files { get; set; } = [];
+    public int MaxBytes { get; set; } = WorkflowLimits.DefaultContextPrefixMaxBytes;
+    public bool IncludeMissingHint { get; set; } = true;
+}
+
+public sealed class CompiledWorkflowBudgets
+{
+    public string? MaxTotalTokensTemplate { get; set; }
+    public string? MaxEstimatedCostUsdTemplate { get; set; }
+    public long? MaxTotalTokens { get; set; }
+    public decimal? MaxEstimatedCostUsd { get; set; }
+    public string? OnBudgetExceeded { get; set; }
+}
+
+public sealed class CompiledWorkflowParallelBranch
+{
+    public string BranchId { get; set; } = string.Empty;
+    public string CompiledBranchId { get; set; } = string.Empty;
+    public string ParentStepId { get; set; } = string.Empty;
+    public string? Title { get; set; }
+    public string? Description { get; set; }
+    public string? When { get; set; }
+    public string SourceWorkflowId { get; set; } = string.Empty;
+    public string? SubflowInstanceId { get; set; }
+    public string? SubflowDomainId { get; set; }
+    public List<string> SubflowStack { get; set; } = [];
+    public WorkflowWorkspaceMode Workspace { get; set; } = WorkflowWorkspaceMode.ReadOnly;
+    public WorkflowSessionMode Session { get; set; } = WorkflowSessionMode.Fresh;
+    public WorkflowSessionLocalFallback SessionLocalFallback { get; set; } = WorkflowSessionLocalFallback.Subagent;
+    public string? Adapter { get; set; }
+    public string? Model { get; set; }
+    public string? Prompt { get; set; }
+    public List<string> SkillRefs { get; set; } = [];
+    public List<string> DefaultSkillRefs { get; set; } = [];
+    public List<string> DynamicSkillRefTemplates { get; set; } = [];
+    public List<string> DefaultDynamicSkillRefTemplates { get; set; } = [];
+    public CompiledWorkflowKnowledgeConfig? Knowledge { get; set; }
+    public WorkflowEvidenceKind EvidenceKind { get; set; } = WorkflowEvidenceKind.None;
+    public WorkflowGovernanceBridge GovernanceBridge { get; set; } = WorkflowGovernanceBridge.None;
+    public string? GovernanceBridgeEnabled { get; set; }
+    public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
+    public CompiledWorkflowExitConditions? ExitConditions { get; set; }
+    public WorkflowDiffMode IncludeDiff { get; set; } = WorkflowDiffMode.None;
+    public int DiffMaxBytes { get; set; } = WorkflowLimits.DefaultDiffMaxBytes;
+
+    public CompiledWorkflowStep ToSyntheticAgentStep(string? parentNextStepId = null)
+    {
+        return new CompiledWorkflowStep
+        {
+            Id = CompiledBranchId,
+            LocalStepId = BranchId,
+            Title = Title ?? BranchId,
+            Description = Description,
+            Kind = WorkflowStepKind.Agent,
+            When = When,
+            SourceWorkflowId = SourceWorkflowId,
+            SubflowInstanceId = SubflowInstanceId,
+            SubflowDomainId = SubflowDomainId,
+            SubflowStack = [.. SubflowStack],
+            Workspace = Workspace,
+            Session = Session,
+            SessionLocalFallback = SessionLocalFallback,
+            Adapter = Adapter,
+            Model = Model,
+            Prompt = Prompt,
+            SkillRefs = [.. SkillRefs],
+            DefaultSkillRefs = [.. DefaultSkillRefs],
+            DynamicSkillRefTemplates = [.. DynamicSkillRefTemplates],
+            DefaultDynamicSkillRefTemplates = [.. DefaultDynamicSkillRefTemplates],
+            Knowledge = Knowledge,
+            EvidenceKind = EvidenceKind,
+            GovernanceBridge = GovernanceBridge,
+            GovernanceBridgeEnabled = GovernanceBridgeEnabled,
+            Outputs = [.. Outputs],
+            ExitConditions = ExitConditions,
+            IncludeDiff = IncludeDiff,
+            DiffMaxBytes = DiffMaxBytes,
+            Next = parentNextStepId
+        };
+    }
+}
+
 public sealed class CompiledWorkflowKnowledgeConfig
 {
     public bool Enabled { get; set; }
     public string SourceKind { get; set; } = "lesson";
+    public string? Category { get; set; }
+    public string Scope { get; set; } = "repo";
+    public string Mode { get; set; } = "search";
     public int MaxItems { get; set; } = WorkflowLimits.DefaultKnowledgeMaxItems;
     public int MaxBytes { get; set; } = WorkflowLimits.DefaultKnowledgeMaxBytes;
     public string? Query { get; set; }
@@ -577,6 +739,7 @@ public sealed class CompiledWorkflowCheckItem
     public string? PathScope { get; set; }
     public bool NonEmpty { get; set; } = true;
     public long? MinBytes { get; set; }
+    public long? MaxBytes { get; set; }
     public string? ContainsRegex { get; set; }
     public string? NotContainsRegex { get; set; }
     public string? VerdictField { get; set; }
@@ -584,7 +747,10 @@ public sealed class CompiledWorkflowCheckItem
     public List<string> FailValues { get; set; } = [];
     public int? MaxBlockingFindings { get; set; }
     public string? AgainstStepId { get; set; }
+    public List<string> StepIds { get; set; } = [];
+    public bool RequireDistinctReviewers { get; set; } = true;
     public bool RequireCandidateMatch { get; set; } = true;
+    public string? RequireCandidateMatchMode { get; set; }
     public string? VerifyPreset { get; set; }
     public string? Expression { get; set; }
 }
@@ -607,6 +773,7 @@ public sealed class CompiledWorkflowEdge
     public bool IsBoundedLoopEdge { get; set; }
     public bool CrossesSubflowExit { get; set; }
     public string? SourceSubflowExit { get; set; }
+    public bool StartsNewRound { get; set; }
 }
 
 public sealed record WorkflowGraphPreview(
@@ -625,7 +792,9 @@ public sealed record WorkflowGraphPreview(
     int NodeCount = 0,
     int EdgeCount = 0,
     int SubflowDomainCount = 0,
-    int LoopBoundaryCount = 0);
+    int LoopBoundaryCount = 0,
+    CompiledWorkflowBudgets? Budgets = null,
+    CompiledWorkflowContextPrefix? ContextPrefix = null);
 
 public sealed record WorkflowGraphPreviewNode(
     string Id,
@@ -649,7 +818,12 @@ public sealed record WorkflowGraphPreviewNode(
     int InDegree = 0,
     int OutDegree = 0,
     WorkflowPublishMode? PublishMode = null,
-    string? When = null);
+    string? When = null,
+    WorkflowParallelJoinMode? JoinMode = null,
+    IReadOnlyList<string>? ParallelBranchIds = null,
+    WorkflowCheckpointMode? Checkpoint = null,
+    WorkflowDiffMode? IncludeDiff = null,
+    string? ResourceLock = null);
 
 public sealed record WorkflowGraphPreviewEdge(
     string FromStepId,
@@ -662,7 +836,8 @@ public sealed record WorkflowGraphPreviewEdge(
     bool CrossesSubflowExit,
     string? SourceSubflowExit = null,
     bool IsTerminalTarget = false,
-    int? MaxIterations = null);
+    int? MaxIterations = null,
+    bool StartsNewRound = false);
 
 public sealed record WorkflowGraphLoopBoundary(
     string StepId,

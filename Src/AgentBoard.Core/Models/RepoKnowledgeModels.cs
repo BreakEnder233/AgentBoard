@@ -44,6 +44,11 @@ public sealed class KnowledgeSearchResult
     public List<KnowledgeSearchHit> Hits { get; set; } = [];
 }
 
+public sealed record RecordRepoLessonsBatchResult(
+    IReadOnlyList<RepoLesson> Lessons,
+    int InsertedCount,
+    int UpdatedCount);
+
 public sealed record KnowledgeReindexResult(
     int TasksIndexed,
     int LessonsIndexed,

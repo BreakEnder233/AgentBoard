@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBoard.Workflow.Dsl;
 using AgentBoard.Workflow.Storage;
 
@@ -39,6 +40,21 @@ public sealed record WorkflowModelUsageSummary(
     long CachedTokens,
     decimal EstimatedCostUsd);
 
+public sealed record WorkflowRoundAnalytics(
+    int RoundIndex,
+    int StepExecutionCount,
+    double? DurationSeconds,
+    long InputTokens,
+    long OutputTokens,
+    long CachedTokens,
+    decimal EstimatedCostUsd,
+    double? CacheHitRate,
+    IReadOnlyDictionary<string, double> Metrics,
+    IReadOnlyDictionary<string, double> MetricDeltas,
+    IReadOnlyDictionary<string, double?> MetricGainPerMillionTokens,
+    string? StartCheckpointId = null,
+    string? EndCheckpointId = null);
+
 public sealed record WorkflowAnalyticsResult(
     string? WorkflowIdFilter,
     int TotalRuns,
@@ -55,24 +71,38 @@ public sealed record WorkflowAnalyticsResult(
     long TotalCachedTokens,
     decimal TotalEstimatedCostUsd,
     IReadOnlyList<WorkflowStepAnalytics> Steps,
-    IReadOnlyList<WorkflowModelUsageSummary> ModelUsage);
+    IReadOnlyList<WorkflowModelUsageSummary> ModelUsage,
+    IReadOnlyList<WorkflowRoundAnalytics>? Rounds = null);
 
 /// <summary>
 /// 多运行聚合分析器（analytics）：
-/// 按步骤统计通过率、平均尝试次数、循环触发率、升级率、均耗时与分模型 Token/成本汇总。
+/// 按步骤统计通过率、平均尝试次数、循环触发率、升级率、均耗时、分模型 Token/成本汇总与分轮次 KPI/缓存命中率分析。
 /// </summary>
 public static class WorkflowAnalyticsAggregator
 {
     public static WorkflowAnalyticsResult Aggregate(
         IReadOnlyList<WorkflowRunAnalyticsInput> runs,
-        string? workflowIdFilter = null)
+        string? workflowIdFilter = null,
+        string? runIdFilter = null,
+        bool includeRounds = false)
     {
         ArgumentNullException.ThrowIfNull(runs);
 
         string? normalizedFilter = string.IsNullOrWhiteSpace(workflowIdFilter) ? null : workflowIdFilter.Trim();
-        List<WorkflowRunAnalyticsInput> filtered = normalizedFilter is null
-            ? [.. runs]
-            : runs.Where(r => MatchesWorkflowFilter(r.Run.WorkflowId, normalizedFilter)).ToList();
+        string? normalizedRunId = string.IsNullOrWhiteSpace(runIdFilter) ? null : runIdFilter.Trim();
+        bool shouldIncludeRounds = includeRounds || normalizedRunId is not null;
+
+        IEnumerable<WorkflowRunAnalyticsInput> query = runs;
+        if (normalizedFilter is not null)
+        {
+            query = query.Where(r => MatchesWorkflowFilter(r.Run.WorkflowId, normalizedFilter));
+        }
+        if (normalizedRunId is not null)
+        {
+            query = query.Where(r => string.Equals(r.Run.RunId, normalizedRunId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        List<WorkflowRunAnalyticsInput> filtered = query.ToList();
 
         int totalRuns = filtered.Count;
         int completedRuns = filtered.Count(r => r.Run.Status == WorkflowRunStatus.Completed);
@@ -243,6 +273,10 @@ public static class WorkflowAnalyticsAggregator
                 Math.Round(m.EstimatedCostUsd, 6)))
             .ToList();
 
+        IReadOnlyList<WorkflowRoundAnalytics>? rounds = shouldIncludeRounds
+            ? AggregateRounds(filtered)
+            : null;
+
         return new WorkflowAnalyticsResult(
             normalizedFilter,
             totalRuns,
@@ -259,7 +293,181 @@ public static class WorkflowAnalyticsAggregator
             totalCachedTokens,
             Math.Round(totalCostUsd, 6),
             stepAnalytics,
-            modelUsage);
+            modelUsage,
+            rounds);
+    }
+
+    private static IReadOnlyList<WorkflowRoundAnalytics> AggregateRounds(IReadOnlyList<WorkflowRunAnalyticsInput> runs)
+    {
+        SortedDictionary<int, List<WorkflowStepExecutionRecord>> byRound = new();
+        foreach (WorkflowRunAnalyticsInput item in runs)
+        {
+            foreach (WorkflowStepExecutionRecord exec in item.Executions.OrderBy(e => e.Sequence))
+            {
+                int roundIdx = Math.Max(1, exec.RoundIndex);
+                if (!byRound.TryGetValue(roundIdx, out List<WorkflowStepExecutionRecord>? list))
+                {
+                    list = [];
+                    byRound[roundIdx] = list;
+                }
+
+                list.Add(exec);
+            }
+        }
+
+        if (byRound.Count == 0)
+        {
+            return [];
+        }
+
+        List<WorkflowRoundAnalytics> results = new(byRound.Count);
+        Dictionary<string, double> previousMetrics = new(StringComparer.Ordinal);
+
+        foreach ((int roundIdx, List<WorkflowStepExecutionRecord> execs) in byRound)
+        {
+            long inputTokens = 0;
+            long outputTokens = 0;
+            long cachedTokens = 0;
+            decimal costUsd = 0m;
+            double totalDuration = 0d;
+            bool hasDuration = false;
+            string? startCp = null;
+            string? endCp = null;
+            Dictionary<string, double> roundMetrics = new(StringComparer.Ordinal);
+
+            foreach (WorkflowStepExecutionRecord exec in execs)
+            {
+                inputTokens += Math.Max(0L, exec.InputTokens);
+                outputTokens += Math.Max(0L, exec.OutputTokens);
+                cachedTokens += Math.Max(0L, exec.CachedTokens);
+                costUsd += Math.Max(0m, exec.EstimatedCostUsd);
+
+                if (exec.EndedAtUtc.HasValue)
+                {
+                    totalDuration += Math.Max(0d, (exec.EndedAtUtc.Value - exec.StartedAtUtc).TotalSeconds);
+                    hasDuration = true;
+                }
+
+                if (startCp is null && !string.IsNullOrWhiteSpace(exec.BeforeCheckpointId))
+                {
+                    startCp = exec.BeforeCheckpointId.Trim();
+                }
+
+                if (!string.IsNullOrWhiteSpace(exec.AfterCheckpointId))
+                {
+                    endCp = exec.AfterCheckpointId.Trim();
+                }
+
+                ExtractNumericMetrics(exec.MetricsJson, roundMetrics);
+            }
+
+            double? cacheHitRate = ComputeSafeCacheHitRate(inputTokens, cachedTokens);
+
+            Dictionary<string, double> metricDeltas = new(StringComparer.Ordinal);
+            Dictionary<string, double?> metricGainPerMillionTokens = new(StringComparer.Ordinal);
+            long roundTotalTokens = inputTokens + outputTokens;
+
+            foreach ((string key, double currentVal) in roundMetrics)
+            {
+                if (previousMetrics.TryGetValue(key, out double prevVal))
+                {
+                    double delta = currentVal - prevVal;
+                    if (double.IsFinite(delta))
+                    {
+                        metricDeltas[key] = Math.Round(delta, 6);
+                        if (roundTotalTokens > 0)
+                        {
+                            double gain = delta / (roundTotalTokens / 1_000_000d);
+                            metricGainPerMillionTokens[key] = double.IsFinite(gain) ? Math.Round(gain, 4) : null;
+                        }
+                        else
+                        {
+                            metricGainPerMillionTokens[key] = null;
+                        }
+                    }
+                }
+
+                previousMetrics[key] = currentVal;
+            }
+
+            results.Add(new WorkflowRoundAnalytics(
+                RoundIndex: roundIdx,
+                StepExecutionCount: execs.Count,
+                DurationSeconds: hasDuration ? Math.Round(totalDuration, 2) : null,
+                InputTokens: inputTokens,
+                OutputTokens: outputTokens,
+                CachedTokens: cachedTokens,
+                EstimatedCostUsd: Math.Round(costUsd, 6),
+                CacheHitRate: cacheHitRate,
+                Metrics: roundMetrics,
+                MetricDeltas: metricDeltas,
+                MetricGainPerMillionTokens: metricGainPerMillionTokens,
+                StartCheckpointId: startCp,
+                EndCheckpointId: endCp));
+        }
+
+        return results;
+    }
+
+    private static double? ComputeSafeCacheHitRate(long inputTokens, long cachedTokens)
+    {
+        if (inputTokens <= 0 && cachedTokens <= 0)
+        {
+            return null;
+        }
+
+        if (inputTokens <= 0)
+        {
+            // Historical edge case where only cachedTokens was recorded
+            return null;
+        }
+
+        long effectiveTotalInput = cachedTokens > inputTokens
+            ? inputTokens + cachedTokens
+            : inputTokens;
+        if (effectiveTotalInput <= 0)
+        {
+            return null;
+        }
+
+        double ratio = (double)cachedTokens / effectiveTotalInput;
+        if (!double.IsFinite(ratio))
+        {
+            return null;
+        }
+
+        return Math.Round(Math.Clamp(ratio, 0d, 1d), 4);
+    }
+
+    private static void ExtractNumericMetrics(string? metricsJson, Dictionary<string, double> target)
+    {
+        if (string.IsNullOrWhiteSpace(metricsJson))
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(metricsJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Number
+                    && prop.Value.TryGetDouble(out double num)
+                    && double.IsFinite(num))
+                {
+                    target[prop.Name] = num;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore malformed metrics JSON
+        }
     }
 
     public static bool MatchesWorkflowFilter(string? runWorkflowId, string filter)

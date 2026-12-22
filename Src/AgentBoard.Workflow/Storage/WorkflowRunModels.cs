@@ -33,6 +33,27 @@ public enum WorkflowStepExecutionStatus
     Cancelled = 8
 }
 
+public sealed class WorkflowActiveParallelBranch
+{
+    public string BranchId { get; set; } = string.Empty;
+    public string CompiledBranchId { get; set; } = string.Empty;
+    public string ExecutionId { get; set; } = string.Empty;
+    public string StepToken { get; set; } = string.Empty;
+    public WorkflowStepExecutionStatus Status { get; set; } = WorkflowStepExecutionStatus.Running;
+    public string? SessionId { get; set; }
+    public string? AdapterName { get; set; }
+    public string? Model { get; set; }
+    public string? Verdict { get; set; }
+    public string? Error { get; set; }
+    public DateTimeOffset StartedAtUtc { get; set; }
+    public DateTimeOffset? EndedAtUtc { get; set; }
+
+    public bool IsTerminal => Status is WorkflowStepExecutionStatus.Completed
+        or WorkflowStepExecutionStatus.Failed
+        or WorkflowStepExecutionStatus.Skipped
+        or WorkflowStepExecutionStatus.Cancelled;
+}
+
 public sealed class WorkflowRunRecord
 {
     public string RunId { get; set; } = string.Empty;
@@ -54,6 +75,15 @@ public sealed class WorkflowRunRecord
     public Dictionary<string, int> StepGlobalAttempts { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> LoopDomainIterations { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, WorkflowStepOutput> StepOutputs { get; set; } = new(StringComparer.Ordinal);
+    public List<WorkflowActiveParallelBranch> ActiveParallelBranches { get; set; } = [];
+    public long TotalInputTokens { get; set; }
+    public long TotalOutputTokens { get; set; }
+    public long TotalCachedTokens { get; set; }
+    public decimal TotalEstimatedCostUsd { get; set; }
+    public bool BudgetExceededTriggered { get; set; }
+    public int CurrentRound { get; set; } = 1;
+    public string? RoundStartCheckpointId { get; set; }
+    public string? LastCheckpointId { get; set; }
     public string? StorageDirPath { get; set; }
     public string? SessionId { get; set; }
     public string? AdapterName { get; set; }
@@ -79,6 +109,9 @@ public sealed class WorkflowStepExecutionRecord
     public WorkflowStepKind StepKind { get; set; }
     public string? SubflowInstanceId { get; set; }
     public string? SubflowDomainId { get; set; }
+    public string? ParentExecutionId { get; set; }
+    public string? ParallelBranchId { get; set; }
+    public int RoundIndex { get; set; } = 1;
     public int GlobalAttempt { get; set; }
     public int LoopIteration { get; set; }
     public string StepToken { get; set; } = string.Empty;
@@ -92,6 +125,9 @@ public sealed class WorkflowStepExecutionRecord
     public string? NextStepId { get; set; }
     public string? TransitionEdgeKind { get; set; }
     public WorkflowStepOutput? Output { get; set; }
+    public string? MetricsJson { get; set; }
+    public string? BeforeCheckpointId { get; set; }
+    public string? AfterCheckpointId { get; set; }
     public string? Error { get; set; }
     public long InputTokens { get; set; }
     public long OutputTokens { get; set; }

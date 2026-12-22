@@ -11,6 +11,10 @@ public sealed class WorkflowScriptedOutcome
     public string? Verdict { get; init; }
     public string? Summary { get; init; }
     public string? Error { get; init; }
+    public long InputTokensDelta { get; init; }
+    public long OutputTokensDelta { get; init; }
+    public long CachedTokensDelta { get; init; }
+    public decimal EstimatedCostUsdDelta { get; init; }
 }
 
 public sealed record WorkflowSimulatedRouting(
@@ -54,6 +58,7 @@ public sealed class WorkflowSimulationRequest
     public IReadOnlyDictionary<string, IReadOnlyList<WorkflowScriptedOutcome>>? ScriptedOutcomes { get; init; }
     public Func<CompiledWorkflowStep, string?, string?, WorkflowSimulatedRouting>? StepRoutingResolver { get; init; }
     public IReadOnlyList<WorkflowDiagnostic>? AdditionalGovernancePrecheck { get; init; }
+    public IWorkflowSkillResolver? SkillResolver { get; init; }
 }
 
 public sealed record WorkflowSimulationResult(
@@ -69,7 +74,9 @@ public sealed record WorkflowSimulationResult(
     IReadOnlyList<WorkflowSimulationStep> Steps,
     IReadOnlyList<WorkflowSimulatedRouting> ResolvedRouting,
     IReadOnlyList<WorkflowDiagnostic> GovernancePrecheck,
-    IReadOnlyList<WorkflowDiagnostic> Diagnostics);
+    IReadOnlyList<WorkflowDiagnostic> Diagnostics,
+    bool BudgetExceededTriggered = false,
+    int FinalRound = 1);
 
 /// <summary>
 /// 基于纯 WorkflowRuntimeEngine 的无副作用工作流干跑演练器（simulate）：
@@ -113,14 +120,28 @@ public static class WorkflowSimulator
             precheck.AddRange(request.AdditionalGovernancePrecheck);
         }
 
-        Dictionary<string, string> rootInputs = WorkflowPromptComposer.ResolveRootInputs(graph, request.Inputs);
+        WorkflowRuntimeEngine engine = new();
+        DateTimeOffset syntheticClock = DateTimeOffset.UtcNow;
+        WorkflowStartResult startResult = engine.StartRun(graph, new WorkflowStartOptions
+        {
+            CarrierKind = request.CarrierKind,
+            Inputs = request.Inputs,
+            NowUtc = syntheticClock,
+            SkillResolver = request.SkillResolver
+        });
+
+        CompiledWorkflowGraph effectiveGraph = startResult.Succeeded && startResult.Run is not null
+            ? WorkflowRuntimeEngine.DeserializeCompiledGraph(startResult.Run)
+            : graph;
+
+        Dictionary<string, string> rootInputs = WorkflowPromptComposer.ResolveRootInputs(effectiveGraph, request.Inputs);
         List<WorkflowSimulatedRouting> resolvedRouting = [];
-        foreach (CompiledWorkflowStep s in graph.Steps)
+        foreach (CompiledWorkflowStep s in effectiveGraph.Steps)
         {
             if (s.Kind is WorkflowStepKind.Agent or WorkflowStepKind.Decision)
             {
                 (string? renderedAdapter, string? renderedModel) =
-                    WorkflowPromptComposer.RenderStepRoutingFromInputs(graph, s, rootInputs);
+                    WorkflowPromptComposer.RenderStepRoutingFromInputs(effectiveGraph, s, rootInputs);
                 WorkflowSimulatedRouting routing = request.StepRoutingResolver is not null
                     ? request.StepRoutingResolver(s, renderedAdapter, renderedModel)
                     : new WorkflowSimulatedRouting(
@@ -131,16 +152,25 @@ public static class WorkflowSimulator
                         [.. s.SkillRefs]);
                 resolvedRouting.Add(routing);
             }
+            else if (s.Kind == WorkflowStepKind.Parallel)
+            {
+                foreach (CompiledWorkflowParallelBranch branch in s.ParallelBranches)
+                {
+                    CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(s.Next);
+                    (string? renderedAdapter, string? renderedModel) =
+                        WorkflowPromptComposer.RenderStepRoutingFromInputs(effectiveGraph, synthetic, rootInputs);
+                    WorkflowSimulatedRouting routing = request.StepRoutingResolver is not null
+                        ? request.StepRoutingResolver(synthetic, renderedAdapter, renderedModel)
+                        : new WorkflowSimulatedRouting(
+                            branch.CompiledBranchId,
+                            WorkflowStepKind.Agent,
+                            renderedAdapter,
+                            renderedModel,
+                            [.. branch.SkillRefs]);
+                    resolvedRouting.Add(routing);
+                }
+            }
         }
-
-        WorkflowRuntimeEngine engine = new();
-        DateTimeOffset syntheticClock = DateTimeOffset.UtcNow;
-        WorkflowStartResult startResult = engine.StartRun(graph, new WorkflowStartOptions
-        {
-            CarrierKind = request.CarrierKind,
-            Inputs = request.Inputs,
-            NowUtc = syntheticClock
-        });
 
         if (!startResult.Succeeded || startResult.Run is null || startResult.InitialExecution is null)
         {
@@ -160,16 +190,19 @@ public static class WorkflowSimulator
                 Diagnostics: startResult.Diagnostics);
         }
 
+        graph = effectiveGraph;
         Dictionary<string, WorkflowSimulatedRouting> routingByStep = resolvedRouting
             .ToDictionary(r => r.StepId, StringComparer.Ordinal);
         WorkflowRunRecord run = startResult.Run;
         WorkflowStepExecutionRecord? currentExec = startResult.InitialExecution;
+        IReadOnlyList<WorkflowStepExecutionRecord>? currentBranchExecs = startResult.BranchExecutions;
 
         List<WorkflowSimulationStep> simulatedSteps = [];
         List<WorkflowSimulationLoopTrigger> loopTriggers = [];
         List<WorkflowDiagnostic> diagnostics = [.. startResult.Diagnostics];
         Dictionary<string, int> stepVisitCount = new(StringComparer.Ordinal);
         bool maxTotalTriggered = false;
+        bool budgetTriggered = false;
 
         int safetyGuard = Math.Max(graph.MaxTotalSteps + 10, 64);
         int iterations = 0;
@@ -186,6 +219,132 @@ public static class WorkflowSimulator
 
             syntheticClock = syntheticClock.AddSeconds(1);
             CompiledWorkflowStep step = graph.GetStepRequired(run.CurrentStepId);
+
+            if (step.Kind == WorkflowStepKind.Parallel && currentBranchExecs is { Count: > 0 })
+            {
+                WorkflowStepExecutionRecord parentExec = currentExec;
+                List<WorkflowStepExecutionRecord> branchList = [.. currentBranchExecs];
+                WorkflowStepExecutionRecord? joinedNextExec = null;
+                IReadOnlyList<WorkflowStepExecutionRecord>? joinedNextBranches = null;
+                bool failedParallel = false;
+
+                foreach (WorkflowStepExecutionRecord bExec in branchList)
+                {
+                    WorkflowActiveParallelBranch? activeState = run.ActiveParallelBranches
+                        .FirstOrDefault(b => string.Equals(b.ExecutionId, bExec.ExecutionId, StringComparison.Ordinal));
+                    if (activeState is null || activeState.IsTerminal)
+                    {
+                        continue;
+                    }
+
+                    CompiledWorkflowParallelBranch? branchDef = graph.FindBranch(bExec.StepId);
+                    CompiledWorkflowStep syntheticStep = branchDef?.ToSyntheticAgentStep(step.Next)
+                        ?? new CompiledWorkflowStep { Id = bExec.StepId, LocalStepId = activeState.BranchId, Kind = WorkflowStepKind.Agent };
+                    routingByStep.TryGetValue(bExec.StepId, out WorkflowSimulatedRouting? branchRouting);
+
+                    int bVisitIdx = stepVisitCount.TryGetValue(bExec.StepId, out int bPrev) ? bPrev : 0;
+                    stepVisitCount[bExec.StepId] = bVisitIdx + 1;
+                    WorkflowScriptedOutcome? bScripted = ResolveScriptedOutcome(request.ScriptedOutcomes, syntheticStep, bVisitIdx);
+
+                    WorkflowAdvanceRequest bReq = new()
+                    {
+                        StepToken = activeState.StepToken,
+                        ExpectedStepId = bExec.StepId,
+                        Succeeded = bScripted?.Succeeded ?? true,
+                        Verdict = bScripted?.Verdict ?? ((bScripted?.Succeeded ?? true) ? "pass" : "fail"),
+                        Summary = bScripted?.Summary ?? $"[simulate] {bExec.StepId}",
+                        Error = bScripted?.Error,
+                        AdapterName = branchRouting?.Adapter,
+                        Model = branchRouting?.Model,
+                        NowUtc = syntheticClock,
+                        InputTokensDelta = bScripted?.InputTokensDelta ?? 0,
+                        OutputTokensDelta = bScripted?.OutputTokensDelta ?? 0,
+                        CachedTokensDelta = bScripted?.CachedTokensDelta ?? 0,
+                        EstimatedCostUsdDelta = bScripted?.EstimatedCostUsdDelta ?? 0m
+                    };
+
+                    WorkflowAdvanceResult bAdv = engine.Advance(run, bExec, graph, bReq, parentExec, branchList);
+                    if (!bAdv.Succeeded)
+                    {
+                        if (bAdv.Error is not null)
+                        {
+                            diagnostics.Add(bAdv.Error);
+                        }
+                        failedParallel = true;
+                        break;
+                    }
+
+                    simulatedSteps.Add(new WorkflowSimulationStep(
+                        bExec.Sequence,
+                        bExec.StepId,
+                        bExec.StepKind,
+                        bExec.GlobalAttempt,
+                        bExec.LoopIteration,
+                        bExec.Status,
+                        bExec.Verdict,
+                        BranchName: activeState.BranchId,
+                        bExec.TransitionEdgeKind,
+                        bExec.NextStepId,
+                        LoopLimitTriggered: false,
+                        MaxTotalStepsTriggered: bAdv.MaxTotalStepsTriggered,
+                        Adapter: branchRouting?.Adapter ?? bExec.AdapterName,
+                        Model: branchRouting?.Model ?? bExec.Model,
+                        SkillsUsed: branchDef is not null ? [.. branchDef.SkillRefs] : [],
+                        WhenEvaluatedTo: !string.IsNullOrWhiteSpace(branchDef?.When) ? true : null,
+                        Summary: bExec.Output?.Summary));
+
+                    if (bAdv.CancelledBranchExecutions is { Count: > 0 })
+                    {
+                        foreach (WorkflowStepExecutionRecord cancelled in bAdv.CancelledBranchExecutions)
+                        {
+                            simulatedSteps.Add(new WorkflowSimulationStep(
+                                cancelled.Sequence,
+                                cancelled.StepId,
+                                cancelled.StepKind,
+                                cancelled.GlobalAttempt,
+                                cancelled.LoopIteration,
+                                cancelled.Status,
+                                cancelled.Verdict,
+                                BranchName: null,
+                                cancelled.TransitionEdgeKind,
+                                cancelled.NextStepId,
+                                LoopLimitTriggered: false,
+                                MaxTotalStepsTriggered: false,
+                                Adapter: cancelled.AdapterName,
+                                Model: cancelled.Model,
+                                SkillsUsed: [],
+                                WhenEvaluatedTo: null,
+                                Summary: cancelled.Error));
+                        }
+                    }
+
+                    if (bAdv.MaxTotalStepsTriggered)
+                    {
+                        maxTotalTriggered = true;
+                    }
+                    if (bAdv.BudgetExceededTriggered)
+                    {
+                        budgetTriggered = true;
+                    }
+
+                    if (!bAdv.ParallelJoinPending)
+                    {
+                        joinedNextExec = bAdv.NextExecution;
+                        joinedNextBranches = bAdv.NextBranchExecutions;
+                        break;
+                    }
+                }
+
+                if (failedParallel)
+                {
+                    break;
+                }
+
+                currentExec = joinedNextExec;
+                currentBranchExecs = joinedNextBranches;
+                continue;
+            }
+
             routingByStep.TryGetValue(step.Id, out WorkflowSimulatedRouting? stepRouting);
 
             // Evaluate `when` condition for agent & approval steps
@@ -235,6 +394,7 @@ public static class WorkflowSimulator
                     }
 
                     currentExec = skipAdv.NextExecution;
+                    currentBranchExecs = skipAdv.NextBranchExecutions;
                     continue;
                 }
             }
@@ -291,8 +451,13 @@ public static class WorkflowSimulator
             {
                 maxTotalTriggered = true;
             }
+            if (adv.BudgetExceededTriggered)
+            {
+                budgetTriggered = true;
+            }
 
             currentExec = adv.NextExecution;
+            currentBranchExecs = adv.NextBranchExecutions;
         }
 
         bool succeeded = run.IsTerminal && !diagnostics.Any(d => !d.IsWarning);
@@ -309,7 +474,9 @@ public static class WorkflowSimulator
             Steps: simulatedSteps,
             ResolvedRouting: resolvedRouting,
             GovernancePrecheck: precheck,
-            Diagnostics: diagnostics);
+            Diagnostics: diagnostics,
+            BudgetExceededTriggered: budgetTriggered,
+            FinalRound: Math.Max(1, run.CurrentRound));
     }
 
     private static WorkflowScriptedOutcome? ResolveScriptedOutcome(
@@ -428,7 +595,11 @@ public static class WorkflowSimulator
             Error = scripted?.Error,
             AdapterName = routing?.Adapter,
             Model = routing?.Model,
-            NowUtc = nowUtc
+            NowUtc = nowUtc,
+            InputTokensDelta = scripted?.InputTokensDelta ?? 0,
+            OutputTokensDelta = scripted?.OutputTokensDelta ?? 0,
+            CachedTokensDelta = scripted?.CachedTokensDelta ?? 0,
+            EstimatedCostUsdDelta = scripted?.EstimatedCostUsdDelta ?? 0m
         };
     }
 }

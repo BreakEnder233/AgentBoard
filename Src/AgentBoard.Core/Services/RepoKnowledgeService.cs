@@ -118,34 +118,269 @@ public sealed class RepoKnowledgeService
         return lesson;
     }
 
-    public IReadOnlyList<RepoLesson> ListLessons(string? category = null, int limit = 50)
+    public const int MaxBatchLessonCount = 20;
+
+    public RecordRepoLessonsBatchResult RecordLessonsBatch(IReadOnlyList<RecordRepoLessonRequest> requests)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count == 0)
+        {
+            return new RecordRepoLessonsBatchResult([], 0, 0);
+        }
+
+        if (requests.Count > MaxBatchLessonCount)
+        {
+            throw new ArgumentException($"单次批量写入教训数量（{requests.Count}）超过上限 {MaxBatchLessonCount}。", nameof(requests));
+        }
+
+        List<(string Category, string Title, string Content, long? SourceTaskId, List<string> Tags, string? CreatedBy)> normalized = new(requests.Count);
+        HashSet<long> checkedTaskIds = [];
+        for (int i = 0; i < requests.Count; i++)
+        {
+            RecordRepoLessonRequest req = requests[i]
+                ?? throw new ArgumentException($"第 {i} 条教训请求不能为空。", nameof(requests));
+            if (string.IsNullOrWhiteSpace(req.Title))
+            {
+                throw new ArgumentException($"第 {i} 条教训标题（title）不能为空。", nameof(requests));
+            }
+
+            if (string.IsNullOrWhiteSpace(req.Content))
+            {
+                throw new ArgumentException($"第 {i} 条教训正文（content）不能为空。", nameof(requests));
+            }
+
+            if (req.SourceTaskId.HasValue && checkedTaskIds.Add(req.SourceTaskId.Value))
+            {
+                if (_taskRepository.GetTask(req.SourceTaskId.Value) is null)
+                {
+                    throw new KeyNotFoundException($"找不到关联工单 #{req.SourceTaskId.Value}。");
+                }
+            }
+
+            string category = string.IsNullOrWhiteSpace(req.Category) ? "general" : req.Category.Trim();
+            string title = req.Title.Trim();
+            string content = req.Content.Trim();
+            List<string> tags = (req.Tags ?? [])
+                .Select(t => t?.Trim() ?? string.Empty)
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            string? createdBy = string.IsNullOrWhiteSpace(req.CreatedBy) ? null : req.CreatedBy.Trim();
+            normalized.Add((category, title, content, req.SourceTaskId, tags, createdBy));
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        List<RepoLesson> resultLessons = new(normalized.Count);
+        int insertedCount = 0;
+        int updatedCount = 0;
+
+        _taskRepository.ExecuteInTransaction(() =>
+        {
+            _scope.ExecuteWithConnection((conn, tx) =>
+            {
+                foreach ((string category, string title, string content, long? sourceTaskId, List<string> tags, string? createdBy) in normalized)
+                {
+                    RepoLesson? existing = FindLessonByKey(conn, tx, category, title, sourceTaskId);
+                    if (existing is not null)
+                    {
+                        List<string> mergedTags = existing.Tags
+                            .Concat(tags)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+                        string? effectiveCreatedBy = createdBy ?? existing.CreatedBy;
+
+                        using SqliteCommand updateCmd = CreateCommand(conn, tx, """
+                            UPDATE RepoLessons
+                            SET Content = $content,
+                                TagsJson = $tagsJson,
+                                CreatedBy = $createdBy,
+                                UpdatedAtUtc = $updatedAtUtc
+                            WHERE Id = $id;
+                            """);
+                        updateCmd.Parameters.AddWithValue("$content", content);
+                        updateCmd.Parameters.AddWithValue("$tagsJson", mergedTags.Count > 0 ? JsonSerializer.Serialize(mergedTags, BoardJsonOptions.McpCompact) : DBNull.Value);
+                        updateCmd.Parameters.AddWithValue("$createdBy", (object?)effectiveCreatedBy ?? DBNull.Value);
+                        updateCmd.Parameters.AddWithValue("$updatedAtUtc", now.ToString("O"));
+                        updateCmd.Parameters.AddWithValue("$id", existing.Id);
+                        updateCmd.ExecuteNonQuery();
+
+                        RepoLesson updated = new()
+                        {
+                            Id = existing.Id,
+                            Category = existing.Category,
+                            Title = existing.Title,
+                            Content = content,
+                            SourceTaskId = existing.SourceTaskId,
+                            Tags = mergedTags,
+                            CreatedBy = effectiveCreatedBy,
+                            CreatedAtUtc = existing.CreatedAtUtc,
+                            UpdatedAtUtc = now
+                        };
+
+                        TryUpsertFtsRow(
+                            conn,
+                            tx,
+                            sourceKind: "lesson",
+                            sourceId: $"lesson:{updated.Id}",
+                            taskId: updated.SourceTaskId,
+                            title: updated.Title,
+                            body: $"[{updated.Category}] {updated.Content}",
+                            tags: string.Join(' ', updated.Tags));
+
+                        resultLessons.Add(updated);
+                        updatedCount++;
+                    }
+                    else
+                    {
+                        using SqliteCommand insertCmd = CreateCommand(conn, tx, """
+                            INSERT INTO RepoLessons (Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc)
+                            VALUES ($category, $title, $content, $sourceTaskId, $tagsJson, $createdBy, $createdAtUtc, $updatedAtUtc);
+                            SELECT last_insert_rowid();
+                            """);
+                        insertCmd.Parameters.AddWithValue("$category", category);
+                        insertCmd.Parameters.AddWithValue("$title", title);
+                        insertCmd.Parameters.AddWithValue("$content", content);
+                        insertCmd.Parameters.AddWithValue("$sourceTaskId", (object?)sourceTaskId ?? DBNull.Value);
+                        insertCmd.Parameters.AddWithValue("$tagsJson", tags.Count > 0 ? JsonSerializer.Serialize(tags, BoardJsonOptions.McpCompact) : DBNull.Value);
+                        insertCmd.Parameters.AddWithValue("$createdBy", (object?)createdBy ?? DBNull.Value);
+                        insertCmd.Parameters.AddWithValue("$createdAtUtc", now.ToString("O"));
+                        insertCmd.Parameters.AddWithValue("$updatedAtUtc", now.ToString("O"));
+                        long id = (long)(insertCmd.ExecuteScalar() ?? throw new InvalidOperationException("批量写入仓库教训失败。"));
+
+                        RepoLesson created = new()
+                        {
+                            Id = id,
+                            Category = category,
+                            Title = title,
+                            Content = content,
+                            SourceTaskId = sourceTaskId,
+                            Tags = tags,
+                            CreatedBy = createdBy,
+                            CreatedAtUtc = now,
+                            UpdatedAtUtc = now
+                        };
+
+                        TryUpsertFtsRow(
+                            conn,
+                            tx,
+                            sourceKind: "lesson",
+                            sourceId: $"lesson:{created.Id}",
+                            taskId: created.SourceTaskId,
+                            title: created.Title,
+                            body: $"[{created.Category}] {created.Content}",
+                            tags: string.Join(' ', created.Tags));
+
+                        resultLessons.Add(created);
+                        insertedCount++;
+                    }
+                }
+
+                return 0;
+            });
+        });
+
+        _notifier?.NotifyChanged("repo_knowledge_updated");
+        return new RecordRepoLessonsBatchResult(resultLessons, insertedCount, updatedCount);
+    }
+
+    private static RepoLesson? FindLessonByKey(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string category,
+        string title,
+        long? sourceTaskId)
+    {
+        using SqliteCommand cmd = CreateCommand(conn, tx, sourceTaskId.HasValue
+            ? """
+              SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
+              FROM RepoLessons
+              WHERE Category = $category COLLATE NOCASE
+                AND Title = $title COLLATE NOCASE
+                AND SourceTaskId = $sourceTaskId
+              ORDER BY Id ASC
+              LIMIT 1;
+              """
+            : """
+              SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
+              FROM RepoLessons
+              WHERE Category = $category COLLATE NOCASE
+                AND Title = $title COLLATE NOCASE
+                AND SourceTaskId IS NULL
+              ORDER BY Id ASC
+              LIMIT 1;
+              """);
+        cmd.Parameters.AddWithValue("$category", category);
+        cmd.Parameters.AddWithValue("$title", title);
+        if (sourceTaskId.HasValue)
+        {
+            cmd.Parameters.AddWithValue("$sourceTaskId", sourceTaskId.Value);
+        }
+
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        return reader.Read() ? ReadLesson(reader) : null;
+    }
+
+    public IReadOnlyList<RepoLesson> ListLessonsFiltered(
+        string? category = null,
+        long? sourceTaskId = null,
+        string scope = "repo",
+        int limit = 50,
+        bool ascending = false)
     {
         int clampedLimit = Math.Clamp(limit, 1, 500);
         string? trimmedCategory = string.IsNullOrWhiteSpace(category) ? null : category.Trim();
+        string normalizedScope = string.IsNullOrWhiteSpace(scope) ? "repo" : scope.Trim().ToLowerInvariant();
+        if (normalizedScope is not ("repo" or "task" or "task_first"))
+        {
+            throw new ArgumentException($"不支持的教训筛选范围 '{scope}'，允许值：repo, task, task_first。", nameof(scope));
+        }
+
+        if (normalizedScope == "task" && !sourceTaskId.HasValue)
+        {
+            return [];
+        }
+
+        string idDir = ascending ? "ASC" : "DESC";
 
         return _scope.ExecuteWithConnection((conn, tx) =>
         {
-            List<RepoLesson> list = [];
-            using SqliteCommand cmd = CreateCommand(conn, tx, trimmedCategory is null
-                ? """
-                  SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
-                  FROM RepoLessons
-                  ORDER BY Id DESC
-                  LIMIT $limit;
-                  """
-                : """
-                  SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
-                  FROM RepoLessons
-                  WHERE Category = $category COLLATE NOCASE
-                  ORDER BY Id DESC
-                  LIMIT $limit;
-                  """);
+            List<string> whereParts = [];
+            if (trimmedCategory is not null)
+            {
+                whereParts.Add("Category = $category COLLATE NOCASE");
+            }
+
+            if (normalizedScope == "task")
+            {
+                whereParts.Add("SourceTaskId = $sourceTaskId");
+            }
+
+            string whereSql = whereParts.Count > 0 ? "WHERE " + string.Join(" AND ", whereParts) : string.Empty;
+            string orderSql = normalizedScope == "task_first" && sourceTaskId.HasValue
+                ? $"ORDER BY CASE WHEN SourceTaskId = $sourceTaskId THEN 0 ELSE 1 END ASC, Id {idDir}"
+                : $"ORDER BY Id {idDir}";
+
+            using SqliteCommand cmd = CreateCommand(conn, tx, $"""
+                SELECT Id, Category, Title, Content, SourceTaskId, TagsJson, CreatedBy, CreatedAtUtc, UpdatedAtUtc
+                FROM RepoLessons
+                {whereSql}
+                {orderSql}
+                LIMIT $limit;
+                """);
+
             if (trimmedCategory is not null)
             {
                 cmd.Parameters.AddWithValue("$category", trimmedCategory);
             }
+
+            if (sourceTaskId.HasValue && normalizedScope is "task" or "task_first")
+            {
+                cmd.Parameters.AddWithValue("$sourceTaskId", sourceTaskId.Value);
+            }
+
             cmd.Parameters.AddWithValue("$limit", clampedLimit);
 
+            List<RepoLesson> list = [];
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
             {
@@ -153,6 +388,11 @@ public sealed class RepoKnowledgeService
             }
             return list;
         });
+    }
+
+    public IReadOnlyList<RepoLesson> ListLessons(string? category = null, int limit = 50)
+    {
+        return ListLessonsFiltered(category: category, sourceTaskId: null, scope: "repo", limit: limit, ascending: false);
     }
 
     public void TryIndexTaskQuietly(TaskItem task, string? walkthroughText = null)

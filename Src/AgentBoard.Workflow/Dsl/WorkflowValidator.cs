@@ -72,9 +72,22 @@ public static partial class WorkflowValidator
             return diagnostics;
         }
 
-        ValidateStepSemantics(graph, stepMap, diagnostics);
+        HashSet<string> validStepAndBranchIds = new(stepMap.Keys, StringComparer.Ordinal);
+        foreach (CompiledWorkflowStep step in graph.Steps)
+        {
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                if (!string.IsNullOrWhiteSpace(branch.CompiledBranchId))
+                {
+                    validStepAndBranchIds.Add(branch.CompiledBranchId);
+                }
+            }
+        }
+
+        ValidateTopLevelConfigs(graph, stepMap, diagnostics);
+        ValidateStepSemantics(graph, stepMap, validStepAndBranchIds, diagnostics);
         ValidateStepRoutingConfigs(graph, diagnostics);
-        ValidateCompiledStepTemplateReferences(graph, stepMap, diagnostics);
+        ValidateCompiledStepTemplateReferences(graph, validStepAndBranchIds, diagnostics);
         ValidateReachabilityAndTermination(graph, stepMap, diagnostics);
         ValidateDecisionIncomingEdges(graph, stepMap, diagnostics);
         ValidateSubflowDomainLoopClosure(graph, stepMap, diagnostics);
@@ -84,9 +97,108 @@ public static partial class WorkflowValidator
         return diagnostics;
     }
 
+    private static void ValidateTopLevelConfigs(
+        CompiledWorkflowGraph graph,
+        Dictionary<string, CompiledWorkflowStep> stepMap,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (graph.ContextPrefix is not null)
+        {
+            if (graph.Kind == WorkflowKind.Subflow)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SUBFLOW_CONTEXT_PREFIX_FORBIDDEN",
+                    $"子流程 '{graph.WorkflowId}' 不允许声明顶层 contextPrefix。"));
+            }
+
+            if (graph.ContextPrefix.Files.Count > WorkflowLimits.MaxContextPrefixFiles)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "CONTEXT_PREFIX_TOO_MANY_FILES",
+                    $"contextPrefix.files 数量（{graph.ContextPrefix.Files.Count}）超过上限 {WorkflowLimits.MaxContextPrefixFiles}。"));
+            }
+
+            if (graph.ContextPrefix.MaxBytes < WorkflowLimits.MinContextPrefixMaxBytes
+                || graph.ContextPrefix.MaxBytes > WorkflowLimits.MaxContextPrefixMaxBytes)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CONTEXT_PREFIX_MAX_BYTES",
+                    $"contextPrefix.maxBytes 必须在 {WorkflowLimits.MinContextPrefixMaxBytes}..{WorkflowLimits.MaxContextPrefixMaxBytes} 之间。"));
+            }
+        }
+
+        if (graph.Budgets is not null)
+        {
+            if (graph.Kind == WorkflowKind.Subflow)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "SUBFLOW_BUDGETS_FORBIDDEN",
+                    $"子流程 '{graph.WorkflowId}' 不允许声明顶层 budgets。"));
+            }
+
+            ValidateBudgetTemplate(graph.Budgets.MaxTotalTokensTemplate, "budgets.maxTotalTokens", diagnostics);
+            ValidateBudgetTemplate(graph.Budgets.MaxEstimatedCostUsdTemplate, "budgets.maxEstimatedCostUsd", diagnostics);
+
+            if (!string.IsNullOrWhiteSpace(graph.Budgets.OnBudgetExceeded)
+                && !IsValidGraphTarget(graph.Budgets.OnBudgetExceeded, graph, stepMap))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "UNKNOWN_BUDGET_TARGET",
+                    $"budgets.onBudgetExceeded 指向不存在的目标 '{graph.Budgets.OnBudgetExceeded}'。"));
+            }
+        }
+    }
+
+    private static void ValidateBudgetTemplate(string? rawTemplate, string fieldName, List<WorkflowDiagnostic> diagnostics)
+    {
+        if (string.IsNullOrWhiteSpace(rawTemplate) || !WorkflowTemplateRenderer.ContainsTemplateToken(rawTemplate))
+        {
+            return;
+        }
+
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(rawTemplate);
+        if (tokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(rawTemplate))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "TEMPLATE_UNMATCHED_CLOSE",
+                $"{fieldName} 存在未配对的闭合模板分隔符 '}}}}'。"));
+        }
+
+        foreach (WorkflowTemplateToken token in tokens)
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic("TEMPLATE_UNCLOSED", $"{fieldName} 存在未闭合的模板占位符。"));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic("TEMPLATE_EMPTY", $"{fieldName} 存在空的模板占位符。"));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "BUDGET_STEP_TEMPLATE_FORBIDDEN",
+                    $"{fieldName} 严禁引用 '{{{{{token.Expression}}}}}'。"));
+                continue;
+            }
+
+            if (!token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "BUDGET_TEMPLATE_UNSUPPORTED_VARIABLE",
+                    $"{fieldName} 仅允许静态数值或 '{{{{inputs.*}}}}'，不支持 '{{{{{token.Expression}}}}}'。"));
+            }
+        }
+    }
+
     private static void ValidateStepSemantics(
         CompiledWorkflowGraph graph,
         Dictionary<string, CompiledWorkflowStep> stepMap,
+        HashSet<string> validStepAndBranchIds,
         List<WorkflowDiagnostic> diagnostics)
     {
         foreach (CompiledWorkflowStep step in graph.Steps)
@@ -148,9 +260,9 @@ public static partial class WorkflowValidator
 
                     if (step.ExitConditions is not null)
                     {
-                        ValidateExitConditions(step, step.ExitConditions, stepMap, diagnostics);
+                        ValidateExitConditions(step.Id, step.ExitConditions, validStepAndBranchIds, diagnostics);
                     }
-                    ValidateStepSkillsIntegrity(graph, step, diagnostics);
+                    ValidateStepSkillsIntegrity(graph, step, step.Id, step.SkillRefs, step.DynamicSkillRefTemplates, diagnostics);
                     break;
 
                 case WorkflowStepKind.Approval:
@@ -170,7 +282,7 @@ public static partial class WorkflowValidator
                     break;
 
                 case WorkflowStepKind.Verify:
-                    ValidateVerifyStep(graph, step, stepMap, diagnostics);
+                    ValidateVerifyStep(graph, step, validStepAndBranchIds, diagnostics);
                     break;
 
                 case WorkflowStepKind.Decision:
@@ -181,6 +293,32 @@ public static partial class WorkflowValidator
                             $"decision 步骤 '{step.Id}' 至少需要声明一个分支。",
                             step.Id));
                     }
+                    foreach (CompiledWorkflowEdge edge in step.OutgoingEdges)
+                    {
+                        if (!edge.StartsNewRound)
+                        {
+                            continue;
+                        }
+
+                        if (graph.Kind == WorkflowKind.Subflow || !string.IsNullOrEmpty(step.SubflowDomainId))
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "STARTS_NEW_ROUND_SUBFLOW_FORBIDDEN",
+                                $"子流程中的 decision 步骤 '{step.Id}' 禁止声明 startsNewRound。",
+                                step.Id));
+                        }
+                        else if (!edge.IsBoundedLoopEdge)
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "STARTS_NEW_ROUND_REQUIRES_BOUNDED_LOOP",
+                                $"decision 步骤 '{step.Id}' 声明 startsNewRound 的边必须为有界循环边。",
+                                step.Id));
+                        }
+                    }
+                    break;
+
+                case WorkflowStepKind.Parallel:
+                    ValidateParallelStep(graph, step, validStepAndBranchIds, diagnostics);
                     break;
 
                 case WorkflowStepKind.Deliver:
@@ -254,7 +392,38 @@ public static partial class WorkflowValidator
 
             if (step.Kind == WorkflowStepKind.Decision)
             {
-                ValidateStepSkillsIntegrity(graph, step, diagnostics);
+                ValidateStepSkillsIntegrity(graph, step, step.Id, step.SkillRefs, step.DynamicSkillRefTemplates, diagnostics);
+            }
+
+            if (step.Knowledge is not null
+                && string.Equals(step.Knowledge.Mode, "pinned", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(step.Knowledge.SourceKind, "lesson", StringComparison.OrdinalIgnoreCase))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "KNOWLEDGE_PINNED_REQUIRES_LESSON",
+                    $"步骤 '{step.Id}' 的 knowledge.mode=pinned 必须搭配 sourceKind=lesson。",
+                    step.Id));
+            }
+
+            if (step.DiffMaxBytes < WorkflowLimits.MinDiffMaxBytes || step.DiffMaxBytes > WorkflowLimits.MaxDiffMaxBytes)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_DIFF_MAX_BYTES",
+                    $"步骤 '{step.Id}' 的 diffMaxBytes 必须在 {WorkflowLimits.MinDiffMaxBytes}..{WorkflowLimits.MaxDiffMaxBytes} 之间。",
+                    step.Id));
+            }
+
+            if (!string.IsNullOrWhiteSpace(step.ResourceLock))
+            {
+                ValidateStepInputsOnlyField(
+                    graph,
+                    step,
+                    step.Id,
+                    step.ResourceLock,
+                    "resourceLock",
+                    "RESOURCE_LOCK_STEP_TEMPLATE_FORBIDDEN",
+                    "RESOURCE_LOCK_TEMPLATE_UNSUPPORTED_VARIABLE",
+                    diagnostics);
             }
 
             // Validate every outgoing edge target exists
@@ -271,33 +440,277 @@ public static partial class WorkflowValidator
         }
     }
 
-    private static void ValidateStepSkillsIntegrity(
+    private static void ValidateParallelStep(
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
+        HashSet<string> validStepAndBranchIds,
         List<WorkflowDiagnostic> diagnostics)
     {
-        if (step.SkillRefs.Count == 0)
+        if (step.ParallelBranches.Count == 0)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "PARALLEL_BRANCHES_REQUIRED",
+                $"parallel 步骤 '{step.Id}' 必须至少包含 1 个并行分支。",
+                step.Id));
+        }
+        else if (step.ParallelBranches.Count > WorkflowLimits.MaxParallelBranches)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "PARALLEL_BRANCH_LIMIT_EXCEEDED",
+                $"parallel 步骤 '{step.Id}' 的并行分支数（{step.ParallelBranches.Count}）超过上限 {WorkflowLimits.MaxParallelBranches}。",
+                step.Id));
+        }
+
+        if (string.IsNullOrWhiteSpace(step.Next))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "PARALLEL_NEXT_REQUIRED",
+                $"parallel 步骤 '{step.Id}' 必须具有单向 next（不可作为终结节点）。",
+                step.Id));
+        }
+        else if (WorkflowTargets.IsBuiltinTerminal(step.Next))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "PARALLEL_TERMINAL_FORBIDDEN",
+                $"parallel 步骤 '{step.Id}' 不可直接指向终结目标 '{step.Next}'。",
+                step.Id));
+        }
+
+        if (step.OutgoingEdges.Count != 1 || step.OutgoingEdges[0].Kind != WorkflowEdgeKind.Next)
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "PARALLEL_SINGLE_NEXT_ONLY",
+                $"parallel 步骤 '{step.Id}' 仅允许单条 next 出边。",
+                step.Id));
+        }
+
+        HashSet<string> seenBranchIds = new(StringComparer.Ordinal);
+        string siblingPrefix = step.Id + "/";
+        foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+        {
+            if (string.IsNullOrWhiteSpace(branch.BranchId) || !seenBranchIds.Add(branch.BranchId))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "DUPLICATE_PARALLEL_BRANCH_ID",
+                    $"parallel 步骤 '{step.Id}' 存在重复或空的分支 ID '{branch.BranchId}'。",
+                    step.Id));
+            }
+
+            if (branch.Workspace != WorkflowWorkspaceMode.ReadOnly)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "PARALLEL_BRANCH_READ_ONLY_REQUIRED",
+                    $"parallel 分支 '{branch.CompiledBranchId}' 强制要求只读工作区（workspace: read_only）。",
+                    branch.CompiledBranchId));
+            }
+
+            if (branch.Session != WorkflowSessionMode.Fresh)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "PARALLEL_BRANCH_FRESH_SESSION_REQUIRED",
+                    $"parallel 分支 '{branch.CompiledBranchId}' 强制要求独立新会话（session: fresh）。",
+                    branch.CompiledBranchId));
+            }
+
+            if (branch.DiffMaxBytes < WorkflowLimits.MinDiffMaxBytes || branch.DiffMaxBytes > WorkflowLimits.MaxDiffMaxBytes)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_DIFF_MAX_BYTES",
+                    $"parallel 分支 '{branch.CompiledBranchId}' 的 diffMaxBytes 必须在 {WorkflowLimits.MinDiffMaxBytes}..{WorkflowLimits.MaxDiffMaxBytes} 之间。",
+                    branch.CompiledBranchId));
+            }
+
+            if (branch.Knowledge is not null
+                && string.Equals(branch.Knowledge.Mode, "pinned", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(branch.Knowledge.SourceKind, "lesson", StringComparison.OrdinalIgnoreCase))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "KNOWLEDGE_PINNED_REQUIRES_LESSON",
+                    $"parallel 分支 '{branch.CompiledBranchId}' 的 knowledge.mode=pinned 必须搭配 sourceKind=lesson。",
+                    branch.CompiledBranchId));
+            }
+
+            CompiledWorkflowStep syntheticStep = branch.ToSyntheticAgentStep(step.Next);
+            if (branch.When is not null)
+            {
+                ValidateStepWhenConfig(graph, syntheticStep, diagnostics);
+            }
+
+            ValidateStepSkillsIntegrity(graph, syntheticStep, branch.CompiledBranchId, branch.SkillRefs, branch.DynamicSkillRefTemplates, diagnostics);
+
+            if (branch.ExitConditions is not null)
+            {
+                ValidateExitConditions(branch.CompiledBranchId, branch.ExitConditions, validStepAndBranchIds, diagnostics);
+            }
+
+            void CheckNoSiblingRef(string? template)
+            {
+                if (string.IsNullOrEmpty(template))
+                {
+                    return;
+                }
+
+                foreach (WorkflowTemplateToken token in WorkflowTemplateRenderer.ExtractTokens(template))
+                {
+                    if (!token.IsClosed || !token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    string remainder = token.Expression["steps.".Length..];
+                    int dotIndex = remainder.IndexOf('.');
+                    if (dotIndex <= 0)
+                    {
+                        continue;
+                    }
+
+                    string refStepId = remainder[..dotIndex];
+                    if (string.Equals(refStepId, step.Id, StringComparison.Ordinal)
+                        || refStepId.StartsWith(siblingPrefix, StringComparison.Ordinal))
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "PARALLEL_SIBLING_REF_FORBIDDEN",
+                            $"parallel 分支 '{branch.CompiledBranchId}' 严禁引用同一 parallel 步骤或兄弟分支的输出 '{{{{{token.Expression}}}}}'。",
+                            branch.CompiledBranchId));
+                    }
+                }
+            }
+
+            CheckNoSiblingRef(branch.Prompt);
+            CheckNoSiblingRef(branch.GovernanceBridgeEnabled);
+            CheckNoSiblingRef(branch.Knowledge?.Query);
+            foreach (WorkflowArtifactSpec output in branch.Outputs)
+            {
+                CheckNoSiblingRef(output.Path);
+            }
+            if (branch.ExitConditions is not null)
+            {
+                foreach (CompiledWorkflowCheckItem chk in branch.ExitConditions.Checks)
+                {
+                    CheckNoSiblingRef(chk.ArtifactPath);
+                    CheckNoSiblingRef(chk.Expression);
+                    CheckNoSiblingRef(chk.VerifyPreset);
+                }
+            }
+        }
+    }
+
+    private static void ValidateStepInputsOnlyField(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string ownerId,
+        string rawValue,
+        string fieldName,
+        string stepForbiddenCode,
+        string unsupportedVarCode,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        if (!WorkflowTemplateRenderer.ContainsTemplateToken(rawValue))
         {
             return;
         }
 
-        if (step.SkillRefs.Count > WorkflowLimits.MaxSkillsPerStep)
+        IReadOnlyList<WorkflowTemplateToken> tokens = WorkflowTemplateRenderer.ExtractTokens(rawValue);
+        if (tokens.Count == 0 || WorkflowTemplateRenderer.HasUnmatchedCloseDelimiter(rawValue))
+        {
+            diagnostics.Add(new WorkflowDiagnostic(
+                "TEMPLATE_UNMATCHED_CLOSE",
+                $"步骤 '{ownerId}' 的 {fieldName} 存在未配对的闭合模板分隔符 '}}}}'。",
+                ownerId));
+        }
+
+        foreach (WorkflowTemplateToken token in tokens)
+        {
+            if (!token.IsClosed)
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_UNCLOSED",
+                    $"步骤 '{ownerId}' 的 {fieldName} 存在未闭合的模板占位符。",
+                    ownerId));
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Expression))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "TEMPLATE_EMPTY",
+                    $"步骤 '{ownerId}' 的 {fieldName} 存在空的模板占位符。",
+                    ownerId));
+                continue;
+            }
+
+            if (token.Expression.StartsWith("steps.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    stepForbiddenCode,
+                    $"步骤 '{ownerId}' 的 {fieldName} 严禁引用 '{{{{{token.Expression}}}}}'。",
+                    ownerId));
+                continue;
+            }
+
+            if (!token.Expression.StartsWith("inputs.", StringComparison.Ordinal))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    unsupportedVarCode,
+                    $"步骤 '{ownerId}' 的 {fieldName} 仅允许 '{{{{inputs.*}}}}' 变量，不支持 '{{{{{token.Expression}}}}}'。",
+                    ownerId));
+                continue;
+            }
+
+            string inputKey = token.Expression["inputs.".Length..];
+            if (HasTransitiveStepReferenceInSubflowInputs(graph, step, inputKey))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    stepForbiddenCode,
+                    $"步骤 '{ownerId}' 的 {fieldName} 引用的输入参数 'inputs.{inputKey}' 经子流程 with 间接绑定了 '{{{{steps.*}}}}'。",
+                    ownerId));
+            }
+        }
+    }
+
+    private static void ValidateStepSkillsIntegrity(
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep step,
+        string ownerId,
+        IReadOnlyList<string> skillRefs,
+        IReadOnlyList<string> dynamicTemplates,
+        List<WorkflowDiagnostic> diagnostics)
+    {
+        foreach (string dynTemplate in dynamicTemplates)
+        {
+            ValidateStepInputsOnlyField(
+                graph,
+                step,
+                ownerId,
+                dynTemplate,
+                "skills",
+                "SKILL_STEP_TEMPLATE_FORBIDDEN",
+                "SKILL_TEMPLATE_UNSUPPORTED_VARIABLE",
+                diagnostics);
+        }
+
+        if (skillRefs.Count == 0)
+        {
+            return;
+        }
+
+        if (skillRefs.Count > WorkflowLimits.MaxSkillsPerStep)
         {
             diagnostics.Add(new WorkflowDiagnostic(
                 "SKILL_COUNT_EXCEEDED",
-                $"步骤 '{step.Id}' 挂载的 Skill 数量（{step.SkillRefs.Count}）超过单步上限 {WorkflowLimits.MaxSkillsPerStep} 个。",
-                step.Id));
+                $"步骤 '{ownerId}' 挂载的 Skill 数量（{skillRefs.Count}）超过单步上限 {WorkflowLimits.MaxSkillsPerStep} 个。",
+                ownerId));
         }
 
         int totalBytes = 0;
-        foreach (string skillRef in step.SkillRefs)
+        foreach (string skillRef in skillRefs)
         {
             if (!graph.Skills.TryGetValue(skillRef, out CompiledWorkflowSkill? frozen))
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "SKILL_NOT_FROZEN",
-                    $"步骤 '{step.Id}' 引用的 Skill '{skillRef}' 未冻结在编译图 Skills 字典中。",
-                    step.Id));
+                    $"步骤 '{ownerId}' 引用的 Skill '{skillRef}' 未冻结在编译图 Skills 字典中。",
+                    ownerId));
                 continue;
             }
 
@@ -308,8 +721,8 @@ public static partial class WorkflowValidator
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "SKILL_TOO_LARGE",
-                    $"步骤 '{step.Id}' 引用的 Skill '{skillRef}' 体积超过 {WorkflowLimits.MaxSkillBytes} 字节上限。",
-                    step.Id));
+                    $"步骤 '{ownerId}' 引用的 Skill '{skillRef}' 体积超过 {WorkflowLimits.MaxSkillBytes} 字节上限。",
+                    ownerId));
             }
 
             totalBytes += byteLen;
@@ -319,15 +732,15 @@ public static partial class WorkflowValidator
         {
             diagnostics.Add(new WorkflowDiagnostic(
                 "SKILL_TOTAL_SIZE_EXCEEDED",
-                $"步骤 '{step.Id}' 挂载的 Skill 总体积（{totalBytes} 字节）超过单步上限 {WorkflowLimits.MaxStepSkillsTotalBytes} 字节。",
-                step.Id));
+                $"步骤 '{ownerId}' 挂载的 Skill 总体积（{totalBytes} 字节）超过单步上限 {WorkflowLimits.MaxStepSkillsTotalBytes} 字节。",
+                ownerId));
         }
     }
 
     private static void ValidateExitConditions(
-        CompiledWorkflowStep step,
+        string ownerStepId,
         CompiledWorkflowExitConditions exitConditions,
-        Dictionary<string, CompiledWorkflowStep> stepMap,
+        HashSet<string> validStepAndBranchIds,
         List<WorkflowDiagnostic> diagnostics)
     {
         if (exitConditions.MaxRejections < WorkflowLimits.MinMaxExitConditionRejections
@@ -335,26 +748,26 @@ public static partial class WorkflowValidator
         {
             diagnostics.Add(new WorkflowDiagnostic(
                 "INVALID_MAX_REJECTIONS",
-                $"步骤 '{step.Id}' 的 exitConditions.maxRejections 必须在 {WorkflowLimits.MinMaxExitConditionRejections}..{WorkflowLimits.MaxMaxExitConditionRejections} 之间。",
-                step.Id));
+                $"步骤 '{ownerStepId}' 的 exitConditions.maxRejections 必须在 {WorkflowLimits.MinMaxExitConditionRejections}..{WorkflowLimits.MaxMaxExitConditionRejections} 之间。",
+                ownerStepId));
         }
 
         if (exitConditions.Checks.Count == 0)
         {
             diagnostics.Add(new WorkflowDiagnostic(
                 "EXIT_CONDITIONS_EMPTY_CHECKS",
-                $"步骤 '{step.Id}' 的 exitConditions 必须至少包含一条 check 规则。",
-                step.Id));
+                $"步骤 '{ownerStepId}' 的 exitConditions 必须至少包含一条 check 规则。",
+                ownerStepId));
             return;
         }
 
-        ValidateCheckItems(step, exitConditions.Checks, stepMap, diagnostics, "exitConditions.checks");
+        ValidateCheckItems(ownerStepId, exitConditions.Checks, validStepAndBranchIds, diagnostics, "exitConditions.checks");
     }
 
     private static void ValidateCheckItems(
-        CompiledWorkflowStep step,
+        string ownerStepId,
         IReadOnlyList<CompiledWorkflowCheckItem> checks,
-        Dictionary<string, CompiledWorkflowStep> stepMap,
+        HashSet<string> validStepAndBranchIds,
         List<WorkflowDiagnostic> diagnostics,
         string fieldLabel)
     {
@@ -366,24 +779,51 @@ public static partial class WorkflowValidator
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "INVALID_CHECK_PATH_SCOPE",
-                    $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].pathScope '{item.PathScope}' 无效，允许值：storage, workspace, auto。",
-                    step.Id));
+                    $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].pathScope '{item.PathScope}' 无效，允许值：storage, workspace, auto。",
+                    ownerStepId));
             }
 
             if (item.MinBytes.HasValue && item.MinBytes.Value < 0)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "INVALID_CHECK_MIN_BYTES",
-                    $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].minBytes 不能为负数。",
-                    step.Id));
+                    $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].minBytes 不能为负数。",
+                    ownerStepId));
+            }
+
+            if (item.MaxBytes.HasValue)
+            {
+                if (item.MaxBytes.Value < 0 || item.MaxBytes.Value > WorkflowLimits.MaxCheckArtifactBytes)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_CHECK_MAX_BYTES",
+                        $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].maxBytes 必须在 0..{WorkflowLimits.MaxCheckArtifactBytes} 之间。",
+                        ownerStepId));
+                }
+                else if (item.MinBytes.HasValue && item.MinBytes.Value > item.MaxBytes.Value)
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "INVALID_CHECK_BYTE_RANGE",
+                        $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}] 中 minBytes（{item.MinBytes.Value}）不能大于 maxBytes（{item.MaxBytes.Value}）。",
+                        ownerStepId));
+                }
             }
 
             if (item.MaxBlockingFindings.HasValue && item.MaxBlockingFindings.Value < 0)
             {
                 diagnostics.Add(new WorkflowDiagnostic(
                     "INVALID_CHECK_MAX_BLOCKING_FINDINGS",
-                    $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].maxBlockingFindings 不能为负数。",
-                    step.Id));
+                    $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].maxBlockingFindings 不能为负数。",
+                    ownerStepId));
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.RequireCandidateMatchMode)
+                && item.RequireCandidateMatchMode.Trim().ToLowerInvariant() is not ("true" or "false" or "auto"))
+            {
+                diagnostics.Add(new WorkflowDiagnostic(
+                    "INVALID_CHECK_CANDIDATE_MATCH_MODE",
+                    $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].requireCandidateMatchMode 值 '{item.RequireCandidateMatchMode}' 无效，允许值：true, false, auto。",
+                    ownerStepId));
             }
 
             if (!string.IsNullOrWhiteSpace(item.ContainsRegex))
@@ -396,8 +836,8 @@ public static partial class WorkflowValidator
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "INVALID_CHECK_REGEX",
-                        $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].containsRegex 正则表达式非法：{ex.Message}",
-                        step.Id));
+                        $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].containsRegex 正则表达式非法：{ex.Message}",
+                        ownerStepId));
                 }
             }
 
@@ -411,8 +851,8 @@ public static partial class WorkflowValidator
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "INVALID_CHECK_REGEX",
-                        $"步骤 '{step.Id}' 的 {fieldLabel}[{i}].notContainsRegex 正则表达式非法：{ex.Message}",
-                        step.Id));
+                        $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}].notContainsRegex 正则表达式非法：{ex.Message}",
+                        ownerStepId));
                 }
             }
 
@@ -423,8 +863,8 @@ public static partial class WorkflowValidator
                     {
                         diagnostics.Add(new WorkflowDiagnostic(
                             "CHECK_ARTIFACT_PATH_REQUIRED",
-                            $"步骤 '{step.Id}' 的 {fieldLabel}[{i}]（artifact_exists）必须提供 artifactPath。",
-                            step.Id));
+                            $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}]（artifact_exists）必须提供 artifactPath。",
+                            ownerStepId));
                     }
                     break;
 
@@ -433,18 +873,28 @@ public static partial class WorkflowValidator
                     {
                         diagnostics.Add(new WorkflowDiagnostic(
                             "CHECK_EXPRESSION_REQUIRED",
-                            $"步骤 '{step.Id}' 的 {fieldLabel}[{i}]（expression）必须提供 expression。",
-                            step.Id));
+                            $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}]（expression）必须提供 expression。",
+                            ownerStepId));
                     }
                     break;
 
                 case WorkflowCheckKind.ReviewerIndependent:
-                    if (!string.IsNullOrWhiteSpace(item.AgainstStepId) && !stepMap.ContainsKey(item.AgainstStepId))
+                    if (!string.IsNullOrWhiteSpace(item.AgainstStepId) && !validStepAndBranchIds.Contains(item.AgainstStepId))
                     {
                         diagnostics.Add(new WorkflowDiagnostic(
                             "CHECK_UNKNOWN_AGAINST_STEP",
-                            $"步骤 '{step.Id}' 的 {fieldLabel}[{i}]（reviewer_independent）引用的 againstStepId '{item.AgainstStepId}' 不存在。",
-                            step.Id));
+                            $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}]（reviewer_independent）引用的 againstStepId '{item.AgainstStepId}' 不存在。",
+                            ownerStepId));
+                    }
+                    foreach (string refStepId in item.StepIds)
+                    {
+                        if (!string.IsNullOrWhiteSpace(refStepId) && !validStepAndBranchIds.Contains(refStepId))
+                        {
+                            diagnostics.Add(new WorkflowDiagnostic(
+                                "CHECK_UNKNOWN_REVIEWER_STEP",
+                                $"步骤 '{ownerStepId}' 的 {fieldLabel}[{i}]（reviewer_independent）引用的 stepIds 成员 '{refStepId}' 不存在。",
+                                ownerStepId));
+                        }
                     }
                     break;
             }
@@ -454,7 +904,7 @@ public static partial class WorkflowValidator
     private static void ValidateVerifyStep(
         CompiledWorkflowGraph graph,
         CompiledWorkflowStep step,
-        Dictionary<string, CompiledWorkflowStep> stepMap,
+        HashSet<string> validStepAndBranchIds,
         List<WorkflowDiagnostic> diagnostics)
     {
         if (!step.VerifyMode.HasValue)
@@ -546,7 +996,7 @@ public static partial class WorkflowValidator
 
             if (hasComposableChecks)
             {
-                ValidateCheckItems(step, step.Checks, stepMap, diagnostics, "checks");
+                ValidateCheckItems(step.Id, step.Checks, validStepAndBranchIds, diagnostics, "checks");
             }
         }
         else if (step.VerifyMode == WorkflowVerifyMode.CheckPreset)
@@ -652,6 +1102,13 @@ public static partial class WorkflowValidator
         visited.Add(graph.EntryStepId);
         queue.Enqueue(graph.EntryStepId);
 
+        if (!string.IsNullOrWhiteSpace(graph.Budgets?.OnBudgetExceeded)
+            && stepMap.ContainsKey(graph.Budgets.OnBudgetExceeded)
+            && visited.Add(graph.Budgets.OnBudgetExceeded))
+        {
+            queue.Enqueue(graph.Budgets.OnBudgetExceeded);
+        }
+
         while (queue.Count > 0)
         {
             string currentId = queue.Dequeue();
@@ -744,12 +1201,15 @@ public static partial class WorkflowValidator
             foreach (CompiledWorkflowStep source in sources)
             {
                 bool isValidPredecessor = source.Kind == WorkflowStepKind.Verify
-                    || (source.Kind == WorkflowStepKind.Agent && source.EvidenceKind == WorkflowEvidenceKind.Review);
+                    || (source.Kind == WorkflowStepKind.Agent && source.EvidenceKind == WorkflowEvidenceKind.Review)
+                    || (source.Kind == WorkflowStepKind.Parallel
+                        && source.ParallelBranches.Count > 0
+                        && source.ParallelBranches.All(b => b.EvidenceKind == WorkflowEvidenceKind.Review));
                 if (!isValidPredecessor)
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "DECISION_INVALID_INCOMING_EDGE",
-                        $"decision 步骤 '{step.Id}' 存在非法入边：来自步骤 '{source.Id}'（类型 {source.Kind}，evidenceKind={source.EvidenceKind}）。decision 全部入边须来自 verify 或 agent(evidenceKind: review)。",
+                        $"decision 步骤 '{step.Id}' 存在非法入边：来自步骤 '{source.Id}'（类型 {source.Kind}，evidenceKind={source.EvidenceKind}）。decision 全部入边须来自 verify、agent(evidenceKind: review) 或全 review 分支的 parallel。",
                         step.Id));
                 }
                 else if (source.OutgoingEdges.Any(e => e.Kind == WorkflowEdgeKind.Skip && string.Equals(e.ToStepId, step.Id, StringComparison.Ordinal)))
@@ -986,8 +1446,44 @@ public static partial class WorkflowValidator
                 }
             }
         }
-    }
+        // Also treat budgets.onBudgetExceeded as a failure interruption edge:
+        // it must not bypass code verification to reach a code-delivery step!
+        if (!string.IsNullOrWhiteSpace(graph.Budgets?.OnBudgetExceeded)
+            && stepMap.TryGetValue(graph.Budgets.OnBudgetExceeded, out CompiledWorkflowStep? budgetTarget)
+            && !IsCodeVerifyStep(budgetTarget))
+        {
+            HashSet<string> visited = new(StringComparer.Ordinal) { budgetTarget.Id };
+            Queue<CompiledWorkflowStep> queue = new();
+            queue.Enqueue(budgetTarget);
 
+            while (queue.Count > 0)
+            {
+                CompiledWorkflowStep current = queue.Dequeue();
+                if (IsCodeDeliverStep(current))
+                {
+                    diagnostics.Add(new WorkflowDiagnostic(
+                        "DELIVER_WITHOUT_REVERIFICATION",
+                        $"预算超限中断边 'budgets.onBudgetExceeded --> {budgetTarget.Id}' 存在未重新经过代码验证节点 verify(test_queue|command|check_preset) 即直达代码交付节点 '{current.Id}' 的路径。",
+                        budgetTarget.Id));
+                    break;
+                }
+
+                foreach (CompiledWorkflowEdge nextEdge in current.OutgoingEdges)
+                {
+                    if (!stepMap.TryGetValue(nextEdge.ToStepId, out CompiledWorkflowStep? nextStep)
+                        || IsCodeVerifyStep(nextStep))
+                    {
+                        continue;
+                    }
+
+                    if (visited.Add(nextStep.Id))
+                    {
+                        queue.Enqueue(nextStep);
+                    }
+                }
+            }
+        }
+    }
     private static bool IsValidGraphTarget(
         string targetId,
         CompiledWorkflowGraph graph,
@@ -1014,7 +1510,7 @@ public static partial class WorkflowValidator
 
     private static void ValidateCompiledStepTemplateReferences(
         CompiledWorkflowGraph graph,
-        Dictionary<string, CompiledWorkflowStep> stepMap,
+        HashSet<string> validStepAndBranchIds,
         List<WorkflowDiagnostic> diagnostics)
     {
         void InspectTemplate(string? template, string ownerStepId)
@@ -1039,11 +1535,11 @@ public static partial class WorkflowValidator
                 }
 
                 string refStepId = remainder[..dotIndex];
-                if (!stepMap.ContainsKey(refStepId))
+                if (!validStepAndBranchIds.Contains(refStepId))
                 {
                     diagnostics.Add(new WorkflowDiagnostic(
                         "TEMPLATE_UNKNOWN_COMPILED_STEP",
-                        $"步骤 '{ownerStepId}' 引用的模板变量 '{{{{{token.Expression}}}}}' 指向不存在的展平步骤 '{refStepId}'。",
+                        $"步骤 '{ownerStepId}' 引用的模板变量 '{{{{{token.Expression}}}}}' 指向不存在的展平步骤或并行分支 '{refStepId}'。",
                         ownerStepId));
                 }
             }
@@ -1058,6 +1554,9 @@ public static partial class WorkflowValidator
             InspectTemplate(step.SummaryTemplate, step.Id);
             InspectTemplate(step.WalkthroughPath, step.Id);
             InspectTemplate(step.GovernanceBridgeEnabled, step.Id);
+            InspectTemplate(step.CheckpointLabel, step.Id);
+            InspectTemplate(step.Knowledge?.Query, step.Id);
+            InspectTemplate(step.Knowledge?.Category, step.Id);
             foreach (WorkflowArtifactSpec output in step.Outputs)
             {
                 InspectTemplate(output.Path, step.Id);
@@ -1086,6 +1585,26 @@ public static partial class WorkflowValidator
                     InspectTemplate(exitItem.VerifyPreset, step.Id);
                 }
             }
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                InspectTemplate(branch.Prompt, branch.CompiledBranchId);
+                InspectTemplate(branch.GovernanceBridgeEnabled, branch.CompiledBranchId);
+                InspectTemplate(branch.Knowledge?.Query, branch.CompiledBranchId);
+                InspectTemplate(branch.Knowledge?.Category, branch.CompiledBranchId);
+                foreach (WorkflowArtifactSpec output in branch.Outputs)
+                {
+                    InspectTemplate(output.Path, branch.CompiledBranchId);
+                }
+                if (branch.ExitConditions is not null)
+                {
+                    foreach (CompiledWorkflowCheckItem exitItem in branch.ExitConditions.Checks)
+                    {
+                        InspectTemplate(exitItem.ArtifactPath, branch.CompiledBranchId);
+                        InspectTemplate(exitItem.Expression, branch.CompiledBranchId);
+                        InspectTemplate(exitItem.VerifyPreset, branch.CompiledBranchId);
+                    }
+                }
+            }
         }
 
         foreach (CompiledSubflowDomain domain in graph.SubflowDomains.Values)
@@ -1111,6 +1630,20 @@ public static partial class WorkflowValidator
             if (step.Model is not null)
             {
                 ValidateRoutingValue(graph, step, step.Model, isAdapter: false, diagnostics);
+            }
+
+            foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+            {
+                CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(step.Next);
+                if (branch.Adapter is not null)
+                {
+                    ValidateRoutingValue(graph, synthetic, branch.Adapter, isAdapter: true, diagnostics);
+                }
+
+                if (branch.Model is not null)
+                {
+                    ValidateRoutingValue(graph, synthetic, branch.Model, isAdapter: false, diagnostics);
+                }
             }
         }
     }

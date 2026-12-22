@@ -47,6 +47,8 @@ public sealed class WorkflowCheckEvaluationContext
     public string? ImplementationSessionId { get; init; }
     public string? ImplementationStepId { get; init; }
     public IReadOnlyDictionary<string, string?>? StepSessionIds { get; init; }
+    public IReadOnlyDictionary<string, string?>? StepCandidateFingerprints { get; init; }
+    public IReadOnlyDictionary<string, string?>? StepAuditorIds { get; init; }
     public string? ReviewerCandidateFingerprint { get; init; }
     public string? ReviewerAuditorId { get; init; }
     public IReadOnlySet<string>? PreviousAuditorIds { get; init; }
@@ -253,6 +255,21 @@ public static partial class WorkflowGuardEvaluator
                     "SESSION_LOCAL_FRESH_SESSION_UNSUPPORTED",
                     $"步骤 '{step.Id}' 声明 session=fresh 且 sessionLocalFallback=error，不允许在 session_local 模式降级运行。",
                     step.Id));
+            }
+
+            if (step.Kind == WorkflowStepKind.Parallel)
+            {
+                foreach (CompiledWorkflowParallelBranch branch in step.ParallelBranches)
+                {
+                    if (branch.Session == WorkflowSessionMode.Fresh
+                        && branch.SessionLocalFallback == WorkflowSessionLocalFallback.Error)
+                    {
+                        diagnostics.Add(new WorkflowDiagnostic(
+                            "SESSION_LOCAL_FRESH_SESSION_UNSUPPORTED",
+                            $"parallel 分支 '{branch.CompiledBranchId}' 声明 session=fresh 且 sessionLocalFallback=error，不允许在 session_local 模式降级运行。",
+                            branch.CompiledBranchId));
+                    }
+                }
             }
         }
 
@@ -585,6 +602,16 @@ public static partial class WorkflowGuardEvaluator
                 resolvedPath);
         }
 
+        if (item.MaxBytes.HasValue && fileInfo.Length > item.MaxBytes.Value)
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ArtifactExists,
+                false,
+                $"产物文件 '{renderedRelPath}' 体积（{fileInfo.Length} 字节）超过最大允许 {item.MaxBytes.Value} 字节。",
+                "ARTIFACT_EXCEEDS_MAX_BYTES",
+                resolvedPath);
+        }
+
         string content = File.ReadAllText(resolvedPath, Encoding.UTF8);
         if (item.NonEmpty && string.IsNullOrWhiteSpace(content))
         {
@@ -848,10 +875,36 @@ public static partial class WorkflowGuardEvaluator
             ResolvedArtifactPath: resolvedArtifactPath);
     }
 
+    private static bool ResolveEffectiveRequireCandidateMatch(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context)
+    {
+        if (!string.IsNullOrWhiteSpace(item.RequireCandidateMatchMode))
+        {
+            string mode = item.RequireCandidateMatchMode.Trim().ToLowerInvariant();
+            return mode switch
+            {
+                "true" => true,
+                "false" => false,
+                "auto" => context.HasActiveWorkspace || !string.IsNullOrWhiteSpace(context.CurrentCandidateFingerprint),
+                _ => item.RequireCandidateMatch
+            };
+        }
+
+        return item.RequireCandidateMatch;
+    }
+
     private static WorkflowCheckItemOutcome EvaluateReviewerIndependentCheck(
         CompiledWorkflowCheckItem item,
         WorkflowCheckEvaluationContext context)
     {
+        bool requireCandidateMatch = ResolveEffectiveRequireCandidateMatch(item, context);
+
+        if (item.StepIds.Count > 0)
+        {
+            return EvaluateMultiReviewerIndependentCheck(item, context, requireCandidateMatch);
+        }
+
         if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
         {
             string? auditorId = context.ReviewerAuditorId;
@@ -940,7 +993,7 @@ public static partial class WorkflowGuardEvaluator
                 "REVIEWER_NOT_INDEPENDENT");
         }
 
-        if (item.RequireCandidateMatch)
+        if (requireCandidateMatch)
         {
             string? reviewerFp = context.ReviewerCandidateFingerprint ?? context.ReviewedCandidateFingerprint;
             if (string.IsNullOrWhiteSpace(context.CurrentCandidateFingerprint))
@@ -974,7 +1027,185 @@ public static partial class WorkflowGuardEvaluator
         return new WorkflowCheckItemOutcome(
             WorkflowCheckKind.ReviewerIndependent,
             true,
-            $"独立审查校验通过（reviewerSession={context.CurrentSessionId} != implSession={implSessionId ?? "-"}，candidateFingerprint 一致）。");
+            $"独立审查校验通过（reviewerSession={context.CurrentSessionId} != implSession={implSessionId ?? "-"}）。");
+    }
+
+    private static WorkflowCheckItemOutcome EvaluateMultiReviewerIndependentCheck(
+        CompiledWorkflowCheckItem item,
+        WorkflowCheckEvaluationContext context,
+        bool requireCandidateMatch)
+    {
+        if (context.CarrierKind == WorkflowCarrierKind.SessionLocal)
+        {
+            HashSet<string> seenAuditors = new(StringComparer.OrdinalIgnoreCase);
+            List<string> resolvedPairs = [];
+
+            foreach (string revStepId in item.StepIds)
+            {
+                string? auditorId = null;
+                if (context.StepAuditorIds is not null && context.StepAuditorIds.TryGetValue(revStepId, out string? explicitAud))
+                {
+                    auditorId = explicitAud;
+                }
+                if (string.IsNullOrWhiteSpace(auditorId) && context.TemplateContext.Steps.TryGetValue(revStepId, out WorkflowStepOutput? stepOut))
+                {
+                    auditorId = TryGetDictionaryValueIgnoreCase(stepOut.Fields, "auditorId")
+                        ?? TryGetDictionaryValueIgnoreCase(stepOut.Fields, "auditor_id")
+                        ?? ExtractVerdict(stepOut.Output, "auditorId")
+                        ?? ExtractVerdict(stepOut.Output, "auditor_id");
+                }
+
+                if (string.IsNullOrWhiteSpace(auditorId))
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ReviewerIndependent,
+                        false,
+                        $"session_local 模式下，审查步骤 '{revStepId}' 缺少独立 auditorId。",
+                        "AUDITOR_ID_REQUIRED");
+                }
+
+                string trimmedAuditor = auditorId.Trim();
+                if (string.Equals(trimmedAuditor, "self", StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(context.CurrentSessionId)
+                        && string.Equals(trimmedAuditor, context.CurrentSessionId, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(context.ImplementationSessionId)
+                        && string.Equals(trimmedAuditor, context.ImplementationSessionId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ReviewerIndependent,
+                        false,
+                        $"session_local 模式下，审查步骤 '{revStepId}' 的 auditorId '{trimmedAuditor}' 不独立。",
+                        "AUDITOR_ID_NOT_INDEPENDENT");
+                }
+
+                if (item.RequireDistinctReviewers && !seenAuditors.Add(trimmedAuditor))
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ReviewerIndependent,
+                        false,
+                        $"多独立评审校验失败：审查步骤 '{revStepId}' 与其他评审步骤复用了相同的 auditorId '{trimmedAuditor}'。",
+                        "REVIEWERS_NOT_DISTINCT");
+                }
+
+                resolvedPairs.Add($"{revStepId}={trimmedAuditor}");
+            }
+
+            string diag = $"session_local 多评审校验通过（{string.Join(", ", resolvedPairs)}）。";
+            return new WorkflowCheckItemOutcome(WorkflowCheckKind.ReviewerIndependent, true, diag, DiagnosticNote: diag);
+        }
+
+        // TaskBound multi-reviewer validation
+        string? implSessionId = context.ImplementationSessionId;
+        string? implStepLabel = context.ImplementationStepId;
+        if (!string.IsNullOrWhiteSpace(item.AgainstStepId))
+        {
+            implStepLabel = item.AgainstStepId;
+            if (context.StepSessionIds is null
+                || !context.StepSessionIds.TryGetValue(item.AgainstStepId, out implSessionId)
+                || string.IsNullOrWhiteSpace(implSessionId))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"未找到指定上游实现步骤 '{item.AgainstStepId}' 的已完成会话 SessionId，无法验证多审查独立性。",
+                    "IMPLEMENTATION_SESSION_MISSING");
+            }
+        }
+
+        if (requireCandidateMatch && string.IsNullOrWhiteSpace(context.CurrentCandidateFingerprint))
+        {
+            return new WorkflowCheckItemOutcome(
+                WorkflowCheckKind.ReviewerIndependent,
+                false,
+                "当前工作区缺少有效候选指纹（candidateFingerprint），无法校验多审查指纹一致性。",
+                "CANDIDATE_FINGERPRINT_MISSING");
+        }
+
+        HashSet<string> seenReviewerSessions = new(StringComparer.OrdinalIgnoreCase);
+        List<string> summaryParts = [];
+        foreach (string revStepId in item.StepIds)
+        {
+            string? revSessionId = null;
+            if (context.StepSessionIds is not null)
+            {
+                context.StepSessionIds.TryGetValue(revStepId, out revSessionId);
+            }
+            if (string.IsNullOrWhiteSpace(revSessionId)
+                && string.Equals(revStepId, context.TemplateContext.StepId, StringComparison.Ordinal))
+            {
+                revSessionId = context.CurrentSessionId;
+            }
+
+            if (string.IsNullOrWhiteSpace(revSessionId))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"无法获取审查步骤 '{revStepId}' 的 SessionId，无法证明审查独立性。",
+                    "REVIEWER_SESSION_MISSING");
+            }
+
+            string trimmedRevSession = revSessionId.Trim();
+            if (!string.IsNullOrWhiteSpace(implSessionId)
+                && string.Equals(trimmedRevSession, implSessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"审查步骤 '{revStepId}' 的会话（{trimmedRevSession}）与上游实现步骤 '{implStepLabel ?? "implementation"}' 复用了同一 SessionId。",
+                    "REVIEWER_NOT_INDEPENDENT");
+            }
+
+            if (item.RequireDistinctReviewers && !seenReviewerSessions.Add(trimmedRevSession))
+            {
+                return new WorkflowCheckItemOutcome(
+                    WorkflowCheckKind.ReviewerIndependent,
+                    false,
+                    $"多独立评审校验失败：审查步骤 '{revStepId}' 与其他评审步骤复用了同一会话（{trimmedRevSession}）。",
+                    "REVIEWERS_NOT_DISTINCT");
+            }
+
+            if (requireCandidateMatch)
+            {
+                string? revFp = null;
+                if (context.StepCandidateFingerprints is not null
+                    && context.StepCandidateFingerprints.TryGetValue(revStepId, out string? explicitFp))
+                {
+                    revFp = explicitFp;
+                }
+                if (string.IsNullOrWhiteSpace(revFp)
+                    && context.TemplateContext.Steps.TryGetValue(revStepId, out WorkflowStepOutput? stepOut))
+                {
+                    revFp = stepOut.CandidateFingerprint;
+                }
+                revFp ??= context.ReviewerCandidateFingerprint ?? context.ReviewedCandidateFingerprint;
+
+                if (string.IsNullOrWhiteSpace(revFp))
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ReviewerIndependent,
+                        false,
+                        $"审查步骤 '{revStepId}' 缺少候选指纹（candidateFingerprint），无法证明审查的是当前工作区代码。",
+                        "REVIEW_FINGERPRINT_MISSING");
+                }
+
+                if (!string.Equals(revFp.Trim(), context.CurrentCandidateFingerprint!.Trim(), StringComparison.Ordinal))
+                {
+                    return new WorkflowCheckItemOutcome(
+                        WorkflowCheckKind.ReviewerIndependent,
+                        false,
+                        $"审查步骤 '{revStepId}' 的指纹（{revFp}）与当前工作区候选指纹（{context.CurrentCandidateFingerprint}）不一致。",
+                        "REVIEW_FINGERPRINT_MISMATCH");
+                }
+            }
+
+            summaryParts.Add($"{revStepId}:{trimmedRevSession}");
+        }
+
+        return new WorkflowCheckItemOutcome(
+            WorkflowCheckKind.ReviewerIndependent,
+            true,
+            $"多独立审查校验通过（{string.Join(", ", summaryParts)}；implSession={implSessionId ?? "-"}）。");
     }
 
     private static WorkflowCheckItemOutcome EvaluateTestPassedCheck(

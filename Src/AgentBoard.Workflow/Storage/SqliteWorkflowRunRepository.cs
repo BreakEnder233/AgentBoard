@@ -66,6 +66,15 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     StepGlobalAttemptsJson TEXT NOT NULL,
                     LoopDomainIterationsJson TEXT NOT NULL,
                     StepOutputsJson TEXT NOT NULL,
+                    ActiveParallelBranchesJson TEXT NOT NULL DEFAULT '[]',
+                    TotalInputTokens INTEGER NOT NULL DEFAULT 0,
+                    TotalOutputTokens INTEGER NOT NULL DEFAULT 0,
+                    TotalCachedTokens INTEGER NOT NULL DEFAULT 0,
+                    TotalEstimatedCostUsd REAL NOT NULL DEFAULT 0,
+                    BudgetExceededTriggered INTEGER NOT NULL DEFAULT 0,
+                    CurrentRound INTEGER NOT NULL DEFAULT 1,
+                    RoundStartCheckpointId TEXT NULL,
+                    LastCheckpointId TEXT NULL,
                     StorageDirPath TEXT NULL,
                     SessionId TEXT NULL,
                     AdapterName TEXT NULL,
@@ -90,6 +99,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     StepKind INTEGER NOT NULL,
                     SubflowInstanceId TEXT NULL,
                     SubflowDomainId TEXT NULL,
+                    ParentExecutionId TEXT NULL,
+                    ParallelBranchId TEXT NULL,
+                    RoundIndex INTEGER NOT NULL DEFAULT 1,
                     GlobalAttempt INTEGER NOT NULL,
                     LoopIteration INTEGER NOT NULL,
                     StepToken TEXT NOT NULL,
@@ -103,6 +115,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     NextStepId TEXT NULL,
                     TransitionEdgeKind TEXT NULL,
                     OutputJson TEXT NULL,
+                    MetricsJson TEXT NULL,
+                    BeforeCheckpointId TEXT NULL,
+                    AfterCheckpointId TEXT NULL,
                     Error TEXT NULL,
                     InputTokens INTEGER NOT NULL DEFAULT 0,
                     OutputTokens INTEGER NOT NULL DEFAULT 0,
@@ -119,9 +134,50 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     ON WorkflowStepExecutions(RunId, Sequence);
                 """);
             cmd.ExecuteNonQuery();
+            EnsureRunColumns(conn, tx);
             EnsureStepExecutionColumns(conn, tx);
             return 0;
         });
+    }
+
+    private static void EnsureRunColumns(SqliteConnection conn, SqliteTransaction? tx)
+    {
+        HashSet<string> existing = new(StringComparer.OrdinalIgnoreCase);
+        using (SqliteCommand infoCmd = CreateCommand(conn, tx, "PRAGMA table_info(WorkflowRuns);"))
+        using (SqliteDataReader reader = infoCmd.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                existing.Add(reader.GetString(1));
+            }
+        }
+
+        (string Column, string Definition)[] migrations =
+        [
+            ("ActiveParallelBranchesJson", "TEXT NOT NULL DEFAULT '[]'"),
+            ("TotalInputTokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("TotalOutputTokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("TotalCachedTokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("TotalEstimatedCostUsd", "REAL NOT NULL DEFAULT 0"),
+            ("BudgetExceededTriggered", "INTEGER NOT NULL DEFAULT 0"),
+            ("CurrentRound", "INTEGER NOT NULL DEFAULT 1"),
+            ("RoundStartCheckpointId", "TEXT NULL"),
+            ("LastCheckpointId", "TEXT NULL")
+        ];
+
+        foreach ((string column, string definition) in migrations)
+        {
+            if (existing.Contains(column))
+            {
+                continue;
+            }
+
+            using SqliteCommand alterCmd = CreateCommand(
+                conn,
+                tx,
+                $"ALTER TABLE WorkflowRuns ADD COLUMN {column} {definition};");
+            alterCmd.ExecuteNonQuery();
+        }
     }
 
     private static void EnsureStepExecutionColumns(SqliteConnection conn, SqliteTransaction? tx)
@@ -143,7 +199,13 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             ("CachedTokens", "INTEGER NOT NULL DEFAULT 0"),
             ("EstimatedCostUsd", "REAL NOT NULL DEFAULT 0"),
             ("UsageSource", "TEXT NULL"),
-            ("AdvanceRejectionCount", "INTEGER NOT NULL DEFAULT 0")
+            ("AdvanceRejectionCount", "INTEGER NOT NULL DEFAULT 0"),
+            ("ParentExecutionId", "TEXT NULL"),
+            ("ParallelBranchId", "TEXT NULL"),
+            ("RoundIndex", "INTEGER NOT NULL DEFAULT 1"),
+            ("MetricsJson", "TEXT NULL"),
+            ("BeforeCheckpointId", "TEXT NULL"),
+            ("AfterCheckpointId", "TEXT NULL")
         ];
 
         foreach ((string column, string definition) in migrations)
@@ -223,13 +285,17 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     CompiledGraphJson, InputsJson, Status, CurrentStepId, CurrentExecutionId, ActiveSubflowDomainId,
                     CurrentStepToken, ApprovalNonce, TotalStepsExecuted, StepGlobalAttemptsJson,
                     LoopDomainIterationsJson, StepOutputsJson, StorageDirPath, SessionId, AdapterName, Model,
-                    LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+                    LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc,
+                    ActiveParallelBranchesJson, TotalInputTokens, TotalOutputTokens, TotalCachedTokens,
+                    TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId
                 ) VALUES (
                     $runId, $carrierKind, $taskId, $repoId, $workflowId, $workflowName, $workflowSourceSha256,
                     $compiledGraphJson, $inputsJson, $status, $currentStepId, $currentExecutionId, $activeSubflowDomainId,
                     $currentStepToken, $approvalNonce, $totalStepsExecuted, $stepGlobalAttemptsJson,
                     $loopDomainIterationsJson, $stepOutputsJson, $storageDirPath, $sessionId, $adapterName, $model,
-                    $lastError, $outcomeSummary, $createdAtUtc, $updatedAtUtc, $completedAtUtc
+                    $lastError, $outcomeSummary, $createdAtUtc, $updatedAtUtc, $completedAtUtc,
+                    $activeParallelBranchesJson, $totalInputTokens, $totalOutputTokens, $totalCachedTokens,
+                    $totalEstimatedCostUsd, $budgetExceededTriggered, $currentRound, $roundStartCheckpointId, $lastCheckpointId
                 );
                 """);
             BindRunParameters(cmd, run);
@@ -271,7 +337,16 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     OutcomeSummary = $outcomeSummary,
                     CreatedAtUtc = $createdAtUtc,
                     UpdatedAtUtc = $updatedAtUtc,
-                    CompletedAtUtc = $completedAtUtc
+                    CompletedAtUtc = $completedAtUtc,
+                    ActiveParallelBranchesJson = $activeParallelBranchesJson,
+                    TotalInputTokens = $totalInputTokens,
+                    TotalOutputTokens = $totalOutputTokens,
+                    TotalCachedTokens = $totalCachedTokens,
+                    TotalEstimatedCostUsd = $totalEstimatedCostUsd,
+                    BudgetExceededTriggered = $budgetExceededTriggered,
+                    CurrentRound = $currentRound,
+                    RoundStartCheckpointId = $roundStartCheckpointId,
+                    LastCheckpointId = $lastCheckpointId
                 WHERE RunId = $runId;
                 """);
             BindRunParameters(cmd, run);
@@ -402,13 +477,15 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     GlobalAttempt, LoopIteration, StepToken, Status, SessionId, AdapterName, Model,
                     TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
                     Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
-                    AdvanceRejectionCount, StartedAtUtc, EndedAtUtc
+                    AdvanceRejectionCount, StartedAtUtc, EndedAtUtc,
+                    ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId
                 ) VALUES (
                     $executionId, $runId, $sequence, $stepId, $stepKind, $subflowInstanceId, $subflowDomainId,
                     $globalAttempt, $loopIteration, $stepToken, $status, $sessionId, $adapterName, $model,
                     $testRunId, $candidateFingerprint, $verdict, $nextStepId, $transitionEdgeKind, $outputJson,
                     $error, $inputTokens, $outputTokens, $cachedTokens, $estimatedCostUsd, $usageSource,
-                    $advanceRejectionCount, $startedAtUtc, $endedAtUtc
+                    $advanceRejectionCount, $startedAtUtc, $endedAtUtc,
+                    $parentExecutionId, $parallelBranchId, $roundIndex, $metricsJson, $beforeCheckpointId, $afterCheckpointId
                 );
                 """);
             BindExecutionParameters(cmd, execution);
@@ -450,7 +527,13 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
                     UsageSource = $usageSource,
                     AdvanceRejectionCount = $advanceRejectionCount,
                     StartedAtUtc = $startedAtUtc,
-                    EndedAtUtc = $endedAtUtc
+                    EndedAtUtc = $endedAtUtc,
+                    ParentExecutionId = $parentExecutionId,
+                    ParallelBranchId = $parallelBranchId,
+                    RoundIndex = $roundIndex,
+                    MetricsJson = $metricsJson,
+                    BeforeCheckpointId = $beforeCheckpointId,
+                    AfterCheckpointId = $afterCheckpointId
                 WHERE ExecutionId = $executionId;
                 """);
             BindExecutionParameters(cmd, execution);
@@ -559,7 +642,9 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         CompiledGraphJson, InputsJson, Status, CurrentStepId, CurrentExecutionId, ActiveSubflowDomainId,
         CurrentStepToken, ApprovalNonce, TotalStepsExecuted, StepGlobalAttemptsJson,
         LoopDomainIterationsJson, StepOutputsJson, StorageDirPath, SessionId, AdapterName, Model,
-        LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc
+        LastError, OutcomeSummary, CreatedAtUtc, UpdatedAtUtc, CompletedAtUtc,
+        ActiveParallelBranchesJson, TotalInputTokens, TotalOutputTokens, TotalCachedTokens,
+        TotalEstimatedCostUsd, BudgetExceededTriggered, CurrentRound, RoundStartCheckpointId, LastCheckpointId
         """;
 
     private const string ExecutionSelectColumns = """
@@ -567,7 +652,8 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         GlobalAttempt, LoopIteration, StepToken, Status, SessionId, AdapterName, Model,
         TestRunId, CandidateFingerprint, Verdict, NextStepId, TransitionEdgeKind, OutputJson,
         Error, InputTokens, OutputTokens, CachedTokens, EstimatedCostUsd, UsageSource,
-        AdvanceRejectionCount, StartedAtUtc, EndedAtUtc
+        AdvanceRejectionCount, StartedAtUtc, EndedAtUtc,
+        ParentExecutionId, ParallelBranchId, RoundIndex, MetricsJson, BeforeCheckpointId, AfterCheckpointId
         """;
 
     private static void BindRunParameters(SqliteCommand cmd, WorkflowRunRecord run)
@@ -600,6 +686,15 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$createdAtUtc", run.CreatedAtUtc.ToString("O"));
         cmd.Parameters.AddWithValue("$updatedAtUtc", run.UpdatedAtUtc.ToString("O"));
         cmd.Parameters.AddWithValue("$completedAtUtc", run.CompletedAtUtc.HasValue ? run.CompletedAtUtc.Value.ToString("O") : DBNull.Value);
+        cmd.Parameters.AddWithValue("$activeParallelBranchesJson", JsonSerializer.Serialize(run.ActiveParallelBranches ?? [], BoardJsonOptions.McpCompact));
+        cmd.Parameters.AddWithValue("$totalInputTokens", Math.Max(0L, run.TotalInputTokens));
+        cmd.Parameters.AddWithValue("$totalOutputTokens", Math.Max(0L, run.TotalOutputTokens));
+        cmd.Parameters.AddWithValue("$totalCachedTokens", Math.Max(0L, run.TotalCachedTokens));
+        cmd.Parameters.AddWithValue("$totalEstimatedCostUsd", (double)Math.Max(0m, run.TotalEstimatedCostUsd));
+        cmd.Parameters.AddWithValue("$budgetExceededTriggered", run.BudgetExceededTriggered ? 1 : 0);
+        cmd.Parameters.AddWithValue("$currentRound", Math.Max(1, run.CurrentRound));
+        cmd.Parameters.AddWithValue("$roundStartCheckpointId", (object?)run.RoundStartCheckpointId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$lastCheckpointId", (object?)run.LastCheckpointId ?? DBNull.Value);
     }
 
     private static WorkflowRunRecord ReadRun(SqliteDataReader reader)
@@ -607,6 +702,7 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         string attemptsJson = reader.GetString(16);
         string loopsJson = reader.GetString(17);
         string outputsJson = reader.GetString(18);
+        string parallelBranchesJson = reader.IsDBNull(28) ? "[]" : reader.GetString(28);
 
         return new WorkflowRunRecord
         {
@@ -639,7 +735,16 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             UpdatedAtUtc = DateTimeOffset.Parse(reader.GetString(26), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
             CompletedAtUtc = reader.IsDBNull(27)
                 ? null
-                : DateTimeOffset.Parse(reader.GetString(27), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                : DateTimeOffset.Parse(reader.GetString(27), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            ActiveParallelBranches = DeserializeList<WorkflowActiveParallelBranch>(parallelBranchesJson),
+            TotalInputTokens = reader.IsDBNull(29) ? 0L : reader.GetInt64(29),
+            TotalOutputTokens = reader.IsDBNull(30) ? 0L : reader.GetInt64(30),
+            TotalCachedTokens = reader.IsDBNull(31) ? 0L : reader.GetInt64(31),
+            TotalEstimatedCostUsd = reader.IsDBNull(32) ? 0m : Convert.ToDecimal(reader.GetDouble(32), CultureInfo.InvariantCulture),
+            BudgetExceededTriggered = !reader.IsDBNull(33) && reader.GetInt32(33) != 0,
+            CurrentRound = reader.IsDBNull(34) ? 1 : Math.Max(1, reader.GetInt32(34)),
+            RoundStartCheckpointId = reader.IsDBNull(35) ? null : reader.GetString(35),
+            LastCheckpointId = reader.IsDBNull(36) ? null : reader.GetString(36)
         };
     }
 
@@ -676,6 +781,12 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
         cmd.Parameters.AddWithValue("$advanceRejectionCount", Math.Max(0, execution.AdvanceRejectionCount));
         cmd.Parameters.AddWithValue("$startedAtUtc", execution.StartedAtUtc.ToString("O"));
         cmd.Parameters.AddWithValue("$endedAtUtc", execution.EndedAtUtc.HasValue ? execution.EndedAtUtc.Value.ToString("O") : DBNull.Value);
+        cmd.Parameters.AddWithValue("$parentExecutionId", (object?)execution.ParentExecutionId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$parallelBranchId", (object?)execution.ParallelBranchId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$roundIndex", Math.Max(1, execution.RoundIndex));
+        cmd.Parameters.AddWithValue("$metricsJson", (object?)execution.MetricsJson ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$beforeCheckpointId", (object?)execution.BeforeCheckpointId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$afterCheckpointId", (object?)execution.AfterCheckpointId ?? DBNull.Value);
     }
 
     private static WorkflowStepExecutionRecord ReadExecution(SqliteDataReader reader)
@@ -714,8 +825,24 @@ public sealed class SqliteWorkflowRunRepository : IWorkflowRunRepository
             StartedAtUtc = DateTimeOffset.Parse(reader.GetString(27), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
             EndedAtUtc = reader.IsDBNull(28)
                 ? null
-                : DateTimeOffset.Parse(reader.GetString(28), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                : DateTimeOffset.Parse(reader.GetString(28), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            ParentExecutionId = reader.IsDBNull(29) ? null : reader.GetString(29),
+            ParallelBranchId = reader.IsDBNull(30) ? null : reader.GetString(30),
+            RoundIndex = reader.IsDBNull(31) ? 1 : Math.Max(1, reader.GetInt32(31)),
+            MetricsJson = reader.IsDBNull(32) ? null : reader.GetString(32),
+            BeforeCheckpointId = reader.IsDBNull(33) ? null : reader.GetString(33),
+            AfterCheckpointId = reader.IsDBNull(34) ? null : reader.GetString(34)
         };
+    }
+
+    private static List<TItem> DeserializeList<TItem>(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+
+        return JsonSerializer.Deserialize<List<TItem>>(json, BoardJsonOptions.McpCompact) ?? [];
     }
 
     private static Dictionary<string, TValue> DeserializeDict<TValue>(string json)

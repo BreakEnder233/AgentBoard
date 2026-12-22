@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -63,7 +64,19 @@ public sealed partial class TaskGovernanceService
         "**/bin/**",
         "**/obj/**",
         "**/node_modules/**",
-        "**/.vs/**"
+        "**/.vs/**",
+        "Temp/**",
+        "Library/**",
+        "**/TestResults/**",
+        "**/__pycache__/**",
+        "**/.pytest_cache/**",
+        "**/.mypy_cache/**",
+        "**/.cache/**",
+        "**/.idea/**",
+        "**/.venv/**",
+        "**/.next/**",
+        "**/.nuxt/**",
+        "**/.gradle/**"
     ];
     private readonly ConcurrentDictionary<string, ReadOnlyWorkspaceBaseline> _readOnlyBaselines = new(StringComparer.Ordinal);
 
@@ -1142,9 +1155,54 @@ public sealed partial class TaskGovernanceService
             {
                 return;
             }
+
+            IReadOnlyList<TaskParentAuditRound> allAudits = _govRepository.GetParentAuditRounds(task.Id);
+            TaskParentAuditRound? matchingAudit = allAudits
+                .Where(a => string.Equals(a.ParentCandidateFingerprint, currentCandidateFingerprint, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(a => a.RoundNumber)
+                .ThenByDescending(a => a.Id)
+                .FirstOrDefault();
+            if (matchingAudit is { Verdict: Enum_ReviewVerdict.Passed })
+            {
+                return;
+            }
         }
 
-        TaskReviewRecord? latest = _govRepository.GetLatestReview(task.Id);
+        // 优先按 currentCandidateFingerprint 查找该候选版本的最新评审记录（支持回滚到历史已审通过轮次时避免 REVIEW_STALE 死锁）
+        IReadOnlyList<TaskReviewRecord> allReviews = _govRepository.GetReviews(task.Id);
+        TaskReviewRecord? matchedReview = allReviews
+            .Where(r => string.Equals(r.CandidateFingerprint, currentCandidateFingerprint, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(r => r.Id)
+            .FirstOrDefault();
+
+        if (matchedReview is not null)
+        {
+            if (matchedReview.Verdict != Enum_ReviewVerdict.Passed)
+            {
+                throw new GovernanceGateException(
+                    "REVIEW_NOT_PASSED",
+                    task.Id,
+                    $"工单 #{task.Id} 当前候选版本的最近评审结论为 {matchedReview.Verdict}（非 Passed），不能交卷。",
+                    candidateFingerprint: currentCandidateFingerprint,
+                    suggestedActions: [$"修复评审意见后重新执行 agentboard gov record-review {task.Id} --verdict Passed"]);
+            }
+
+            if (_config.ReviewPolicy == Enum_ReviewPolicy.RequiredHuman &&
+                !string.Equals(matchedReview.ReviewerRole, "user", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new GovernanceGateException(
+                    "HUMAN_REVIEW_REQUIRED",
+                    task.Id,
+                    $"仓库要求必须由人工签发评审通过结论（RequiredHuman），当前候选版本最新评审角色为 {matchedReview.ReviewerRole}。",
+                    candidateFingerprint: currentCandidateFingerprint,
+                    suggestedActions: ["请在看板界面由人工确认评审通过"]);
+            }
+
+            return;
+        }
+
+        TaskReviewRecord? latest = allReviews.OrderByDescending(r => r.Id).FirstOrDefault()
+            ?? _govRepository.GetLatestReview(task.Id);
         if (latest is null)
         {
             throw new GovernanceGateException(
@@ -2850,11 +2908,29 @@ public sealed partial class TaskGovernanceService
         {
             if (!baseline.FileHashes.TryGetValue(path, out string? baseHash))
             {
-                added.Add(path);
+                if (curHash.EndsWith(":<deleted>", StringComparison.Ordinal))
+                {
+                    deleted.Add(path);
+                }
+                else if (IsGitFastTrackedModifyHash(curHash))
+                {
+                    modified.Add(path);
+                }
+                else
+                {
+                    added.Add(path);
+                }
             }
             else if (!string.Equals(baseHash, curHash, StringComparison.OrdinalIgnoreCase))
             {
-                modified.Add(path);
+                if (curHash.EndsWith(":<deleted>", StringComparison.Ordinal))
+                {
+                    deleted.Add(path);
+                }
+                else
+                {
+                    modified.Add(path);
+                }
             }
         }
 
@@ -3111,6 +3187,12 @@ public sealed partial class TaskGovernanceService
         AddRelativeSubdirIgnore(ignorePatterns, fullRoot, _config.WorktreeRoot);
         ScopePathMatcher.ScopeRuleSet ignoreRules = ScopePathMatcher.Compile(ignorePatterns);
 
+        // Git 只读快路径：仅跑 git rev-parse HEAD + git status --porcelain -z -uall 并只对脏/未跟踪文件算 SHA-256；异常自动回退目录全扫。
+        if (TryCaptureGitReadOnlySnapshot(fullRoot, gitHeadSig, ignoreRules, out (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) fastSnapshot))
+        {
+            return fastSnapshot;
+        }
+
         List<(string RelPath, string FullPath)> files = [];
         int maxFiles = Math.Max(5_000, _config.SnapshotMaxFiles);
         Stack<string> pendingDirs = new();
@@ -3205,6 +3287,209 @@ public sealed partial class TaskGovernanceService
 
         string fingerprint = ComputeBytesSha256(Encoding.UTF8.GetBytes(sb.ToString()));
         return (gitHeadSig, map, fingerprint);
+    }
+
+    private static bool IsGitFastTrackedModifyHash(string hashValue)
+    {
+        if (hashValue.Length < 4 || hashValue[2] != ':')
+        {
+            return false;
+        }
+
+        char x = hashValue[0];
+        char y = hashValue[1];
+        return x is 'M' or 'T' or 'R' or 'C' or 'U'
+            || y is 'M' or 'T' or 'U';
+    }
+
+    private static bool TryCaptureGitReadOnlySnapshot(
+        string fullRoot,
+        string fileGitHeadSig,
+        ScopePathMatcher.ScopeRuleSet ignoreRules,
+        out (string GitHeadSignature, Dictionary<string, string> FileHashes, string Fingerprint) snapshot)
+    {
+        snapshot = default;
+
+        string dotGitPath = Path.Combine(fullRoot, ".git");
+        if (!Directory.Exists(dotGitPath) && !File.Exists(dotGitPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!TryRunGitUtf8(fullRoot, ["rev-parse", "HEAD"], timeoutMs: 8_000, out string headOut))
+            {
+                return false;
+            }
+
+            string headCommit = headOut.Trim();
+            if (string.IsNullOrWhiteSpace(headCommit))
+            {
+                return false;
+            }
+
+            if (!TryRunGitUtf8(fullRoot, ["-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"], timeoutMs: 15_000, out string statusOut))
+            {
+                return false;
+            }
+
+            string effectiveHeadSig = string.IsNullOrWhiteSpace(fileGitHeadSig)
+                ? headCommit
+                : (fileGitHeadSig.Contains(headCommit, StringComparison.OrdinalIgnoreCase)
+                    ? fileGitHeadSig
+                    : $"{fileGitHeadSig}|{headCommit}");
+
+            List<(string StatusXY, string RelPath)> dirtyEntries = [];
+            int pos = 0;
+            while (pos < statusOut.Length)
+            {
+                int nul = statusOut.IndexOf('\0', pos);
+                if (nul < 0)
+                {
+                    break;
+                }
+
+                string record = statusOut[pos..nul];
+                pos = nul + 1;
+
+                if (record.Length < 4)
+                {
+                    continue;
+                }
+
+                string statusXY = record[..2];
+                char x = statusXY[0];
+                char y = statusXY[1];
+                string rawPath = record[3..];
+
+                // R (rename) / C (copy) entries emit TWO NUL-terminated paths: `XY NEW_PATH\0OLD_PATH\0`.
+                // Consume the second path immediately so it is never misparsed as a status record!
+                string? oldRenamePath = null;
+                if (x is 'R' or 'C' || y is 'R' or 'C')
+                {
+                    int oldNul = statusOut.IndexOf('\0', pos);
+                    if (oldNul >= 0)
+                    {
+                        oldRenamePath = statusOut[pos..oldNul];
+                        pos = oldNul + 1;
+                    }
+                    else
+                    {
+                        pos = statusOut.Length;
+                    }
+                }
+
+                string normPath = ScopePathMatcher.NormalizePath(rawPath, allowTrailingSlash: false);
+                if (!string.IsNullOrEmpty(normPath) && !ignoreRules.IsMatch(normPath))
+                {
+                    dirtyEntries.Add((statusXY, normPath));
+                }
+
+                if (!string.IsNullOrEmpty(oldRenamePath) && (x == 'R' || y == 'R'))
+                {
+                    string normOld = ScopePathMatcher.NormalizePath(oldRenamePath, allowTrailingSlash: false);
+                    if (!string.IsNullOrEmpty(normOld) && !ignoreRules.IsMatch(normOld))
+                    {
+                        dirtyEntries.Add(("R-", normOld));
+                    }
+                }
+            }
+
+            dirtyEntries.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.RelPath, b.RelPath));
+
+            Dictionary<string, string> map = new(dirtyEntries.Count, StringComparer.OrdinalIgnoreCase);
+            foreach ((string statusXY, string relPath) in dirtyEntries)
+            {
+                if (statusXY == "R-")
+                {
+                    map[relPath] = "R-:<deleted>";
+                    continue;
+                }
+
+                string fullPath = Path.Combine(fullRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(fullPath))
+                {
+                    try
+                    {
+                        map[relPath] = $"{statusXY}:{ComputeFileSha256(fullPath)}";
+                    }
+                    catch
+                    {
+                        map[relPath] = $"{statusXY}:<unreadable>";
+                    }
+                }
+                else if (Directory.Exists(fullPath))
+                {
+                    map[relPath] = $"{statusXY}:<dir>";
+                }
+                else
+                {
+                    map[relPath] = $"{statusXY}:<deleted>";
+                }
+            }
+
+            StringBuilder sb = new();
+            sb.Append("MODE:git-fast\n");
+            sb.Append("HEAD:").Append(effectiveHeadSig).Append('\n');
+            foreach (string key in map.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+            {
+                sb.Append(key).Append(':').Append(map[key]).Append('\n');
+            }
+
+            string fingerprint = ComputeBytesSha256(Encoding.UTF8.GetBytes(sb.ToString()));
+            snapshot = (effectiveHeadSig, map, fingerprint);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryRunGitUtf8(string workingDir, IReadOnlyList<string> args, int timeoutMs, out string stdout)
+    {
+        stdout = string.Empty;
+        ProcessStartInfo psi = new()
+        {
+            FileName = "git",
+            WorkingDirectory = workingDir,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            CreateNoWindow = true
+        };
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using Process? process = Process.Start(psi);
+        if (process is null)
+        {
+            return false;
+        }
+
+        Task<string> outTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> errTask = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // 忽略超时进程清理异常
+            }
+            return false;
+        }
+
+        stdout = outTask.GetAwaiter().GetResult();
+        _ = errTask.GetAwaiter().GetResult();
+        return process.ExitCode == 0;
     }
 
     private static string ReadGitHeadSignature(string rootDir)

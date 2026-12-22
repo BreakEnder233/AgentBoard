@@ -1,6 +1,55 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace AgentBoard.Workflow.Dsl;
+
+/// <summary>
+/// 宽松标量转字符串 JSON 转换器：兼容 JSON 数字、布尔值与字符串（如 budgets.maxTotalTokens: 100000 或 "{{inputs.maxTokens}}"）。
+/// </summary>
+public sealed class FlexibleScalarToStringJsonConverter : JsonConverter<string?>
+{
+    public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        return reader.TokenType switch
+        {
+            JsonTokenType.Null => null,
+            JsonTokenType.String => reader.GetString(),
+            JsonTokenType.True => "true",
+            JsonTokenType.False => "false",
+            JsonTokenType.Number => ReadNumberAsString(ref reader),
+            _ => throw new JsonException($"无法将 JSON 标记 {reader.TokenType} 转换为标量字符串。")
+        };
+    }
+
+    public override void Write(Utf8JsonWriter writer, string? value, JsonSerializerOptions options)
+    {
+        if (value is null)
+        {
+            writer.WriteNullValue();
+        }
+        else
+        {
+            writer.WriteStringValue(value);
+        }
+    }
+
+    private static string ReadNumberAsString(ref Utf8JsonReader reader)
+    {
+        if (reader.TryGetInt64(out long longVal))
+        {
+            return longVal.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (reader.TryGetDecimal(out decimal decVal))
+        {
+            return decVal.ToString(CultureInfo.InvariantCulture);
+        }
+
+        return reader.GetDouble().ToString("G17", CultureInfo.InvariantCulture);
+    }
+}
 
 public static partial class WorkflowLimits
 {
@@ -9,7 +58,7 @@ public static partial class WorkflowLimits
     public const int MaxYamlEvents = 20_000;
     public const int MaxYamlNestingDepth = 32;
     public const int DefaultMaxTotalSteps = 50;
-    public const int MaxAllowedTotalSteps = 200;
+    public const int MaxAllowedTotalSteps = 1000;
     public const int MaxSubflowDepth = 5;
     public const int MinMaxIterations = 1;
     public const int MaxMaxIterations = 50;
@@ -18,7 +67,15 @@ public static partial class WorkflowLimits
     public const int MaxMaxExitConditionRejections = 10;
     public const int MaxSkillBytes = 32 * 1024;
     public const int MaxStepSkillsTotalBytes = 64 * 1024;
-    public const int MaxSkillsPerStep = 5;
+    public const int MaxSkillsPerStep = 8;
+    public const int MaxParallelBranches = 6;
+    public const int DefaultContextPrefixMaxBytes = 6144;
+    public const int MinContextPrefixMaxBytes = 256;
+    public const int MaxContextPrefixMaxBytes = 32768;
+    public const int MaxContextPrefixFiles = 5;
+    public const int DefaultDiffMaxBytes = 16384;
+    public const int MinDiffMaxBytes = 1024;
+    public const int MaxDiffMaxBytes = 65536;
     public const int DefaultKnowledgeMaxItems = 5;
     public const int MaxKnowledgeMaxItems = 20;
     public const int DefaultKnowledgeMaxBytes = 2048;
@@ -120,7 +177,29 @@ public enum WorkflowStepKind
     Decision = 3,
     Deliver = 4,
     Subflow = 5,
-    Publish = 6
+    Publish = 6,
+    Parallel = 7
+}
+
+public enum WorkflowParallelJoinMode
+{
+    All = 0,
+    FailFast = 1
+}
+
+public enum WorkflowCheckpointMode
+{
+    None = 0,
+    Before = 1,
+    After = 2,
+    Both = 3
+}
+
+public enum WorkflowDiffMode
+{
+    None = 0,
+    Round = 1,
+    Cumulative = 2
 }
 
 public enum WorkflowPublishMode
@@ -221,7 +300,26 @@ public enum WorkflowEdgeKind
     DecisionBranch = 5,
     OnMergeFail = 6,
     OnMaxIterations = 7,
-    Skip = 8
+    Skip = 8,
+    OnBudgetExceeded = 9
+}
+
+public sealed class WorkflowContextPrefixSpec
+{
+    public List<string> Files { get; set; } = [];
+    public int? MaxBytes { get; set; }
+    public bool? IncludeMissingHint { get; set; }
+}
+
+public sealed class WorkflowBudgetsSpec
+{
+    [JsonConverter(typeof(FlexibleScalarToStringJsonConverter))]
+    public string? MaxTotalTokens { get; set; }
+
+    [JsonConverter(typeof(FlexibleScalarToStringJsonConverter))]
+    public string? MaxEstimatedCostUsd { get; set; }
+
+    public string? OnBudgetExceeded { get; set; }
 }
 
 public sealed class WorkflowDefinition
@@ -235,6 +333,8 @@ public sealed class WorkflowDefinition
     public int? MaxTotalSteps { get; set; }
     public Dictionary<string, WorkflowInputSpec> Inputs { get; set; } = new(StringComparer.Ordinal);
     public List<string> Exits { get; set; } = [];
+    public WorkflowContextPrefixSpec? ContextPrefix { get; set; }
+    public WorkflowBudgetsSpec? Budgets { get; set; }
     public WorkflowDefaultsSpec? Defaults { get; set; }
     public List<WorkflowStepDefinition> Steps { get; set; } = [];
 }
@@ -251,6 +351,9 @@ public sealed class WorkflowKnowledgeSpec
 {
     public bool? Enabled { get; set; }
     public string? SourceKind { get; set; }
+    public string? Category { get; set; }
+    public string? Scope { get; set; }
+    public string? Mode { get; set; }
     public int? MaxItems { get; set; }
     public int? MaxBytes { get; set; }
     public string? Query { get; set; }
@@ -306,6 +409,7 @@ public sealed class WorkflowCheckItemSpec
     public string? PathScope { get; set; }
     public bool? NonEmpty { get; set; }
     public long? MinBytes { get; set; }
+    public long? MaxBytes { get; set; }
     public string? ContainsRegex { get; set; }
     public string? NotContainsRegex { get; set; }
 
@@ -317,7 +421,11 @@ public sealed class WorkflowCheckItemSpec
 
     // reviewer_independent
     public string? AgainstStepId { get; set; }
+    public List<string> StepIds { get; set; } = [];
+    public bool? RequireDistinctReviewers { get; set; }
     public bool? RequireCandidateMatch { get; set; }
+    [JsonConverter(typeof(FlexibleScalarToStringJsonConverter))]
+    public string? RequireCandidateMatchMode { get; set; }
 
     // test_passed
     public string? VerifyPreset { get; set; }
@@ -339,9 +447,34 @@ public sealed class WorkflowDecisionBranch
     public string Target { get; set; } = string.Empty;
     public WorkflowDecisionRole Role { get; set; } = WorkflowDecisionRole.Pass;
     public bool? CountsTowardLoop { get; set; }
+    public bool StartsNewRound { get; set; }
     public string? Description { get; set; }
 
     public bool EffectiveCountsTowardLoop => CountsTowardLoop ?? (Role == WorkflowDecisionRole.Fail);
+}
+
+public sealed class WorkflowParallelBranchDefinition
+{
+    public string Id { get; set; } = string.Empty;
+    public string? Title { get; set; }
+    public string? Description { get; set; }
+    public string? When { get; set; }
+    public WorkflowWorkspaceMode? Workspace { get; set; }
+    public WorkflowSessionMode? Session { get; set; }
+    public WorkflowSessionLocalFallback? SessionLocalFallback { get; set; }
+    public string? Adapter { get; set; }
+    public string? Model { get; set; }
+    public string? Prompt { get; set; }
+    public string? PromptFile { get; set; }
+    public List<string> Skills { get; set; } = [];
+    public WorkflowKnowledgeSpec? Knowledge { get; set; }
+    public WorkflowEvidenceKind? EvidenceKind { get; set; }
+    public WorkflowGovernanceBridge? GovernanceBridge { get; set; }
+    public string? GovernanceBridgeEnabled { get; set; }
+    public List<WorkflowArtifactSpec> Outputs { get; set; } = [];
+    public WorkflowExitConditionsSpec? ExitConditions { get; set; }
+    public WorkflowDiffMode? IncludeDiff { get; set; }
+    public int? DiffMaxBytes { get; set; }
 }
 
 public sealed class WorkflowStepDefinition
@@ -355,6 +488,17 @@ public sealed class WorkflowStepDefinition
     // Loop bounds
     public int? MaxIterations { get; set; }
     public string? OnMaxIterations { get; set; }
+
+    // Checkpoints, diff injection & host resource lock
+    public WorkflowCheckpointMode? Checkpoint { get; set; }
+    public string? CheckpointLabel { get; set; }
+    public WorkflowDiffMode? IncludeDiff { get; set; }
+    public int? DiffMaxBytes { get; set; }
+    public string? ResourceLock { get; set; }
+
+    // Parallel fan-out fields
+    public WorkflowParallelJoinMode? JoinMode { get; set; }
+    public List<WorkflowParallelBranchDefinition> ParallelBranches { get; set; } = [];
 
     // Agent fields
     public WorkflowWorkspaceMode? Workspace { get; set; }

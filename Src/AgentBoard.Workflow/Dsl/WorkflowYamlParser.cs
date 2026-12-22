@@ -23,7 +23,10 @@ public static class WorkflowYamlParser
         new SnakeCaseEnumYamlConverter<WorkflowPublishMode>(),
         new SnakeCaseEnumYamlConverter<WorkflowDecisionRole>(),
         new SnakeCaseEnumYamlConverter<WorkflowEvidenceKind>(),
-        new SnakeCaseEnumYamlConverter<WorkflowGovernanceBridge>()
+        new SnakeCaseEnumYamlConverter<WorkflowGovernanceBridge>(),
+        new SnakeCaseEnumYamlConverter<WorkflowParallelJoinMode>(),
+        new SnakeCaseEnumYamlConverter<WorkflowCheckpointMode>(),
+        new SnakeCaseEnumYamlConverter<WorkflowDiffMode>()
     ];
 
     private static readonly IDeserializer Deserializer = BuildDeserializer();
@@ -78,6 +81,10 @@ public static class WorkflowYamlParser
             definition.Inputs ??= new Dictionary<string, WorkflowInputSpec>(StringComparer.Ordinal);
             definition.Exits ??= [];
             definition.Steps ??= [];
+            if (definition.ContextPrefix is not null)
+            {
+                definition.ContextPrefix.Files ??= [];
+            }
             if (definition.Defaults is not null)
             {
                 definition.Defaults.Skills ??= [];
@@ -89,18 +96,69 @@ public static class WorkflowYamlParser
                 step.ArtifactPaths ??= [];
                 step.Args ??= [];
                 step.Branches ??= [];
+                step.ParallelBranches ??= [];
                 step.Checks ??= [];
                 step.With ??= new Dictionary<string, string>(StringComparer.Ordinal);
                 step.Exits ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (WorkflowCheckItemSpec checkItem in step.Checks)
+                {
+                    if (checkItem is not null)
+                    {
+                        checkItem.PassValues ??= [];
+                        checkItem.FailValues ??= [];
+                        checkItem.StepIds ??= [];
+                    }
+                }
                 if (step.Check is not null)
                 {
                     step.Check.PassValues ??= [];
                     step.Check.FailValues ??= [];
                     step.Check.Checks ??= [];
+                    foreach (WorkflowCheckItemSpec checkItem in step.Check.Checks)
+                    {
+                        if (checkItem is not null)
+                        {
+                            checkItem.PassValues ??= [];
+                            checkItem.FailValues ??= [];
+                            checkItem.StepIds ??= [];
+                        }
+                    }
                 }
                 if (step.ExitConditions is not null)
                 {
                     step.ExitConditions.Checks ??= [];
+                    foreach (WorkflowCheckItemSpec checkItem in step.ExitConditions.Checks)
+                    {
+                        if (checkItem is not null)
+                        {
+                            checkItem.PassValues ??= [];
+                            checkItem.FailValues ??= [];
+                            checkItem.StepIds ??= [];
+                        }
+                    }
+                }
+                foreach (WorkflowParallelBranchDefinition branch in step.ParallelBranches)
+                {
+                    if (branch is null)
+                    {
+                        continue;
+                    }
+
+                    branch.Skills ??= [];
+                    branch.Outputs ??= [];
+                    if (branch.ExitConditions is not null)
+                    {
+                        branch.ExitConditions.Checks ??= [];
+                        foreach (WorkflowCheckItemSpec checkItem in branch.ExitConditions.Checks)
+                        {
+                            if (checkItem is not null)
+                            {
+                                checkItem.PassValues ??= [];
+                                checkItem.FailValues ??= [];
+                                checkItem.StepIds ??= [];
+                            }
+                        }
+                    }
                 }
             }
 

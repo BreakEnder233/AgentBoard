@@ -273,6 +273,8 @@ public static class WorkflowYamlSerializer
             .ToList() ?? [];
 
         WorkflowDefaultsSpec? normalizedDefaults = NormalizeDefaults(source.Defaults);
+        WorkflowContextPrefixSpec? normalizedContextPrefix = NormalizeContextPrefix(source.ContextPrefix);
+        WorkflowBudgetsSpec? normalizedBudgets = NormalizeBudgets(source.Budgets);
 
         List<WorkflowStepDefinition> steps = source.Steps?
             .Where(s => s is not null)
@@ -290,9 +292,56 @@ public static class WorkflowYamlSerializer
             MaxTotalSteps = source.MaxTotalSteps,
             Inputs = inputs,
             Exits = exits,
+            ContextPrefix = normalizedContextPrefix,
+            Budgets = normalizedBudgets,
             Defaults = normalizedDefaults,
             Steps = steps
         };
+    }
+
+    private static WorkflowContextPrefixSpec? NormalizeContextPrefix(WorkflowContextPrefixSpec? spec)
+    {
+        if (spec is null)
+        {
+            return null;
+        }
+
+        List<string> files = spec.Files?
+            .Where(f => !string.IsNullOrWhiteSpace(f))
+            .Select(f => f.Trim())
+            .ToList() ?? [];
+
+        WorkflowContextPrefixSpec normalized = new()
+        {
+            Files = files,
+            MaxBytes = spec.MaxBytes,
+            IncludeMissingHint = spec.IncludeMissingHint
+        };
+
+        bool hasAny = normalized.Files.Count > 0
+            || normalized.MaxBytes.HasValue
+            || normalized.IncludeMissingHint.HasValue;
+        return hasAny ? normalized : null;
+    }
+
+    private static WorkflowBudgetsSpec? NormalizeBudgets(WorkflowBudgetsSpec? spec)
+    {
+        if (spec is null)
+        {
+            return null;
+        }
+
+        WorkflowBudgetsSpec normalized = new()
+        {
+            MaxTotalTokens = NullIfWhiteSpace(spec.MaxTotalTokens),
+            MaxEstimatedCostUsd = NullIfWhiteSpace(spec.MaxEstimatedCostUsd),
+            OnBudgetExceeded = NullIfWhiteSpace(spec.OnBudgetExceeded)
+        };
+
+        bool hasAny = normalized.MaxTotalTokens is not null
+            || normalized.MaxEstimatedCostUsd is not null
+            || normalized.OnBudgetExceeded is not null;
+        return hasAny ? normalized : null;
     }
 
     private static WorkflowDefaultsSpec? NormalizeDefaults(WorkflowDefaultsSpec? defaults)
@@ -343,6 +392,9 @@ public static class WorkflowYamlSerializer
         {
             Enabled = knowledge.Enabled,
             SourceKind = NullIfWhiteSpace(knowledge.SourceKind),
+            Category = NullIfWhiteSpace(knowledge.Category),
+            Scope = NullIfWhiteSpace(knowledge.Scope),
+            Mode = NullIfWhiteSpace(knowledge.Mode),
             MaxItems = knowledge.MaxItems,
             MaxBytes = knowledge.MaxBytes,
             Query = NullIfWhiteSpace(NormalizeLineEndingsNullable(knowledge.Query))
@@ -350,6 +402,9 @@ public static class WorkflowYamlSerializer
 
         bool hasAny = normalized.Enabled.HasValue
             || normalized.SourceKind is not null
+            || normalized.Category is not null
+            || normalized.Scope is not null
+            || normalized.Mode is not null
             || normalized.MaxItems.HasValue
             || normalized.MaxBytes.HasValue
             || normalized.Query is not null;
@@ -389,6 +444,18 @@ public static class WorkflowYamlSerializer
             When = NullIfWhiteSpace(step.When),
             MaxIterations = step.MaxIterations,
             OnMaxIterations = NullIfWhiteSpace(step.OnMaxIterations),
+            Checkpoint = step.Checkpoint == WorkflowCheckpointMode.None ? null : step.Checkpoint,
+            CheckpointLabel = NullIfWhiteSpace(step.CheckpointLabel),
+            IncludeDiff = step.IncludeDiff == WorkflowDiffMode.None ? null : step.IncludeDiff,
+            DiffMaxBytes = step.DiffMaxBytes,
+            ResourceLock = NullIfWhiteSpace(step.ResourceLock),
+            JoinMode = step.Kind == WorkflowStepKind.Parallel && step.JoinMode.HasValue && step.JoinMode.Value != WorkflowParallelJoinMode.All
+                ? step.JoinMode
+                : null,
+            ParallelBranches = step.ParallelBranches?
+                .Where(b => b is not null)
+                .Select(NormalizeParallelBranch)
+                .ToList() ?? [],
             Workspace = step.Workspace,
             Session = step.Session,
             SessionLocalFallback = step.SessionLocalFallback,
@@ -434,6 +501,7 @@ public static class WorkflowYamlSerializer
                     Target = b.Target?.Trim() ?? string.Empty,
                     Role = b.Role,
                     CountsTowardLoop = b.CountsTowardLoop,
+                    StartsNewRound = b.StartsNewRound,
                     Description = NullIfWhiteSpace(NormalizeLineEndingsNullable(b.Description))
                 })
                 .ToList() ?? [],
@@ -451,6 +519,43 @@ public static class WorkflowYamlSerializer
         };
     }
 
+    private static WorkflowParallelBranchDefinition NormalizeParallelBranch(WorkflowParallelBranchDefinition branch)
+    {
+        List<WorkflowArtifactSpec> outputs = branch.Outputs?
+            .Where(o => o is not null)
+            .Select(o => new WorkflowArtifactSpec
+            {
+                Path = o.Path?.Trim() ?? string.Empty,
+                Required = o.Required,
+                Role = NullIfWhiteSpace(o.Role),
+                Description = NullIfWhiteSpace(NormalizeLineEndingsNullable(o.Description))
+            })
+            .ToList() ?? [];
+
+        return new WorkflowParallelBranchDefinition
+        {
+            Id = branch.Id?.Trim() ?? string.Empty,
+            Title = NullIfWhiteSpace(branch.Title),
+            Description = NullIfWhiteSpace(NormalizeLineEndingsNullable(branch.Description)),
+            When = NullIfWhiteSpace(branch.When),
+            Workspace = branch.Workspace,
+            Session = branch.Session,
+            SessionLocalFallback = branch.SessionLocalFallback,
+            Adapter = NullIfWhiteSpace(branch.Adapter),
+            Model = NullIfWhiteSpace(branch.Model),
+            Prompt = NullIfWhiteSpace(NormalizeLineEndingsNullable(branch.Prompt)),
+            PromptFile = NullIfWhiteSpace(branch.PromptFile),
+            Skills = branch.Skills?.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList() ?? [],
+            Knowledge = NormalizeKnowledge(branch.Knowledge),
+            EvidenceKind = branch.EvidenceKind == WorkflowEvidenceKind.None ? null : branch.EvidenceKind,
+            GovernanceBridge = branch.GovernanceBridge == WorkflowGovernanceBridge.None ? null : branch.GovernanceBridge,
+            GovernanceBridgeEnabled = NullIfWhiteSpace(branch.GovernanceBridgeEnabled),
+            Outputs = outputs,
+            ExitConditions = NormalizeExitConditions(branch.ExitConditions),
+            IncludeDiff = branch.IncludeDiff == WorkflowDiffMode.None ? null : branch.IncludeDiff,
+            DiffMaxBytes = branch.DiffMaxBytes
+        };
+    }
     private static WorkflowExitConditionsSpec? NormalizeExitConditions(WorkflowExitConditionsSpec? spec)
     {
         if (spec is null)
@@ -523,6 +628,7 @@ public static class WorkflowYamlSerializer
                 PathScope = NullIfWhiteSpace(i.PathScope),
                 NonEmpty = i.NonEmpty,
                 MinBytes = i.MinBytes,
+                MaxBytes = i.MaxBytes,
                 ContainsRegex = NullIfWhiteSpace(i.ContainsRegex),
                 NotContainsRegex = NullIfWhiteSpace(i.NotContainsRegex),
                 VerdictField = NullIfWhiteSpace(i.VerdictField),
@@ -530,7 +636,10 @@ public static class WorkflowYamlSerializer
                 FailValues = i.FailValues?.Where(v => !string.IsNullOrWhiteSpace(v)).Select(v => v.Trim()).ToList() ?? [],
                 MaxBlockingFindings = i.MaxBlockingFindings,
                 AgainstStepId = NullIfWhiteSpace(i.AgainstStepId),
+                StepIds = i.StepIds?.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList() ?? [],
+                RequireDistinctReviewers = i.RequireDistinctReviewers,
                 RequireCandidateMatch = i.RequireCandidateMatch,
+                RequireCandidateMatchMode = NullIfWhiteSpace(i.RequireCandidateMatchMode),
                 VerifyPreset = NullIfWhiteSpace(i.VerifyPreset),
                 Expression = NullIfWhiteSpace(NormalizeLineEndingsNullable(i.Expression))
             })
@@ -600,7 +709,15 @@ public static class WorkflowYamlSerializer
             [typeof(WorkflowDefinition)] =
             [
                 "schemaVersion", "id", "name", "description", "kind", "entry",
-                "maxTotalSteps", "inputs", "exits", "defaults", "steps"
+                "maxTotalSteps", "inputs", "exits", "contextPrefix", "budgets", "defaults", "steps"
+            ],
+            [typeof(WorkflowContextPrefixSpec)] =
+            [
+                "files", "maxBytes", "includeMissingHint"
+            ],
+            [typeof(WorkflowBudgetsSpec)] =
+            [
+                "maxTotalTokens", "maxEstimatedCostUsd", "onBudgetExceeded"
             ],
             [typeof(WorkflowInputSpec)] =
             [
@@ -613,7 +730,7 @@ public static class WorkflowYamlSerializer
             ],
             [typeof(WorkflowKnowledgeSpec)] =
             [
-                "enabled", "sourceKind", "maxItems", "maxBytes", "query"
+                "enabled", "sourceKind", "category", "scope", "mode", "maxItems", "maxBytes", "query"
             ],
             [typeof(WorkflowArtifactSpec)] =
             [
@@ -630,17 +747,28 @@ public static class WorkflowYamlSerializer
             ],
             [typeof(WorkflowCheckItemSpec)] =
             [
-                "kind", "description", "artifactPath", "pathScope", "nonEmpty", "minBytes",
+                "kind", "description", "artifactPath", "pathScope", "nonEmpty", "minBytes", "maxBytes",
                 "containsRegex", "notContainsRegex", "verdictField", "passValues", "failValues",
-                "maxBlockingFindings", "againstStepId", "requireCandidateMatch", "verifyPreset", "expression"
+                "maxBlockingFindings", "againstStepId", "stepIds", "requireDistinctReviewers",
+                "requireCandidateMatch", "requireCandidateMatchMode", "verifyPreset", "expression"
             ],
             [typeof(WorkflowDecisionBranch)] =
             [
-                "name", "target", "role", "countsTowardLoop", "description"
+                "name", "target", "role", "countsTowardLoop", "startsNewRound", "description"
+            ],
+            [typeof(WorkflowParallelBranchDefinition)] =
+            [
+                "id", "title", "description", "when",
+                "workspace", "session", "sessionLocalFallback", "adapter", "model",
+                "skills", "knowledge", "evidenceKind", "governanceBridge", "governanceBridgeEnabled",
+                "includeDiff", "diffMaxBytes",
+                "promptFile", "prompt", "outputs", "exitConditions"
             ],
             [typeof(WorkflowStepDefinition)] =
             [
                 "id", "title", "kind", "description", "when", "mode",
+                "checkpoint", "checkpointLabel", "includeDiff", "diffMaxBytes", "resourceLock",
+                "joinMode", "parallelBranches",
                 "workspace", "session", "sessionLocalFallback", "adapter", "model",
                 "skills", "knowledge", "evidenceKind", "governanceBridge", "governanceBridgeEnabled", "preserveProposedScopes",
                 "verifyPreset", "testTarget", "filter", "command", "executable", "args", "workingDirectory",
@@ -790,6 +918,12 @@ public static class WorkflowYamlSerializer
                     && !boolVal
                     && (string.Equals(key.Name, "requireCleanCandidate", StringComparison.OrdinalIgnoreCase)
                         || string.Equals(key.Name, "requireCandidateMatch", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return false;
+                }
+                else if (ownerType == typeof(WorkflowDecisionBranch)
+                    && !boolVal
+                    && string.Equals(key.Name, "startsNewRound", StringComparison.OrdinalIgnoreCase))
                 {
                     return false;
                 }

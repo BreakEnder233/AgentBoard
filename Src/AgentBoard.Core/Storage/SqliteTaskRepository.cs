@@ -408,6 +408,7 @@ public sealed class SqliteTaskRepository : ITaskRepository, ISqliteTransactionSc
                 CREATE INDEX IF NOT EXISTS IX_TaskParentAuditRounds_TaskId ON TaskParentAuditRounds(TaskId, RoundNumber DESC, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskScaleWaivers_TaskId ON TaskScaleWaivers(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_RepoLessons_Category ON RepoLessons(Category, Id DESC);
+                CREATE INDEX IF NOT EXISTS IX_RepoLessons_SourceTaskId_Category ON RepoLessons(SourceTaskId, Category, Id ASC);
                 CREATE INDEX IF NOT EXISTS IX_TaskLedger_TaskId ON TaskLedger(TaskId, Id DESC);
                 CREATE INDEX IF NOT EXISTS IX_TaskLedger_RecordedAt ON TaskLedger(RecordedAtUtc DESC);
                 """;

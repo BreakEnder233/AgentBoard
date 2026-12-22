@@ -16,8 +16,17 @@ public enum WorkflowDirectiveKind
     Escalated = 6,
     Failed = 7,
     Cancelled = 8,
-    ExecutePublish = 9
+    ExecutePublish = 9,
+    DispatchParallel = 10
 }
+
+public sealed record WorkflowParallelBranchDirective(
+    string BranchId,
+    string CompiledBranchId,
+    string ExecutionId,
+    string StepToken,
+    string? AdapterName,
+    string? Model);
 
 public sealed record WorkflowStepDirective(
     WorkflowDirectiveKind Kind,
@@ -27,7 +36,8 @@ public sealed record WorkflowStepDirective(
     string? ExecutionId,
     string? StepToken,
     string? ApprovalNonce,
-    string? Message);
+    string? Message,
+    IReadOnlyList<WorkflowParallelBranchDirective>? ParallelBranches = null);
 
 public sealed class WorkflowStartOptions
 {
@@ -40,6 +50,8 @@ public sealed class WorkflowStartOptions
     public string? Model { get; init; }
     public IReadOnlyDictionary<string, string>? Inputs { get; init; }
     public DateTimeOffset? NowUtc { get; init; }
+    public IWorkflowSkillResolver? SkillResolver { get; init; }
+    public int InitialRound { get; init; } = 1;
 }
 
 public sealed record WorkflowStartResult(
@@ -47,7 +59,8 @@ public sealed record WorkflowStartResult(
     WorkflowRunRecord? Run,
     WorkflowStepExecutionRecord? InitialExecution,
     WorkflowStepDirective? Directive,
-    IReadOnlyList<WorkflowDiagnostic> Diagnostics);
+    IReadOnlyList<WorkflowDiagnostic> Diagnostics,
+    IReadOnlyList<WorkflowStepExecutionRecord>? BranchExecutions = null);
 
 public sealed class WorkflowAdvanceRequest
 {
@@ -70,6 +83,14 @@ public sealed class WorkflowAdvanceRequest
     public string? Model { get; init; }
     public string? Error { get; init; }
     public DateTimeOffset? NowUtc { get; init; }
+    public long InputTokensDelta { get; init; }
+    public long OutputTokensDelta { get; init; }
+    public long CachedTokensDelta { get; init; }
+    public decimal EstimatedCostUsdDelta { get; init; }
+    public string? UsageSource { get; init; }
+    public string? MetricsJson { get; init; }
+    public string? BeforeCheckpointId { get; init; }
+    public string? AfterCheckpointId { get; init; }
 }
 
 public sealed record WorkflowAdvanceResult(
@@ -82,7 +103,11 @@ public sealed record WorkflowAdvanceResult(
     bool LoopLimitTriggered = false,
     bool MaxTotalStepsTriggered = false,
     IReadOnlyList<string>? ResetDomains = null,
-    WorkflowDiagnostic? Error = null);
+    WorkflowDiagnostic? Error = null,
+    bool BudgetExceededTriggered = false,
+    bool ParallelJoinPending = false,
+    IReadOnlyList<WorkflowStepExecutionRecord>? NextBranchExecutions = null,
+    IReadOnlyList<WorkflowStepExecutionRecord>? CancelledBranchExecutions = null);
 
 /// <summary>
 /// 纯状态机工作流运行时引擎：
@@ -112,8 +137,7 @@ public sealed class WorkflowRuntimeEngine
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(options);
 
-        List<WorkflowDiagnostic> diagnostics = [.. WorkflowValidator.Validate(graph)];
-        diagnostics.AddRange(WorkflowGuardEvaluator.ValidateCarrierCompatibility(graph, options.CarrierKind));
+        List<WorkflowDiagnostic> diagnostics = [];
 
         // Validate inputs against graph declarations
         Dictionary<string, string> normalizedInputs = new(StringComparer.Ordinal);
@@ -155,14 +179,23 @@ public sealed class WorkflowRuntimeEngine
             return new WorkflowStartResult(false, null, null, null, diagnostics);
         }
 
+        // Bind & freeze dynamic skills and budgets on a deep-cloned graph, then re-validate
+        WorkflowSkillBindResult bound = WorkflowDynamicSkillBinder.BindAndFreeze(graph, normalizedInputs, options.SkillResolver);
+        diagnostics.AddRange(bound.Diagnostics);
+        if (!bound.Succeeded || bound.Graph is null)
+        {
+            return new WorkflowStartResult(false, null, null, null, diagnostics);
+        }
+
+        CompiledWorkflowGraph effectiveGraph = bound.Graph;
+        diagnostics.AddRange(WorkflowGuardEvaluator.ValidateCarrierCompatibility(effectiveGraph, options.CarrierKind));
+        if (diagnostics.Any(d => !d.IsWarning))
+        {
+            return new WorkflowStartResult(false, null, null, null, diagnostics);
+        }
+
         DateTimeOffset now = options.NowUtc ?? DateTimeOffset.UtcNow;
-        CompiledWorkflowStep entryStep = graph.GetStepRequired(graph.EntryStepId);
         string runId = WorkflowIdGenerator.NewRunId(options.CarrierKind);
-        string executionId = WorkflowIdGenerator.NewExecutionId();
-        string stepToken = WorkflowIdGenerator.NewStepToken();
-        string? approvalNonce = entryStep.Kind == WorkflowStepKind.Approval ? WorkflowIdGenerator.NewApprovalNonce() : null;
-        WorkflowRunStatus initialRunStatus = MapStepToRunStatus(entryStep);
-        WorkflowStepExecutionStatus initialExecStatus = MapStepToExecutionStatus(entryStep);
 
         WorkflowRunRecord run = new()
         {
@@ -170,21 +203,18 @@ public sealed class WorkflowRuntimeEngine
             CarrierKind = options.CarrierKind,
             TaskId = options.TaskId,
             RepoId = options.RepoId,
-            WorkflowId = graph.WorkflowId,
-            WorkflowName = graph.Name,
-            WorkflowSourceSha256 = graph.SourceSha256,
-            CompiledGraphJson = JsonSerializer.Serialize(graph, BoardJsonOptions.McpCompact),
+            WorkflowId = effectiveGraph.WorkflowId,
+            WorkflowName = effectiveGraph.Name,
+            WorkflowSourceSha256 = effectiveGraph.SourceSha256,
+            CompiledGraphJson = JsonSerializer.Serialize(effectiveGraph, BoardJsonOptions.McpCompact),
             InputsJson = JsonSerializer.Serialize(normalizedInputs, BoardJsonOptions.McpCompact),
-            Status = initialRunStatus,
-            CurrentStepId = entryStep.Id,
-            CurrentExecutionId = executionId,
-            ActiveSubflowDomainId = entryStep.SubflowDomainId,
-            CurrentStepToken = stepToken,
-            ApprovalNonce = approvalNonce,
-            TotalStepsExecuted = 1,
-            StepGlobalAttempts = new Dictionary<string, int>(StringComparer.Ordinal) { [entryStep.Id] = 1 },
+            Status = WorkflowRunStatus.Running,
+            TotalStepsExecuted = 0,
+            CurrentRound = Math.Max(1, options.InitialRound),
+            StepGlobalAttempts = new Dictionary<string, int>(StringComparer.Ordinal),
             LoopDomainIterations = new Dictionary<string, int>(StringComparer.Ordinal),
             StepOutputs = new Dictionary<string, WorkflowStepOutput>(StringComparer.Ordinal),
+            ActiveParallelBranches = [],
             StorageDirPath = options.StorageDirPath,
             SessionId = options.SessionId,
             AdapterName = options.AdapterName,
@@ -193,34 +223,140 @@ public sealed class WorkflowRuntimeEngine
             UpdatedAtUtc = now
         };
 
-        WorkflowStepExecutionRecord execution = new()
-        {
-            ExecutionId = executionId,
-            RunId = runId,
-            Sequence = 1,
-            StepId = entryStep.Id,
-            StepKind = entryStep.Kind,
-            SubflowInstanceId = entryStep.SubflowInstanceId,
-            SubflowDomainId = entryStep.SubflowDomainId,
-            GlobalAttempt = 1,
-            LoopIteration = 0,
-            StepToken = stepToken,
-            Status = initialExecStatus,
-            SessionId = options.SessionId,
-            AdapterName = entryStep.Adapter ?? options.AdapterName,
-            Model = entryStep.Model ?? options.Model,
-            StartedAtUtc = now
-        };
+        (bool entered, WorkflowStepExecutionRecord? initialExec, List<WorkflowStepExecutionRecord>? branchExecs, WorkflowStepDirective? directive, WorkflowDiagnostic? enterError) =
+            EnterTargetStepOnStart(run, effectiveGraph, effectiveGraph.EntryStepId, options.SessionId, now);
 
-        WorkflowStepDirective directive = BuildDirective(run, execution, entryStep);
-        return new WorkflowStartResult(true, run, execution, directive, diagnostics);
+        if (!entered || initialExec is null || directive is null)
+        {
+            if (enterError is not null)
+            {
+                diagnostics.Add(enterError);
+            }
+            return new WorkflowStartResult(false, null, null, null, diagnostics);
+        }
+
+        return new WorkflowStartResult(true, run, initialExec, directive, diagnostics, branchExecs);
+    }
+
+    private (bool Succeeded, WorkflowStepExecutionRecord? Execution, List<WorkflowStepExecutionRecord>? BranchExecutions, WorkflowStepDirective? Directive, WorkflowDiagnostic? Error)
+        EnterTargetStepOnStart(
+            WorkflowRunRecord run,
+            CompiledWorkflowGraph graph,
+            string targetStepId,
+            string? initialSessionId,
+            DateTimeOffset now)
+    {
+        int sequence = 1;
+        string currentTarget = targetStepId;
+        int guard = 0;
+
+        while (guard++ < 32)
+        {
+            CompiledWorkflowStep step = graph.GetStepRequired(currentTarget);
+            if (step.Kind != WorkflowStepKind.Parallel)
+            {
+                if (run.TotalStepsExecuted + 1 > graph.MaxTotalSteps)
+                {
+                    return (false, null, null, null, new WorkflowDiagnostic(
+                        "MAX_TOTAL_STEPS_EXCEEDED",
+                        $"入口步骤 '{step.Id}' 超出 maxTotalSteps={graph.MaxTotalSteps}。"));
+                }
+
+                string executionId = WorkflowIdGenerator.NewExecutionId();
+                string stepToken = WorkflowIdGenerator.NewStepToken();
+                string? approvalNonce = step.Kind == WorkflowStepKind.Approval ? WorkflowIdGenerator.NewApprovalNonce() : null;
+
+                run.Status = MapStepToRunStatus(step);
+                run.CurrentStepId = step.Id;
+                run.CurrentExecutionId = executionId;
+                run.ActiveSubflowDomainId = step.SubflowDomainId;
+                run.CurrentStepToken = stepToken;
+                run.ApprovalNonce = approvalNonce;
+                run.TotalStepsExecuted += 1;
+                run.StepGlobalAttempts[step.Id] = run.StepGlobalAttempts.TryGetValue(step.Id, out int prev) ? prev + 1 : 1;
+
+                WorkflowStepExecutionRecord exec = new()
+                {
+                    ExecutionId = executionId,
+                    RunId = run.RunId,
+                    Sequence = sequence,
+                    StepId = step.Id,
+                    StepKind = step.Kind,
+                    SubflowInstanceId = step.SubflowInstanceId,
+                    SubflowDomainId = step.SubflowDomainId,
+                    RoundIndex = Math.Max(1, run.CurrentRound),
+                    GlobalAttempt = run.StepGlobalAttempts[step.Id],
+                    LoopIteration = 0,
+                    StepToken = stepToken,
+                    Status = MapStepToExecutionStatus(step),
+                    SessionId = initialSessionId,
+                    AdapterName = step.Adapter ?? run.AdapterName,
+                    Model = step.Model ?? run.Model,
+                    StartedAtUtc = now
+                };
+
+                return (true, exec, null, BuildDirective(run, exec, step), null);
+            }
+
+            // Parallel entry step: filter active branches by `when`
+            List<CompiledWorkflowParallelBranch> activeBranches = ResolveActiveParallelBranches(run, graph, step, out List<CompiledWorkflowParallelBranch> skippedBranches);
+            foreach (CompiledWorkflowParallelBranch sb in skippedBranches)
+            {
+                run.StepOutputs[sb.CompiledBranchId] = new WorkflowStepOutput
+                {
+                    StepId = sb.CompiledBranchId,
+                    GlobalAttempt = 0,
+                    LoopIteration = 0,
+                    Summary = $"并行分支 '{sb.BranchId}' 因 when 条件跳过。",
+                    Verdict = "skipped"
+                };
+            }
+
+            if (activeBranches.Count == 0)
+            {
+                run.StepOutputs[step.Id] = new WorkflowStepOutput
+                {
+                    StepId = step.Id,
+                    GlobalAttempt = 0,
+                    LoopIteration = 0,
+                    Summary = "全部并行分支均因 when 条件跳过，已自动推进至下一步。",
+                    Verdict = "skipped"
+                };
+
+                if (string.IsNullOrWhiteSpace(step.Next) || WorkflowTargets.IsBuiltinTerminal(step.Next) || step.Next.StartsWith("$exit:", StringComparison.Ordinal))
+                {
+                    return (false, null, null, null, new WorkflowDiagnostic(
+                        "PARALLEL_EMPTY_NEXT_TERMINAL",
+                        $"入口 parallel 步骤 '{step.Id}' 无活跃分支且无法流转到有效下一步 '{step.Next}'。"));
+                }
+
+                currentTarget = step.Next;
+                continue;
+            }
+
+            int k = activeBranches.Count;
+            if (run.TotalStepsExecuted + k > graph.MaxTotalSteps)
+            {
+                return (false, null, null, null, new WorkflowDiagnostic(
+                    "MAX_TOTAL_STEPS_EXCEEDED",
+                    $"入口 parallel 步骤 '{step.Id}' 包含 {k} 个活跃分支，超过上限 maxTotalSteps={graph.MaxTotalSteps}。"));
+            }
+
+            (WorkflowStepExecutionRecord parentExec, List<WorkflowStepExecutionRecord> branchExecs, WorkflowStepDirective parallelDir) =
+                ActivateParallelStep(run, step, activeBranches, ref sequence, now);
+            return (true, parentExec, branchExecs, parallelDir, null);
+        }
+
+        return (false, null, null, null, new WorkflowDiagnostic("START_STEP_CHAIN_LIMIT", "入口跳过链超过安全深度上限。"));
     }
 
     public WorkflowAdvanceResult Advance(
         WorkflowRunRecord run,
         WorkflowStepExecutionRecord currentExecution,
         CompiledWorkflowGraph graph,
-        WorkflowAdvanceRequest request)
+        WorkflowAdvanceRequest request,
+        WorkflowStepExecutionRecord? parentExecution = null,
+        IReadOnlyList<WorkflowStepExecutionRecord>? siblingExecutions = null)
     {
         ArgumentNullException.ThrowIfNull(run);
         ArgumentNullException.ThrowIfNull(currentExecution);
@@ -239,6 +375,13 @@ public sealed class WorkflowRuntimeEngine
             return FailAdvance(run, "NO_CURRENT_STEP", $"工作流运行 '{run.RunId}' 没有活跃步骤。");
         }
 
+        CompiledWorkflowStep currentStep = graph.GetStepRequired(run.CurrentStepId);
+
+        if (currentStep.Kind == WorkflowStepKind.Parallel)
+        {
+            return AdvanceParallelBranch(run, currentStep, currentExecution, graph, request, parentExecution, siblingExecutions, now);
+        }
+
         if (!string.Equals(request.StepToken, run.CurrentStepToken, StringComparison.Ordinal))
         {
             return FailAdvance(run, "STALE_STEP_TOKEN", "StepToken 不匹配或已过期，已拒绝过时回调。");
@@ -249,8 +392,6 @@ public sealed class WorkflowRuntimeEngine
         {
             return FailAdvance(run, "STEP_ID_MISMATCH", $"期望推进步骤 '{request.ExpectedStepId}'，但当前活跃步骤为 '{run.CurrentStepId}'。");
         }
-
-        CompiledWorkflowStep currentStep = graph.GetStepRequired(run.CurrentStepId);
 
         // Approval nonce validation
         if (currentStep.Kind == WorkflowStepKind.Approval)
@@ -270,6 +411,9 @@ public sealed class WorkflowRuntimeEngine
         {
             return FailAdvance(run, edgeError?.Code ?? "TRANSITION_ERROR", edgeError?.Message ?? "无法解析当前步骤的流转分支。");
         }
+
+        // Apply usage, metrics & checkpoint updates
+        ApplyExecutionTelemetry(run, currentExecution, request);
 
         // Record output of current step
         int currentGlobalAttempt = run.StepGlobalAttempts.TryGetValue(currentStep.Id, out int ga) ? ga : currentExecution.GlobalAttempt;
@@ -367,7 +511,6 @@ public sealed class WorkflowRuntimeEngine
                 }
                 else
                 {
-                    // Fallback escalation if somehow missing
                     effectiveEdge = new CompiledWorkflowEdge
                     {
                         FromStepId = currentStep.Id,
@@ -378,8 +521,267 @@ public sealed class WorkflowRuntimeEngine
             }
         }
 
-        currentExecution.NextStepId = effectiveEdge.ToStepId;
-        currentExecution.TransitionEdgeKind = effectiveEdge.Kind.ToString();
+        return CompleteEdgeTransition(
+            run,
+            currentStep,
+            currentExecution,
+            parentExecution: null,
+            graph,
+            effectiveEdge,
+            request.Summary,
+            request.Error,
+            loopLimitTriggered,
+            cancelledBranchExecs: null,
+            nextSequence: currentExecution.Sequence + 1,
+            now);
+    }
+
+    private WorkflowAdvanceResult AdvanceParallelBranch(
+        WorkflowRunRecord run,
+        CompiledWorkflowStep parallelStep,
+        WorkflowStepExecutionRecord branchExecution,
+        CompiledWorkflowGraph graph,
+        WorkflowAdvanceRequest request,
+        WorkflowStepExecutionRecord? parentExecution,
+        IReadOnlyList<WorkflowStepExecutionRecord>? siblingExecutions,
+        DateTimeOffset now)
+    {
+        WorkflowActiveParallelBranch? activeBranch = run.ActiveParallelBranches
+            .FirstOrDefault(b => string.Equals(b.StepToken, request.StepToken, StringComparison.Ordinal));
+        if (activeBranch is null)
+        {
+            return FailAdvance(run, "STALE_STEP_TOKEN", "并行分支 StepToken 不匹配或已过期，已拒绝过时回调。");
+        }
+
+        if (activeBranch.IsTerminal)
+        {
+            return FailAdvance(run, "PARALLEL_BRANCH_ALREADY_COMPLETED", $"并行分支 '{activeBranch.CompiledBranchId}' 已终结（{activeBranch.Status}），禁止重复推进。");
+        }
+
+        if (!string.Equals(branchExecution.ExecutionId, activeBranch.ExecutionId, StringComparison.Ordinal))
+        {
+            return FailAdvance(run, "EXECUTION_ID_MISMATCH", $"并行分支执行记录 '{branchExecution.ExecutionId}' 与活跃分支 '{activeBranch.ExecutionId}' 不匹配。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.ExpectedStepId)
+            && !string.Equals(request.ExpectedStepId, activeBranch.CompiledBranchId, StringComparison.Ordinal)
+            && !string.Equals(request.ExpectedStepId, activeBranch.BranchId, StringComparison.Ordinal))
+        {
+            return FailAdvance(run, "STEP_ID_MISMATCH", $"期望推进并行分支 '{request.ExpectedStepId}'，但 Token 对应 '{activeBranch.CompiledBranchId}'。");
+        }
+
+        ApplyExecutionTelemetry(run, branchExecution, request);
+
+        string branchVerdict = request.Verdict ?? (request.Succeeded ? "done" : "fail");
+        int branchGlobalAttempt = run.StepGlobalAttempts.TryGetValue(activeBranch.CompiledBranchId, out int ga)
+            ? ga
+            : branchExecution.GlobalAttempt;
+
+        WorkflowStepOutput branchOutput = new()
+        {
+            StepId = activeBranch.CompiledBranchId,
+            GlobalAttempt = branchGlobalAttempt,
+            LoopIteration = 0,
+            Summary = request.Summary,
+            Output = request.Output,
+            Verdict = branchVerdict,
+            Branch = activeBranch.BranchId,
+            ArtifactPath = request.ArtifactPath,
+            CandidateFingerprint = request.CandidateFingerprint,
+            Error = request.Error,
+            Artifacts = request.Artifacts is not null
+                ? new Dictionary<string, string>(request.Artifacts, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal),
+            Fields = request.Fields is not null
+                ? new Dictionary<string, string>(request.Fields, StringComparer.Ordinal)
+                : new Dictionary<string, string>(StringComparer.Ordinal)
+        };
+        run.StepOutputs[activeBranch.CompiledBranchId] = branchOutput;
+
+        WorkflowStepExecutionStatus branchStatus = request.Succeeded
+            ? WorkflowStepExecutionStatus.Completed
+            : WorkflowStepExecutionStatus.Failed;
+
+        branchExecution.Status = branchStatus;
+        branchExecution.Verdict = branchVerdict;
+        branchExecution.CandidateFingerprint = request.CandidateFingerprint ?? branchExecution.CandidateFingerprint;
+        branchExecution.TestRunId = request.TestRunId ?? branchExecution.TestRunId;
+        branchExecution.SessionId = request.SessionId ?? branchExecution.SessionId;
+        branchExecution.AdapterName = request.AdapterName ?? branchExecution.AdapterName;
+        branchExecution.Model = request.Model ?? branchExecution.Model;
+        branchExecution.Output = branchOutput;
+        branchExecution.Error = request.Error;
+        branchExecution.EndedAtUtc = now;
+
+        activeBranch.Status = branchStatus;
+        activeBranch.Verdict = branchVerdict;
+        activeBranch.SessionId = branchExecution.SessionId ?? activeBranch.SessionId;
+        activeBranch.AdapterName = branchExecution.AdapterName ?? activeBranch.AdapterName;
+        activeBranch.Model = branchExecution.Model ?? activeBranch.Model;
+        activeBranch.Error = request.Error;
+        activeBranch.EndedAtUtc = now;
+        run.UpdatedAtUtc = now;
+
+        bool triggerFailFast = parallelStep.JoinMode == WorkflowParallelJoinMode.FailFast
+            && (!request.Succeeded || IsFailFastVerdict(branchVerdict));
+
+        List<WorkflowStepExecutionRecord>? cancelledExecs = null;
+        if (triggerFailFast)
+        {
+            HashSet<string> cancelledIds = new(StringComparer.Ordinal);
+            foreach (WorkflowActiveParallelBranch other in run.ActiveParallelBranches)
+            {
+                if (!other.IsTerminal)
+                {
+                    other.Status = WorkflowStepExecutionStatus.Cancelled;
+                    other.Verdict = "cancelled";
+                    other.Error = $"并行分支 '{activeBranch.BranchId}' 触发 fail_fast，已自动取消其余分支。";
+                    other.EndedAtUtc = now;
+                    cancelledIds.Add(other.ExecutionId);
+                }
+            }
+
+            if (siblingExecutions is not null && cancelledIds.Count > 0)
+            {
+                cancelledExecs = [];
+                foreach (WorkflowStepExecutionRecord sib in siblingExecutions)
+                {
+                    if (cancelledIds.Contains(sib.ExecutionId) && sib.EndedAtUtc is null)
+                    {
+                        sib.Status = WorkflowStepExecutionStatus.Cancelled;
+                        sib.Verdict = "cancelled";
+                        sib.Error = $"并行分支 '{activeBranch.BranchId}' 触发 fail_fast，已自动取消。";
+                        sib.EndedAtUtc = now;
+                        cancelledExecs.Add(sib);
+                    }
+                }
+            }
+        }
+
+        bool joinComplete = triggerFailFast || run.ActiveParallelBranches.All(b => b.IsTerminal);
+        if (!joinComplete)
+        {
+            return new WorkflowAdvanceResult(
+                true,
+                run,
+                CompletedExecution: branchExecution,
+                NextExecution: null,
+                Directive: BuildParallelDirective(run, parallelStep),
+                ParallelJoinPending: true);
+        }
+
+        // Atomic join: aggregate all branch verdicts into parent parallel step output
+        bool anyFailed = run.ActiveParallelBranches.Any(b =>
+            b.Status == WorkflowStepExecutionStatus.Failed || IsFailFastVerdict(b.Verdict));
+        Dictionary<string, string> joinFields = new(StringComparer.Ordinal);
+        List<string> branchSummaries = [];
+        foreach (WorkflowActiveParallelBranch b in run.ActiveParallelBranches)
+        {
+            joinFields[$"{b.BranchId}.verdict"] = b.Verdict ?? b.Status.ToString().ToLowerInvariant();
+            joinFields[$"{b.BranchId}.status"] = b.Status.ToString().ToLowerInvariant();
+            branchSummaries.Add($"{b.BranchId}={b.Verdict ?? b.Status.ToString()}");
+        }
+
+        string joinVerdict = triggerFailFast ? "fail_fast" : (anyFailed ? "fail" : "pass");
+        string joinSummary = $"并行汇合（joinMode={parallelStep.JoinMode}）：{string.Join(", ", branchSummaries)}";
+        WorkflowStepOutput parentOutput = new()
+        {
+            StepId = parallelStep.Id,
+            GlobalAttempt = run.StepGlobalAttempts.TryGetValue(parallelStep.Id, out int pga) ? pga : 1,
+            LoopIteration = 0,
+            Summary = joinSummary,
+            Verdict = joinVerdict,
+            Fields = joinFields
+        };
+        run.StepOutputs[parallelStep.Id] = parentOutput;
+
+        int maxSeq = branchExecution.Sequence;
+        if (parentExecution is not null)
+        {
+            maxSeq = Math.Max(maxSeq, parentExecution.Sequence);
+            parentExecution.Status = WorkflowStepExecutionStatus.Completed;
+            parentExecution.Verdict = joinVerdict;
+            parentExecution.Output = parentOutput;
+            parentExecution.EndedAtUtc = now;
+        }
+        if (siblingExecutions is not null)
+        {
+            foreach (WorkflowStepExecutionRecord sib in siblingExecutions)
+            {
+                maxSeq = Math.Max(maxSeq, sib.Sequence);
+            }
+        }
+
+        run.ActiveParallelBranches.Clear();
+
+        CompiledWorkflowEdge? nextEdge = parallelStep.OutgoingEdges.FirstOrDefault(e => e.Kind == WorkflowEdgeKind.Next);
+        if (nextEdge is null)
+        {
+            return FailAdvance(run, "MISSING_NEXT_EDGE", $"parallel 步骤 '{parallelStep.Id}' 缺少 next 出边。");
+        }
+
+        return CompleteEdgeTransition(
+            run,
+            parallelStep,
+            branchExecution,
+            parentExecution,
+            graph,
+            nextEdge,
+            joinSummary,
+            request.Error,
+            loopLimitTriggered: false,
+            cancelledBranchExecs: cancelledExecs,
+            nextSequence: maxSeq + 1,
+            now);
+    }
+
+    private WorkflowAdvanceResult CompleteEdgeTransition(
+        WorkflowRunRecord run,
+        CompiledWorkflowStep currentStep,
+        WorkflowStepExecutionRecord completedExecution,
+        WorkflowStepExecutionRecord? parentExecution,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowEdge effectiveEdge,
+        string? summary,
+        string? error,
+        bool loopLimitTriggered,
+        IReadOnlyList<WorkflowStepExecutionRecord>? cancelledBranchExecs,
+        int nextSequence,
+        DateTimeOffset now)
+    {
+        // Single-latch budget check: ONLY when transitioning to a non-terminal next step!
+        bool budgetTriggered = false;
+        if (!run.BudgetExceededTriggered
+            && graph.Budgets is not null
+            && !WorkflowTargets.IsBuiltinTerminal(effectiveEdge.ToStepId)
+            && !effectiveEdge.ToStepId.StartsWith("$exit:", StringComparison.Ordinal)
+            && IsBudgetExceeded(run, graph.Budgets, out string? budgetReason))
+        {
+            run.BudgetExceededTriggered = true;
+            budgetTriggered = true;
+            string budgetTarget = string.IsNullOrWhiteSpace(graph.Budgets.OnBudgetExceeded)
+                ? WorkflowTargets.Escalate
+                : graph.Budgets.OnBudgetExceeded;
+            effectiveEdge = new CompiledWorkflowEdge
+            {
+                FromStepId = currentStep.Id,
+                ToStepId = budgetTarget,
+                Kind = WorkflowEdgeKind.OnBudgetExceeded,
+                IsLoopEdge = false,
+                IsBoundedLoopEdge = false,
+                StartsNewRound = false
+            };
+            summary = budgetReason;
+            error = budgetReason;
+        }
+
+        completedExecution.NextStepId = effectiveEdge.ToStepId;
+        completedExecution.TransitionEdgeKind = effectiveEdge.Kind.ToString();
+        if (parentExecution is not null)
+        {
+            parentExecution.NextStepId = effectiveEdge.ToStepId;
+            parentExecution.TransitionEdgeKind = effectiveEdge.Kind.ToString();
+        }
 
         // Handle built-in terminals ($escalate / $fail) or standalone subflow exit
         if (string.Equals(effectiveEdge.ToStepId, WorkflowTargets.Escalate, StringComparison.Ordinal))
@@ -388,20 +790,24 @@ public sealed class WorkflowRuntimeEngine
             run.CurrentStepId = null;
             run.CurrentExecutionId = null;
             run.CurrentStepToken = null;
-            run.OutcomeSummary = loopLimitTriggered
-                ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{currentStep.MaxIterations}），已升级人工处理。"
-                : request.Summary ?? request.Error ?? $"步骤 '{currentStep.Id}' 触发升级人工处理（$escalate）。";
+            run.OutcomeSummary = budgetTriggered
+                ? (summary ?? "工作流触发预算上限，已升级人工处理。")
+                : (loopLimitTriggered
+                    ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{currentStep.MaxIterations}），已升级人工处理。"
+                    : summary ?? error ?? $"步骤 '{currentStep.Id}' 触发升级人工处理（$escalate）。");
             run.LastError = run.OutcomeSummary;
             run.CompletedAtUtc = now;
 
             return new WorkflowAdvanceResult(
                 true,
                 run,
-                currentExecution,
+                completedExecution,
                 NextExecution: null,
                 new WorkflowStepDirective(WorkflowDirectiveKind.Escalated, run.RunId, run.Status, null, null, null, null, run.OutcomeSummary),
                 TransitionEdge: effectiveEdge,
-                LoopLimitTriggered: loopLimitTriggered);
+                LoopLimitTriggered: loopLimitTriggered,
+                BudgetExceededTriggered: budgetTriggered,
+                CancelledBranchExecutions: cancelledBranchExecs);
         }
 
         if (string.Equals(effectiveEdge.ToStepId, WorkflowTargets.Fail, StringComparison.Ordinal))
@@ -410,25 +816,28 @@ public sealed class WorkflowRuntimeEngine
             run.CurrentStepId = null;
             run.CurrentExecutionId = null;
             run.CurrentStepToken = null;
-            run.LastError = loopLimitTriggered
-                ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{currentStep.MaxIterations}），工作流终止失败。"
-                : request.Error ?? request.Summary ?? $"步骤 '{currentStep.Id}' 触发终止失败（$fail）。";
+            run.LastError = budgetTriggered
+                ? (error ?? summary ?? "工作流触发预算上限，终止失败。")
+                : (loopLimitTriggered
+                    ? $"步骤 '{currentStep.Id}' 达到最大循环次数上限（{currentStep.MaxIterations}），工作流终止失败。"
+                    : error ?? summary ?? $"步骤 '{currentStep.Id}' 触发终止失败（$fail）。");
             run.OutcomeSummary = run.LastError;
             run.CompletedAtUtc = now;
 
             return new WorkflowAdvanceResult(
                 true,
                 run,
-                currentExecution,
+                completedExecution,
                 NextExecution: null,
                 new WorkflowStepDirective(WorkflowDirectiveKind.Failed, run.RunId, run.Status, null, null, null, null, run.LastError),
                 TransitionEdge: effectiveEdge,
-                LoopLimitTriggered: loopLimitTriggered);
+                LoopLimitTriggered: loopLimitTriggered,
+                BudgetExceededTriggered: budgetTriggered,
+                CancelledBranchExecutions: cancelledBranchExecs);
         }
 
         if (effectiveEdge.ToStepId.StartsWith("$exit:", StringComparison.Ordinal))
         {
-            // Standalone subflow reached an exit
             run.Status = WorkflowRunStatus.Completed;
             run.CurrentStepId = null;
             run.CurrentExecutionId = null;
@@ -439,89 +848,447 @@ public sealed class WorkflowRuntimeEngine
             return new WorkflowAdvanceResult(
                 true,
                 run,
-                currentExecution,
+                completedExecution,
                 NextExecution: null,
                 new WorkflowStepDirective(WorkflowDirectiveKind.Completed, run.RunId, run.Status, null, null, null, null, run.OutcomeSummary),
                 TransitionEdge: effectiveEdge,
-                LoopLimitTriggered: loopLimitTriggered);
+                LoopLimitTriggered: loopLimitTriggered,
+                BudgetExceededTriggered: budgetTriggered,
+                CancelledBranchExecutions: cancelledBranchExecs);
         }
 
-        // Global hard circuit breaker: maxTotalSteps
-        if (run.TotalStepsExecuted >= graph.MaxTotalSteps)
+        // Increment CurrentRound ONLY when effectiveEdge.StartsNewRound == true (and reset RoundStartCheckpointId)
+        if (effectiveEdge.StartsNewRound)
         {
-            run.Status = WorkflowRunStatus.Escalated;
-            run.CurrentStepId = null;
-            run.CurrentExecutionId = null;
-            run.CurrentStepToken = null;
-            run.LastError = $"工作流触发全局硬熔断：已执行步数达到上限 maxTotalSteps={graph.MaxTotalSteps}。";
-            run.OutcomeSummary = run.LastError;
-            run.CompletedAtUtc = now;
+            run.CurrentRound = Math.Max(1, run.CurrentRound) + 1;
+            run.RoundStartCheckpointId = null;
+        }
+
+        return EnterNextStepAfterEdge(
+            run,
+            currentStep,
+            completedExecution,
+            graph,
+            effectiveEdge,
+            loopLimitTriggered,
+            budgetTriggered,
+            cancelledBranchExecs,
+            nextSequence,
+            now);
+    }
+
+    private WorkflowAdvanceResult EnterNextStepAfterEdge(
+        WorkflowRunRecord run,
+        CompiledWorkflowStep previousStep,
+        WorkflowStepExecutionRecord completedExecution,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowEdge effectiveEdge,
+        bool loopLimitTriggered,
+        bool budgetTriggered,
+        IReadOnlyList<WorkflowStepExecutionRecord>? cancelledBranchExecs,
+        int nextSequence,
+        DateTimeOffset now)
+    {
+        string targetId = effectiveEdge.ToStepId;
+        CompiledWorkflowStep prevForDomainReset = previousStep;
+        List<string> allResetDomains = [];
+        int chainGuard = 0;
+
+        while (chainGuard++ < 32)
+        {
+            CompiledWorkflowStep nextStep = graph.GetStepRequired(targetId);
+            allResetDomains.AddRange(ResetLoopIterationsForEnteredSubflowDomains(run, prevForDomainReset, nextStep));
+
+            if (nextStep.Kind != WorkflowStepKind.Parallel)
+            {
+                if (run.TotalStepsExecuted >= graph.MaxTotalSteps)
+                {
+                    return TriggerMaxTotalStepsEscalation(run, completedExecution, effectiveEdge, loopLimitTriggered, budgetTriggered, cancelledBranchExecs, graph.MaxTotalSteps, now);
+                }
+
+                int nextGlobalAttempt = run.StepGlobalAttempts.TryGetValue(nextStep.Id, out int prevAttempt) ? prevAttempt + 1 : 1;
+                run.StepGlobalAttempts[nextStep.Id] = nextGlobalAttempt;
+                run.TotalStepsExecuted++;
+
+                string nextLoopKey = BuildLoopKey(nextStep.SubflowDomainId, nextStep.Id);
+                int nextStepLoopIter = run.LoopDomainIterations.TryGetValue(nextLoopKey, out int nl) ? nl : 0;
+
+                string nextExecutionId = WorkflowIdGenerator.NewExecutionId();
+                string nextStepToken = WorkflowIdGenerator.NewStepToken();
+                string? nextApprovalNonce = nextStep.Kind == WorkflowStepKind.Approval ? WorkflowIdGenerator.NewApprovalNonce() : null;
+
+                run.Status = MapStepToRunStatus(nextStep);
+                run.CurrentStepId = nextStep.Id;
+                run.CurrentExecutionId = nextExecutionId;
+                run.ActiveSubflowDomainId = nextStep.SubflowDomainId;
+                run.CurrentStepToken = nextStepToken;
+                run.ApprovalNonce = nextApprovalNonce;
+                run.UpdatedAtUtc = now;
+
+                WorkflowStepExecutionRecord nextExecution = new()
+                {
+                    ExecutionId = nextExecutionId,
+                    RunId = run.RunId,
+                    Sequence = nextSequence,
+                    StepId = nextStep.Id,
+                    StepKind = nextStep.Kind,
+                    SubflowInstanceId = nextStep.SubflowInstanceId,
+                    SubflowDomainId = nextStep.SubflowDomainId,
+                    RoundIndex = Math.Max(1, run.CurrentRound),
+                    GlobalAttempt = nextGlobalAttempt,
+                    LoopIteration = nextStepLoopIter,
+                    StepToken = nextStepToken,
+                    Status = MapStepToExecutionStatus(nextStep),
+                    AdapterName = nextStep.Adapter ?? run.AdapterName,
+                    Model = nextStep.Model ?? run.Model,
+                    StartedAtUtc = now
+                };
+
+                WorkflowStepDirective directive = BuildDirective(run, nextExecution, nextStep);
+                return new WorkflowAdvanceResult(
+                    true,
+                    run,
+                    completedExecution,
+                    nextExecution,
+                    directive,
+                    TransitionEdge: effectiveEdge,
+                    LoopLimitTriggered: loopLimitTriggered,
+                    MaxTotalStepsTriggered: false,
+                    ResetDomains: allResetDomains,
+                    BudgetExceededTriggered: budgetTriggered,
+                    CancelledBranchExecutions: cancelledBranchExecs);
+            }
+
+            // Entering a parallel step
+            List<CompiledWorkflowParallelBranch> activeBranches = ResolveActiveParallelBranches(run, graph, nextStep, out List<CompiledWorkflowParallelBranch> skippedBranches);
+            foreach (CompiledWorkflowParallelBranch sb in skippedBranches)
+            {
+                run.StepOutputs[sb.CompiledBranchId] = new WorkflowStepOutput
+                {
+                    StepId = sb.CompiledBranchId,
+                    GlobalAttempt = 0,
+                    LoopIteration = 0,
+                    Summary = $"并行分支 '{sb.BranchId}' 因 when 条件跳过。",
+                    Verdict = "skipped"
+                };
+            }
+
+            if (activeBranches.Count == 0)
+            {
+                // 0 active branches -> auto-skip parallel step without consuming TotalStepsExecuted
+                run.StepOutputs[nextStep.Id] = new WorkflowStepOutput
+                {
+                    StepId = nextStep.Id,
+                    GlobalAttempt = run.StepGlobalAttempts.TryGetValue(nextStep.Id, out int pPrev) ? pPrev : 0,
+                    LoopIteration = 0,
+                    Summary = "全部并行分支均因 when 条件跳过，已自动跳过该 parallel 步骤。",
+                    Verdict = "skipped"
+                };
+
+                if (string.IsNullOrWhiteSpace(nextStep.Next))
+                {
+                    return FailAdvance(run, "MISSING_NEXT_EDGE", $"parallel 步骤 '{nextStep.Id}' 缺少 next 出边。");
+                }
+
+                if (nextStep.Next.StartsWith("$exit:", StringComparison.Ordinal))
+                {
+                    run.Status = WorkflowRunStatus.Completed;
+                    run.CurrentStepId = null;
+                    run.CurrentExecutionId = null;
+                    run.CurrentStepToken = null;
+                    run.OutcomeSummary = $"子流程经全跳过 parallel 通过出口 '{nextStep.Next["$exit:".Length..]}' 完成。";
+                    run.CompletedAtUtc = now;
+                    return new WorkflowAdvanceResult(
+                        true,
+                        run,
+                        completedExecution,
+                        NextExecution: null,
+                        new WorkflowStepDirective(WorkflowDirectiveKind.Completed, run.RunId, run.Status, null, null, null, null, run.OutcomeSummary),
+                        TransitionEdge: effectiveEdge,
+                        LoopLimitTriggered: loopLimitTriggered,
+                        ResetDomains: allResetDomains,
+                        BudgetExceededTriggered: budgetTriggered,
+                        CancelledBranchExecutions: cancelledBranchExecs);
+                }
+
+                prevForDomainReset = nextStep;
+                targetId = nextStep.Next;
+                continue;
+            }
+
+            int k = activeBranches.Count;
+            if (run.TotalStepsExecuted + k > graph.MaxTotalSteps)
+            {
+                return TriggerMaxTotalStepsEscalation(run, completedExecution, effectiveEdge, loopLimitTriggered, budgetTriggered, cancelledBranchExecs, graph.MaxTotalSteps, now);
+            }
+
+            int seqRef = nextSequence;
+            (WorkflowStepExecutionRecord parentExec, List<WorkflowStepExecutionRecord> branchExecs, WorkflowStepDirective parallelDirective) =
+                ActivateParallelStep(run, nextStep, activeBranches, ref seqRef, now);
 
             return new WorkflowAdvanceResult(
                 true,
                 run,
-                currentExecution,
-                NextExecution: null,
-                new WorkflowStepDirective(WorkflowDirectiveKind.Escalated, run.RunId, run.Status, null, null, null, null, run.LastError),
+                completedExecution,
+                NextExecution: parentExec,
+                parallelDirective,
                 TransitionEdge: effectiveEdge,
                 LoopLimitTriggered: loopLimitTriggered,
-                MaxTotalStepsTriggered: true);
+                MaxTotalStepsTriggered: false,
+                ResetDomains: allResetDomains,
+                BudgetExceededTriggered: budgetTriggered,
+                NextBranchExecutions: branchExecs,
+                CancelledBranchExecutions: cancelledBranchExecs);
         }
 
-        CompiledWorkflowStep nextStep = graph.GetStepRequired(effectiveEdge.ToStepId);
+        return FailAdvance(run, "PARALLEL_SKIP_CHAIN_LIMIT", "连续全跳过 parallel 步骤超过安全上限。");
+    }
 
-        // Reset LoopDomainIterations for any subflow domain entered from outside!
-        // StepGlobalAttempts is NEVER reset.
-        List<string> resetDomains = ResetLoopIterationsForEnteredSubflowDomains(run, currentStep, nextStep);
+    private static (WorkflowStepExecutionRecord ParentExec, List<WorkflowStepExecutionRecord> BranchExecs, WorkflowStepDirective Directive)
+        ActivateParallelStep(
+            WorkflowRunRecord run,
+            CompiledWorkflowStep parallelStep,
+            IReadOnlyList<CompiledWorkflowParallelBranch> activeBranches,
+            ref int sequence,
+            DateTimeOffset now)
+    {
+        int parentAttempt = run.StepGlobalAttempts.TryGetValue(parallelStep.Id, out int pPrev) ? pPrev + 1 : 1;
+        run.StepGlobalAttempts[parallelStep.Id] = parentAttempt;
 
-        int nextGlobalAttempt = run.StepGlobalAttempts.TryGetValue(nextStep.Id, out int prevAttempt) ? prevAttempt + 1 : 1;
-        run.StepGlobalAttempts[nextStep.Id] = nextGlobalAttempt;
-        run.TotalStepsExecuted++;
+        string parentExecId = WorkflowIdGenerator.NewExecutionId();
+        string parentToken = WorkflowIdGenerator.NewStepToken();
 
-        string nextLoopKey = BuildLoopKey(nextStep.SubflowDomainId, nextStep.Id);
-        int nextStepLoopIter = run.LoopDomainIterations.TryGetValue(nextLoopKey, out int nl) ? nl : 0;
-
-        string nextExecutionId = WorkflowIdGenerator.NewExecutionId();
-        string nextStepToken = WorkflowIdGenerator.NewStepToken();
-        string? nextApprovalNonce = nextStep.Kind == WorkflowStepKind.Approval ? WorkflowIdGenerator.NewApprovalNonce() : null;
-
-        run.Status = MapStepToRunStatus(nextStep);
-        run.CurrentStepId = nextStep.Id;
-        run.CurrentExecutionId = nextExecutionId;
-        run.ActiveSubflowDomainId = nextStep.SubflowDomainId;
-        run.CurrentStepToken = nextStepToken;
-        run.ApprovalNonce = nextApprovalNonce;
-        run.UpdatedAtUtc = now;
-
-        WorkflowStepExecutionRecord nextExecution = new()
+        WorkflowStepExecutionRecord parentExec = new()
         {
-            ExecutionId = nextExecutionId,
+            ExecutionId = parentExecId,
             RunId = run.RunId,
-            Sequence = currentExecution.Sequence + 1,
-            StepId = nextStep.Id,
-            StepKind = nextStep.Kind,
-            SubflowInstanceId = nextStep.SubflowInstanceId,
-            SubflowDomainId = nextStep.SubflowDomainId,
-            GlobalAttempt = nextGlobalAttempt,
-            LoopIteration = nextStepLoopIter,
-            StepToken = nextStepToken,
-            Status = MapStepToExecutionStatus(nextStep),
-            AdapterName = nextStep.Adapter ?? run.AdapterName,
-            Model = nextStep.Model ?? run.Model,
+            Sequence = sequence++,
+            StepId = parallelStep.Id,
+            StepKind = WorkflowStepKind.Parallel,
+            SubflowInstanceId = parallelStep.SubflowInstanceId,
+            SubflowDomainId = parallelStep.SubflowDomainId,
+            RoundIndex = Math.Max(1, run.CurrentRound),
+            GlobalAttempt = parentAttempt,
+            LoopIteration = 0,
+            StepToken = parentToken,
+            Status = WorkflowStepExecutionStatus.Running,
             StartedAtUtc = now
         };
 
-        WorkflowStepDirective directive = BuildDirective(run, nextExecution, nextStep);
+        List<WorkflowStepExecutionRecord> branchExecs = new(activeBranches.Count);
+        run.ActiveParallelBranches = new List<WorkflowActiveParallelBranch>(activeBranches.Count);
+
+        foreach (CompiledWorkflowParallelBranch branch in activeBranches)
+        {
+            int branchAttempt = run.StepGlobalAttempts.TryGetValue(branch.CompiledBranchId, out int bPrev) ? bPrev + 1 : 1;
+            run.StepGlobalAttempts[branch.CompiledBranchId] = branchAttempt;
+
+            string branchExecId = WorkflowIdGenerator.NewExecutionId();
+            string branchToken = WorkflowIdGenerator.NewStepToken();
+
+            WorkflowStepExecutionRecord bExec = new()
+            {
+                ExecutionId = branchExecId,
+                RunId = run.RunId,
+                Sequence = sequence++,
+                StepId = branch.CompiledBranchId,
+                StepKind = WorkflowStepKind.Agent,
+                SubflowInstanceId = branch.SubflowInstanceId,
+                SubflowDomainId = branch.SubflowDomainId,
+                ParentExecutionId = parentExecId,
+                ParallelBranchId = branch.CompiledBranchId,
+                RoundIndex = Math.Max(1, run.CurrentRound),
+                GlobalAttempt = branchAttempt,
+                LoopIteration = 0,
+                StepToken = branchToken,
+                Status = WorkflowStepExecutionStatus.Running,
+                AdapterName = branch.Adapter ?? run.AdapterName,
+                Model = branch.Model ?? run.Model,
+                StartedAtUtc = now
+            };
+            branchExecs.Add(bExec);
+
+            run.ActiveParallelBranches.Add(new WorkflowActiveParallelBranch
+            {
+                BranchId = branch.BranchId,
+                CompiledBranchId = branch.CompiledBranchId,
+                ExecutionId = branchExecId,
+                StepToken = branchToken,
+                Status = WorkflowStepExecutionStatus.Running,
+                AdapterName = bExec.AdapterName,
+                Model = bExec.Model,
+                StartedAtUtc = now
+            });
+        }
+
+        run.TotalStepsExecuted += activeBranches.Count;
+        run.Status = WorkflowRunStatus.Running;
+        run.CurrentStepId = parallelStep.Id;
+        run.CurrentExecutionId = parentExecId;
+        run.ActiveSubflowDomainId = parallelStep.SubflowDomainId;
+        run.CurrentStepToken = parentToken;
+        run.ApprovalNonce = null;
+        run.UpdatedAtUtc = now;
+
+        return (parentExec, branchExecs, BuildParallelDirective(run, parallelStep));
+    }
+
+    private static List<CompiledWorkflowParallelBranch> ResolveActiveParallelBranches(
+        WorkflowRunRecord run,
+        CompiledWorkflowGraph graph,
+        CompiledWorkflowStep parallelStep,
+        out List<CompiledWorkflowParallelBranch> skipped)
+    {
+        List<CompiledWorkflowParallelBranch> active = [];
+        skipped = [];
+        foreach (CompiledWorkflowParallelBranch branch in parallelStep.ParallelBranches)
+        {
+            if (!string.IsNullOrWhiteSpace(branch.When))
+            {
+                CompiledWorkflowStep synthetic = branch.ToSyntheticAgentStep(parallelStep.Next);
+                if (!WorkflowGuardEvaluator.EvaluateWhenCondition(run, graph, synthetic))
+                {
+                    skipped.Add(branch);
+                    continue;
+                }
+            }
+
+            active.Add(branch);
+        }
+
+        return active;
+    }
+
+    private static WorkflowStepDirective BuildParallelDirective(WorkflowRunRecord run, CompiledWorkflowStep parallelStep)
+    {
+        List<WorkflowParallelBranchDirective> pendingBranches = run.ActiveParallelBranches
+            .Where(b => !b.IsTerminal)
+            .Select(b => new WorkflowParallelBranchDirective(
+                b.BranchId,
+                b.CompiledBranchId,
+                b.ExecutionId,
+                b.StepToken,
+                b.AdapterName,
+                b.Model))
+            .ToList();
+
+        return new WorkflowStepDirective(
+            WorkflowDirectiveKind.DispatchParallel,
+            run.RunId,
+            run.Status,
+            parallelStep.Id,
+            run.CurrentExecutionId,
+            run.CurrentStepToken,
+            ApprovalNonce: null,
+            parallelStep.Title ?? parallelStep.LocalStepId,
+            ParallelBranches: pendingBranches);
+    }
+
+    private static WorkflowAdvanceResult TriggerMaxTotalStepsEscalation(
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord completedExecution,
+        CompiledWorkflowEdge effectiveEdge,
+        bool loopLimitTriggered,
+        bool budgetTriggered,
+        IReadOnlyList<WorkflowStepExecutionRecord>? cancelledBranchExecs,
+        int maxTotalSteps,
+        DateTimeOffset now)
+    {
+        run.Status = WorkflowRunStatus.Escalated;
+        run.CurrentStepId = null;
+        run.CurrentExecutionId = null;
+        run.CurrentStepToken = null;
+        run.ActiveParallelBranches.Clear();
+        run.LastError = $"工作流触发全局硬熔断：已执行步数达到上限 maxTotalSteps={maxTotalSteps}。";
+        run.OutcomeSummary = run.LastError;
+        run.CompletedAtUtc = now;
+
         return new WorkflowAdvanceResult(
             true,
             run,
-            currentExecution,
-            nextExecution,
-            directive,
+            completedExecution,
+            NextExecution: null,
+            new WorkflowStepDirective(WorkflowDirectiveKind.Escalated, run.RunId, run.Status, null, null, null, null, run.LastError),
             TransitionEdge: effectiveEdge,
             LoopLimitTriggered: loopLimitTriggered,
-            MaxTotalStepsTriggered: false,
-            ResetDomains: resetDomains);
+            MaxTotalStepsTriggered: true,
+            BudgetExceededTriggered: budgetTriggered,
+            CancelledBranchExecutions: cancelledBranchExecs);
+    }
+
+    private static void ApplyExecutionTelemetry(
+        WorkflowRunRecord run,
+        WorkflowStepExecutionRecord execution,
+        WorkflowAdvanceRequest request)
+    {
+        long addIn = Math.Max(0L, request.InputTokensDelta);
+        long addOut = Math.Max(0L, request.OutputTokensDelta);
+        long addCached = Math.Min(Math.Max(0L, request.CachedTokensDelta), addIn);
+        decimal addCost = Math.Max(0m, request.EstimatedCostUsdDelta);
+
+        if (addIn > 0 || addOut > 0 || addCached > 0 || addCost > 0m)
+        {
+            execution.InputTokens += addIn;
+            execution.OutputTokens += addOut;
+            execution.CachedTokens += addCached;
+            execution.EstimatedCostUsd += addCost;
+            run.TotalInputTokens += addIn;
+            run.TotalOutputTokens += addOut;
+            run.TotalCachedTokens += addCached;
+            run.TotalEstimatedCostUsd += addCost;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.UsageSource))
+        {
+            execution.UsageSource = request.UsageSource.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.MetricsJson))
+        {
+            execution.MetricsJson = request.MetricsJson.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.BeforeCheckpointId))
+        {
+            execution.BeforeCheckpointId = request.BeforeCheckpointId.Trim();
+            run.RoundStartCheckpointId ??= execution.BeforeCheckpointId;
+            run.LastCheckpointId = execution.BeforeCheckpointId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.AfterCheckpointId))
+        {
+            execution.AfterCheckpointId = request.AfterCheckpointId.Trim();
+            run.LastCheckpointId = execution.AfterCheckpointId;
+        }
+    }
+
+    private static bool IsBudgetExceeded(WorkflowRunRecord run, CompiledWorkflowBudgets budgets, out string? reason)
+    {
+        long totalTokens = Math.Max(0L, run.TotalInputTokens) + Math.Max(0L, run.TotalOutputTokens);
+        if (budgets.MaxTotalTokens is > 0 && totalTokens >= budgets.MaxTotalTokens.Value)
+        {
+            reason = $"工作流触发预算上限：累计 Token 用量（{totalTokens}）已达到 maxTotalTokens={budgets.MaxTotalTokens.Value}。";
+            return true;
+        }
+
+        if (budgets.MaxEstimatedCostUsd is > 0m && run.TotalEstimatedCostUsd >= budgets.MaxEstimatedCostUsd.Value)
+        {
+            reason = $"工作流触发预算上限：累计估算费用（${run.TotalEstimatedCostUsd:0.####}）已达到 maxEstimatedCostUsd=${budgets.MaxEstimatedCostUsd.Value:0.####}。";
+            return true;
+        }
+
+        reason = null;
+        return false;
+    }
+
+    private static bool IsFailFastVerdict(string? verdict)
+    {
+        if (string.IsNullOrWhiteSpace(verdict))
+        {
+            return false;
+        }
+
+        return verdict.Trim().ToLowerInvariant() is "fail" or "failed" or "error" or "reject" or "rejected" or "needs_changes" or "needschanges" or "blocked";
     }
 
     /// <summary>
@@ -651,74 +1418,17 @@ public sealed class WorkflowRuntimeEngine
                 TransitionEdge: skipEdge);
         }
 
-        if (run.TotalStepsExecuted >= graph.MaxTotalSteps)
-        {
-            run.Status = WorkflowRunStatus.Escalated;
-            run.CurrentStepId = null;
-            run.CurrentExecutionId = null;
-            run.CurrentStepToken = null;
-            run.LastError = $"工作流触发全局硬熔断：已执行步数达到上限 maxTotalSteps={graph.MaxTotalSteps}。";
-            run.OutcomeSummary = run.LastError;
-            run.CompletedAtUtc = now;
-
-            return new WorkflowAdvanceResult(
-                true,
-                run,
-                currentExecution,
-                NextExecution: null,
-                new WorkflowStepDirective(WorkflowDirectiveKind.Escalated, run.RunId, run.Status, null, null, null, null, run.LastError),
-                TransitionEdge: skipEdge,
-                MaxTotalStepsTriggered: true);
-        }
-
-        CompiledWorkflowStep nextStep = graph.GetStepRequired(skipEdge.ToStepId);
-        List<string> resetDomains = ResetLoopIterationsForEnteredSubflowDomains(run, currentStep, nextStep);
-
-        int nextGlobalAttempt = run.StepGlobalAttempts.TryGetValue(nextStep.Id, out int prevAttempt) ? prevAttempt + 1 : 1;
-        run.StepGlobalAttempts[nextStep.Id] = nextGlobalAttempt;
-        run.TotalStepsExecuted++;
-
-        string nextLoopKey = BuildLoopKey(nextStep.SubflowDomainId, nextStep.Id);
-        int nextStepLoopIter = run.LoopDomainIterations.TryGetValue(nextLoopKey, out int nl) ? nl : 0;
-
-        string nextExecutionId = WorkflowIdGenerator.NewExecutionId();
-        string nextStepToken = WorkflowIdGenerator.NewStepToken();
-        string? nextApprovalNonce = nextStep.Kind == WorkflowStepKind.Approval ? WorkflowIdGenerator.NewApprovalNonce() : null;
-
-        run.Status = MapStepToRunStatus(nextStep);
-        run.CurrentStepId = nextStep.Id;
-        run.CurrentExecutionId = nextExecutionId;
-        run.ActiveSubflowDomainId = nextStep.SubflowDomainId;
-        run.CurrentStepToken = nextStepToken;
-        run.ApprovalNonce = nextApprovalNonce;
-        run.UpdatedAtUtc = now;
-
-        WorkflowStepExecutionRecord nextExecution = new()
-        {
-            ExecutionId = nextExecutionId,
-            RunId = run.RunId,
-            Sequence = currentExecution.Sequence + 1,
-            StepId = nextStep.Id,
-            StepKind = nextStep.Kind,
-            SubflowInstanceId = nextStep.SubflowInstanceId,
-            SubflowDomainId = nextStep.SubflowDomainId,
-            GlobalAttempt = nextGlobalAttempt,
-            LoopIteration = nextStepLoopIter,
-            StepToken = nextStepToken,
-            Status = MapStepToExecutionStatus(nextStep),
-            AdapterName = nextStep.Adapter ?? run.AdapterName,
-            Model = nextStep.Model ?? run.Model,
-            StartedAtUtc = now
-        };
-
-        return new WorkflowAdvanceResult(
-            true,
+        return EnterNextStepAfterEdge(
             run,
+            currentStep,
             currentExecution,
-            nextExecution,
-            BuildDirective(run, nextExecution, nextStep),
-            TransitionEdge: skipEdge,
-            ResetDomains: resetDomains);
+            graph,
+            skipEdge,
+            loopLimitTriggered: false,
+            budgetTriggered: false,
+            cancelledBranchExecs: null,
+            nextSequence: currentExecution.Sequence + 1,
+            now);
     }
 
     public string RotateStepToken(WorkflowRunRecord run, WorkflowStepExecutionRecord currentExecution, DateTimeOffset? nowUtc = null)
@@ -727,7 +1437,20 @@ public sealed class WorkflowRuntimeEngine
         ArgumentNullException.ThrowIfNull(currentExecution);
 
         string newToken = WorkflowIdGenerator.NewStepToken();
-        run.CurrentStepToken = newToken;
+        if (!string.IsNullOrWhiteSpace(currentExecution.ParallelBranchId))
+        {
+            WorkflowActiveParallelBranch? branch = run.ActiveParallelBranches
+                .FirstOrDefault(b => string.Equals(b.ExecutionId, currentExecution.ExecutionId, StringComparison.Ordinal));
+            if (branch is not null)
+            {
+                branch.StepToken = newToken;
+            }
+        }
+        else
+        {
+            run.CurrentStepToken = newToken;
+        }
+
         run.UpdatedAtUtc = nowUtc ?? DateTimeOffset.UtcNow;
         currentExecution.StepToken = newToken;
         return newToken;
@@ -832,6 +1555,7 @@ public sealed class WorkflowRuntimeEngine
             StepKind = step.Kind,
             SubflowInstanceId = step.SubflowInstanceId,
             SubflowDomainId = step.SubflowDomainId,
+            RoundIndex = Math.Max(1, run.CurrentRound),
             GlobalAttempt = nextAttempt,
             LoopIteration = loopIter,
             StepToken = token,
@@ -863,6 +1587,16 @@ public sealed class WorkflowRuntimeEngine
         run.Status = WorkflowRunStatus.Cancelled;
         run.CurrentStepToken = null;
         run.ApprovalNonce = null;
+        foreach (WorkflowActiveParallelBranch branch in run.ActiveParallelBranches)
+        {
+            if (!branch.IsTerminal)
+            {
+                branch.Status = WorkflowStepExecutionStatus.Cancelled;
+                branch.Error = reason;
+                branch.EndedAtUtc = now;
+            }
+        }
+        run.ActiveParallelBranches.Clear();
         run.LastError = reason;
         run.OutcomeSummary = reason;
         run.UpdatedAtUtc = now;
@@ -882,6 +1616,7 @@ public sealed class WorkflowRuntimeEngine
             WorkflowStepKind.Decision => WorkflowDirectiveKind.RequestDecision,
             WorkflowStepKind.Deliver => WorkflowDirectiveKind.ExecuteDeliver,
             WorkflowStepKind.Publish => WorkflowDirectiveKind.ExecutePublish,
+            WorkflowStepKind.Parallel => WorkflowDirectiveKind.DispatchParallel,
             _ => WorkflowDirectiveKind.Failed
         };
 
