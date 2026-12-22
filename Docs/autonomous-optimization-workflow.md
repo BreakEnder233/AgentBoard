@@ -99,7 +99,7 @@ agentboard wf simulate builtin:autonomous-opt-loop --inputs '{
 ### 一条命令建单并启动多轮自主优化
 
 ```powershell
-agentboard task create --title "战斗场景主线程 GC 与 DrawCall 自主优化" --description "目标：在保证功能与 EditMode/PlayMode 测试 100% 通过前提下，将战斗峰值帧耗时降低 >=15%、每帧 GC Alloc 降低 >=30%。" --workflow builtin:autonomous-opt-loop --scopes "Assets/Scripts/Battle/**" --workflow-inputs '{
+agentboard task create --title "战斗场景主线程 GC 与 DrawCall 自主优化" --description "目标：在保证功能与 EditMode/PlayMode 测试 100% 通过前提下，将战斗峰值帧耗时降低 >=15%、每帧 GC Alloc 降低 >=30%。" --workflow-id builtin:autonomous-opt-loop --allowed-scopes "Assets/Scripts/Battle/**" --workflow-inputs '{
   "domainSkills": "user:autonomous-opt-loop",
   "verifySkills": "user:l36-unity-editor-control",
   "verifyPreset": "default",
@@ -118,7 +118,7 @@ agentboard task create --title "战斗场景主线程 GC 与 DrawCall 自主优�
 }' --publish
 ```
 
-> 若工单已存在（草稿或待启动状态），可通过 `agentboard task update <taskId> --workflow builtin:autonomous-opt-loop --workflow-inputs '<json>'` 绑定模板与参数后再执行 `agentboard task publish <taskId>` 启动（注：`agentboard wf start` 仅用于无工单绑定的 `session_local` 工作流）。
+> 若工单已存在（草稿或待启动状态），可通过 `agentboard task update <taskId> --workflow-id builtin:autonomous-opt-loop --workflow-inputs '<json>'` 绑定模板与参数后再执行 `agentboard task publish <taskId>` 启动（注：`agentboard wf start` 仅用于无工单绑定的 `session_local` 工作流）。
 
 ### 中断恢复与运行态观测
 

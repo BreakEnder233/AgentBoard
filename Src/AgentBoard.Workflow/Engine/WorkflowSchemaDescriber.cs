@@ -85,7 +85,7 @@ public static class WorkflowSchemaDescriber
 
         Dictionary<string, string> stepKinds = new(StringComparer.Ordinal)
         {
-            ["agent"] = "AI单向步骤：next(必填), when?(仅inputs.*), workspace, session, adapter, model, prompt/promptFile, skills[](支持{{inputs.*}}), knowledge{}, checkpoint, includeDiff, resourceLock, evidenceKind, governanceBridge, outputs[], exitConditions{}",
+            ["agent"] = "AI单向步骤：next(必填), startsNewRound?, when?(仅inputs.*), workspace, session, adapter, model, prompt/promptFile, skills[](支持{{inputs.*}}), knowledge{}, checkpoint, includeDiff, resourceLock, evidenceKind, governanceBridge, outputs[], exitConditions{}",
             ["parallel"] = "只读并发扇出：parallelBranches[](read_only+fresh,1..6), joinMode(all|fail_fast), next",
             ["approval"] = "人工审批门禁：onApprove, onReject, when?(仅inputs.*), artifactPaths[], requireNoteOnReject, maxIterations/onMaxIterations",
             ["verify"] = "服务端托管验证：mode(test_queue|check|check_preset|command), onPass, onFail, verifyPreset/checkPreset/checks[], match(all|any), maxIterations/onMaxIterations",
