@@ -376,6 +376,7 @@ public sealed class AdapterUsageNormalizationAndPromptCacheTests : IDisposable
                 new HydratedContextSnippet
                 {
                     RelativePath = "Src/AgentBoard.Adapters/Prompts/TaskPromptBuilder.cs",
+                    OriginalRef = "Src/AgentBoard.Adapters/Prompts/TaskPromptBuilder.cs:1-5",
                     Language = "csharp",
                     StartLine = 1,
                     EndLine = 5,
@@ -424,7 +425,7 @@ public sealed class AdapterUsageNormalizationAndPromptCacheTests : IDisposable
                     Id = 9,
                     TaskId = 53,
                     SenderRole = Enum_MessageSenderRole.User,
-                    Kind = Enum_MessageKind.Note,
+                    Kind = Enum_MessageKind.Instruction,
                     Content = "请重点核查只读目录路径"
                 }
             ],
