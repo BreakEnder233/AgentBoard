@@ -1,0 +1,505 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgRoot = path.resolve(__dirname, "..");
+const require = createRequire(import.meta.url);
+const ts = require("typescript");
+
+/**
+ * Transpile local .ts files in-memory to CommonJS so tests run cleanly on any Node 22+ / 24+
+ * without writing build artifacts to the repository.
+ */
+function loadTsModule(relPath) {
+  const cache = new Map();
+
+  function compileAndLoad(absFile) {
+    if (cache.has(absFile)) return cache.get(absFile).exports;
+    const source = fs.readFileSync(absFile, "utf8");
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        esModuleInterop: true,
+        jsx: ts.JsxEmit.ReactJSX,
+      },
+      fileName: absFile,
+    });
+
+    const mod = { exports: {} };
+    cache.set(absFile, mod);
+    const localRequire = (specifier) => {
+      if (specifier.startsWith(".")) {
+        const base = path.resolve(path.dirname(absFile), specifier);
+        for (const candidate of [base, `${base}.ts`, `${base}.tsx`, path.join(base, "index.ts")]) {
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            return compileAndLoad(candidate);
+          }
+        }
+      }
+      return require(specifier);
+    };
+
+    const fn = new Function("exports", "require", "module", "__filename", "__dirname", outputText);
+    fn(mod.exports, localRequire, mod, absFile, path.dirname(absFile));
+    return mod.exports;
+  }
+
+  return compileAndLoad(path.resolve(pkgRoot, relPath));
+}
+
+const shared = loadTsModule("shared/board.ts");
+const server = loadTsModule("server/board.ts");
+const helpers = loadTsModule("client/workflow-helpers.ts");
+
+test("shared/board.ts Zod schemas preserve all Master Spec v3.1 Workflow DSL fields without stripping", () => {
+  const rawDef = {
+    schemaVersion: 1,
+    id: "dual-review-loop",
+    name: "双独立评审工作流",
+    kind: "Workflow",
+    entry: "implement",
+    maxTotalSteps: 40,
+    contextPrefix: {
+      files: ["docs/arch.md", "AGENTS.md"],
+      maxBytes: 6144,
+      includeMissingHint: true,
+    },
+    budgets: {
+      maxTotalTokens: "{{inputs.tokenBudget}}",
+      maxEstimatedCostUsd: 3.5,
+      onBudgetExceeded: "stop_summary",
+    },
+    defaults: {
+      adapter: "paseo",
+      model: "pro",
+      skills: ["tdd"],
+      knowledge: {
+        enabled: true,
+        sourceKind: "lesson",
+        category: "architecture",
+        scope: "repo",
+        mode: "pinned",
+        maxItems: 5,
+        maxBytes: 2048,
+      },
+    },
+    steps: [
+      {
+        id: "implement",
+        kind: "Agent",
+        checkpoint: "Before",
+        checkpointLabel: "pre-impl",
+        includeDiff: "Round",
+        diffMaxBytes: 16384,
+        resourceLock: "dotnet-build",
+        knowledge: {
+          mode: "search",
+          category: "testing",
+          scope: "global",
+          maxBytes: 1024,
+        },
+        exitConditions: {
+          match: "all",
+          maxRejections: 2,
+          checks: [
+            {
+              kind: "artifact_exists",
+              artifactPath: "summary.md",
+              maxBytes: 32768,
+            },
+            {
+              kind: "reviewer_independent",
+              stepIds: ["review/r1", "review/r2"],
+              requireDistinctReviewers: true,
+              requireCandidateMatchMode: "strict",
+            },
+          ],
+        },
+      },
+      {
+        id: "review",
+        kind: "Parallel",
+        join: "All",
+        joinMode: "All",
+        parallelBranches: [
+          {
+            id: "r1",
+            title: "安全审查",
+            workspace: "ReadOnly",
+            session: "Fresh",
+            model: "pro",
+            skills: ["security"],
+            includeDiff: "Round",
+            diffMaxBytes: 8192,
+          },
+          {
+            id: "r2",
+            title: "性能审查",
+            workspace: "ReadOnly",
+            model: "flash",
+            when: "{{inputs.enablePerf}}",
+          },
+        ],
+        parallel: [
+          {
+            id: "r1",
+            title: "安全审查",
+          },
+        ],
+      },
+      {
+        id: "route",
+        kind: "Decision",
+        branches: [
+          {
+            name: "retry",
+            target: "implement",
+            role: "Fail",
+            startsNewRound: true,
+          },
+        ],
+      },
+    ],
+  };
+
+  const parsed = shared.workflowDefinitionSchema.parse(rawDef);
+  assert.equal(parsed.contextPrefix?.maxBytes, 6144);
+  assert.deepEqual(parsed.contextPrefix?.files, ["docs/arch.md", "AGENTS.md"]);
+  assert.equal(parsed.budgets?.maxTotalTokens, "{{inputs.tokenBudget}}");
+  assert.equal(parsed.budgets?.maxEstimatedCostUsd, 3.5);
+  assert.equal(parsed.budgets?.onBudgetExceeded, "stop_summary");
+  assert.equal(parsed.defaults?.knowledge?.mode, "pinned");
+  assert.equal(parsed.defaults?.knowledge?.category, "architecture");
+  assert.equal(parsed.defaults?.knowledge?.scope, "repo");
+
+  const impl = parsed.steps[0];
+  assert.equal(impl.checkpoint, "Before");
+  assert.equal(impl.checkpointLabel, "pre-impl");
+  assert.equal(impl.includeDiff, "Round");
+  assert.equal(impl.diffMaxBytes, 16384);
+  assert.equal(impl.resourceLock, "dotnet-build");
+  assert.equal(impl.knowledge?.mode, "search");
+  assert.equal(impl.exitConditions?.checks?.[0]?.maxBytes, 32768);
+  assert.deepEqual(impl.exitConditions?.checks?.[1]?.stepIds, ["review/r1", "review/r2"]);
+  assert.equal(impl.exitConditions?.checks?.[1]?.requireDistinctReviewers, true);
+  assert.equal(impl.exitConditions?.checks?.[1]?.requireCandidateMatchMode, "strict");
+
+  const review = parsed.steps[1];
+  assert.equal(review.join, "All");
+  assert.equal(review.joinMode, "All");
+  assert.equal(review.parallelBranches?.length, 2);
+  assert.equal(review.parallel?.length, 1);
+  assert.equal(review.parallelBranches?.[0]?.includeDiff, "Round");
+
+  const route = parsed.steps[2];
+  assert.equal(route.branches?.[0]?.startsNewRound, true);
+});
+
+test("shared/board.ts validates WorkflowRoundAnalytics, WorkflowAnalyticsResult and Checkpoint schemas", () => {
+  const analyticsPayload = {
+    workflowIdFilter: "builtin:autonomous-opt-loop",
+    totalRuns: 1,
+    completedRuns: 1,
+    failedRuns: 0,
+    escalatedRuns: 0,
+    cancelledRuns: 0,
+    activeRuns: 0,
+    completionRate: 1,
+    escalationRate: 0,
+    averageDurationSeconds: 42.5,
+    totalInputTokens: 12000,
+    totalOutputTokens: 3000,
+    totalCachedTokens: 9000,
+    totalEstimatedCostUsd: 0.045,
+    steps: [],
+    modelUsage: [
+      {
+        adapterName: "paseo",
+        model: "pro",
+        stepExecutionCount: 4,
+        inputTokens: 12000,
+        outputTokens: 3000,
+        cachedTokens: 9000,
+        estimatedCostUsd: 0.045,
+      },
+    ],
+    rounds: [
+      {
+        roundIndex: 1,
+        stepExecutionCount: 2,
+        durationSeconds: 18.2,
+        inputTokens: 5000,
+        outputTokens: 1200,
+        cachedTokens: 3000,
+        estimatedCostUsd: 0.02,
+        cacheHitRate: 0.6,
+        metrics: { benchmarkScore: 80 },
+        metricDeltas: {},
+        metricGainPerMillionTokens: {},
+        startCheckpointId: "cp-1",
+        endCheckpointId: "cp-2",
+      },
+      {
+        roundIndex: 2,
+        stepExecutionCount: 2,
+        durationSeconds: 24.3,
+        inputTokens: 7000,
+        outputTokens: 1800,
+        cachedTokens: 6000,
+        estimatedCostUsd: 0.025,
+        cacheHitRate: 0.8571,
+        metrics: { benchmarkScore: 92 },
+        metricDeltas: { benchmarkScore: 12 },
+        metricGainPerMillionTokens: { benchmarkScore: 1363.6364 },
+        startCheckpointId: "cp-2",
+        endCheckpointId: "cp-3",
+      },
+    ],
+  };
+
+  const parsedAnalytics = shared.workflowAnalyticsResultSchema.parse(analyticsPayload);
+  assert.equal(parsedAnalytics.rounds?.length, 2);
+  assert.equal(parsedAnalytics.rounds?.[1]?.metricDeltas.benchmarkScore, 12);
+  assert.equal(parsedAnalytics.rounds?.[1]?.startCheckpointId, "cp-2");
+
+  const rpcInput = shared.queryBoardDataRpc.input.parse({
+    kind: "workflow-analytics",
+    runId: "wft_123",
+    includeRounds: true,
+  });
+  assert.equal(rpcInput.runId, "wft_123");
+  assert.equal(rpcInput.includeRounds, true);
+
+  const cpAction = shared.runBoardActionRpc.input.parse({
+    action: "checkpoint-rollback",
+    taskId: 58,
+    checkpointId: "cp-2",
+  });
+  assert.equal(cpAction.checkpointId, "cp-2");
+});
+
+test("server/board.ts parses new workflow definition, preview, analytics and proxies queryBoardData", async () => {
+  const def = server.parseWorkflowDefinition({
+    id: "opt-loop",
+    budgets: { maxTotalTokens: 50000, maxEstimatedCostUsd: "2.5", onBudgetExceeded: "stop" },
+    contextPrefix: { files: ["README.md"], maxBytes: 4096 },
+    steps: [
+      {
+        id: "review",
+        kind: "Parallel",
+        joinMode: "FailFast",
+        checkpoint: "Before",
+        checkpointLabel: "pre-review",
+        resourceLock: "gpu-0",
+        parallelBranches: [{ id: "b1", title: "Branch 1", model: "pro" }],
+      },
+    ],
+  });
+  assert.equal(def?.budgets?.maxTotalTokens, 50000);
+  assert.equal(def?.budgets?.maxEstimatedCostUsd, "2.5");
+  assert.equal(def?.steps?.[0]?.joinMode, "FailFast");
+  assert.equal(def?.steps?.[0]?.parallelBranches?.[0]?.id, "b1");
+
+  const preview = server.parseWorkflowGraphPreview({
+    workflowId: "repo:opt-loop",
+    name: "Opt Loop",
+    kind: "Workflow",
+    entryStepId: "review",
+    maxTotalSteps: 20,
+    hasCommandVerify: false,
+    budgets: { maxTotalTokens: 50000, onBudgetExceeded: "stop" },
+    contextPrefix: { files: ["README.md"], maxBytes: 4096 },
+    nodes: [
+      {
+        id: "review",
+        label: "Parallel Review",
+        kind: "Parallel",
+        joinMode: "FailFast",
+        parallelBranchIds: ["review/b1", "review/b2"],
+        checkpoint: "Before",
+        includeDiff: "Round",
+        resourceLock: "gpu-0",
+      },
+    ],
+    edges: [{ fromStepId: "decision", toStepId: "review", kind: "DecisionBranch", startsNewRound: true }],
+    loopBoundaries: [],
+  });
+  assert.equal(preview?.nodes[0]?.joinMode, "FailFast");
+  assert.deepEqual(preview?.nodes[0]?.parallelBranchIds, ["review/b1", "review/b2"]);
+  assert.equal(preview?.edges?.[0]?.startsNewRound, true);
+  assert.equal(preview?.budgets?.maxTotalTokens, 50000);
+
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = "";
+  globalThis.fetch = async (url) => {
+    capturedUrl = String(url);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        workflowIdFilter: null,
+        totalRuns: 1,
+        completedRuns: 1,
+        failedRuns: 0,
+        escalatedRuns: 0,
+        cancelledRuns: 0,
+        activeRuns: 0,
+        completionRate: 1,
+        escalationRate: 0,
+        averageDurationSeconds: 10,
+        totalInputTokens: 1000,
+        totalOutputTokens: 200,
+        totalCachedTokens: 800,
+        totalEstimatedCostUsd: 0.01,
+        steps: [],
+        modelUsage: [],
+        rounds: [
+          {
+            roundIndex: 1,
+            stepExecutionCount: 2,
+            durationSeconds: 10,
+            inputTokens: 1000,
+            outputTokens: 200,
+            cachedTokens: 800,
+            estimatedCostUsd: 0.01,
+            cacheHitRate: 0.8,
+            metrics: { score: 10 },
+            metricDeltas: {},
+            metricGainPerMillionTokens: { score: null },
+            startCheckpointId: "cp-a",
+            endCheckpointId: "cp-b",
+          },
+        ],
+      }),
+    };
+  };
+  try {
+    const res = await server.queryBoardData({
+      kind: "workflow-analytics",
+      runId: "wft_abc",
+      includeRounds: true,
+    });
+    assert.equal(res.ok, true);
+    assert.match(capturedUrl, /\/api\/workflows\/analytics\?/);
+    assert.match(capturedUrl, /runId=wft_abc/);
+    assert.match(capturedUrl, /includeRounds=true/);
+    assert.equal(res.workflowAnalytics?.rounds?.length, 1);
+    assert.equal(res.workflowAnalytics?.rounds?.[0]?.cacheHitRate, 0.8);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("client/workflow-helpers.ts resolves parallel nodes, branch states and round analytics formatters", () => {
+  const graph = {
+    workflowId: "builtin:dual-review-loop",
+    name: "Dual Review",
+    kind: "Workflow",
+    entryStepId: "review",
+    maxTotalSteps: 20,
+    hasCommandVerify: false,
+    budgets: { maxTotalTokens: 100000, maxEstimatedCostUsd: 2.5, onBudgetExceeded: "stop" },
+    nodes: [
+      {
+        id: "review",
+        label: "双独立评审",
+        kind: "Parallel",
+        joinMode: "All",
+        parallelBranchIds: ["review/r1", "review/r2"],
+        checkpoint: "Before",
+        includeDiff: "Round",
+        resourceLock: "repo-ro",
+      },
+    ],
+    edges: [],
+    loopBoundaries: [],
+  };
+  const definition = {
+    id: "dual-review-loop",
+    steps: [
+      {
+        id: "review",
+        kind: "Parallel",
+        joinMode: "All",
+        checkpointLabel: "pre-rev",
+        knowledge: { mode: "pinned", category: "security", scope: "repo" },
+        parallelBranches: [
+          { id: "r1", title: "独立评审 A", model: "pro", skills: ["sec"] },
+          { id: "r2", title: "独立评审 B", model: "flash", when: "true" },
+        ],
+      },
+    ],
+  };
+
+  const meta = helpers.resolveStepDisplayMeta(graph.nodes[0], definition, undefined, graph);
+  assert.equal(meta.joinMode, "All");
+  assert.equal(meta.checkpoint, "Before");
+  assert.equal(meta.checkpointLabel, "pre-rev");
+  assert.equal(meta.includeDiff, "Round");
+  assert.equal(meta.resourceLock, "repo-ro");
+  assert.match(meta.knowledgeSummary, /pinned/);
+  assert.equal(meta.parallelBranches.length, 2);
+  assert.equal(meta.parallelBranches[0].modelBadge?.label, "pro");
+  assert.equal(meta.parallelBranches[1].workspace, "read_only");
+
+  const executions = [
+    {
+      executionId: "ex-parent",
+      sequence: 1,
+      stepId: "review",
+      stepKind: "Parallel",
+      globalAttempt: 1,
+      loopIteration: 0,
+      status: "Running",
+      startedAtUtc: "2026-12-22T00:00:00Z",
+    },
+    {
+      executionId: "ex-b1",
+      sequence: 2,
+      stepId: "review/r1",
+      stepKind: "Agent",
+      parentExecutionId: "ex-parent",
+      parallelBranchId: "review/r1",
+      globalAttempt: 1,
+      loopIteration: 0,
+      status: "Completed",
+      verdict: "pass",
+      startedAtUtc: "2026-12-22T00:00:01Z",
+      endedAtUtc: "2026-12-22T00:00:10Z",
+    },
+    {
+      executionId: "ex-b2",
+      sequence: 3,
+      stepId: "review/r2",
+      stepKind: "Agent",
+      parentExecutionId: "ex-parent",
+      parallelBranchId: "review/r2",
+      globalAttempt: 1,
+      loopIteration: 0,
+      status: "Running",
+      startedAtUtc: "2026-12-22T00:00:01Z",
+    },
+  ];
+
+  const progressNodes = helpers.buildStepProgressNodes(graph, executions, "review");
+  assert.equal(progressNodes.length, 1);
+  assert.equal(progressNodes[0].branchExecs?.length, 2);
+
+  const branchStates = helpers.resolveParallelBranchStates(progressNodes[0], executions);
+  assert.equal(branchStates.length, 2);
+  assert.equal(branchStates[0].branchId, "r1");
+  assert.equal(branchStates[0].status, "Completed");
+  assert.equal(branchStates[1].branchId, "r2");
+  assert.equal(branchStates[1].status, "Running");
+
+  assert.equal(helpers.formatCacheHitRate(0.8567), "85.7%");
+  assert.equal(helpers.formatCacheHitRate(null), "-");
+  assert.equal(helpers.formatSignedMetricDelta(12.5), "+12.5");
+  assert.equal(helpers.formatMetricGainPerMillion(400), "+400.00/1M");
+  assert.match(helpers.formatBudgetsSummary(graph.budgets), /Token≤100\.0k/);
+});

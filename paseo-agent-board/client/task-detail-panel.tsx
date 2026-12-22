@@ -10,8 +10,17 @@ import {
   queryBoardDataRpc,
   type runBoardActionRpc,
 } from "../shared/board";
-import { formatShortWorkflowRef, getStepStatusStyle } from "./workflow-helpers";
-import { WorkflowStepProgressStrip } from "./workflow-views";
+import {
+  buildStepProgressNodes,
+  formatShortWorkflowRef,
+  getStepStatusStyle,
+  resolveParallelBranchStates,
+} from "./workflow-helpers";
+import {
+  ParallelBranchStatusPanel,
+  WorkflowRoundAnalyticsView,
+  WorkflowStepProgressStrip,
+} from "./workflow-views";
 import {
   BoardButton,
   ChipButton,
@@ -78,9 +87,16 @@ export function TaskDetailPanel({
   const [retryMode, setRetryMode] = useState<"ResumeFailedStep" | "RestartWorkflow">("ResumeFailedStep");
   const [abortConfirmOpen, setAbortConfirmOpen] = useState(false);
   const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
+  const [roundsExpanded, setRoundsExpanded] = useState(false);
+  const [checkpointsOpen, setCheckpointsOpen] = useState(false);
+  const [cpLabel, setCpLabel] = useState("");
+  const [selectedCpDiffId, setSelectedCpDiffId] = useState<string | null>(null);
 
   useEffect(() => {
     setExpandedStepId(null);
+    setRoundsExpanded(false);
+    setCheckpointsOpen(false);
+    setSelectedCpDiffId(null);
   }, [taskId]);
 
   const detailQuery = useQuery({
@@ -123,7 +139,33 @@ export function TaskDetailPanel({
     refetchInterval: expandedStepId && !isTerminalTask ? 5000 : false,
   });
 
+  const wfAnalyticsQuery = useQuery({
+    queryKey: ["agentboard", "workflowAnalyticsRun", task?.workflowRunId ?? ""],
+    queryFn: () => runQuery({ kind: "workflow-analytics", runId: task!.workflowRunId!, includeRounds: true }),
+    enabled: Boolean(isWorkflowTask && task?.workflowRunId),
+    refetchInterval: !isTerminalTask ? 8000 : false,
+  });
+
+  const checkpointsQuery = useQuery({
+    queryKey: ["agentboard", "checkpoints", taskId],
+    queryFn: () => runQuery({ kind: "checkpoints", taskId }),
+    enabled: Boolean(checkpointsOpen),
+  });
+
+  const checkpointDiffQuery = useQuery({
+    queryKey: ["agentboard", "checkpointDiff", taskId, selectedCpDiffId ?? ""],
+    queryFn: () =>
+      runQuery({
+        kind: "checkpoint-diff",
+        taskId,
+        fromCheckpointId: selectedCpDiffId ?? undefined,
+        maxBytes: 32768,
+      }),
+    enabled: Boolean(checkpointsOpen && selectedCpDiffId !== null),
+  });
+
   const wfRun = wfRunQuery.data?.workflowRun ?? null;
+  const wfAnalytics = wfAnalyticsQuery.data?.workflowAnalytics ?? null;
   const wfApprovalQuery = useQuery({
     queryKey: [
       "agentboard",
@@ -144,34 +186,34 @@ export function TaskDetailPanel({
   // [P0-5] 所有 Hook 必须在任何条件早返回之前调用
   const stepProgressNodes = useMemo(() => {
     if (!task) return [];
-    const execs = wfRun?.executions ?? [];
-    const byStep = new Map(execs.map((e) => [e.stepId, e]));
-    if (wfPreview?.nodes?.length) {
-      return wfPreview.nodes.map((node) => ({
-        id: node.id,
-        label: node.label || node.id,
-        kind: node.kind,
-        exec: byStep.get(node.id),
-      }));
-    }
-    const seen = new Set<string>();
-    const list: Array<{ id: string; label: string; kind: string; exec?: (typeof execs)[number] }> = [];
-    for (const ex of execs) {
-      if (seen.has(ex.stepId)) continue;
-      seen.add(ex.stepId);
-      list.push({ id: ex.stepId, label: ex.stepId, kind: ex.stepKind, exec: byStep.get(ex.stepId) });
-    }
-    if (wfRun?.run.currentStepId && !seen.has(wfRun.run.currentStepId)) {
-      list.push({ id: wfRun.run.currentStepId, label: wfRun.run.currentStepId, kind: "step" });
-    }
-    return list;
+    return buildStepProgressNodes(wfPreview, wfRun?.executions ?? [], wfRun?.run.currentStepId);
   }, [task, wfPreview, wfRun]);
+
+  const activeParallelNode = useMemo(() => {
+    if (!wfRun?.run.currentStepId) return null;
+    return (
+      stepProgressNodes.find(
+        (n) =>
+          n.id === wfRun.run.currentStepId &&
+          (n.kind === "Parallel" || (n.branchIds?.length ?? 0) > 0),
+      ) ?? null
+    );
+  }, [stepProgressNodes, wfRun?.run.currentStepId]);
+
+  const activeParallelBranches = useMemo(() => {
+    if (!activeParallelNode) return [];
+    return resolveParallelBranchStates(activeParallelNode, wfRun?.executions ?? []);
+  }, [activeParallelNode, wfRun?.executions]);
 
   const invalidateDetail = () => {
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "taskDetail", taskId] });
+    if (checkpointsOpen) {
+      void queryClient.invalidateQueries({ queryKey: ["agentboard", "checkpoints", taskId] });
+    }
     if (task?.workflowRunId) {
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun", task.workflowRunId] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowTrace", task.workflowRunId] });
+      void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowAnalyticsRun", task.workflowRunId] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowApproval", task.workflowRunId] });
     }
   };
@@ -274,8 +316,20 @@ export function TaskDetailPanel({
       wfRun?.run.status === "WaitingApproval" ||
       latestExec?.stepKind === "Verify" ||
       latestExec?.stepKind === "Deliver" ||
+      latestExec?.stepKind === "Publish" ||
+      latestExec?.stepKind === "Parallel" ||
       latestExec?.stepKind === "Approval" ||
       (task.status === "Running" && !task.managedSessionId && !task.sessionId));
+  const currentWfPreviewNode = wfRun?.run.currentStepId
+    ? wfPreview?.nodes.find((n) => n.id === wfRun.run.currentStepId)
+    : undefined;
+  const rollbackBlockedByWorkflow = Boolean(
+    isWorkflowTask &&
+      wfRun &&
+      !wfRun.run.isTerminal &&
+      (currentWfPreviewNode?.kind === "Parallel" || currentWfPreviewNode?.workspace === "ReadOnly"),
+  );
+  const rollbackForbidden = task.executionMode === "PlanOnly" || rollbackBlockedByWorkflow;
   const showStaleWarning = !isServerSideWorkflowStep && !isUserPausedWait && detail.isStaleSession;
   const canRequeue =
     !isServerSideWorkflowStep &&
@@ -563,6 +617,11 @@ export function TaskDetailPanel({
         ) : null}
         <BoardButton label="+ 派发子单" disabled={busy} theme={theme} onPress={() => onCreateSubtask(task.id)} />
         <BoardButton label="📋 查看日志" theme={theme} onPress={() => onOpenTaskLogs(task.id)} />
+        <BoardButton
+          label={checkpointsOpen ? "收起检查点" : "📍 检查点"}
+          theme={theme}
+          onPress={() => setCheckpointsOpen((v) => !v)}
+        />
         {task.isArchived ? (
           <>
             <BoardButton
@@ -644,10 +703,20 @@ export function TaskDetailPanel({
         >
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700" }}>工作流执行进度</Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-              {task.workflowId ?? "Workflow"} · {wfRun?.run.status ?? (task.workflowRunId ? "加载中…" : "待启动")} · 步数{" "}
-              {wfRun?.run.totalStepsExecuted ?? 0}/{wfRun?.maxTotalSteps || wfPreview?.maxTotalSteps || 50}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                {task.workflowId ?? "Workflow"} · {wfRun?.run.status ?? (task.workflowRunId ? "加载中…" : "待启动")} · 步数{" "}
+                {wfRun?.run.totalStepsExecuted ?? 0}/{wfRun?.maxTotalSteps || wfPreview?.maxTotalSteps || 50}
+              </Text>
+              {wfAnalytics ? (
+                <BoardButton
+                  label={roundsExpanded ? "收起分轮统计" : `📊 分轮/KPI (${wfAnalytics.rounds?.length ?? 0})`}
+                  size="xs"
+                  theme={theme}
+                  onPress={() => setRoundsExpanded((v) => !v)}
+                />
+              ) : null}
+            </View>
           </View>
           {stepProgressNodes.length > 0 ? (
             <WorkflowStepProgressStrip
@@ -668,6 +737,16 @@ export function TaskDetailPanel({
               {task.workflowRunId ? "正在加载步骤进度…" : "尚未启动工作流实例。"}
             </Text>
           )}
+          {activeParallelBranches.length > 0 ? (
+            <ParallelBranchStatusPanel
+              branches={activeParallelBranches}
+              title={`当前并行步骤分支状态 · ${activeParallelNode?.label ?? activeParallelNode?.id ?? ""}`}
+              theme={theme}
+            />
+          ) : null}
+          {roundsExpanded && wfAnalytics ? (
+            <WorkflowRoundAnalyticsView analytics={wfAnalytics} theme={theme} compact={compact} />
+          ) : null}
           {wfRun ? (
             <View style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
@@ -702,6 +781,137 @@ export function TaskDetailPanel({
                   </View>
                 );
               })}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* 检查点管理 (仓外 Delta+CAS Checkpoint) */}
+      {checkpointsOpen ? (
+        <View style={{ padding: 10, borderRadius: 8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, gap: 8 }}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700" }}>
+              检查点 (Checkpoints · {(checkpointsQuery.data?.checkpoints ?? []).length})
+            </Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <BoardButton label="基线累计 Diff" size="xs" theme={theme} onPress={() => setSelectedCpDiffId("")} />
+              <BoardButton label="刷新" size="xs" theme={theme} onPress={() => void checkpointsQuery.refetch()} />
+            </View>
+          </View>
+
+          <View style={{ flexDirection: compact ? "column" : "row", gap: 6 }}>
+            <TextInput
+              value={cpLabel}
+              onChangeText={setCpLabel}
+              placeholder="检查点标签（可选，如 before-refactor）"
+              placeholderTextColor={colors.foregroundMuted}
+              style={{ ...inputStyle, flex: 1 }}
+            />
+            <BoardButton
+              label="+ 保存检查点"
+              variant="primary"
+              size="xs"
+              disabled={busy}
+              theme={theme}
+              onPress={() =>
+                onAction(
+                  { action: "checkpoint-save", taskId: task.id, checkpointLabel: cpLabel.trim() || undefined },
+                  () => {
+                    setCpLabel("");
+                    void checkpointsQuery.refetch();
+                  },
+                )
+              }
+            />
+          </View>
+
+          {rollbackForbidden ? (
+            <Text style={{ color: "#d97706", fontSize: 11 }}>
+              🔒 当前为 {task.executionMode === "PlanOnly" ? "PlanOnly 只读方案" : "只读/并行活跃工作流步骤"}，禁止执行检查点回滚。
+            </Text>
+          ) : null}
+
+          {checkpointsQuery.isLoading ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>正在读取检查点列表…</Text>
+          ) : checkpointsQuery.data && !checkpointsQuery.data.ok ? (
+            <Text style={{ color: "#ef4444", fontSize: 11 }}>{checkpointsQuery.data.error || "读取检查点失败"}</Text>
+          ) : (checkpointsQuery.data?.checkpoints ?? []).length === 0 ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>暂无检查点记录。</Text>
+          ) : (
+            <View style={{ gap: 5 }}>
+              {(checkpointsQuery.data?.checkpoints ?? []).map((cp) => (
+                <View
+                  key={cp.checkpointId}
+                  style={{
+                    padding: 7,
+                    borderRadius: 6,
+                    backgroundColor: colors.surface1,
+                    borderWidth: 1,
+                    borderColor: selectedCpDiffId === cp.checkpointId ? colors.foreground : colors.border,
+                    gap: 4,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "700" }}>
+                      {cp.checkpointId}
+                      {cp.label ? ` · ${cp.label}` : ""}
+                    </Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                      {cp.changedFileCount} 文件 · {formatShortTime(cp.createdAtUtc)}
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    <BoardButton
+                      label="查看 Diff"
+                      size="xs"
+                      theme={theme}
+                      onPress={() => setSelectedCpDiffId(cp.checkpointId)}
+                    />
+                    <BoardButton
+                      label="↺ 回滚到此检查点"
+                      variant="warn"
+                      size="xs"
+                      disabled={busy || rollbackForbidden}
+                      theme={theme}
+                      onPress={() =>
+                        onAction(
+                          { action: "checkpoint-rollback", taskId: task.id, checkpointId: cp.checkpointId },
+                          invalidateDetail,
+                        )
+                      }
+                    />
+                  </View>
+                </View>
+              ))}
+            </View>
+          )}
+
+          {selectedCpDiffId !== null ? (
+            <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, gap: 4 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "700" }}>
+                  检查点 Diff ({selectedCpDiffId || "基线累计"})
+                </Text>
+                <BoardButton label="关闭" size="xs" theme={theme} onPress={() => setSelectedCpDiffId(null)} />
+              </View>
+              {checkpointDiffQuery.isLoading ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>正在计算 Diff…</Text>
+              ) : checkpointDiffQuery.data?.checkpointDiff ? (
+                <>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                    模式：{checkpointDiffQuery.data.checkpointDiff.mode} · 文件 {checkpointDiffQuery.data.checkpointDiff.files.length} · +
+                    {checkpointDiffQuery.data.checkpointDiff.totalAddedLines} / -{checkpointDiffQuery.data.checkpointDiff.totalRemovedLines}
+                    {checkpointDiffQuery.data.checkpointDiff.truncated ? "（已截断）" : ""}
+                  </Text>
+                  <Text style={{ color: colors.foreground, fontSize: 10 }} selectable>
+                    {checkpointDiffQuery.data.checkpointDiff.unifiedDiff || "（无代码差异）"}
+                  </Text>
+                </>
+              ) : (
+                <Text style={{ color: "#ef4444", fontSize: 11 }}>
+                  {checkpointDiffQuery.data?.error || "无法计算 Diff"}
+                </Text>
+              )}
             </View>
           ) : null}
         </View>

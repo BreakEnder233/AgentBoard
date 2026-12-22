@@ -23,8 +23,19 @@ import {
   getInputStyle,
 } from "./ui-primitives";
 import { openExternal } from "./web";
-import { formatShortWorkflowRef, getStepStatusStyle, resolveWorkflowInputs } from "./workflow-helpers";
-import { WorkflowStepProgressStrip, WorkflowTopologyGraphView } from "./workflow-views";
+import {
+  buildStepProgressNodes,
+  formatShortWorkflowRef,
+  getStepStatusStyle,
+  resolveParallelBranchStates,
+  resolveWorkflowInputs,
+} from "./workflow-helpers";
+import {
+  ParallelBranchStatusPanel,
+  WorkflowRoundAnalyticsView,
+  WorkflowStepProgressStrip,
+  WorkflowTopologyGraphView,
+} from "./workflow-views";
 
 type ActionPayload = RpcInput<typeof runBoardActionRpc>;
 
@@ -2023,6 +2034,14 @@ export function SessionLocalWorkflowsPanel({
     refetchInterval: expandedStepId && detail && !detail.run.isTerminal ? 4000 : false,
   });
 
+  const analyticsQuery = useQuery({
+    queryKey: ["agentboard", "workflowAnalyticsRun", effectiveSelectedRunId ?? ""],
+    queryFn: () => runQuery({ kind: "workflow-analytics", runId: effectiveSelectedRunId!, includeRounds: true }),
+    enabled: Boolean(effectiveSelectedRunId),
+    refetchInterval: detail && !detail.run.isTerminal ? 8000 : false,
+  });
+  const analytics = analyticsQuery.data?.workflowAnalytics ?? null;
+
   const detailValidateQuery = useQuery({
     queryKey: ["agentboard", "workflowValidate", detail?.run.workflowId ?? ""],
     queryFn: () => runQuery({ kind: "workflow-validate", workflowId: detail!.run.workflowId }),
@@ -2056,29 +2075,26 @@ export function SessionLocalWorkflowsPanel({
   });
   const launchSpecs = resolveWorkflowInputs(launchItemQuery.data?.workflowItem);
 
-  const stepProgressNodes = useMemo(() => {
-    const execs = detail?.executions ?? [];
-    const byStep = new Map(execs.map((e) => [e.stepId, e]));
-    if (detailPreview?.nodes?.length) {
-      return detailPreview.nodes.map((node) => ({
-        id: node.id,
-        label: node.label || node.id,
-        kind: node.kind,
-        exec: byStep.get(node.id),
-      }));
-    }
-    const seen = new Set<string>();
-    const list: Array<{ id: string; label: string; kind: string; exec?: (typeof execs)[number] }> = [];
-    for (const ex of execs) {
-      if (seen.has(ex.stepId)) continue;
-      seen.add(ex.stepId);
-      list.push({ id: ex.stepId, label: ex.stepId, kind: ex.stepKind, exec: byStep.get(ex.stepId) });
-    }
-    if (detail?.run.currentStepId && !seen.has(detail.run.currentStepId)) {
-      list.push({ id: detail.run.currentStepId, label: detail.run.currentStepId, kind: "step" });
-    }
-    return list;
-  }, [detail, detailPreview]);
+  const stepProgressNodes = useMemo(
+    () => buildStepProgressNodes(detailPreview, detail?.executions ?? [], detail?.run.currentStepId),
+    [detail, detailPreview],
+  );
+
+  const activeParallelNode = useMemo(() => {
+    if (!detail?.run.currentStepId) return null;
+    return (
+      stepProgressNodes.find(
+        (n) =>
+          n.id === detail.run.currentStepId &&
+          (n.kind === "Parallel" || (n.branchIds?.length ?? 0) > 0),
+      ) ?? null
+    );
+  }, [stepProgressNodes, detail?.run.currentStepId]);
+
+  const activeParallelBranches = useMemo(() => {
+    if (!activeParallelNode) return [];
+    return resolveParallelBranchStates(activeParallelNode, detail?.executions ?? []);
+  }, [activeParallelNode, detail?.executions]);
 
   const refreshLocalRuns = () => {
     void queryClient.invalidateQueries({ queryKey: ["agentboard", "sessionLocalRuns"] });
@@ -2086,6 +2102,7 @@ export function SessionLocalWorkflowsPanel({
     if (effectiveSelectedRunId) {
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowRun", effectiveSelectedRunId] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowTrace", effectiveSelectedRunId] });
+      void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowAnalyticsRun", effectiveSelectedRunId] });
       void queryClient.invalidateQueries({ queryKey: ["agentboard", "workflowApproval", effectiveSelectedRunId] });
     }
   };
@@ -2374,7 +2391,18 @@ export function SessionLocalWorkflowsPanel({
                 onToggleStep={(stepId) => setExpandedStepId((cur) => (cur === stepId ? null : stepId))}
                 theme={theme}
               />
+              {activeParallelBranches.length > 0 ? (
+                <ParallelBranchStatusPanel
+                  branches={activeParallelBranches}
+                  title={`当前并行分支 · ${activeParallelNode?.label ?? activeParallelNode?.id ?? ""}`}
+                  theme={theme}
+                />
+              ) : null}
             </View>
+          ) : null}
+
+          {analytics ? (
+            <WorkflowRoundAnalyticsView analytics={analytics} theme={theme} />
           ) : null}
 
           {/* 当前步骤 Prompt 展示 */}
@@ -2448,7 +2476,7 @@ export function WorkflowLibraryPanel({
   const [kindFilter, setKindFilter] = useState<string>("");
   const [search, setSearch] = useState("");
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<"graph" | "mermaid" | "yaml">("graph");
+  const [inspectorTab, setInspectorTab] = useState<"graph" | "mermaid" | "yaml" | "analytics">("graph");
 
   const systemStatusQuery = useQuery({
     queryKey: ["agentboard", "systemStatusForStudioUrl"],
@@ -2498,6 +2526,19 @@ export function WorkflowLibraryPanel({
     queryKey: ["agentboard", "workflowPreview", effectiveRef ?? ""],
     queryFn: () => runQuery({ kind: "workflow-preview", workflowId: effectiveRef! }),
     enabled: Boolean(effectiveRef),
+  });
+
+  const libraryAnalyticsQuery = useQuery({
+    queryKey: ["agentboard", "workflowLibraryAnalytics", effectiveRef ?? ""],
+    queryFn: () =>
+      runQuery({
+        kind: "workflow-analytics",
+        workflowId: effectiveRef!,
+        carrier: "all",
+        includeRounds: true,
+        limit: 30,
+      }),
+    enabled: Boolean(effectiveRef && inspectorTab === "analytics"),
   });
 
   const item = itemQuery.data?.workflowItem ?? null;
@@ -2667,10 +2708,11 @@ export function WorkflowLibraryPanel({
             </View>
           </View>
 
-          <View style={{ flexDirection: "row", gap: 6 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             <ChipButton label="展平步骤图" active={inspectorTab === "graph"} theme={theme} onPress={() => setInspectorTab("graph")} />
             <ChipButton label="Mermaid 源码" active={inspectorTab === "mermaid"} theme={theme} onPress={() => setInspectorTab("mermaid")} />
             <ChipButton label="YAML 定义" active={inspectorTab === "yaml"} theme={theme} onPress={() => setInspectorTab("yaml")} />
+            <ChipButton label="分轮/运行统计" active={inspectorTab === "analytics"} theme={theme} onPress={() => setInspectorTab("analytics")} />
           </View>
 
           {preview?.diagnostics?.length ? (
@@ -2702,6 +2744,20 @@ export function WorkflowLibraryPanel({
                 {preview?.mermaid || graph?.mermaid || "// 暂无 Mermaid 流程图源码"}
               </Text>
             </View>
+          ) : inspectorTab === "analytics" ? (
+            libraryAnalyticsQuery.isLoading ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>正在加载分轮与运行统计…</Text>
+            ) : libraryAnalyticsQuery.data?.workflowAnalytics ? (
+              <WorkflowRoundAnalyticsView
+                analytics={libraryAnalyticsQuery.data.workflowAnalytics}
+                theme={theme}
+                title="模板运行与分轮统计"
+              />
+            ) : (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                {libraryAnalyticsQuery.data?.error || "暂无统计数据。"}
+              </Text>
+            )
           ) : (
             <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1, gap: 4 }}>
               {item?.hasComments ? (

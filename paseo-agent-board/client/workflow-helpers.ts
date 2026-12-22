@@ -1,4 +1,6 @@
 import type {
+  WorkflowBudgetsSpec,
+  WorkflowCompiledBudgets,
   WorkflowDefinition,
   WorkflowExitConditions,
   WorkflowGraphEdge,
@@ -6,6 +8,8 @@ import type {
   WorkflowGraphPreview,
   WorkflowInputDefinition,
   WorkflowItem,
+  WorkflowKnowledgeSpec,
+  WorkflowParallelBranchDefinition,
   WorkflowStepDefinition,
   WorkflowStepExecution,
   WorkflowSubflowDomainPreview,
@@ -368,6 +372,17 @@ export interface StepModelBadge {
   tierKind: "pro" | "flash" | "lite" | "custom";
 }
 
+export interface ResolvedParallelBranchMeta {
+  id: string;
+  compiledBranchId: string;
+  title: string;
+  modelBadge: StepModelBadge | null;
+  skills: string[];
+  workspace: string;
+  includeDiff: string | null;
+  when: string | null;
+}
+
 export interface StepDisplayMeta {
   modelBadge: StepModelBadge | null;
   skills: string[];
@@ -375,6 +390,13 @@ export interface StepDisplayMeta {
   branchTarget: { mode: string; branch: string } | null;
   maxIterations: number | null;
   onMaxIterations: string | null;
+  joinMode: string | null;
+  parallelBranches: ResolvedParallelBranchMeta[];
+  checkpoint: string | null;
+  checkpointLabel: string | null;
+  includeDiff: string | null;
+  resourceLock: string | null;
+  knowledgeSummary: string | null;
 }
 
 const CHECK_KIND_LABELS: Record<string, string> = {
@@ -433,6 +455,108 @@ function formatExitConditionsSummary(exit: WorkflowExitConditions | null | undef
   const maxRej = exit.maxRejections ?? 3;
   const parts = exit.checks.map((c) => CHECK_KIND_LABELS[c.kind] || c.kind);
   return `退出门禁(${matchLabel}·≤${maxRej}次): ${parts.join("、")}`;
+}
+
+export function formatKnowledgeSummary(knowledge?: WorkflowKnowledgeSpec | null): string | null {
+  if (!knowledge || knowledge.enabled === false) return null;
+  const parts: string[] = [];
+  if (knowledge.mode) parts.push(knowledge.mode);
+  if (knowledge.category) parts.push(`分类:${knowledge.category}`);
+  if (knowledge.scope) parts.push(`范围:${knowledge.scope}`);
+  if (parts.length === 0 && knowledge.enabled) parts.push("启用");
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+export function formatBudgetsSummary(
+  budgets?: WorkflowCompiledBudgets | WorkflowBudgetsSpec | null,
+): string | null {
+  if (!budgets) return null;
+  const parts: string[] = [];
+  const compiled = budgets as WorkflowCompiledBudgets;
+  const tokRaw = budgets.maxTotalTokens ?? compiled.maxTotalTokensTemplate;
+  if (tokRaw !== null && tokRaw !== undefined && String(tokRaw).trim() !== "") {
+    const num = Number(tokRaw);
+    parts.push(Number.isFinite(num) ? `Token≤${formatTokenCount(num)}` : `Token≤${tokRaw}`);
+  }
+  const costRaw = budgets.maxEstimatedCostUsd ?? compiled.maxEstimatedCostUsdTemplate;
+  if (costRaw !== null && costRaw !== undefined && String(costRaw).trim() !== "") {
+    const num = Number(costRaw);
+    parts.push(Number.isFinite(num) ? `费用≤$${num.toFixed(2)}` : `费用≤$${costRaw}`);
+  }
+  if (parts.length === 0) return null;
+  if (budgets.onBudgetExceeded) {
+    parts.push(`超限→${budgets.onBudgetExceeded}`);
+  }
+  return parts.join(" · ");
+}
+
+function buildResolvedParallelBranches(
+  node: WorkflowGraphNode,
+  defStep: WorkflowStepDefinition | undefined,
+  definition: WorkflowDefinition | null | undefined,
+  subflowCallStep: WorkflowStepDefinition | undefined,
+  subflowDef: WorkflowDefinition | null | undefined,
+): ResolvedParallelBranchMeta[] {
+  const defBranches: WorkflowParallelBranchDefinition[] =
+    defStep?.parallelBranches?.length
+      ? defStep.parallelBranches
+      : defStep?.parallel?.length
+        ? defStep.parallel
+        : [];
+  const branchIds = node.parallelBranchIds ?? [];
+  const defById = new Map(defBranches.map((b) => [b.id, b]));
+  const result: ResolvedParallelBranchMeta[] = [];
+  const seen = new Set<string>();
+
+  const toMeta = (
+    branchId: string,
+    compiledBranchId: string,
+    b?: WorkflowParallelBranchDefinition,
+  ): ResolvedParallelBranchMeta => {
+    const rawModel =
+      b?.model ||
+      defStep?.model ||
+      subflowDef?.defaults?.model ||
+      definition?.defaults?.model ||
+      null;
+    const resolvedModel = resolveInputTemplate(
+      rawModel,
+      definition?.inputs,
+      subflowCallStep?.with,
+      subflowDef?.inputs,
+    );
+    const skillSet = new Set<string>();
+    for (const sk of definition?.defaults?.skills ?? []) skillSet.add(sk);
+    for (const sk of subflowDef?.defaults?.skills ?? []) skillSet.add(sk);
+    for (const sk of defStep?.skills ?? []) skillSet.add(sk);
+    for (const sk of b?.skills ?? []) skillSet.add(sk);
+    return {
+      id: branchId,
+      compiledBranchId,
+      title: b?.title?.trim() || branchId,
+      modelBadge: resolvedModel
+        ? { label: resolvedModel, tierKind: classifyModelTier(resolvedModel) }
+        : null,
+      skills: [...skillSet],
+      workspace: b?.workspace || "read_only",
+      includeDiff: b?.includeDiff ?? defStep?.includeDiff ?? null,
+      when: b?.when ?? null,
+    };
+  };
+
+  for (const compiledId of branchIds) {
+    const slashIdx = compiledId.lastIndexOf("/");
+    const localId = slashIdx >= 0 ? compiledId.slice(slashIdx + 1) : compiledId;
+    seen.add(localId);
+    result.push(toMeta(localId, compiledId, defById.get(localId)));
+  }
+
+  for (const b of defBranches) {
+    if (seen.has(b.id)) continue;
+    result.push(toMeta(b.id, `${node.id}/${b.id}`, b));
+  }
+
+  return result;
 }
 
 /**
@@ -514,6 +638,20 @@ export function resolveStepDisplayMeta(
   const maxIterations = node.maxIterations ?? loopBoundary?.maxIterations ?? defStep?.maxIterations ?? null;
   const onMaxIterations = node.onMaxIterations ?? loopBoundary?.onMaxIterations ?? defStep?.onMaxIterations ?? null;
 
+  // 6. 并行扇出、检查点、Diff、资源锁与知识配置
+  const isParallel = node.kind === "Parallel" || (node.parallelBranchIds?.length ?? 0) > 0;
+  const joinMode = isParallel ? (node.joinMode || defStep?.joinMode || defStep?.join || "All") : null;
+  const parallelBranches = isParallel
+    ? buildResolvedParallelBranches(node, defStep, definition, subflowCallStep, subflowDef)
+    : [];
+  const checkpoint = node.checkpoint || defStep?.checkpoint || null;
+  const checkpointLabel = defStep?.checkpointLabel ?? null;
+  const includeDiff = node.includeDiff || defStep?.includeDiff || null;
+  const resourceLock = node.resourceLock || defStep?.resourceLock || null;
+  const knowledgeSummary = formatKnowledgeSummary(
+    defStep?.knowledge ?? (node.kind === "Agent" ? subflowDef?.defaults?.knowledge ?? definition?.defaults?.knowledge : null),
+  );
+
   return {
     modelBadge,
     skills,
@@ -521,6 +659,13 @@ export function resolveStepDisplayMeta(
     branchTarget,
     maxIterations: maxIterations && maxIterations > 0 ? maxIterations : null,
     onMaxIterations,
+    joinMode,
+    parallelBranches,
+    checkpoint,
+    checkpointLabel,
+    includeDiff,
+    resourceLock,
+    knowledgeSummary,
   };
 }
 
@@ -589,4 +734,237 @@ export function computeExecutionDurationSeconds(exec: WorkflowStepExecution): nu
   const end = new Date(exec.endedAtUtc).getTime();
   if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
   return Math.max(0, (end - start) / 1000);
+}
+
+export interface StepProgressNodeItem {
+  id: string;
+  label: string;
+  kind: string;
+  exec?: WorkflowStepExecution;
+  branchIds?: string[];
+  branchExecs?: WorkflowStepExecution[];
+}
+
+export interface ParallelBranchRuntimeState {
+  branchId: string;
+  compiledBranchId: string;
+  status: string;
+  exec?: WorkflowStepExecution;
+}
+
+function getBranchIdFromCompiled(compiledBranchId: string): string {
+  const idx = compiledBranchId.lastIndexOf("/");
+  return idx >= 0 ? compiledBranchId.slice(idx + 1) : compiledBranchId;
+}
+
+function pickLatestByBranch(
+  branchExecs: WorkflowStepExecution[],
+  explicitBranchIds?: string[],
+): WorkflowStepExecution[] {
+  const latestMap = new Map<string, WorkflowStepExecution>();
+  for (const ex of branchExecs) {
+    const key = ex.parallelBranchId || ex.stepId;
+    const prev = latestMap.get(key);
+    if (!prev || ex.sequence >= prev.sequence) {
+      latestMap.set(key, ex);
+    }
+  }
+  if (explicitBranchIds && explicitBranchIds.length > 0) {
+    const ordered: WorkflowStepExecution[] = [];
+    for (const bid of explicitBranchIds) {
+      const hit = latestMap.get(bid);
+      if (hit) ordered.push(hit);
+    }
+    for (const [key, val] of latestMap.entries()) {
+      if (!explicitBranchIds.includes(key)) ordered.push(val);
+    }
+    return ordered;
+  }
+  return [...latestMap.values()];
+}
+
+/**
+ * 构建步骤进度条条目：兼容常规节点与 kind: parallel 节点（聚合分支执行记录）。
+ */
+export function buildStepProgressNodes(
+  preview: WorkflowGraphPreview | null | undefined,
+  executions: WorkflowStepExecution[],
+  currentStepId?: string | null,
+): StepProgressNodeItem[] {
+  const latestByStep = new Map<string, WorkflowStepExecution>();
+  for (const ex of executions) {
+    const prev = latestByStep.get(ex.stepId);
+    if (!prev || ex.sequence >= prev.sequence) {
+      latestByStep.set(ex.stepId, ex);
+    }
+  }
+
+  if (preview?.nodes?.length) {
+    return preview.nodes.map((node) => {
+      const exec = latestByStep.get(node.id);
+      const isParallel = node.kind === "Parallel" || (node.parallelBranchIds?.length ?? 0) > 0;
+      if (!isParallel) {
+        return {
+          id: node.id,
+          label: node.label || node.id,
+          kind: node.kind,
+          exec,
+        };
+      }
+      const branchIdSet = new Set(node.parallelBranchIds ?? []);
+      const matchingExecs = executions.filter(
+        (ex) =>
+          branchIdSet.has(ex.stepId) ||
+          (ex.parallelBranchId && branchIdSet.has(ex.parallelBranchId)) ||
+          (exec && ex.parentExecutionId && ex.parentExecutionId === exec.executionId) ||
+          ex.stepId.startsWith(`${node.id}/`),
+      );
+      return {
+        id: node.id,
+        label: node.label || node.id,
+        kind: node.kind,
+        exec,
+        branchIds: node.parallelBranchIds ?? [],
+        branchExecs: pickLatestByBranch(matchingExecs, node.parallelBranchIds),
+      };
+    });
+  }
+
+  const branchExecsByParentId = new Map<string, WorkflowStepExecution[]>();
+  const parallelStepIds = new Set(
+    executions.filter((ex) => ex.stepKind === "Parallel").map((ex) => ex.stepId),
+  );
+  for (const ex of executions) {
+    const slashIdx = ex.stepId.lastIndexOf("/");
+    const guessedParent = slashIdx > 0 ? ex.stepId.slice(0, slashIdx) : null;
+    if (guessedParent && parallelStepIds.has(guessedParent)) {
+      const list = branchExecsByParentId.get(guessedParent) ?? [];
+      list.push(ex);
+      branchExecsByParentId.set(guessedParent, list);
+    }
+  }
+
+  const seen = new Set<string>();
+  const list: StepProgressNodeItem[] = [];
+  for (const ex of executions) {
+    const slashIdx = ex.stepId.lastIndexOf("/");
+    const guessedParent = slashIdx > 0 ? ex.stepId.slice(0, slashIdx) : null;
+    if (guessedParent && parallelStepIds.has(guessedParent)) continue;
+    if (seen.has(ex.stepId)) continue;
+    seen.add(ex.stepId);
+    const branchExecs = branchExecsByParentId.get(ex.stepId);
+    list.push({
+      id: ex.stepId,
+      label: ex.stepId,
+      kind: ex.stepKind,
+      exec: latestByStep.get(ex.stepId),
+      branchIds: branchExecs ? pickLatestByBranch(branchExecs).map((b) => b.stepId) : undefined,
+      branchExecs: branchExecs ? pickLatestByBranch(branchExecs) : undefined,
+    });
+  }
+  if (currentStepId && !seen.has(currentStepId)) {
+    list.push({ id: currentStepId, label: currentStepId, kind: "step" });
+  }
+  return list;
+}
+
+/**
+ * 解析 Parallel 步骤各分支的当前运行状态与最新执行明细。
+ */
+export function resolveParallelBranchStates(
+  node: Pick<StepProgressNodeItem, "id" | "exec" | "branchIds" | "branchExecs">,
+  executions: WorkflowStepExecution[],
+): ParallelBranchRuntimeState[] {
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of node.branchIds ?? []) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      orderedIds.push(id);
+    }
+  }
+
+  const branchExecs = executions.filter(
+    (ex) =>
+      seen.has(ex.stepId) ||
+      (ex.parallelBranchId && seen.has(ex.parallelBranchId)) ||
+      (node.exec?.executionId && ex.parentExecutionId === node.exec.executionId) ||
+      ex.stepId.startsWith(`${node.id}/`),
+  );
+
+  // If the parent parallel step has multiple attempts, prefer executions from the latest parent attempt
+  // while still keeping branch IDs ordered.
+  const latestByBranch = new Map<string, WorkflowStepExecution>();
+  for (const ex of branchExecs) {
+    const key = ex.parallelBranchId || ex.stepId;
+    if (!seen.has(key)) {
+      seen.add(key);
+      orderedIds.push(key);
+    }
+    const prev = latestByBranch.get(key);
+    if (!prev || ex.sequence >= prev.sequence) {
+      latestByBranch.set(key, ex);
+    }
+  }
+
+  for (const bex of node.branchExecs ?? []) {
+    const key = bex.parallelBranchId || bex.stepId;
+    if (!seen.has(key)) {
+      seen.add(key);
+      orderedIds.push(key);
+    }
+    if (!latestByBranch.has(key)) {
+      latestByBranch.set(key, bex);
+    }
+  }
+
+  return orderedIds.map((compiledId) => {
+    const exec = latestByBranch.get(compiledId);
+    return {
+      branchId: getBranchIdFromCompiled(compiledId),
+      compiledBranchId: compiledId,
+      status: exec?.status ?? "Pending",
+      exec,
+    };
+  });
+}
+
+export function formatCacheHitRate(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined || !Number.isFinite(rate)) return "-";
+  return `${(Math.max(0, Math.min(1, rate)) * 100).toFixed(1)}%`;
+}
+
+export function computeOverallCacheHitRate(inputTokens: number, cachedTokens: number): number | null {
+  if (!Number.isFinite(inputTokens) || !Number.isFinite(cachedTokens) || inputTokens <= 0) {
+    return null;
+  }
+  const effectiveInput = cachedTokens > inputTokens ? inputTokens + cachedTokens : inputTokens;
+  if (effectiveInput <= 0) return null;
+  const ratio = cachedTokens / effectiveInput;
+  return Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : null;
+}
+
+export function formatMetricValue(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "-";
+  if (Number.isInteger(val)) return String(val);
+  return Math.abs(val) >= 100 ? val.toFixed(1) : val.toFixed(3).replace(/\.?0+$/, "");
+}
+
+export function formatSignedMetricDelta(delta: number | null | undefined): string {
+  if (delta === null || delta === undefined || !Number.isFinite(delta)) return "-";
+  const sign = delta > 0 ? "+" : "";
+  return `${sign}${formatMetricValue(delta)}`;
+}
+
+export function formatMetricGainPerMillion(gain: number | null | undefined): string {
+  if (gain === null || gain === undefined || !Number.isFinite(gain)) return "-";
+  const sign = gain > 0 ? "+" : "";
+  return `${sign}${gain.toFixed(2)}/1M`;
+}
+
+export function formatShortCheckpointId(checkpointId: string | null | undefined): string {
+  if (!checkpointId) return "-";
+  const trimmed = checkpointId.trim();
+  if (trimmed.length <= 14) return trimmed;
+  return `${trimmed.slice(0, 12)}…`;
 }

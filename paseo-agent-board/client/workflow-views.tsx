@@ -1,5 +1,6 @@
 import { Pressable, Text, View } from "react-native";
 import type {
+  WorkflowAnalyticsResult,
   WorkflowDefinition,
   WorkflowGraphEdge,
   WorkflowGraphNode,
@@ -8,14 +9,26 @@ import type {
 } from "../shared/board";
 import { type BoardTheme, formatDurationSeconds, formatShortTime } from "./ui-primitives";
 import {
+  type ParallelBranchRuntimeState,
+  type StepProgressNodeItem,
   buildWorkflowTopologyWaves,
   computeExecutionDurationSeconds,
+  computeOverallCacheHitRate,
+  formatBudgetsSummary,
+  formatCacheHitRate,
+  formatMetricGainPerMillion,
+  formatMetricValue,
+  formatShortCheckpointId,
   formatShortWorkflowRef,
+  formatSignedMetricDelta,
   formatTokenCount,
   getStepStatusStyle,
   mergeStepExecutionsWithTrace,
+  resolveParallelBranchStates,
   resolveStepDisplayMeta,
 } from "./workflow-helpers";
+
+export type { StepProgressNodeItem };
 
 function SmallBadge({
   text,
@@ -92,6 +105,12 @@ function WorkflowStepCard({
         <SmallBadge text={node.kind} color={colors.foregroundMuted} bg={colors.surface0} borderColor={colors.border} />
         {node.isEntry || node.id === graph.entryStepId ? <SmallBadge text="入口" color="#3b82f6" /> : null}
         {node.isTerminal ? <SmallBadge text="终态" color="#16a34a" /> : null}
+        {meta.joinMode ? (
+          <SmallBadge
+            text={`并行 join:${meta.joinMode} (${meta.parallelBranches.length}分支)`}
+            color="#06b6d4"
+          />
+        ) : null}
         {meta.modelBadge ? (
           <SmallBadge
             text={`模型:${meta.modelBadge.label}`}
@@ -116,6 +135,21 @@ function WorkflowStepCard({
             color={node.verifyMode === "Command" ? "#ef4444" : "#16a34a"}
           />
         ) : null}
+        {meta.checkpoint ? (
+          <SmallBadge
+            text={`CP:${meta.checkpoint}${meta.checkpointLabel ? `(${meta.checkpointLabel})` : ""}`}
+            color="#0ea5e9"
+          />
+        ) : null}
+        {meta.includeDiff ? (
+          <SmallBadge text={`diff:${meta.includeDiff}`} color="#6366f1" />
+        ) : null}
+        {meta.resourceLock ? (
+          <SmallBadge text={`🔒 ${meta.resourceLock}`} color="#f59e0b" />
+        ) : null}
+        {meta.knowledgeSummary ? (
+          <SmallBadge text={`知识:${meta.knowledgeSummary}`} color="#10b981" />
+        ) : null}
         {node.workspace && node.workspace !== "Inherit" ? (
           <SmallBadge text={`ws:${node.workspace}`} color={colors.foregroundMuted} bg={colors.surface0} borderColor={colors.border} />
         ) : null}
@@ -123,6 +157,63 @@ function WorkflowStepCard({
           <SmallBadge text={`sess:${node.session}`} color={colors.foregroundMuted} bg={colors.surface0} borderColor={colors.border} />
         ) : null}
       </View>
+
+      {meta.parallelBranches.length > 0 ? (
+        <View
+          style={{
+            padding: 6,
+            borderRadius: 6,
+            backgroundColor: "#06b6d40d",
+            borderWidth: 1,
+            borderColor: "#06b6d444",
+            gap: 4,
+          }}
+        >
+          <Text style={{ color: "#06b6d4", fontSize: 10, fontWeight: "700" }}>
+            并行分支扇出 ({meta.parallelBranches.length})
+          </Text>
+          {meta.parallelBranches.map((br) => (
+            <View
+              key={br.compiledBranchId}
+              style={{
+                padding: 5,
+                borderRadius: 5,
+                backgroundColor: colors.surface0,
+                borderWidth: 1,
+                borderColor: colors.border,
+                gap: 3,
+              }}
+            >
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+                <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                  ⑂ {br.title}
+                </Text>
+                {br.title !== br.id ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>({br.id})</Text>
+                ) : null}
+                {br.modelBadge ? (
+                  <SmallBadge text={`模型:${br.modelBadge.label}`} color={MODEL_TIER_COLORS[br.modelBadge.tierKind]} />
+                ) : null}
+                <SmallBadge
+                  text={`ws:${br.workspace}`}
+                  color={colors.foregroundMuted}
+                  bg={colors.surface1}
+                  borderColor={colors.border}
+                />
+                {br.includeDiff ? <SmallBadge text={`diff:${br.includeDiff}`} color="#6366f1" /> : null}
+                {br.skills.map((sk) => (
+                  <SmallBadge key={`${br.id}-${sk}`} text={sk} color="#8b5cf6" />
+                ))}
+              </View>
+              {br.when ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10 }} numberOfLines={1}>
+                  条件 when: {br.when}
+                </Text>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      ) : null}
 
       {meta.skills.length > 0 ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
@@ -158,11 +249,12 @@ function WorkflowStepCard({
               <Text
                 key={`${e.fromStepId}-${e.toStepId}-${idx}`}
                 style={{
-                  color: e.isLoopEdge ? "#d97706" : colors.foregroundMuted,
+                  color: e.startsNewRound ? "#0ea5e9" : e.isLoopEdge ? "#d97706" : colors.foregroundMuted,
                   fontSize: 10,
                 }}
               >
                 {e.isLoopEdge ? "↺" : "→"} {label} → {e.toStepId}
+                {e.startsNewRound ? " [新轮次]" : ""}
               </Text>
             );
           })}
@@ -195,6 +287,9 @@ export function WorkflowTopologyGraphView({
     edgesByFrom.set(edge.fromStepId, list);
   }
 
+  const budgetsSummary = formatBudgetsSummary(graph.budgets);
+  const contextFilesCount = graph.contextPrefix?.files?.length ?? 0;
+
   return (
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -204,6 +299,8 @@ export function WorkflowTopologyGraphView({
         <SmallBadge text={`分层 ${waves.length} Wave`} color="#6366f1" />
         <SmallBadge text={`熔断 ${graph.maxTotalSteps}步`} color={colors.foregroundMuted} bg={colors.surface1} borderColor={colors.border} />
         {graph.hasCommandVerify ? <SmallBadge text="含 verify(command)" color="#ef4444" /> : null}
+        {budgetsSummary ? <SmallBadge text={`预算: ${budgetsSummary}`} color="#f59e0b" /> : null}
+        {contextFilesCount > 0 ? <SmallBadge text={`固定前缀: ${contextFilesCount}文件`} color="#10b981" /> : null}
       </View>
 
       {(graph.loopBoundaries ?? []).length > 0 ? (
@@ -300,11 +397,92 @@ export function WorkflowTopologyGraphView({
   );
 }
 
-export interface StepProgressNodeItem {
-  id: string;
-  label: string;
-  kind: string;
-  exec?: WorkflowStepExecution;
+export function ParallelBranchStatusPanel({
+  branches,
+  title,
+  theme,
+}: {
+  branches: ParallelBranchRuntimeState[];
+  title?: string;
+  theme: BoardTheme;
+}) {
+  const colors = theme.colors;
+  if (branches.length === 0) return null;
+
+  return (
+    <View
+      style={{
+        padding: 7,
+        borderRadius: 6,
+        backgroundColor: "#06b6d40d",
+        borderWidth: 1,
+        borderColor: "#06b6d444",
+        gap: 5,
+      }}
+    >
+      <Text style={{ color: "#06b6d4", fontSize: 11, fontWeight: "700" }}>
+        {title || `并行分支状态 (${branches.length})`}
+      </Text>
+      <View style={{ gap: 4 }}>
+        {branches.map((br) => {
+          const st = getStepStatusStyle(br.status);
+          const ex = br.exec;
+          const durSec = ex ? computeExecutionDurationSeconds(ex) : null;
+          const inTok = ex?.inputTokens ?? 0;
+          const outTok = ex?.outputTokens ?? 0;
+          const cachedTok = ex?.cachedTokens ?? 0;
+          const hasTok = inTok > 0 || outTok > 0 || cachedTok > 0;
+          return (
+            <View
+              key={br.compiledBranchId}
+              style={{
+                padding: 6,
+                borderRadius: 5,
+                backgroundColor: colors.surface0,
+                borderWidth: 1,
+                borderColor: colors.border,
+                gap: 2,
+              }}
+            >
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+                <Text style={{ color: st.color, fontSize: 11, fontWeight: "700" }}>
+                  {st.icon} ⑂ {br.branchId} · {st.label}
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                  {ex?.model ? `${ex.adapterName ? `${ex.adapterName}/` : ""}${ex.model}` : "待调度"}
+                  {durSec !== null ? ` · ${formatDurationSeconds(durSec)}` : ""}
+                </Text>
+              </View>
+              {(hasTok || ex?.verdict) ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {ex?.verdict ? (
+                    <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: "600" }}>
+                      裁决：{ex.verdict}
+                    </Text>
+                  ) : null}
+                  {hasTok ? (
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                      Token：输入 {formatTokenCount(inTok)} / 输出 {formatTokenCount(outTok)}
+                      {cachedTok > 0 ? ` / 缓存 ${formatTokenCount(cachedTok)}` : ""}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+              {ex?.error ? (
+                <Text style={{ color: "#ef4444", fontSize: 10 }} numberOfLines={2}>
+                  错误：{ex.error}
+                </Text>
+              ) : ex?.summary ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10 }} numberOfLines={2}>
+                  {ex.summary}
+                </Text>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
+    </View>
+  );
 }
 
 /**
@@ -338,6 +516,10 @@ export function WorkflowStepProgressStrip({
   const colors = theme.colors;
   const mergedExecutions = mergeStepExecutionsWithTrace(executions, traceExecutions);
   const selectedNode = expandedStepId ? nodes.find((n) => n.id === expandedStepId) ?? null : null;
+  const selectedBranchStates =
+    selectedNode && (selectedNode.kind === "Parallel" || (selectedNode.branchIds?.length ?? 0) > 0)
+      ? resolveParallelBranchStates(selectedNode, mergedExecutions)
+      : [];
   const selectedExecs = expandedStepId
     ? mergedExecutions
         .filter((ex) => ex.stepId === expandedStepId)
@@ -350,6 +532,11 @@ export function WorkflowStepProgressStrip({
         {nodes.map((node, idx) => {
           const isCurrent = currentStepId === node.id;
           const isExpanded = expandedStepId === node.id;
+          const isParallelNode = node.kind === "Parallel" || (node.branchIds?.length ?? 0) > 0;
+          const branchStates = isParallelNode ? resolveParallelBranchStates(node, mergedExecutions) : [];
+          const completedBranches = branchStates.filter(
+            (b) => b.status === "Completed" || b.status === "Done" || b.status === "Skipped",
+          ).length;
           let status = node.exec?.status ?? "Pending";
           if (isCurrent && isWaitingApproval) status = "WaitingApproval";
           else if (
@@ -376,7 +563,9 @@ export function WorkflowStepProgressStrip({
                 }}
               >
                 <Text style={{ color: st.color, fontSize: 11, fontWeight: "600" }}>
-                  {st.icon} {node.label}
+                  {st.icon} {isParallelNode ? "⑂ " : ""}
+                  {node.label}
+                  {isParallelNode && branchStates.length > 0 ? ` (${completedBranches}/${branchStates.length})` : ""}
                   {node.exec && node.exec.loopIteration > 0 ? ` (L${node.exec.loopIteration})` : ""}
                   {isExpanded ? " ▾" : " ▸"}
                 </Text>
@@ -408,11 +597,19 @@ export function WorkflowStepProgressStrip({
             </Pressable>
           </View>
 
+          {selectedBranchStates.length > 0 ? (
+            <ParallelBranchStatusPanel
+              branches={selectedBranchStates}
+              title={`并行分支明细 (${selectedBranchStates.length})`}
+              theme={theme}
+            />
+          ) : null}
+
           {traceLoading && selectedExecs.length > 0 && !traceExecutions?.length ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>正在加载模型与单步 Token 明细…</Text>
           ) : null}
 
-          {selectedExecs.length === 0 ? (
+          {selectedExecs.length === 0 && selectedBranchStates.length === 0 ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
               该步骤尚未产生执行记录（待执行）。
             </Text>
@@ -513,6 +710,171 @@ export function WorkflowStepProgressStrip({
               })}
             </View>
           )}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * 分轮 Token / Cache 命中率 / KPI 收益统计视图（React Native，支持单次运行与模板聚合分析）。
+ */
+export function WorkflowRoundAnalyticsView({
+  analytics,
+  theme,
+  compact,
+  title,
+}: {
+  analytics: WorkflowAnalyticsResult;
+  theme: BoardTheme;
+  compact?: boolean;
+  title?: string;
+}) {
+  const colors = theme.colors;
+  const rounds = analytics.rounds ?? [];
+  const overallCacheRate = computeOverallCacheHitRate(analytics.totalInputTokens, analytics.totalCachedTokens);
+
+  return (
+    <View
+      style={{
+        padding: 8,
+        borderRadius: 8,
+        backgroundColor: colors.surface1,
+        borderWidth: 1,
+        borderColor: colors.border,
+        gap: 8,
+      }}
+    >
+      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+        <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "700" }}>
+          {title || "分轮 Token / Cache / KPI 统计"}
+        </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+          {analytics.totalRuns > 1 ? (
+            <SmallBadge
+              text={`运行 ${analytics.totalRuns} · 完成率 ${(analytics.completionRate * 100).toFixed(0)}%`}
+              color="#3b82f6"
+            />
+          ) : null}
+          <SmallBadge text={`总输入 ${formatTokenCount(analytics.totalInputTokens)}`} color="#6366f1" />
+          <SmallBadge
+            text={`缓存 ${formatTokenCount(analytics.totalCachedTokens)} (${formatCacheHitRate(overallCacheRate)})`}
+            color="#10b981"
+          />
+          <SmallBadge text={`输出 ${formatTokenCount(analytics.totalOutputTokens)}`} color="#0ea5e9" />
+          {analytics.totalEstimatedCostUsd > 0 ? (
+            <SmallBadge text={`$${analytics.totalEstimatedCostUsd.toFixed(4)}`} color="#f59e0b" />
+          ) : null}
+        </View>
+      </View>
+
+      {rounds.length === 0 ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>暂无分轮统计数据。</Text>
+      ) : (
+        <View style={{ gap: 6 }}>
+          {rounds.map((r) => {
+            const metricEntries = Object.entries(r.metrics ?? {});
+            const deltaKeys = Object.keys(r.metricDeltas ?? {});
+            const allMetricKeys = [...new Set([...metricEntries.map(([k]) => k), ...deltaKeys])];
+            const hasCp = Boolean(r.startCheckpointId || r.endCheckpointId);
+            return (
+              <View
+                key={`round-${r.roundIndex}`}
+                style={{
+                  padding: 7,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface0,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  gap: 4,
+                }}
+              >
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <SmallBadge text={`Round ${r.roundIndex}`} color="#6366f1" />
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                      {r.stepExecutionCount} 步
+                      {typeof r.durationSeconds === "number" ? ` · ${formatDurationSeconds(r.durationSeconds)}` : ""}
+                    </Text>
+                  </View>
+                  {hasCp ? (
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10 }}>
+                      CP: {formatShortCheckpointId(r.startCheckpointId)} → {formatShortCheckpointId(r.endCheckpointId)}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <View style={{ flexDirection: compact ? "column" : "row", flexWrap: "wrap", gap: compact ? 3 : 10 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 11 }}>
+                    输入 {formatTokenCount(r.inputTokens)} · 缓存 {formatTokenCount(r.cachedTokens)} (命中{" "}
+                    {formatCacheHitRate(r.cacheHitRate)}) · 输出 {formatTokenCount(r.outputTokens)}
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                    估算费用 ${r.estimatedCostUsd.toFixed(4)}
+                  </Text>
+                </View>
+
+                {allMetricKeys.length > 0 ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, paddingTop: 2 }}>
+                    {allMetricKeys.map((mKey) => {
+                      const val = r.metrics?.[mKey];
+                      const delta = r.metricDeltas?.[mKey];
+                      const gain = r.metricGainPerMillionTokens?.[mKey];
+                      const deltaColor =
+                        typeof delta === "number" && delta > 0
+                          ? "#16a34a"
+                          : typeof delta === "number" && delta < 0
+                            ? "#ef4444"
+                            : colors.foregroundMuted;
+                      return (
+                        <View
+                          key={`${r.roundIndex}-${mKey}`}
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 3,
+                            borderRadius: 4,
+                            backgroundColor: colors.surface1,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                          }}
+                        >
+                          <Text style={{ color: colors.foreground, fontSize: 10, fontWeight: "600" }}>
+                            {mKey}: {formatMetricValue(val)}
+                            {delta !== undefined ? (
+                              <Text style={{ color: deltaColor }}> ({formatSignedMetricDelta(delta)})</Text>
+                            ) : null}
+                            {gain !== undefined && gain !== null ? (
+                              <Text style={{ color: colors.foregroundMuted }}> · {formatMetricGainPerMillion(gain)}</Text>
+                            ) : null}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      )}
+
+      {analytics.modelUsage.length > 0 ? (
+        <View style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "700" }}>
+            分模型用量 ({analytics.modelUsage.length})
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {analytics.modelUsage.map((m) => (
+              <Text
+                key={`${m.adapterName}-${m.model}`}
+                style={{ color: colors.foregroundMuted, fontSize: 10 }}
+              >
+                {m.adapterName}/{m.model} ({m.stepExecutionCount}次): 入{formatTokenCount(m.inputTokens)} / 缓
+                {formatTokenCount(m.cachedTokens)} / 出{formatTokenCount(m.outputTokens)}
+                {m.estimatedCostUsd > 0 ? ` · $${m.estimatedCostUsd.toFixed(4)}` : ""}
+              </Text>
+            ))}
+          </View>
         </View>
       ) : null}
     </View>

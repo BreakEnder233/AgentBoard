@@ -46,16 +46,30 @@ import type {
   UpdateInstallMode,
   UpdateOperationState,
   UpdateStatus,
+  VcsCheckpointDiffResult,
+  VcsCheckpointFileLineChange,
+  VcsCheckpointInfo,
+  WorkflowAnalyticsResult,
+  WorkflowArtifactSpec,
+  WorkflowBudgetsSpec,
   WorkflowCheckItem,
+  WorkflowCompiledBudgets,
+  WorkflowContextPrefixSpec,
   WorkflowCurrentPrompt,
+  WorkflowDecisionBranch,
   WorkflowDefinition,
   WorkflowDiagnostic,
   WorkflowGraphPreview,
   WorkflowInputDefinition,
   WorkflowItem,
+  WorkflowKnowledgeSpec,
+  WorkflowModelUsageSummary,
+  WorkflowParallelBranchDefinition,
   WorkflowPreviewGraphOutput,
+  WorkflowRoundAnalytics,
   WorkflowRunDetail,
   WorkflowRunSummary,
+  WorkflowStepAnalytics,
   WorkflowStepDefinition,
   WorkflowStepExecution,
   WorkflowSummary,
@@ -784,28 +798,163 @@ function parseWorkflowCheckItems(raw: unknown): WorkflowCheckItem[] | undefined 
   return raw
     .map(asRecord)
     .filter((x): x is Record<string, unknown> => x !== null)
-    .map((c) => ({
-      kind: asString(c.kind),
-      description: asNullableString(c.description),
-      artifactPath: asNullableString(c.artifactPath),
-      pathScope: asNullableString(c.pathScope),
-      nonEmpty: asNullableBoolean(c.nonEmpty),
-      minBytes: asNullableNumber(c.minBytes),
-      containsRegex: asNullableString(c.containsRegex),
-      notContainsRegex: asNullableString(c.notContainsRegex),
-      verdictField: asNullableString(c.verdictField),
-      passValues: Array.isArray(c.passValues) ? asStringArray(c.passValues) : undefined,
-      failValues: Array.isArray(c.failValues) ? asStringArray(c.failValues) : undefined,
-      maxBlockingFindings: asNullableNumber(c.maxBlockingFindings),
-      againstStepId: asNullableString(c.againstStepId),
-      requireCandidateMatch: asNullableBoolean(c.requireCandidateMatch),
-      verifyPreset: asNullableString(c.verifyPreset),
-      expression: asNullableString(c.expression),
-    }))
+    .map((c) => {
+      const rawMatchMode = c.requireCandidateMatchMode;
+      const requireCandidateMatchMode =
+        typeof rawMatchMode === "string" || typeof rawMatchMode === "boolean" || typeof rawMatchMode === "number"
+          ? rawMatchMode
+          : rawMatchMode === null
+            ? null
+            : undefined;
+      return {
+        kind: asString(c.kind),
+        description: asNullableString(c.description),
+        artifactPath: asNullableString(c.artifactPath),
+        pathScope: asNullableString(c.pathScope),
+        nonEmpty: asNullableBoolean(c.nonEmpty),
+        minBytes: asNullableNumber(c.minBytes),
+        maxBytes: asNullableNumber(c.maxBytes),
+        containsRegex: asNullableString(c.containsRegex),
+        notContainsRegex: asNullableString(c.notContainsRegex),
+        verdictField: asNullableString(c.verdictField),
+        passValues: Array.isArray(c.passValues) ? asStringArray(c.passValues) : undefined,
+        failValues: Array.isArray(c.failValues) ? asStringArray(c.failValues) : undefined,
+        maxBlockingFindings: asNullableNumber(c.maxBlockingFindings),
+        againstStepId: asNullableString(c.againstStepId),
+        stepIds: Array.isArray(c.stepIds) ? asStringArray(c.stepIds) : undefined,
+        requireDistinctReviewers: asNullableBoolean(c.requireDistinctReviewers),
+        requireCandidateMatch: asNullableBoolean(c.requireCandidateMatch),
+        requireCandidateMatchMode,
+        verifyPreset: asNullableString(c.verifyPreset),
+        expression: asNullableString(c.expression),
+      };
+    })
     .filter((c) => c.kind.length > 0);
 }
 
-function parseWorkflowDefinition(raw: unknown): WorkflowDefinition | null {
+function asScalarStringOrNumber(raw: unknown): string | number | null | undefined {
+  if (raw === null) return null;
+  if (typeof raw === "string" || (typeof raw === "number" && Number.isFinite(raw))) return raw;
+  return undefined;
+}
+
+function parseWorkflowKnowledgeSpec(raw: unknown): WorkflowKnowledgeSpec | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  return {
+    enabled: asNullableBoolean(obj.enabled),
+    sourceKind: asNullableString(obj.sourceKind),
+    category: asNullableString(obj.category),
+    scope: asNullableString(obj.scope),
+    mode: asNullableString(obj.mode),
+    maxItems: asNullableNumber(obj.maxItems),
+    maxBytes: asNullableNumber(obj.maxBytes),
+    query: asNullableString(obj.query),
+  };
+}
+
+function parseWorkflowContextPrefixSpec(raw: unknown): WorkflowContextPrefixSpec | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  return {
+    files: Array.isArray(obj.files) ? asStringArray(obj.files) : undefined,
+    maxBytes: asNullableNumber(obj.maxBytes),
+    includeMissingHint: asNullableBoolean(obj.includeMissingHint),
+  };
+}
+
+function parseWorkflowBudgetsSpec(raw: unknown): WorkflowBudgetsSpec | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  return {
+    maxTotalTokens: asScalarStringOrNumber(obj.maxTotalTokens),
+    maxEstimatedCostUsd: asScalarStringOrNumber(obj.maxEstimatedCostUsd),
+    onBudgetExceeded: asNullableString(obj.onBudgetExceeded),
+  };
+}
+
+function parseWorkflowCompiledBudgets(raw: unknown): WorkflowCompiledBudgets | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  return {
+    maxTotalTokensTemplate: asNullableString(obj.maxTotalTokensTemplate),
+    maxEstimatedCostUsdTemplate: asNullableString(obj.maxEstimatedCostUsdTemplate),
+    maxTotalTokens: asScalarStringOrNumber(obj.maxTotalTokens),
+    maxEstimatedCostUsd: asScalarStringOrNumber(obj.maxEstimatedCostUsd),
+    onBudgetExceeded: asNullableString(obj.onBudgetExceeded),
+  };
+}
+
+function parseWorkflowOutputs(raw: unknown): WorkflowArtifactSpec[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .map(asRecord)
+    .filter((o): o is Record<string, unknown> => o !== null)
+    .map((o) => ({
+      path: asString(o.path),
+      required: typeof o.required === "boolean" ? o.required : undefined,
+      role: asNullableString(o.role),
+      description: asNullableString(o.description),
+    }))
+    .filter((o) => o.path.length > 0);
+}
+
+function parseWorkflowDecisionBranches(raw: unknown): WorkflowDecisionBranch[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .map(asRecord)
+    .filter((b): b is Record<string, unknown> => b !== null)
+    .map((b) => ({
+      name: asString(b.name),
+      target: asString(b.target),
+      role: typeof b.role === "string" ? b.role : undefined,
+      countsTowardLoop: asNullableBoolean(b.countsTowardLoop),
+      startsNewRound: typeof b.startsNewRound === "boolean" ? b.startsNewRound : undefined,
+      description: asNullableString(b.description),
+    }))
+    .filter((b) => b.name.length > 0 || b.target.length > 0);
+}
+
+function parseWorkflowParallelBranches(raw: unknown): WorkflowParallelBranchDefinition[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .map(asRecord)
+    .filter((b): b is Record<string, unknown> => b !== null)
+    .map((b) => {
+      const rawExit = asRecord(b.exitConditions);
+      return {
+        id: asString(b.id),
+        title: asNullableString(b.title),
+        description: asNullableString(b.description),
+        when: asNullableString(b.when),
+        workspace: asNullableString(b.workspace),
+        session: asNullableString(b.session),
+        sessionLocalFallback: asNullableString(b.sessionLocalFallback),
+        adapter: asNullableString(b.adapter),
+        model: asNullableString(b.model),
+        prompt: asNullableString(b.prompt),
+        promptFile: asNullableString(b.promptFile),
+        skills: Array.isArray(b.skills) ? asStringArray(b.skills) : undefined,
+        knowledge: parseWorkflowKnowledgeSpec(b.knowledge),
+        evidenceKind: asNullableString(b.evidenceKind),
+        governanceBridge: asNullableString(b.governanceBridge),
+        governanceBridgeEnabled: asNullableString(b.governanceBridgeEnabled),
+        outputs: parseWorkflowOutputs(b.outputs),
+        exitConditions: rawExit
+          ? {
+              match: asNullableString(rawExit.match),
+              maxRejections: asNullableNumber(rawExit.maxRejections),
+              checks: parseWorkflowCheckItems(rawExit.checks),
+            }
+          : null,
+        includeDiff: asNullableString(b.includeDiff),
+        diffMaxBytes: asNullableNumber(b.diffMaxBytes),
+      };
+    })
+    .filter((b) => b.id.length > 0);
+}
+
+export function parseWorkflowDefinition(raw: unknown): WorkflowDefinition | null {
   const obj = asRecord(raw);
   if (!obj) return null;
   const id = asString(obj.id);
@@ -837,6 +986,7 @@ function parseWorkflowDefinition(raw: unknown): WorkflowDefinition | null {
         sessionLocalFallback: asNullableString(rawDefaults.sessionLocalFallback),
         verifyPreset: asNullableString(rawDefaults.verifyPreset),
         skills: Array.isArray(rawDefaults.skills) ? asStringArray(rawDefaults.skills) : undefined,
+        knowledge: parseWorkflowKnowledgeSpec(rawDefaults.knowledge),
       }
     : null;
 
@@ -855,14 +1005,29 @@ function parseWorkflowDefinition(raw: unknown): WorkflowDefinition | null {
             when: asNullableString(s.when),
             maxIterations: asNullableNumber(s.maxIterations),
             onMaxIterations: asNullableString(s.onMaxIterations),
+            checkpoint: asNullableString(s.checkpoint),
+            checkpointLabel: asNullableString(s.checkpointLabel),
+            includeDiff: asNullableString(s.includeDiff),
+            diffMaxBytes: asNullableNumber(s.diffMaxBytes),
+            resourceLock: asNullableString(s.resourceLock),
+            joinMode: asNullableString(s.joinMode),
+            join: asNullableString(s.join),
+            parallelBranches: parseWorkflowParallelBranches(s.parallelBranches),
+            parallel: parseWorkflowParallelBranches(s.parallel),
             workspace: asNullableString(s.workspace),
             session: asNullableString(s.session),
             sessionLocalFallback: asNullableString(s.sessionLocalFallback),
             adapter: asNullableString(s.adapter),
             model: asNullableString(s.model),
+            prompt: asNullableString(s.prompt),
+            promptFile: asNullableString(s.promptFile),
             skills: Array.isArray(s.skills) ? asStringArray(s.skills) : undefined,
+            knowledge: parseWorkflowKnowledgeSpec(s.knowledge),
             evidenceKind: asNullableString(s.evidenceKind),
             governanceBridge: asNullableString(s.governanceBridge),
+            governanceBridgeEnabled: asNullableString(s.governanceBridgeEnabled),
+            preserveProposedScopes: typeof s.preserveProposedScopes === "boolean" ? s.preserveProposedScopes : undefined,
+            outputs: parseWorkflowOutputs(s.outputs),
             exitConditions: rawExit
               ? {
                   match: asNullableString(rawExit.match),
@@ -870,9 +1035,22 @@ function parseWorkflowDefinition(raw: unknown): WorkflowDefinition | null {
                   checks: parseWorkflowCheckItems(rawExit.checks),
                 }
               : null,
+            next: asNullableString(s.next),
+            artifactPaths: Array.isArray(s.artifactPaths) ? asStringArray(s.artifactPaths) : undefined,
+            onApprove: asNullableString(s.onApprove),
+            onReject: asNullableString(s.onReject),
+            requireNoteOnReject: typeof s.requireNoteOnReject === "boolean" ? s.requireNoteOnReject : undefined,
             mode: asNullableString(s.mode),
             verifyMode: asNullableString(s.verifyMode),
             verifyPreset: asNullableString(s.verifyPreset),
+            testTarget: asNullableString(s.testTarget),
+            filter: asNullableString(s.filter),
+            command: asNullableString(s.command),
+            executable: asNullableString(s.executable),
+            args: Array.isArray(s.args) ? asStringArray(s.args) : undefined,
+            workingDirectory: asNullableString(s.workingDirectory),
+            timeoutSeconds: asNullableNumber(s.timeoutSeconds),
+            requireCleanCandidate: asNullableBoolean(s.requireCleanCandidate),
             checkPreset: asNullableString(s.checkPreset),
             check: rawCheck
               ? {
@@ -889,11 +1067,17 @@ function parseWorkflowDefinition(raw: unknown): WorkflowDefinition | null {
               : null,
             match: asNullableString(s.match),
             checks: parseWorkflowCheckItems(s.checks),
+            onPass: asNullableString(s.onPass),
+            onFail: asNullableString(s.onFail),
+            branches: parseWorkflowDecisionBranches(s.branches),
             deliverMode: asNullableString(s.deliverMode),
             publishMode: asNullableString(s.publishMode),
             targetBranch: asNullableString(s.targetBranch),
             pushBranch: asNullableBoolean(s.pushBranch) ?? undefined,
             remoteBranch: asNullableString(s.remoteBranch),
+            summaryTemplate: asNullableString(s.summaryTemplate),
+            walkthroughPath: asNullableString(s.walkthroughPath),
+            onMergeFail: asNullableString(s.onMergeFail),
             uses: asNullableString(s.uses),
             with: s.with && typeof s.with === "object" ? parseStringRecord(s.with) : undefined,
             exits: s.exits && typeof s.exits === "object" ? parseStringRecord(s.exits) : undefined,
@@ -912,6 +1096,8 @@ function parseWorkflowDefinition(raw: unknown): WorkflowDefinition | null {
     maxTotalSteps: asNullableNumber(obj.maxTotalSteps),
     inputs,
     exits: Array.isArray(obj.exits) ? asStringArray(obj.exits) : undefined,
+    contextPrefix: parseWorkflowContextPrefixSpec(obj.contextPrefix),
+    budgets: parseWorkflowBudgetsSpec(obj.budgets),
     defaults,
     steps,
   };
@@ -927,6 +1113,9 @@ function parseWorkflowStepExecution(raw: unknown): WorkflowStepExecution | null 
     stepKind: asString(ex.stepKind),
     subflowInstanceId: asNullableString(ex.subflowInstanceId),
     subflowDomainId: asNullableString(ex.subflowDomainId),
+    parentExecutionId: asNullableString(ex.parentExecutionId),
+    parallelBranchId: asNullableString(ex.parallelBranchId),
+    roundIndex: asNullableNumber(ex.roundIndex) ?? undefined,
     globalAttempt: asNumber(ex.globalAttempt ?? ex.attempt, 1),
     loopIteration: asNumber(ex.loopIteration, 0),
     status: asString(ex.status),
@@ -944,13 +1133,15 @@ function parseWorkflowStepExecution(raw: unknown): WorkflowStepExecution | null 
     transitionEdgeKind: asNullableString(ex.transitionEdgeKind),
     summary: asNullableString(ex.summary),
     artifactPath: asNullableString(ex.artifactPath),
+    beforeCheckpointId: asNullableString(ex.beforeCheckpointId),
+    afterCheckpointId: asNullableString(ex.afterCheckpointId),
     error: asNullableString(ex.error ?? ex.errorMessage),
     startedAtUtc: asString(ex.startedAtUtc),
     endedAtUtc: asNullableString(ex.endedAtUtc),
   };
 }
 
-function parseWorkflowGraphPreview(raw: unknown): WorkflowGraphPreview | null {
+export function parseWorkflowGraphPreview(raw: unknown): WorkflowGraphPreview | null {
   const obj = asRecord(raw);
   if (!obj) {
     return null;
@@ -982,6 +1173,11 @@ function parseWorkflowGraphPreview(raw: unknown): WorkflowGraphPreview | null {
           inDegree: asNullableNumber(n.inDegree) ?? undefined,
           outDegree: asNullableNumber(n.outDegree) ?? undefined,
           when: asNullableString(n.when),
+          joinMode: asNullableString(n.joinMode),
+          parallelBranchIds: Array.isArray(n.parallelBranchIds) ? asStringArray(n.parallelBranchIds) : undefined,
+          checkpoint: asNullableString(n.checkpoint),
+          includeDiff: asNullableString(n.includeDiff),
+          resourceLock: asNullableString(n.resourceLock),
         }))
         .filter((n) => n.id.length > 0)
     : [];
@@ -1001,6 +1197,7 @@ function parseWorkflowGraphPreview(raw: unknown): WorkflowGraphPreview | null {
           sourceSubflowExit: asNullableString(e.sourceSubflowExit),
           isTerminalTarget: typeof e.isTerminalTarget === "boolean" ? e.isTerminalTarget : undefined,
           maxIterations: asNullableNumber(e.maxIterations),
+          startsNewRound: typeof e.startsNewRound === "boolean" ? e.startsNewRound : undefined,
         }))
     : [];
   const loopBoundaries = Array.isArray(obj.loopBoundaries)
@@ -1049,6 +1246,8 @@ function parseWorkflowGraphPreview(raw: unknown): WorkflowGraphPreview | null {
     edgeCount: asNullableNumber(obj.edgeCount) ?? undefined,
     subflowDomainCount: asNullableNumber(obj.subflowDomainCount) ?? undefined,
     loopBoundaryCount: asNullableNumber(obj.loopBoundaryCount) ?? undefined,
+    budgets: parseWorkflowCompiledBudgets(obj.budgets),
+    contextPrefix: parseWorkflowContextPrefixSpec(obj.contextPrefix),
   };
 }
 
@@ -1607,6 +1806,132 @@ function emptyTaskDetail(error: string): TaskDetailOutput {
   };
 }
 
+function parseNullableNumberRecord(raw: unknown): Record<string, number | null> {
+  const obj = asRecord(raw);
+  if (!obj) return {};
+  const result: Record<string, number | null> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === null) {
+      result[k] = null;
+    } else if (typeof v === "number" && Number.isFinite(v)) {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+export function parseWorkflowAnalyticsResult(raw: unknown): WorkflowAnalyticsResult | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+
+  const steps: WorkflowStepAnalytics[] = Array.isArray(obj.steps)
+    ? obj.steps
+        .map(asRecord)
+        .filter((s): s is Record<string, unknown> => s !== null)
+        .map((s) => ({
+          stepId: asString(s.stepId),
+          stepKind: asString(s.stepKind),
+          runCount: asNumber(s.runCount, 0),
+          executionCount: asNumber(s.executionCount, 0),
+          completedCount: asNumber(s.completedCount, 0),
+          failedCount: asNumber(s.failedCount, 0),
+          skippedCount: asNumber(s.skippedCount, 0),
+          passCount: asNumber(s.passCount, 0),
+          passRate: asNumber(s.passRate, 0),
+          averageAttempts: asNumber(s.averageAttempts, 0),
+          loopTriggerCount: asNumber(s.loopTriggerCount, 0),
+          loopTriggerRate: asNumber(s.loopTriggerRate, 0),
+          maxIterationsHitCount: asNumber(s.maxIterationsHitCount, 0),
+          escalationCount: asNumber(s.escalationCount, 0),
+          escalationRate: asNumber(s.escalationRate, 0),
+          totalAdvanceRejections: asNumber(s.totalAdvanceRejections, 0),
+          averageDurationSeconds: asNullableNumber(s.averageDurationSeconds),
+          totalInputTokens: asNumber(s.totalInputTokens, 0),
+          totalOutputTokens: asNumber(s.totalOutputTokens, 0),
+          totalCachedTokens: asNumber(s.totalCachedTokens, 0),
+          totalEstimatedCostUsd: asNumber(s.totalEstimatedCostUsd, 0),
+        }))
+    : [];
+
+  const modelUsage: WorkflowModelUsageSummary[] = Array.isArray(obj.modelUsage)
+    ? obj.modelUsage
+        .map(asRecord)
+        .filter((m): m is Record<string, unknown> => m !== null)
+        .map((m) => ({
+          adapterName: asString(m.adapterName),
+          model: asString(m.model),
+          stepExecutionCount: asNumber(m.stepExecutionCount, 0),
+          inputTokens: asNumber(m.inputTokens, 0),
+          outputTokens: asNumber(m.outputTokens, 0),
+          cachedTokens: asNumber(m.cachedTokens, 0),
+          estimatedCostUsd: asNumber(m.estimatedCostUsd, 0),
+        }))
+    : [];
+
+  const rounds: WorkflowRoundAnalytics[] | null | undefined = Array.isArray(obj.rounds)
+    ? obj.rounds
+        .map(asRecord)
+        .filter((r): r is Record<string, unknown> => r !== null)
+        .map((r) => ({
+          roundIndex: asNumber(r.roundIndex, 1),
+          stepExecutionCount: asNumber(r.stepExecutionCount, 0),
+          durationSeconds: asNullableNumber(r.durationSeconds),
+          inputTokens: asNumber(r.inputTokens, 0),
+          outputTokens: asNumber(r.outputTokens, 0),
+          cachedTokens: asNumber(r.cachedTokens, 0),
+          estimatedCostUsd: asNumber(r.estimatedCostUsd, 0),
+          cacheHitRate: asNullableNumber(r.cacheHitRate),
+          metrics: parseNumberRecord(r.metrics),
+          metricDeltas: parseNumberRecord(r.metricDeltas),
+          metricGainPerMillionTokens: parseNullableNumberRecord(r.metricGainPerMillionTokens),
+          startCheckpointId: asNullableString(r.startCheckpointId),
+          endCheckpointId: asNullableString(r.endCheckpointId),
+        }))
+    : obj.rounds === null
+      ? null
+      : undefined;
+
+  return {
+    workflowIdFilter: asNullableString(obj.workflowIdFilter),
+    totalRuns: asNumber(obj.totalRuns, 0),
+    completedRuns: asNumber(obj.completedRuns, 0),
+    failedRuns: asNumber(obj.failedRuns, 0),
+    escalatedRuns: asNumber(obj.escalatedRuns, 0),
+    cancelledRuns: asNumber(obj.cancelledRuns, 0),
+    activeRuns: asNumber(obj.activeRuns, 0),
+    completionRate: asNumber(obj.completionRate, 0),
+    escalationRate: asNumber(obj.escalationRate, 0),
+    averageDurationSeconds: asNullableNumber(obj.averageDurationSeconds),
+    totalInputTokens: asNumber(obj.totalInputTokens, 0),
+    totalOutputTokens: asNumber(obj.totalOutputTokens, 0),
+    totalCachedTokens: asNumber(obj.totalCachedTokens, 0),
+    totalEstimatedCostUsd: asNumber(obj.totalEstimatedCostUsd, 0),
+    steps,
+    modelUsage,
+    rounds,
+  };
+}
+
+function parseVcsCheckpointInfo(raw: unknown): VcsCheckpointInfo | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const checkpointId = asString(obj.checkpointId);
+  if (!checkpointId) return null;
+  return {
+    checkpointId,
+    label: asNullableString(obj.label),
+    createdAtUtc: asString(obj.createdAtUtc),
+    vcsKind: asString(obj.vcsKind),
+    isolationMode: asString(obj.isolationMode),
+    baselineId: asString(obj.baselineId),
+    gitHeadCommit: asNullableString(obj.gitHeadCommit),
+    fingerprint: asString(obj.fingerprint),
+    changedFileCount: asNumber(obj.changedFileCount, 0),
+    totalDeltaBytes: asNumber(obj.totalDeltaBytes, 0),
+    changedPaths: Array.isArray(obj.changedPaths) ? asStringArray(obj.changedPaths) : [],
+  };
+}
+
 function parseWorkflowRunSummary(raw: unknown): WorkflowRunSummary | null {
   const r = asRecord(raw);
   if (!r) return null;
@@ -1635,6 +1960,12 @@ function parseWorkflowRunSummary(raw: unknown): WorkflowRunSummary | null {
     activeSubflowDomainId: asNullableString(r.activeSubflowDomainId),
     totalStepsExecuted: asNumber(r.totalStepsExecuted, 0),
     loopDomainIterations,
+    currentRound: asNullableNumber(r.currentRound) ?? undefined,
+    totalInputTokens: asNullableNumber(r.totalInputTokens) ?? undefined,
+    totalOutputTokens: asNullableNumber(r.totalOutputTokens) ?? undefined,
+    totalCachedTokens: asNullableNumber(r.totalCachedTokens) ?? undefined,
+    totalEstimatedCostUsd: asNullableNumber(r.totalEstimatedCostUsd) ?? undefined,
+    budgetExceededTriggered: typeof r.budgetExceededTriggered === "boolean" ? r.budgetExceededTriggered : undefined,
     outcomeSummary: asNullableString(r.outcomeSummary),
     lastError: asNullableString(r.lastError),
     createdAtUtc: asString(r.createdAtUtc),
@@ -2103,6 +2434,82 @@ export async function queryBoardData(input: RpcInput<typeof queryBoardDataRpc>) 
         const workflowApproval = parseWorkflowPendingApproval(raw, input.runId);
         return { ok: true, error: null, workflowApproval };
       }
+
+      case "workflow-analytics": {
+        const qs = toQueryString({
+          workflowId: input.workflowId,
+          runId: input.runId,
+          limit: input.limit,
+          carrier: input.carrier,
+          includeRounds: input.includeRounds,
+        });
+        const res = await fetchWithTimeout(`${serverUrl}/api/workflows/analytics${qs}`, { method: "GET" }, 8000);
+        if (!res.ok) return { ok: false, error: `读取工作流统计失败（HTTP ${res.status}）` };
+        const raw = await res.json();
+        const workflowAnalytics = parseWorkflowAnalyticsResult(raw);
+        if (!workflowAnalytics) return { ok: false, error: "工作流统计返回格式异常" };
+        return { ok: true, error: null, workflowAnalytics };
+      }
+
+      case "checkpoints": {
+        if (!input.taskId) return { ok: false, error: "缺少 taskId" };
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/tasks/${input.taskId}/checkpoints`,
+          { method: "GET" },
+          8000,
+        );
+        if (!res.ok) return { ok: false, error: `读取检查点列表失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json());
+        const list = Array.isArray(raw?.checkpoints) ? raw.checkpoints : [];
+        const checkpoints = list
+          .map(parseVcsCheckpointInfo)
+          .filter((item): item is VcsCheckpointInfo => item !== null);
+        return { ok: true, error: null, checkpoints };
+      }
+
+      case "checkpoint-diff": {
+        if (!input.taskId) return { ok: false, error: "缺少 taskId" };
+        const qs = toQueryString({
+          fromCheckpointId: input.fromCheckpointId,
+          maxBytes: input.maxBytes,
+        });
+        const res = await fetchWithTimeout(
+          `${serverUrl}/api/tasks/${input.taskId}/checkpoints/diff${qs}`,
+          { method: "GET" },
+          10000,
+        );
+        if (!res.ok) return { ok: false, error: `读取检查点 Diff 失败（HTTP ${res.status}）` };
+        const raw = asRecord(await res.json());
+        if (!raw) return { ok: false, error: "检查点 Diff 返回格式异常" };
+        const files: VcsCheckpointFileLineChange[] = Array.isArray(raw.files)
+          ? raw.files
+              .map(asRecord)
+              .filter((f): f is Record<string, unknown> => f !== null)
+              .map((f) => ({
+                relativePath: asString(f.relativePath),
+                changeKind: asString(f.changeKind, "Modified"),
+                isBinary: asBoolean(f.isBinary, false),
+                addedLines: asNumber(f.addedLines, 0),
+                removedLines: asNumber(f.removedLines, 0),
+                changedLineRanges: Array.isArray(f.changedLineRanges) ? asStringArray(f.changedLineRanges) : [],
+              }))
+          : [];
+        const checkpointDiff: VcsCheckpointDiffResult = {
+          taskId: asNullableNumber(raw.taskId) ?? undefined,
+          mode: asString(raw.mode, "cumulative"),
+          fromCheckpointId: asNullableString(raw.fromCheckpointId),
+          baselineId: asString(raw.baselineId),
+          fromGitHeadCommit: asNullableString(raw.fromGitHeadCommit),
+          currentGitHeadCommit: asNullableString(raw.currentGitHeadCommit),
+          files,
+          totalAddedLines: asNumber(raw.totalAddedLines, 0),
+          totalRemovedLines: asNumber(raw.totalRemovedLines, 0),
+          unifiedDiff: asString(raw.unifiedDiff),
+          truncated: asBoolean(raw.truncated, false),
+          maxBytes: asNumber(raw.maxBytes, 131072),
+        };
+        return { ok: true, error: null, checkpointDiff };
+      }
     }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "查询失败" };
@@ -2457,6 +2864,28 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
         method = "POST";
         body = JSON.stringify({ reason: input.reason?.trim() || "用户在 Paseo 面板取消轻量工作流" });
         defaultOkMessage = `已取消轻量工作流 ${runId}。`;
+        break;
+      }
+
+      case "checkpoint-save": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/checkpoints`;
+        method = "POST";
+        body = JSON.stringify({ label: input.checkpointLabel?.trim() || undefined });
+        timeoutMs = 15000;
+        defaultOkMessage = `已为工单 #${input.taskId} 保存检查点。`;
+        break;
+      }
+
+      case "checkpoint-rollback": {
+        if (!input.taskId) return { ok: false, message: "缺少工单编号 taskId。" };
+        const cpId = input.checkpointId?.trim() ?? "";
+        if (!cpId) return { ok: false, message: "缺少检查点编号 checkpointId。" };
+        url = `${serverUrl}/api/tasks/${input.taskId}/checkpoints/rollback`;
+        method = "POST";
+        body = JSON.stringify({ checkpointId: cpId });
+        timeoutMs = 15000;
+        defaultOkMessage = `已将工单 #${input.taskId} 回滚至检查点 ${cpId}。`;
         break;
       }
 
@@ -2836,6 +3265,14 @@ export async function runBoardAction(input: RpcInput<typeof runBoardActionRpc>) 
 
     if (parsed && typeof parsed.message === "string" && parsed.message.trim().length > 0) {
       return { ok: true, message: parsed.message };
+    }
+    if (input.action === "checkpoint-save" && parsed && typeof parsed.checkpointId === "string") {
+      return { ok: true, message: `已保存检查点 ${parsed.checkpointId}。` };
+    }
+    if (input.action === "checkpoint-rollback" && parsed && typeof parsed.checkpointId === "string") {
+      const restored = Array.isArray(parsed.restoredFiles) ? parsed.restoredFiles.length : 0;
+      const deleted = Array.isArray(parsed.deletedFiles) ? parsed.deletedFiles.length : 0;
+      return { ok: true, message: `已回滚至检查点 ${parsed.checkpointId}（恢复 ${restored}、删除 ${deleted} 个文件）。` };
     }
     if (input.action === "create-task" && parsed && typeof parsed.id === "number" && parsed.id > 0) {
       return { ok: true, message: `已创建工单 #${parsed.id}。` };
